@@ -658,7 +658,7 @@ async function runSampleBody(run: SampleRun): Promise<void> {
     sample.metrics.profileLogicalGrowthBytes = storage.logical - storageBefore.logical;
     sample.metrics.profileAllocatedGrowthBytes = storage.physical - storageBefore.physical;
   }
-  if (workload === "W3") await readSequential(run);
+  if (workload === "W3" && input.backend !== "memory") await readSequential(run);
 }
 async function runSample(
   state: CampaignState,

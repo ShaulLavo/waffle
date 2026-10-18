@@ -277,10 +277,21 @@ async function executeW3(io: WorkloadIO, result: WorkloadResult, measure: Measur
   const ordinary = performance.now();
   await measure("barrier", () => io.barrier("/sequential"));
   const durable = performance.now();
+  // Memory has no cross-process persistence. Verify its bytes before the page closes;
+  // durable backends get the stronger close/reopen read in the benchmark runner.
+  if (io.read) {
+    let actual = 0x811c9dc5;
+    for (let offset = 0; offset < SIZES.W3.bytes; offset += SIZES.W3.callBytes)
+      actual = hash(await io.read("/sequential", offset, SIZES.W3.callBytes), actual);
+    let expected = 0x811c9dc5;
+    for (let offset = 0; offset < SIZES.W3.bytes; offset += SIZES.W3.callBytes)
+      expected = hash(content(3, SIZES.W3.callBytes, offset), expected);
+    if (actual !== expected) throw new Error("W3 in-process sequential hash mismatch");
+  }
   result.metrics.ordinaryWriteMiBs = 128_000 / (ordinary - start);
   result.metrics.durableWriteMiBs = 128_000 / (durable - start);
   result.observations.readTemperature =
-    "reopen the browser before executeSequentialRead; not a shared-memory reread";
+    "durable backends reopen before executeSequentialRead; memory verifies in-process before close";
 }
 function updateSaveBytes(
   expected: Uint8Array,

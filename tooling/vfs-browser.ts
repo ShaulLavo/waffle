@@ -303,10 +303,22 @@ async function request(input: BrowserRequest): Promise<BrowserResult> {
     const barrierStart = performance.now();
     await facade.flush();
     result.metrics.finalBarrierMs = performance.now() - barrierStart;
-    result.metrics.transportSubmits = facade.client.transportMetrics().submits ?? 0;
-    result.metrics.transportCompletions = facade.client.transportMetrics().completions ?? 0;
-    result.metrics.atomicsWaitMs = facade.client.transportMetrics().atomicsWaitMs ?? 0;
-    result.observations = { ...result.observations, counters: await facade.client.resources() };
+    const transport = facade.client.transportMetrics();
+    result.metrics.transportSubmits = transport.submits ?? 0;
+    result.metrics.transportCompletions = transport.completions ?? 0;
+    result.metrics.atomicsWaitMs = transport.atomicsWaitMs ?? 0;
+    result.metrics.atomicsWaitFlushMs = transport.atomicsWaitFlushMs ?? 0;
+    result.metrics.atomicsWaitOrdinaryMs = transport.atomicsWaitOrdinaryMs ?? 0;
+    const counters = await facade.client.resources();
+    if (input.backend === "opfs" && (input.workload === "W2" || input.workload === "W3" || input.workload === "W4")) {
+      const creates = Number(counters.storage_syncHandleCreates ?? 0);
+      if (!(creates > 0)) throw new Error("OPFS sanity check failed: no native createSyncAccessHandle calls recorded");
+    }
+    if (input.backend === "indexeddb" && (input.workload === "W2" || input.workload === "W3" || input.workload === "W4")) {
+      const transactions = Number(counters.storage_transactions ?? 0);
+      if (!(transactions > 0)) throw new Error("IndexedDB sanity check failed: no native transactions recorded");
+    }
+    result.observations = { ...result.observations, counters };
     return result;
   } finally {
     guestIO?.dispose();

@@ -410,7 +410,10 @@ export class FilesystemClient implements FileSystem {
       const start = performance.now();
       const value = completion.wait();
       this.metrics.completions++;
-      this.metrics.atomicsWaitMs += performance.now() - start;
+      const elapsed = performance.now() - start;
+      this.metrics.atomicsWaitMs += elapsed;
+      if (operation === "sync") this.metrics.atomicsWaitFlushMs += elapsed;
+      else this.metrics.atomicsWaitOrdinaryMs += elapsed;
       return value;
     } finally {
       completion.release();

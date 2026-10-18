@@ -1,4 +1,4 @@
-import { newVfsMetrics, metricRequest } from "./metrics.js";
+import { newVfsMetrics, metricRequest, resourceMetrics } from "./metrics.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 import {
   decodeRecord,
@@ -541,6 +541,10 @@ export class IndexedDBStorage implements StorageBackend {
     if (this.persistenceError !== undefined) throw this.persistenceError;
   }
 
+  resources(): Record<string, number> {
+    return resourceMetrics(this.metrics);
+  }
+
   close(): Promise<void> {
     if (!this.closing) {
       this.closed = true;
@@ -748,7 +752,7 @@ export class IndexedDBStorage implements StorageBackend {
                 throw new Error(`Missing filesystem payload: ${key}`);
               if (expected.has(key) && expected.get(key) !== bytes.length)
                 throw new Error(`Invalid filesystem payload size: ${key}`);
-              if (existing === undefined) { this.metrics.bytesPut += bytes.byteLength; metricRequest(this.metrics, "data.put", bytes.byteLength); data.put(bytes, key); }
+              if (existing === undefined) { metricRequest(this.metrics, "data.put", bytes.byteLength); data.put(bytes, key); }
               if (--remaining === 0) finish();
             } catch (error) {
               abort(error);

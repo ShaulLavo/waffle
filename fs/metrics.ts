@@ -23,6 +23,8 @@ export interface VfsMetrics {
   submits: number;
   completions: number;
   atomicsWaitMs: number;
+  atomicsWaitFlushMs: number;
+  atomicsWaitOrdinaryMs: number;
 }
 export function newVfsMetrics(): VfsMetrics {
   return {

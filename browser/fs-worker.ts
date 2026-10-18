@@ -1,6 +1,5 @@
 import {
   installFilesystemWorker,
-  MemoryBackend,
   PersistentBackend,
   IndexedDBStorage,
   OpfsStorage,
