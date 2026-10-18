@@ -24,7 +24,7 @@ function backendCells(browser: BrowserName, vfs: string): string[] {
   );
 }
 export const BASELINE_CELLS = BROWSERS.flatMap((browser) =>
-  ["indexeddb", "opfs-memory"].flatMap((vfs) => backendCells(browser, vfs)),
+  ["memory", "indexeddb", "opfs-memory"].flatMap((vfs) => backendCells(browser, vfs)),
 );
 export function parseCells(value: string): Set<string> {
   const keys = value.split(","),
