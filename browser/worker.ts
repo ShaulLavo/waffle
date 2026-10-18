@@ -1,3 +1,4 @@
+import { Int32ArrayConstructor, SharedArrayBufferConstructor, atomicsWait, objectEntries, typedArrayBuffer, typedArrayLength } from "../proc/intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { directoryState, isCollectedProcess } from "../proc/directory.js";
 import { type ControlCells, controlLoad, controlWait } from "../proc/control.js";
@@ -131,12 +132,12 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
   let runtimeProcess: WorkerProcessClient | null = null;
   let processSignalExit: typeof import("../proc/abi.js").ProcessSignalExit | undefined;
   const isolated = host.crossOriginIsolated && typeof SharedArrayBuffer === "function";
-  const sleepCell = isolated ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  const sleepCell = isolated ? new Int32ArrayConstructor(new SharedArrayBufferConstructor(4)) : null;
   const sleepMode: SleepMode = sleepCell ? "atomics" : "busy-wait";
   // A delayed physical Worker can start after its process incarnation was collected.
   // Acquire shared authority inside the cleanup boundary, not after opening fs but before try.
   let outcome: OutcomeWord | null = null;
-  let requestedSignal: ControlCells | undefined = executor.requestedSignal ? new Int32Array(executor.requestedSignal) : undefined;
+  let requestedSignal: ControlCells | undefined = executor.requestedSignal ? new Int32ArrayConstructor(executor.requestedSignal) : undefined;
   const revoked = sharedRevoked(req.filesystem);
   let localOutcome: ProcessExit | null = null;
   const detachCollectedProcess = (error: unknown): void => {
@@ -264,7 +265,7 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
     if (!runtimeState && (executor.interrupt || executor.requestedSignal || executor.signal) && typeof executor.interruptPending !== "function") {
       throw new TypeError("WorkerExecutor.interruptPending is required for executor-owned signal transports");
     }
-    const interrupt = runtimeState?.signals.interrupt ?? (executor.interrupt ? new Int32Array(executor.interrupt) : undefined);
+    const interrupt = runtimeState?.signals.interrupt ?? (executor.interrupt ? new Int32ArrayConstructor(executor.interrupt) : undefined);
     if (runtimeState) {
       outcome = runtimeState.signals.outcome;
       requestedSignal = runtimeState.signals.requestedSignal;
@@ -278,14 +279,14 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
     // the live fd would recurse, or send an inherited terminal into a redirected file.
     const output = (type: "stdout" | "stderr", data: Uint8Array) => {
       checkActive();
-      host.postMessage({ type, data }, [data.buffer as ArrayBuffer]);
+      host.postMessage({ type, data }, [typedArrayBuffer(data) as ArrayBuffer]);
     };
     const post = (type: "stdout" | "stderr", data: Uint8Array) => {
       checkActive();
       const fd = type === "stderr" ? 2 : 1;
       if (!wasi) {
         const stream = stdio?.[fd];
-        if (stream) return stream.write([data]) === data.length;
+        if (stream) return stream.write([data]) === typedArrayLength(data);
         output(type, data);
         return true;
       }
@@ -294,8 +295,8 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
       const resource = descriptor.resource;
       if (resource.kind === "directory") return false;
       // Like preview1, an empty write neither appends nor moves the shared file cursor.
-      if (!data.length) return true;
-      if (resource.kind !== "file") return resource.write([data]) === data.length;
+      if (!typedArrayLength(data)) return true;
+      if (resource.kind !== "file") return resource.write([data]) === typedArrayLength(data);
       const written = withFileOffset(resource, () => {
         if (resource.append) {
           const result = fs.append(resource.handle, [data]);
@@ -307,7 +308,7 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
         if (written >= 0) resource.offset += written;
         return written;
       });
-      return written === data.length;
+      return written === typedArrayLength(data);
     };
     const context: WorkerSetupContext<R> = { request: req, fs, isolated, outcome, interrupt, runtimeState, checkActive, defaultSignal, post, finish };
     executor.setup?.(context);
@@ -334,7 +335,7 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
       sleep: ms => {
         checkActive();
         if (ms > 0) {
-          if (sleepCell) Atomics.wait(sleepCell, 0, 0, ms);
+          if (sleepCell) atomicsWait(sleepCell, 0, 0, ms);
           else { const end = perfNow() + ms; while (perfNow() < end) { /* worker-local spin */ } }
         }
         checkActive();
@@ -363,7 +364,7 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
         transport: req.runtimeProcess, descriptors: wasi.descriptors,
         // Terminal provenance takes priority even when its resolved stream is a PipeEndpoint.
         codec: createRuntimeTerminalCodec({ fallback: pipes.codec(), descriptors: wasi.descriptors,
-          resolveTerminal: executor.resolveTerminal?.bind(executor),
+          resolveTerminal: executor.resolveTerminal ? (...args) => executor.resolveTerminal!(...args) : undefined,
           output: (fd, data) => { output(fd === 2 ? "stderr" : "stdout", data); }, checkActive }), postMessage,
         createPipe: () => { checkActive(); return pipes.createPipe(); },
         revokeProcess: pid => pipes.revokeProcess(pid),
@@ -400,7 +401,7 @@ export async function bootstrap<R extends RuntimeWorkerRequest>(
         createPipe: () => runtimeProcess!.createPipe(),
         wait: (ms, word, expected) => { checkActive(); controlWait(word, 0, expected, ms); checkActive(); },
       });
-      for (const [name, call] of Object.entries(abi.imports)) {
+      for (const [name, call] of objectEntries(abi.imports)) {
         // Instrumentation never dequeues handled signals or replaces its trap with an ABI unwind.
         if (req.interruptible && name === "interrupted") continue;
         processImports[name] = (...args) => { checkActive(); return call(...args); };

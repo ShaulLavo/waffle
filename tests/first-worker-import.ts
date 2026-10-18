@@ -1,5 +1,6 @@
 import { ExecutionUnwind } from "../core/unwind.js";
-import { directoryState } from "../proc/directory.js";
+import { directoryState, isCollectedProcess } from "../proc/directory.js";
+import * as processIntrinsics from "../proc/intrinsics.ts";
 import { controlLoad, controlWait } from "../proc/control.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -20,8 +21,9 @@ const source = new Bun.Transpiler({ loader: "ts" }).transformSync(
 
 export async function failFirstWorkerImport(request: RuntimeWorkerRequest, postMessage: (message: RuntimeWorkerMessage) => void) {
   const context = {
+    ...processIntrinsics,
     performance, Error, SharedArrayBuffer, Int32Array, BigInt64Array, Atomics, TextEncoder,
-    directoryState, controlLoad, controlWait, ExecutionUnwind, WasiExit, sharedRevoked, revokeFilesystem, claimOutcome, outcomeWord, processOutcome, readOutcome, markStarted, reviveOutcome, waitStatus, ExecutableFormatError, startFailure,
+    directoryState, isCollectedProcess, controlLoad, controlWait, ExecutionUnwind, WasiExit, sharedRevoked, revokeFilesystem, claimOutcome, outcomeWord, processOutcome, readOutcome, markStarted, reviveOutcome, waitStatus, ExecutableFormatError, startFailure,
     FilesystemClient: class {
       connection = request.filesystem;
       dispose() { request.filesystem.port.close(); }

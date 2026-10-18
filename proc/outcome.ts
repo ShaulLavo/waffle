@@ -1,6 +1,7 @@
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
 import { ProcessErrno, ProcessError, type ProcessExit } from "./types.ts";
 import { packedControl, type CellValidity } from "./control.ts";
+import { atomicsCompareExchange, atomicsLoad, BigInt64ArrayConstructor, SharedArrayBufferConstructor, objectFreeze, typedArrayBuffer, typedArrayByteOffset, typedArrayLength, isSharedArrayBuffer, isBigInt64Array } from "./intrinsics.ts";
 
 export interface OutcomeCellTransfer {
   type: "outcome-cell";
@@ -27,51 +28,51 @@ export class OutcomeCell {
   private readonly identity: BigInt64Array;
   constructor(cells: BigInt64Array, pid: number, validity: CellValidity) {
     this.cells = cells; this.pid = pid; this.validity = validity; this.running = BigInt(pid) << 3n;
-    this.identity = new BigInt64Array(validity.buffer, validity.byteOffset, 1);
+    this.identity = new BigInt64ArrayConstructor(validity.buffer, validity.byteOffset, 1);
   }
-  get buffer(): SharedArrayBuffer { return this.cells.buffer as SharedArrayBuffer; }
-  get byteOffset(): number { return this.cells.byteOffset; }
-  valid(): boolean { return Atomics.load(this.identity, 0) === packedControl(this.validity.id, 1); }
+  get buffer(): SharedArrayBuffer { return typedArrayBuffer(this.cells) as SharedArrayBuffer; }
+  get byteOffset(): number { return typedArrayByteOffset(this.cells); }
+  valid(): boolean { return atomicsLoad(this.identity, 0) === packedControl(this.validity.id, 1); }
   check(): void { if (!this.valid()) throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected"); }
 }
 export type OutcomeWord = BigInt64Array | OutcomeCell;
 /** Standalone outcomes do not recycle and use the zero running sentinel. */
 export function outcomeWord(source?: OutcomeWord | SharedArrayBuffer): OutcomeWord {
-  if (source instanceof OutcomeCell) return source;
-  const word = source instanceof BigInt64Array ? source : new BigInt64Array(source ?? new SharedArrayBuffer(8));
-  if (!(word.buffer instanceof SharedArrayBuffer) || word.length !== 1) throw new TypeError("outcome word must be one shared int64");
+  if (isInstance(source, OutcomeCell)) return source;
+  const word = isBigInt64Array(source) ? source : new BigInt64ArrayConstructor(source ?? new SharedArrayBufferConstructor(8));
+  if (!(isSharedArrayBuffer(typedArrayBuffer(word))) || typedArrayLength(word) !== 1) throw new TypeError("outcome word must be one shared int64");
   return word;
 }
 export function serializeOutcome(source: OutcomeWord): OutcomeTransfer {
-  if (source instanceof OutcomeCell) return { type: "outcome-cell", buffer: source.buffer, byteOffset: source.byteOffset, pid: source.pid, running: source.running, validity: source.validity };
-  if (!(source.buffer instanceof SharedArrayBuffer) || source.length !== 1) throw new TypeError("outcome word must be one shared int64");
-  return { type: "outcome-word", buffer: source.buffer, byteOffset: source.byteOffset };
+  if (isInstance(source, OutcomeCell)) return { type: "outcome-cell", buffer: source.buffer, byteOffset: source.byteOffset, pid: source.pid, running: source.running, validity: source.validity };
+  if (!(isSharedArrayBuffer(typedArrayBuffer(source))) || typedArrayLength(source) !== 1) throw new TypeError("outcome word must be one shared int64");
+  return { type: "outcome-word", buffer: typedArrayBuffer(source) as SharedArrayBuffer, byteOffset: typedArrayByteOffset(source) };
 }
 export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
-  if (source instanceof SharedArrayBuffer) return outcomeWord(source);
-  if (source.type === "outcome-word") return outcomeWord(new BigInt64Array(source.buffer, source.byteOffset, 1));
+  if (isSharedArrayBuffer(source)) return outcomeWord(source);
+  if (source.type === "outcome-word") return outcomeWord(new BigInt64ArrayConstructor(source.buffer, source.byteOffset, 1));
   if (source.type === "outcome-cell") {
     if (source.running !== (BigInt(source.pid) << 3n)) throw new TypeError("invalid outcome running sentinel");
-    return new OutcomeCell(new BigInt64Array(source.buffer, source.byteOffset, 1), source.pid, source.validity);
+    return new OutcomeCell(new BigInt64ArrayConstructor(source.buffer, source.byteOffset, 1), source.pid, source.validity);
   }
   throw new TypeError("invalid outcome transfer");
 }
 export function processOutcome(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
   const { kind, code } = result;
-  if (kind === "start-failed") return Object.freeze({ kind, code, error: startFailureName(code), status: null });
-  return Object.freeze({ kind, code, status: kind === "signaled" ? 128 + code : code });
+  if (kind === "start-failed") return objectFreeze({ kind, code, error: startFailureName(code), status: null });
+  return objectFreeze({ kind, code, status: kind === "signaled" ? 128 + code : code });
 }
 function decode(encoded: bigint): ProcessExit {
   const tag = encoded & 3n;
   if (tag === 0n) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   return processOutcome({ kind: tag === 1n ? "exited" : tag === 2n ? "signaled" : "start-failed", code: Number(encoded >> 3n) });
 }
-function cells(word: OutcomeWord): BigInt64Array { return word instanceof OutcomeCell ? word.cells : word; }
-function running(word: OutcomeWord): bigint { return word instanceof OutcomeCell ? word.running : 0n; }
+function cells(word: OutcomeWord): BigInt64Array { return isInstance(word, OutcomeCell) ? word.cells : word; }
+function running(word: OutcomeWord): bigint { return isInstance(word, OutcomeCell) ? word.running : 0n; }
 function load(word: OutcomeWord): bigint {
-  if (word instanceof OutcomeCell) word.check();
-  const encoded = Atomics.load(cells(word), 0);
-  if (word instanceof OutcomeCell) word.check();
+  if (isInstance(word, OutcomeCell)) word.check();
+  const encoded = atomicsLoad(cells(word), 0);
+  if (isInstance(word, OutcomeCell)) word.check();
   // Neither an old pending nor an old started producer may adopt a recycled row.
   if ((encoded & 3n) === 0n && (encoded & ~STARTED) !== running(word)) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   return encoded;
@@ -96,8 +97,8 @@ export function markStarted(word: OutcomeWord): boolean {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return false;
     if (previous & STARTED) return true;
-    const observed = Atomics.compareExchange(cells(word), 0, previous, previous | STARTED);
-    if (word instanceof OutcomeCell) word.check();
+    const observed = atomicsCompareExchange(cells(word), 0, previous, previous | STARTED);
+    if (isInstance(word, OutcomeCell)) word.check();
     if (observed === previous) return true;
   }
 }
@@ -113,8 +114,8 @@ export function claimOutcome(word: OutcomeWord, result: Pick<ProcessExit, "kind"
     if ((previous & 3n) !== 0n) return decode(previous);
     if (result.kind === "start-failed" && (previous & STARTED)) throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
     const encoded = value | (previous & STARTED);
-    const observed = Atomics.compareExchange(cells(word), 0, previous, encoded);
-    if (word instanceof OutcomeCell) word.check();
+    const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
+    if (isInstance(word, OutcomeCell)) word.check();
     if (observed === previous) { onClaim?.(); return decode(encoded); }
   }
 }

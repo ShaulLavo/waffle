@@ -1,3 +1,4 @@
+import { objectFreeze } from "./intrinsics.ts";
 import { ExecutableFormatError } from "./start-failure.js";
 import { normalize } from "../core/path.js";
 
@@ -33,7 +34,7 @@ export class ExecutableRegistry {
   constructor(private readonly lookup?: ExecutableLookup) {}
   register(name: string, executable: Executable): void {
     if (!name || !executable.adapter) throw new TypeError("executable and adapter names are required");
-    this.entries.set(name, Object.freeze({ ...executable, interruptible: executable.interruptible ?? false }));
+    this.entries.set(name, objectFreeze({ ...executable, interruptible: executable.interruptible ?? false }));
   }
   unregister(name: string): boolean { return this.entries.delete(name); }
   has(name: string): boolean { return this.entries.has(name); }

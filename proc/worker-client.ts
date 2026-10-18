@@ -1,7 +1,8 @@
+import { arrayAppend, Int32ArrayConstructor, SharedArrayBufferConstructor, Uint32ArrayConstructor, atomicsLoad, atomicsStore, typedArrayBuffer, MapConstructor, SetConstructor, mapGet, mapSet, mapDelete, mapClear, mapSize, mapForEach, setHas, setAdd } from "./intrinsics.ts";
 import { spawnError, startFailure } from "./start-failure.js";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { controlLoad, controlStore } from "./control.js";
-import { createDirectory, directoryState, directorySlots, directoryJob, directoryProcesses, findDirectoryJob, directoryControls, isCollectedProcess, reserveDirectoryProcess, confirmDirectoryProcess, collectDirectoryProcess, collectDirectoryJob, wakeDirectory } from "./directory.js";
+import { createDirectory, directoryState, directorySlots, directoryJob, findDirectoryJob, directoryControls, isCollectedProcess, reserveDirectoryProcess, confirmDirectoryProcess, collectDirectoryProcess, collectDirectoryJob, wakeDirectory } from "./directory.js";
 import { DescriptorTable, MAX_DESCRIPTOR, OpenDescription, type Descriptor, type Resource, type Stream } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "./identity.js";
 import { claimOutcome, readOutcome, markStarted, startStatus } from "./outcome.js";
@@ -52,7 +53,7 @@ function reserveRecord(transport: WorkerProcessTransport, pid: number, parentPid
   return { ...reserveDirectoryProcess(transport, pid, parentPid, job, jobOwner, jobSlot, foreground), identity: transport.identity, bindings: [], resources: [] };
 }
 export function workerProcessDirectoryId(transport: WorkerProcessTransport): string {
-  const header = new Uint32Array(transport.directory, 0, 8);
+  const header = new Uint32ArrayConstructor(transport.directory, 0, 8);
   return `${header[2]}:${header[3]}`;
 }
 export function createWorkerProcessTransport(options: { pid?: number; job?: number; identity?: SharedArrayBuffer; capacity?: number; foreground?: boolean } = {}): WorkerProcessTransport {
@@ -119,45 +120,45 @@ export class WorkerProcessClient {
     this.admit();
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid querying process");
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0")) throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if ((this.accesses?.size ?? 0) >= MAX_ACCESS_REQUESTS || this.nextAccess > 0x7fffffff) return -ProcessErrno.AGAIN;
-    const id = this.nextAccess++, cells = new Int32Array(new SharedArrayBuffer(8));
-    (this.accesses ??= new Map()).set(id, cells);
+    if ((this.accesses ? mapSize(this.accesses) : 0) >= MAX_ACCESS_REQUESTS || this.nextAccess > 0x7fffffff) return -ProcessErrno.AGAIN;
+    const id = this.nextAccess++, cells = new Int32ArrayConstructor(new SharedArrayBufferConstructor(8));
+    mapSet(this.accesses ??= new MapConstructor(), id, cells);
     try {
       this.options.postMessage({ type: "runtime-proc", operation: "access", transport: this.options.transport,
-        request: { id, completion: cells.buffer as SharedArrayBuffer }, path, cwd });
-    } catch (error) { Atomics.store(cells, 0, 2); this.accesses.delete(id); throw error; }
+        request: { id, completion: typedArrayBuffer(cells) as SharedArrayBuffer }, path, cwd });
+    } catch (error) { atomicsStore(cells, 0, 2); mapDelete(this.accesses, id); throw error; }
     return id;
   }
   private access(pid: number, id: number): Int32Array {
     this.admit();
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid querying process");
-    const cells = this.accesses?.get(id);
-    if (!cells || Atomics.load(cells, 0) === 2) {
-      this.accesses?.delete(id);
+    const cells = this.accesses ? mapGet(this.accesses, id) : undefined;
+    if (!cells || atomicsLoad(cells, 0) === 2) {
+      this.accesses && mapDelete(this.accesses, id);
       throw new ProcessError(ProcessErrno.BADF, "unknown executable query");
     }
     return cells;
   }
-  accessReady(pid: number, id: number): boolean { return Atomics.load(this.access(pid, id), 0) === 1; }
+  accessReady(pid: number, id: number): boolean { return atomicsLoad(this.access(pid, id), 0) === 1; }
   accessTake(pid: number, id: number): number {
     const cells = this.access(pid, id);
-    if (Atomics.load(cells, 0) === 0) return -ProcessErrno.AGAIN;
-    Atomics.store(cells, 0, 2);
-    this.accesses!.delete(id);
-    return Atomics.load(cells, 1);
+    if (atomicsLoad(cells, 0) === 0) return -ProcessErrno.AGAIN;
+    atomicsStore(cells, 0, 2);
+    mapDelete(this.accesses!, id);
+    return atomicsLoad(cells, 1);
   }
   accessCancel(pid: number, id: number): number {
     const cells = this.access(pid, id);
-    Atomics.store(cells, 0, 2);
-    this.accesses!.delete(id);
+    atomicsStore(cells, 0, 2);
+    mapDelete(this.accesses!, id);
     this.options.postMessage({ type: "runtime-proc", operation: "access-cancel", transport: this.options.transport,
-      request: { id, completion: cells.buffer as SharedArrayBuffer } });
+      request: { id, completion: typedArrayBuffer(cells) as SharedArrayBuffer } });
     return 0;
   }
   private retireAccesses(): void {
-    if (!this.accesses?.size) return;
-    for (const cells of this.accesses.values()) Atomics.store(cells, 0, 2);
-    this.accesses.clear();
+    if (!this.accesses) return;
+    mapForEach(this.accesses, cells => { atomicsStore(cells, 0, 2); });
+    mapClear(this.accesses);
   }
   spawn(parentPid: number, request: SpawnRequest): number {
     try { return this.reserveSpawn(parentPid, request); }
@@ -166,20 +167,22 @@ export class WorkerProcessClient {
   private reserveSpawn(parentPid: number, request: SpawnRequest): number {
     this.admit();
     if (parentPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
-    const fds = new Set<number>();
-    const sources = request.fds.map(binding => {
-      if (!Number.isInteger(binding.child) || binding.child < 0 || binding.child > MAX_DESCRIPTOR || !Number.isInteger(binding.parent) || binding.parent < 0 || binding.parent > MAX_DESCRIPTOR || fds.has(binding.child)) throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
-      fds.add(binding.child);
+    const fds = new SetConstructor<number>();
+    const sources: Descriptor[] = [];
+    for (let index = 0; index < request.fds.length; index++) {
+      const binding = request.fds[index]!;
+      if (!Number.isInteger(binding.child) || binding.child < 0 || binding.child > MAX_DESCRIPTOR || !Number.isInteger(binding.parent) || binding.parent < 0 || binding.parent > MAX_DESCRIPTOR || setHas(fds, binding.child)) throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
+      setAdd(fds, binding.child);
       const source = this.options.descriptors.get(binding.parent);
       if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor");
-      return source;
-    });
+      arrayAppend(sources, source);
+    }
     if (!Number.isInteger(request.job) || request.job < -1) throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
     const job = request.job > 0 ? request.job : this.identities.job();
     const existingJob = findDirectoryJob(this.options.transport.directory, job);
     if (request.job > 0 && !existingJob) throw new ProcessError(this.identities.hasJob(job) ? ProcessErrno.CHILD : ProcessErrno.SRCH, "unknown or collected job");
     const pid = this.identities.pid();
-    const references = new Map<OpenDescription, number>();
+    const references = new MapConstructor<OpenDescription, number>();
     let child: WorkerProcessTransport | undefined;
     let transfer: WorkerSpawnTransfer | undefined;
     let codec = this.options.codec;
@@ -192,13 +195,13 @@ export class WorkerProcessClient {
       child.data = transfer?.data;
       for (let i = 0; i < sources.length; i++) {
         const source = sources[i]!;
-        let reference = references.get(source.description);
+        let reference = mapGet(references, source.description);
         if (reference === undefined) {
           reference = child.resources.length;
-          child.resources.push(codec.export(source, pid));
-          references.set(source.description, reference);
+          arrayAppend(child.resources, codec.export(source, pid));
+          mapSet(references, source.description, reference);
         }
-        child.bindings.push({ fd: request.fds[i]!.child, reference, rightsBase: source.rightsBase, rightsInheriting: source.rightsInheriting });
+        arrayAppend(child.bindings, { fd: request.fds[i]!.child, reference, rightsBase: source.rightsBase, rightsInheriting: source.rightsInheriting });
       }
       // The worker may immediately mutate the original request or close its source fds.
       const snapshot: SpawnRequest = { ...request, argv: request.argv.slice(), env: { ...request.env }, fds: request.fds.map(binding => ({ ...binding })) };
@@ -212,8 +215,9 @@ export class WorkerProcessClient {
           state = workerProcessState(child);
           claimOutcome(state.signals.outcome, startFailure(error));
         }
-        for (const token of child?.resources ?? []) {
-          try { codec.discard(token); } catch (cleanupError) { cleaned = false; this.report(cleanupError); }
+        const resources = child?.resources ?? [];
+        for (let index = 0; index < resources.length; index++) {
+          try { codec.discard(resources[index]); } catch (cleanupError) { cleaned = false; this.report(cleanupError); }
         }
         try { transfer?.cancel?.(); } catch (cleanupError) { cleaned = false; this.report(cleanupError); }
         if (child && state && cleaned) {
@@ -240,10 +244,17 @@ export class WorkerProcessClient {
     return pid;
   }
   private find(pid: number, retained = false) {
-    for (const state of directoryProcesses(this.options.transport.directory)) {
-      if (state.pid !== pid) continue;
-      try { if (retained || controlLoad(state.jobPending, 0) >= 0) return state; }
-      catch (error) { if (!isCollectedProcess(error)) throw error; }
+    const directory = this.options.transport.directory;
+    const slots = directorySlots(directory);
+    for (let index = 0; index < slots.length; index++) {
+      const slot = slots[index]!;
+      try {
+        const state = directoryState(this.options.transport, slot);
+        if (state.pid !== pid) continue;
+        if (retained || controlLoad(state.jobPending, 0) >= 0) return state;
+      } catch (error) {
+        if (!isCollectedProcess(error)) throw error;
+      }
     }
     throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
   }
@@ -319,25 +330,42 @@ export class WorkerProcessClient {
   }
   killJob(job: number, signal: number): void {
     if (!this.canSignalJob(this.pid, job)) throw new ProcessError(63, "job is not owned by the caller");
-    const targets = Array.from(directoryProcesses(this.options.transport.directory)).filter(state => state.job === job);
+    const directory = this.options.transport.directory;
+    const slots = directorySlots(directory);
+    const targets: ReturnType<typeof directoryState>[] = [];
+    // Do not hand private process records to Array.from, filter, or an iterator that a
+    // guest can replace after this module captured its own host intrinsics.
+    for (let index = 0; index < slots.length; index++) {
+      const slot = slots[index]!;
+      try {
+        const state = directoryState(this.options.transport, slot);
+        if (state.job === job) arrayAppend(targets, state);
+      } catch (error) {
+        if (!isCollectedProcess(error)) throw error;
+      }
+    }
     this.deliver(targets, checkedSignal(signal), true);
   }
   private deliver(targets: { slot: number; pid: number; parentPid: number; signals: SignalTransport }[], signal: number, collective = false): void {
     this.admit();
-    for (const target of targets) {
+    for (let index = 0; index < targets.length; index++) {
+      const target = targets[index]!;
       try { requestSignal(target.signals, signal); }
       catch (error) { if (!collective || !isCollectedProcess(error)) throw error; }
     }
     // Select every target before resource callbacks, then freeze all canonical cursors before
     // returning to the guest. A concurrently collected member cannot stop the remaining job.
-    for (const target of targets) {
+    for (let index = 0; index < targets.length; index++) {
+      const target = targets[index]!;
       try {
         if (readOutcome(target.signals.outcome)?.kind === "signaled") this.options.revokeProcess?.(target.pid, this.options.transport);
       } catch (error) { if (!collective || !isCollectedProcess(error)) throw error; }
     }
     // Every member and parent observes this one directory-wide sequence, not slot-local wakes.
     wakeWorkerProcess(this.options.transport);
-    this.options.postMessage({ type: "runtime-proc", operation: "signal", transport: this.options.transport, targets: targets.map(target => target.pid) });
+    const pids: number[] = [];
+    for (let index = 0; index < targets.length; index++) pids[index] = targets[index]!.pid;
+    this.options.postMessage({ type: "runtime-proc", operation: "signal", transport: this.options.transport, targets: pids });
   }
   defaultSignal(pid: number, signal: number): void {
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid default signal process");
@@ -366,12 +394,13 @@ export class WorkerProcessClient {
 
 /** Validate every child binding before importing or replacing a descriptor. */
 function validateWorkerBindings(transport: WorkerProcessTransport): void {
-  const targets = new Set<number>();
-  for (const binding of transport.bindings) {
-    if (!Number.isInteger(binding.fd) || binding.fd < 0 || binding.fd > MAX_DESCRIPTOR || targets.has(binding.fd)) {
+  const targets = new SetConstructor<number>();
+  for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+    if (!Number.isInteger(binding.fd) || binding.fd < 0 || binding.fd > MAX_DESCRIPTOR || setHas(targets, binding.fd)) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
     }
-    targets.add(binding.fd);
+    setAdd(targets, binding.fd);
     if (!Number.isInteger(binding.reference) || binding.reference < 0 || binding.reference >= transport.resources.length) {
       throw new TypeError("invalid transferred descriptor reference");
     }
@@ -381,9 +410,9 @@ function validateWorkerBindings(transport: WorkerProcessTransport): void {
 /** Group duplicate bindings by open description, retaining exactly one transferred lifetime. */
 export function installWorkerBindings(transport: WorkerProcessTransport, descriptors: DescriptorTable, codec: WorkerDescriptorCodec): void {
   validateWorkerBindings(transport);
-  const imported = new Map<number, { description: OpenDescription; resource: Resource }>();
+  const imported = new MapConstructor<number, { description: OpenDescription; resource: Resource }>();
   const staged = new DescriptorTable();
-  const previous = new Map<number, Descriptor | undefined>();
+  const previous = new MapConstructor<number, Descriptor | undefined>();
   const held: OpenDescription[] = [];
   const installed: number[] = [];
   let failed = false;
@@ -394,40 +423,44 @@ export function installWorkerBindings(transport: WorkerProcessTransport, descrip
   // Import every token before changing the descriptor table. A malformed later token must not
   // leave an earlier inherited descriptor live while the worker reports its typed startup error.
   try {
-    for (const binding of transport.bindings) {
-      let source = imported.get(binding.reference);
+    for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+      let source = mapGet(imported, binding.reference);
       if (!source) {
         const description = codec.import(transport.resources[binding.reference], workerProcessState(transport).pid);
         staged.add(description, { rightsBase: binding.rightsBase, rightsInheriting: binding.rightsInheriting });
         source = { description, resource: description.resource };
-        imported.set(binding.reference, source);
+        mapSet(imported, binding.reference, source);
       }
     }
 
     // Hold replaced descriptions until the transaction commits. This makes rollback safe even
     // when an inherited fd aliases an existing stdio or preopen descriptor.
-    for (const binding of transport.bindings) {
+    for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
       const entry = descriptors.get(binding.fd);
-      previous.set(binding.fd, entry);
-      if (entry) { entry.description.retain(); held.push(entry.description); }
+      mapSet(previous, binding.fd, entry);
+      if (entry) { entry.description.retain(); arrayAppend(held, entry.description); }
     }
-    for (const binding of transport.bindings) {
-      const source = imported.get(binding.reference)!;
+    for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+      const source = mapGet(imported, binding.reference)!;
       descriptors.inherit(binding.fd, { ...source, rightsBase: binding.rightsBase, rightsInheriting: binding.rightsInheriting });
       installed.push(binding.fd);
     }
   } catch (error) {
     failed = true;
     failure = error;
-    for (const fd of installed.reverse()) {
-      const entry = previous.get(fd);
+    for (let index = installed.length - 1; index >= 0; index--) {
+      const fd = installed[index]!;
+      const entry = mapGet(previous, fd);
       if (entry) cleanup(() => descriptors.restore(fd, entry));
       else cleanup(() => { descriptors.close(fd); });
     }
   }
 
   cleanup(() => staged.dispose());
-  for (const description of held) cleanup(() => description.drop());
+  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!.drop());
   // Preserve the exact import error for startup classification, including non-Error throws.
   // Teardown must still refuse a safe completion when any abandoned resource failed release.
   for (const error of cleanupErrors) descriptors.recordCleanupFailure(error);

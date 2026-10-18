@@ -1,3 +1,4 @@
+import { isInstance, isSharedArrayBuffer, isInt32Array, Int32ArrayConstructor, SharedArrayBufferConstructor, atomicsAdd, atomicsNotify, objectFreeze, typedArrayBuffer, typedArrayLength } from "./intrinsics.ts";
 import { spawnError, startFailure } from "./start-failure.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
 import { TaggedCells, type ControlCells, controlLoad } from "./control.js";
@@ -34,8 +35,8 @@ export interface RootProcessOptions extends SpawnReservation {
   foreground?: boolean;
 }
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
-  const word = source instanceof TaggedCells ? source : source instanceof Int32Array ? source : new Int32Array(source ?? new SharedArrayBuffer(4));
-  if (!(word.buffer instanceof SharedArrayBuffer) || word.length !== 1) throw new TypeError("signal word must be one shared int32");
+  const word = isInstance(source, TaggedCells) ? source : isInt32Array(source) ? source : new Int32ArrayConstructor(source ?? new SharedArrayBufferConstructor(4));
+  if (!(isSharedArrayBuffer(isInstance(word, TaggedCells) ? word.buffer : typedArrayBuffer(word))) || (isInstance(word, TaggedCells) ? word.length : typedArrayLength(word)) !== 1) throw new TypeError("signal word must be one shared int32");
   return word;
 }
 function validFd(fd: number): boolean { return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR; }
@@ -78,7 +79,7 @@ export class ProcessSupervisor {
   accessStart(pid: number, path: string, cwd: string, wake?: Int32Array): number {
     this.accessOwner(pid);
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0")) throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!(wake.buffer instanceof SharedArrayBuffer) || wake.length !== 1)) throw new TypeError("access wake must be one shared int32");
+    if (wake && (!(isSharedArrayBuffer(typedArrayBuffer(wake))) || typedArrayLength(wake) !== 1)) throw new TypeError("access wake must be one shared int32");
     let owner = this.accesses?.get(pid);
     if (!owner) {
       (this.accesses ??= new Map()).set(pid, owner = { next: 1, requests: new Map() });
@@ -103,7 +104,7 @@ export class ProcessSupervisor {
     const record = this.table.get(pid);
     if (!record || record.revoked || readOutcome(record.outcome)) { owner.requests.clear(); this.accesses?.delete(pid); return; }
     request.result = result;
-    if (request.wake) { Atomics.add(request.wake, 0, 1); Atomics.notify(request.wake, 0); }
+    if (request.wake) { atomicsAdd(request.wake, 0, 1); atomicsNotify(request.wake, 0); }
   }
   private access(pid: number, id: number): { owner: ProcessAccesses; request: AccessRequest } {
     this.accessOwner(pid);
@@ -193,11 +194,11 @@ export class ProcessSupervisor {
     return this.jobIsEmpty(job);
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!(wake.buffer instanceof SharedArrayBuffer) || wake.length !== 1) throw new TypeError("job wake must be one shared int32");
+    if (!(isSharedArrayBuffer(typedArrayBuffer(wake))) || typedArrayLength(wake) !== 1) throw new TypeError("job wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     let listeners = this.jobListeners.get(jobId);
     if (!listeners) this.jobListeners.set(jobId, listeners = new Set());
-    const listener = () => { Atomics.add(wake, 0, 1); Atomics.notify(wake, 0); };
+    const listener = () => { atomicsAdd(wake, 0, 1); atomicsNotify(wake, 0); };
     listeners.add(listener);
     return () => {
       listeners!.delete(listener);
@@ -212,12 +213,12 @@ export class ProcessSupervisor {
     // Explicit root ids may share an existing job, as with an externally reserved guest root.
     const job = options.job !== undefined && this.table.job(options.job)
       ? this.table.job(options.job)!
-      : this.table.createJob(pid, options.foreground ?? true, options.job, options.outcome instanceof OutcomeCell ? { ownerPid: pid, leaderPid: pid, outcome: options.outcome, foreground: options.foreground ?? true } : undefined);
+      : this.table.createJob(pid, options.foreground ?? true, options.job, isInstance(options.outcome, OutcomeCell) ? { ownerPid: pid, leaderPid: pid, outcome: options.outcome, foreground: options.foreground ?? true } : undefined);
     this.table.insert({
       pid, parentPid: 0, job: job.id, descriptors: options.descriptors ?? new DescriptorTable(),
       interrupt, requestedSignal, signalState, outcome, request: null, state: "running", result: null, jobSafe: false, signal: 0, revoked: false,
       revocations: new Set(), waiters: new Set(),
-    }, options.outcome instanceof OutcomeCell);
+    }, isInstance(options.outcome, OutcomeCell));
     return pid;
   }
   reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
@@ -349,11 +350,11 @@ export class ProcessSupervisor {
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
-    if (!(wake.buffer instanceof SharedArrayBuffer) || wake.length !== 1) throw new TypeError("startup wake must be one shared int32");
+    if (!(isSharedArrayBuffer(typedArrayBuffer(wake))) || typedArrayLength(wake) !== 1) throw new TypeError("startup wake must be one shared int32");
     this.child(parentPid, pid);
     let listeners = this.startListeners.get(pid);
     if (!listeners) this.startListeners.set(pid, listeners = new Set());
-    const listener = () => { Atomics.add(wake, 0, 1); Atomics.notify(wake, 0); };
+    const listener = () => { atomicsAdd(wake, 0, 1); atomicsNotify(wake, 0); };
     listeners.add(listener);
     return () => {
       listeners!.delete(listener);
@@ -611,7 +612,7 @@ export class ProcessSupervisor {
     try { quiescence = this.options.quiesce?.(pid); }
     catch (error) { fenceFailed = true; this.report(error); }
     const safe = () => {
-      const event = Object.freeze({ pid, parentPid: record.parentPid, job: record.job, result: winner });
+      const event = objectFreeze({ pid, parentPid: record.parentPid, job: record.job, result: winner });
       // Publish shared collectibility before host waits or public exit observers can
       // consume the result and synchronously reserve replacement capacity.
       for (const listener of Array.from(this.quiescentListeners)) this.safely(() => listener(event));

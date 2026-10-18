@@ -1,3 +1,4 @@
+import { isInstance, isSharedArrayBuffer, SharedArrayBufferConstructor } from "./intrinsics.ts";
 import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
 import { shareFileResource } from "../core/open-file.js";
 import { FilesystemClient } from "../fs/client.js";
@@ -17,7 +18,7 @@ export function isFilesystemDescriptorToken(token: unknown): token is Filesystem
 /** Controller imports need only the identity and a live controller sweep notifier; guests pass
  * their actual client. Both import the same reference, whose release is shared and idempotent. */
 export function createFilesystemDescriptorCodec(filesystem: FilesystemClient | FilesystemIdentity, target?: FilesystemIdentity, sweep?: () => void): WorkerDescriptorCodec {
-  const client = filesystem instanceof FilesystemClient ? filesystem : undefined;
+  const client = isInstance(filesystem, FilesystemClient) ? filesystem : undefined;
   const identity = client?.connection ?? filesystem as FilesystemIdentity;
   const discard = (token: unknown) => {
     if (!isFilesystemDescriptorToken(token)) throw new TypeError("not a filesystem descriptor token");
@@ -39,7 +40,7 @@ export function createFilesystemDescriptorCodec(filesystem: FilesystemClient | F
       const handle = token.reservation.handle;
       let resource: Resource;
       if (token.resource === "file") {
-        if (!(token.offset instanceof SharedArrayBuffer)) throw new TypeError("file offset is missing");
+        if (!(isSharedArrayBuffer(token.offset))) throw new TypeError("file offset is missing");
         resource = { kind: "file", handle, offset: 0, append: false };
         shareFileResource(resource, identity, token.offset);
       } else resource = { kind: "directory", handle };

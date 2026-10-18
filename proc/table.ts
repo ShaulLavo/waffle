@@ -1,3 +1,4 @@
+import { isInstance, sharedArrayBufferByteLength, typedArrayBuffer, typedArrayByteOffset } from "./intrinsics.ts";
 import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -48,6 +49,13 @@ interface MutableProcessJob extends Omit<ProcessJob, "members" | "leaderPid" | "
   members: Set<number>;
   leaderOutcome: OutcomeWord | null;
 }
+function sameOutcomeLocation(left: OutcomeWord, right: OutcomeWord): boolean {
+  const leftOffset = isInstance(left, OutcomeCell) ? left.byteOffset : typedArrayByteOffset(left);
+  const rightOffset = isInstance(right, OutcomeCell) ? right.byteOffset : typedArrayByteOffset(right);
+  const leftBuffer = isInstance(left, OutcomeCell) ? left.buffer : typedArrayBuffer(left) as SharedArrayBuffer;
+  const rightBuffer = isInstance(right, OutcomeCell) ? right.buffer : typedArrayBuffer(right) as SharedArrayBuffer;
+  return leftOffset === rightOffset && sharedArrayBufferByteLength(leftBuffer) === sharedArrayBufferByteLength(rightBuffer);
+}
 /** Host-owned records. Neither guest workers nor their blocked WASM own this table. */
 export class ProcessTable {
   readonly identities: ProcessIdentityAllocator;
@@ -63,7 +71,7 @@ export class ProcessTable {
   job(id: number): ProcessJob | undefined { return this.jobs.get(id); }
   /** Job ids are never reused, so callers can distinguish an already-reaped job from an unknown id. */
   wasJob(id: number): boolean { return id > 0 && id <= this.highestJob; }
-  jobClaimed(id: number): boolean { const outcome = this.jobs.get(id)?.leaderOutcome; return outcome instanceof OutcomeCell && !outcome.valid(); }
+  jobClaimed(id: number): boolean { const outcome = this.jobs.get(id)?.leaderOutcome; return isInstance(outcome, OutcomeCell) && !outcome.valid(); }
   values(): IterableIterator<ProcessRecord> { return this.records.values(); }
   jobValues(): IterableIterator<ProcessJob> { return this.jobs.values(); }
   require(pid: number): ProcessRecord {
@@ -72,8 +80,8 @@ export class ProcessTable {
     return record;
   }
   createJob(ownerPid: number, foreground: boolean, id = this.identities.job(), identity?: SharedJobIdentity): ProcessJob {
-    if (identity?.outcome instanceof OutcomeCell) identity.outcome.check();
-    const captured = identity?.outcome instanceof OutcomeCell;
+    if (isInstance(identity?.outcome, OutcomeCell)) identity.outcome.check();
+    const captured = isInstance(identity?.outcome, OutcomeCell);
     if (this.jobs.has(id) || !captured && id <= this.highestJob) throw new ProcessError(ProcessErrno.INVAL, `job ${id} was already reserved`);
     this.identities.observeJob(id);
     const job: MutableProcessJob = { id, ownerPid, controlParent: identity?.controlParent ?? ownerPid, foreground, leaderPid: identity?.leaderPid, leaderResult: null, pendingMembers: 0, members: new Set(), leaderOutcome: identity ? outcomeWord(identity.outcome) : null };
@@ -90,11 +98,11 @@ export class ProcessTable {
     // A root is created from its process outcome before the broker attaches its independent
     // job header. Bind that one captured source once; subsequent admissions must agree.
     const leader = job.leaderPid === undefined ? undefined : this.records.get(job.leaderPid);
-    const rootSource = leader?.parentPid === 0 && previous === leader.outcome && previous instanceof OutcomeCell && outcome instanceof OutcomeCell && previous.pid === outcome.pid && previous.valid() && outcome.valid();
+    const rootSource = leader?.parentPid === 0 && previous === leader.outcome && isInstance(previous, OutcomeCell) && isInstance(outcome, OutcomeCell) && previous.pid === outcome.pid && previous.valid() && outcome.valid();
     // Structured cloning creates different SAB wrappers; offsets still identify the cell.
     if (job.ownerPid !== identity.ownerPid || job.foreground !== identity.foreground ||
         (job.leaderPid !== undefined && job.leaderPid !== identity.leaderPid) ||
-        (previous && !rootSource && (previous.byteOffset !== outcome.byteOffset || previous.buffer.byteLength !== outcome.buffer.byteLength))) {
+        (previous && !rootSource && !sameOutcomeLocation(previous, outcome))) {
       throw new ProcessError(ProcessErrno.INVAL, `job ${id} identity changed`);
     }
     job.leaderPid = identity.leaderPid;
@@ -112,11 +120,11 @@ export class ProcessTable {
     if (this.jobs.get(id)?.members.size === 0) this.jobs.delete(id);
   }
   checkPid(pid: number, authority?: OutcomeWord | SharedArrayBuffer): void {
-    if (authority instanceof OutcomeCell) {
+    if (isInstance(authority, OutcomeCell)) {
       authority.check();
       if (authority.pid !== pid) throw new ProcessError(ProcessErrno.INVAL, "process outcome identity differs from pid");
     }
-    const captured = authority instanceof OutcomeCell;
+    const captured = isInstance(authority, OutcomeCell);
     if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || this.records.has(pid) || !captured && pid <= this.highestRetiredPid) {
       throw new ProcessError(ProcessErrno.INVAL, `pid ${pid} is invalid or was already reserved`);
     }

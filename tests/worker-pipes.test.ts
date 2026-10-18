@@ -2,15 +2,28 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { FilesystemClient, FilesystemService, MemoryBackend, connectFilesystemIdentity, createFilesystemConnection, createProcessFilesystemIdentity } from "../fs/index.js";
-import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
-import { PipeController, PipeEndpoint, PipeErrno, PipePublicationRegistry, attachPipeEndpoint, type PipeEndpointHandle, type PipePublicationRegistryHandle } from "../proc/pipes.js";
-import { directoryJobs } from "../proc/directory.js";
-import { ExecutableRegistry } from "../proc/registry.js";
-import { ProcessSupervisor } from "../proc/supervisor.js";
-import { WorkerProcessBroker } from "../proc/worker-broker.js";
-import { createWorkerProcessTransport, WorkerProcessClient, workerProcessSlots, workerProcessState, type WorkerProcessMessage, type WorkerProcessTransport } from "../proc/worker-client.js";
-import { WorkerPipeBroker, WorkerPipeHost, createWorkerPipeCodec, isWorkerPipeDescriptorToken } from "../proc/worker-pipes.js";
-import { ProcessError, type ProcessContext, type SpawnRequest } from "../proc/types.js";
+import type { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
+import type { PipeController, PipeEndpoint, PipeErrno, PipePublicationRegistry, attachPipeEndpoint, PipeEndpointHandle, PipePublicationRegistryHandle } from "../proc/pipes.js";
+import type { directoryJobs } from "../proc/directory.js";
+import type { ExecutableRegistry } from "../proc/registry.js";
+import type { ProcessSupervisor } from "../proc/supervisor.js";
+import type { WorkerProcessBroker } from "../proc/worker-broker.js";
+import type { createWorkerProcessTransport, WorkerProcessClient, workerProcessSlots, workerProcessState, WorkerProcessMessage, WorkerProcessTransport } from "../proc/worker-client.js";
+import type { WorkerPipeBroker, WorkerPipeHost, createWorkerPipeCodec, isWorkerPipeDescriptorToken } from "../proc/worker-pipes.js";
+import type { ProcessError, ProcessContext, SpawnRequest } from "../proc/types.js";
+import { isolatedProcess } from "./fixtures/isolated-process.js";
+
+const isolated = await isolatedProcess();
+const Atomics = isolated.atomics;
+const { createFilesystemDescriptorCodec } = isolated.load<typeof import("../proc/filesystem-codec.js")>("filesystem-codec");
+const { PipeController, PipeEndpoint, PipeErrno, PipePublicationRegistry, attachPipeEndpoint } = isolated.load<typeof import("../proc/pipes.js")>("pipes");
+const { directoryJobs } = isolated.load<typeof import("../proc/directory.js")>("directory");
+const { ExecutableRegistry } = isolated.load<typeof import("../proc/registry.js")>("registry");
+const { ProcessSupervisor } = isolated.load<typeof import("../proc/supervisor.js")>("supervisor");
+const { WorkerProcessBroker } = isolated.load<typeof import("../proc/worker-broker.js")>("worker-broker");
+const { createWorkerProcessTransport, WorkerProcessClient, workerProcessSlots, workerProcessState } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { WorkerPipeBroker, WorkerPipeHost, createWorkerPipeCodec, isWorkerPipeDescriptorToken } = isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes");
+const { ProcessError } = isolated.load<typeof import("../proc/types.js")>("types");
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const cleanups: (() => void)[] = [];
@@ -434,9 +447,15 @@ test("authorized worker kill freezes publication before parent-visible completio
   const { guest } = f.child(pid);
   const inherited = guest.options.descriptors.get(17)!.resource as PipeEndpoint;
   expect(inherited.tryWrite([encoder.encode("good")])).toBe(4);
-  const late = encoder.encode("late"), subarray = late.subarray.bind(late);
-  late.subarray = (start, end) => { f.root.kill(pid, 9); return subarray(start, end); };
-  expect(inherited.tryWrite([late])).toBe(-PipeErrno.BADF);
+  const late = encoder.encode("late"), subarray = isolated.hooks.typedArraySubarray;
+  let intercepted = false;
+  isolated.hooks.typedArraySubarray = (view, start, end) => {
+    if (view === late) { intercepted = true; f.root.kill(pid, 9); }
+    return subarray(view, start, end);
+  };
+  try { expect(inherited.tryWrite([late])).toBe(-PipeErrno.BADF); }
+  finally { isolated.hooks.typedArraySubarray = subarray; }
+  expect(intercepted).toBe(true);
   expect(f.root.wait(1, pid)).toBeNull();
   expect(output(reader)).toBe("good");
   expect(output(reader)).toBe("");

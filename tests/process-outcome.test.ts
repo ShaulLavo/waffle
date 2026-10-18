@@ -1,6 +1,12 @@
-import { controlLoad, controlStore, controlCas, controlExchange, controlAdd } from "../proc/control.js";
+import type { controlLoad, controlStore, controlCas, controlExchange, controlAdd } from "../proc/control.js";
 import { expect, test } from "bun:test";
-import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
+import type { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
+import { isolatedProcess } from "./fixtures/isolated-process.js";
+
+const isolated = await isolatedProcess();
+const Atomics = isolated.atomics;
+const { controlLoad, controlStore, controlCas, controlExchange, controlAdd } = isolated.load<typeof import("../proc/control.js")>("control");
+const { claimOutcome, outcomeWord, readOutcome } = isolated.load<typeof import("../proc/outcome.js")>("outcome");
 
 for (const code of [0, 23, 126, 127, 143, -1, -2147483648, 2147483647, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]) {
   test(`terminal exit ${code} round-trips without truncation and wins against later kill`, () => {
@@ -78,7 +84,7 @@ for (const signal of [2, 13, 15]) {
 // Entry shares the terminal CAS; observers of ordinary liveness never see a new outcome kind.
 for (const terminal of [{ kind: "exited", code: 127 }, { kind: "signaled", code: 9 }] as const) {
   test(`started-running remains live and ${terminal.kind} claims exactly once`, async () => {
-    const { markStarted, startStatus } = await import("../proc/outcome.js");
+    const { markStarted, startStatus } = isolated.load<typeof import("../proc/outcome.js")>("outcome");
     const word = outcomeWord();
     expect(startStatus(word)).toBe(-6);
     expect(markStarted(word)).toBe(true);
@@ -94,7 +100,7 @@ for (const terminal of [{ kind: "exited", code: 127 }, { kind: "signaled", code:
 }
 
 for (const first of ["entry", "terminal"] as const) test(`${first} wins a terminal-versus-entry CAS race consistently`, async () => {
-  const { markStarted, startStatus } = await import("../proc/outcome.js");
+  const { markStarted, startStatus } = isolated.load<typeof import("../proc/outcome.js")>("outcome");
   const word = outcomeWord(), original = Atomics.compareExchange;
   let raced = false, entered: boolean | undefined;
   Atomics.compareExchange = ((array: BigInt64Array, index: number, expected: bigint, replacement: bigint) => {
@@ -116,7 +122,7 @@ for (const first of ["entry", "terminal"] as const) test(`${first} wins a termin
 });
 
 test("startup failure prevents entry, while entry forbids a later startup-failure claim", async () => {
-  const { markStarted, startStatus } = await import("../proc/outcome.js");
+  const { markStarted, startStatus } = isolated.load<typeof import("../proc/outcome.js")>("outcome");
   const failed = outcomeWord();
   claimOutcome(failed, { kind: "start-failed", code: 2 });
   expect(markStarted(failed)).toBe(false);

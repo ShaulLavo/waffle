@@ -1,3 +1,4 @@
+import { objectFreeze } from "./intrinsics.ts";
 /** Opt-in process admission diagnostics. Reservations and launch requests are not proof that
  * a worker started; only `launched` records successful completion of the adapter launch.
  * `skipped` samples an outcome already selected when admission requests startup; cancellation
@@ -19,7 +20,7 @@ export function reportProcessAdmission(observer: ProcessAdmissionObserver | unde
   stage: ProcessAdmissionEvent["stage"], reason?: ProcessAdmissionEvent["reason"], directory?: string): void {
   if (!observer) return;
   try {
-    const pending = observer(Object.freeze({ pid: identity.pid, parentPid: identity.parentPid, job: identity.job, stage, ...(reason ? { reason } : {}), ...(directory !== undefined ? { directory } : {}) }));
+    const pending = observer(objectFreeze({ pid: identity.pid, parentPid: identity.parentPid, job: identity.job, stage, ...(reason ? { reason } : {}), ...(directory !== undefined ? { directory } : {}) }));
     if (pending) void Promise.resolve(pending).catch(() => {});
   }
   catch { /* Observability must not change process ownership or cleanup. */ }
