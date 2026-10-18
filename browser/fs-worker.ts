@@ -5,8 +5,25 @@ import {
   IndexedDBStorage,
   OpfsStorage,
 } from "../fs/index.js";
+import type { StorageBackend } from "../fs/storage.js";
+class VolatileStorage implements StorageBackend {
+  private data = new Map<string, Uint8Array>();
+  load() { return Promise.resolve(undefined); }
+  read(key: string) {
+    const value = this.data.get(key);
+    return Promise.resolve(value ? new Uint8Array(value) : new Uint8Array());
+  }
+  persist(batch: Parameters<StorageBackend["persist"]>[0]) {
+    for (const [key, value] of batch.data) this.data.set(key, new Uint8Array(value));
+    return Promise.resolve();
+  }
+  flush(_keys?: readonly string[]) { return Promise.resolve(); }
+  close() { return Promise.resolve(); }
+  resources() { return { volatileStorage: 1 }; }
+}
 installFilesystemWorker(self, async (options, onStartupStage, signal, onWaiting) => {
-  if (options.persistence === false) return new MemoryBackend();
+  if (options.persistence === false || options.storage === "memory")
+    return PersistentBackend.open(new VolatileStorage());
   let backend: PersistentBackend | undefined;
   let ownershipLost = false;
   if (options.storage === "opfs" && options.whenBusy === "takeover")
