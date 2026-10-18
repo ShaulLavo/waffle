@@ -638,7 +638,7 @@ async function runOwnership(run: SampleRun, page: Page): Promise<void> {
 }
 async function runSampleBody(run: SampleRun): Promise<void> {
   const { lifecycle } = run.state,
-    { sample } = run,
+    { sample, input } = run,
     { workload, browser } = sample;
   if (workload === "W1") await prepareW1(run);
   const storageBefore = await treeSize(run.profile);
