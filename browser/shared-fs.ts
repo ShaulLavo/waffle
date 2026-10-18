@@ -20,9 +20,10 @@ import {
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/index.js";
 
-export type SharedFilesystemStorage = "indexeddb" | "opfs";
+export type SharedFilesystemStorage = "memory" | "indexeddb" | "opfs";
 export type SharedFilesystemBusyOptions =
   | { storage?: "indexeddb"; whenBusy?: "takeover" | "wait" }
+  | { storage: "memory" }
   | { storage: "opfs"; whenBusy?: "wait" };
 
 export type SharedFilesystemStatus = "opening" | "waiting" | "ready" | "failed" | "disposed";
@@ -160,7 +161,7 @@ export class SharedFilesystem {
         persistence: options.persistence ?? true,
         name: options.name,
         storage: options.storage ?? "indexeddb",
-        whenBusy: options.whenBusy,
+        whenBusy: (options as { whenBusy?: "takeover" | "wait" }).whenBusy,
       };
       if (onStartupStage) message.observeStartup = true;
       reportRuntimeStartup(onStartupStage, "filesystem-connect-requested");

@@ -286,7 +286,7 @@ async function extract(options: Options): Promise<void> {
   );
 }
 type Role = "baseline" | "candidate";
-type Backend = "indexeddb" | "opfs";
+type Backend = "memory" | "indexeddb" | "opfs";
 interface CampaignState {
   options: Options;
   lifecycle: BrowserRunnerLifecycle;
@@ -672,7 +672,7 @@ async function runSample(
   role: Role,
 ): Promise<void> {
   const { options, builds, routes, lifecycle } = state,
-    vfs = backend === "opfs" ? "opfs-memory" : "indexeddb";
+    vfs = backend === "opfs" ? "opfs-memory" : backend;
   const build = builds.get(role)!;
   routes["/benchmark.js"] = build.benchmark;
   routes["/fs-worker.js"] = build.fs;
@@ -750,7 +750,7 @@ async function runBackend(
   backend: Backend,
 ): Promise<void> {
   const { options, lifecycle } = state,
-    vfs = backend === "opfs" ? "opfs-memory" : "indexeddb";
+    vfs = backend === "opfs" ? "opfs-memory" : backend;
   // The Firefox VDO workaround is needed only on the PC, not the fixed ext4 runner.
   const profileRoot =
     process.env.VFS_FIREFOX_PROFILE_ROOT && browser === "firefox"
@@ -765,7 +765,7 @@ async function runBackend(
 }
 async function runSelectedCells(state: CampaignState): Promise<void> {
   for (const browser of state.options.browsers)
-    for (const backend of ["indexeddb", "opfs"] as const) await runBackend(state, browser, backend);
+    for (const backend of ["memory", "indexeddb", "opfs"] as const) await runBackend(state, browser, backend);
 }
 async function assertPairedProtocol(root: string, source: string): Promise<void> {
   for (const name of [

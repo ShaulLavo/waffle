@@ -285,6 +285,7 @@ export class FilesystemService {
     data: Uint8Array,
   ): Promise<unknown> {
     const [a, b, c] = args;
+    if (operation === "resources") return this.resources();
     if (operation === "take") {
       const response = session.responses.get(a);
       if (!response) throw new FilesystemError(11);

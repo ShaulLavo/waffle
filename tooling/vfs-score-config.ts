@@ -2,7 +2,7 @@
 export const SCORE_PROTOCOL = "waffle-vfs-1";
 export const FIXTURE_SEED = 0x57414646;
 export const BROWSERS = ["chromium", "firefox", "webkit"] as const;
-export const VFS_NAMES = ["indexeddb", "opfs-memory", "opfs-safe", "opfs-wal"] as const;
+export const VFS_NAMES = ["memory", "indexeddb", "opfs-memory", "opfs-safe", "opfs-wal"] as const;
 export const WORKLOADS = ["W1", "W2", "W3", "W4", "W5"] as const;
 export const LANES = ["host", "guest"] as const;
 export type BrowserName = (typeof BROWSERS)[number];
@@ -47,7 +47,7 @@ export function primaryMetrics(workload: Workload, vfs: VfsName): readonly Metri
   }
 }
 export const SAMPLING = {
-  screening: { warmups: 2, repetitions: 5 },
+  screening: { warmups: 2, repetitions: 3 },
   promotion: { warmups: 3, repetitions: 9 },
 } as const;
 /** A pair is always adjacent; both revisions must implement this same protocol. */

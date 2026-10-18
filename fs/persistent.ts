@@ -1,6 +1,7 @@
 import type { FileHandle } from "../core/index.js";
 import { MemoryBackend } from "./backend.js";
 import { MemFS, adoptInodes, type Node, type DirNode, type FileNode } from "./memory.js";
+import { newVfsMetrics, resourceMetrics } from "./metrics.js";
 import type { PersistedIndex, PersistedNode, PersistenceBatch, StorageBackend } from "./storage.js";
 
 /** Memory is authoritative while running. Storage receives immutable, ordered checkpoints;
@@ -25,6 +26,7 @@ export class PersistentBackend extends MemoryBackend {
   private pendingCheckpoints = 0;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
+  private readonly metrics = newVfsMetrics();
   private nonce = crypto.randomUUID();
   private constructor(
     private storage: StorageBackend,
@@ -347,6 +349,8 @@ export class PersistentBackend extends MemoryBackend {
         changed.add(node);
       }
     });
+    this.metrics.checkpointCount++;
+    this.metrics.changedNodes += changed.size;
     const upserts: PersistedNode[] = Array.from(changed, (node) =>
       node.kind === "dir"
         ? {
@@ -366,6 +370,8 @@ export class PersistentBackend extends MemoryBackend {
     );
     this.dirty.clear();
     const removes = Array.from(this.removed);
+    this.metrics.payloadBytes += Array.from(data.values()).reduce((sum, bytes) => sum + bytes.byteLength, 0);
+    this.metrics.metadataBytes += JSON.stringify(upserts).length + JSON.stringify(removes).length;
     this.removed.clear();
     const key =
       selected?.kind === "file"
@@ -436,6 +442,9 @@ export class PersistentBackend extends MemoryBackend {
       this.revisions.clear();
     });
     return durable ? commit.then(() => this.storage.flush(flushKeys)) : commit;
+  }
+  resources(): Record<string, number> {
+    return { ...super.resources(), ...resourceMetrics(this.metrics), ...Object.fromEntries(Object.entries(this.storage.resources?.() ?? {}).map(([key, value]) => [`storage_${key}`, value])) };
   }
   dispose(): void {
     this.stopped = true;

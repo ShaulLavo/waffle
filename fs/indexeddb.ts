@@ -1,3 +1,4 @@
+import { newVfsMetrics, metricRequest } from "./metrics.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 import {
   decodeRecord,
@@ -276,6 +277,7 @@ export class IndexedDBStorage implements StorageBackend {
   private closing?: Promise<void>;
   private ownershipError?: Error;
   private transactions = new Set<IDBTransaction>();
+  private readonly metrics = newVfsMetrics();
 
   private constructor(
     private readonly db: IDBDatabase,
@@ -672,6 +674,7 @@ export class IndexedDBStorage implements StorageBackend {
     }
     // No await inside this transaction: all hashes and compaction preparation are complete.
     this.assertOwner();
+    this.metrics.transactions++;
     const tx = this.db.transaction(["metadata", "journal", "data"], "readwrite", {
       durability: "strict",
     });
@@ -700,8 +703,8 @@ export class IndexedDBStorage implements StorageBackend {
           for (const key of discarded) tx.objectStore("journal").delete(key);
           for (const slot of [0, 1] as const)
             if (old && !old.bases[slot]) tx.objectStore("metadata").delete(slot);
-          if (encodedJournal) tx.objectStore("journal").put(encodedJournal, batch.generation);
-          if (encodedSnapshot) tx.objectStore("metadata").put(encodedSnapshot, slot);
+          if (encodedJournal) { this.metrics.encodedJournalBytes += encodedJournal.json.length + encodedJournal.checksum.length; metricRequest(this.metrics, "journal.put", encodedJournal.json.length); tx.objectStore("journal").put(encodedJournal, batch.generation); }
+          if (encodedSnapshot) { this.metrics.encodedSnapshotBytes += encodedSnapshot.json.length + encodedSnapshot.checksum.length; metricRequest(this.metrics, "metadata.put", encodedSnapshot.json.length); tx.objectStore("metadata").put(encodedSnapshot, slot); }
           tx.objectStore("metadata").put(batch.generation, "active");
           if (compact) {
             for (const key of old?.journalKeys ?? [])
@@ -745,7 +748,7 @@ export class IndexedDBStorage implements StorageBackend {
                 throw new Error(`Missing filesystem payload: ${key}`);
               if (expected.has(key) && expected.get(key) !== bytes.length)
                 throw new Error(`Invalid filesystem payload size: ${key}`);
-              if (existing === undefined) data.put(bytes, key);
+              if (existing === undefined) { this.metrics.bytesPut += bytes.byteLength; metricRequest(this.metrics, "data.put", bytes.byteLength); data.put(bytes, key); }
               if (--remaining === 0) finish();
             } catch (error) {
               abort(error);

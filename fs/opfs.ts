@@ -1,3 +1,4 @@
+import { newVfsMetrics, metricRequest, resourceMetrics } from "./metrics.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 /*
  * The sync-access retry constants and retry loop are adapted from
@@ -119,6 +120,7 @@ export class OpfsStorage implements StorageBackend {
   private peakHandles = 0;
   private garbage = new Set<string>();
   private needsOrphanSweep = true;
+  private readonly metrics = newVfsMetrics();
 
   private constructor(
     private data: Directory,
@@ -237,6 +239,7 @@ export class OpfsStorage implements StorageBackend {
   }
   resources(): Record<string, number> {
     return {
+      ...resourceMetrics(this.metrics),
       opfsHandles: this.liveHandles,
       opfsPeakHandles: this.peakHandles,
       opfsCachedHandles: this.handles.size,
@@ -317,7 +320,10 @@ export class OpfsStorage implements StorageBackend {
           try {
             access.flush();
           } finally {
-            this.closeAccess(access);
+            const closeStart = performance.now();
+      this.closeAccess(access);
+      this.metrics.timeCloseMs += performance.now() - closeStart;
+      this.metrics.syncHandleCloses++;
           }
         }
       } catch (error) {
@@ -565,16 +571,25 @@ export class OpfsStorage implements StorageBackend {
     bytes: Uint8Array,
     durable: boolean,
   ): Promise<void> {
+    const createStart = performance.now();
     const access = await this.access(handle);
+    this.metrics.timeCreateMs += performance.now() - createStart;
+    this.metrics.syncHandleCreates++;
     try {
+      const truncateStart = performance.now();
       access.truncate(bytes.length);
+      this.metrics.timeTruncateMs += performance.now() - truncateStart;
+      this.metrics.syncTruncates++;
       for (let offset = 0; offset < bytes.length;) {
+        const writeStart = performance.now();
         const count = access.write(bytes.subarray(offset), { at: offset });
+        this.metrics.timeWriteMs += performance.now() - writeStart;
+        this.metrics.syncWrites++;
         if (!(count > 0))
           throw Object.assign(new Error("OPFS write made no progress"), { code: "ENOSPC" });
         offset += count;
       }
-      if (durable) access.flush();
+      if (durable) { const flushStart = performance.now(); access.flush(); this.metrics.timeFlushMs += performance.now() - flushStart; this.metrics.syncFlushes++; }
     } finally {
       this.closeAccess(access);
     }

@@ -30,7 +30,7 @@ export interface BrowserRequest {
     | "marker"
     | "probe"
     | "fence";
-  backend: "indexeddb" | "opfs";
+  backend: "memory" | "indexeddb" | "opfs";
   lane: Lane;
   workload: Workload;
   name: string;
@@ -176,8 +176,11 @@ function createFilesystem(input: BrowserRequest): SharedFilesystem {
     {
       workerURL: "/fs-worker.js",
       name: input.name,
-      storage: input.backend,
-      ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}),
+      ...(input.backend === "opfs"
+        ? { storage: "opfs" as const, ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}) }
+        : input.backend === "memory"
+          ? { storage: "memory" as const }
+          : { storage: "indexeddb" as const, ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}) }),
     },
     (stage, timestamp) => {
       startup[stage] = timestamp;
@@ -206,6 +209,7 @@ async function request(input: BrowserRequest): Promise<BrowserResult> {
     return empty();
   }
   if (input.action === "seed") {
+    if (input.backend === "memory") return empty();
     const storage =
       input.backend === "indexeddb"
         ? await IndexedDBStorage.open(input.name)
@@ -277,12 +281,14 @@ async function request(input: BrowserRequest): Promise<BrowserResult> {
       verify(await io.read("/ownership-marker"), 12345, 4096);
       return empty();
     }
+    const computeStart = performance.now();
     const result =
       input.action === "read"
         ? { ...empty(), metrics: await executeSequentialRead(measured) }
         : await executeWorkload(input.workload, measured, (operation, elapsedMs) =>
             globalThis.postMessage({ acknowledgement: { operation, elapsedMs } }),
           );
+    result.metrics.guestComputeAndFixtureMs = performance.now() - computeStart;
     result.metrics.readinessMs = readyAt - start;
     result.metrics.residentPayloadEndBytes = facade.client.shared.resources().usedBytes;
     result.observations = {
@@ -294,7 +300,13 @@ async function request(input: BrowserRequest): Promise<BrowserResult> {
       namespaceBarrier: "guest directory fsync plus explicit global host flush",
       dirtyLag: "not exposed by current backends; not measured",
     };
+    const barrierStart = performance.now();
     await facade.flush();
+    result.metrics.finalBarrierMs = performance.now() - barrierStart;
+    result.metrics.transportSubmits = facade.client.transportMetrics().submits ?? 0;
+    result.metrics.transportCompletions = facade.client.transportMetrics().completions ?? 0;
+    result.metrics.atomicsWaitMs = facade.client.transportMetrics().atomicsWaitMs ?? 0;
+    result.observations = { ...result.observations, counters: await facade.client.resources() };
     return result;
   } finally {
     guestIO?.dispose();

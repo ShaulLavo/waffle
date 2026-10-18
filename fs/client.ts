@@ -1,3 +1,4 @@
+import { newVfsMetrics, resourceMetrics } from "./metrics.js";
 import {
   Int32ArrayConstructor,
   Uint8ArrayConstructor,
@@ -222,6 +223,7 @@ export class FilesystemCompletion {
 export class FilesystemClient implements FileSystem {
   readonly completions = new MapConstructor<number, FilesystemCompletion>();
   private nextRequest = 1;
+  private readonly metrics = newVfsMetrics();
   private reads = new Map<number, { offset: number; bytes: Uint8Array; epoch: number }>();
   private stats = new Map<number, { stat: FileStat; epoch: number }>();
   private paths = new Map<string, { path: ResolvedPath | number; epoch: number }>();
@@ -379,6 +381,7 @@ export class FilesystemClient implements FileSystem {
       ? PAGE
       : 1024,
   ): FilesystemCompletion {
+    this.metrics.submits++;
     if (this.revoked()) throw new FilesystemError(11);
     const input = pack({ operation, args });
     const buffer = new SharedArrayBufferConstructor(
@@ -393,6 +396,10 @@ export class FilesystemClient implements FileSystem {
     this.connection.port.postMessage({ id: completion.id, buffer });
     return completion;
   }
+  resources(): Promise<Record<string, unknown>> {
+    return this.asyncCall("resources");
+  }
+  transportMetrics(): Record<string, number> { return resourceMetrics(this.metrics); }
   readiness(id: number): { kind: 3; id: number; ready: boolean } | undefined {
     const completion = mapGet(this.completions, id);
     return completion && { kind: 3, id, ready: completion.ready };
@@ -400,7 +407,11 @@ export class FilesystemClient implements FileSystem {
   call(operation: string, args: unknown[] = [], data?: Uint8Array): any {
     const completion = this.submit(operation, args, data);
     try {
-      return completion.wait();
+      const start = performance.now();
+      const value = completion.wait();
+      this.metrics.completions++;
+      this.metrics.atomicsWaitMs += performance.now() - start;
+      return value;
     } finally {
       completion.release();
     }
@@ -408,7 +419,9 @@ export class FilesystemClient implements FileSystem {
   async asyncCall(operation: string, args: unknown[] = [], data?: Uint8Array): Promise<any> {
     const completion = this.submit(operation, args, data);
     try {
-      return await completion.value();
+      const value = await completion.value();
+      this.metrics.completions++;
+      return value;
     } finally {
       completion.release();
     }
