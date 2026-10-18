@@ -33,6 +33,7 @@ export function newVfsMetrics(): VfsMetrics {
     syncHandleCreates: 0, syncHandleCloses: 0, syncWrites: 0, syncFlushes: 0, syncTruncates: 0,
     payloadSnapshotBytes: 0, metadataSnapshotBytes: 0, timeCreateMs: 0, timeWriteMs: 0,
     timeFlushMs: 0, timeTruncateMs: 0, timeCloseMs: 0, submits: 0, completions: 0, atomicsWaitMs: 0,
+    atomicsWaitFlushMs: 0, atomicsWaitOrdinaryMs: 0,
   };
 }
 export function metricRequest(metrics: VfsMetrics, type: string, bytes = 0): void {
