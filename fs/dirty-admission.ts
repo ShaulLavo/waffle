@@ -81,12 +81,12 @@ export class DirtyAdmission {
   checkInput(resident: number): void {
     if (!this.enabled) return;
     if (
-      resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! + this.inputBytes() >
+      resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! >
       this.values[MAX_BYTES]!
     )
       this.reject();
     if (
-      this.metadata() * 2 + this.values[COPY_METADATA]! + this.inputMetadata() >
+      this.metadata() * 2 + this.values[COPY_METADATA]! >
       this.values[MAX_METADATA]!
     )
       this.reject();
@@ -96,17 +96,11 @@ export class DirtyAdmission {
     if (this.values[DIRTY_BYTES]! + bytes > this.values[CAPTURE_BYTES]!) this.reject();
     if (this.metadata() + metadata > this.values[CAPTURE_METADATA]!) this.reject();
     if (
-      resident +
-        (this.values[DIRTY_BYTES]! + bytes) * 2 +
-        this.values[COPIES]! +
-        this.inputBytes() >
+      resident + (this.values[DIRTY_BYTES]! + bytes) * 2 + this.values[COPIES]! >
       this.values[MAX_BYTES]!
     )
       this.reject();
-    if (
-      (this.metadata() + metadata) * 2 + this.values[COPY_METADATA]! + this.inputMetadata() >
-      this.values[MAX_METADATA]!
-    )
+    if ((this.metadata() + metadata) * 2 + this.values[COPY_METADATA]! > this.values[MAX_METADATA]!)
       this.reject();
   }
   checkFile(resident: number, previous: number, size: number, first: boolean): void {
@@ -145,12 +139,12 @@ export class DirtyAdmission {
   reserveCopy(cost: CheckpointCost, resident: number): void {
     if (!this.enabled) return;
     if (
-      resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! + this.inputBytes() + cost.bytes >
+      resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! + cost.bytes >
       this.values[MAX_BYTES]!
     )
       this.reject();
     if (
-      this.metadata() + this.values[COPY_METADATA]! + this.inputMetadata() + cost.metadataBytes >
+      this.metadata() + this.values[COPY_METADATA]! + cost.metadataBytes >
       this.values[MAX_METADATA]!
     )
       this.reject();
@@ -160,10 +154,7 @@ export class DirtyAdmission {
   }
   growCopyMetadata(units: number): void {
     if (!this.enabled || !units) return;
-    if (
-      this.metadata() + this.values[COPY_METADATA]! + this.inputMetadata() + units >
-      this.values[MAX_METADATA]!
-    )
+    if (this.metadata() + this.values[COPY_METADATA]! + units > this.values[MAX_METADATA]!)
       this.reject();
     this.values[COPY_METADATA]! += units;
   }
@@ -232,9 +223,8 @@ export class DirtyAdmission {
       rejected: this.values[REJECTED]!,
       pendingInputBytes: this.inputBytes(),
       pendingInputMetadataUnits: this.inputMetadata(),
-      accountedBytes:
-        residentBytes + this.values[DIRTY_BYTES]! + this.values[COPIES]! + this.inputBytes(),
-      accountedMetadataUnits: this.metadata() + this.values[COPY_METADATA]! + this.inputMetadata(),
+      accountedBytes: residentBytes + this.values[DIRTY_BYTES]! + this.values[COPIES]!,
+      accountedMetadataUnits: this.metadata() + this.values[COPY_METADATA]!,
       limits: {
         maxBytes: this.values[MAX_BYTES]!,
         maxMetadataBytes: this.values[MAX_METADATA]!,

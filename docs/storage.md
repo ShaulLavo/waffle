@@ -81,8 +81,9 @@ acquisition and reopens the gate rather than returning a successful cut.
 
 Admission has 64 producer records per root, 512 MiB of reserved payload copies,
 and a 16 MiB transport-metadata reservation cap. Encoded mutation arguments are
-bounded to 8192 bytes and response capacity to 64 KiB. Reservations also count
-against enabled dirty-byte and metadata limits. String encoding and fallback
+bounded to 8192 bytes and response capacity to 64 KiB. Transport reservations
+have their own bound and do not change dirty-growth byte or metadata limits.
+Pending transport counters are reported separately. String encoding and fallback
 copies reserve before allocation. A single 128 MiB ASCII `writeFile` fits the
 default limits. Capacity exhaustion rejects without a queued write. Completed
 low-level `FilesystemCompletion` objects remain caller-owned until `release()`.
