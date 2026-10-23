@@ -559,7 +559,7 @@ export function recoverIndex(
         version: 1,
         generation: tree.generation,
         root: tree.root,
-        publication: tree.publication,
+        ...(tree.publication ? { publication: tree.publication } : {}),
         nodes: Array.from(nodes.values()),
       };
       validatePersistedIndex(index);
@@ -1092,7 +1092,7 @@ export class IndexedDBStorage implements StorageBackend {
       version: 1,
       generation: state.generation,
       root: state.root,
-      publication: state.publication,
+      ...(state.publication ? { publication: state.publication } : {}),
       nodes: Array.from(state.nodes.values()),
     };
   }
@@ -1409,7 +1409,7 @@ export class IndexedDBStorage implements StorageBackend {
         version: 1,
         generation: batch.generation,
         root: batch.root,
-        publication: batch.publication,
+        ...(batch.publication ? { publication: batch.publication } : {}),
         nodes: Array.from(nodes.values()),
       };
       validatePersistedIndex(snapshot);
