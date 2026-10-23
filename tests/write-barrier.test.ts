@@ -1,4 +1,5 @@
 import { retainedFile } from "./fixtures/write-barrier-r2-fixture";
+import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend";
@@ -481,6 +482,8 @@ class TestStorage implements StorageBackend {
   }
   index?: PersistedIndex;
   readonly payloads = new Map<string, Uint8Array>();
+  readRange = fixturePayloadHooks(this.payloads).readRange;
+  retainPayload = fixturePayloadHooks(this.payloads).retainPayload;
   flushGate?: {
     entered: ReturnType<typeof Promise.withResolvers<void>>;
     release: ReturnType<typeof Promise.withResolvers<void>>;
