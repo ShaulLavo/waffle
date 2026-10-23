@@ -80,16 +80,9 @@ export class DirtyAdmission {
   }
   checkInput(resident: number): void {
     if (!this.enabled) return;
-    if (
-      resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! >
-      this.values[MAX_BYTES]!
-    )
+    if (resident + this.values[DIRTY_BYTES]! + this.values[COPIES]! > this.values[MAX_BYTES]!)
       this.reject();
-    if (
-      this.metadata() * 2 + this.values[COPY_METADATA]! >
-      this.values[MAX_METADATA]!
-    )
-      this.reject();
+    if (this.metadata() * 2 + this.values[COPY_METADATA]! > this.values[MAX_METADATA]!) this.reject();
   }
   private check(resident: number, bytes: number, metadata: number): void {
     if (!this.enabled) return;
