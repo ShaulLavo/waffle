@@ -1,3 +1,4 @@
+import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent";
@@ -26,6 +27,8 @@ class ControlledStorage implements StorageBackend {
   }
   index?: PersistedIndex;
   readonly bytes = new Map<string, Uint8Array>();
+  readRange = fixturePayloadHooks(this.bytes).readRange;
+  retainPayload = fixturePayloadHooks(this.bytes).retainPayload;
   readonly batches: PersistenceBatch[] = [];
   readonly flushes: (readonly string[] | undefined)[] = [];
   gate?: {
@@ -301,7 +304,7 @@ const publication: PublicationConfiguration = {
 async function blockingWorker(context: Fixture) {
   const { backend, client, service, handle } = context;
   const { gate, checkpoint } = await held(context);
-  expect(backend.execute("write", [handle, 0], data(8, 67))).toBe(8);
+  expect(client.tryWrite(handle, [data(8, 67)], 0)).toBe(8);
   const pair = createFilesystemConnection(client.connection);
   const connection = pair.client;
   const descriptors = new DescriptorTable();
@@ -419,4 +422,115 @@ test("direct metadata pressure fallback returns service errno without throwing",
       client.call = call;
     }
   });
+});
+
+test("held checkpoint parks a namespace writer until capacity returns", async () => {
+  await fixture(async (context) => {
+    const { backend, client, track } = context;
+    await client.asyncCall("mkdirp", ["/d"]);
+    await backend.checkpoint(true);
+    const { gate, checkpoint } = await held(context);
+    expect(client.tryWrite(context.handle, [data(8, 67)], 0)).toBe(8);
+    const pending = track(client.asyncCall("writeFile", ["/d/new"], data(4, 70)));
+    await waiters(backend, 1);
+    gate.released.resolve();
+    await checkpoint;
+    await pending;
+    expect(await client.asyncCall("readFile", ["/d/new"])).toEqual(data(4, 70));
+  }, tiny);
+});
+
+test("clean detached descriptor reload preserves the captured length", async () => {
+  await fixture(
+    async ({ backend, client, handle }) => {
+      expect(client.tryWrite(handle, [data(8, 66)], 0)).toBe(8);
+      await client.asyncCall("remove", ["/file"]);
+      await backend.checkpoint(true);
+      await client.asyncCall("mkdirp", ["/many"]);
+      for (let index = 0; index < 1100; index++) {
+        await client.asyncCall("writeFile", [`/many/f${index}`], data(1));
+        if (index % 200 === 199) await backend.checkpoint(true);
+      }
+      await backend.checkpoint(true);
+      await client.asyncCall("writeFile", ["/many/trigger"], data(1));
+      expect(backend.shared.isResident(handle)).toBe(false);
+      expect(await client.asyncCall("read", [handle, 8, 0])).toEqual(data(8, 66));
+    },
+    { checkpointLimits: { maxBytes: 1024 * 1024, maxMetadataBytes: 8 * 1024 * 1024 } },
+  );
+});
+
+test("cold namespace is not pending checkpoint debt", async () => {
+  const storage = new ControlledStorage();
+  const seed = await PersistentBackend.open(storage, { intervalMs: 0, dirtyLimits: false });
+  try {
+    seed.execute("mkdirp", ["/d"], data(0));
+    for (let index = 0; index < 7000; index++) {
+      const args = [`/d/file-${index}`];
+      await seed.prepare("writeFile", args);
+      seed.execute("writeFile", args, data(1));
+      if (index % 500 === 499) await seed.flush();
+    }
+    await seed.close();
+  } finally {
+    seed.dispose();
+  }
+  const backend = await PersistentBackend.open(storage, { intervalMs: 0 });
+  const service = new FilesystemService(backend);
+  const pair = createFilesystemConnection();
+  service.connect(pair.server);
+  const client = new FilesystemClient(pair.client);
+  try {
+    const root = await client.asyncCall("preopen", ["/"]);
+    const directory = await client.asyncCall("resolve", [root, "d"]);
+    const file = await client.asyncCall("resolve", [directory.node, "file-1"]);
+    client.retain(file.node);
+    await client.asyncCall("read", [file.node, 1, 0]);
+    expect(client.tryWrite(file.node, [data(1, 66)], 0)).toBe(1);
+    await backend.flush();
+    expect(await client.asyncCall("readFile", ["/d/file-1"])).toEqual(data(1, 66));
+    await client.asyncCall("writeFile", ["/d/added"], data(1, 67));
+    await backend.flush();
+    expect(await client.asyncCall("readFile", ["/d/added"])).toEqual(data(1, 67));
+  } finally {
+    client.dispose();
+    service.dispose();
+    await backend.close();
+    backend.dispose();
+  }
+});
+
+test("directory metadata reserves the complete dirty child list before mutation", async () => {
+  const storage = new ControlledStorage();
+  const seed = await PersistentBackend.open(storage, { intervalMs: 0, dirtyLimits: false });
+  try {
+    seed.execute("mkdirp", ["/d"], data(0));
+    for (let index = 0; index < 30; index++) seed.execute("writeFile", [`/d/f${index}`], data(0));
+    await seed.close();
+  } finally {
+    seed.dispose();
+  }
+  const backend = await PersistentBackend.open(storage, {
+    intervalMs: 0,
+    checkpointLimits: { maxMetadataBytes: 4096 },
+  });
+  try {
+    const directory = backend.fs.lookup("/d")!;
+    const handle = backend.fs.handleForNode(directory);
+    await backend.prepare("stat", [handle]);
+    backend.execute("stat", [handle], data(0));
+    const before = backend.shared.stat(handle);
+    expect(before?.mode).toBe(0o700);
+    expect(() => backend.execute("setMode", [handle, 0o600], data(0))).toThrow("dirty capacity");
+    expect(backend.shared.stat(handle)).toEqual(before);
+    expect(() => backend.execute("setMtime", [handle, 1234], data(0))).toThrow("dirty capacity");
+    expect(backend.shared.stat(handle)).toEqual(before);
+    await backend.flush();
+    expect(storage.index!.nodes.find((node) => node.ino === directory.ino)!.mtime).toBe(
+      before!.mtime,
+    );
+  } finally {
+    await Promise.allSettled([backend.close()]);
+    backend.dispose();
+  }
 });

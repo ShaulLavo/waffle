@@ -1,3 +1,4 @@
+import type { ReadBacking } from "./workspace-read.js";
 import { DirtyCapacityError, type DirtyLimits } from "./dirty-admission.js";
 import { restoreIdentity, storeIdentity, type IdentityReservation } from "./file-identity.js";
 import {
@@ -22,6 +23,7 @@ import {
   type PersistedNode,
   type PersistenceBatch,
   type StorageBackend,
+  type ReaderMetadataBudget,
 } from "./storage.js";
 
 interface CheckpointRequest {
@@ -276,6 +278,27 @@ export class PersistentBackend extends MemoryBackend {
       if (revision !== undefined) this.revisions.set(handle, revision);
     }
   }
+  override selectReadBacking(
+    node: FileNode,
+    offset: number,
+    length: number,
+    full = false,
+    metadata?: ReaderMetadataBudget,
+  ): ReadBacking {
+    this.assertAdmitting();
+    const handle = this.fs.handleForNode(node);
+    if (!length || this.shared.isResident(handle) || node.size === undefined)
+      return super.selectReadBacking(node, offset, length, full);
+    const key = this.detachedKeys.get(node.ino) ?? this.committedKeys.get(node.ino);
+    if (
+      !key ||
+      (this.shared.hasFile(handle) && this.shared.revision(handle) !== this.revisions.get(handle))
+    )
+      throw new FilesystemError(6, "cold revision is not retained");
+    const size = this.readMetadata(node).size;
+    const retention = this.storage.retainPayload(key, size, metadata);
+    return { kind: "cold", key, size, storage: this.storage, retention };
+  }
   private evictClean(except?: FileHandle): void {
     // Registration is bounded independently of workspace size. Idle metadata and clean payload
     // slots may be reclaimed; held capabilities keep their identity and dirty bytes stay resident.
@@ -297,9 +320,9 @@ export class PersistentBackend extends MemoryBackend {
       )
         continue;
       node.identity = this.shared.identity(handle) ?? node.identity;
+      node.size = stat.size;
+      node.mtime = stat.mtime;
       if (this.shared.evict(handle, revision)) {
-        node.size = stat.size;
-        node.mtime = stat.mtime;
         this.revisions.delete(handle);
         this.registeredNodes.delete(handle);
       } else this.shared.unload(handle, revision);
@@ -371,6 +394,8 @@ export class PersistentBackend extends MemoryBackend {
   private namespaceGrowth(plan: NamespacePlan): number {
     let units = plan.created.length * 256;
     for (const edge of plan.edges) if (edge.after) units += 64 + edge.name.length * 2;
+    for (const parent of plan.parents)
+      if (!this.dirty.has(parent)) units += this.nodeMetadataBytes(parent);
     return units * 4;
   }
   protected override admitMutation(plan: LocalMutationPlan): void {
@@ -402,8 +427,11 @@ export class PersistentBackend extends MemoryBackend {
           ? action.size
           : Math.max(this.shared.info(action.handle)!.size, action.size),
       );
-    if (action.kind === "setMode" || action.kind === "setMtime")
+    if (action.kind === "setMode" || action.kind === "setMtime") {
+      const node = this.fs.nodeForHandle(action.handle);
+      if (node.kind === "dir" && !this.dirty.has(node)) units += this.nodeMetadataBytes(node) * 4;
       files.set(action.handle, this.shared.stat(action.handle)!.size);
+    }
     this.shared.prepareDirtyMutation(files, units);
   }
   override execute(
