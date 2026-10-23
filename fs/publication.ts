@@ -232,43 +232,64 @@ function validateLimits(limits: PublicationLimits): PublicationLimits {
     throw new RangeError("publication pool cannot reserve every session quota");
   if (limits.effectBytes > Math.floor(limits.logBytes / limits.logRecords))
     throw new RangeError("publication log record cannot hold the effect bound");
-  const allocation =
-    limits.operations *
-      (limits.inputBytes + limits.argumentBytes + limits.resultBytes + OP_WORDS * 4) +
-    limits.sessions * SESSION_WORDS * 4 +
-    limits.logRecords * LOG_WORDS * 4 +
-    limits.logBytes +
-    limits.pins * PIN_WORDS * 4 +
-    limits.pinBytes +
-    CONTROL_WORDS * 4;
-  if (!Number.isSafeInteger(allocation) || allocation > MAX_COUNTER)
-    throw new RangeError("publication arena is too large");
   return Object.freeze({ ...limits });
+}
+export interface PublicationBufferConstruction {
+  allocateShared(bytes: number, maximum?: number): SharedArrayBuffer;
+}
+export function publicationBufferPlan(limits: PublicationLimits, observe = false) {
+  limits = validateLimits(limits);
+  const sizes = {
+    ...(observe ? { pageReaders: 16_384 * 4, readerLifetimes: limits.sessions * 8 } : {}),
+    control: CONTROL_WORDS * 4,
+    sessions: limits.sessions * SESSION_WORDS * 4,
+    operations: limits.operations * OP_WORDS * 4,
+    inputs: limits.operations * (limits.argumentBytes + limits.inputBytes),
+    results: limits.operations * limits.resultBytes,
+    log: limits.logRecords * LOG_WORDS * 4,
+    logData: limits.logBytes,
+    pins: limits.pins * PIN_WORDS * 4,
+    pinData: limits.pinBytes,
+    versions: VERSION_SLOTS * VERSION_WORDS * 4,
+  };
+  const values = Object.values(sizes);
+  const bytes = values.reduce((total, size) => total + size, 0);
+  if (
+    values.some((size) => !Number.isSafeInteger(size) || size < 1) ||
+    !Number.isSafeInteger(bytes) ||
+    bytes > MAX_COUNTER
+  )
+    throw new RangeError("publication arena is too large");
+  return { limits, sizes, bytes, allocations: values.length };
 }
 export function createPublicationBuffers(
   limits: PublicationLimits,
   observe = false,
+  construction?: PublicationBufferConstruction,
 ): PublicationBuffers {
-  limits = validateLimits(limits);
+  const plan = publicationBufferPlan(limits, observe);
+  const allocate = (bytes: number) =>
+    construction ? construction.allocateShared(bytes) : new SharedArrayBuffer(bytes);
+  const sizes = plan.sizes;
   return {
     history: crypto.randomUUID(),
-    ...(observe
+    ...(sizes.pageReaders !== undefined && sizes.readerLifetimes !== undefined
       ? {
-          pageReaders: new SharedArrayBuffer(16_384 * 4),
-          readerLifetimes: new SharedArrayBuffer(limits.sessions * 8),
+          pageReaders: allocate(sizes.pageReaders),
+          readerLifetimes: allocate(sizes.readerLifetimes),
         }
       : {}),
-    limits,
-    control: new SharedArrayBuffer(CONTROL_WORDS * 4),
-    sessions: new SharedArrayBuffer(limits.sessions * SESSION_WORDS * 4),
-    operations: new SharedArrayBuffer(limits.operations * OP_WORDS * 4),
-    inputs: new SharedArrayBuffer(limits.operations * (limits.argumentBytes + limits.inputBytes)),
-    results: new SharedArrayBuffer(limits.operations * limits.resultBytes),
-    log: new SharedArrayBuffer(limits.logRecords * LOG_WORDS * 4),
-    logData: new SharedArrayBuffer(limits.logBytes),
-    pins: new SharedArrayBuffer(limits.pins * PIN_WORDS * 4),
-    pinData: new SharedArrayBuffer(limits.pinBytes),
-    versions: new SharedArrayBuffer(VERSION_SLOTS * VERSION_WORDS * 4),
+    limits: plan.limits,
+    control: allocate(sizes.control),
+    sessions: allocate(sizes.sessions),
+    operations: allocate(sizes.operations),
+    inputs: allocate(sizes.inputs),
+    results: allocate(sizes.results),
+    log: allocate(sizes.log),
+    logData: allocate(sizes.logData),
+    pins: allocate(sizes.pins),
+    pinData: allocate(sizes.pinData),
+    versions: allocate(sizes.versions),
   };
 }
 function same(left: Uint8Array, right: Uint8Array): boolean {

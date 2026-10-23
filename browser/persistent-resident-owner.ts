@@ -1,7 +1,7 @@
-import { FilesystemClient } from "../fs/client.js";
+import { ResidentConstruction } from "../fs/root-construction.js";
+import { MemoryBudget } from "../fs/memory-budget.js";
 import { PersistentBackend } from "../fs/persistent.js";
-import { FilesystemService } from "../fs/service.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
+import { filesystemOwnerPlan } from "../fs/protocol.js";
 import { FilesystemError } from "../core/filesystem.js";
 import type { StorageBackend } from "../fs/storage.js";
 import type { PublicationCut } from "../fs/publication.js";
@@ -158,28 +158,24 @@ class PersistentOwner implements PersistentResidentOwner {
   private readonly abort = new AbortController();
   private readonly opening: Promise<void>;
   private readonly openingDebts: Promise<void>[] = [];
-  private readonly connection: ReturnType<typeof createFilesystemConnection>;
-  private readonly root: FilesystemClient;
+  private construction: ResidentConstruction | undefined;
   private readonly workspace: string;
   private storage: StorageBackend | undefined;
   private backend: PersistentBackend | undefined;
-  private service: FilesystemService | undefined;
   private readonly interrupted = () => {
     void this.stop().catch(() => {});
   };
   constructor(
     private readonly request: PersistentOwnerRequest,
     private readonly signal: AbortSignal,
-    private readonly observer?: RuntimeStartupObserver,
+    private readonly observer: RuntimeStartupObserver | undefined,
+    private readonly memory: MemoryBudget,
   ) {
     const { origin, implementation, name } = request.selected;
     this.workspace = text(JSON.stringify([origin, implementation, name]));
-    // Validate the complete arena before acquiring guards or opening native storage.
-    this.connection = createFilesystemConnection(undefined, {
-      ...request.publication,
-      observe: true,
-    });
-    this.root = new FilesystemClient(this.connection.client);
+    if (!(memory instanceof MemoryBudget))
+      throw new TypeError("realm-local memory budget required");
+    filesystemOwnerPlan({ ...request.publication, observe: true });
     this.opening = Promise.resolve()
       .then(() => this.open())
       .catch((error: unknown) => {
@@ -211,12 +207,21 @@ class PersistentOwner implements PersistentResidentOwner {
     );
     this.guards = { kind: "exclusive", bootstrap, continuity };
     this.checkLive();
+    this.construction = new ResidentConstruction(
+      this.memory,
+      {
+        ...this.request.publication,
+        observe: true,
+      },
+      () => this.checkLive(),
+    );
     const backend = await openFilesystemBackend(
       {
         mode: "fast",
         whenBusy: "wait",
         name: this.request.selected.name,
         implementation: this.request.selected.implementation,
+        startupRoot: this.memory,
       },
       {
         onStartupStage: this.observer,
@@ -233,25 +238,24 @@ class PersistentOwner implements PersistentResidentOwner {
     if (!(backend instanceof PersistentBackend)) throw new FilesystemError(58);
     this.backend = backend;
     this.checkLive();
-    this.service = new FilesystemService(backend);
-    this.service.connect(this.connection.server);
-    const handle: number = await this.root.asyncCall("preopen", ["/"]);
+    const { root, service } = this.construction.attach(backend);
+    const handle: number = await root.asyncCall("preopen", ["/"]);
     this.checkLive();
     const descriptor = Object.freeze(
       residentDescriptor(
-        await this.root.asyncCall("publicationWorkspace", [
-          this.root.connection.publication!.observer,
+        await root.asyncCall("publicationWorkspace", [
+          root.connection.publication!.observer,
           handle,
           this.workspace,
         ]),
       ),
     );
     this.checkLive();
-    const authority = this.service.residentPublication;
+    const authority = service.residentPublication;
     if (!authority) throw new FilesystemError(58);
     const identity = Object.freeze({
       instance: authority.instance,
-      history: this.root.connection.publication!.buffers.history,
+      history: root.connection.publication!.buffers.history,
     });
     if (
       this.request.kind === "reopen-v1" &&
@@ -288,12 +292,10 @@ class PersistentOwner implements PersistentResidentOwner {
     await this.opening;
     await Promise.all(this.openingDebts);
     if (this.guards.kind === "server") await this.guards.server.drainForOwner();
-    await this.service?.drainForOwner();
+    await this.construction?.service?.drainForOwner();
     if (predecessor === "ready") await this.backend?.flush();
     this.backend?.dispose();
-    this.root.dispose();
-    this.service?.dispose();
-    this.connection.server.port.close();
+    this.construction?.dispose();
     await this.storage?.close();
     await this.releaseGuards();
     this.signal.removeEventListener("abort", this.interrupted);
@@ -310,7 +312,8 @@ class PersistentOwner implements PersistentResidentOwner {
 export function createPersistentResidentOwner(
   request: PersistentOwnerRequest,
   signal: AbortSignal,
-  onStartupStage?: RuntimeStartupObserver,
+  onStartupStage: RuntimeStartupObserver | undefined,
+  memory: MemoryBudget,
 ): PersistentResidentOwner {
-  return new PersistentOwner(snapshotRequest(request), signal, onStartupStage);
+  return new PersistentOwner(snapshotRequest(request), signal, onStartupStage, memory);
 }
