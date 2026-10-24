@@ -969,12 +969,14 @@ test("packed pages retain exact backings and one fixed forward directory without
   value.boundary.emptyPages = true;
   const stores: object[] = [];
   const heads: unknown[] = [];
+  const headViews: unknown[] = [];
   const cursor = value.search().search(filesQuery);
   value.boundary.snapshotReply = async () => {
     const store = storeOf(cursor);
     if (!store) return;
     stores.push(store);
     heads.push(Reflect.get(store, "head"));
+    headViews.push(Reflect.get(Reflect.get(store, "head"), "view"));
   };
   const { consumer } = await caughtUp(cursor);
   const store = storeOf(cursor);
@@ -984,6 +986,7 @@ test("packed pages retain exact backings and one fixed forward directory without
   expect(chunks).toHaveLength(3);
   expect(stores.every((item) => item === store)).toBe(true);
   expect(heads.every((item) => item === chunks[0])).toBe(true);
+  expect(headViews.every((item) => item === Reflect.get(chunks[0]!, "view"))).toBe(true);
   let backing = 0;
   for (const [index, chunk] of chunks.entries()) {
     const view: DataView = Reflect.get(chunk, "view");
@@ -1129,7 +1132,17 @@ test("packed rows preserve independent 128-bit identities, safe size, raw UTF16 
     for (const entry of page.entries)
       expected.push({ kind: "file", id: entry.id, version: entry.version, path: entry.path });
   };
-  const { consumer } = await caughtUp(cursor);
+  const sizeReads: number[] = [];
+  const getSize = DataView.prototype.getFloat64;
+  const decodedSize = spyOn(DataView.prototype, "getFloat64");
+  decodedSize.mockImplementation(function (this: DataView, ...args) {
+    const size = getSize.call(this, ...args);
+    sizeReads.push(size);
+    return size;
+  });
+  const { consumer } = await caughtUp(cursor).finally(() => decodedSize.mockRestore());
+  expect(sizeReads).toHaveLength(expected.length);
+  expect(sizeReads).toContain(Number.MAX_SAFE_INTEGER);
   expect(consumer.hits).toEqual(expected);
   expect(consumer.hits.map((hit) => hit.path).sort()).toEqual(paths.concat(["/alias"]).sort());
   const z = consumer.hits.find((hit) => hit.path === "/z");
