@@ -4,7 +4,6 @@ import {
   MemoryBudgetError,
   type MemoryAllocator,
   type MemoryBackingSpec,
-  type MemoryLease,
   type MemoryRecords,
 } from "../fs/memory-budget";
 import { parseFileIdentity } from "../fs/file-identity";
@@ -59,8 +58,17 @@ function granted(budget: MemoryBudget, plan: Parameters<MemoryBudget["tryOperati
   return admission.lease;
 }
 function usage(snapshot: Snapshot) {
-  const { changed: _changed, ...owned } = snapshot;
-  return owned;
+  return {
+    allocated: snapshot.allocated,
+    backingBytes: snapshot.backingBytes,
+    metadataUnits: snapshot.metadataUnits,
+    nativeAllowance: snapshot.nativeAllowance,
+    obligations: snapshot.obligations,
+    reserve: snapshot.reserve,
+    waiting: snapshot.waiting,
+    producerFree: snapshot.producerFree,
+    progressFree: snapshot.progressFree,
+  };
 }
 class Allocator implements MemoryAllocator {
   readonly specs: MemoryBackingSpec[] = [];
@@ -133,7 +141,7 @@ function expectCharged(budget: MemoryBudget, before: Snapshot, observe: boolean,
 
 const denials = ["bytes", "allocations", "references", "leases"] as const;
 test.each(denials)(
-  "publication impossible %s denial has no allocator or ledger effects",
+  "publication impossible %p denial has no allocator or ledger effects",
   (field) => {
     const plan = demand(false);
     const constrained = { ...records, [field]: field === "leases" ? 0 : plan.allocations - 1 };
@@ -150,7 +158,7 @@ test.each(denials)(
     }
   },
 );
-test.each(denials)("publication pressured %s denial preserves an existing reservation", (field) => {
+test.each(denials)("publication pressured %p denial preserves an existing reservation", (field) => {
   const plan = demand(false);
   const { budget, allocator } = rig({ room: plan.bytes });
   const held = granted(budget, {
@@ -169,7 +177,7 @@ test.each(denials)("publication pressured %s denial preserves an existing reserv
     budget.close();
   }
 });
-test.each(["serial", "closed"] as const)("publication %s authority allocates nothing", (code) => {
+test.each(["serial", "closed"] as const)("publication %p authority allocates nothing", (code) => {
   const { budget, allocator } = rig({ serialLimit: code === "serial" ? 20 : undefined });
   if (code === "closed") budget.close();
   try {
@@ -181,7 +189,7 @@ test.each(["serial", "closed"] as const)("publication %s authority allocates not
     budget.close();
   }
 });
-test.each([false, true])("publication fixed backing plan and precharge, observe=%s", (observe) => {
+test.each([false, true])("publication fixed backing plan and precharge, observe=%p", (observe) => {
   const { budget, allocator } = rig({ room: demand(observe).bytes });
   const admit = spyOn(budget, "tryOperation");
   try {
@@ -255,11 +263,11 @@ function expectRollback(observe: boolean, fault: Fault): void {
 }
 for (const observe of [false, true]) {
   test.each(Array.from({ length: demand(observe).allocations }, (_, index) => index + 1))(
-    `publication allocator rollback at %s, observe=${observe}`,
+    `publication allocator rollback at %p, observe=${observe}`,
     (at) => expectRollback(observe, { kind: "throw", at }),
   );
   test.each(["array", "short"] as const)(
-    `publication rejects invalid backing %s after earlier allocations, observe=${observe}`,
+    `publication rejects invalid backing %p after earlier allocations, observe=${observe}`,
     (shape) => expectRollback(observe, { kind: "shape", at: demand(observe).allocations, shape }),
   );
 }
@@ -278,34 +286,41 @@ test("publication UUID failure precedes allocation and reservation", () => {
     budget.close();
   }
 });
-test("publication registry failure at the last unpublished step removes the group", () => {
-  const { budget, allocator } = rig();
-  const drop = holdBaseline(budget);
-  const nativeSet = WeakMap.prototype.set;
-  let registry: unknown;
-  const registration = spyOn(WeakMap.prototype, "set").mockImplementation(function (
-    this: WeakMap<object, unknown>,
-    key: object,
-    value: unknown,
-  ) {
-    if (key !== budget) return nativeSet.call(this, key, value);
-    registry = value;
-    throw reason;
-  });
-  try {
-    const before = budget.snapshot();
-    expect(failure(() => construct(budget, true))).toBe(reason);
-    expect(allocator.specs).toHaveLength(12);
-    expect(registry).toBeInstanceOf(Set);
-    if (!(registry instanceof Set)) throw new Error("missing private registry");
-    expect(registry.size).toBe(0);
-    expect(usage(budget.snapshot())).toEqual(usage(before));
-  } finally {
-    registration.mockRestore();
-    drop();
-    budget.close();
-  }
-});
+test.each(["before", "after"])(
+  "publication registry failure %p final insertion removes the group",
+  (position) => {
+    const { budget, allocator } = rig();
+    const drop = holdBaseline(budget);
+    const nativeSet = WeakMap.prototype.set;
+    let registry: unknown;
+    let registryMap: WeakMap<object, unknown> | undefined;
+    const registration = spyOn(WeakMap.prototype, "set").mockImplementation(function (
+      this: WeakMap<object, unknown>,
+      key: object,
+      value: unknown,
+    ) {
+      if (key !== budget) return nativeSet.call(this, key, value);
+      registry = value;
+      registryMap = this;
+      if (position === "after") nativeSet.call(this, key, value);
+      throw reason;
+    });
+    try {
+      const before = budget.snapshot();
+      expect(failure(() => construct(budget, true))).toBe(reason);
+      expect(allocator.specs).toHaveLength(12);
+      expect(registry).toBeInstanceOf(Set);
+      if (!(registry instanceof Set)) throw new Error("missing private registry");
+      expect(registry.size).toBe(0);
+      expect(registryMap?.has(budget)).toBe(false);
+      expect(usage(budget.snapshot())).toEqual(usage(before));
+    } finally {
+      registration.mockRestore();
+      drop();
+      budget.close();
+    }
+  },
+);
 function exerciseAliases(buffers: PublicationBuffers): void {
   const writer = new PublicationDomain(buffers);
   const reader = new PublicationDomain(buffers);
@@ -337,7 +352,7 @@ function exerciseAliases(buffers: PublicationBuffers): void {
   writer.releaseStopped();
 }
 test.each([false, true])(
-  "publication aliases and stopped budgets retain backing, observe=%s",
+  "publication aliases and stopped budgets retain backing, observe=%p",
   (observe) => {
     const { budget, allocator } = rig();
     try {
@@ -401,7 +416,7 @@ test("publication existing registry insertion failure preserves published owners
   }
 });
 test.each([false, true])(
-  "publication unbudgeted and default-allocator layouts, observe=%s",
+  "publication unbudgeted and default-allocator layouts, observe=%p",
   (observe) => {
     const { budget } = rig();
     const unbudgeted = createPublicationBuffers(limits, observe);
