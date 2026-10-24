@@ -293,7 +293,7 @@ test.each(["before", "after"])(
     const drop = holdBaseline(budget);
     const nativeSet = WeakMap.prototype.set;
     let registry: unknown;
-    let registryMap: WeakMap<object, unknown> | undefined;
+    let hasRegistryEntry = () => false;
     const registration = spyOn(WeakMap.prototype, "set").mockImplementation(function (
       this: WeakMap<object, unknown>,
       key: object,
@@ -301,7 +301,7 @@ test.each(["before", "after"])(
     ) {
       if (key !== budget) return nativeSet.call(this, key, value);
       registry = value;
-      registryMap = this;
+      hasRegistryEntry = () => this.has(budget);
       if (position === "after") nativeSet.call(this, key, value);
       throw reason;
     });
@@ -312,7 +312,7 @@ test.each(["before", "after"])(
       expect(registry).toBeInstanceOf(Set);
       if (!(registry instanceof Set)) throw new Error("missing private registry");
       expect(registry.size).toBe(0);
-      expect(registryMap?.has(budget)).toBe(false);
+      expect(hasRegistryEntry()).toBe(false);
       expect(usage(budget.snapshot())).toEqual(usage(before));
     } finally {
       registration.mockRestore();
