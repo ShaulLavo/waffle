@@ -132,21 +132,24 @@ function expectCharged(budget: MemoryBudget, before: Snapshot, observe: boolean,
 }
 
 const denials = ["bytes", "allocations", "references", "leases"] as const;
-test.each(denials)("publication impossible %s denial has no allocator or ledger effects", (field) => {
-  const plan = demand(false);
-  const constrained = { ...records, [field]: field === "leases" ? 0 : plan.allocations - 1 };
-  const { budget, allocator } = rig(
-    field === "bytes" ? { room: plan.bytes - 1 } : { records: constrained },
-  );
-  try {
-    const before = budget.snapshot();
-    expect(failure(() => construct(budget, false))).toEqual(new MemoryBudgetError("capacity"));
-    expect(allocator.specs).toHaveLength(0);
-    expect(budget.snapshot()).toEqual(before);
-  } finally {
-    budget.close();
-  }
-});
+test.each(denials)(
+  "publication impossible %s denial has no allocator or ledger effects",
+  (field) => {
+    const plan = demand(false);
+    const constrained = { ...records, [field]: field === "leases" ? 0 : plan.allocations - 1 };
+    const { budget, allocator } = rig(
+      field === "bytes" ? { room: plan.bytes - 1 } : { records: constrained },
+    );
+    try {
+      const before = budget.snapshot();
+      expect(failure(() => construct(budget, false))).toEqual(new MemoryBudgetError("capacity"));
+      expect(allocator.specs).toHaveLength(0);
+      expect(budget.snapshot()).toEqual(before);
+    } finally {
+      budget.close();
+    }
+  },
+);
 test.each(denials)("publication pressured %s denial preserves an existing reservation", (field) => {
   const plan = demand(false);
   const { budget, allocator } = rig({ room: plan.bytes });
@@ -186,23 +189,48 @@ test.each([false, true])("publication fixed backing plan and precharge, observe=
     const buffers = construct(budget, observe);
     const plan = demand(observe);
     expect(plan.bytes).toBeLessThan(256 * 1024);
-    expect(admit).toHaveBeenCalledExactlyOnceWith(plan);
-    expect(allocator.specs).toEqual(sizes(observe).map((bytes) => ({ kind: "shared", bytes, maximum: bytes })));
+    expect(admit.mock.calls).toEqual([[plan]]);
+    expect(allocator.specs).toEqual(
+      sizes(observe).map((bytes) => ({ kind: "shared", bytes, maximum: bytes })),
+    );
     let charged = 0;
     for (const [index, state] of allocator.snapshots.entries()) {
       charged += sizes(observe)[index]!;
       expect(state.backingBytes).toBe(before.backingBytes + charged);
       expect(state.obligations).toBe(before.obligations + plan.bytes - charged);
-      expect(state.producerFree).toEqual({ allocations: 32 - plan.allocations, references: 32 - plan.references, leases: 7 });
+      expect(state.producerFree).toEqual({
+        allocations: 32 - plan.allocations,
+        references: 32 - plan.references,
+        leases: 7,
+      });
     }
     const backings = Object.values(buffers).filter((value) => value instanceof SharedArrayBuffer);
     expect(backings.map((buffer) => buffer.byteLength)).toEqual(sizes(observe));
     expect(new Set(backings).size).toBe(plan.allocations);
     expect(Object.keys(buffers).sort()).toEqual(
-      ["history", "limits", "control", "sessions", "operations", "inputs", "results", "log", "logData", "pins", "pinData", "versions"].concat(observe ? ["pageReaders", "readerLifetimes"] : []).sort(),
+      [
+        "history",
+        "limits",
+        "control",
+        "sessions",
+        "operations",
+        "inputs",
+        "results",
+        "log",
+        "logData",
+        "pins",
+        "pinData",
+        "versions",
+      ]
+        .concat(observe ? ["pageReaders", "readerLifetimes"] : [])
+        .sort(),
     );
     expect(allocator.grows).toBe(0);
     expectCharged(budget, before, observe);
+    const published = budget.snapshot();
+    expect(failure(() => construct(budget, observe))).toEqual(new MemoryBudgetError("capacity"));
+    expect(allocator.specs).toHaveLength(plan.allocations);
+    expect(budget.snapshot()).toEqual(published);
   } finally {
     admit.mockRestore();
     budget.close();
@@ -237,7 +265,9 @@ for (const observe of [false, true]) {
 }
 test("publication UUID failure precedes allocation and reservation", () => {
   const { budget, allocator } = rig();
-  const uuid = spyOn(crypto, "randomUUID").mockImplementation(() => { throw reason; });
+  const uuid = spyOn(crypto, "randomUUID").mockImplementation(() => {
+    throw reason;
+  });
   try {
     const before = budget.snapshot();
     expect(failure(() => construct(budget, true))).toBe(reason);
@@ -253,7 +283,11 @@ test("publication registry failure at the last unpublished step removes the grou
   const drop = holdBaseline(budget);
   const nativeSet = WeakMap.prototype.set;
   let registry: unknown;
-  const registration = spyOn(WeakMap.prototype, "set").mockImplementation(function (this: WeakMap<object, unknown>, key: object, value: unknown) {
+  const registration = spyOn(WeakMap.prototype, "set").mockImplementation(function (
+    this: WeakMap<object, unknown>,
+    key: object,
+    value: unknown,
+  ) {
     if (key !== budget) return nativeSet.call(this, key, value);
     registry = value;
     throw reason;
@@ -278,10 +312,19 @@ function exerciseAliases(buffers: PublicationBuffers): void {
   const session = writer.openSession();
   const start = reader.cut();
   const id = writer.next(session);
-  const admitted = writer.admit(session, id, { kind: "remove", path: "/tiny" }, new Uint8Array([7]));
+  const admitted = writer.admit(
+    session,
+    id,
+    { kind: "remove", path: "/tiny" },
+    new Uint8Array([7]),
+  );
   if (admitted.kind !== "admitted") throw new Error("expected new publication");
   const result = { kind: "boolean", value: true } as const;
-  const file = { ...parseFileIdentity({ id: "10000000000000001", version: "10000000000000001" }), birthHistory: buffers.history, ino: 1 };
+  const file = {
+    ...parseFileIdentity({ id: "10000000000000001", version: "10000000000000001" }),
+    birthHistory: buffers.history,
+    ino: 1,
+  };
   const changes = [{ kind: "metadata", file, mode: 420, mtime: 1 }] as const;
   const prepared = writer.prepare(admitted.admission, result, changes);
   const receipt = writer.commit(prepared);
@@ -293,25 +336,97 @@ function exerciseAliases(buffers: PublicationBuffers): void {
   expect(reader.stopped).toBe(true);
   writer.releaseStopped();
 }
-test.each([false, true])("publication aliases and stopped budgets retain backing, observe=%s", (observe) => {
+test.each([false, true])(
+  "publication aliases and stopped budgets retain backing, observe=%s",
+  (observe) => {
+    const { budget, allocator } = rig();
+    try {
+      const before = budget.snapshot();
+      const buffers = construct(budget, observe);
+      const alias = buffers.inputs;
+      exerciseAliases(buffers);
+      expectCharged(budget, before, observe);
+      construct(budget, observe);
+      expectCharged(budget, before, observe, 2);
+      budget.close();
+      expectCharged(budget, before, observe, 2);
+      expect(alias.byteLength).toBe(640);
+      const stopped = budget.snapshot();
+      const calls = allocator.specs.length;
+      expect(failure(() => construct(budget, observe))).toEqual(new MemoryBudgetError("closed"));
+      expect(allocator.specs).toHaveLength(calls);
+      expect(budget.snapshot()).toEqual(stopped);
+    } finally {
+      budget.close();
+    }
+  },
+);
+
+test("publication existing registry insertion failure preserves published owners", () => {
   const { budget, allocator } = rig();
+  const nativeSet = WeakMap.prototype.set;
+  let registry: unknown;
+  const capture = spyOn(WeakMap.prototype, "set").mockImplementation(function (
+    this: WeakMap<object, unknown>,
+    key: object,
+    value: unknown,
+  ) {
+    if (key === budget) registry = value;
+    return nativeSet.call(this, key, value);
+  });
+  try {
+    construct(budget, false);
+  } finally {
+    capture.mockRestore();
+  }
+  const nativeAdd = Set.prototype.add;
+  const insertion = spyOn(Set.prototype, "add").mockImplementation(function (
+    this: Set<unknown>,
+    value: unknown,
+  ) {
+    const result = nativeAdd.call(this, value);
+    if (this === registry) throw reason;
+    return result;
+  });
   try {
     const before = budget.snapshot();
-    const buffers = construct(budget, observe);
-    const alias = buffers.inputs;
-    exerciseAliases(buffers);
-    expectCharged(budget, before, observe);
-    construct(budget, observe);
-    expectCharged(budget, before, observe, 2);
-    budget.close();
-    expectCharged(budget, before, observe, 2);
-    expect(alias.byteLength).toBe(640);
-    const stopped = budget.snapshot();
-    const calls = allocator.specs.length;
-    expect(failure(() => construct(budget, observe))).toEqual(new MemoryBudgetError("closed"));
-    expect(allocator.specs).toHaveLength(calls);
-    expect(budget.snapshot()).toEqual(stopped);
+    expect(failure(() => construct(budget, false))).toBe(reason);
+    expect(allocator.specs).toHaveLength(20);
+    if (!(registry instanceof Set)) throw new Error("missing private registry");
+    expect(registry.size).toBe(1);
+    expect(usage(budget.snapshot())).toEqual(usage(before));
   } finally {
+    insertion.mockRestore();
     budget.close();
   }
 });
+test.each([false, true])(
+  "publication unbudgeted and default-allocator layouts, observe=%s",
+  (observe) => {
+    const { budget } = rig();
+    const unbudgeted = createPublicationBuffers(limits, observe);
+    const native = new MemoryBudget({
+      bytes: 512 * 1024,
+      producers: records,
+      progress: { bytes: 0, allocations: 0, references: 0, leases: 0 },
+      waiters: 0,
+      serialLimit: Number.MAX_SAFE_INTEGER,
+    });
+    try {
+      const before = native.snapshot();
+      const funded = construct(native, observe);
+      expect(Object.keys(funded)).toEqual(Object.keys(unbudgeted));
+      const lengths = (buffers: PublicationBuffers) =>
+        Object.values(buffers)
+          .filter((value) => value instanceof SharedArrayBuffer)
+          .map((buffer) => buffer.byteLength);
+      expect(lengths(funded)).toEqual(sizes(observe));
+      expect(lengths(unbudgeted)).toEqual(sizes(observe));
+      expectCharged(native, before, observe);
+      expect(budget.snapshot().obligations).toBe(0);
+    } finally {
+      native.close();
+      budget.close();
+    }
+  },
+);
