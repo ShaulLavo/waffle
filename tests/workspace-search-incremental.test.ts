@@ -331,6 +331,7 @@ test("W6 incremental cancellation retains real rebuild lease and admission until
   try {
     await entered.wait;
     expect(value.service.resources().readerLeases).toBe(1);
+    for (let turn = 0; turn < 8; turn++) await Promise.resolve();
     expect(delivered).toBe(false);
     controller.abort();
     let closed = false;
