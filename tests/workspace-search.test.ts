@@ -1,4 +1,4 @@
-import { expect, expectTypeOf, test } from "bun:test";
+import { expect, expectTypeOf, spyOn, test } from "bun:test";
 import {
   createFilesystemConnection,
   createWorkspaceVfs,
@@ -11,6 +11,7 @@ import {
   type NamespaceCut,
   type ReadOutcome,
   type ReadValue,
+  type SnapshotCursor,
   type SnapshotOptions,
   type SnapshotPage,
   type VersionLease,
@@ -42,6 +43,8 @@ function gate() {
   return { wait, release };
 }
 class Boundaries implements WorkspaceVfs {
+  pageSize?: number;
+  emptyPages = false;
   snapshotReply?: (page: SnapshotPage) => Promise<void>;
   snapshotCloseReply?: () => Promise<void>;
   changesReply?: (page: WorkspaceChangePage) => Promise<WorkspaceChangePage>;
@@ -65,7 +68,7 @@ class Boundaries implements WorkspaceVfs {
   }
   snapshot(options?: SnapshotOptions, signal?: AbortSignal) {
     this.snapshots++;
-    const cursor = this.source.snapshot(options, signal);
+    const cursor = repage(this.source.snapshot(options, signal), this.pageSize, this.emptyPages);
     let closing: Promise<void> | undefined;
     const close = async () => {
       await cursor.close();
@@ -117,7 +120,7 @@ class Boundaries implements WorkspaceVfs {
     await this.closeReply?.();
   }
 }
-async function fixture(tinyRing = false) {
+async function fixture(tinyRing = false, backend = new MemoryBackend()) {
   const configuration: Parameters<typeof createFilesystemConnection>[1] = tinyRing
     ? {
         observe: true,
@@ -130,7 +133,7 @@ async function fixture(tinyRing = false) {
       }
     : { workspace: true };
   const pair = createFilesystemConnection(undefined, configuration);
-  const service = new FilesystemService(new MemoryBackend());
+  const service = new FilesystemService(backend);
   service.connect(pair.server);
   const client = new FilesystemClient(pair.client);
   const workspace = createWorkspaceVfs(client);
@@ -890,3 +893,199 @@ test("already aborted admission does not read caller query getters", async () =>
   await cursor.close();
   expect(value.boundary.snapshots).toBe(0);
 });
+
+function repage(source: SnapshotCursor, size?: number, empty = false): SnapshotCursor {
+  let pending: Extract<SnapshotPage, { kind: "entries" }> | undefined;
+  let offset = 0;
+  return {
+    async next() {
+      if (!pending) {
+        const page = await source.next();
+        if (page.kind !== "entries" || !size) return page;
+        pending = page;
+        offset = 0;
+        if (empty) return { ...page, entries: [] };
+      }
+      const page = pending;
+      const entries = page.entries.slice(offset, offset + (size ?? page.entries.length));
+      offset += entries.length;
+      if (offset === page.entries.length) pending = undefined;
+      return { ...page, entries };
+    },
+    close() {
+      pending = undefined;
+      return source.close();
+    },
+  };
+}
+function storeOf(cursor: SearchCursor): object | undefined {
+  const state: unknown = Reflect.get(cursor, "state");
+  if (!state || typeof state !== "object") throw new Error("missing cursor state");
+  const names: unknown = Reflect.get(state, "names");
+  if (names === undefined) return;
+  if (!names || typeof names !== "object") throw new Error("missing packed store");
+  return names;
+}
+function chunksOf(store: object) {
+  expect(Object.keys(store).sort()).toEqual([
+    "bytesValue", "head", "lengthValue", "selectedChunk", "selectedOrdinal", "tail",
+  ]);
+  const chunks: object[] = [];
+  let chunk: unknown = Reflect.get(store, "head");
+  while (chunk !== undefined) {
+    if (!chunk || typeof chunk !== "object") throw new Error("invalid descriptor");
+    expect(Object.keys(chunk).sort()).toEqual(["count", "first", "next", "view"]);
+    expect(chunks).not.toContain(chunk);
+    const view: unknown = Reflect.get(chunk, "view");
+    expect(view).toBeInstanceOf(DataView);
+    if (!(view instanceof DataView)) throw new Error("missing payload view");
+    expect(view.byteOffset).toBe(0);
+    expect(view.byteLength).toBe(view.buffer.byteLength);
+    expect(view.buffer.resizable).toBe(false);
+    chunks.push(chunk);
+    chunk = Reflect.get(chunk, "next");
+  }
+  expect(Reflect.get(store, "tail")).toBe(chunks.at(-1));
+  expect(chunks).toContain(Reflect.get(store, "selectedChunk"));
+  return chunks;
+}
+
+const filesQuery: SearchQuery = { kind: "files", prefix: "/", text: "" };
+
+test("packed pages retain exact backings and one fixed forward directory without public rows", async () => {
+  await using value = await fixture();
+  for (const path of ["/first", "/second", "/third"]) await value.write(path);
+  value.boundary.pageSize = 1;
+  value.boundary.emptyPages = true;
+  const stores: object[] = [];
+  const heads: unknown[] = [];
+  const cursor = value.search().search(filesQuery);
+  value.boundary.snapshotReply = async () => {
+    const store = storeOf(cursor);
+    if (!store) return;
+    stores.push(store);
+    heads.push(Reflect.get(store, "head"));
+  };
+  const { consumer } = await caughtUp(cursor);
+  const store = storeOf(cursor);
+  expect(store).toBeDefined();
+  if (!store) throw new Error("missing nonempty store");
+  const chunks = chunksOf(store);
+  expect(chunks).toHaveLength(3);
+  expect(stores.every((item) => item === store)).toBe(true);
+  expect(heads.every((item) => item === chunks[0])).toBe(true);
+  let backing = 0;
+  for (const [index, chunk] of chunks.entries()) {
+    const view: DataView = Reflect.get(chunk, "view");
+    expect(Reflect.get(chunk, "first")).toBe(index);
+    expect(Reflect.get(chunk, "count")).toBe(1);
+    const units = consumer.hits[index]!.path.length;
+    expect(view.byteLength).toBe(8 * Math.ceil((48 + 2 * units) / 8));
+    backing += view.buffer.byteLength;
+  }
+  expect(Reflect.get(store, "bytesValue")).toBe(backing + 3 * 256 + 128);
+  expect(Reflect.get(store, "lengthValue")).toBe(3);
+  expect(value.boundary.pins).toBe(0);
+  await cursor.close();
+  expect(storeOf(cursor)).toBeUndefined();
+});
+
+test("empty real and filtered pages allocate no store under 2048 bytes", async () => {
+  await using value = await fixture();
+  await value.client.asyncCall("mkdir", ["/only-directory"]);
+  value.boundary.pageSize = 1;
+  value.boundary.emptyPages = true;
+  const cursor = value.search({ totalBytes: 2048, nameBytes: 0 }).search(filesQuery);
+  expect(storeOf(cursor)).toBeUndefined();
+  expect((await caughtUp(cursor)).consumer.hits).toEqual([]);
+  expect(storeOf(cursor)).toBeUndefined();
+  expect(value.boundary.pins).toBe(0);
+});
+
+test("compact multirow page fits its actual names charge where retained objects cannot", async () => {
+  await using value = await fixture();
+  for (const path of ["/one", "/two", "/tri", "/for"]) await value.write(path);
+  const cursor = value.search({ nameBytes: 608 }).search(filesQuery);
+  const { consumer } = await caughtUp(cursor);
+  expect(consumer.hits).toHaveLength(4);
+  expect(Reflect.get(storeOf(cursor)!, "bytesValue")).toBe(608);
+});
+
+test("single-row fragmentation pays every descriptor before allocating the next chunk", async () => {
+  await using value = await fixture();
+  await value.write("/one");
+  await value.write("/two");
+  value.boundary.pageSize = 1;
+  let old: object | undefined;
+  const cursor = value.search({ nameBytes: 704 }).search(filesQuery);
+  value.boundary.snapshotReply = async () => {
+    old ??= storeOf(cursor);
+  };
+  expect(await cursor.next()).toEqual({ kind: "pressure", resource: "index" });
+  expect(old).toBeDefined();
+  if (!old) throw new Error("first append missing");
+  expect(chunksOf(old)).toHaveLength(1);
+  expect(Reflect.get(old, "bytesValue")).toBe(440);
+  expect(Reflect.get(old, "lengthValue")).toBe(1);
+  expect(value.boundary.pins).toBe(0);
+});
+
+test("borrowed public page and detached append must fit simultaneously before allocation", async () => {
+  await using value = await fixture();
+  for (const path of ["/one", "/two", "/tri", "/for"]) await value.write(path);
+  const cursor = value.search({ totalBytes: 1400 }).search(filesQuery);
+  expect(await cursor.next()).toEqual({ kind: "pressure", resource: "index" });
+  expect(value.boundary.pins).toBe(0);
+});
+
+test("decode credit denial is index pressure even for a nonmatching path", async () => {
+  await using value = await fixture();
+  await value.write(`/${"x".repeat(99)}`);
+  const cursor = value.search({ totalBytes: 1800 }).search({ ...filesQuery, text: "missing" });
+  expect(await cursor.next()).toEqual({ kind: "pressure", resource: "index" });
+  expect(value.boundary.pins).toBe(0);
+});
+
+test("4096-unit path explicitly refuses tiny total credit without payload work", async () => {
+  await using value = await fixture();
+  const path = `/${"x".repeat(4095)}`;
+  await value.write(path);
+  expect(await value.search({ totalBytes: 2048 }).search(filesQuery).next()).toEqual({
+    kind: "pressure", resource: "index",
+  });
+  expect(value.boundary.pins).toBe(0);
+});
+
+for (const failure of [undefined, null, false, 0, ""]) {
+  test(`detached append failure ${String(failure)} cannot alter committed links or credits`, async () => {
+    await using value = await fixture();
+    await value.write("/one");
+    await value.write("/two");
+    value.boundary.pageSize = 1;
+    const cursor = value.search().search(filesQuery);
+    let old: object | undefined;
+    let before: PropertyDescriptorMap | undefined;
+    const write = DataView.prototype.setUint16;
+    const copy = spyOn(DataView.prototype, "setUint16");
+    copy.mockImplementation(function (this: DataView, ...args) {
+      if (old) throw failure;
+      return write.call(this, ...args);
+    });
+    value.boundary.snapshotReply = async () => {
+      old ??= storeOf(cursor);
+      if (old && !before) before = Object.getOwnPropertyDescriptors(old);
+    };
+    try {
+      expect(await cursor.next()).toEqual({ kind: "cleanup-failed", message: String(failure) });
+      expect(old).toBeDefined();
+      if (!old) throw new Error("no first chunk");
+      expect(Object.getOwnPropertyDescriptors(old)).toEqual(before);
+      expect(chunksOf(old)).toHaveLength(1);
+      expect(Reflect.get(old, "bytesValue")).toBe(440);
+      expect(Reflect.get(old, "lengthValue")).toBe(1);
+      expect(value.boundary.pins).toBe(0);
+    } finally {
+      copy.mockRestore();
+    }
+  });
+}
