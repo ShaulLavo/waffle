@@ -30,6 +30,7 @@ import {
   type SearchQuery,
   type WorkspaceSearch,
 } from "../fs";
+import { parseFileIdentity } from "../fs/file-identity";
 import { getVfsDescriptor } from "../fs/vfs";
 import { workspacePublication } from "../fs/workspace-protocol";
 
@@ -928,7 +929,12 @@ function storeOf(cursor: SearchCursor): object | undefined {
 }
 function chunksOf(store: object) {
   expect(Object.keys(store).sort()).toEqual([
-    "bytesValue", "head", "lengthValue", "selectedChunk", "selectedOrdinal", "tail",
+    "bytesValue",
+    "head",
+    "lengthValue",
+    "selectedChunk",
+    "selectedOrdinal",
+    "tail",
   ]);
   const chunks: object[] = [];
   let chunk: unknown = Reflect.get(store, "head");
@@ -941,12 +947,16 @@ function chunksOf(store: object) {
     if (!(view instanceof DataView)) throw new Error("missing payload view");
     expect(view.byteOffset).toBe(0);
     expect(view.byteLength).toBe(view.buffer.byteLength);
+    if (!(view.buffer instanceof ArrayBuffer)) throw new Error("unexpected shared payload");
     expect(view.buffer.resizable).toBe(false);
     chunks.push(chunk);
     chunk = Reflect.get(chunk, "next");
   }
   expect(Reflect.get(store, "tail")).toBe(chunks.at(-1));
   expect(chunks).toContain(Reflect.get(store, "selectedChunk"));
+  expect(Reflect.get(store, "selectedOrdinal")).toBe(
+    Reflect.get(Reflect.get(store, "selectedChunk"), "first"),
+  );
   return chunks;
 }
 
@@ -992,7 +1002,7 @@ test("packed pages retain exact backings and one fixed forward directory without
 
 test("empty real and filtered pages allocate no store under 2048 bytes", async () => {
   await using value = await fixture();
-  await value.client.asyncCall("mkdir", ["/only-directory"]);
+  await value.client.asyncCall("mkdirp", ["/only-directory"]);
   value.boundary.pageSize = 1;
   value.boundary.emptyPages = true;
   const cursor = value.search({ totalBytes: 2048, nameBytes: 0 }).search(filesQuery);
@@ -1051,7 +1061,8 @@ test("4096-unit path explicitly refuses tiny total credit without payload work",
   const path = `/${"x".repeat(4095)}`;
   await value.write(path);
   expect(await value.search({ totalBytes: 2048 }).search(filesQuery).next()).toEqual({
-    kind: "pressure", resource: "index",
+    kind: "pressure",
+    resource: "index",
   });
   expect(value.boundary.pins).toBe(0);
 });
@@ -1079,13 +1090,271 @@ for (const failure of [undefined, null, false, 0, ""]) {
       expect(await cursor.next()).toEqual({ kind: "cleanup-failed", message: String(failure) });
       expect(old).toBeDefined();
       if (!old) throw new Error("no first chunk");
+      if (!before) throw new Error("missing pre-append fields");
       expect(Object.getOwnPropertyDescriptors(old)).toEqual(before);
       expect(chunksOf(old)).toHaveLength(1);
       expect(Reflect.get(old, "bytesValue")).toBe(440);
       expect(Reflect.get(old, "lengthValue")).toBe(1);
       expect(value.boundary.pins).toBe(0);
+      await rejectsWith(cursor.close(), failure);
     } finally {
       copy.mockRestore();
     }
   });
 }
+
+test("packed rows preserve independent 128-bit identities, safe size, raw UTF16 and public hardlink order", async () => {
+  const backend = new MemoryBackend(undefined, {
+    workspace: crypto.randomUUID(),
+    era: 0xfedcba9876543210n,
+  });
+  const paths = ["/z", "/é", "/😀", "/lone\ud800", "/lone\udfff"];
+  for (const path of paths) backend.fs.writeFile(path, "TODO");
+  const node = backend.fs.lookup("/z");
+  if (!node || node.kind !== "file") throw new Error("missing real seed node");
+  node.identity = parseFileIdentity({
+    id: "fedcba9876543210ffeeddccbbaa9988",
+    version: "fffffffffffffffffffffffffffffffe",
+  });
+  node.size = Number.MAX_SAFE_INTEGER;
+  await using value = await fixture(false, backend);
+  const root = await value.client.asyncCall("preopen", ["/"]);
+  const from = await value.client.asyncCall("resolve", [root, "é"]);
+  const to = await value.client.asyncCall("resolve", [root, "alias"]);
+  expect(await value.client.asyncCall("link", [from, to])).toBe(0);
+  const cursor = value.search().search(filesQuery);
+  const expected: SearchHit[] = [];
+  value.boundary.snapshotReply = async (page) => {
+    if (page.kind !== "entries") return;
+    for (const entry of page.entries)
+      expected.push({ kind: "file", id: entry.id, version: entry.version, path: entry.path });
+  };
+  const { consumer } = await caughtUp(cursor);
+  expect(consumer.hits).toEqual(expected);
+  expect(consumer.hits.map((hit) => hit.path).sort()).toEqual(paths.concat(["/alias"]).sort());
+  const z = consumer.hits.find((hit) => hit.path === "/z");
+  expect(z).toMatchObject(node.identity);
+  const store = storeOf(cursor);
+  if (!store) throw new Error("missing store");
+  let found = false;
+  for (const chunk of chunksOf(store)) {
+    const view: DataView = Reflect.get(chunk, "view");
+    const count: number = Reflect.get(chunk, "count");
+    for (let row = 0; row < count; row++) {
+      found ||= view.getFloat64(48 * row + 32, true) === Number.MAX_SAFE_INTEGER;
+    }
+  }
+  expect(found).toBe(true);
+  expect(value.boundary.pins).toBe(0);
+});
+
+for (const held of ["pin", "read", "close"] as const) {
+  test(`decode credit and fixed store survive held ${held} until cancellation joins it`, async () => {
+    await using value = await fixture();
+    await value.write("/file");
+    const entered = gate(),
+      release = gate();
+    const hold = async () => {
+      entered.release();
+      await release.wait;
+    };
+    if (held === "pin") value.boundary.beforePin = hold;
+    if (held === "read") value.boundary.readReply = hold;
+    if (held === "close") value.boundary.closeReply = hold;
+    const search = value.search({ totalBytes: 2048 });
+    const cursor = search.search(query);
+    const pending = cursor.next();
+    try {
+      await entered.wait;
+      const store = storeOf(cursor);
+      if (!store) throw new Error("missing held packed store");
+      expect(chunksOf(store)).toHaveLength(1);
+      expect(Reflect.get(cursor, "decodedBytes")).toBe(306);
+      const close = cursor.close();
+      let settled = false;
+      void close.then(() => {
+        settled = true;
+      });
+      for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(Reflect.get(cursor, "decodedBytes")).toBe(306);
+      expect(await search.search(query).next()).toEqual({ kind: "pressure", resource: "query" });
+      release.release();
+      expect(await pending).toEqual({ kind: "cancelled" });
+      await close;
+      expect(Reflect.get(cursor, "decodedBytes")).toBe(0);
+      expect(value.boundary.closes).toBe(held === "pin" ? 0 : 1);
+      expect(value.service.resources().readerLeases ?? 0).toBe(0);
+    } finally {
+      release.release();
+      await pending;
+      await cursor.close();
+    }
+  });
+}
+
+function observeBackings(visit: (length: number) => void) {
+  const NativeBuffer = ArrayBuffer;
+  globalThis.ArrayBuffer = class extends NativeBuffer {
+    constructor(length = 0) {
+      visit(length);
+      super(length);
+    }
+  };
+  return () => {
+    globalThis.ArrayBuffer = NativeBuffer;
+  };
+}
+
+test("decode denial reads no UTF16 after allocating only the exact packed backing", async () => {
+  await using value = await fixture();
+  await value.write(`/${"x".repeat(99)}`);
+  const allocations: number[] = [];
+  const restore = observeBackings((length) => {
+    allocations.push(length);
+  });
+  const units = spyOn(DataView.prototype, "getUint16");
+  try {
+    const cursor = value.search({ totalBytes: 1800 }).search({ ...filesQuery, text: "missing" });
+    expect(await cursor.next()).toEqual({ kind: "pressure", resource: "index" });
+    expect(allocations).toEqual([248]);
+    expect(units).not.toHaveBeenCalled();
+    await cursor.close();
+  } finally {
+    units.mockRestore();
+    restore();
+  }
+});
+
+test("denied append allocates no backing before full borrowed-page peak credit", async () => {
+  await using value = await fixture();
+  for (const path of ["/one", "/two", "/tri", "/for"]) await value.write(path);
+  const allocations: number[] = [];
+  let deny = false;
+  const restore = observeBackings((length) => {
+    allocations.push(length);
+    if (deny) throw new Error("allocation before credit");
+  });
+  value.boundary.snapshotReply = async (page) => {
+    if (page.kind !== "entries" || !page.entries.length) return;
+    deny = true;
+  };
+  try {
+    expect(await value.search({ totalBytes: 1400 }).search(filesQuery).next()).toEqual({
+      kind: "pressure",
+      resource: "index",
+    });
+    expect(allocations).toEqual([]);
+  } finally {
+    restore();
+  }
+});
+
+test("throwing backing allocation leaves first chunk intact and preserves false", async () => {
+  await using value = await fixture();
+  await value.write("/one");
+  await value.write("/two");
+  value.boundary.pageSize = 1;
+  const cursor = value.search().search(filesQuery);
+  let store: object | undefined;
+  const restore = observeBackings(() => {
+    if (store) throw false;
+  });
+  value.boundary.snapshotReply = async () => {
+    store ??= storeOf(cursor);
+  };
+  try {
+    expect(await cursor.next()).toEqual({ kind: "cleanup-failed", message: "false" });
+    if (!store) throw new Error("missing first append");
+    expect(chunksOf(store)).toHaveLength(1);
+    expect(Reflect.get(store, "bytesValue")).toBe(440);
+    await rejectsWith(cursor.close(), false);
+  } finally {
+    restore();
+  }
+});
+
+test("maximum raw UTF16 path decodes without replacement and survives text lease matching", async () => {
+  await using value = await fixture();
+  const path = `/${"x".repeat(4093)}\ud800z`;
+  expect(path.length).toBe(4096);
+  await value.write(path);
+  const cursor = value.search().search(query);
+  const { consumer } = await caughtUp(cursor);
+  expect(consumer.hits).toHaveLength(1);
+  expect(consumer.hits[0]!.path).toBe(path);
+  expect(value.boundary.closes).toBe(1);
+});
+
+test("small packed full, narrow and missing queries use only the delegating public authority", async () => {
+  await using value = await fixture();
+  await value.write("/dir/file");
+  await value.write("/directory/file");
+  value.boundary.pageSize = 1;
+  value.boundary.emptyPages = true;
+  const search = value.search();
+  const cases: readonly [string, string[]][] = [
+    ["/", ["/dir/file", "/directory/file"]],
+    ["/dir", ["/dir/file"]],
+    ["/missing", []],
+  ];
+  for (const [prefix, paths] of cases) {
+    const cursor = search.search({ ...filesQuery, prefix, text: "file" });
+    expect((await caughtUp(cursor)).consumer.hits.map((hit) => hit.path).sort()).toEqual(paths);
+    await cursor.close();
+  }
+  expect(value.boundary.snapshots).toBe(3);
+  expect(value.boundary.changesCalls).toBeGreaterThanOrEqual(3);
+  expect(value.boundary.pins).toBe(0);
+});
+
+test("prospective result and output charges coexist with decode and range credit", async () => {
+  await using value = await fixture();
+  await value.write("/file");
+  const cursor = value.search({ totalBytes: 1590 }).search(query);
+  expect(await cursor.next()).toEqual({ kind: "pressure", resource: "results" });
+  expect(value.boundary.pins).toBe(1);
+  expect(value.boundary.closes).toBe(1);
+});
+
+test("completed same snapshot must join close before cut adoption or changes", async () => {
+  await using value = await fixture();
+  await value.write("/file");
+  const entered = gate(),
+    release = gate();
+  value.boundary.snapshotCloseReply = async () => {
+    entered.release();
+    await release.wait;
+  };
+  const cursor = value.search().search(query);
+  const pending = cursor.next();
+  try {
+    await entered.wait;
+    expect(Reflect.get(cursor, "state").kind).toBe("snapshot");
+    expect(value.boundary.changesCalls).toBe(0);
+    expect(value.boundary.pins).toBe(0);
+    await value.write("/file", "gone");
+    release.release();
+    const page = await pending;
+    expect(page).toMatchObject({ kind: "delta", add: [], retract: [{ kind: "all" }] });
+    expect((await caughtUp(cursor)).consumer.hits).toEqual([]);
+  } finally {
+    release.release();
+    await pending;
+    await cursor.close();
+  }
+});
+
+test("failed close conservatively retains decode credit and original false rejection", async () => {
+  await using value = await fixture();
+  await value.write("/file");
+  value.boundary.closeReply = async () => {
+    throw false;
+  };
+  const search = value.search({ totalBytes: 2048 });
+  const cursor = search.search(query);
+  expect(await cursor.next()).toEqual({ kind: "cleanup-failed", message: "false" });
+  expect(Reflect.get(cursor, "decodedBytes")).toBe(306);
+  await rejectsWith(cursor.close(), false);
+  expect(await search.search(query).next()).toEqual({ kind: "pressure", resource: "query" });
+});

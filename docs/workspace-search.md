@@ -117,13 +117,55 @@ argument can lower them, never raise them.
 | Requested byte range                |                                64 KiB |
 | Aggregate deterministic charge      |                                16 MiB |
 
-Names cost `192 + 2 * path.length`; hits cost `96 + 2 * path.length`.
-Each page reserves 256 bytes. The aggregate also includes query text, prefix,
-UTF-8 pattern, matcher table, the active job, and current read/output bytes.
-Emitted-result charges are conservative counters, not retained postings.
-Only one bounded matcher state and the bounded namespace metadata survive
-between turns. Output limits can stop inside a returned range. The next
-pull rereads only its unprocessed suffix at the exact expected version.
+Names use a private forward chain. Every nonempty public snapshot page contributes
+one exact ArrayBuffer and one DataView in a fixed four-field descriptor. Its `next`
+reference is the directory link. Append never copies an old directory or payload.
+One lazy six-field store holds head, tail, a descriptor/scalar selection cache,
+length, and charge. Empty stores are `undefined`; empty pages allocate no name node.
+The cache retains no decoded entry, path, or extra view.
+
+For a page with `n` files and `u` UTF-16 path units, payload capacity is
+`B = 8 * ceil((48*n + 2*u) / 8)`. Each 48-byte row stores separate lossless 128-bit
+ID and version, Float64 safe-integer size, and Uint32 path offset and unit count.
+Multi-byte fields and raw UTF-16 units use little endian. Lone surrogates, public
+row order, and hardlink multiplicity survive unchanged.
+
+A nonempty chunk costs `B + 256`. The 256 covers its descriptor, link, view,
+buffer metadata, and fixed packing scratch. The nonempty store adds 128, including
+its cache. There is no entry-limit arena or second growing directory. Fragmenting
+every file into its own page therefore costs more and can explicitly exhaust names.
+
+Before any new backing, view, descriptor, or first store allocation, append checks
+both the retained name limit and the aggregate copy peak. Borrowed page charge is
+`T = 256 + sum(192 + 2*path.length)`. With old retained names `N`, query charge `Q`,
+and proposed added storage `A`, the peak is `N + Q + A + T`. A synchronous detached
+copy finishes before linking. Failure leaves old links, cache, length, and charge
+unchanged. Detached references drop before work releases credit. The public page
+drops before the next pull. Search cannot retroactively limit the workspace's
+allocation of a page it has already received.
+
+Before decoding a selected row, search reserves `D = 256 + 10*path.length`.
+Identity tokens and branded conversions use fixed scratch before path decoding.
+The path decoder gives `Reflect.apply` a fixed-length array-like Proxy over the
+existing DataView. It reads little-endian units directly. No path-sized numeric
+array, typed-array copy, iterable spread builder, or second backing is constructed.
+The variable reservation covers the argument list at eight bytes per unit and the
+result string at two. Fixed scratch covers the Proxy target, references, scalars,
+selected objects, and identity conversions. These are deterministic allowances,
+not engine object-header measurements. End and decode pressure are distinct.
+
+During scan, pin, range read, output construction, and lease close, the aggregate
+includes `N + Q + R + D + L + O + J`. `R` counts emitted results conservatively,
+`L` is the planned or current range, `O` starts at 256 per page, and `J` is 128 for
+the one active job. Each hit adds `96 + 2*path.length` to both cumulative results
+and current output. Both prospective additions are checked before allocation.
+Decode credit remains held through all awaits and a held or rejected lease close.
+Failed cleanup keeps admission held. No replacement seed overlaps old active work.
+
+Output limits can stop inside a returned range. The next pull rereads only its
+unprocessed suffix at the exact expected version. Emitted-result charges are
+counters, not retained postings. Reference release does not promise synchronous
+engine garbage collection.
 
 Pressure invalidates the cursor rather than silently truncating results.
 The public namespace and reader limits can reject work earlier. These are

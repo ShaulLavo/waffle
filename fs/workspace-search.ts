@@ -1,3 +1,4 @@
+import { parseFileIdentity } from "./file-identity.js";
 import type { PersistedIndex } from "./storage.js";
 import type { VfsDescriptor } from "./vfs.js";
 import {
@@ -112,17 +113,168 @@ type Pattern = {
   readonly table: Uint32Array;
   readonly charge: number;
 };
-type Names = { entries: NamespaceEntry[]; bytes: number };
+type SearchEntry = Pick<NamespaceEntry, "id" | "version" | "path" | "size">;
+type IndexPressure = { readonly kind: "pressure"; readonly resource: "index" };
+type Selection =
+  | { readonly kind: "entry"; readonly entry: SearchEntry; readonly charge: number }
+  | { readonly kind: "end" }
+  | IndexPressure;
+type PackedChunk = {
+  readonly view: DataView;
+  readonly first: number;
+  readonly count: number;
+  next: PackedChunk | undefined;
+};
+const rowBytes = 48;
+const indexPressure: IndexPressure = { kind: "pressure", resource: "index" };
+function decodeCharge(units: number): number {
+  return 256 + 10 * units;
+}
+function writeIdentity(view: DataView, offset: number, value: bigint): void {
+  view.setBigUint64(offset, value & 0xffffffffffffffffn, true);
+  view.setBigUint64(offset + 8, value >> 64n, true);
+}
+function identityToken(view: DataView, offset: number): string {
+  return ((view.getBigUint64(offset + 8, true) << 64n) | view.getBigUint64(offset, true)).toString(
+    16,
+  );
+}
+type PathArguments = { readonly view: DataView; readonly offset: number; readonly length: number };
+const pathArguments: ProxyHandler<PathArguments> = {
+  get(source, key) {
+    if (key === "length") return source.length;
+    if (typeof key !== "string") return;
+    return source.view.getUint16(source.offset + 2 * Number(key), true);
+  },
+};
+function decodePath(view: DataView, offset: number, length: number): string {
+  // apply reads a fixed-length array-like directly, without an iterable's growing spread array.
+  return Reflect.apply(
+    String.fromCharCode,
+    undefined,
+    new Proxy({ view, offset, length }, pathArguments),
+  );
+}
+function decodeEntry(view: DataView, row: number, units: number): SearchEntry {
+  const identity = parseFileIdentity({
+    id: identityToken(view, row),
+    version: identityToken(view, row + 16),
+  });
+  const path = decodePath(view, view.getUint32(row + 40, true), units);
+  return {
+    id: identity.id,
+    version: identity.version,
+    size: view.getFloat64(row + 32, true),
+    path,
+  };
+}
+function packEntry(view: DataView, row: number, offset: number, entry: SearchEntry): number {
+  writeIdentity(view, row, entry.id);
+  writeIdentity(view, row + 16, entry.version);
+  view.setFloat64(row + 32, entry.size, true);
+  view.setUint32(row + 40, offset, true);
+  view.setUint32(row + 44, entry.path.length, true);
+  for (let index = 0; index < entry.path.length; index++) {
+    view.setUint16(offset, entry.path.charCodeAt(index), true);
+    offset += 2;
+  }
+  return offset;
+}
+class PackedNames {
+  private readonly head: PackedChunk;
+  private tail: PackedChunk;
+  private selectedChunk: PackedChunk;
+  private selectedOrdinal: number;
+  private lengthValue: number;
+  private bytesValue: number;
+  private constructor(first: PackedChunk, bytes: number) {
+    this.head = first;
+    this.tail = first;
+    this.selectedChunk = first;
+    this.selectedOrdinal = first.first;
+    this.lengthValue = first.count;
+    this.bytesValue = bytes;
+  }
+  get bytes(): number {
+    return this.bytesValue;
+  }
+  static appendPage(
+    names: PackedNames | undefined,
+    entries: readonly NamespaceEntry[],
+    bounds: Pick<SearchLimits, "entries" | "nameBytes">,
+    availableBytes: number,
+  ): PackedNames | undefined | IndexPressure {
+    const count = entries.length;
+    let units = 0;
+    for (let index = 0; index < count; index++) units += entries[index]!.path.length;
+    const capacity = 8 * Math.ceil((rowBytes * count + 2 * units) / 8);
+    const borrowed = 256 + 192 * count + 2 * units;
+    const added = count ? capacity + 256 + (names ? 0 : 128) : 0;
+    const length = (names?.lengthValue ?? 0) + count;
+    const bytes = (names?.bytesValue ?? 0) + added;
+    if (
+      !Number.isSafeInteger(capacity) ||
+      capacity > 0xffffffff ||
+      length > bounds.entries ||
+      bytes > bounds.nameBytes ||
+      added + borrowed > availableBytes
+    )
+      return indexPressure;
+    if (!count) return names;
+    return PackedNames.append(names, entries, capacity, length, bytes);
+  }
+  private static append(
+    names: PackedNames | undefined,
+    entries: readonly NamespaceEntry[],
+    capacity: number,
+    length: number,
+    bytes: number,
+  ): PackedNames {
+    // All detached resources are precredited by appendPage and die on copy failure.
+    const view = new DataView(new ArrayBuffer(capacity));
+    let offset = rowBytes * entries.length;
+    for (let index = 0; index < entries.length; index++)
+      offset = packEntry(view, rowBytes * index, offset, entries[index]!);
+    const chunk: PackedChunk = {
+      view,
+      first: names?.lengthValue ?? 0,
+      count: entries.length,
+      next: undefined,
+    };
+    if (!names) return new PackedNames(chunk, bytes);
+    names.tail.next = chunk;
+    names.tail = chunk;
+    names.lengthValue = length;
+    names.bytesValue = bytes;
+    return names;
+  }
+  static select(names: PackedNames | undefined, index: number, availableBytes: number): Selection {
+    if (!names || index >= names.lengthValue) return { kind: "end" };
+    let chunk = index >= names.selectedOrdinal ? names.selectedChunk : names.head;
+    while (chunk.next && index >= chunk.first + chunk.count) chunk = chunk.next;
+    const row = rowBytes * (index - chunk.first);
+    const units = chunk.view.getUint32(row + 44, true);
+    const charge = decodeCharge(units);
+    if (charge > availableBytes) return indexPressure;
+    const entry = decodeEntry(chunk.view, row, units);
+    names.selectedChunk = chunk;
+    names.selectedOrdinal = chunk.first;
+    return { kind: "entry", entry, charge };
+  }
+}
 type Live = {
   kind: "live";
-  names: Names;
+  names: PackedNames | undefined;
   cut: NamespaceCut;
   index: number;
   offset: number;
   matched: number;
   results: number;
 };
-type State = { kind: "snapshot"; names: Names } | Live | { kind: "terminal"; page: SearchTerminal };
+type State =
+  | { kind: "snapshot"; names: PackedNames | undefined }
+  | Live
+  | { kind: "terminal"; page: SearchTerminal };
 const filesystemSchema: PersistedIndex["version"] = 1;
 const owners = new WeakMap<WorkspaceVfs, Search>();
 const encoder = new TextEncoder();
@@ -302,13 +454,14 @@ class Search implements WorkspaceSearch {
   }
 }
 class Cursor implements SearchCursor {
-  private state: State = { kind: "snapshot", names: { entries: [], bytes: 0 } };
+  private state: State = { kind: "snapshot", names: undefined };
   private readonly lifetime = new AbortController();
   private failure?: { readonly error: unknown };
   private work?: Promise<SearchPage>;
   private closing?: Promise<void>;
   private snapshot?: SnapshotCursor;
   private lease?: VersionLease;
+  private decodedBytes = 0;
   private readonly abort = () => {
     void this.stop({ kind: "cancelled" }).catch(() => {});
   };
@@ -341,7 +494,9 @@ class Cursor implements SearchCursor {
     try {
       page = await work;
     } catch (error) {
-      this.fail({ kind: "cleanup-failed", message: message(error) });
+      void this.stop({ kind: "cleanup-failed", message: message(error) }, { error }).catch(
+        () => {},
+      );
       page = await this.terminalPage();
     } finally {
       if (this.work === work) this.work = undefined;
@@ -437,7 +592,7 @@ class Cursor implements SearchCursor {
       const page = await this.snapshot.next();
       if (this.state !== state) return;
       if (page.kind === "entries") {
-        this.stage(state.names, page.entries);
+        this.stage(state, page.entries);
         continue;
       }
       await this.finishSnapshot(state, page);
@@ -468,25 +623,21 @@ class Cursor implements SearchCursor {
     }
     this.fail(page.kind === "pressure" ? pressure("snapshot") : page);
   }
-  private stage(names: Names, entries: readonly NamespaceEntry[]): void {
-    for (const entry of entries) {
-      if (!this.stageEntry(names, entry)) return;
+  private stage(
+    state: Extract<State, { kind: "snapshot" }>,
+    entries: readonly NamespaceEntry[],
+  ): void {
+    const names = PackedNames.appendPage(
+      state.names,
+      entries,
+      this.owner.limits,
+      this.owner.limits.totalBytes - (state.names?.bytes ?? 0) - this.pattern.charge,
+    );
+    if (names && "kind" in names) {
+      this.fail(names);
+      return;
     }
-  }
-  private stageEntry(names: Names, entry: NamespaceEntry): boolean {
-    const charge = 192 + 2 * entry.path.length;
-    const limits = this.owner.limits;
-    if (
-      names.entries.length >= limits.entries ||
-      names.bytes + charge > limits.nameBytes ||
-      names.bytes + charge + this.pattern.charge > limits.totalBytes
-    ) {
-      this.fail(pressure("index"));
-      return false;
-    }
-    names.bytes += charge;
-    names.entries.push(entry);
-    return true;
+    state.names = names;
   }
   private advance(state: Live, page: WorkspaceChangePage): SearchPage | undefined {
     if (page.kind !== "changes")
@@ -507,48 +658,71 @@ class Cursor implements SearchCursor {
       generation: last.generation,
       watermark: { ...page.next },
     };
-    this.state = { kind: "snapshot", names: { entries: [], bytes: 0 } };
+    this.state = { kind: "snapshot", names: undefined };
     return delta(current, [], true);
   }
   private restart(current: NamespaceCut): SearchTerminal {
     return this.fail({ kind: "restart", current: cutCopy(current), resync: "snapshot" });
   }
   private async scan(state: Live): Promise<SearchPage> {
-    const entry = this.selected(state);
-    if (!entry)
+    let selected: Selection | undefined = this.selected(state);
+    if (selected.kind === "end")
       return { kind: "checkpoint", stamp: this.owner.stamp(state.cut, this.pattern.query) };
-    if (this.owner.limits.queueBytes < 128) return this.fail(pressure("queue"));
-    if (this.pattern.query.kind === "files") return this.fileHit(state, entry);
-    return this.textHits(state, entry);
-  }
-  private selected(state: Live): NamespaceEntry | undefined {
-    while (state.index < state.names.entries.length) {
-      const entry = state.names.entries[state.index]!;
-      if (
-        within(entry.path, this.pattern.query.prefix) &&
-        (this.pattern.query.kind === "text" || entry.path.includes(this.pattern.query.text))
-      )
-        return entry;
-      this.nextFile(state);
+    if (selected.kind === "pressure") return this.fail(selected);
+    try {
+      if (this.owner.limits.queueBytes < 128) return this.fail(pressure("queue"));
+      if (this.pattern.query.kind === "files") return this.fileHit(state, selected.entry);
+      return await this.textHits(state, selected.entry);
+    } finally {
+      selected = undefined;
+      if (!this.lease) this.decodedBytes = 0;
     }
-    return;
+  }
+  private selected(state: Live): Selection {
+    for (;;) {
+      const selected = PackedNames.select(
+        state.names,
+        state.index,
+        this.owner.limits.totalBytes -
+          (state.names?.bytes ?? 0) -
+          this.pattern.charge -
+          state.results -
+          128,
+      );
+      if (selected.kind !== "entry") return selected;
+      this.decodedBytes = selected.charge;
+      if (
+        within(selected.entry.path, this.pattern.query.prefix) &&
+        (this.pattern.query.kind === "text" ||
+          selected.entry.path.includes(this.pattern.query.text))
+      )
+        return selected;
+      this.nextFile(state);
+      this.decodedBytes = 0;
+    }
   }
   private nextFile(state: Live): void {
     state.index++;
     state.offset = 0;
     state.matched = 0;
   }
-  private fileHit(state: Live, entry: NamespaceEntry): SearchPage {
+  private fileHit(state: Live, entry: SearchEntry): SearchPage {
     if (!this.reserveHit(state, entry, 256, 0)) return this.fail(pressure("results"));
     this.nextFile(state);
     return delta(state.cut, [
       { kind: "file", id: entry.id, version: entry.version, path: entry.path },
     ]);
   }
-  private async textHits(state: Live, entry: NamespaceEntry): Promise<SearchPage> {
+  private async textHits(state: Live, entry: SearchEntry): Promise<SearchPage> {
     const length = Math.min(this.owner.limits.chunkBytes, entry.size - state.offset);
     if (
-      state.names.bytes + this.pattern.charge + state.results + length + 128 + 256 >
+      (state.names?.bytes ?? 0) +
+        this.pattern.charge +
+        state.results +
+        this.decodedBytes +
+        length +
+        128 +
+        256 >
       this.owner.limits.totalBytes
     )
       return this.fail(pressure("read"));
@@ -561,7 +735,7 @@ class Cursor implements SearchCursor {
       await this.closeLease();
     }
   }
-  private async readChunk(state: Live, entry: NamespaceEntry, length: number): Promise<SearchPage> {
+  private async readChunk(state: Live, entry: SearchEntry, length: number): Promise<SearchPage> {
     const lease = this.lease;
     if (!lease) throw new Error("Search lost its version lease");
     if (this.state !== state) return { kind: "cancelled" };
@@ -589,7 +763,7 @@ class Cursor implements SearchCursor {
   }
   private validRange(
     value: ReadValue,
-    entry: NamespaceEntry,
+    entry: SearchEntry,
     offset: number,
     length: number,
   ): boolean {
@@ -601,7 +775,7 @@ class Cursor implements SearchCursor {
       value.bytes.byteLength === length
     );
   }
-  private matchChunk(state: Live, entry: NamespaceEntry, bytes: Uint8Array): SearchPage {
+  private matchChunk(state: Live, entry: SearchEntry, bytes: Uint8Array): SearchPage {
     const hits: SearchHit[] = [];
     let output = 256;
     for (const byte of bytes) {
@@ -631,18 +805,20 @@ class Cursor implements SearchCursor {
     if (state.offset === entry.size) this.nextFile(state);
     return delta(state.cut, hits);
   }
-  private reserveHit(
-    state: Live,
-    entry: NamespaceEntry,
-    output: number,
-    readBytes: number,
-  ): boolean {
+  private reserveHit(state: Live, entry: SearchEntry, output: number, readBytes: number): boolean {
     const charge = 96 + 2 * entry.path.length,
       limits = this.owner.limits;
     if (
       output + charge > limits.outputBytes ||
       state.results + charge > limits.resultBytes ||
-      state.names.bytes + this.pattern.charge + state.results + output + charge + readBytes + 128 >
+      (state.names?.bytes ?? 0) +
+        this.pattern.charge +
+        state.results +
+        this.decodedBytes +
+        output +
+        2 * charge +
+        readBytes +
+        128 >
         limits.totalBytes
     )
       return false;
