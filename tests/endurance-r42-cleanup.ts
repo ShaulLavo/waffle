@@ -1,7 +1,7 @@
 export class EnduranceCleanup {
   private readonly failures: unknown[] = [];
   record(reason: unknown) {
-    if (!this.failures.includes(reason)) this.failures.push(reason);
+    if (!this.failures.some((failure) => Object.is(failure, reason))) this.failures.push(reason);
   }
   async attempt(release: () => unknown): Promise<boolean> {
     try {

@@ -486,3 +486,36 @@ test("r46 cleanup preserves falsy failure identities and fulfilled values", asyn
     ),
   ).toBe(value);
 });
+
+async function r51Failures(primary: unknown, secondary: unknown): Promise<unknown> {
+  return r46Failure(
+    withEnduranceCleanup(
+      async () => {
+        throw primary;
+      },
+      async (failures) => {
+        await failures.attempt(() => Promise.reject(secondary));
+      },
+    ),
+  );
+}
+
+for (const primary of [0, -0]) {
+  const secondary = -primary;
+  const order = Object.is(primary, -0) ? "-0 then 0" : "0 then -0";
+  test(`r51 cleanup retains distinct signed-zero failures, ${order}`, async () => {
+    const result = await r51Failures(primary, secondary);
+    expect(result).toBeInstanceOf(AggregateError);
+    if (!(result instanceof AggregateError)) throw result;
+    expect(result.errors).toHaveLength(2);
+    expect(Object.is(result.errors[0], primary)).toBe(true);
+    expect(Object.is(result.errors[1], secondary)).toBe(true);
+    expect(Object.is(result.cause, primary)).toBe(true);
+  }, 5000);
+}
+
+test("r51 repeated exact-value rejection keeps single original identity", async () => {
+  for (const reason of [0, -0, NaN, undefined, new Error("same cached rejection")]) {
+    expect(Object.is(await r51Failures(reason, reason), reason)).toBe(true);
+  }
+}, 5000);
