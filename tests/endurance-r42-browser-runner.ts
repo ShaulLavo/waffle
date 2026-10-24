@@ -1,23 +1,29 @@
+import { formatEnduranceFailure, type runMixedEndurance } from "./endurance-r42-browser.js";
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Browser, ConsoleMessage, Worker as BrowserWorker } from "playwright";
 import { BrowserRunnerLifecycle, browserBundle } from "./browser-runner-lifecycle.js";
-import type { runMixedEndurance } from "./endurance-r42-browser.js";
 import type { EnduranceEvent } from "./endurance-r42-contract.js";
 
 type Receipt = Awaited<ReturnType<typeof runMixedEndurance>>;
 function workerMain() {
   const emit = (event: EnduranceEvent) => globalThis.postMessage({ kind: "event", event });
   globalThis.onmessage = async () => {
+    let describe = (error: unknown) =>
+      error instanceof Error ? (error.stack ?? error.message) : String(error);
     try {
       const path = "/endurance.js";
-      const module: { runMixedEndurance: typeof runMixedEndurance } = await import(path);
+      const module: {
+        runMixedEndurance: typeof runMixedEndurance;
+        formatEnduranceFailure: typeof formatEnduranceFailure;
+      } = await import(path);
+      describe = module.formatEnduranceFailure;
       const result = await module.runMixedEndurance(emit);
       globalThis.postMessage({ kind: "done", result });
     } catch (error) {
       globalThis.postMessage({
         kind: "error",
-        error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        error: describe(error),
       });
     }
   };
@@ -106,7 +112,7 @@ export async function runEnduranceBrowser(path: string | undefined) {
   } catch (error) {
     record({
       kind: "runnerFailed",
-      error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+      error: formatEnduranceFailure(error),
     });
     throw error;
   } finally {

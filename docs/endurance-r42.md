@@ -75,3 +75,21 @@ A failed cycle leaves a failed event and does not start later cycles.
 Existing accepted pressure, OPFS range and shutdown campaigns are unchanged.
 See [dirty admission](dirty-admission.md), [checkpoint pressure](checkpoint-pressure.md),
 [OPFS ranges](opfs-ranges.md) and [storage lifecycle](storage.md).
+
+## Failure-path teardown controls
+
+The R46 controls use the same service, client, backend and OPFS adapter with controlled
+native handles. They inject a rejected workspace-close response and native write or
+flush failure. Cleanup attempts independent releases even after rejection. It joins
+service work and the backend's admitted work before closing physical storage. Backend
+close rejection does not skip the separately owned storage close.
+
+A rejected service drain is not proof of settlement. In that case physical storage and
+the workspace remain for the outer worker/browser termination fence. Workspace removal
+requires confirmed closure of every original and reopened storage owner. Failed close
+or deletion never produces a successful cleanup receipt. Single failures keep their
+identity; multiple failures retain the original cause and cleanup reasons, including
+in the worker's error report. Repeated cell close observes the same complete teardown.
+
+These are bounded mechanical failure-path controls, not a new native endurance window.
+The original workload, measurements, thresholds and qualification limits are unchanged.

@@ -1,3 +1,5 @@
+import { withEnduranceCleanup, type EnduranceCleanup } from "./endurance-r42-cleanup.js";
+export { formatEnduranceFailure } from "./endurance-r42-cleanup.js";
 import { FilesystemClient } from "../fs/client.js";
 import { FilesystemService } from "../fs/service.js";
 import { PersistentBackend } from "../fs/persistent.js";
@@ -22,6 +24,7 @@ export class HeldNativeStorage implements StorageBackend {
     release: ReturnType<typeof Promise.withResolvers<void>>;
   };
   closed = false;
+  private closing?: Promise<void>;
   constructor(readonly native: OpfsStorage) {}
   reserveIdentity: StorageBackend["reserveIdentity"] = (workspace) =>
     this.native.reserveIdentity(workspace);
@@ -57,9 +60,10 @@ export class HeldNativeStorage implements StorageBackend {
     await this.wait("flush");
     await this.native.flush(keys);
   }
-  async close() {
-    await this.native.close();
-    this.closed = true;
+  close(): Promise<void> {
+    return (this.closing ??= this.native.close().then(() => {
+      this.closed = true;
+    }));
   }
 }
 
@@ -126,6 +130,7 @@ export class MixedCell {
   readonly work: Promise<unknown>[] = [];
   private baselineOwnership: number[] = [];
   retention?: PayloadRetention;
+  private closing?: Promise<void>;
   handle = 0;
   constructor(
     readonly backend: PersistentBackend,
@@ -311,21 +316,30 @@ export class MixedCell {
     check(read.kind === "ok", "service range failed");
     sameBytes(read.value.bytes, bytes(8192, cycle, 2).slice(17, 274));
   }
-  async close() {
-    this.storage.release();
-    this.retention?.release();
-    await this.workspace.close();
-    this.client.dispose();
-    try {
-      await this.service.drainForOwner();
-      await Promise.all(this.work);
-      await this.backend.close();
-    } finally {
-      this.service.dispose();
-      this.backend.dispose();
-      this.pair.client.port.close();
-      this.pair.server.port.close();
+  close(): Promise<void> {
+    return (this.closing ??= withEnduranceCleanup(
+      async () => {},
+      (failures) => this.closeResources(failures),
+    ));
+  }
+  private async closeResources(failures: EnduranceCleanup) {
+    await failures.attempt(() => this.storage.release());
+    await failures.attempt(() => this.retention?.release());
+    await failures.attempt(() => this.workspace.close());
+    await failures.attempt(() => this.client.dispose());
+    const drained = await failures.attempt(() => this.service.drainForOwner());
+    const outcomes = await Promise.allSettled(this.work);
+    for (const outcome of outcomes)
+      if (outcome.status === "rejected") failures.record(outcome.reason);
+    if (drained) {
+      // Backend close joins actual admitted work even when persistence rejects.
+      await failures.attempt(() => this.backend.close());
+      await failures.attempt(() => this.storage.close());
     }
+    await failures.attempt(() => this.service.dispose());
+    await failures.attempt(() => this.backend.dispose());
+    await failures.attempt(() => this.pair.client.port.close());
+    await failures.attempt(() => this.pair.server.port.close());
   }
 }
 
@@ -347,30 +361,40 @@ async function lockFree(name: string) {
     check(lock !== null, "native workspace lock unavailable"),
   );
 }
-async function reopen(name: string) {
-  const storage = await OpfsStorage.open(name, { createConcurrency: 1, handleCacheSize: 2 });
+async function reopen(name: string, owners: HeldNativeStorage[]) {
+  const storage = new HeldNativeStorage(
+    await OpfsStorage.open(name, { createConcurrency: 1, handleCacheSize: 2 }),
+  );
+  owners.push(storage);
   let backend: PersistentBackend | undefined;
-  try {
-    backend = await PersistentBackend.open(storage, { intervalMs: 0 });
-    await backend.prepare("readFile", ["/file"]);
-    const data = backend.execute("readFile", ["/file"], new Uint8Array());
-    check(data instanceof Uint8Array, "reopen read did not return bytes");
-    sameBytes(data, bytes(8192, 23, 2));
-    const index = await storage.load();
-    check(index, "reopen generation missing");
-    return index.generation;
-  } finally {
-    if (backend) await backend.close();
-    else await storage.close();
-    backend?.dispose();
-  }
+  return withEnduranceCleanup(
+    async () => {
+      backend = await PersistentBackend.open(storage, { intervalMs: 0 });
+      await backend.prepare("readFile", ["/file"]);
+      const data = backend.execute("readFile", ["/file"], new Uint8Array());
+      check(data instanceof Uint8Array, "reopen read did not return bytes");
+      sameBytes(data, bytes(8192, 23, 2));
+      const index = await storage.load();
+      check(index, "reopen generation missing");
+      return index.generation;
+    },
+    async (failures) => {
+      await failures.attempt(() => backend?.close());
+      await failures.attempt(() => storage.close());
+      await failures.attempt(() => backend?.dispose());
+    },
+  );
 }
-async function removeWorkspace(
+export async function removeWorkspace(
   root: FileSystemDirectoryHandle,
   name: string,
-  storage: HeldNativeStorage | undefined,
+  owners: readonly HeldNativeStorage[],
   emit: (event: EnduranceEvent) => void,
 ) {
+  check(
+    owners.every((owner) => owner.closed),
+    "owned native storage close unconfirmed; workspace retained",
+  );
   await root.removeEntry(`bun-wasm-${encoded(name)}`, { recursive: true });
   let absent = false;
   try {
@@ -383,50 +407,46 @@ async function removeWorkspace(
   emit({
     kind: "cleanup",
     workspace: name,
-    value: { removed: absent, locksFree: true, storageClosed: storage?.closed ?? true },
+    value: {
+      removed: absent,
+      locksFree: true,
+      storageClosed: owners.every((owner) => owner.closed),
+    },
   });
-}
-async function closeOwned(
-  cell: MixedCell | undefined,
-  storage: HeldNativeStorage | undefined,
-  closed: boolean,
-) {
-  if (cell && !closed) await cell.close();
-  if (!cell) await storage?.close();
 }
 export async function runMixedEndurance(emit: (event: EnduranceEvent) => void) {
   const root = await navigator.storage.getDirectory();
   const name = `endurance-r42-${crypto.randomUUID()}`;
   let storage: HeldNativeStorage | undefined;
   let cell: MixedCell | undefined;
-  let closed = false;
-  try {
-    storage = new HeldNativeStorage(
-      await OpfsStorage.open(name, { createConcurrency: 1, handleCacheSize: 2 }),
-    );
-    const backend = await PersistentBackend.open(storage, {
-      intervalMs: 0,
-      checkpointLimits: enduranceR42.checkpointLimits,
-      dirtyLimits: enduranceR42.dirtyLimits,
-    });
-    cell = new MixedCell(backend, storage, emit);
-    await cell.initialize();
-    await runEnduranceWindow((index) => cell!.cycle(index), emit);
-    await cell.close();
-    closed = true;
-    check(storage.closed, "original native storage did not close");
-    const resources = storage.native.resources();
-    check(counter(resources, "opfsHandles") === 0, "original native handles retained");
-    await lockFree(name);
-    const generation = await reopen(name);
-    await lockFree(name);
-    return { cycles: 24, generation, aggregateEnforced: false, fullW9: false, resources };
-  } finally {
-    storage?.release();
-    try {
-      await closeOwned(cell, storage, closed);
-    } finally {
-      await removeWorkspace(root, name, storage, emit);
-    }
-  }
+  const owners: HeldNativeStorage[] = [];
+  return withEnduranceCleanup(
+    async () => {
+      storage = new HeldNativeStorage(
+        await OpfsStorage.open(name, { createConcurrency: 1, handleCacheSize: 2 }),
+      );
+      owners.push(storage);
+      const backend = await PersistentBackend.open(storage, {
+        intervalMs: 0,
+        checkpointLimits: enduranceR42.checkpointLimits,
+        dirtyLimits: enduranceR42.dirtyLimits,
+      });
+      cell = new MixedCell(backend, storage, emit);
+      await cell.initialize();
+      await runEnduranceWindow((index) => cell!.cycle(index), emit);
+      await cell.close();
+      check(storage.closed, "original native storage did not close");
+      const resources = storage.native.resources();
+      check(counter(resources, "opfsHandles") === 0, "original native handles retained");
+      await lockFree(name);
+      const generation = await reopen(name, owners);
+      await lockFree(name);
+      return { cycles: 24, generation, aggregateEnforced: false, fullW9: false, resources };
+    },
+    async (failures) => {
+      await failures.attempt(() => storage?.release());
+      await failures.attempt(() => (cell ? cell.close() : storage?.close()));
+      await failures.attempt(() => removeWorkspace(root, name, owners, emit));
+    },
+  );
 }
