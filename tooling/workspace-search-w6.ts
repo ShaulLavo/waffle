@@ -1,4 +1,3 @@
-$ tsc -p tsconfig.tooling.json
 import assert from "node:assert/strict";
 import {
   createFilesystemConnection,
@@ -250,11 +249,11 @@ async function collect(
   cursor: SearchCursor,
   expected: NamespaceCut,
   expectedHits: readonly SearchHit[],
+  start = performance.now(),
 ) {
   let hits: SearchHit[] = [];
   let firstPageMs: number | null = null,
     firstHitMs: number | null = null;
-  const start = performance.now();
   for (let turn = 0; turn < 1000; turn++) {
     const page = await cursor.next();
     const elapsed = performance.now() - start;
@@ -300,7 +299,7 @@ async function initialQuery(
   const start = performance.now();
   const cursor = value.search.search(query);
   try {
-    const timing = await collect(cursor, expected, hits);
+    const timing = await collect(cursor, expected, hits, start);
     assert.equal(value.observed.counts.pins, pins, "filename queries must not pin payload");
     observe(value, emit, name, {
       timing,
@@ -454,19 +453,21 @@ export async function runSearchW6(profileName: Profile, emit: Observation) {
     emit,
     "missing",
   );
+  const opened = performance.now();
   const cursor = value.search.search(query);
   try {
     observe(value, emit, "text-initial", {
-      timing: await collect(cursor, initial, textHits(original, path, true)),
+      timing: await collect(cursor, initial, textHits(original, path, true), opened),
     });
     for (let edit = 1; edit <= profile.edits - 4; edit++)
       await observedEdit(value, cursor, path, edit, profile.bytes, emit);
     const current = await gap(value, cursor, path, profile.edits - 3, profile.bytes, emit);
+    const reopened = performance.now();
     const fresh = value.search.search(query);
     try {
       observe(value, emit, "resync", {
         cut: current.cut,
-        timing: await collect(fresh, current.cut, textHits(current, path, false)),
+        timing: await collect(fresh, current.cut, textHits(current, path, false), reopened),
       });
       await observedEdit(value, fresh, path, profile.edits, profile.bytes, emit);
     } finally {
