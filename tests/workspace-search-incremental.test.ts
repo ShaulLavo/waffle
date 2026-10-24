@@ -50,7 +50,7 @@ class Boundary implements WorkspaceVfs {
   afterRead?: () => Promise<void>;
   beforeLeaseClose?: () => Promise<void>;
   constructor(readonly source: WorkspaceVfs) {}
-  read(...args: Parameters<WorkspaceVfs["read"]>) {
+  read(...args: Parameters<WorkspaceVfs["read"]>): ReturnType<WorkspaceVfs["read"]> {
     throw new Error(`search must use a bounded lease, not workspace.read(${args.length})`);
   }
   stat(...args: Parameters<WorkspaceVfs["stat"]>) {
@@ -128,7 +128,10 @@ async function fixture() {
   const client = new FilesystemClient(pair.client);
   const workspace = createWorkspaceVfs(client);
   const boundary = new Boundary(workspace);
-  const search = createWorkspaceSearch({ workspace: boundary, vfs: getVfsDescriptor("memory") }, limits);
+  const search = createWorkspaceSearch(
+    { workspace: boundary, vfs: getVfsDescriptor("memory") },
+    limits,
+  );
   return {
     service,
     client,
@@ -213,15 +216,31 @@ async function assertEdit(value: Fixture, cursor: SearchCursor, consumer: Consum
   expect(current.cut.watermark.seq - before.cut.watermark.seq).toBe(1n);
   const pins = value.boundary.pins;
   const invalidation = await cursor.next();
-  expect(invalidation).toEqual({ kind: "delta", cut: current.cut, retract: [{ kind: "all" }], add: [] });
+  expect(invalidation).toEqual({
+    kind: "delta",
+    cut: current.cut,
+    retract: [{ kind: "all" }],
+    add: [],
+  });
   consumer.accept(invalidation);
   expect(consumer.hits).toEqual([]);
   expect(value.boundary.pins).toBe(pins);
   const stamp = await checkpoint(cursor, consumer);
   expect(cutOf(stamp)).toEqual(current.cut);
-  expect(consumer.hits).toEqual(matched ? [{
-    kind: "text", id: current.id, version: current.version, path: "/live", offset: 0, length: 4,
-  }] : []);
+  expect(consumer.hits).toEqual(
+    matched
+      ? [
+          {
+            kind: "text",
+            id: current.id,
+            version: current.version,
+            path: "/live",
+            offset: 0,
+            length: 4,
+          },
+        ]
+      : [],
+  );
   expect(value.boundary.pins).toBe(pins + 1);
   expect(value.boundary.leaseCloses).toBe(value.boundary.pins);
 }
@@ -274,9 +293,16 @@ test("W6 incremental held old read ends at its own cut before real watermark gap
     expect(late.kind).toBe("delta");
     if (late.kind !== "delta") throw new Error("missing old sampled delta");
     expect(late.cut).toEqual(old.cut);
-    expect(late.add).toEqual([{
-      kind: "text", id: old.id, version: old.version, path: "/live", offset: 0, length: 4,
-    }]);
+    expect(late.add).toEqual([
+      {
+        kind: "text",
+        id: old.id,
+        version: old.version,
+        path: "/live",
+        offset: 0,
+        length: 4,
+      },
+    ]);
     consumer.accept(late);
     const gap = await cursor.next();
     expect(gap.kind).toBe("gap");
@@ -336,12 +362,17 @@ test("W6 incremental cancellation retains real rebuild lease and admission until
     controller.abort();
     let closed = false;
     const closing = cursor.close();
-    void closing.then(() => { closed = true; });
+    void closing.then(() => {
+      closed = true;
+    });
     expect(cursor.close()).toBe(closing);
     for (let turn = 0; turn < 8; turn++) await Promise.resolve();
     expect(closed).toBe(false);
     expect(delivered).toBe(false);
-    expect(await value.search.search(query).next()).toEqual({ kind: "pressure", resource: "query" });
+    expect(await value.search.search(query).next()).toEqual({
+      kind: "pressure",
+      resource: "query",
+    });
     expect(value.service.resources().readerLeases).toBe(1);
     value.boundary.beforeLeaseClose = undefined;
     release.release();
