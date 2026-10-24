@@ -26,6 +26,23 @@ const profiles = {
 };
 type Profile = keyof typeof profiles;
 type Observation = (record: Record<string, unknown>) => void;
+type Owner = "backend" | "service" | "client" | "workspace" | "observed" | "search";
+export type SearchW6OwnerWitnesses = Readonly<Record<Owner, Pick<WeakRef<object>, "deref">>>;
+type OwnerObservation = (witnesses: SearchW6OwnerWitnesses) => void;
+type OwnerLiveness = Record<Owner, boolean>;
+type TinyWitnessRecord = {
+  alive: OwnerLiveness;
+  fixtureRecords: number;
+  closedRecords: number;
+} & (
+  | { event: "post-return-retained"; outcome: "retained" }
+  | { event: "post-return-released"; outcome: "collected" | "inconclusive" }
+);
+type TinyWitnessAdapter = {
+  produce: (emit: Observation, capture: OwnerObservation) => Promise<void>;
+  turn: () => Promise<void>;
+  collect: () => void;
+};
 const padded = (value: number) => String(value).padStart(5, "0");
 const filePath = (file: number) => `/d${padded(Math.floor(file / 10))}/f${padded(file)}`;
 const cutOf = (cut: NamespaceCut): NamespaceCut => ({
@@ -146,7 +163,11 @@ class ObservedWorkspace implements WorkspaceVfs {
   }
 }
 
-async function fixture(profile: (typeof profiles)[Profile], emit: Observation) {
+async function fixture(
+  profile: (typeof profiles)[Profile],
+  emit: Observation,
+  capture?: OwnerObservation,
+) {
   const backend = new MemoryBackend(seed(profile));
   const pair = createFilesystemConnection(undefined, {
     observe: true,
@@ -158,7 +179,7 @@ async function fixture(profile: (typeof profiles)[Profile], emit: Observation) {
   const workspace = createWorkspaceVfs(client);
   const observed = new ObservedWorkspace(workspace, profile.files + profile.largeFiles);
   const search = createWorkspaceSearch({ workspace: observed, vfs: getVfsDescriptor("memory") });
-  return {
+  const value = {
     service,
     client,
     workspace,
@@ -187,6 +208,20 @@ async function fixture(profile: (typeof profiles)[Profile], emit: Observation) {
       });
     },
   };
+  try {
+    capture?.({
+      backend: new WeakRef(backend),
+      service: new WeakRef(service),
+      client: new WeakRef(client),
+      workspace: new WeakRef(workspace),
+      observed: new WeakRef(observed),
+      search: new WeakRef(search),
+    });
+  } catch (error) {
+    await value[Symbol.asyncDispose]();
+    throw error;
+  }
+  return value;
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -412,11 +447,15 @@ async function gap(
   return current;
 }
 
-export async function runSearchW6(profileName: Profile, emit: Observation) {
+export async function runSearchW6(
+  profileName: Profile,
+  emit: Observation,
+  capture?: OwnerObservation,
+) {
   const profile = profiles[profileName];
   const path = filePath(profile.files - 1);
   const query = { kind: "text", prefix: path, text: "TODO" } satisfies SearchQuery;
-  await using value = await fixture(profile, emit);
+  await using value = await fixture(profile, emit, capture);
   const initial = await topology(value.workspace, profile);
   assert.equal(initial.generation, 0n);
   assert.equal(initial.watermark.seq, 0n);
@@ -502,13 +541,103 @@ export async function runSearchW6(profileName: Profile, emit: Observation) {
   };
 }
 
+const tinyWitnessAdapter: TinyWitnessAdapter = {
+  async produce(emit, capture) {
+    assert.equal(process.versions.bun, "1.4.4", "the registered engine is Bun 1.4.4");
+    await runSearchW6("tiny", emit, capture);
+  },
+  turn: () => new Promise((resolve) => setImmediate(resolve)),
+  collect: () => Bun.gc(true),
+};
+
+async function collectOwners(adapter: TinyWitnessAdapter) {
+  await adapter.turn();
+  adapter.collect();
+  await adapter.turn();
+  adapter.collect();
+  await adapter.turn();
+}
+
+function ownerLiveness(witnesses: SearchW6OwnerWitnesses): OwnerLiveness {
+  return {
+    backend: witnesses.backend.deref() !== undefined,
+    service: witnesses.service.deref() !== undefined,
+    client: witnesses.client.deref() !== undefined,
+    workspace: witnesses.workspace.deref() !== undefined,
+    observed: witnesses.observed.deref() !== undefined,
+    search: witnesses.search.deref() !== undefined,
+  };
+}
+
+export async function runSearchW6TinyWitnessControl(
+  emit: (record: TinyWitnessRecord) => void,
+  adapter: TinyWitnessAdapter = tinyWitnessAdapter,
+) {
+  let witnesses: SearchW6OwnerWitnesses | undefined;
+  const retained: { search: object | undefined } = { search: undefined };
+  let fixtureRecords = 0;
+  let closedRecords = 0;
+  let completedEdits: number | undefined;
+  try {
+    await adapter.produce(
+      (record) => {
+        fixtureRecords++;
+        if (record.event === "closed") closedRecords++;
+        if (record.event !== "complete") return;
+        assert.equal(completedEdits, undefined, "one tiny completion");
+        assert.equal(record.edits, 6, "unchanged six-edit tiny producer");
+        completedEdits = 6;
+      },
+      (owners) => {
+        assert.equal(witnesses, undefined, "one owner capture");
+        witnesses = owners;
+        retained.search = owners.search.deref();
+        assert.ok(retained.search, "search owner captured while live");
+      },
+    );
+    assert.ok(witnesses, "producer supplies named weak witnesses");
+    assert.equal(closedRecords, 1, "joined fixture close before post-return collection");
+    assert.equal(completedEdits, 6);
+    await collectOwners(adapter);
+    const heldAlive = ownerLiveness(witnesses);
+    assert.equal(witnesses.search.deref(), retained.search, "retained owner stays reachable");
+    assert.equal(heldAlive.search, true, "retained owner cannot satisfy released assertion");
+    emit({
+      event: "post-return-retained",
+      alive: heldAlive,
+      fixtureRecords,
+      closedRecords,
+      outcome: "retained",
+    });
+    retained.search = undefined;
+    await collectOwners(adapter);
+    const alive = ownerLiveness(witnesses);
+    const outcome = Object.values(alive).some(Boolean) ? "inconclusive" : "collected";
+    emit({ event: "post-return-released", alive, fixtureRecords, closedRecords, outcome });
+    return outcome;
+  } finally {
+    retained.search = undefined;
+  }
+}
+
 if (import.meta.main) {
-  assert.deepEqual(process.argv.slice(2), ["--run-w1-1000"], "explicit workload command required");
-  await runSearchW6("W1", (record) =>
-    process.stdout.write(
-      `${JSON.stringify(record, (_key, value: unknown) =>
-        typeof value === "bigint" ? value.toString() : value,
-      )}\n`,
-    ),
-  );
+  if (process.argv.length === 3 && process.argv[2] === "--run-tiny-witnesses") {
+    const outcome = await runSearchW6TinyWitnessControl((record) =>
+      process.stdout.write(`${JSON.stringify(record)}\n`),
+    );
+    if (outcome === "inconclusive") process.exitCode = 2;
+  } else {
+    assert.deepEqual(
+      process.argv.slice(2),
+      ["--run-w1-1000"],
+      "explicit workload command required",
+    );
+    await runSearchW6("W1", (record) =>
+      process.stdout.write(
+        `${JSON.stringify(record, (_key, value: unknown) =>
+          typeof value === "bigint" ? value.toString() : value,
+        )}\n`,
+      ),
+    );
+  }
 }
