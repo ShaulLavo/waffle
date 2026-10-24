@@ -13,6 +13,20 @@ test("W6 preparation tiny combined assertion sensitivity uses real factory and e
   expect(result.counts.leaseCloses).toBe(5);
   expect(result.counts.batches).toBe(3);
   expect(events).toEqual([
-    "seeded", "full", "narrow", "missing", "text-initial", "edit", "edit", "burst-edit", "burst-edit", "burst-edit", "gap", "resync", "edit", "complete", "closed",
+    "seeded",
+    "full",
+    "narrow",
+    "missing",
+    "text-initial",
+    "edit",
+    "edit",
+    "burst-edit",
+    "burst-edit",
+    "burst-edit",
+    "gap",
+    "resync",
+    "edit",
+    "complete",
+    "closed",
   ]);
 });

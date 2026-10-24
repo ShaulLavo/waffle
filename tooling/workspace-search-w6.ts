@@ -1,3 +1,4 @@
+$ tsc -p tsconfig.tooling.json
 import assert from "node:assert/strict";
 import {
   createFilesystemConnection,
@@ -45,10 +46,14 @@ function seed(profile: (typeof profiles)[Profile]) {
   for (let directory = 0; directory < profile.directories; directory++) {
     fs.mkdirp(`/d${padded(directory)}`);
     if (directory < profile.largeFiles)
-      fs.writeFile(`/d${padded(directory)}/large`, content(profile.files + directory, profile.largeBytes));
+      fs.writeFile(
+        `/d${padded(directory)}/large`,
+        content(profile.files + directory, profile.largeBytes),
+      );
   }
   for (let file = 0; file < profile.files; file++) {
-    const bytes = file === profile.files - 1 ? editBytes(profile.bytes, true) : content(file, profile.bytes);
+    const bytes =
+      file === profile.files - 1 ? editBytes(profile.bytes, true) : content(file, profile.bytes);
     fs.writeFile(filePath(file), bytes);
   }
   return fs;
@@ -56,13 +61,30 @@ function seed(profile: (typeof profiles)[Profile]) {
 
 class ObservedWorkspace implements WorkspaceVfs {
   readonly counts = {
-    snapshots: 0, snapshotCloses: 0, snapshotEntries: 0, changesCalls: 0, batches: 0,
-    pins: 0, reads: 0, requestedBytes: 0, deliveredBytes: 0, leaseCloses: 0,
+    snapshots: 0,
+    snapshotCloses: 0,
+    snapshotEntries: 0,
+    changesCalls: 0,
+    batches: 0,
+    pins: 0,
+    reads: 0,
+    requestedBytes: 0,
+    deliveredBytes: 0,
+    leaseCloses: 0,
   };
-  constructor(readonly source: WorkspaceVfs, readonly files: number) {}
-  stat(...args: Parameters<WorkspaceVfs["stat"]>) { return this.source.stat(...args); }
-  close() { throw new Error("search must not close its borrowed workspace"); }
-  read(): ReturnType<WorkspaceVfs["read"]> { throw new Error("search must use range leases"); }
+  constructor(
+    readonly source: WorkspaceVfs,
+    readonly files: number,
+  ) {}
+  stat(...args: Parameters<WorkspaceVfs["stat"]>) {
+    return this.source.stat(...args);
+  }
+  close(): Promise<void> {
+    throw new Error("search must not close its borrowed workspace");
+  }
+  read(): ReturnType<WorkspaceVfs["read"]> {
+    throw new Error("search must use range leases");
+  }
   snapshot(...args: Parameters<WorkspaceVfs["snapshot"]>): SnapshotCursor {
     this.counts.snapshots++;
     const cursor = this.source.snapshot(...args);
@@ -73,7 +95,8 @@ class ObservedWorkspace implements WorkspaceVfs {
         const page = await cursor.next();
         assert.equal(this.counts.pins, pins, "no payload during namespace seeding");
         if (page.kind === "entries") entries += page.entries.length;
-        if (page.kind === "complete") assert.equal(entries, this.files, "full file namespace per rebuild");
+        if (page.kind === "complete")
+          assert.equal(entries, this.files, "full file namespace per rebuild");
         return page;
       },
       close: async () => {
@@ -84,7 +107,11 @@ class ObservedWorkspace implements WorkspaceVfs {
     };
   }
   async changes(...args: Parameters<WorkspaceVfs["changes"]>) {
-    assert.equal(this.counts.snapshotCloses, this.counts.snapshots, "snapshot close before change cut");
+    assert.equal(
+      this.counts.snapshotCloses,
+      this.counts.snapshots,
+      "snapshot close before change cut",
+    );
     this.counts.changesCalls++;
     const page = await this.source.changes(...args);
     if (page.kind === "changes") this.counts.batches += page.batches.length;
@@ -96,11 +123,17 @@ class ObservedWorkspace implements WorkspaceVfs {
     const selected = await this.source.pin(...args);
     if (selected.kind !== "ok") return selected;
     const lease = selected.value;
-    return { kind: "ok", value: {
-      stat: lease.stat,
-      read: (...readArgs: Parameters<VersionLease["read"]>) => this.readLease(lease, ...readArgs),
-      close: async () => { await lease.close(); this.counts.leaseCloses++; },
-    } } as const;
+    return {
+      kind: "ok",
+      value: {
+        stat: lease.stat,
+        read: (...readArgs: Parameters<VersionLease["read"]>) => this.readLease(lease, ...readArgs),
+        close: async () => {
+          await lease.close();
+          this.counts.leaseCloses++;
+        },
+      },
+    } as const;
   }
   private async readLease(lease: VersionLease, ...args: Parameters<VersionLease["read"]>) {
     const [range] = args;
@@ -126,10 +159,17 @@ async function fixture(profile: (typeof profiles)[Profile], emit: Observation) {
   const workspace = createWorkspaceVfs(client);
   const observed = new ObservedWorkspace(workspace, profile.files + profile.largeFiles);
   const search = createWorkspaceSearch({ workspace: observed, vfs: getVfsDescriptor("memory") });
-  return { service, client, workspace, observed, search, mutations: { count: 0, bytes: 0 },
+  return {
+    service,
+    client,
+    workspace,
+    observed,
+    search,
+    mutations: { count: 0, bytes: 0 },
     async [Symbol.asyncDispose]() {
-      try { await search.close(); }
-      finally {
+      try {
+        await search.close();
+      } finally {
         await workspace.close();
         client.dispose();
         await service.drainForOwner();
@@ -140,7 +180,12 @@ async function fixture(profile: (typeof profiles)[Profile], emit: Observation) {
       quiescent(service, client);
       assert.equal(observed.counts.snapshots, observed.counts.snapshotCloses);
       assert.equal(observed.counts.pins, observed.counts.leaseCloses);
-      emit({ event: "closed", counts: { ...observed.counts }, resources: service.resources(), memoryUsage: process.memoryUsage() });
+      emit({
+        event: "closed",
+        counts: { ...observed.counts },
+        resources: service.resources(),
+        memoryUsage: process.memoryUsage(),
+      });
     },
   };
 }
@@ -148,7 +193,13 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 function quiescent(service: FilesystemService, client: FilesystemClient) {
   const resources = service.resources();
-  for (const key of ["workspaceCursors", "readerLeases", "readerOperations", "readerResultBytes", "responses"])
+  for (const key of [
+    "workspaceCursors",
+    "readerLeases",
+    "readerOperations",
+    "readerResultBytes",
+    "responses",
+  ])
     assert.equal(resources[key] ?? 0, 0, `quiescent ${key}`);
   assert.equal(client.completions.size, 0);
 }
@@ -162,33 +213,47 @@ async function topology(workspace: WorkspaceVfs, profile: (typeof profiles)[Prof
       if (page.kind === "complete") {
         assert.equal(totals.files, profile.files + profile.largeFiles);
         assert.equal(totals.directories, profile.directories + 1);
-        assert.equal(totals.bytes, profile.files * profile.bytes + profile.largeFiles * profile.largeBytes);
+        assert.equal(
+          totals.bytes,
+          profile.files * profile.bytes + profile.largeFiles * profile.largeBytes,
+        );
         return page.cut;
       }
       assert.equal(page.kind, "entries");
       if (page.kind === "entries") countEntries(page.entries, totals);
     }
     throw new Error("topology exceeded 1000 pulls");
-  } finally { await cursor.close(); }
+  } finally {
+    await cursor.close();
+  }
 }
 
-function countEntries(entries: readonly import("../fs/index.js").NamespaceEntry[], totals: { files: number; directories: number; bytes: number }) {
+function countEntries(
+  entries: readonly import("../fs/index.js").NamespaceEntry[],
+  totals: { files: number; directories: number; bytes: number },
+) {
   for (const entry of entries) {
-    if (entry.kind === "file") { totals.files++; totals.bytes += entry.size; }
-    else totals.directories++;
+    if (entry.kind === "file") {
+      totals.files++;
+      totals.bytes += entry.size;
+    } else totals.directories++;
   }
 }
 
 async function stat(value: Fixture, path: string) {
   const result = await value.workspace.stat(path);
   assert.equal(result.kind, "ok");
-  if (result.kind !== "ok") throw new Error(`stat ${path}: ${result.kind}`);
   return result.value;
 }
 
-async function collect(cursor: SearchCursor, expected: NamespaceCut, expectedHits: readonly SearchHit[]) {
+async function collect(
+  cursor: SearchCursor,
+  expected: NamespaceCut,
+  expectedHits: readonly SearchHit[],
+) {
   let hits: SearchHit[] = [];
-  let firstPageMs: number | null = null, firstHitMs: number | null = null;
+  let firstPageMs: number | null = null,
+    firstHitMs: number | null = null;
   const start = performance.now();
   for (let turn = 0; turn < 1000; turn++) {
     const page = await cursor.next();
@@ -200,7 +265,6 @@ async function collect(cursor: SearchCursor, expected: NamespaceCut, expectedHit
       return { firstPageMs, firstHitMs, checkpointMs: elapsed, pulls: turn + 1 };
     }
     assert.equal(page.kind, "delta", "query must complete without pressure or terminal failure");
-    if (page.kind !== "delta") throw new Error(`query terminal ${page.kind}`);
     assert.deepEqual(page.cut, expected, "every delivered delta has actual authority cut");
     if (page.retract.length) hits = [];
     hits = hits.concat(page.add);
@@ -209,21 +273,43 @@ async function collect(cursor: SearchCursor, expected: NamespaceCut, expectedHit
   throw new Error("search exceeded 1000 pulls");
 }
 
-function observe(value: Fixture, emit: Observation, event: string, details: Record<string, unknown>) {
-  emit({ event, ...details, counts: { ...value.observed.counts },
-    resources: value.service.resources(), memoryUsage: process.memoryUsage() });
+function observe(
+  value: Fixture,
+  emit: Observation,
+  event: string,
+  details: Record<string, unknown>,
+) {
+  emit({
+    event,
+    ...details,
+    counts: { ...value.observed.counts },
+    resources: value.service.resources(),
+    memoryUsage: process.memoryUsage(),
+  });
 }
 
-async function initialQuery(value: Fixture, query: SearchQuery, expected: NamespaceCut,
-  hits: readonly SearchHit[], emit: Observation, name: string) {
+async function initialQuery(
+  value: Fixture,
+  query: SearchQuery,
+  expected: NamespaceCut,
+  hits: readonly SearchHit[],
+  emit: Observation,
+  name: string,
+) {
   const pins = value.observed.counts.pins;
   const start = performance.now();
   const cursor = value.search.search(query);
   try {
     const timing = await collect(cursor, expected, hits);
     assert.equal(value.observed.counts.pins, pins, "filename queries must not pin payload");
-    observe(value, emit, name, { timing, openThroughCheckpointMs: performance.now() - start, cut: expected });
-  } finally { await cursor.close(); }
+    observe(value, emit, name, {
+      timing,
+      openThroughCheckpointMs: performance.now() - start,
+      cut: expected,
+    });
+  } finally {
+    await cursor.close();
+  }
 }
 
 async function write(value: Fixture, path: string, edit: number, bytes: number) {
@@ -244,38 +330,76 @@ async function write(value: Fixture, path: string, edit: number, bytes: number) 
   return { current, acknowledged, ackMs: acknowledged - start };
 }
 
-function textHits(current: Awaited<ReturnType<typeof stat>>, path: string, matched: boolean): SearchHit[] {
-  return matched ? [{ kind: "text", id: current.id, version: current.version, path, offset: 0, length: 4 }] : [];
+function textHits(
+  current: Awaited<ReturnType<typeof stat>>,
+  path: string,
+  matched: boolean,
+): SearchHit[] {
+  return matched
+    ? [{ kind: "text", id: current.id, version: current.version, path, offset: 0, length: 4 }]
+    : [];
 }
 
-async function observedEdit(value: Fixture, cursor: SearchCursor, path: string, edit: number,
-  bytes: number, emit: Observation) {
+async function observedEdit(
+  value: Fixture,
+  cursor: SearchCursor,
+  path: string,
+  edit: number,
+  bytes: number,
+  emit: Observation,
+) {
   const { current, acknowledged, ackMs } = await write(value, path, edit, bytes);
   const pins = value.observed.counts.pins;
-  assert.deepEqual(await cursor.next(), {
-    kind: "delta", cut: current.cut, retract: [{ kind: "all" }], add: [],
-  }, "edit retracts all old hits before scan");
+  assert.deepEqual(
+    await cursor.next(),
+    {
+      kind: "delta",
+      cut: current.cut,
+      retract: [{ kind: "all" }],
+      add: [],
+    },
+    "edit retracts all old hits before scan",
+  );
   const retractMs = performance.now() - acknowledged;
   assert.equal(value.observed.counts.pins, pins, "no scan before retraction");
   const timing = await collect(cursor, current.cut, textHits(current, path, edit % 2 === 0));
   assert.equal(value.observed.counts.pins, pins + 1);
   assert.equal(value.observed.counts.pins, value.observed.counts.leaseCloses);
-  observe(value, emit, "edit", { edit, cut: current.cut, id: current.id, version: current.version,
-    ackMs, retractMs, ackThroughCheckpointMs: performance.now() - acknowledged, timing });
+  observe(value, emit, "edit", {
+    edit,
+    cut: current.cut,
+    id: current.id,
+    version: current.version,
+    ackMs,
+    retractMs,
+    ackThroughCheckpointMs: performance.now() - acknowledged,
+    timing,
+  });
 }
 
-async function gap(value: Fixture, cursor: SearchCursor, path: string, first: number,
-  bytes: number, emit: Observation) {
+async function gap(
+  value: Fixture,
+  cursor: SearchCursor,
+  path: string,
+  first: number,
+  bytes: number,
+  emit: Observation,
+) {
   const old = await stat(value, path);
   for (let edit = first; edit < first + 3; edit++) {
     const result = await write(value, path, edit, bytes);
-    observe(value, emit, "burst-edit", { edit, cut: result.current.cut, id: result.current.id, version: result.current.version, ackMs: result.ackMs });
+    observe(value, emit, "burst-edit", {
+      edit,
+      cut: result.current.cut,
+      id: result.current.id,
+      version: result.current.version,
+      ackMs: result.ackMs,
+    });
   }
   const current = await stat(value, path);
   const pins = value.observed.counts.pins;
   const page = await cursor.next();
   assert.equal(page.kind, "gap", "three real edits overflow two-record ring");
-  if (page.kind !== "gap") throw new Error(`expected gap, got ${page.kind}`);
   assert.deepEqual(page.current, current.cut);
   assert.equal(page.oldestAvailable.history, current.cut.watermark.history);
   assert.equal(page.oldestAvailable.seq, current.cut.watermark.seq - 1n);
@@ -299,42 +423,91 @@ export async function runSearchW6(profileName: Profile, emit: Observation) {
   assert.equal(initial.watermark.seq, 0n);
   const original = await stat(value, path);
   const nameHit: SearchHit = { kind: "file", id: original.id, version: original.version, path };
-  observe(value, emit, "seeded", { profile: profileName, nodes: profile.files + profile.largeFiles + profile.directories + 1,
-    files: profile.files + profile.largeFiles, cut: initial, limits: WORKSPACE_SEARCH_LIMITS });
-  await initialQuery(value, { kind: "files", prefix: "/", text: `f${padded(profile.files - 1)}` }, initial, [nameHit], emit, "full");
-  await initialQuery(value, { kind: "files", prefix: path, text: `f${padded(profile.files - 1)}` }, initial, [nameHit], emit, "narrow");
-  await initialQuery(value, { kind: "files", prefix: "/missing", text: "" }, initial, [], emit, "missing");
+  observe(value, emit, "seeded", {
+    profile: profileName,
+    nodes: profile.files + profile.largeFiles + profile.directories + 1,
+    files: profile.files + profile.largeFiles,
+    cut: initial,
+    limits: WORKSPACE_SEARCH_LIMITS,
+  });
+  await initialQuery(
+    value,
+    { kind: "files", prefix: "/", text: `f${padded(profile.files - 1)}` },
+    initial,
+    [nameHit],
+    emit,
+    "full",
+  );
+  await initialQuery(
+    value,
+    { kind: "files", prefix: path, text: `f${padded(profile.files - 1)}` },
+    initial,
+    [nameHit],
+    emit,
+    "narrow",
+  );
+  await initialQuery(
+    value,
+    { kind: "files", prefix: "/missing", text: "" },
+    initial,
+    [],
+    emit,
+    "missing",
+  );
   const cursor = value.search.search(query);
   try {
-    observe(value, emit, "text-initial", { timing: await collect(cursor, initial, textHits(original, path, true)) });
+    observe(value, emit, "text-initial", {
+      timing: await collect(cursor, initial, textHits(original, path, true)),
+    });
     for (let edit = 1; edit <= profile.edits - 4; edit++)
       await observedEdit(value, cursor, path, edit, profile.bytes, emit);
     const current = await gap(value, cursor, path, profile.edits - 3, profile.bytes, emit);
     const fresh = value.search.search(query);
     try {
-      observe(value, emit, "resync", { cut: current.cut,
-        timing: await collect(fresh, current.cut, textHits(current, path, false)) });
+      observe(value, emit, "resync", {
+        cut: current.cut,
+        timing: await collect(fresh, current.cut, textHits(current, path, false)),
+      });
       await observedEdit(value, fresh, path, profile.edits, profile.bytes, emit);
-    } finally { await fresh.close(); }
-  } finally { await cursor.close(); }
+    } finally {
+      await fresh.close();
+    }
+  } finally {
+    await cursor.close();
+  }
   const final = await topology(value.workspace, profile);
   assert.equal(value.mutations.count, profile.edits);
   assert.equal(value.mutations.bytes, profile.edits * profile.bytes);
   assert.equal(final.watermark.seq, BigInt(profile.edits));
   assert.equal(final.generation, BigInt(profile.edits));
   assert.equal(value.observed.counts.snapshots, profile.edits + 2);
-  assert.equal(value.observed.counts.snapshotEntries, (profile.edits + 2) * (profile.files + profile.largeFiles));
+  assert.equal(
+    value.observed.counts.snapshotEntries,
+    (profile.edits + 2) * (profile.files + profile.largeFiles),
+  );
   assert.equal(value.observed.counts.batches, profile.edits - 3);
   assert.equal(value.observed.counts.reads, profile.edits - 1);
   quiescent(value.service, value.client);
-  observe(value, emit, "complete", { edits: profile.edits, logicalWriteBytes: value.mutations.bytes,
-    cut: final, implementation: "full-snapshot rebuild, not incremental content index" });
-  return { edits: profile.edits, nodes: profile.files + profile.largeFiles + profile.directories + 1,
-    counts: { ...value.observed.counts } };
+  observe(value, emit, "complete", {
+    edits: profile.edits,
+    logicalWriteBytes: value.mutations.bytes,
+    cut: final,
+    implementation: "full-snapshot rebuild, not incremental content index",
+  });
+  return {
+    edits: profile.edits,
+    nodes: profile.files + profile.largeFiles + profile.directories + 1,
+    counts: { ...value.observed.counts },
+  };
 }
 
 if (import.meta.main) {
   assert.deepEqual(process.argv.slice(2), ["--run-w1-1000"], "explicit workload command required");
-  await runSearchW6("W1", (record) => process.stdout.write(`${JSON.stringify(record,
-    (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value)}\n`));
+  await runSearchW6("W1", (record) =>
+    process.stdout.write(
+      `${JSON.stringify(record, (_key, value: unknown) =>
+        typeof value === "bigint" ? value.toString() : value,
+      )}\n`,
+    ),
+  );
 }
