@@ -310,6 +310,7 @@ test("W6 incremental held old read ends at its own cut before real watermark gap
     expect(gap.current).toEqual(current.cut);
     expect(gap.oldestAvailable.history).toBe(current.cut.watermark.history);
     expect(gap.oldestAvailable.seq).toBeGreaterThan(old.cut.watermark.seq);
+    expect(gap.oldestAvailable.seq).toBe(current.cut.watermark.seq - 1n);
     expect(gap.resync).toBe("snapshot");
     consumer.accept(gap);
     expect(consumer.hits).toEqual([]);
