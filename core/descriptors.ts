@@ -54,21 +54,20 @@ function describeResource(resource: Resource, release?: () => void): OpenDescrip
 export class OpenDescription {
   private count = 0;
   get references(): number {
-    return this.count;
+    return this.count < 0 ? 0 : this.count;
   }
-  private released = false;
   constructor(
     public readonly resource: Resource,
     private readonly release?: () => void,
   ) {}
   retain(): void {
-    if (this.released) throw new Error("open description is closed");
+    if (this.count < 0) throw new Error("open description is closed");
     this.count++;
   }
   drop(): void {
-    if (this.count === 0) throw new Error("open description has no references");
+    if (this.count <= 0) throw new Error("open description has no references");
     if (--this.count === 0) {
-      this.released = true;
+      this.count = -1;
       this.release?.();
     }
   }
