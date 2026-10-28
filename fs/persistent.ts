@@ -26,6 +26,16 @@ import {
   type StorageBackend,
   type ReaderMetadataBudget,
 } from "./storage.js";
+import {
+  TRACE_ID,
+  TracedRevisions,
+  tagOrigin,
+  traceDetailed,
+  traceEvent,
+  traceFailure,
+  traceTransition,
+  type TraceFields,
+} from "./read-trace.js";
 
 interface CheckpointCaptureCost extends CheckpointCost {
   metadataBytes: number;
@@ -55,7 +65,7 @@ export class PersistentBackend extends MemoryBackend {
   private keys = new Map<number, string>();
   private committedKeys = new Map<number, string>();
   private detachedKeys = new Map<number, string>();
-  private revisions = new Map<number, number>();
+  private revisions = new TracedRevisions();
   private registeredNodes = new Map<number, Node>();
   private loading = new Map<FileHandle, Promise<void>>();
   private lastCommit: Promise<void> = Promise.resolve();
@@ -98,6 +108,7 @@ export class PersistentBackend extends MemoryBackend {
       }
       this.committedKeys = new Map(this.keys);
     } else this.dirty.add(fs.root);
+    console.warn(`[waffle-fs-trace] {"trace":"${TRACE_ID}","k":"enabled"}`);
     fs.onLinkChange = (node, delta) => this.changeLinks(node, delta);
     fs.onChange = (node) => {
       if (!this.detached.has(node)) {
@@ -286,6 +297,11 @@ export class PersistentBackend extends MemoryBackend {
       loaded,
       this.ensureIdentity(node),
     );
+    if (registered && loaded)
+      // Lock-free: sync() may run while planning already holds this file's lock.
+      traceTransition(handle, "syncMemfsOverSlot", {
+        resident: this.shared.traceSlot(handle).resident === true,
+      });
     if (!registered && loaded) {
       // The page pool owns the only mutable payload. Retaining initial MemFS buffers doubles
       // workspace memory and, after direct writes, would retain an obsolete second copy.
@@ -312,8 +328,11 @@ export class PersistentBackend extends MemoryBackend {
     if (
       !key ||
       (this.shared.hasFile(handle) && this.shared.revision(handle) !== this.revisions.get(handle))
-    )
-      throw new FilesystemError(6, "cold revision is not retained");
+    ) {
+      const error = new FilesystemError(6, "cold revision is not retained");
+      const fields = { sub: key ? "staleRevision" : "noKey", offset, length, full };
+      throw this.traceColdFailure("persistentA", handle, node, fields, error);
+    }
     const size = this.readMetadata(node).size;
     const retention = this.storage.retainPayload(key, size, metadata);
     return { kind: "cold", key, size, storage: this.storage, retention };
@@ -331,12 +350,19 @@ export class PersistentBackend extends MemoryBackend {
     if (!(this.fs.permissions(handle).access & 4)) throw new FilesystemError(2);
     const node = this.fs.nodeForHandle(handle);
     if (node.kind !== "file") throw new FilesystemError(31);
+    const before = { ...this.shared.traceSlot(handle), memfs: node.size === undefined };
     this.sync(handle);
     if (this.shared.isResident(handle)) return;
+    if (node.size === undefined)
+      traceTransition(handle, "bShape", { hasFile: this.shared.hasFile(handle) });
     const count = Math.min(length, PAGE, Math.max(0, this.readMetadata(node).size - offset));
     if (!count) return Promise.resolve(new Uint8Array());
     const backing = this.selectReadBacking(node, offset, count);
-    if (backing.kind !== "cold") throw new FilesystemError(6);
+    if (backing.kind !== "cold") {
+      const error = new FilesystemError(6);
+      const fields = { backing: backing.kind, offset, length: count, before };
+      throw this.traceColdFailure("persistentB", handle, node, fields, error);
+    }
     const drained = Promise.withResolvers<void>();
     this.ownWork(drained.promise);
     return this.readDescriptorRange(backing, offset, count, cancelled).finally(() => {
@@ -357,9 +383,79 @@ export class PersistentBackend extends MemoryBackend {
     if (bytes.length !== length) throw new Error("Short retained descriptor range");
     return bytes;
   }
+  /** DIAGNOSTIC: record a cold-read errno 6 with the persistent and shared state behind it. */
+  private traceColdFailure(
+    kind: string,
+    handle: FileHandle,
+    node: FileNode,
+    fields: TraceFields,
+    error: FilesystemError,
+  ): FilesystemError {
+    const state = { ...fields, ...this.traceState(handle, node) };
+    return tagOrigin(error, traceFailure(kind, state, handle));
+  }
+  private traceState(handle: FileHandle, node: FileNode): TraceFields {
+    const registered = this.registeredNodes.get(handle);
+    const resources = this.shared.resources();
+    const slot = this.shared.traceSlot(handle);
+    return {
+      ino: node.ino,
+      path: traceDetailed() ? this.tracePath(node) : null,
+      nodeSize: node.size ?? null,
+      memfs: node.size === undefined,
+      // retained = this owner's clean baseline; current = shared slot revision.
+      retained: this.revisions.get(handle) ?? null,
+      current: slot.slot ? slot.rev : null,
+      hasFile: this.shared.hasFile(handle),
+      key: this.keys.has(node.ino),
+      committedKey: this.committedKeys.has(node.ino),
+      detachedKey: this.detachedKeys.has(node.ino),
+      keyIsCommitted: this.keys.get(node.ino) === this.committedKeys.get(node.ino),
+      registeredNode: registered === node ? "same" : registered ? "other" : "none",
+      linked: this.nodes.get(node.ino) === node,
+      links: this.links.get(node.ino) ?? 0,
+      detached: this.detached.has(node),
+      dirtyNode: this.dirty.has(node),
+      loading: this.loading.has(handle),
+      generation: this.generation,
+      checkpointEpoch: this.checkpointEpoch,
+      pendingCheckpoints: this.pendingCheckpoints,
+      publication: this.shared.publication !== undefined,
+      files: resources.files,
+      usedBytes: resources.usedBytes,
+      maxBytes: resources.maxBytes,
+      slot,
+      dirty: this.shared.dirtyAdmission.diagnostics(resources.usedBytes),
+    };
+  }
+  /** DIAGNOSTIC: the first linked path of a node, bounded by a fixed visit budget. */
+  private tracePath(target: Node): string | null {
+    const stack: [DirNode, string][] = [[this.fs.root, ""]];
+    for (let visits = 0; stack.length && visits < 300_000; visits++) {
+      const [dir, prefix] = stack.pop()!;
+      const found = this.traceChild(dir, prefix, target, stack);
+      if (found !== undefined) return found;
+    }
+    return null;
+  }
+  private traceChild(
+    dir: DirNode,
+    prefix: string,
+    target: Node,
+    stack: [DirNode, string][],
+  ): string | undefined {
+    for (const [name, child] of dir.children) {
+      if (child === target) return `${prefix}/${name}`;
+      if (child.kind === "dir") stack.push([child, `${prefix}/${name}`]);
+    }
+    return undefined;
+  }
   private evictClean(except?: FileHandle): void {
     // Registration is bounded independently of workspace size. Idle metadata and clean payload
     // slots may be reclaimed; held capabilities keep their identity and dirty bytes stay resident.
+    const before = this.shared.resources();
+    let evicted = 0,
+      unloaded = 0;
     for (const handle of this.shared.registeredHandles()) {
       if (handle === except || this.loading.has(handle)) continue;
       const revision = this.shared.revision(handle);
@@ -381,10 +477,20 @@ export class PersistentBackend extends MemoryBackend {
       node.size = stat.size;
       node.mtime = stat.mtime;
       if (this.shared.evict(handle, revision)) {
+        evicted++;
         this.revisions.delete(handle);
         this.registeredNodes.delete(handle);
-      } else this.shared.unload(handle, revision);
+      } else if (this.shared.unload(handle, revision)) unloaded++;
     }
+    if (evicted || unloaded)
+      traceEvent("evictClean", {
+        except: except ?? null,
+        evicted,
+        unloaded,
+        files: before.files,
+        usedBytes: before.usedBytes,
+        maxBytes: before.maxBytes,
+      });
   }
   private ensureLoaded(handle: FileHandle): void | Promise<void> {
     const node = this.fs.nodeForHandle(handle);
@@ -400,6 +506,7 @@ export class PersistentBackend extends MemoryBackend {
     // The asynchronous preparation owns a pin independently of the requesting capability.
     // A namespace replacement, cancellation or trim may otherwise reclaim its slot mid-read.
     this.retain(handle);
+    traceTransition(handle, "load", { key: key !== undefined, rev: revision ?? null });
     const load = Promise.resolve()
       .then(async () => {
         if (this.stopped || publication?.stopped || this.shared !== shared) return;
@@ -414,8 +521,18 @@ export class PersistentBackend extends MemoryBackend {
           this.registeredNodes.get(handle) !== node ||
           this.shared.revision(handle) !== revision ||
           this.shared.isResident(handle)
-        )
+        ) {
+          const slot = this.shared.traceSlot(handle);
+          traceTransition(handle, "loadSkipped", {
+            stopped: this.stopped,
+            sameShared: this.shared === shared,
+            sameNode: this.registeredNodes.get(handle) === node,
+            expected: revision ?? null,
+            current: slot.slot ? (slot.rev as number) : null,
+            resident: slot.resident === true,
+          });
           return;
+        }
         if (data.length !== node.size)
           throw new Error(`persisted filesystem payload size mismatch for inode ${node.ino}`);
         const resources = this.shared.resources();
@@ -499,7 +616,15 @@ export class PersistentBackend extends MemoryBackend {
   ): unknown {
     this.assertAdmitting();
     if (operation === "dirtyWait") return;
-    return super.execute(operation, args, data);
+    const result = super.execute(operation, args, data);
+    if (typeof args[0] === "number") this.traceColdOp(operation, args[0]);
+    return result;
+  }
+  /** DIAGNOSTIC: a handle operation that left its slot cold, with the revision it left. */
+  private traceColdOp(operation: string, handle: FileHandle): void {
+    const slot = this.shared.traceSlot(handle);
+    if (!slot.slot || slot.kind !== 1 || slot.resident) return;
+    traceTransition(handle, "coldOp", { op: operation, rev: slot.rev as number });
   }
   dirtyPressure() {
     return this.shared.dirtyAdmission.diagnostics(this.shared.resources().usedBytes);
@@ -510,7 +635,12 @@ export class PersistentBackend extends MemoryBackend {
     const admission = this.shared.dirtyAdmission;
     if (admission.change !== changed) return;
     const pending = this.pressure.diagnostics().pendingOperations > 0;
-    if (!pending && !admission.hasDebt) throw new DirtyCapacityError(true);
+    if (!pending && !admission.hasDebt) {
+      const error = new DirtyCapacityError(true);
+      const usedBytes = this.shared.resources().usedBytes;
+      const fields = { site: "noProgress", ...admission.diagnostics(usedBytes) };
+      throw tagOrigin(error, traceFailure("dirtyPermanent", fields, undefined, error));
+    }
     let failure: unknown;
     const wait = admission.wait(
       changed,

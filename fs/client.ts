@@ -1,6 +1,7 @@
 import { FilesystemWatch, type WatchOptions } from "./watch.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import { DirtyCapacityError } from "./dirty-admission.js";
+import { traceCount, traceFailure } from "./read-trace.js";
 import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachment.js";
 import { localPublication } from "./publication-internal.js";
 import {
@@ -150,7 +151,10 @@ export class FilesystemCompletion {
   /** Release a ready result that the caller does not need, while still delivering failures.
    * This never waits, decodes bytes or requests an overflow transfer. */
   releaseReady(): void {
-    if (!this.ready) throw new FilesystemError(6);
+    if (!this.ready) {
+      traceCount("clientPendingNotReady6");
+      throw new FilesystemError(6);
+    }
     try {
       this.check();
       this.consumed = true;
@@ -161,7 +165,10 @@ export class FilesystemCompletion {
   private check(): void {
     if (isRevoked(this.client.connection) || this.cells[6] || this.cells[0] === State.Cancelled)
       throw new FilesystemError(11);
-    if (this.cells[0] === State.Failed) throw new FilesystemError(this.cells[3]!);
+    if (this.cells[0] !== State.Failed) return;
+    // DIAGNOSTIC: the service completed this request Failed(6), not Pending or nonblocking.
+    if (this.cells[3] === 6) traceFailure("clientFailed6", { id: this.id, state: "Failed" });
+    throw new FilesystemError(this.cells[3]!);
   }
   private decode(bytes: Uint8Array): unknown {
     return this.cells[4] ? bytes : unpack(bytes);
@@ -692,7 +699,18 @@ export class FilesystemClient implements FileSystem {
     if (slot) mapSet(this.fileSlots, handle, slot);
     return slot;
   }
+  /** DIAGNOSTIC: a blocking read that got errno 6 from shared memory, not from the service. */
+  private traceBlockingDirect(
+    handle: FileHandle,
+    offset: number,
+    code: number,
+    error: unknown,
+  ): number {
+    if (code === 6) traceFailure("clientBlockingDirect6", { offset, via: "direct" }, handle, error);
+    return code;
+  }
   private directFailure(handle: FileHandle, error: unknown): number {
+    if (errno(error) === 6) traceCount("clientDirect6");
     if (error instanceof FilesystemError && error.errno === 8) mapDelete(this.fileSlots, handle);
     return errno(error);
   }
@@ -812,6 +830,7 @@ export class FilesystemClient implements FileSystem {
             offset,
             chunks.reduce((sum, chunk) => sum + chunk.length, 0),
           );
+          traceCount("clientNonblockingPending6");
           return -6;
         } catch (failure) {
           return -errno(failure);
@@ -1276,7 +1295,12 @@ export class FilesystemClient implements FileSystem {
         );
       } catch (error) {
         if (!(error instanceof MissingSegmentError) && !(error instanceof MissingDataError))
-          return -this.directFailure(handle, error);
+          return -this.traceBlockingDirect(
+            handle,
+            offset,
+            this.directFailure(handle, error),
+            error,
+          );
         // Only a standalone state can lack a segment; the service reply replaces every copied byte.
         try {
           let requested = 0;
@@ -1288,7 +1312,10 @@ export class FilesystemClient implements FileSystem {
           ]) as Uint8Array;
           return this.copyReadResult(chunks, bytes);
         } catch (failure) {
-          return -errno(failure);
+          const code = errno(failure);
+          if (code === 6)
+            traceFailure("clientReadFallback6", { offset, via: "service" }, handle, failure);
+          return -code;
         }
       }
     }

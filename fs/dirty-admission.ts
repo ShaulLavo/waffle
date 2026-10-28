@@ -1,5 +1,6 @@
 import { FilesystemError } from "./protocol.js";
 import type { CheckpointLimits, CheckpointCost } from "./checkpoint-pressure.js";
+import { tagOrigin, traceCount, traceFailure } from "./read-trace.js";
 
 export interface DirtyLimits {
   readonly maxBytes: number;
@@ -63,7 +64,36 @@ export class DirtyAdmission {
   }
   private reject(permanent = false): never {
     this.values[REJECTED]!++;
-    throw new DirtyCapacityError(permanent);
+    const error = new DirtyCapacityError(permanent);
+    // DIAGNOSTIC: a transient rejection is retried by the service, so only count it.
+    if (!permanent) {
+      traceCount("dirtyReject");
+      throw error;
+    }
+    throw tagOrigin(
+      error,
+      traceFailure("dirtyPermanent", this.traceValues("reject"), undefined, error),
+    );
+  }
+  /** DIAGNOSTIC: the ledger words, without resident bytes (callers differ in how they count them). */
+  private traceValues(site: string) {
+    return {
+      site,
+      dirtyCaptureBytes: this.values[DIRTY_BYTES]!,
+      dirtyMetadataUnits: this.values[DIRTY_METADATA]!,
+      namespaceUnits: this.values[NAMESPACE]!,
+      pinUnits: this.values[PINS]!,
+      immutableCopyBytes: this.values[COPIES]!,
+      immutableMetadataUnits: this.values[COPY_METADATA]!,
+      pendingOperations: this.values[OPERATIONS]!,
+      waiters: Atomics.load(this.signals, 1),
+      rejected: this.values[REJECTED]!,
+      captureBytes: this.values[CAPTURE_BYTES]!,
+      captureMetadata: this.values[CAPTURE_METADATA]!,
+      maxBytes: this.values[MAX_BYTES]!,
+      maxMetadataBytes: this.values[MAX_METADATA]!,
+      maxWaiters: this.values[MAX_WAITERS]!,
+    };
   }
   private metadata(): number {
     return (
@@ -168,13 +198,20 @@ export class DirtyAdmission {
     const count = Atomics.add(this.signals, 1, 1);
     if (count >= this.values[MAX_WAITERS]!) {
       Atomics.sub(this.signals, 1, 1);
-      throw new DirtyCapacityError(true);
+      const error = new DirtyCapacityError(true);
+      throw tagOrigin(
+        error,
+        traceFailure("dirtyPermanent", this.traceValues("waitersFull"), undefined, error),
+      );
     }
     try {
       while (Atomics.load(this.signals, 0) === changed) {
         if (cancelled()) throw new FilesystemError(11);
         const error = failure();
-        if (error !== undefined) throw error;
+        if (error !== undefined) {
+          traceFailure("dirtyWaiterFailed", this.traceValues("waiterFailure"), undefined, error);
+          throw error;
+        }
         await new Promise<void>((resolve) => setTimeout(resolve, 2));
       }
       if (cancelled()) throw new FilesystemError(11);

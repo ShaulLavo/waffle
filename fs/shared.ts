@@ -18,6 +18,7 @@ import {
   type FileVersion,
 } from "./file-identity.js";
 import { typedArraySet } from "../proc/intrinsics.js";
+import { traceTransition } from "./read-trace.js";
 import {
   PublicationDomain,
   type PublicationAdmission,
@@ -785,7 +786,14 @@ export class SharedFilesystemState {
       this.lock(this.at(slot, FILE_LOCK));
       let pinned = false;
       try {
-        if (this.refreshRegistered(slot, stat)) return;
+        if (this.refreshRegistered(slot, stat)) {
+          if (stat.kind === "file")
+            traceTransition(handle, "refresh", {
+              resident: (this.slots[this.at(slot, REVISION_STATE)]! & RESIDENT) !== 0,
+              nlink: stat.nlink,
+            });
+          return;
+        }
         this.dirtyAdmission.pin(1, this.residentBytes());
         pinned = true;
         const loaded = resident || stat.size === 0;
@@ -812,6 +820,14 @@ export class SharedFilesystemState {
           Math.floor(revision / 0x100000000) * 2 + (loaded ? RESIDENT : 0);
         if (identity) this.installIdentity(slot, identity);
         Atomics.store(this.slots, this.at(slot, HANDLE), handle + 1);
+        if (stat.kind === "file")
+          traceTransition(handle, "register", {
+            slot,
+            resident: loaded,
+            size: stat.size,
+            rev: revision,
+            data: data?.length ?? 0,
+          });
       } catch (error) {
         if (pinned) this.dirtyAdmission.pin(-1, this.residentBytes());
         throw error;
@@ -887,6 +903,7 @@ export class SharedFilesystemState {
         this.allocate(slot, Math.ceil(data.length / PAGE));
         this.copyInto(slot, data, 0);
         this.slots[this.at(slot, REVISION_STATE)]! |= RESIDENT;
+        traceTransition(handle, "hydrate", { size: data.length, rev: this.getRevision(slot) });
       } finally {
         this.unlock(this.at(slot, FILE_LOCK));
       }
@@ -1002,8 +1019,9 @@ export class SharedFilesystemState {
           this.slots[this.at(slot, REFS)] !== 0 ||
           this.getRevision(slot) !== revision
         )
-          return false;
+          return this.traceRefused(handle, slot, "evictRefused", revision);
         this.freeLocked(slot);
+        traceTransition(handle, "evicted", { rev: revision });
         return true;
       } finally {
         this.unlock(this.at(slot, FILE_LOCK));
@@ -1025,10 +1043,15 @@ export class SharedFilesystemState {
           this.slots[this.at(slot, 0)] !== 1 ||
           this.getRevision(slot) !== revision
         )
-          return false;
+          return this.traceRefused(handle, slot, "unloadRefused", revision);
         this.freePagesLocked(slot);
         if (this.slots[this.at(slot, FILE_SIZE)])
           this.slots[this.at(slot, REVISION_STATE)]! &= ~RESIDENT;
+        traceTransition(handle, "unloaded", {
+          rev: revision,
+          resident: (this.slots[this.at(slot, REVISION_STATE)]! & RESIDENT) !== 0,
+          refs: this.slots[this.at(slot, REFS)]!,
+        });
         return true;
       } finally {
         this.unlock(this.at(slot, FILE_LOCK));
@@ -1036,6 +1059,42 @@ export class SharedFilesystemState {
     } finally {
       this.globalUnlock();
     }
+  }
+  /** DIAGNOSTIC: the caller holds the file lock. Records why evict/unload kept a slot. */
+  private traceRefused(handle: FileHandle, slot: number, kind: string, revision: number): false {
+    traceTransition(handle, kind, {
+      rev: revision,
+      current: this.getRevision(slot),
+      handleMatch: this.slots[this.at(slot, HANDLE)] === handle + 1,
+      kind: this.slots[this.at(slot, 0)]!,
+      refs: this.slots[this.at(slot, REFS)]!,
+    });
+    return false;
+  }
+  /** DIAGNOSTIC: one slot's words, read without taking any lock. Values may be mid-update. */
+  traceSlot(handle: FileHandle): Record<string, number | string | boolean> {
+    const slot = this.findSlot(handle);
+    if (!slot) return { slot: 0 };
+    const word = (offset: number) => Atomics.load(this.slots, this.at(slot, offset));
+    return {
+      slot,
+      kind: word(0),
+      handleMatch: word(HANDLE) === handle + 1,
+      ino: word(INO),
+      size: word(FILE_SIZE),
+      rev: this.getRevision(slot),
+      resident: (word(REVISION_STATE) & RESIDENT) !== 0,
+      refs: word(REFS),
+      unlinked: word(UNLINKED),
+      pages: word(CAPACITY),
+      dirtyMark: word(DIRTY_MARK),
+      dirtySize: word(DIRTY_SIZE),
+      lockOwner: word(FILE_LOCK),
+      identityVersion: String(readIdentityWords(this.slots, this.at(slot, FILE_VERSION))),
+      freedFloor:
+        (Atomics.load(this.cells, FREED_REVISION_HIGH) >>> 0) * 0x100000000 +
+        (Atomics.load(this.cells, FREED_REVISION_LOW) >>> 0),
+    };
   }
   info(
     handle: FileHandle,

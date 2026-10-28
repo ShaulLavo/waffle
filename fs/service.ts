@@ -4,6 +4,7 @@ import type { ResolvedPath } from "../core/filesystem.js";
 import { ReaderLifetime } from "./workspace-protocol.js";
 import { WorkspaceReadAuthority, WorkspaceReadBudget } from "./workspace-read.js";
 import { DirtyCapacityError } from "./dirty-admission.js";
+import { traceCount, traceFailure } from "./read-trace.js";
 import { NamespaceAuthority } from "./workspace-namespace.js";
 import { ResidentGrantAuthority } from "./publication-grant.js";
 import {
@@ -655,6 +656,8 @@ export class FilesystemService {
     let preparing = false;
     let admission: PublicationAdmission | undefined;
     let dirtyRetry: number | undefined;
+    // DIAGNOSTIC: which part of this request threw, for the errno 6 record below.
+    let stage = "check";
     const epoch = new Int32Array(session.connection.epoch);
     try {
       if (isRevoked(session.connection) || !this.sessions.has(session) || Atomics.load(cells, 6))
@@ -666,8 +669,11 @@ export class FilesystemService {
       if (session.connection.publication && input.publication)
         admission = publicationAdmission(input.publication);
       this.checkRequest(session, operation, args);
+      stage = "preparedFailure";
       if (prepared?.failure) throw prepared.failure.error;
+      stage = "access";
       this.assertBackendAccess();
+      stage = "prepare";
       const continuation = this.prepareRequest(
         session,
         id,
@@ -683,6 +689,7 @@ export class FilesystemService {
         return;
       }
       // From here to completion the serial execute queue owns the request again.
+      stage = "execute";
       this.releasePrepared(session, prepared);
       const local = this.backend instanceof MemoryBackend && this.backend.shared.publication;
       mutation = mutations.has(operation) && !local;
@@ -700,6 +707,7 @@ export class FilesystemService {
       for (const segment of segments)
         for (const peer of this.sessions)
           peer.connection.port.postMessage({ segment: segment.buffer, index: segment.index });
+      stage = "response";
       state = this.writeResponse(session, id, cells, bytes, value);
     } catch (error) {
       this.discardResponse(session, id);
@@ -710,6 +718,7 @@ export class FilesystemService {
         this.backend instanceof MemoryBackend
       ) {
         dirtyRetry = this.backend.shared.dirtyAdmission.change;
+        traceCount("serviceDirtyRetry");
         prepared ??= { handles: [] };
         const input = unpack(bytes.subarray(0, cells[1]!));
         this.checkRequest(session, input.operation, input.args, prepared.handles);
@@ -717,6 +726,7 @@ export class FilesystemService {
       } else {
         cells[3] = errno(error);
         state = cells[3] === 11 ? State.Cancelled : State.Failed;
+        this.traceFailed6(id, cells, bytes, stage, prepared, error);
       }
     } finally {
       // Allocation may complete before cancellation/failure. Publish every allocated segment,
@@ -751,6 +761,37 @@ export class FilesystemService {
       );
       this.joinPreparation(session, id, buffer, prepared, wait);
     }
+  }
+  /** DIAGNOSTIC: every request that completes State.Failed with errno 6, whatever threw it. */
+  private traceFailed6(
+    id: number,
+    cells: Int32Array,
+    bytes: Uint8Array,
+    stage: string,
+    prepared: PreparedRequest | undefined,
+    error: unknown,
+  ): void {
+    if (cells[3] !== 6) return;
+    let input: { operation?: unknown; args?: unknown[] } = {};
+    try {
+      input = unpack(bytes.subarray(0, cells[1]!));
+    } catch {}
+    const args = Array.isArray(input.args) ? input.args : [];
+    const handle = typeof args[0] === "number" ? args[0] : undefined;
+    const fields = {
+      id,
+      op: typeof input.operation === "string" ? input.operation : null,
+      // read args are [handle, length, offset]; only scalar arguments are kept.
+      args: args
+        .slice(0, 4)
+        .map((arg) => (typeof arg === "number" || typeof arg === "boolean" ? arg : typeof arg)),
+      stage,
+      state: "Failed",
+      prepared: prepared
+        ? { failure: prepared.failure !== undefined, read: prepared.read !== undefined }
+        : null,
+    };
+    traceFailure("serviceFailed6", fields, handle, error);
   }
   private writeResponse(
     session: Session,
