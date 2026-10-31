@@ -962,9 +962,59 @@ test("checksums has a bounded leaf using the existing producer route", () => {
     /build:network|program-release|programs:(?:integration|check|prepare|pack|packed)/,
   );
   expect(commands).not.toContain("build-date");
-  expect(commands).not.toContain("test:checksums:oracle");
+  expect(
+    steps.filter((step) => step.run === "bun run --cwd packages/coreutils test:checksums:oracle"),
+  ).toHaveLength(1);
   expect(steps[oracle]?.run).toBe(
     "node packages/coreutils/scripts/build-native-checksum-oracle.ts --verify-only",
+  );
+});
+
+test("checksums fetches pinned Cargo sources before preparing the checksum leaf", () => {
+  const steps = stepsFor("coreutils-checksums");
+  const cache = steps.findIndex((step) => step.id === "checksum-cache");
+  const rust = steps.findIndex((step) => step.uses === "dtolnay/rust-toolchain@stable");
+  const fetches = steps.filter((step) => step.run === "cargo fetch --locked");
+  expect(fetches).toHaveLength(1);
+  const fetch = fetches[0];
+  expect(fetch?.if).toBeUndefined();
+  const fetched = steps.indexOf(record(fetch));
+  const producer = steps.findIndex(
+    (step) => step.run === "bun run --cwd packages/coreutils build:checksums",
+  );
+  expect(cache).toBeGreaterThanOrEqual(0);
+  expect(fetched).toBeGreaterThan(cache);
+  expect(fetched).toBeGreaterThan(rust);
+  expect(producer).toBeGreaterThan(fetched);
+  for (const path of ["Cargo.toml", "Cargo.lock"])
+    expect(selected("checksums", path), path).toBe(true);
+});
+
+test("checksums saves only the qualified native oracle before guest production can fail", () => {
+  const steps = stepsFor("coreutils-checksums");
+  const restore = steps.find((step) => step.id === "checksum-native-oracle");
+  const verified = steps.findIndex(
+    (step) => step.name === "Verify the pinned GNU 9.12 checksum oracle",
+  );
+  const qualified = steps.findIndex(
+    (step) => step.run === "bun run --cwd packages/coreutils test:checksums:oracle",
+  );
+  const save = steps.findIndex(
+    (step) => step.name === "Save the qualified native GNU checksum oracle",
+  );
+  const producer = steps.findIndex(
+    (step) => step.run === "bun run --cwd packages/coreutils build:checksums",
+  );
+  expect(restore?.uses).toBe("actions/cache/restore@v4");
+  expect(qualified).toBeGreaterThan(verified);
+  expect(steps[qualified]?.if).toBe("steps.checksum-native-oracle.outputs.cache-hit != 'true'");
+  expect(save).toBeGreaterThan(qualified);
+  expect(producer).toBeGreaterThan(save);
+  expect(steps[save]?.uses).toBe("actions/cache/save@v4");
+  expect(steps[save]?.if).toBe("steps.checksum-native-oracle.outputs.cache-hit != 'true'");
+  expect(record(steps[save]?.with).path).toBe(record(restore?.with).path);
+  expect(record(steps[save]?.with).key).toBe(
+    "${{ steps.checksum-native-oracle.outputs.cache-primary-key }}",
   );
 });
 
@@ -1012,7 +1062,7 @@ test("checksums caches the pinned toolchain, Cargo inputs and actual build outpu
     ".build/gnu-checksum-native-oracle/metadata.json",
   );
   const native = steps.find((step) => step.id === "checksum-native-oracle");
-  expect(native?.uses).toBe("actions/cache@v4");
+  expect(native?.uses).toBe("actions/cache/restore@v4");
   expect(record(native?.with).path).toBe(".build/gnu-checksum-native-oracle");
   expect(String(record(native?.with).key)).toContain("steps.checksum-oracle-identity.outputs.key");
   expect(String(record(native?.with).key)).toContain(

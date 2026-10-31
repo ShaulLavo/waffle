@@ -91,6 +91,8 @@ jobs:
               - ".github/actions/program-optimizer/action.yml"
               - "package.json"
               - "bun.lock"
+              - "Cargo.toml"
+              - "Cargo.lock"
               - "rust-toolchain.toml"
               - "tools/program-build-tools.ts"
               - "tools/program-optimize.ts"
@@ -1035,6 +1037,8 @@ jobs:
         with:
           toolchain: 1.98.1
           targets: wasm32-wasip1
+      - name: Fetch locked Cargo sources before checksum source preparation
+        run: cargo fetch --locked
       - uses: ./.github/actions/program-optimizer
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run prepare:package
@@ -1046,7 +1050,7 @@ jobs:
           test -n "${ImageVersion:-}"
           echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
           echo "key=$(node packages/coreutils/scripts/build-native-checksum-oracle.ts --identity)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: checksum-native-oracle
         with:
           path: .build/gnu-checksum-native-oracle
@@ -1058,6 +1062,15 @@ jobs:
           GNU_CHECKSUM_ORACLE_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Verify the pinned GNU 9.12 checksum oracle
         run: node packages/coreutils/scripts/build-native-checksum-oracle.ts --verify-only
+      - name: Reproduce the pinned GNU checksum observations before caching
+        if: steps.checksum-native-oracle.outputs.cache-hit != 'true'
+        run: bun run --cwd packages/coreutils test:checksums:oracle
+      - name: Save the qualified native GNU checksum oracle
+        if: steps.checksum-native-oracle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/gnu-checksum-native-oracle
+          key: ${{ steps.checksum-native-oracle.outputs.cache-primary-key }}
       - name: Build the nine checksum guests once through the existing leaf route
         run: bun run --cwd packages/coreutils build:checksums
         env:
