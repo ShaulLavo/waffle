@@ -1,4 +1,5 @@
 import type { WatchBatch } from "../fs/watch.js";
+import { f13Diag, f13Stack } from "../fs/f13-diag.js";
 
 export class FilesystemError extends Error {
   constructor(
@@ -6,6 +7,7 @@ export class FilesystemError extends Error {
     message = `filesystem errno ${errno}`,
   ) {
     super(message);
+    if (errno === 11) f13Diag("e11", `${message} :: ${f13Stack()}`);
   }
 }
 

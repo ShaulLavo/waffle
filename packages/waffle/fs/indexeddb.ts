@@ -1,3 +1,4 @@
+import { f13Diag } from "./f13-diag.js";
 import {
   STAGED_FORMAT,
   STAGING_LIMITS,
@@ -1767,7 +1768,11 @@ export class IndexedDBStorage implements StorageBackend {
     return this.enqueue(async () => {
       try {
         await this.initialize();
+        const f13t0 = performance.now();
         await this.commit(copy);
+        const f13t = performance.now() - f13t0;
+        if (f13t > 400)
+          f13Diag("commit", `ms=${Math.round(f13t)} upserts=${copy.upserts.length} data=${copy.data.size}`);
         this.persistenceError = undefined;
       } catch (error) {
         this.persistenceError = error;

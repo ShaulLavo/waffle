@@ -1,4 +1,5 @@
 import { commandDisposals, commandOwners } from "./browser/command-owner.js";
+import { f13Listen } from "./fs/f13-diag.js";
 import { installSharedControlAllocator } from "./memory/control.js";
 import { defaultSharedMemoryPlatform, validateDeclaration } from "./memory/platform.js";
 import {
@@ -458,6 +459,7 @@ function sourceTime(): number | undefined {
 }
 
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
+  f13Listen();
   const observeOperations = options.observeOperations === true;
   if (owners[ownerKey] !== undefined) throw new Error("A live page runtime already owns this page");
   const token: { display?: Promise<RuntimeDisplayOwner | undefined>; disposal?: Promise<void> } =

@@ -1,5 +1,6 @@
 import type { FileHandle, ResolvedPath } from "../core/index.js";
 import { fileTimeMs } from "../core/filesystem.js";
+import { f13Diag } from "./f13-diag.js";
 import type { FilesystemBackend, MemoryBackendSharedRoot } from "./backend.js";
 import { IndexedDBStorage, readIndexedDBEpochMetadata } from "./indexeddb.js";
 import type { MemoryBudget } from "./memory-budget.js";
@@ -1899,7 +1900,10 @@ export class MultiTabBackend implements FilesystemBackend {
   private async confirmBrokerAndStorage(attemptId: string): Promise<boolean> {
     if (this.ownershipLost || this.leaseClosed || this.currentAttemptId !== attemptId) return false;
     if (!this.persistent || this.persistent.isTerminallyFailed()) return false;
+    const q0 = performance.now();
     const snap = await this.locks.query();
+    const q1 = performance.now();
+    (this as any).f13LockMs = q1 - q0;
     const hasStorage = !!snap.held?.some(
       (l) => l.name === this.storageLockName && l.clientId === this.selfLockClientId,
     );
@@ -1908,7 +1912,10 @@ export class MultiTabBackend implements FilesystemBackend {
       !!claimName &&
       !!snap.held?.some((l) => l.name === claimName && l.clientId === this.selfLockClientId);
     if (!hasStorage || !hasClaim) return false;
-    return this.persistent.verifyStorageEpoch();
+    const e0 = performance.now();
+    const verified = await this.persistent.verifyStorageEpoch();
+    (this as any).f13EpochMs = performance.now() - e0;
+    return verified;
   }
 
   async renewLeaseNow(expectedAttemptId = this.currentAttemptId): Promise<boolean> {
@@ -1948,7 +1955,14 @@ export class MultiTabBackend implements FilesystemBackend {
         this.leaseMonoDeadline = nextMono;
         this.leaseWallDeadline = nextWall;
       }
-      return this.isLeaseValid();
+      const valid = this.isLeaseValid();
+      const took = performance.now() - startMono;
+      if (took > 300 || !valid)
+        f13Diag(
+          "renew",
+          `took=${Math.round(took)} lock=${Math.round((this as any).f13LockMs ?? -1)} epoch=${Math.round((this as any).f13EpochMs ?? -1)} valid=${valid} admitted=${this.hostAdmittedCount}`,
+        );
+      return valid;
     } catch (_error) {
       if (this.persistent?.isTerminallyFailed()) {
         this.enterTerminalStorageFailure(this.persistent.terminalFailureReason());
@@ -1961,7 +1975,11 @@ export class MultiTabBackend implements FilesystemBackend {
 
   private startHostTimers(): void {
     this.stopHostTimers();
+    let f13Last = performance.now();
     this.leaseTimer = setInterval(() => {
+      const f13Now = performance.now();
+      if (f13Now - f13Last > 900) f13Diag("timer", `gap=${Math.round(f13Now - f13Last)} valid=${this.isLeaseValid()}`);
+      f13Last = f13Now;
       if (this.role !== "host" || this.leaseClosed || this.terminalFailure) return;
       void this.renewLeaseNow();
     }, this.timings.leaseRenewMs);
@@ -5413,7 +5431,15 @@ export class MultiTabBackend implements FilesystemBackend {
   // ---------------------------------------------------------------------------
 
   private enqueueHostSerial<T>(fn: () => T | Promise<T>): Promise<T> {
-    const next = this.hostQueue.then(fn);
+    const next = this.hostQueue.then(() => {
+      const t0 = performance.now();
+      try {
+        return fn();
+      } finally {
+        const t = performance.now() - t0;
+        if (t > 200) f13Diag("serial", `sync=${Math.round(t)}`);
+      }
+    });
     this.hostQueue = next.then(
       () => {},
       () => {},
@@ -5536,6 +5562,7 @@ export class MultiTabBackend implements FilesystemBackend {
       performance.now() + this.timings.leaseDurationMs * LEASE_RENEWAL_BUDGET_LEASES);
     for (let attempt = 0; this.leaseOnlyLapsed(admittedTerm); attempt++) {
       if ((attempt > 0 || !fresh) && performance.now() >= deadline) {
+        f13Diag("budget", `attempts=${attempt} fresh=${fresh}`);
         throw new FilesystemError(11, "host lease could not be renewed");
       }
       if (attempt > 0) await this.pauseBeforeRenewal(cancelled);
