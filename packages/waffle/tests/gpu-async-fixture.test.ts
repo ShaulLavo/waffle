@@ -82,9 +82,11 @@ describe.skipIf(!wasm)(
       );
       for (const vector of expected.commands) {
         const opcode = Number.parseInt(vector.hex.slice(0, 2), 16);
-        expect(
-          vectors.get(opcode === 115 ? "map" : opcode === 116 ? "unmap" : `query-${opcode}`),
-        ).toBe(vector.hex.replaceAll(/\s/g, ""));
+        let key: string;
+        if (opcode === 115) key = "map";
+        else if (opcode === 116) key = "unmap";
+        else key = `query-${opcode}`;
+        expect(vectors.get(key)).toBe(vector.hex.replaceAll(/\s/g, ""));
       }
       expect(vectors.get("writes")).toBe(expected.private.hex.replaceAll(/\s/g, ""));
       expect(control.commands).toEqual([]);

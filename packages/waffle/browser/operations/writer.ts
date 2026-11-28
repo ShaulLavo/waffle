@@ -21,6 +21,11 @@ export interface OperationWriter {
 
 const staleCapture = new Error("Operation capture was retired");
 
+function resultCountField(result: ResultCode): number {
+  if (result === Result.completed) return Field.completed;
+  return result <= Result.filesystemCancelled ? Field.cancelled : Field.failed;
+}
+
 class Writer implements OperationWriter {
   #sequence: number;
   #started: number | undefined;
@@ -58,12 +63,7 @@ class Writer implements OperationWriter {
   private finish(result: ResultCode, started: number | undefined): void {
     try {
       if (!this.open()) return;
-      const count =
-        result === Result.completed
-          ? Field.completed
-          : result <= Result.filesystemCancelled
-            ? Field.cancelled
-            : Field.failed;
+      const count = resultCountField(result);
       const previous = this.cells.read(this.offset + count);
       if (previous === undefined) throw staleCapture;
       this.put(count, previous === MAX_VALUE ? previous : previous + 1);

@@ -59,8 +59,13 @@ function native(id: number, done = id === 1) {
     payloadBytes: 0,
   };
 }
+function serviceOwners(at: number): number[] {
+  if (at < 10) return [1];
+  return at < 50 ? [1, 2] : [1, 2, 3];
+}
+
 function service(at: number) {
-  const ids = at < 10 ? [1] : at < 50 ? [1, 2] : [1, 2, 3];
+  const ids = serviceOwners(at);
   const points = [10, 30, 50, 70, 90].filter((time) => time <= at);
   const aggregate = { maxMs: 1, totalMs: 1, count: 1 };
   const calls: Record<string, typeof aggregate> = { "2:draw": aggregate };

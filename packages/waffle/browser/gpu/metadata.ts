@@ -1,6 +1,6 @@
 import type { CallLayout, WireTables } from "../../tooling/gpu-stream-model.js";
 import { gpuDictionaryMembers, gpuStream } from "./generated/tables.js";
-import { outputStruct, wireNumber, type WireObject } from "./codec.js";
+import { outputStruct, utf8CodePointLength, wireNumber, type WireObject } from "./codec.js";
 import { nativeCall, nativeObject, type Dictionary } from "./lowering.js";
 import type { CompletionOwner } from "./completions.js";
 import { GpuCallError, GpuResourceError, ServiceCredit } from "./protocol.js";
@@ -321,7 +321,7 @@ export function compilationMessages(
     const width = code > 0xffff ? 2 : 1;
     if (sorted[next] !== undefined && (sorted[next] ?? 0) < index + width)
       throw new GpuCallError("Native location splits a surrogate pair");
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    bytes += utf8CodePointLength(code);
     index += width;
     if (code === 10) {
       line++;

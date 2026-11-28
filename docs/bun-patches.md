@@ -849,7 +849,7 @@ native Safari support or desktop parity. Guest code is not instrumented.
 ## Upstream ncurses clear
 
 `packages/coreutils/clear/` builds `clear` from pinned upstream `ncurses 6.6`
-(`20251230`, `https://invisible-mirror.net/archives/ncurses/ncurses-6.6.tar.gz`,
+(`20251230`, `https://ftp.gnu.org/gnu/ncurses/ncurses-6.6.tar.gz`,
 archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`)
 under the `MIT-open-group` license. The upstream paths are `progs/clear.c`,
 `progs/clear_cmd.c`, `progs/tty_settings.c`, `ncurses/tinfo/`, `misc/terminfo.src`,
