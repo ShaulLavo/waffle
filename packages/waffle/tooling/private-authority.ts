@@ -164,6 +164,8 @@ export const enforcedModules = [
   "browser/guarded-stream.ts",
   "browser/runtime-terminals.ts",
   "browser/terminal-session.ts",
+  "browser/terminal/state.ts",
+  "browser/terminal/types.ts",
   "browser/terminal-input.ts",
   "browser/terminal-lifetime.ts",
   "browser/terminal-output.ts",
