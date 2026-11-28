@@ -167,7 +167,6 @@
         "fs/service.ts",
         "fs/shared.ts",
         "proc/worker-client.ts",
-        "scripts/test-wasi-libc.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/process-cell-clone.ts",
         "tests/fixtures/wasm-start-section.ts",
