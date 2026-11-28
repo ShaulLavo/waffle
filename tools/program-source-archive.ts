@@ -1147,8 +1147,26 @@ function formatCargoVendorConfig(gitStanzas: readonly string[]): string {
   return `${blocks.join("\n\n")}\n`;
 }
 
+function addLockCrateMetadata(
+  lockPath: string,
+  result: Map<string, { readonly name: string; readonly version: string; readonly source: string }>,
+): void {
+  const blocks = readFileSync(lockPath, "utf8")
+    .split(/^\[\[package\]\]\s*$/m)
+    .slice(1);
+  for (const block of blocks) {
+    const name = block.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
+    const version = block.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+    const source = block.match(/^\s*source\s*=\s*"([^"]+)"/m)?.[1];
+    if (!name || !version || !source) continue;
+    const key = `${name}-${version}`;
+    if (!result.has(key)) result.set(key, { name, version, source });
+  }
+}
+
 function externalCrateMetadataMap(
   fullMeta: unknown,
+  lockPath: string,
 ): Map<string, { readonly name: string; readonly version: string; readonly source: string }> {
   assert.ok(isRecord(fullMeta) && Array.isArray(fullMeta.packages), "Invalid Cargo metadata");
   const result = new Map<
@@ -1164,6 +1182,7 @@ function externalCrateMetadataMap(
       source: rawPkg.source,
     });
   }
+  addLockCrateMetadata(lockPath, result);
   return result;
 }
 
@@ -1178,7 +1197,7 @@ function vendorCargoManifest(
   if (cached) return cached;
 
   const fullMeta = readFullCargoMetadata(repoRoot, manifestPath);
-  const crateInfo = externalCrateMetadataMap(fullMeta);
+  const crateInfo = externalCrateMetadataMap(fullMeta, lockPath);
   const scratch = mkdtempSync(resolve(tmpdir(), "waffle-cargo-vendor-"));
   try {
     const vendorDir = resolve(scratch, "vendor");
@@ -1295,13 +1314,7 @@ function packPreparedSourceDirs(
       `${options.packageName}: missing prepared source directory ${ref.sourceDir}`,
     );
     const dirName = basename(ref.sourceDir);
-    const bytes = packDirectoryDeterministic(
-      fullDir,
-      dirName,
-      new Set([".git", "target"]),
-      undefined,
-      true,
-    );
+    const bytes = packDirectoryDeterministic(fullDir, dirName, new Set(), undefined, true);
     const archivePath = `prepared/${ref.sourceDir}.tar.gz`;
     preparedArchives.push({ path: archivePath, bytes: bytes.length, sha256: sha256(bytes) });
     entries.push({ path: archivePath, bytes, mode: 0o644 });
@@ -1787,6 +1800,23 @@ function verifySealedChecksumInputs(
   );
 }
 
+function expandDirectorySymlinkFiles(
+  nested: ParsedTarArchive,
+  prefix: string,
+  symPath: string,
+  linkname: string,
+  actual: Record<string, string>,
+): void {
+  const resolvedTarget = posix.normalize(posix.join(posix.dirname(symPath), linkname));
+  const targetPrefix = `${resolvedTarget}/`;
+  const symRel = symPath.slice(prefix.length);
+  for (const [filePath, fileBytes] of nested.files) {
+    if (!filePath.startsWith(targetPrefix)) continue;
+    const subRel = filePath.slice(targetPrefix.length);
+    actual[`${symRel}/${subRel}`] = sha256(fileBytes);
+  }
+}
+
 function verifySealedOwnedLocaleSource(
   entries: ReadonlyMap<string, Buffer>,
   nested: ParsedTarArchive,
@@ -1825,6 +1855,7 @@ function verifySealedOwnedLocaleSource(
   for (const [path, linkname] of nested.symlinks) {
     const rel = path.slice(prefix.length);
     actual[rel] = sha256(`symlink\0${linkname}`);
+    expandDirectorySymlinkFiles(nested, prefix, path, linkname, actual);
   }
   assert.deepEqual(
     actual,
