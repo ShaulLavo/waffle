@@ -14,7 +14,7 @@ import {
   measure,
   type MeasurementOptions,
 } from "../tests/fixtures/gpu/measurement-contract.js";
-import { verifiedGpuFixture, verifiedGpuSceneFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuFixture, verifiedGpuSceneFixture } from "./build-gpu-fixture.js";
 
 import { runDesktopMeasurements, type MeasurementController } from "./gpu-desktop-measure.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
@@ -38,6 +38,11 @@ const desktopMethods = [
   "closeDesktopArm",
   "observeDesktopPixels",
 ];
+function measurementMethods(module: Parameters<Controller["call"]>[0]): readonly string[] {
+  if (module === "page") return pageMethods;
+  return module === "runtime" ? runtimeMethods : desktopMethods;
+}
+
 /** The same prepared routes work in Playwright and actual desktop Safari. */
 export async function gpuMeasurementRoutes(
   options: MeasurementOptions,
@@ -213,6 +218,10 @@ function webdriverFailure(path: string, payload: Record<string, unknown>) {
     return new SafariAllocationRejected(message);
   return new Error(message);
 }
+function webdriverTimeout(method: string, path: string): number {
+  if (method === "DELETE") return 10_000;
+  return path === "/session" ? 60_000 : 120_000;
+}
 async function webdriver(
   driver: string,
   path: string,
@@ -222,9 +231,7 @@ async function webdriver(
   const init: RequestInit = {
     method,
     headers: { "content-type": "application/json" },
-    signal: AbortSignal.timeout(
-      method === "DELETE" ? 10_000 : path === "/session" ? 60_000 : 120_000,
-    ),
+    signal: AbortSignal.timeout(webdriverTimeout(method, path)),
   };
   if (body !== undefined) init.body = JSON.stringify(body);
   try {
@@ -309,11 +316,7 @@ export async function runGpuMeasurementSafari(
         await webdriver(driver, `${path}/url`, { url: `${url}?arm=${token}` });
       },
       call: async (module, method, args = []) => {
-        if (
-          !(
-            module === "page" ? pageMethods : module === "runtime" ? runtimeMethods : desktopMethods
-          ).includes(method)
-        )
+        if (!measurementMethods(module).includes(method))
           throw new Error("Unknown measurement method");
         const value = qualificationRecord(
           await webdriver(driver, `${path}/execute/async`, {
@@ -416,6 +419,11 @@ function validateArguments(args: readonly string[]) {
     index++;
   }
 }
+function measurementLifecycle(safari: string | undefined, software: boolean) {
+  if (safari) return new SafariMeasurementLifecycle(600_000);
+  if (software) return new GpuQualificationLifecycle(600_000);
+  return new BrowserRunnerLifecycle(600_000);
+}
 async function main() {
   const args = process.argv.slice(2);
   validateArguments(args);
@@ -439,11 +447,7 @@ async function main() {
     throw new Error("Prepared packet requires --safari with a task-owned running SafariDriver URL");
   const software = args.includes("--software");
   if (safari && software) throw new Error("Safari cannot use --software SwiftShader mode");
-  const runner = safari
-    ? new SafariMeasurementLifecycle(600_000)
-    : software
-      ? new GpuQualificationLifecycle(600_000)
-      : new BrowserRunnerLifecycle(600_000);
+  const runner = measurementLifecycle(safari, software);
   const reports: unknown[] = [];
   let cleanup = "completed";
   try {

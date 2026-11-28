@@ -116,11 +116,11 @@ function publishDiagnostic(word: OutcomeWord, text: string): void {
 }
 function settleUnavailableDiagnostic(word: OutcomeWord): void {
   try {
-    if (isInstance(word, OutcomeCell)) {
-      if (word.diagnostic) controlStore(word.diagnostic, 0, 1);
+    if (!isInstance(word, OutcomeCell)) {
+      atomicsStore(word, 1, 1n);
       return;
     }
-    atomicsStore(word, 1, 1n);
+    if (word.diagnostic) controlStore(word.diagnostic, 0, 1);
   } catch {
     // Collection revokes diagnostic writes along with the original process incarnation.
   }
@@ -200,8 +200,9 @@ export function processOutcome(result: Pick<ProcessExit, "kind" | "code">): Proc
 function decode(encoded: bigint): ProcessExit {
   const tag = encoded & 3n;
   if (tag === 0n) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
+  const nonExitKind = tag === 2n ? "signaled" : "start-failed";
   return processOutcome({
-    kind: tag === 1n ? "exited" : tag === 2n ? "signaled" : "start-failed",
+    kind: tag === 1n ? "exited" : nonExitKind,
     code: Number(encoded >> 3n),
   });
 }
@@ -245,6 +246,10 @@ export function markStarted(word: OutcomeWord): boolean {
     if (observed === previous) return true;
   }
 }
+function outcomeTag(kind: ProcessExit["kind"]): bigint {
+  if (kind === "exited") return 1n;
+  return kind === "signaled" ? 2n : 3n;
+}
 /** A stale producer can only CAS its captured running sentinel, not a new occupant's.
  * STARTED is sticky, but never itself a terminal result. onClaim only runs for this
  * caller's successful terminal CAS, so host failures need not await a failed executor. */
@@ -257,9 +262,7 @@ export function claimOutcome(
   if (!Number.isSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
   if (result.kind === "start-failed") startFailureName(result.code);
-  const value =
-    (BigInt(result.code) << 3n) |
-    (result.kind === "exited" ? 1n : result.kind === "signaled" ? 2n : 3n);
+  const value = (BigInt(result.code) << 3n) | outcomeTag(result.kind);
   for (;;) {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return decode(previous);

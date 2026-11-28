@@ -212,6 +212,12 @@ class InMemoryChannel implements BroadcastChannelLike {
   }
 }
 
+function fixtureLockOptions(opts?: MultiTabOpenStorageOptions): LockOptions {
+  if (opts?.whenBusy === "ifAvailable") return { mode: "exclusive", ifAvailable: true };
+  if (opts?.whenBusy === "takeover") return { mode: "exclusive", steal: true };
+  return { mode: "exclusive", signal: opts?.signal };
+}
+
 class InMemoryPersistentStore {
   index: PersistedIndex | undefined;
   identityReservation?: { workspace: string; era: bigint };
@@ -238,12 +244,7 @@ class InMemoryPersistentStore {
     if (locks && name) {
       const lockName = storageLockNameFor("indexeddb", name);
       const granted = await new Promise<boolean>((resolve, reject) => {
-        const lockOpts: LockOptions =
-          opts?.whenBusy === "ifAvailable"
-            ? { mode: "exclusive", ifAvailable: true }
-            : opts?.whenBusy === "takeover"
-              ? { mode: "exclusive", steal: true }
-              : { mode: "exclusive", signal: opts?.signal };
+        const lockOpts = fixtureLockOptions(opts);
         lockDone = locks
           .request(lockName, lockOpts, (lock) => {
             if (!lock) {

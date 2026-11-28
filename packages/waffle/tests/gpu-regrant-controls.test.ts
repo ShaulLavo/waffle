@@ -48,7 +48,8 @@ function ring(reason: number) {
 }
 function native(id: number, index: number) {
   const done = id === 1 || (id === 3 && index >= 3) || (id === 4 && index >= 5) || index === 6;
-  const reason = done ? (id === 3 ? 4 : 1) : 0;
+  const terminalReason = id === 3 ? 4 : 1;
+  const reason = done ? terminalReason : 0;
   return {
     id,
     grant: id,
@@ -113,6 +114,17 @@ function blobObservation(end: number | null = 82) {
     end,
   };
 }
+function presentTime(id: number, frame: number): number {
+  if (id === 2) return (frame + 1) * 20 - 1;
+  return id === 4 ? 125 : 1;
+}
+
+function queueTimes(id: number, frame: number): { start: number; end: number } {
+  if (id === 2) return { start: (frame + 1) * 20 - 3, end: (frame + 1) * 20 - 2 };
+  if (id === 4) return { start: 124, end: 126 };
+  return { start: 0, end: 1 };
+}
+
 function fairness(serial: number, known: number[], index: number) {
   const active = known.filter((id) => id !== 3);
   const counts = (id: number) => (id === 2 ? serial : 1);
@@ -131,17 +143,16 @@ function fairness(serial: number, known: number[], index: number) {
       .flatMap((id) =>
         Array.from({ length: counts(id) }, (_, n) => ({
           connection: id,
-          at: id === 2 ? (n + 1) * 20 - 1 : id === 4 ? 125 : 1,
+          at: presentTime(id, n),
         })),
       )
       .sort((a, b) => a.at - b.at),
     queue: active
       .flatMap((id) =>
-        Array.from({ length: counts(id) }, (_, n) => ({
-          connection: id,
-          start: id === 2 ? (n + 1) * 20 - 3 : id === 4 ? 124 : 0,
-          settlement: { kind: "completed", at: id === 2 ? (n + 1) * 20 - 2 : id === 4 ? 126 : 1 },
-        })),
+        Array.from({ length: counts(id) }, (_, n) => {
+          const { start, end } = queueTimes(id, n);
+          return { connection: id, start, settlement: { kind: "completed", at: end } };
+        }),
       )
       .sort((a, b) => a.start - b.start),
     slices: known.map((id) => ({
@@ -152,8 +163,13 @@ function fairness(serial: number, known: number[], index: number) {
     blobs: index >= 2 ? [blobObservation()] : [],
   };
 }
+function knownOwners(index: number): number[] {
+  if (index === 0) return [1, 2];
+  return index < 3 ? [1, 2, 3] : [1, 2, 3, 4];
+}
+
 function snapshot(index: number, serial: number) {
-  const known = index === 0 ? [1, 2] : index < 3 ? [1, 2, 3] : [1, 2, 3, 4];
+  const known = knownOwners(index);
   const owners = known.map((id) => native(id, index));
   const live = owners.filter((item) => item.state === "ready").length;
   return {

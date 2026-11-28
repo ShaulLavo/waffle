@@ -45,20 +45,18 @@ function scalar(value: unknown, limit: number): string | undefined {
     return prefix(StringConstructor(value), limit);
   return undefined;
 }
+function errorText(error: unknown, message: unknown, bounded: boolean): string | undefined {
+  if (typeof message === "string") return bounded ? prefix(message, 256) : message;
+  if (typeof error === "string" && !bounded) return error;
+  return scalar(error, 256);
+}
 function errorLine(error: unknown, bounded: boolean): string {
   const name = property(error, "name"),
     message = property(error, "message"),
     code = property(error, "code"),
     errno = property(error, "errno");
   const label = typeof name === "string" ? prefix(name, 80) : "Thrown value";
-  const text =
-    typeof message === "string"
-      ? bounded
-        ? prefix(message, 256)
-        : message
-      : typeof error === "string" && !bounded
-        ? error
-        : scalar(error, 256);
+  const text = errorText(error, message, bounded);
   let line = `${label}: ${text ?? "[object]"}`;
   if (code !== undefined) line += ` [code=${scalar(code, 80) ?? "[object]"}]`;
   if (errno !== undefined) line += ` [errno=${scalar(errno, 32) ?? "[object]"}]`;

@@ -174,6 +174,12 @@ function io(
     4,
   );
 }
+function seekWhence(value: number): "set" | "current" | "end" | undefined {
+  if (value === 0) return "set";
+  if (value === 1) return "current";
+  if (value === 2) return "end";
+  return undefined;
+}
 function seek(
   options: GuestImportOptions,
   memory: GuestMemory,
@@ -183,8 +189,7 @@ function seek(
   out: number,
 ): number {
   if (offset < -9007199254740991n || offset > 9007199254740991n) return EINVAL;
-  const selected =
-    whence === 0 ? "set" : whence === 1 ? "current" : whence === 2 ? "end" : undefined;
+  const selected = seekWhence(whence);
   if (!selected) return EINVAL;
   return numeric(
     options,
@@ -218,9 +223,14 @@ function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, ou
   memory.u64((out >>> 0) + 16, result.value.rightsInheriting);
   return 0;
 }
+function statFiletype(kind: FileStat["kind"]): number {
+  if (kind === "file") return 4;
+  if (kind === "directory") return 3;
+  if (kind === "socket") return 6;
+  return 7;
+}
 function writeStat(memory: GuestMemory, out: number, value: FileStat): void {
-  const type =
-    value.kind === "file" ? 4 : value.kind === "directory" ? 3 : value.kind === "socket" ? 6 : 7;
+  const type = statFiletype(value.kind);
   // The Preview 1 structure includes seven padding bytes after filetype.
   typedArraySet(memory.span(out, 64), new Uint8ArrayConstructor(64));
   memory.u64(out, 0n);

@@ -551,6 +551,11 @@ function failedService(result: Record<string, unknown>, original: ReturnType<typ
     controls: originalControls(after, original.grants),
   };
 }
+function failureImport(index: number, last: Record<string, unknown>): unknown {
+  if (index === 2) return "open";
+  return index === 1 ? "completions" : last.name;
+}
+
 function failureExits(failure: Record<string, unknown>, original: ReturnType<typeof preFailure>) {
   const exits = entries(failure.exits);
   requireProof(exits.length === 3, "missing original guest failure");
@@ -584,7 +589,7 @@ function failureExits(failure: Record<string, unknown>, original: ReturnType<typ
           ? "held import completion identity changed"
           : "pending open completion identity changed",
       );
-    const name = index === 2 ? "open" : index === 1 ? "completions" : last.name;
+    const name = failureImport(index, last);
     requireProof(
       index !== 0 || name === "completions" || name === "append",
       "unrelated terminal import",

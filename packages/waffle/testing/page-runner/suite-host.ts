@@ -53,6 +53,15 @@ function probePort(port: number): void {
   const listener = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
   listener.stop(true);
 }
+function cleanupFailureDetail(
+  hostStopped: boolean,
+  producerStopped: boolean,
+  driverCleanup: DriverCleanup,
+): string {
+  if (!hostStopped) return "Host callback or command settlement unconfirmed";
+  if (!producerStopped) return "Asset producer settlement unconfirmed";
+  return driverCleanup.session.detail;
+}
 function selectedFixture(
   declaration: FixtureDeclaration | undefined,
   selected: readonly string[],
@@ -467,12 +476,9 @@ function runConfiguration<R>(adapter: SuiteAdapter<R>, options: RunOptions) {
     throw new Error(
       "startedAt must be a finite same-process monotonic timestamp, not in the future",
     );
-  const port =
-    options.port === "ephemeral"
-      ? 0
-      : options.port === undefined
-        ? undefined
-        : validatePort(options.port);
+  let port: number | undefined;
+  if (options.port === "ephemeral") port = 0;
+  else if (options.port !== undefined) port = validatePort(options.port);
   const page = validatePage(adapter.page ?? defaultPage);
   if (
     adapter.resultWaitMs !== undefined &&
@@ -580,14 +586,7 @@ export async function runPageSuite<R>(
       driverCleanup.session.status !== "unconfirmed" &&
       driverCleanup.launcher.status !== "unconfirmed";
     if (!stopped)
-      collector.fail(
-        "cleanup",
-        !hostStopped
-          ? "Host callback or command settlement unconfirmed"
-          : producerStopped
-            ? driverCleanup.session.detail
-            : "Asset producer settlement unconfirmed",
-      );
+      collector.fail("cleanup", cleanupFailureDetail(hostStopped, producerStopped, driverCleanup));
     if (fixture) server = await stopCollector(fixture.server, stopped);
     let diagnosticsSaved = true;
     if (
@@ -886,13 +885,11 @@ export async function runPageSuite<R>(
   } catch (error) {
     collector.fail(driver?.uncertain ? "driver-lost" : "host", String(error));
     await interruptedFinish(error);
+    let status: CleanupStep["status"];
+    if (collector.runComplete && collector.remaining?.length === 0) status = "confirmed";
+    else status = collector.ledger.length ? "unconfirmed" : "not-created";
     storage = {
-      status:
-        collector.runComplete && collector.remaining?.length === 0
-          ? "confirmed"
-          : collector.ledger.length
-            ? "unconfirmed"
-            : "not-created",
+      status,
       detail: "Run stopped; exact registered ledger retained in result",
     };
   } finally {
@@ -1001,7 +998,13 @@ function resultExit(
     selected.every(
       (id) => collector.outcomes[id]?.status === "pass" && !collector.outcomes[id]?.provisional,
     );
-  return collector.failures.length || unconfirmed ? 2 : filtered ? 4 : complete ? 0 : 1;
+  if (collector.failures.length || unconfirmed) return 2;
+  if (filtered) return 4;
+  return complete ? 0 : 1;
+}
+function overdueCategory(category: string, overdue: string): string {
+  if (category !== "responsive") return category;
+  return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
 async function awaitState(
   state: DocumentState,
@@ -1022,15 +1025,7 @@ async function awaitState(
     const overdue = resultOverdue ? "result-timeout" : collector.deadline(budgets, started);
     if (overdue) {
       const category = await probeDocument(state, driver, signal);
-      collector.fail(
-        category === "responsive"
-          ? overdue === "case-hang" || overdue === "result-timeout"
-            ? overdue
-            : "report-lost"
-          : category,
-        overdue,
-        state,
-      );
+      collector.fail(overdueCategory(category, overdue), overdue, state);
       throw new Error(overdue);
     }
     if (collector.failures.length > priorFailures) throw new Error("Collector has sticky failure");

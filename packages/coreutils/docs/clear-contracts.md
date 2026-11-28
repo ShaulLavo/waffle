@@ -1,17 +1,24 @@
 # Clear contract checks
 
-`clear` supports the fixed `xterm`, `xterm-256color`, and `xterm-ghostty` profiles described in [clear.md](clear.md). Its default output is `ESC [ H ESC [ 2 J ESC [ 3 J`; `-x` omits the last sequence.
+`clear` is built from pinned upstream `ncurses 6.6` (`ncurses-6.6.tar.gz`) and qualified against an unmodified native `ncurses 6.6` oracle built from the same archive.
 
-The bounded comparison uses host ncurses `clear` as an oracle only for those profiles and the separate `-x` and `-T terminal` arguments. Missing, empty, and unknown terminal values, repeated options, malformed arguments, and stdout failures are checked separately. Exact diagnostic wording is not a parity requirement.
+## Upstream source and local adaptations
 
-Attached or combined short options, version and help flags, other terminal profiles, and arbitrary operands remain unsupported. Ncurses accepting one of these does not extend Waffle's contract. No terminal database, tty detection, renderer behavior, or Bash consumer behavior is covered.
+Provenance, archive SHA-256, `COPYING` (`MIT-open-group`) digest, and local file hashes live in [clear.source.json](../provenance/clear.source.json).
 
-Native Rust tests run with `cargo test --locked -p waffle-clear`. They exercise the current entry and join the existing CI command without a new guest producer.
+Local WASI adaptations are bounded to two files:
 
-## Oracle scope
+- [clear/compat/termios.h](../clear/compat/termios.h) supplies non-tty POSIX `<termios.h>` stubs (`ENOTTY`, `B0`) so `libtinfo` and `progs/tty_settings.c` compile unchanged on `wasm32-wasip1`.
+- [clear/patches/clear-wasi.patch](../clear/patches/clear-wasi.patch) adds the `xterm-ghostty` alias to the `ghostty` entry in `misc/terminfo.src` before `MKfallback.sh` generates `fallback.c`, and adds `check_stdout()` in `progs/clear.c` after `-V` and after `clear_cmd(opt_x)` (before evaluating `ERR`) so `fflush(stdout)` and `ferror(stdout)` failures exit 1 with a stderr diagnostic even when `clear_cmd` emits `E3` without a `clear` capability.
 
-The 2026-10-28 comparison used ncurses 6.6.20251230 with the host's `xterm`, `xterm-256color`, and `xterm-ghostty` terminfo entries. All three entries specify `clear=\E[H\E[2J` and `E3=\E[3J`. The native entry matched status and output bytes for the supported syntax, terminal selection, and missing or invalid terminal cases.
+## Qualification matrix
 
-Ncurses also accepted `-xx`, `-xT xterm`, `-Txterm`, and `-V`; Waffle deliberately rejected them. They remain outside the supported syntax.
+[tests/clear-wasi.test.ts](../tests/clear-wasi.test.ts) packs `@waffle-os/coreutils` and `@waffle-os/runtime`, installs the packed package into a fresh scratch consumer, verifies `dist/THIRD_PARTY_NOTICES.txt` (generated after fetching locked workspace and `crates/checksums` Cargo sources), and runs the packed `clear.wasm` through Waffle's real `preview1-worker` and `fs-worker` against the unmodified native `ncurses 6.6` oracle:
 
-With stdout closed on Linux, both native Rust clear and ncurses returned success for valid input and status 1 for invalid input. Rust's standard stdout does not expose that closed descriptor as a write error. A failing writable sink such as `/dev/full` does produce status 1 and a diagnostic. The native closed-descriptor observation does not establish a WASI or browser descriptor contract.
+- **Terminfo.** Compiled-in fallbacks (`xterm`, `xterm-256color`, `ghostty`, `xterm-ghostty`, `vt100`, `ansi`, `screen`, `tmux-256color`, `dumb`), VFS `$TERMINFO` custom entries and overrides, default `/usr/share/terminfo` lookup without `$TERMINFO`, and an `E3`-only terminfo entry without `clear`.
+- **Explicit flags.** Default output, `-x`, `-xx`, `-T TERM`, attached `-TTERM`, combined `-xT TERM`, last `-T` precedence, `--`, and `-V`.
+- **Closed stdout.** Omitted fd 1 on default `clear`, `-x`, `-V`, `E3`-only entries (verifying write-error precedence over `ERR`, and silent status 1 when `-x` writes nothing), and invalid inputs exits 1 with empty stdout and the expected stderr diagnostic.
+- **Invalid terminals and arguments.** Missing `$TERM`, empty `$TERM`, unknown terminal names, `dumb`, missing `-T` argument, unknown flags, and unexpected operands match upstream exit status and empty stdout.
+- **Oracle cache ownership.** [scripts/clear-source.test.ts](../scripts/clear-source.test.ts) verifies that `ensureNativeClearOracle` and `publishDirectoryAtomically` refuse pre-existing non-empty directories, stale metadata with sentinel files, regular files, and symlinks without deleting unowned data, and stage on the destination filesystem before atomic rename to avoid cross-device `EXDEV`.
+
+Host oracle comparisons run with non-tty stdin (`DEVNULL`) so `ncurses` uses `ospeed = B0` and emits no serial baud-rate NUL padding, matching WASI non-tty descriptors.

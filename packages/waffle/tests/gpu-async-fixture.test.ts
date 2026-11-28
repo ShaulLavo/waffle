@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { GPU_ASYNC_FIXTURE_WASM, verifiedGpuAsyncFixture } from "../scripts/build-gpu-fixture.js";
+import { GPU_ASYNC_FIXTURE_WASM, verifiedGpuAsyncFixture } from "../tooling/build-gpu-fixture.js";
 import { AsyncProtocolHost, type AsyncReplyFault } from "./fixtures/gpu/async-host.js";
 import expected from "./fixtures/gpu/async-expected.json";
 
@@ -82,9 +82,11 @@ describe.skipIf(!wasm)(
       );
       for (const vector of expected.commands) {
         const opcode = Number.parseInt(vector.hex.slice(0, 2), 16);
-        expect(
-          vectors.get(opcode === 115 ? "map" : opcode === 116 ? "unmap" : `query-${opcode}`),
-        ).toBe(vector.hex.replaceAll(/\s/g, ""));
+        let key: string;
+        if (opcode === 115) key = "map";
+        else if (opcode === 116) key = "unmap";
+        else key = `query-${opcode}`;
+        expect(vectors.get(key)).toBe(vector.hex.replaceAll(/\s/g, ""));
       }
       expect(vectors.get("writes")).toBe(expected.private.hex.replaceAll(/\s/g, ""));
       expect(control.commands).toEqual([]);

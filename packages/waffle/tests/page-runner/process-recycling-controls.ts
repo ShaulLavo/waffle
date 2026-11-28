@@ -56,14 +56,10 @@ export function checkProcessControl(result: SuiteResult, mode: Control): void {
   }
   if (outcome?.status !== "fail" && result.failures.length === 0)
     throw new Error(`Process ${mode} falsely passed`);
-  const expected =
-    mode === "page-error"
-      ? "PROCESS_CONTROL_PAGE_ERROR"
-      : mode === "wrong-label"
-        ? "PROCESS_CONTROL_WRONG_LABEL"
-        : mode === "worker-error"
-          ? "PROCESS_CONTROL_WORKER_ERROR"
-          : "cell";
+  let expected = "cell";
+  if (mode === "page-error") expected = "PROCESS_CONTROL_PAGE_ERROR";
+  else if (mode === "wrong-label") expected = "PROCESS_CONTROL_WRONG_LABEL";
+  else if (mode === "worker-error") expected = "PROCESS_CONTROL_WORKER_ERROR";
   if (!evidence.includes(expected)) throw new Error(`Process ${mode} lost actual failure evidence`);
 }
 async function control(engine: "chromium" | "webkit", mode: Control, root: string): Promise<void> {

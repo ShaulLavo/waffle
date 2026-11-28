@@ -44,7 +44,11 @@ async function control(
   }
 }
 
-for (const mode of ["unbound", "timeout", "malformed"] as const) {
+for (const [mode, status] of [
+  ["unbound", 409],
+  ["timeout", null],
+  ["malformed", 200],
+] as const) {
   test(`heartbeat control failure retains request evidence for ${mode}`, () =>
     control(mode, async (reporter, collector, requests) => {
       const aborted = Promise.withResolvers<void>();
@@ -61,7 +65,7 @@ for (const mode of ["unbound", "timeout", "malformed"] as const) {
         method: "POST",
         path: "/heartbeat",
         phase: mode === "timeout" ? "transport" : "reply",
-        status: mode === "timeout" ? null : mode === "unbound" ? 409 : 200,
+        status,
         abort: mode === "timeout" ? expect.stringContaining("TimeoutError") : null,
         error: expect.stringContaining(
           mode === "timeout" ? "TimeoutError" : "Invalid collector control reply",

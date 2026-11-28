@@ -86,23 +86,17 @@ async function run(
       port,
       fetch(request) {
         const path = new URL(request.url).pathname.slice(1);
-        const body =
-          path === ""
-            ? "<!doctype html><title>C pthread Runtime proof</title>"
-            : assets.has(path)
-              ? Bun.file(join(directory, path))
-              : undefined;
+        let body: string | Bun.BunFile | undefined;
+        if (path === "") body = "<!doctype html><title>C pthread Runtime proof</title>";
+        else if (assets.has(path)) body = Bun.file(join(directory, path));
+        const contentType = path.endsWith(".wasm") ? "application/wasm" : "text/html";
         return new Response(body ?? "not found", {
           status: body === undefined ? 404 : 200,
           headers: {
             "Cross-Origin-Opener-Policy": "same-origin",
             "Cross-Origin-Embedder-Policy": "require-corp",
             "Cache-Control": "no-store",
-            "Content-Type": path.endsWith(".js")
-              ? "text/javascript"
-              : path.endsWith(".wasm")
-                ? "application/wasm"
-                : "text/html",
+            "Content-Type": path.endsWith(".js") ? "text/javascript" : contentType,
           },
         });
       },

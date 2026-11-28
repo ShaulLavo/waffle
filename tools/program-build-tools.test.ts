@@ -19,6 +19,7 @@ function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
     };
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
     put("waffle/patches/wasi-libc/preopen-scan.patch", "fixture scanner patch");
+    put("waffle/patches/wasi-libc/command-cwd-startup.patch", "fixture command cwd patch");
     put(
       "waffle/scripts/build-wasi-libc.sh",
       `#!/bin/bash
@@ -27,6 +28,7 @@ set -eu
 printf 'build\\n' >> "$PWD/builds"
 mkdir -p "$1/lib/wasm32-wasip1"
 printf 'fixture archive' > "$1/lib/wasm32-wasip1/libc.a"
+printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 `,
     );
     run(root, {
@@ -77,15 +79,36 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
   });
 });
 
-test("changing the pinned scanner recipe builds a fresh output instead of accepting stale libc", () => {
+test("changing either pinned libc patch builds a fresh output instead of accepting stale libc", () => {
   fixture((root, recipe) => {
     const original = wasiBuildConfiguration(recipe);
     wasiBuildEnvironment(recipe, ".build/guest");
     writeFileSync(resolve(root, "waffle/patches/wasi-libc/preopen-scan.patch"), "changed scanner");
-    const changed = wasiBuildConfiguration(recipe);
-    assert.notEqual(original.sysroot, changed.sysroot);
+    const changedScanner = wasiBuildConfiguration(recipe);
+    assert.notEqual(original.sysroot, changedScanner.sysroot);
     wasiBuildEnvironment(recipe, ".build/guest");
-    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\n");
+    writeFileSync(
+      resolve(root, "waffle/patches/wasi-libc/command-cwd-startup.patch"),
+      "changed startup",
+    );
+    const changedStartup = wasiBuildConfiguration(recipe);
+    assert.notEqual(changedScanner.sysroot, changedStartup.sysroot);
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\n");
+  });
+});
+
+test("opting into shared command-cwd startup appends waffle-command-cwd.o to C and Rust link args", () => {
+  fixture((_root, recipe) => {
+    const stock = wasiBuildConfiguration(recipe);
+    const shared = wasiBuildConfiguration(recipe, { commandCwd: true });
+    assert.equal(stock.sysroot, shared.sysroot);
+    assert.deepEqual(stock.cLinkFlags, []);
+    assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject]);
+    assert.ok(!stock.rustflags.includes(`link-arg=${stock.commandCwdObject}`));
+    assert.ok(shared.rustflags.includes(`link-arg=${shared.commandCwdObject}`));
+    const env = wasiBuildEnvironment(recipe, ".build/guest", { commandCwd: true });
+    assert.ok(env.CARGO_ENCODED_RUSTFLAGS?.includes(`link-arg=${shared.commandCwdObject}`));
   });
 });
 

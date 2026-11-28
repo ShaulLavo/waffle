@@ -34,17 +34,18 @@ async function driverFixture(
           { status: 500 },
         );
       if (mode === "abort" && path.endsWith("/execute/async")) abort.abort();
+      if (path === "/session")
+        return Response.json({
+          value: {
+            sessionId: "fixture-session",
+            capabilities: { browserName: mode === "wrong-browser" ? "webkit" : "Safari" },
+          },
+        });
+      if (!path.endsWith("/execute/async")) return Response.json({ value: null });
       const value =
-        path === "/session"
-          ? {
-              sessionId: "fixture-session",
-              capabilities: { browserName: mode === "wrong-browser" ? "webkit" : "Safari" },
-            }
-          : path.endsWith("/execute/async")
-            ? mode === "failure"
-              ? { failure: "causal fixture failure" }
-              : { report: { passed: ["driver transport fixture only"] } }
-            : null;
+        mode === "failure"
+          ? { failure: "causal fixture failure" }
+          : { report: { passed: ["driver transport fixture only"] } };
       return Response.json({ value });
     },
   });

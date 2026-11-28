@@ -10,8 +10,8 @@ const boundaries: Readonly<Record<string, string>> = {
     "Captured guest control allocator claims a finite grant before construction.",
   "proc/intrinsics/host.ts":
     "Captured native primitive; runtime callers must supply an allocation authority.",
-  "proc/pipes.ts":
-    "Pipe registry and private PipeState allocation hooks supplied by the owning realm.",
+  "proc/pipe/control.ts":
+    "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
   "fs/request-memory.ts":
     "Runtime pools receive ArenaSource; standalone transport and ResidentConstruction tests retain explicit allocators.",
   "fs/protocol.ts":

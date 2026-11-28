@@ -113,8 +113,13 @@ test("consumer verifies the exact same-run artifact and never builds xargs or ne
     "dirty producer inputs",
     "assert.deepEqual(actual, expected",
     "verifyWasiGuest(path)",
+    "wasiLibcBuildInputs",
   ])
     assert.ok(source.includes(check), check);
+  const echoSource = read("packages/coreutils/scripts/echo-artifact.ts");
+  assert.ok(echoSource.includes("waffleLibcInputPaths"));
+  assert.ok(!source.includes("preopen-scan.patch"));
+  assert.ok(!echoSource.includes("preopen-scan.patch"));
 });
 
 test("network and singular libc caches are shared exactly and native compilation stays one lane", () => {
