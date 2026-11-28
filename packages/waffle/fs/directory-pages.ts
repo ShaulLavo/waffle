@@ -1,8 +1,8 @@
 import { FilesystemError, type DirectoryEntry } from "../core/filesystem.js";
+import { encodePathBytes } from "./path-bytes.js";
 
 export const MAX_DIRECTORY_PAGE_BYTES = 0xffffffff;
 const MAX_COOKIE = (1n << 64n) - 1n;
-const encoder = new TextEncoder();
 
 type Entry = DirectoryEntry & { cookie: bigint; bytes?: Uint8Array };
 interface Branch {
@@ -90,7 +90,7 @@ export function checkDirectoryPage(cookie: unknown, byteLength: unknown): void {
 }
 
 function entryBytes(entry: Entry): Uint8Array {
-  return (entry.bytes ??= encoder.encode(entry.name));
+  return (entry.bytes ??= encodePathBytes(entry.name));
 }
 
 const MAX_TAGGED_RAW_COOKIE = (1n << 48n) - 1n;

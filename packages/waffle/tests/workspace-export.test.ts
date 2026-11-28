@@ -940,7 +940,7 @@ for (const delivery of ["page", "read"] as const) {
   }
 }
 
-for (const path of ["/a\\b", "/a\ud800b", "/a\udfffb"]) {
+for (const path of ["/a\\b", "/a\udc80b", "/a\udcffb"]) {
   test(`valid workspace path ${JSON.stringify(path)} is an explicit archive format limitation`, async () => {
     const value = fixture([path]);
     try {
@@ -1346,7 +1346,7 @@ test("R68 real link leaves preserve raw targets and inode metadata without pin r
     "/dangling",
     "cycle-b",
     "cycle-a",
-    "../é/😀/\ud800/\udfff/\\x",
+    "../é/😀/\u{10000}/\u{10ffff}/\\x",
   ];
   const paths = ["/a-relative", "/b-dangling", "/cycle-a", "/cycle-b", "/z-unicode"];
   const readlink = spyOn(value.backend.fs, "readlink");

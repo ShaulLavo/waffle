@@ -1092,20 +1092,20 @@ test("a real W1 change-ring overrun yields a gap and a full fresh resnapshot", a
   }
 }, 30000);
 
-test("the public wire and accepted projection preserve valid lone-surrogate filenames", async () => {
-  const corpus = coldCorpus("forward", 1);
-  const name = "a\ud800b\udc00🧇";
-  corpus.nodes[0]!.children = [[name, 2]];
-  const current = await publicCorpus(corpus);
+test("the public wire and accepted projection preserve raw-byte filenames", async () => {
+  const name = "a\udc80b\udc81🧇";
+  const current = await symlinkProjectionFixture();
   try {
+    await current.client.asyncCall("writeFile", [`/${name}`], new Uint8Array([65]));
     const initial = await publicScan(current.workspace, undefined, (entry) => {
       if (entry.kind === "file") expect(entry.path).toBe(`/${name}`);
     });
-    const root = await current.client.asyncCall("preopen", ["/"]);
-    const child = await current.client.asyncCall("resolve", [root, name]);
+    const child = await projectionPath(current, name);
+    if (child.node === undefined) throw new Error("missing raw-byte file");
+    const id = current.backend.identity(child.node).id;
     await current.client.asyncCall("setTimes", [child.node, null, ms(42)]);
     expect(await publicFeed(current.workspace, initial.cut)()).toContainEqual(
-      expect.objectContaining({ kind: "metadata", id: identity(2).id, paths: [`/${name}`] }),
+      expect.objectContaining({ kind: "metadata", id, paths: [`/${name}`] }),
     );
   } finally {
     await current.close();

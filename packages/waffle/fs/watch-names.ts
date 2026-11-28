@@ -1,12 +1,10 @@
 import { FilesystemError } from "../core/filesystem.js";
-import { utf8ByteLength } from "./utf8-size.js";
-import { validWatchName } from "./watch-ring.js";
+import { decodePathBytes, writePathBytes } from "./path-bytes.js";
+import { watchNameByteLength } from "./watch-ring.js";
 import { RootWatchAccount, type WatchAllocationKind } from "./watch-account.js";
 import { WatchArena } from "./watch-arena.js";
 
 const NONE = 0xffffffff;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 export interface WatchNameReservation {
   commit(): number;
   cancel(): void;
@@ -36,9 +34,8 @@ export class WatchNames {
   }
   stage(name: string): WatchNameReservation {
     if (this.pending) throw new Error("watch name allocation is already staged");
-    if (!name || !validWatchName(name, this.maximum))
-      throw new FilesystemError(6, "watch name bound exceeded");
-    const length = utf8ByteLength(name);
+    const length = watchNameByteLength(name, this.maximum);
+    if (length <= 0) throw new FilesystemError(6, "watch name bound exceeded");
     const size = Math.ceil((length + 8) / 4) * 4;
     const found = this.find(size);
     const at = found.at === NONE ? this.tail : found.at;
@@ -53,12 +50,7 @@ export class WatchNames {
         this.pending = false;
         growth.commit();
         this.claim(at, size, found.previous);
-        const encoded = encoder.encodeInto(
-          name,
-          this.arena.bytes.subarray(at + 8, at + 8 + length),
-        );
-        if (encoded.read !== name.length || encoded.written !== length)
-          throw new Error("watch name encoding mismatch");
+        writePathBytes(name, this.arena.bytes.subarray(at + 8, at + 8 + length));
         this.payload += length;
         return at + 8;
       },
@@ -103,7 +95,7 @@ export class WatchNames {
     return size - requested >= 12 ? requested : size;
   }
   read(offset: number, length: number): string {
-    return decoder.decode(this.arena.bytes.subarray(offset, offset + length));
+    return decodePathBytes(this.arena.bytes.subarray(offset, offset + length));
   }
   release(offset: number, length: number): void {
     const at = offset - 8;

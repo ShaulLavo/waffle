@@ -4,6 +4,7 @@ import {
   type WatchDrainResult,
   type WatchFileSystem,
 } from "../core/filesystem.js";
+import { pathByteLength, writePathBytes } from "./path-bytes.js";
 import type { WatchBatch } from "./watch.js";
 import {
   arrayAppend,
@@ -27,7 +28,6 @@ const RENAME = 2;
 const OVERFLOW = 3;
 const NULL_NAME = 0xffffffff;
 const LAST_ID = 0xffffffff;
-const encoder = new TextEncoder();
 
 /** What a guest's network wait needs to know about its filesystem watches. */
 export interface GuestWatchReadiness {
@@ -402,17 +402,16 @@ function encodeBatch(batch: Exclude<WatchBatch, { kind: "closed" }>): Uint8Array
   return records;
 }
 
-/** u8 type, three zero bytes, u32le name length or NULL_NAME, UTF-8 name padded to 4. */
+/** u8 type, three zero bytes, u32le name length or NULL_NAME, name bytes padded to 4. */
 function encodeRecord(type: number, name: string | null): Uint8Array {
-  const bytes = name === null ? undefined : encoder.encode(name);
-  const size = bytes ? bytes.length : 0;
+  const size = name === null ? 0 : pathByteLength(name);
   const record = new Uint8Array(8 + ((size + 3) & ~3));
-  const length = bytes ? size : NULL_NAME;
+  const length = name === null ? NULL_NAME : size;
   record[0] = type;
   record[4] = length & 0xff;
   record[5] = (length >>> 8) & 0xff;
   record[6] = (length >>> 16) & 0xff;
   record[7] = length >>> 24;
-  if (bytes) record.set(bytes, 8);
+  if (name !== null) writePathBytes(name, record.subarray(8, 8 + size));
   return record;
 }

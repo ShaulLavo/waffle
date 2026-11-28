@@ -235,7 +235,6 @@ describe("runtime_fs.path_probe", () => {
     };
     expect(invalid([])).toBe(28);
     expect(invalid([0x61, 0x70, 0x70])).toBe(28);
-    expect(invalid([0xff, 0x00])).toBe(28);
     expect(invalid([0x61, 0x00], 0)).toBe(28);
     expect(invalid([0x61, 0x00], 3)).toBe(28);
     expect(invalid(Array.from({ length: PROBE_PATH_LIMIT + 1 }, () => [0x61, 0x00]).flat())).toBe(

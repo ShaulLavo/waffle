@@ -1,4 +1,5 @@
 import { readIdentityWords, writeIdentityWords } from "./file-identity.js";
+import { decodePathBytes, isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import type { PublicationEffect } from "./publication.js";
 
 import { WATCH_CAPACITY, WATCH_RECORD_WORDS as RECORD_WORDS } from "./storage-geometry.js";
@@ -6,9 +7,6 @@ export { WATCH_CAPACITY, WATCH_BYTES } from "./storage-geometry.js";
 const POINTER = 26;
 const NAME_OFFSET = 20;
 const WATCH_NAME_BYTES = 1024;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const nameScratch = new Uint8Array(WATCH_NAME_BYTES);
 export type WatchRecord =
   | { kind: "overflow" }
   | { kind: "change"; file: bigint }
@@ -16,24 +14,10 @@ export type WatchRecord =
   | { kind: "inode"; file: bigint; mode: number; directory: boolean }
   | { kind: "entry"; parent: bigint; before: bigint; after: bigint; name: string };
 
-export function validWatchName(name: string, maximum = WATCH_NAME_BYTES): boolean {
-  let bytes = 0;
-  for (let index = 0; index < name.length; index++) {
-    const code = name.charCodeAt(index);
-    if (code < 0x80) bytes++;
-    else if (code < 0x800) bytes += 2;
-    else if (code < 0xd800 || code > 0xdfff) bytes += 3;
-    else if (
-      code <= 0xdbff &&
-      name.charCodeAt(index + 1) >= 0xdc00 &&
-      name.charCodeAt(index + 1) <= 0xdfff
-    ) {
-      bytes += 4;
-      index++;
-    } else return false;
-    if (bytes > maximum) return false;
-  }
-  return true;
+export function watchNameByteLength(name: string, maximum = WATCH_NAME_BYTES): number {
+  if (name.length > maximum || !isCanonicalPath(name)) return -1;
+  const length = pathByteLength(name);
+  return length <= maximum ? length : -1;
 }
 
 export function wakeFilesystemWatch(buffer: SharedArrayBuffer, advance = false): void {
@@ -106,19 +90,17 @@ export class WatchRing {
     writeIdentityWords(this.records, at + 1, effect.parent.id);
     writeIdentityWords(this.records, at + 5, effect.before?.id ?? 0n);
     writeIdentityWords(this.records, at + 9, effect.after?.id ?? 0n);
-    if (!validWatchName(effect.name)) {
+    const length = watchNameByteLength(effect.name);
+    if (length < 0) {
       this.records[at] = 0;
       return;
     }
-    // Chromium and Firefox reject shared views in encodeInto and decode: stage unshared bytes.
-    const encoded = encoder.encodeInto(effect.name, nameScratch);
-    new Uint8Array(
+    const bytes = new Uint8Array(
       this.records.buffer,
       this.records.byteOffset + (at + NAME_OFFSET) * 4,
-      WATCH_NAME_BYTES,
-    ).set(nameScratch.subarray(0, encoded.written));
-    this.records[at + 13] = encoded.written;
-    if (encoded.read !== effect.name.length) this.records[at] = 0;
+      length,
+    );
+    this.records[at + 13] = writePathBytes(effect.name, bytes);
   }
   private begin(kind: number): number | undefined {
     if (this.sequence === Number.MAX_SAFE_INTEGER) {
@@ -177,12 +159,12 @@ export class WatchRing {
           parent: file,
           before: readIdentityWords(this.records, at + 5),
           after: readIdentityWords(this.records, at + 9),
-          name: decoder.decode(
+          name: decodePathBytes(
             new Uint8Array(
               this.records.buffer,
               this.records.byteOffset + (at + NAME_OFFSET) * 4,
               this.records[at + 13]!,
-            ).slice(),
+            ),
           ),
         };
     }

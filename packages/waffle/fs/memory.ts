@@ -1,6 +1,7 @@
 import { validateMachineId } from "../core/devices.js";
 import { DirectoryPages, checkDirectoryPage } from "./directory-pages.js";
 import { LockTable } from "./locks.js";
+import { isCanonicalPath, pathByteLength } from "./path-bytes.js";
 import { utf8ByteLength } from "./utf8-size.js";
 import type { FileIdentity } from "./file-identity.js";
 import type { NodeMetadata } from "./workspace-types.js";
@@ -96,7 +97,7 @@ export function nodeMetadata(node: Node): NodeMetadata {
   return { kind: node.kind === "dir" ? "directory" : node.kind };
 }
 export function nodeSize(node: Node): number {
-  if (node.kind === "symlink") return utf8ByteLength(node.target);
+  if (node.kind === "symlink") return pathByteLength(node.target);
   return node.kind === "file" ? (node.size ?? node.data.length) : 0;
 }
 interface MemoryPath extends ResolvedPath {
@@ -148,7 +149,7 @@ function climbAbove(node: DirNode, start: DirNode, options: TreeWalk): DirNode |
 }
 function treePathError(path: string, limit: number | undefined, bytes?: number): number {
   if (!path) return 44;
-  if (path.includes("\0")) return 28;
+  if (path.includes("\0") || !isCanonicalPath(path)) return 28;
   if (bytes !== undefined && /\p{Surrogate}/u.test(path)) return 28;
   if (bytes !== undefined && utf8ByteLength(path) > bytes) return 37;
   return limit !== undefined && path.length > limit ? 37 : 0;
@@ -1003,8 +1004,8 @@ export class MemFS implements FileSystem {
     target: string,
     bound: number,
   ): { plan: NamespacePlan; result: number } {
-    if (!target || target.includes("\0"))
-      return { plan: namespacePlan(), result: target ? 28 : 44 };
+    const error = treePathError(target, undefined);
+    if (error) return { plan: namespacePlan(), result: error };
     const parent = this.parentOf(path);
     if (typeof parent === "number") return { plan: namespacePlan(), result: parent };
     if (parent.children.has(path.name)) return { plan: namespacePlan(), result: 20 };
@@ -1129,6 +1130,7 @@ export class MemFS implements FileSystem {
     return list;
   }
   private parentOf(path: ResolvedPath): DirNode | number {
+    if (!isCanonicalPath(path.name)) return 28;
     if (path.parent === undefined) return 63;
     const parent = this.directory(path.parent);
     if (this.removedDirectories.has(parent)) return 44;

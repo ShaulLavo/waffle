@@ -86,12 +86,13 @@ test.each(targets)("node sizes match TextEncoder for raw target %j", (target) =>
   expect(nodeSize(newSymlink(target))).toBe(encoder.encode(target).length);
 });
 
-test("mixed raw UTF-16 strings retain TextEncoder sizes", () => {
+test("symlink size charges each escaped byte once alongside UTF-8 scalars", () => {
   let seed = 68;
   for (let sample = 0; sample < 256; sample++) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    const target = String.fromCharCode(seed & 0xffff, seed >>> 16, 0xd800, sample, 0xdc00);
-    expect(nodeSize(newSymlink(target))).toBe(encoder.encode(target).length);
+    const text = String.fromCodePoint(seed % 0xd800, 0x10000 + (seed >>> 16), sample);
+    const target = text + String.fromCharCode(0xdc80 + (sample % 128));
+    expect(nodeSize(newSymlink(target))).toBe(encoder.encode(text).length + 1);
   }
 });
 
@@ -148,6 +149,14 @@ test("protocol keeps invalid-target and wrong-size errors", () => {
     expect(() => nodeMetadata(record)).toThrow(expect.objectContaining({ errno: 29 }));
   expect(nodeMetadata({ kind: "file", size: 0 })).toEqual({ kind: "file" });
   expect(nodeMetadata({ kind: "directory", size: 0 })).toEqual({ kind: "directory" });
+});
+
+test("a symlink's metadata uses the size of the original target bytes", () => {
+  const target = "\udc80\udc81\ufffd";
+  expect(nodeMetadata({ kind: "symlink", target, size: 5 })).toEqual({ kind: "symlink", target });
+  expect(() => nodeMetadata({ kind: "symlink", target, size: 9 })).toThrow(
+    expect.objectContaining({ errno: 29 }),
+  );
 });
 
 function pageCharge(target: string): number {
