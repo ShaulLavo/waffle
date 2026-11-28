@@ -81,12 +81,10 @@ async function failedWorker(
   caseId: string,
 ): Promise<void> {
   try {
-    const returned =
-      mode === "aggregate-error"
-        ? await storageCase({ ...request, label: "aggregate-error" })
-        : mode === "worker-timeout"
-          ? await storageCase(request)
-          : "wrong label";
+    let returned: unknown = "wrong label";
+    if (mode === "aggregate-error") {
+      returned = await storageCase({ ...request, label: "aggregate-error" });
+    } else if (mode === "worker-timeout") returned = await storageCase(request);
     validateWorkerLabel(returned, request.label);
   } catch (error) {
     await reporter.send({ kind: "case-end", caseId, status: "fail", error: String(error) });

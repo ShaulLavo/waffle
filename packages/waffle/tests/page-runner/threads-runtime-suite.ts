@@ -51,11 +51,9 @@ export function checkThreadRuntimeResult(
   )
     throw new Error("Wrong Runtime outcome or filesystem fence");
   const stock = stockThreadCase(selected);
-  const expectedOutput = stock
-    ? `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`
-    : selected === "join"
-      ? "c"
-      : "";
+  let expectedOutput = "";
+  if (stock) expectedOutput = `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`;
+  else if (selected === "join") expectedOutput = "c";
   if (value.output !== expectedOutput || (stock && value.fixtureSha256 !== fixtureSha256))
     throw new Error("Wrong Runtime output or verified producer artifact");
   if (!Array.isArray(value.sharedGuests) || value.sharedGuests.length !== 1)
