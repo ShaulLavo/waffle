@@ -1,1 +1,1 @@
-export * from "../core/control/cells.js";
+export * from "../core/control/cells.ts";
