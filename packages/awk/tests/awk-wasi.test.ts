@@ -113,7 +113,7 @@ async function proveCommandCwd(session: FamilyAcceptanceSession): Promise<void> 
       label: "non-root relative awk with PWD absent",
       cwd: "/awk-cwd/nested",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C.UTF-8" },
-      expectedPwd: "",
+      expectedPwd: "<absent>",
     },
     {
       label: "non-root relative awk with forged PWD=/",
@@ -132,7 +132,7 @@ async function proveCommandCwd(session: FamilyAcceptanceSession): Promise<void> 
     await session.filesystem.mkdirp(scenario.cwd);
     await session.filesystem.writeFile(
       `${scenario.cwd}/prog.awk`,
-      '{ print $0 "|" ENVIRON["PWD"]; print $0 > "out.txt" }\n',
+      '{ print $0 "|" ("PWD" in ENVIRON ? ENVIRON["PWD"] : "<absent>"); print $0 > "out.txt" }\n',
     );
     await session.filesystem.writeFile(`${scenario.cwd}/input.txt`, "nested-data\n");
     const stdinFd = session.filledPipe("");
@@ -300,7 +300,11 @@ test("real optional awk shares one lazy payload, borrows its runtime, and retire
       },
       cases: [
         { name: "native oracle through onDemand", family: "coreutils", run: proveAwk },
-        { name: "shared command-cwd ignores absent or forged PWD", family: "coreutils", run: proveCommandCwd },
+        {
+          name: "shared command-cwd ignores absent or forged PWD",
+          family: "coreutils",
+          run: proveCommandCwd,
+        },
         { name: "unsupported host operations fail", family: "coreutils", run: proveUnsupported },
         {
           name: "nontermination and physical disposal fence",

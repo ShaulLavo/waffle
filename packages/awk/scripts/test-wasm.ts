@@ -97,7 +97,12 @@ const cwdScenarios: readonly {
   readonly env: Readonly<Record<string, string>>;
   readonly expectedPwd: string;
 }[] = [
-  { label: "non-root relative I/O with PWD absent", cwd: "/awk-cwd/nested", env: {}, expectedPwd: "" },
+  {
+    label: "non-root relative I/O with PWD absent",
+    cwd: "/awk-cwd/nested",
+    env: {},
+    expectedPwd: "<absent>",
+  },
   {
     label: "non-root relative I/O with forged PWD=/",
     cwd: "/awk-cwd/nested",
@@ -119,7 +124,8 @@ for (const scenario of cwdScenarios) {
       cwd: scenario.cwd,
       args: ["-f", "prog.awk", "input.txt"],
       files: {
-        "prog.awk": '{ print $0 "|" ENVIRON["PWD"]; print $0 > "out.txt" }\n',
+        "prog.awk":
+          '{ print $0 "|" ("PWD" in ENVIRON ? ENVIRON["PWD"] : "<absent>"); print $0 > "out.txt" }\n',
         "input.txt": "nested-value\n",
       },
       outputFiles: ["out.txt"],
