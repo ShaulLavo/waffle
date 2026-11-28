@@ -1,7 +1,8 @@
 name: Program family release
 
-# Builds the program families with their own prepare:package routes, then stages, packs and
-# verifies the release-tarball closure with scripts/program-release.ts. Publishing is opt-in.
+# Builds the program families with their own prepare:package routes, enforces SPDX license
+# closure and reproducible corresponding-source archives with scripts/program-release.ts,
+# and optionally publishes source assets first before npm promotion.
 on:
   workflow_dispatch:
     inputs:
@@ -21,12 +22,16 @@ on:
         description: Comma-separated top-level families (base, git, python)
         default: base
         type: string
+      allow_copyleft:
+        description: Comma-separated opt-in copyleft families (never permitted in base closure)
+        default: ""
+        type: string
       registry:
         description: npm registry for declared third-party pins (Git needs one)
         default: ""
         type: string
       publish:
-        description: Publish the verified packages to npm and attach their receipt to the GitHub release
+        description: Publish corresponding-source assets first, verify readback, then publish packages to npm
         default: false
         type: boolean
 
@@ -52,6 +57,7 @@ jobs:
       staged_artifact: ${{ steps.staged.outputs.artifact-id }}
     env:
       FAMILIES: ${{ inputs.families }}
+      ALLOW_COPYLEFT: ${{ inputs.allow_copyleft }}
       WASI_SDK_PATH: ${{ github.workspace }}/.build/wasi-sdk-34.0-x86_64-linux
     steps:
       - uses: actions/checkout@v4
@@ -70,8 +76,12 @@ jobs:
       - name: Verify the tag uses the workflow publisher
         if: inputs.publish
         run: |
-          if ! git diff --quiet "$GITHUB_WORKFLOW_SHA" HEAD -- scripts/publish-programs-npm.ts; then
-            echo 'The release tag must use the same npm publisher as the workflow revision.' >&2
+          if ! git diff --quiet "$GITHUB_WORKFLOW_SHA" HEAD -- \
+            scripts/publish-programs-npm.ts \
+            tools/program-spdx.ts \
+            tools/program-license-closure.ts \
+            tools/program-source-archive.ts; then
+            echo 'The release tag must use the same npm publisher and release gate as the workflow revision.' >&2
             exit 1
           fi
       - uses: ./.github/actions/release-downloads
@@ -123,7 +133,7 @@ jobs:
       - name: Fetch locked Cargo sources for offline notices
         run: cargo fetch --locked
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun test scripts/program-release.test.ts scripts/publish-programs-npm.test.ts
+      - run: bun test tools/program-spdx.test.ts tools/program-license-closure.test.ts tools/program-source-archive.test.ts scripts/program-release.test.ts scripts/publish-programs-npm.test.ts
       - name: Prepare every family in the closure with its own route
         env:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
@@ -159,6 +169,7 @@ jobs:
           set -euo pipefail
           named_programs="$RUNNER_TEMP/waffle-named-programs"
           bun scripts/program-release.ts --tag "$RELEASE_TAG" --require-tag --families "$FAMILIES" \
+            ${ALLOW_COPYLEFT:+--allow-copyleft "$ALLOW_COPYLEFT"} \
             --runtime-url "$RUNTIME_URL" --runtime-sha256 "$RUNTIME_SHA256" \
             --named-programs-dir "$named_programs" \
             ${REGISTRY:+--registry "$REGISTRY"} --out .build/program-release
@@ -211,46 +222,122 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: ${{ env.NODE_VERSION }}
-      - name: Read the receipt for an existing release
-        id: prior_release
+      - name: Publish corresponding-source assets first
+        id: source_release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          assets=.build/program-release/assets
+          manifest="$assets/program-release.json"
+          source_sums="$assets/SOURCE-SHA256SUMS"
+          jq -e --arg commit "$SOURCE_COMMIT" --arg tag "$RELEASE_TAG" \
+            '.schema == "waffle-program-release/3"
+              and .licenseGate.schema == "waffle-license-gate/1"
+              and .licenseGate.verified == true
+              and .sourceCommit == $commit
+              and .tag == $tag
+              and .tagState == "tagged"
+              and .dirty == false
+              and (.packages | length > 0)
+              and all(.packages[]; (.correspondingSource.filename | type == "string") and (.correspondingSource.sha256 | test("^[a-f0-9]{64}$")))' \
+            "$manifest" > /dev/null
+          test -f "$source_sums"
+          mapfile -t expected_sources < <(jq -r '.packages[].correspondingSource.filename' "$manifest")
+          expected_sources+=("SOURCE-SHA256SUMS")
+          source_sums_digest=$(sha256sum "$source_sums")
+          source_sums_digest="${source_sums_digest%% *}"
+          printf 'source_sums_sha256=%s\n' "$source_sums_digest" >> "$GITHUB_OUTPUT"
+
           release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -c --arg tag "$RELEASE_TAG" \
               '[.[][] | select(.tag_name == $tag)] | if length > 1 then error("Multiple releases for the tag") else .[0] end')
-          if [ "$release" = null ]; then exit 0; fi
-          asset=$(jq -c '[.assets[] | select(.name == "program-release.json")]
-            | if length > 1 then error("Multiple assets for the receipt") else .[0] end' \
-            <<< "$release")
-          asset_id=$(jq -r 'select(.state == "uploaded") | .id' <<< "$asset")
-          if [ -n "$asset_id" ]; then
-            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-              > .build/program-release/existing-receipt.json
-          else
-            if ! digest=$(jq -er 'select(.draft and (.assets == [] or (.assets | length == 1
-              and .[0].name == "program-release.json" and .[0].state == "starter" and .[0].size == 0)))
-              | (.body // "") | split("\n")[0]
-              | capture("^<!-- waffle-npm-receipt-sha256=(?<digest>[a-f0-9]{64}) -->$").digest' <<< "$release"); then
-              echo 'Expected an uploaded program release receipt or a draft with a receipt digest and no completed assets.' >&2
+
+          if [ "$release" = null ]; then
+            upload_paths=()
+            for name in "${expected_sources[@]}"; do
+              upload_paths+=("$assets/$name")
+            done
+            gh release create "$RELEASE_TAG" "${upload_paths[@]}" --verify-tag --title "$RELEASE_TAG" \
+              --generate-notes --notes "<!-- waffle-source-release-sha256=$source_sums_digest -->"
+            release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -c --arg tag "$RELEASE_TAG" \
+                '[.[][] | select(.tag_name == $tag)] | if length != 1 then error("Expected source-first release") else .[0] end')
+            printf 'release_id=%s\n' "$(jq -r '.id' <<< "$release")" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          release_id=$(jq -r '.id' <<< "$release")
+          printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
+          allowed_json=$(printf '%s\n' "${expected_sources[@]}" "program-release.json" | jq -R . | jq -s .)
+          jq -e --argjson allowed "$allowed_json" \
+            '([.assets[].name] | length == (unique | length))
+              and all(.assets[]; (.name as $n | $allowed | index($n) != null))' \
+            <<< "$release" > /dev/null
+
+          to_upload=()
+          for name in "${expected_sources[@]}"; do
+            asset=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)] | .[0] // null' <<< "$release")
+            if [ "$asset" = null ]; then
+              to_upload+=("$assets/$name")
+              continue
+            fi
+            state=$(jq -r '.state' <<< "$asset")
+            asset_id=$(jq -r '.id' <<< "$asset")
+            size=$(jq -r '.size' <<< "$asset")
+            if [ "$state" = "uploaded" ]; then
+              tmp_check=$(mktemp)
+              gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$tmp_check"
+              remote_digest=$(sha256sum "$tmp_check")
+              local_digest=$(sha256sum "$assets/$name")
+              rm -f "$tmp_check"
+              if [ "${remote_digest%% *}" != "${local_digest%% *}" ]; then
+                echo "Existing uploaded source asset differs for $name" >&2
+                exit 1
+              fi
+            elif [ "$state" = "starter" ] && [ "$size" = "0" ]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" >/dev/null
+              to_upload+=("$assets/$name")
+            else
+              echo "Unexpected release asset state for $name: state=$state size=$size" >&2
               exit 1
             fi
-            printf 'receipt_sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-            starter_id=$(jq -r 'select(.state == "starter") | .id' <<< "$asset")
-            printf 'starter_id=%s\n' "$starter_id" >> "$GITHUB_OUTPUT"
+          done
+
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${to_upload[@]}"
           fi
-          draft_id=$(jq -r 'select(.draft) | .id' <<< "$release")
-          printf 'draft_id=%s\n' "$draft_id" >> "$GITHUB_OUTPUT"
+          if [ "$(jq -r '.draft' <<< "$release")" = "true" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
+          fi
+
+          receipt_asset=$(jq -c '[.assets[] | select(.name == "program-release.json")] | .[0] // null' <<< "$release")
+          if [ "$receipt_asset" != null ]; then
+            receipt_state=$(jq -r '.state' <<< "$receipt_asset")
+            receipt_asset_id=$(jq -r '.id' <<< "$receipt_asset")
+            receipt_size=$(jq -r '.size' <<< "$receipt_asset")
+            if [ "$receipt_state" = "uploaded" ]; then
+              gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$receipt_asset_id" \
+                > .build/program-release/existing-receipt.json
+            elif [ "$receipt_state" = "starter" ] && [ "$receipt_size" = "0" ]; then
+              printf 'starter_id=%s\n' "$receipt_asset_id" >> "$GITHUB_OUTPUT"
+            else
+              echo "Unexpected program-release.json asset state: state=$receipt_state size=$receipt_size" >&2
+              exit 1
+            fi
+          fi
+          existing_npm_digest=$(jq -r '(.body // "") | split("\n")
+            | map(capture("^<!-- waffle-npm-receipt-sha256=(?<digest>[a-f0-9]{64}) -->$")? | .digest)
+            | .[0] // ""' <<< "$release")
+          if [ -n "$existing_npm_digest" ]; then
+            printf 'receipt_sha256=%s\n' "$existing_npm_digest" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish program packages to npm
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          EXISTING_RECEIPT_SHA256: ${{ steps.prior_release.outputs.receipt_sha256 }}
+          EXISTING_RECEIPT_SHA256: ${{ steps.source_release.outputs.receipt_sha256 }}
         run: |
           set -euo pipefail
-          jq -e --arg commit "$SOURCE_COMMIT" --arg tag "$RELEASE_TAG" \
-            '.sourceCommit == $commit and .tag == $tag and .tagState == "tagged" and .dirty == false' \
-            .build/program-release/assets/program-release.json > /dev/null
           if [ -n "${NPM_TOKEN:-}" ]; then
             npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
           fi
@@ -266,29 +353,35 @@ jobs:
       - name: Publish the npm closure receipt
         env:
           GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ steps.prior_release.outputs.draft_id }}
-          STARTER_ID: ${{ steps.prior_release.outputs.starter_id }}
-          EXISTING_RECEIPT_SHA256: ${{ steps.prior_release.outputs.receipt_sha256 }}
+          RELEASE_ID: ${{ steps.source_release.outputs.release_id }}
+          STARTER_ID: ${{ steps.source_release.outputs.starter_id }}
+          SOURCE_SUMS_SHA256: ${{ steps.source_release.outputs.source_sums_sha256 }}
         run: |
           set -euo pipefail
           receipt=.build/program-release/program-release.json
           existing=.build/program-release/existing-receipt.json
-          if [ -n "$DRAFT_ID" ]; then
-            if [ -n "$STARTER_ID" ]; then
-              marker="<!-- waffle-npm-receipt-sha256=$EXISTING_RECEIPT_SHA256 -->"
-              gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" |
-                jq -e --arg tag "$RELEASE_TAG" --arg marker "$marker" --argjson id "$STARTER_ID" \
-                  '.draft and .tag_name == $tag and (.body | split("\n")[0]) == $marker
-                    and (.assets | length == 1 and .[0].id == $id and .[0].name == "program-release.json"
-                    and .[0].state == "starter" and .[0].size == 0)' >/dev/null
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$STARTER_ID" >/dev/null
+          if [ -f "$existing" ]; then exit 0; fi
+          if [ -n "$STARTER_ID" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+              jq -e --arg tag "$RELEASE_TAG" --argjson id "$STARTER_ID" \
+                '.tag_name == $tag and any(.assets[]; .id == $id and .name == "program-release.json"
+                  and .state == "starter" and .size == 0)' >/dev/null
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$STARTER_ID" >/dev/null
+          fi
+          gh release upload "$RELEASE_TAG" "$receipt"
+          npm_digest=$(sha256sum "$receipt")
+          npm_digest="${npm_digest%% *}"
+          current_body=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -r '.body // ""')
+          source_marker="<!-- waffle-source-release-sha256=$SOURCE_SUMS_SHA256 -->"
+          npm_marker="<!-- waffle-npm-receipt-sha256=$npm_digest -->"
+          if ! grep -Fqx "$npm_marker" <<< "$current_body"; then
+            if grep -Fqx "$source_marker" <<< "$current_body"; then
+              updated_body="${npm_marker}"$'\n'"${current_body}"
+            else
+              updated_body="${source_marker}"$'\n'"${npm_marker}"$'\n\n'"${current_body}"
             fi
-            if [ ! -f "$existing" ]; then gh release upload "$RELEASE_TAG" "$receipt"; fi
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false >/dev/null
-          elif [ ! -f "$existing" ]; then
-            digest=$(sha256sum "$receipt")
-            gh release create "$RELEASE_TAG" "$receipt" --verify-tag --title "$RELEASE_TAG" \
-              --generate-notes --notes "<!-- waffle-npm-receipt-sha256=${digest%% *} -->"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+              -f body="$updated_body" -F draft=false >/dev/null
           fi
       - uses: ./.github/actions/save-release-downloads
         if: always() && env.CI_RELEASE_CACHE_INITIAL != ''

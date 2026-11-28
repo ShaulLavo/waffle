@@ -15,19 +15,38 @@ const runtimeVersion: unknown = JSON.parse(
 ).version;
 if (typeof runtimeVersion !== "string") throw new Error("Runtime fixture needs a package version");
 const baseFamilies = ["coreutils", "findutils", "grep", "sed", "ripgrep", "base"];
+const sharedSupportDirs = ["program-support", "process-consumer"];
+const sharedRepoFiles = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "tools/licenses",
+  "packages/waffle/scripts/build-wasi-libc.sh",
+  "packages/waffle/patches/wasi-libc",
+  "packages/waffle/LICENSE",
+  "packages/waffle/LICENSES",
+];
 
 function git(root: string, args: string[]) {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
 }
 
 /** Copies the real family sources and writes stand-in prepared outputs into a disposable repo. */
-export function preparedFixture(scratch: string, name: string) {
+export function preparedFixture(
+  scratch: string,
+  name: string,
+  extraFamilies: readonly string[] = [],
+) {
   const root = resolve(scratch, name);
-  for (const family of baseFamilies) {
+  const families = Array.from(new Set(baseFamilies.concat(extraFamilies)));
+  for (const family of families.concat(sharedSupportDirs)) {
     cpSync(resolve(repository, "packages", family), resolve(root, "packages", family), {
       recursive: true,
       filter: (path) => !/\/(node_modules|dist|\.build|target|\.sources)$/.test(path),
     });
+  }
+  for (const rel of sharedRepoFiles) {
+    cpSync(resolve(repository, rel), resolve(root, rel), { recursive: true });
   }
   writeFileSync(resolve(root, ".gitignore"), "dist/\nnode_modules/\n");
   git(root, ["init", "-q"]);
@@ -41,7 +60,7 @@ export function preparedFixture(scratch: string, name: string) {
     "-qm",
     "fixture",
   ]);
-  for (const family of baseFamilies) writeArtifacts(resolve(root, "packages", family));
+  for (const family of families) writeArtifacts(resolve(root, "packages", family));
   return root;
 }
 
@@ -51,8 +70,8 @@ function writeArtifacts(packageRoot: string) {
   for (const file of files) {
     const path = resolve(packageRoot, file);
     mkdirSync(dirname(path), { recursive: true });
-    // Staging writes derivations and declared symbol sidecars beside their guests.
-    if (/-(?:program\.json|symbols\.json|symbols\.ts)$/.test(file)) continue;
+    // Staging writes derivations, compressed companions and declared symbol sidecars beside their guests.
+    if (/-(?:program\.json|symbols\.json|symbols\.ts)$|\.wasm\.(?:gz|br)$/.test(file)) continue;
     if (!file.endsWith(".wasm")) {
       writeFileSync(path, `stand-in notice for ${file}\n`);
       continue;

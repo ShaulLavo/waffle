@@ -23,7 +23,7 @@ function text(value: unknown): string {
   return value;
 }
 
-function licenseFiles(pkg: Record<string, unknown>): string[] {
+export function cargoLicenseFiles(pkg: Record<string, unknown>): string[] {
   const directory = dirname(text(pkg.manifest_path));
   const names = readdirSync(directory).filter((name) =>
     /^(licen[cs]e|copying|notice|unlicense)([._-]|$)/i.test(name),
@@ -47,7 +47,7 @@ function licenseFiles(pkg: Record<string, unknown>): string[] {
 }
 
 /** Follow only the locked production/build edges of the selected family roots. */
-function selectedPackages(metadata: unknown, roots: readonly string[]) {
+export function selectedCargoPackages(metadata: unknown, roots: readonly string[]) {
   const source = record(metadata);
   const packages = array(source.packages).map(record);
   const nodes = array(record(source.resolve).nodes).map(record);
@@ -77,7 +77,7 @@ function formatNotices(packages: ReadonlyMap<string, Record<string, unknown>>): 
     .sort()
     .map((id) => {
       const pkg = packages.get(id)!;
-      return licenseFiles(pkg)
+      return cargoLicenseFiles(pkg)
         .map(
           (path) =>
             `## ${text(pkg.name)} ${text(pkg.version)} / ${path.split("/").at(-1)}\n\n${readFileSync(path, "utf8")}\n`,
@@ -88,7 +88,7 @@ function formatNotices(packages: ReadonlyMap<string, Record<string, unknown>>): 
 }
 
 export function rustDependencyNotices(metadata: unknown, roots: readonly string[]): string {
-  return formatNotices(selectedPackages(metadata, roots));
+  return formatNotices(selectedCargoPackages(metadata, roots));
 }
 
 function productionDependencies(node: Record<string, unknown>): string[] {
@@ -102,7 +102,7 @@ function productionDependencies(node: Record<string, unknown>): string[] {
     .map((dep) => text(dep.pkg));
 }
 
-function cargoMetadata(root: string, features?: string, manifest?: string): unknown {
+export function readCargoMetadata(root: string, features?: string, manifest?: string): unknown {
   const args = [
     "metadata",
     "--offline",
@@ -130,13 +130,14 @@ export function generateRustNotices(options: {
     readonly packages: readonly string[];
   }[];
 }) {
-  const selected = selectedPackages(
-    cargoMetadata(options.root, options.features),
+  const selected = selectedCargoPackages(
+    readCargoMetadata(options.root, options.features),
     options.packages,
   );
   for (const workspace of options.isolated ?? []) {
-    const metadata = cargoMetadata(options.root, undefined, workspace.manifest);
-    for (const [id, pkg] of selectedPackages(metadata, workspace.packages)) selected.set(id, pkg);
+    const metadata = readCargoMetadata(options.root, undefined, workspace.manifest);
+    for (const [id, pkg] of selectedCargoPackages(metadata, workspace.packages))
+      selected.set(id, pkg);
   }
   const output = resolve(options.root, "dist/THIRD_PARTY_NOTICES.txt");
   mkdirSync(dirname(output), { recursive: true });

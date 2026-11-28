@@ -120,29 +120,63 @@ test("program qualification requires and uploads the named Wasm evidence", () =>
   expect(record(build[upload]?.with)["if-no-files-found"]).toBe("error");
 });
 
-test("program release preflight downloads a matching draft receipt across release pages", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "waffle-draft-receipt-"));
+test("program release publishes source assets first and resumes safely across release pages", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-source-first-release-"));
   try {
-    mkdirSync(join(cwd, ".build/program-release"), { recursive: true });
+    const assetsDir = join(cwd, ".build/program-release/assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const sourceFile = `waffle-os-base-source-${"a".repeat(64)}.tar.gz`;
+    writeFileSync(join(assetsDir, sourceFile), "source-archive-bytes\n");
+    const sourceHash = execFileSync("sha256sum", [join(assetsDir, sourceFile)], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    writeFileSync(join(assetsDir, "SOURCE-SHA256SUMS"), `${sourceHash}  ${sourceFile}\n`);
+    writeFileSync(
+      join(assetsDir, "program-release.json"),
+      JSON.stringify({
+        schema: "waffle-program-release/3",
+        licenseGate: { schema: "waffle-license-gate/1", verified: true },
+        sourceCommit: "b".repeat(40),
+        tag: "programs-v0.0.24",
+        tagState: "tagged",
+        dirty: false,
+        packages: [{ correspondingSource: { filename: sourceFile, sha256: "a".repeat(64) } }],
+      }),
+    );
+
     const ghFixture = `
 gh() {
   if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
-    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":true,"assets":[{"id":125,"name":"program-release.json","state":"uploaded"}]}]]'
+    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":false,"body":"<!-- waffle-source-release-sha256=deadbeef -->","assets":[{"id":120,"name":"${sourceFile}","state":"uploaded","size":21},{"id":121,"name":"SOURCE-SHA256SUMS","state":"uploaded","size":80},{"id":125,"name":"program-release.json","state":"uploaded","size":20}]}]]'
     return
   fi
-  [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ] || return 1
-  printf '%s\\n' '{"receipt":"draft"}'
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/120' ]; then
+    cat "${join(assetsDir, sourceFile)}"
+    return
+  fi
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/121' ]; then
+    cat "${join(assetsDir, "SOURCE-SHA256SUMS")}"
+    return
+  fi
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ]; then
+    printf '%s\\n' '{"receipt":"existing"}'
+    return
+  fi
+  return 1
 }`;
     const result = Bun.spawnSync(
       [
         "bash",
         "-c",
-        ghFixture + "\n" + programReleaseStep("Read the receipt for an existing release"),
+        ghFixture + "\n" + programReleaseStep("Publish corresponding-source assets first"),
       ],
       {
         cwd,
         env: {
           ...process.env,
+          SOURCE_COMMIT: "b".repeat(40),
           RELEASE_TAG: "programs-v0.0.24",
           GITHUB_REPOSITORY: "ShaulLavo/waffle",
           GITHUB_OUTPUT: join(cwd, "outputs"),
@@ -151,100 +185,159 @@ gh() {
     );
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(readFileSync(join(cwd, ".build/program-release/existing-receipt.json"), "utf8")).toBe(
-      '{"receipt":"draft"}\n',
+      '{"receipt":"existing"}\n',
     );
-    expect(readFileSync(join(cwd, "outputs"), "utf8")).toBe("draft_id=24\n");
+    expect(readFileSync(join(cwd, "outputs"), "utf8")).toContain("release_id=24\n");
+
+    // Verify tampered uploaded source asset fails closed before npm publish.
+    const tamperedGh = ghFixture.replace(
+      `cat "${join(assetsDir, sourceFile)}"`,
+      `printf 'tampered-bytes\\n'`,
+    );
+    const tampered = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        tamperedGh + "\n" + programReleaseStep("Publish corresponding-source assets first"),
+      ],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          SOURCE_COMMIT: "b".repeat(40),
+          RELEASE_TAG: "programs-v0.0.24",
+          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          GITHUB_OUTPUT: join(cwd, "outputs-tampered"),
+        },
+      },
+    );
+    expect(tampered.exitCode).not.toBe(0);
+    expect(tampered.stderr.toString()).toContain("Existing uploaded source asset differs");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-test("an incomplete draft can resume only with the workflow's receipt digest", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "waffle-empty-release-draft-"));
+test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
   try {
-    mkdirSync(join(cwd, ".build/program-release"), { recursive: true });
-    const digest = "a".repeat(64);
+    const assetsDir = join(cwd, ".build/program-release/assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const sourceFile = `waffle-os-base-source-${"c".repeat(64)}.tar.gz`;
+    writeFileSync(join(assetsDir, sourceFile), "source-archive\n");
+    const sourceHash = execFileSync("sha256sum", [join(assetsDir, sourceFile)], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    writeFileSync(join(assetsDir, "SOURCE-SHA256SUMS"), `${sourceHash}  ${sourceFile}\n`);
+    writeFileSync(
+      join(assetsDir, "program-release.json"),
+      JSON.stringify({
+        schema: "waffle-program-release/3",
+        licenseGate: { schema: "waffle-license-gate/1", verified: true },
+        sourceCommit: "d".repeat(40),
+        tag: "programs-v0.0.24",
+        tagState: "tagged",
+        dirty: false,
+        packages: [{ correspondingSource: { filename: sourceFile, sha256: "c".repeat(64) } }],
+      }),
+    );
+
     const output = join(cwd, "outputs");
+    const digest = "a".repeat(64);
     const env = {
       ...process.env,
+      SOURCE_COMMIT: "d".repeat(40),
       RELEASE_TAG: "programs-v0.0.24",
       GITHUB_REPOSITORY: "ShaulLavo/waffle",
       GITHUB_OUTPUT: output,
     };
-    const body = `<!-- waffle-npm-receipt-sha256=${digest} -->\n\nGenerated notes`;
-    const starter = { id: 125, name: "program-release.json", state: "starter", size: 0 };
-    const draft = { tag_name: env.RELEASE_TAG, id: 24, draft: true, body };
-    const preflight = (notes: string, assets: object[]) =>
-      Bun.spawnSync(
-        [
-          "bash",
-          "-c",
-          'gh() { printf "%s\\n" "$RELEASES"; }\n' +
-            programReleaseStep("Read the receipt for an existing release"),
-        ],
-        {
-          cwd,
-          env: {
-            ...env,
-            RELEASES: JSON.stringify([[{ ...draft, assets, body: notes }]]),
-          },
-        },
-      );
-    const unmarked = preflight("Unrelated release notes", []);
-    expect(unmarked.exitCode).not.toBe(0);
-    expect(unmarked.stderr.toString()).toContain("draft with a receipt digest");
-    expect(preflight(body, [{ ...starter, size: 1 }]).exitCode).not.toBe(0);
-    const marked = preflight(body, []);
-    expect(marked.exitCode, marked.stderr.toString()).toBe(0);
-    expect(readFileSync(output, "utf8")).toBe(
-      `receipt_sha256=${digest}\nstarter_id=\ndraft_id=24\n`,
-    );
-    writeFileSync(output, "");
-    expect(preflight(body, [starter]).exitCode).toBe(0);
-    expect(readFileSync(output, "utf8")).toBe(
-      `receipt_sha256=${digest}\nstarter_id=125\ndraft_id=24\n`,
-    );
+    const starterReceipt = { id: 125, name: "program-release.json", state: "starter", size: 0 };
+    const starterSource = { id: 120, name: sourceFile, state: "starter", size: 0 };
+    const releaseObj = {
+      tag_name: env.RELEASE_TAG,
+      id: 24,
+      draft: true,
+      body: `<!-- waffle-npm-receipt-sha256=${digest} -->\n`,
+      assets: [starterSource, starterReceipt],
+    };
 
-    const receipt = ".build/program-release/program-release.json";
-    writeFileSync(join(cwd, receipt), '{"receipt":"verified"}\n');
-    const publish = (state: string) =>
-      Bun.spawnSync(
-        [
-          "bash",
-          "-c",
-          `gh() {
+    const resume = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `gh() {
   printf '%s\\n' "$*" >&2
-  if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then printf '%s\\n' "$CURRENT_DRAFT"; fi
+  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
+    printf '%s\\n' "$RELEASES"
+  fi
+}\n` + programReleaseStep("Publish corresponding-source assets first"),
+      ],
+      { cwd, env: { ...env, RELEASES: JSON.stringify([[releaseObj]]) } },
+    );
+    expect(resume.exitCode, resume.stderr.toString()).toBe(0);
+    const calls = resume.stderr.toString().split("\n").filter(Boolean);
+    expect(calls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/120");
+    expect(calls).toContain(
+      `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
+    );
+    expect(calls).toContain("api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false");
+    expect(readFileSync(output, "utf8")).toContain(`starter_id=125\n`);
+    expect(readFileSync(output, "utf8")).toContain(`receipt_sha256=${digest}\n`);
+
+    // Attaching the npm closure receipt removes only the verified starter receipt and keeps source assets intact.
+    const receiptPath = ".build/program-release/program-release.json";
+    writeFileSync(join(cwd, receiptPath), '{"receipt":"verified"}\n');
+    const sourceSumsSha = execFileSync("sha256sum", [join(assetsDir, "SOURCE-SHA256SUMS")], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    const attach = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `gh() {
+  printf '%s\\n' "$*" >&2
+  if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then
+    printf '%s\\n' "$CURRENT_RELEASE"
+  fi
 }\n` + programReleaseStep("Publish the npm closure receipt"),
-        ],
-        {
-          cwd,
-          env: {
-            ...env,
-            DRAFT_ID: "24",
-            STARTER_ID: "125",
-            EXISTING_RECEIPT_SHA256: digest,
-            CURRENT_DRAFT: JSON.stringify({ ...draft, assets: [{ ...starter, state }] }),
-          },
+      ],
+      {
+        cwd,
+        env: {
+          ...env,
+          RELEASE_ID: "24",
+          STARTER_ID: "125",
+          SOURCE_SUMS_SHA256: sourceSumsSha,
+          CURRENT_RELEASE: JSON.stringify({
+            ...releaseObj,
+            draft: false,
+            body: `<!-- waffle-source-release-sha256=${sourceSumsSha} -->`,
+            assets: [
+              { id: 200, name: sourceFile, state: "uploaded", size: 15 },
+              { id: 201, name: "SOURCE-SHA256SUMS", state: "uploaded", size: 80 },
+              starterReceipt,
+            ],
+          }),
         },
-      );
-    const changed = publish("uploaded");
-    expect(changed.exitCode).not.toBe(0);
-    expect(changed.stderr.toString().trim()).toBe("api repos/ShaulLavo/waffle/releases/24");
-    const result = publish("starter");
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr.toString().split("\n").filter(Boolean)).toEqual([
-      "api repos/ShaulLavo/waffle/releases/24",
-      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/125",
-      `release upload ${env.RELEASE_TAG} ${receipt}`,
-      "api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false",
-    ]);
+      },
+    );
+    expect(attach.exitCode, attach.stderr.toString()).toBe(0);
+    const attachCalls = attach.stderr.toString().split("\n").filter(Boolean);
+    expect(attachCalls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125");
+    expect(attachCalls).not.toContain(
+      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
+    );
+    expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${receiptPath}`);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-test("program release rejects a source tag with a different publisher before publishing", () => {
+test("program release rejects a source tag with a different publisher or release gate before publishing", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-publisher-version-"));
   try {
     const git = (...args: string[]) =>
@@ -255,10 +348,16 @@ test("program release rejects a source tag with a different publisher before pub
       }).trim();
     git("init", "-q");
     mkdirSync(join(cwd, "scripts"));
-    const publisher = join(cwd, "scripts/publish-programs-npm.ts");
+    mkdirSync(join(cwd, "tools"));
+    const trackedFiles = [
+      "scripts/publish-programs-npm.ts",
+      "tools/program-spdx.ts",
+      "tools/program-license-closure.ts",
+      "tools/program-source-archive.ts",
+    ];
     const commit = (label: string) => {
-      writeFileSync(publisher, label + "\n");
-      git("add", publisher);
+      for (const rel of trackedFiles) writeFileSync(join(cwd, rel), label + "\n");
+      git("add", ...trackedFiles);
       git("-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", label);
       return git("rev-parse", "HEAD");
     };
@@ -276,7 +375,7 @@ test("program release rejects a source tag with a different publisher before pub
     git("checkout", "--detach", old);
     const result = run();
     expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("same npm publisher as the workflow revision");
+    expect(result.stderr.toString()).toContain("same npm publisher and release gate");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

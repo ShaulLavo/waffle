@@ -24,6 +24,15 @@ import { preparedFixture, prepareRuntimeFixture } from "./program-release-fixtur
 import { buildRebind, type RebindOptions } from "./program-rebind.ts";
 
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
+import { collectPackageSpdxClosure } from "../tools/program-license-closure.ts";
+import {
+  buildCorrespondingSourceArchive,
+  formatSourceSums,
+  verifyCorrespondingSourceArchive,
+} from "../tools/program-source-archive.ts";
+
+const mitFixtureLicense =
+  "MIT License\n\nCopyright (c) 2026 Shaul Lavo\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n";
 
 const hostInterface = parseHostInterface(1, "fixture");
 const reboundHostInterface = parseHostInterface(2, "rebind fixture");
@@ -87,12 +96,15 @@ function writePackage(root: string, directory: string, manifest: object, artifac
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
   const packedManifest = {
     ...manifest,
-    files: artifact ? ["dist", "index.js", "package-artifacts.json"] : ["index.js"],
+    files: artifact
+      ? ["dist", "index.js", "LICENSE", "package-artifacts.json"]
+      : ["index.js", "LICENSE"],
   };
   writeFileSync(
     resolve(packageRoot, "package.json"),
     `${JSON.stringify(packedManifest, null, 2)}\n`,
   );
+  writeFileSync(resolve(packageRoot, "LICENSE"), mitFixtureLicense);
   const program = artifact
     ? 'export const guest = new URL("./dist/tool.wasm", import.meta.url);\n'
     : "export const program = { name: import.meta.url };\n";
@@ -155,21 +167,25 @@ function createFixture(
     mutate?: (root: string, archiveRoot: string) => void;
     rawArchive?: boolean;
     checker?: string;
-    schema?: 1 | 2;
+    schema?: 1 | 2 | 3;
     sourceHostInterface?: number;
     targetHostInterface?: number;
+    omitSourceProof?: boolean;
   } = {},
 ) {
   const schema = config.schema ?? 1;
-  const sourceInterface = config.sourceHostInterface ?? (schema === 2 ? 1 : undefined);
+  const sourceInterface =
+    config.sourceHostInterface ?? (schema === 2 || schema === 3 ? 1 : undefined);
   const sourceMetadata =
     sourceInterface === undefined ? {} : { waffleHostInterface: sourceInterface };
-  const sourcePeer = schema === 2 ? "*" : sourceRuntimeUrl;
+  const sourcePeer = schema === 2 || schema === 3 ? "*" : sourceRuntimeUrl;
   const root = mkdtempSync(resolve(scratch, "historical-"));
   const assets = resolve(root, "source-assets");
   const archiveRoot = resolve(root, "archive-work");
+  const sourceProofDir = resolve(root, "source-proof");
   mkdirSync(assets, { recursive: true });
   mkdirSync(archiveRoot, { recursive: true });
+  mkdirSync(sourceProofDir, { recursive: true });
   mkdirSync(resolve(root, "tools"), { recursive: true });
   writeFileSync(
     resolve(root, "tools/program-package.ts"),
@@ -218,7 +234,7 @@ function createFixture(
   );
   writeFileSync(
     resolve(root, ".gitignore"),
-    "source-assets/\narchive-work/\nruntime/\ndist/\npackages/*/dist/\nout/\n*-out/\nhistorical-marker\nwrong-runtime/\n",
+    "source-assets/\nsource-proof/\narchive-work/\nruntime/\ndist/\npackages/*/dist/\nout/\n*-out/\nhistorical-marker\nwrong-runtime/\n",
   );
   git(root, ["init", "-q"]);
   commit(root, "source");
@@ -231,17 +247,54 @@ function createFixture(
   const child = sourcePackage(root, "child", "waffle-child", true, archiveRoot);
   const base = sourcePackage(root, "base", "@waffle-os/base", false, archiveRoot);
   if (config.mutate) config.mutate(root, archiveRoot);
+  const sourceCommit = git(root, ["rev-parse", "HEAD"]);
+  const sourceAssetBase = `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}`;
+  const licenseGate = {
+    schema: "waffle-license-gate/1" as const,
+    baseStrictPermissive: true,
+    allowCopyleftFamilies: [] as string[],
+    verified: true as const,
+  };
+  const proofPackages: Record<string, { spdx: unknown; correspondingSource: unknown }> = {};
+  const orderedSources: { filename: string; sha256: string }[] = [];
   const packages = [child, base].map((item) => {
     const archive = resolve(archiveRoot, item.filename);
     cpSync(archive, resolve(assets, item.filename));
+    const dir = item.sourceDirectory.replace(/^packages\//, "");
+    const pkgRoot = resolve(root, item.sourceDirectory);
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: root,
+      packageName: item.name,
+      packageDirectory: dir,
+      sourceRoot: pkgRoot,
+      packedRoot: pkgRoot,
+      manifest: item.packageJson,
+      artifacts: item.artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const correspondingSource = buildCorrespondingSourceArchive({
+      repoRoot: root,
+      packageName: item.name,
+      sourceDirectory: item.sourceDirectory,
+      sourceCommit,
+      sourceTree: item.sourceTree,
+      packedRoot: pkgRoot,
+      spdx,
+      artifacts: item.artifacts,
+      destinationDir: schema === 3 ? assets : sourceProofDir,
+      assetBase: sourceAssetBase,
+    });
+    proofPackages[item.name] = { spdx, correspondingSource };
+    orderedSources.push(correspondingSource);
     return {
       ...item,
-      ...(schema === 2 ? sourceMetadata : {}),
+      ...(schema === 2 || schema === 3 ? sourceMetadata : {}),
+      ...(schema === 3 ? { spdx, correspondingSource } : {}),
       bytes: readFileSync(archive).length,
       sha256: sha256(archive),
     };
   });
-  const sourceCommit = git(root, ["rev-parse", "HEAD"]);
   const manifest = {
     schema: `waffle-program-release/${schema}`,
     operation: "release",
@@ -250,7 +303,7 @@ function createFixture(
     sourceCommit,
     dirty: false,
     tagState: "tagged",
-    assetBase: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}`,
+    assetBase: sourceAssetBase,
     runtime: {
       name: "@waffle-os/runtime",
       ...sourceMetadata,
@@ -259,6 +312,7 @@ function createFixture(
       bytes: 1,
       sha256: "old-runtime",
     },
+    ...(schema === 3 ? { licenseGate } : {}),
     order: packages.map((item) => item.name),
     packages,
     installCheck: { registry: "none", requests: [], imports: [], wasm: [], runtimeRoots: 1 },
@@ -269,6 +323,30 @@ function createFixture(
     resolve(assets, "SHA256SUMS"),
     packages.map((item) => `${item.sha256}  ${item.filename}\n`).join(""),
   );
+  const writeSourceProofFiles = (manifestDigest: string) => {
+    if (schema === 3) {
+      writeFileSync(resolve(assets, "SOURCE-SHA256SUMS"), formatSourceSums(orderedSources));
+      return;
+    }
+    writeFileSync(resolve(sourceProofDir, "SOURCE-SHA256SUMS"), formatSourceSums(orderedSources));
+    writeFileSync(
+      resolve(sourceProofDir, "source-proof.json"),
+      `${JSON.stringify(
+        {
+          schema: "waffle-rebind-source-proof/1",
+          fromTag,
+          fromManifestSha256: manifestDigest,
+          sourceCommit,
+          licenseGate,
+          packages: proofPackages,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  };
+  const initialManifestSha = sha256(manifestPath);
+  writeSourceProofFiles(initialManifestSha);
   const runtimeRoot = resolve(root, "runtime");
   mkdirSync(runtimeRoot, { recursive: true });
   writeFileSync(
@@ -292,7 +370,7 @@ function createFixture(
   const fixtureOptions: RebindOptions = {
     root: acceptanceRoot,
     fromTag,
-    fromManifestSha256: sha256(manifestPath),
+    fromManifestSha256: initialManifestSha,
     tag: targetTag,
     repository: "ShaulLavo/waffle",
     runtime: { url: targetRuntimeUrl, sha256: sha256(runtimeArchive), tarball: runtimeArchive },
@@ -302,16 +380,19 @@ function createFixture(
     out,
     requireTag: false,
     fromAssets: assets,
+    ...(schema !== 3 && !config.omitSourceProof ? { sourceProof: sourceProofDir } : {}),
     commandTimeoutMs: 60_000,
   };
   return {
     root,
     acceptanceRoot,
     assets,
+    sourceProofDir,
     archiveRoot,
     manifestPath,
     runtimeArchive,
     out,
+    writeSourceProofFiles,
     options: fixtureOptions,
   };
 }
@@ -330,7 +411,9 @@ function updateSourceMetadata(fixture: ReturnType<typeof createFixture>) {
       .map((item: { sha256: string; filename: string }) => `${item.sha256}  ${item.filename}\n`)
       .join(""),
   );
-  fixture.options = { ...fixture.options, fromManifestSha256: sha256(fixture.manifestPath) };
+  const nextSha = sha256(fixture.manifestPath);
+  fixture.writeSourceProofFiles(nextSha);
+  fixture.options = { ...fixture.options, fromManifestSha256: nextSha };
 }
 
 function repackSourceArchive(
@@ -394,8 +477,10 @@ describe("program peer rebind", () => {
     } finally {
       runtimeFetch.mockRestore();
     }
-    expect(manifest.schema).toBe("waffle-program-release/2");
+    expect(manifest.schema).toBe("waffle-program-release/3");
     expect(manifest.operation).toBe("peer-rebind");
+    expect(manifest.licenseGate.verified).toBe(true);
+    expect(manifest.rebind?.sourceProof?.kind).toBe("verified-source-proof");
     expect(manifest.runtime.waffleHostInterface).toBe(hostInterface);
     expect(manifest.installCheck.runtimeLockEntries).toBe(1);
     expect(manifest.installCheck.hostInterfaces).toHaveLength(2);
@@ -882,7 +967,7 @@ describe("program peer rebind", () => {
     const fixture = createFixture();
     git(fixture.root, ["tag", targetTag]);
     const result = await buildRebind({ ...fixture.options, requireTag: true });
-    expect(result.schema).toBe("waffle-program-release/2");
+    expect(result.schema).toBe("waffle-program-release/3");
     expect(result.tagState).toBe("tagged");
     expect(result.dirty).toBe(false);
     const base = result.packages.find((item) => item.name === "@waffle-os/base");
@@ -998,14 +1083,51 @@ describe("program peer rebind", () => {
       "dist/echo-symbols.ts",
     ]);
     expect(symbolArtifacts(result)).toEqual(opted);
-    expect(result.schema).toBe("waffle-program-release/2");
+    expect(result.schema).toBe("waffle-program-release/3");
+    expect(result.rebind?.sourceProof?.kind).toBe("release-manifest");
     expect(result.installCheck.runtimeRoots).toBe(1);
     expect(result.runtime.version).toBe(nextVersion);
     expect(result.runtime.waffleHostInterface).toBe(runtimeHostInterface);
     expect(result.packages.every((item) => item.waffleHostInterface === runtimeHostInterface)).toBe(
       true,
     );
+    for (const item of result.packages) {
+      verifyCorrespondingSourceArchive(
+        resolve(scratch, "rebuilt-metadata/assets", item.correspondingSource.filename),
+        item.name,
+        item.correspondingSource,
+        item.artifacts,
+        item.spdx,
+      );
+    }
   }, 180_000);
+
+  test.each([1, 2] as const)(
+    "rejects pre-gate schema-%i history without equivalent verified source proof",
+    async (schema) => {
+      scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+      const fixture = createFixture({ schema, omitSourceProof: true });
+      await expect(buildRebind(fixture.options)).rejects.toThrow(
+        /Pre-gate source release.*lacks verified corresponding source proof/,
+      );
+      expect(existsSync(resolve(fixture.out, "assets/program-release.json"))).toBe(false);
+    },
+    60_000,
+  );
+
+  test("rejects tampered original corresponding source on schema-3 rebind without writing a receipt", async () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    const fixture = createFixture({ schema: 3 });
+    const manifest = JSON.parse(readFileSync(fixture.manifestPath, "utf8"));
+    const sourceFile = resolve(fixture.assets, manifest.packages[0].correspondingSource.filename);
+    const bytes = Buffer.from(readFileSync(sourceFile));
+    bytes[bytes.length - 1] = (bytes[bytes.length - 1] ?? 0) ^ 0xff;
+    writeFileSync(sourceFile, bytes);
+    await expect(buildRebind(fixture.options)).rejects.toThrow(
+      /corresponding source SHA-256 differs/,
+    );
+    expect(existsSync(resolve(fixture.out, "assets/program-release.json"))).toBe(false);
+  }, 60_000);
 
   test("shared runtime checker rejects two physical runtimes", () => {
     scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));

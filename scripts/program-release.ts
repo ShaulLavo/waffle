@@ -35,6 +35,16 @@ import {
   assertRuntimeManifest,
   type HostInterface,
 } from "../packages/waffle/tooling/host-interface.ts";
+import {
+  collectPackageSpdxClosure,
+  type PackageSpdxClosure,
+} from "../tools/program-license-closure.ts";
+import {
+  buildCorrespondingSourceArchive,
+  formatSourceSums,
+  type CorrespondingSourceReceipt,
+  type UpstreamPayloadInput,
+} from "../tools/program-source-archive.ts";
 
 export const runtimePackageName = "@waffle-os/runtime";
 const dependencyFields = ["dependencies", "peerDependencies", "optionalDependencies"] as const;
@@ -75,6 +85,10 @@ export interface ReleaseOptions {
   readonly acceptance?: string;
   readonly acceptanceBrowser?: string;
   readonly namedProgramsDirectory?: string;
+  /** Families explicitly opted in to copyleft licenses. Never permitted inside base's closure. */
+  readonly allowCopyleftFamilies?: readonly string[];
+  /** Optional local upstream source payloads indexed by package directory or package name. */
+  readonly upstreamPayloads?: Readonly<Record<string, readonly UpstreamPayloadInput[]>>;
   /** Refuse an untagged candidate; the release workflow packs only an existing tag. */
   readonly requireTag?: boolean;
   /** Cancels fetches and terminates owned child process groups before staging is removed. */
@@ -113,6 +127,8 @@ export interface ReleasedPackage {
   readonly artifacts: { path: string; bytes: number; sha256: string }[];
   /** How each admitted guest is reached: an exported program descriptor, or a static asset URL. */
   readonly guests: GuestReach;
+  readonly spdx: PackageSpdxClosure;
+  readonly correspondingSource: CorrespondingSourceReceipt;
   readonly original?: {
     readonly version: string;
     readonly filename: string;
@@ -125,6 +141,13 @@ export interface ReleasedPackage {
   readonly fileAccounting?: { tracked: number; artifacts: number };
 }
 
+export interface LicenseGateReceipt {
+  readonly schema: "waffle-license-gate/1";
+  readonly baseStrictPermissive: boolean;
+  readonly allowCopyleftFamilies: string[];
+  readonly verified: true;
+}
+
 export interface GuestReach {
   readonly descriptor: string[];
   readonly staticReference: string[];
@@ -133,7 +156,10 @@ export interface GuestReach {
 export interface RebindMetadata {
   readonly hostInterface: HostInterface;
   readonly from: {
-    readonly schema: "waffle-program-release/1" | "waffle-program-release/2";
+    readonly schema:
+      | "waffle-program-release/1"
+      | "waffle-program-release/2"
+      | "waffle-program-release/3";
     readonly tag: string;
     readonly version: string;
     readonly manifestUrl: string;
@@ -150,6 +176,10 @@ export interface RebindMetadata {
     readonly command: string;
   };
   readonly acceptance?: AcceptanceSource;
+  readonly sourceProof?: {
+    readonly kind: "release-manifest" | "verified-source-proof";
+    readonly manifestSha256?: string;
+  };
   readonly runtimeInput: {
     kind: "local-artifact" | "published-download";
     provisional: boolean;
@@ -183,7 +213,7 @@ export interface RuntimeManifestAsset extends HistoricalRuntimeManifestAsset {
 }
 
 export interface ReleaseManifest {
-  readonly schema: "waffle-program-release/2";
+  readonly schema: "waffle-program-release/3";
   readonly operation: "release" | "peer-rebind";
   readonly tag: string;
   readonly version: string;
@@ -193,6 +223,7 @@ export interface ReleaseManifest {
   readonly assetBase: string;
   readonly sourceCommit: string;
   readonly runtime: RuntimeManifestAsset;
+  readonly licenseGate: LicenseGateReceipt;
   readonly rebind?: RebindMetadata;
   readonly order: string[];
   readonly packages: ReleasedPackage[];
@@ -551,6 +582,7 @@ function assertPackedEdges(packed: Json, expected: Json) {
 interface StagedPackage {
   readonly entry: WorkspacePackage;
   readonly staged: string;
+  readonly packed: string;
   readonly archive: string;
   readonly manifest: Json;
   readonly rewrite: ReturnType<typeof rewriteManifest>;
@@ -629,7 +661,7 @@ async function stageOne(entry: WorkspacePackage, plan: PackPlan, control: Contro
   assertPackedEdges(readJson(resolve(packed, "package.json")), rewrite.manifest);
   assertLicense(packed, entry.name);
   const audit = auditPackedImports(packed, rewrite.manifest);
-  return { entry, staged, archive, manifest: rewrite.manifest, rewrite, audit, artifacts };
+  return { entry, staged, packed, archive, manifest: rewrite.manifest, rewrite, audit, artifacts };
 }
 
 function closureUrls(order: WorkspacePackage[], version: string, base: string, runtimeUrl: string) {
@@ -1171,11 +1203,65 @@ function artifactRecords(item: StagedPackage) {
   });
 }
 
+function baseClosureNames(workspace: Map<string, WorkspacePackage>): Set<string> {
+  if (!workspace.has("@waffle-os/base")) return new Set();
+  return new Set(releaseOrder(workspace, ["base"]).map((entry) => entry.name));
+}
+
+interface PackageCompliance {
+  readonly spdx: PackageSpdxClosure;
+  readonly correspondingSource: CorrespondingSourceReceipt;
+}
+
+function buildPackageCompliance(
+  item: StagedPackage,
+  root: string,
+  sourceCommit: string,
+  assetBase: string,
+  assetsDir: string,
+  baseClosure: ReadonlySet<string>,
+  allowCopyleft: ReadonlySet<string>,
+  cargoMetadataCache: Map<string, unknown>,
+  upstreamPayloads?: Readonly<Record<string, readonly UpstreamPayloadInput[]>>,
+): PackageCompliance {
+  const sourceDirectory = `packages/${item.entry.directory}`;
+  const sourceTree = git(root, ["rev-parse", `HEAD:${sourceDirectory}`]);
+  const artifacts = artifactRecords(item);
+  const spdx = collectPackageSpdxClosure({
+    repoRoot: root,
+    packageName: item.entry.name,
+    packageDirectory: item.entry.directory,
+    sourceRoot: item.entry.root,
+    packedRoot: item.packed,
+    manifest: item.rewrite.manifest,
+    artifacts,
+    inBaseClosure: baseClosure.has(item.entry.name),
+    allowCopyleftFamilies: allowCopyleft,
+    cargoMetadataCache,
+  });
+  const payloads = upstreamPayloads?.[item.entry.name] ?? upstreamPayloads?.[item.entry.directory];
+  const correspondingSource = buildCorrespondingSourceArchive({
+    repoRoot: root,
+    packageName: item.entry.name,
+    sourceDirectory,
+    sourceCommit,
+    sourceTree,
+    packedRoot: item.packed,
+    spdx,
+    artifacts,
+    destinationDir: assetsDir,
+    assetBase,
+    upstreamPayloads: payloads,
+  });
+  return { spdx, correspondingSource };
+}
+
 function releasedPackage(
   item: StagedPackage,
   root: string,
   urls: Map<string, string>,
   receipt: InstallReceipt,
+  compliance: PackageCompliance,
 ): ReleasedPackage {
   const bytes = readFileSync(item.archive);
   const waffleHostInterface = assertWaffleFamilyManifest(item.rewrite.manifest, item.entry.name);
@@ -1196,6 +1282,8 @@ function releasedPackage(
     typeOnlyUndeclared: item.audit.typeOnlyUndeclared,
     artifacts: artifactRecords(item),
     guests: packageGuests(item, receipt),
+    spdx: compliance.spdx,
+    correspondingSource: compliance.correspondingSource,
   };
 }
 
@@ -1212,6 +1300,8 @@ function writeManifest(assets: string, manifest: ReleaseManifest) {
   writeFileSync(resolve(assets, "program-release.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   const sums = manifest.packages.map((item) => `${item.sha256}  ${item.filename}\n`).join("");
   writeFileSync(resolve(assets, "SHA256SUMS"), sums);
+  const sourceSums = formatSourceSums(manifest.packages.map((item) => item.correspondingSource));
+  writeFileSync(resolve(assets, "SOURCE-SHA256SUMS"), sourceSums);
 }
 
 export function replaceUrls(text: string, from: Map<string, string>, to: Map<string, string>) {
@@ -1289,6 +1379,16 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
   const assetBase = releaseAssetBase(repository, options.tag);
   const workspace = loadWorkspace(root);
   const order = releaseOrder(workspace, options.families);
+  const baseClosure = baseClosureNames(workspace);
+  const allowCopyleftList = Array.from(new Set(options.allowCopyleftFamilies ?? [])).sort();
+  const allowCopyleft = new Set(allowCopyleftList);
+  for (const entry of order) {
+    if (!baseClosure.has(entry.name)) continue;
+    assert.ok(
+      !allowCopyleft.has(entry.name) && !allowCopyleft.has(entry.directory),
+      `Copyleft opt-in is forbidden for ${entry.name}: @waffle-os/base and its transitive closure must remain strictly permissive`,
+    );
+  }
   const source = sourceState(root, order, options.allowDirty ?? false);
   const tagged = tagState(root, options.tag, source, options.requireTag ?? false);
   const control = {
@@ -1317,6 +1417,25 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
     );
     if (options.namedProgramsDirectory !== undefined)
       verifyNamedPrograms(options.namedProgramsDirectory, staged);
+    const cargoMetadataCache = new Map<string, unknown>();
+    const complianceByName = new Map<string, PackageCompliance>();
+    const allAssetUrls = new Map(urls);
+    for (const item of staged) {
+      const compliance = buildPackageCompliance(
+        item,
+        root,
+        source.commit,
+        assetBase,
+        assets,
+        baseClosure,
+        allowCopyleft,
+        cargoMetadataCache,
+        options.upstreamPayloads,
+      );
+      complianceByName.set(item.entry.name, compliance);
+      allAssetUrls.set(`source:${item.entry.name}`, compliance.correspondingSource.url);
+    }
+    assertUniqueFilenames(allAssetUrls);
     const closure = {
       root,
       workspace,
@@ -1328,7 +1447,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
     };
     const installCheck = await verifyClosure(closure, { staged, urls }, runtime, options);
     const manifest: ReleaseManifest = {
-      schema: "waffle-program-release/2",
+      schema: "waffle-program-release/3",
       operation: "release",
       tag: options.tag,
       version: options.version,
@@ -1345,8 +1464,16 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
         bytes: runtime.bytes,
         sha256: options.runtime.sha256,
       },
+      licenseGate: {
+        schema: "waffle-license-gate/1",
+        baseStrictPermissive: order.some((entry) => baseClosure.has(entry.name)),
+        allowCopyleftFamilies: allowCopyleftList,
+        verified: true,
+      },
       order: order.map((entry) => entry.name),
-      packages: staged.map((item) => releasedPackage(item, root, urls, installCheck)),
+      packages: staged.map((item) =>
+        releasedPackage(item, root, urls, installCheck, complianceByName.get(item.entry.name)!),
+      ),
       installCheck,
     };
     writeManifest(assets, manifest);
@@ -1388,6 +1515,7 @@ function cliOptions(argv: string[]): ReleaseOptions {
       acceptance: { type: "string" },
       "workload-browser": { type: "string" },
       "named-programs-dir": { type: "string" },
+      "allow-copyleft": { type: "string", default: "" },
       "require-tag": { type: "boolean", default: false },
       "timeout-ms": { type: "string" },
     },
@@ -1418,6 +1546,7 @@ function cliOptions(argv: string[]): ReleaseOptions {
       : values.acceptance,
     acceptanceBrowser,
     namedProgramsDirectory: values["named-programs-dir"],
+    allowCopyleftFamilies: values["allow-copyleft"].split(",").filter(Boolean),
     requireTag: values["require-tag"],
     commandTimeoutMs: values["timeout-ms"] ? Number(values["timeout-ms"]) : undefined,
   };
@@ -1426,7 +1555,7 @@ function cliOptions(argv: string[]): ReleaseOptions {
 const usage = `Usage: bun scripts/program-release.ts --list [--families F]
        bun scripts/program-release.ts --tag programs-vX.Y.Z --out DIR \\
   --runtime-url URL --runtime-sha256 HEX [--runtime-tarball FILE] \\
-  [--families base,python,git] [--repository OWNER/NAME] [--registry URL] \\
+  [--families base,python,git] [--allow-copyleft FAMILIES] [--repository OWNER/NAME] [--registry URL] \\
   [--acceptance FILE | --workload-browser chromium|firefox|webkit]
   [--require-tag] [--named-programs-dir DIR] [--timeout-ms MS] [--allow-dirty]`;
 
