@@ -19,7 +19,7 @@ import {
   verifiedGpuFixture,
   verifiedGpuSceneFixture,
   GPU_SCENE_FIXTURE_WASM,
-} from "../scripts/build-gpu-fixture.ts";
+} from "../tooling/build-gpu-fixture.ts";
 import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/expected.json";
@@ -207,7 +207,7 @@ test("the actual C encoders match ten independent vectors and the nested render 
 
 test("an explicit pinned SDK is required, with no ambient compiler fallback", async () => {
   const result = Bun.spawnSync(
-    [process.execPath, join(packageRoot, "scripts/build-gpu-fixture.ts"), join(scratch, "no-sdk")],
+    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), join(scratch, "no-sdk")],
     { env: { ...process.env, WASI_SDK_PATH: "" }, stderr: "pipe" },
   );
   expect(result.exitCode).not.toBe(0);
@@ -229,7 +229,7 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   mkdirSync(failed);
   writeFileSync(join(failed, GPU_FIXTURE_WASM), "earlier artifact");
   const child = Bun.spawnSync(
-    [process.execPath, join(packageRoot, "scripts/build-gpu-fixture.ts"), failed],
+    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), failed],
     {
       env: { ...process.env, WASI_SDK_PATH: fakeSdk },
       stdout: "pipe",
@@ -267,7 +267,7 @@ test("an interrupted compiler retires its process group before removing scratch"
   );
   chmodSync(clang, 0o755);
   const child = Bun.spawn(
-    [process.execPath, join(packageRoot, "scripts/build-gpu-fixture.ts"), directory],
+    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), directory],
     {
       env: { ...process.env, WASI_SDK_PATH: fakeSdk, GPU_FIXTURE_INTERRUPT_PID: pidFile },
       stdout: "pipe",
@@ -336,7 +336,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     const result = Bun.spawnSync(
       [
         process.execPath,
-        join(packageRoot, "scripts/build-gpu-fixture.ts"),
+        join(packageRoot, "tooling/build-gpu-fixture.ts"),
         artifactDirectory,
         "--verify",
       ],
@@ -352,7 +352,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(verifiedGpuFixture(copy)).toEqual(wasm);
     expect(() => verifiedGpuSceneFixture(copy)).toThrow("artifact changed");
     const checked = Bun.spawnSync(
-      [process.execPath, join(packageRoot, "scripts/build-gpu-fixture.ts"), copy, "--verify"],
+      [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), copy, "--verify"],
       { env: { ...process.env, WASI_SDK_PATH: "" }, stderr: "pipe" },
     );
     expect(checked.exitCode).not.toBe(0);
@@ -372,7 +372,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     );
     chmodSync(clang, 0o755);
     const failed = Bun.spawnSync(
-      [process.execPath, join(packageRoot, "scripts/build-gpu-fixture.ts"), copy],
+      [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), copy],
       {
         env: {
           ...process.env,
