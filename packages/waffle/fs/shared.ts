@@ -1465,21 +1465,11 @@ export class SharedFilesystemState {
     const mode = this.slots[this.at(slot, MODE)]!;
     if (mode >= 0 && ((mode >>> 6) & access) !== access) throw new FilesystemError(2);
   }
-  setMode(
-    handle: FileHandle,
-    mode: number,
-    ctime = fileTimeNow(),
-    expectedVersion?: bigint,
-  ): number {
+  setMode(handle: FileHandle, mode: number, ctime = fileTimeNow()): number {
     const slot = this.slot(handle);
     this.lock(this.at(slot, FILE_LOCK));
     try {
       if (this.slots[this.at(slot, HANDLE)] !== handle + 1) throw new FilesystemError(8);
-      if (
-        expectedVersion !== undefined &&
-        readIdentityWords(this.slots, this.at(slot, FILE_VERSION)) !== expectedVersion
-      )
-        return 6;
       const changed = this.slots[this.at(slot, MODE)] !== mode;
       const version = this.prepareIdentityVersion(slot, changed);
       if (!changed) return 0;

@@ -1014,6 +1014,12 @@ describe("K1 ordinary filesystem image admission", () => {
         encoder.encode("#!/bin/cat\ncold-shebang\n"),
         0o755,
       );
+      await writeExecutableOnClient(
+        client,
+        "/scripts/cold-pre-k1",
+        encoder.encode("#!/bin/cat\ncold-adopt\n"),
+        0o600,
+      );
     });
     coldFixtures.push(fixture);
 
@@ -1060,6 +1066,26 @@ describe("K1 ordinary filesystem image admission", () => {
     const scriptRun = await run("/scripts/cold-script");
     expect(scriptRun.exit).toMatchObject({ kind: "exited", code: 0 });
     expect(scriptRun.output).toBe("#!/bin/cat\ncold-shebang\n");
+
+    // Cold pre-K1 0600 script is adopted via publishFile, upgraded to executable, runs, and removes by identity.
+    const coldPreK1Bytes = encoder.encode("#!/bin/cat\ncold-adopt\n");
+    const coldAdopted = (await fixture.client.asyncCall(
+      "publishFile",
+      ["/scripts/cold-pre-k1", 0o755, true],
+      coldPreK1Bytes,
+    )) as { outcome: string; id: bigint; version: bigint };
+    expect(coldAdopted.outcome).toBe("adopted");
+    const adoptedColdRun = await run("/scripts/cold-pre-k1");
+    expect(adoptedColdRun.exit).toMatchObject({ kind: "exited", code: 0 });
+    expect(adoptedColdRun.output).toBe("#!/bin/cat\ncold-adopt\n");
+    expect(
+      await fixture.client.asyncCall("remove", [
+        "/scripts/cold-pre-k1",
+        false,
+        coldAdopted.id,
+        coldAdopted.version,
+      ]),
+    ).toBe(true);
 
     // Mutating the cold file while a chunk range read is paused triggers clean retry against v2.
     const paused = fixture.pauseNextRange();
@@ -1125,28 +1151,50 @@ describe("K1 ordinary filesystem image admission", () => {
     expect(raced.exit).toMatchObject({ kind: "exited", code: 9 });
     expect(raced.output).toBe("peer-v2\n");
 
-    // Conditional setMode with a stale version refuses with EAGAIN (6) across multitab peer.
-    const root = (await fixture.client.asyncCall("preopen", ["/"])) as number;
-    const resolved = (await fixture.client.asyncCall("resolve", [
-      root,
-      "bin/peer-wasm",
-      false,
-    ])) as { node: number };
-    const before = (await fixture.client.asyncCall("fileIdentity", [resolved.node])) as {
-      id: bigint;
-      version: bigint;
-    };
-    await writeExecutableOnClient(fixture.hostClient!, "/bin/peer-wasm", v1, 0o600);
-    const staleErrno = (await fixture.client.asyncCall("setModeIfVersion", [
-      resolved.node,
-      0o755,
-      before.version,
-    ])) as number;
-    expect(staleErrno).toBe(6);
-    const afterStat = (await fixture.client.asyncCall("stat", [resolved.node])) as {
-      mode?: number;
-    };
-    expect(afterStat.mode).toBe(0o600);
+    // Single-boundary publishFile + identity/revision-conditional remove across joined multitab peer.
+    const published = (await fixture.client.asyncCall(
+      "publishFile",
+      ["/bin/peer-published", 0o755, true],
+      v1,
+    )) as { outcome: string; id: bigint; version: bigint };
+    expect(published.outcome).toBe("created");
+    expect(published.id > 0n).toBe(true);
+    const peerPublished = await run("/bin/peer-published");
+    expect(peerPublished.exit).toMatchObject({ kind: "exited", code: 0 });
+    expect(peerPublished.output).toBe("peer-v1\n");
+    const adopted = (await fixture.client.asyncCall(
+      "publishFile",
+      ["/bin/peer-published", 0o755, true],
+      v1,
+    )) as { outcome: string; id: bigint; version: bigint };
+    expect(adopted).toEqual({ outcome: "adopted", id: published.id, version: published.version });
+    // After host mutates the file, peer's stale-revision conditional remove returns false.
+    await writeExecutableOnClient(fixture.hostClient!, "/bin/peer-published", v2, 0o600);
+    expect(
+      await fixture.client.asyncCall("remove", [
+        "/bin/peer-published",
+        false,
+        published.id,
+        published.version,
+      ]),
+    ).toBe(false);
+    // Exact-byte adoption upgrades the host-written 0600 file to executable and exact identity removes it.
+    const upgraded = (await fixture.client.asyncCall(
+      "publishFile",
+      ["/bin/peer-published", 0o755, true],
+      v2,
+    )) as { outcome: string; id: bigint; version: bigint };
+    expect(upgraded.outcome).toBe("adopted");
+    expect(upgraded.id).toBe(published.id);
+    expect(upgraded.version !== published.version).toBe(true);
+    expect(
+      await fixture.client.asyncCall("remove", [
+        "/bin/peer-published",
+        false,
+        upgraded.id,
+        upgraded.version,
+      ]),
+    ).toBe(true);
   });
 
   test("executes execute-only replacement over stale host-command marker without readFile EACCES", async () => {

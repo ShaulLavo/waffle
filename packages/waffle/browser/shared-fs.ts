@@ -88,9 +88,41 @@ interface EntryStat {
 }
 type LeafEntry = EntryStat &
   ({ kind: "file" } | { kind: "socket" } | { kind: "symlink"; target: string });
-export interface RemoveCondition {
-  /** Remove only a regular file whose bytes equal these. */
-  readonly ifContent: Uint8Array;
+export interface FileIdentityCondition {
+  readonly id: bigint;
+  readonly version: bigint;
+}
+export type RemoveCondition =
+  | {
+      /** Remove only a regular file whose bytes equal these. */
+      readonly ifContent: Uint8Array;
+      /** Remove only a regular file whose authoritative (id, version) identity matches. */
+      readonly ifIdentity?: FileIdentityCondition;
+    }
+  | {
+      /** Remove only a regular file whose authoritative (id, version) identity matches. */
+      readonly ifIdentity: FileIdentityCondition;
+      /** Remove only a regular file whose bytes equal these. */
+      readonly ifContent?: Uint8Array;
+    };
+export interface PublishFileOptions {
+  /** POSIX mode (0..0o777) for a created file; owner bits are also ensured on adoption. */
+  readonly mode: number;
+  /** Adopt an existing canonical regular file when its bytes match exactly. */
+  readonly adoptExisting?: boolean;
+}
+export interface PublishedFile {
+  readonly outcome: "created" | "adopted";
+  readonly id: bigint;
+  readonly version: bigint;
+}
+
+function isCanonicalAbsolutePath(path: string): boolean {
+  if (!path.startsWith("/") || path.length <= 1 || path.endsWith("/")) return false;
+  return path
+    .slice(1)
+    .split("/")
+    .every((part) => part.length > 0 && part !== "." && part !== "..");
 }
 export interface StatOptions {
   /** Follow a final symbolic link. Defaults to true, matching POSIX `stat`; false matches `lstat`. */
@@ -816,15 +848,56 @@ export class SharedFilesystem {
       typeof text === "string" ? new TextEncoder().encode(text) : text,
     );
   }
+  /** Atomically publish immutable bytes at a canonical path with the required mode, or adopt an
+   * identical canonical regular file and return its authoritative `(id, version)` identity. */
+  publishFile(
+    path: string,
+    content: string | Uint8Array,
+    options: PublishFileOptions,
+  ): Promise<PublishedFile> {
+    if (!isCanonicalAbsolutePath(path))
+      return Promise.reject(new TypeError(`Path must be absolute and canonical: ${path}`));
+    const mode = options?.mode;
+    if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777)
+      return Promise.reject(new TypeError("publishFile mode must be an integer in 0..0o777"));
+    const adoptExisting = options.adoptExisting === true;
+    // Own an immutable copy of the prepared bytes now; the mutation is queued behind earlier writes.
+    const bytes =
+      typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
+    return this.mutate("publishFile", [path, mode, adoptExisting], bytes);
+  }
   /** Removes the entry at `path` (recursively for a directory), without following a final
-   * symlink. With `ifContent`, it removes only a regular file whose bytes equal it, checked and
-   * removed in one filesystem step. Resolves false when nothing was removed. */
+   * symlink. With `ifContent` and/or `ifIdentity`, removes only a matching regular file in one
+   * filesystem step (`ifIdentity` resolves `path` canonically without following parent symlinks).
+   * Resolves false when nothing was removed. */
   remove(path: string, condition?: RemoveCondition): Promise<boolean> {
     if (condition === undefined) return this.mutate("remove", [path]);
-    if (!(condition?.ifContent instanceof Uint8Array))
+    if (!condition || typeof condition !== "object")
+      return Promise.reject(new TypeError("remove condition must be an object"));
+    const hasContent = condition.ifContent !== undefined;
+    const hasIdentity = condition.ifIdentity !== undefined;
+    if (!hasContent && !hasIdentity)
+      return Promise.reject(new TypeError("remove condition requires ifContent or ifIdentity"));
+    if (hasContent && !(condition.ifContent instanceof Uint8Array))
       return Promise.reject(new TypeError("remove ifContent must be a Uint8Array"));
+    if (hasIdentity) {
+      if (!isCanonicalAbsolutePath(path))
+        return Promise.reject(new TypeError(`Path must be absolute and canonical: ${path}`));
+      const { id, version } = condition.ifIdentity!;
+      if (typeof id !== "bigint" || id <= 0n || typeof version !== "bigint" || version < 0n)
+        return Promise.reject(
+          new TypeError("remove ifIdentity requires positive bigint id and non-negative version"),
+        );
+    }
+    const args: unknown[] = hasIdentity
+      ? [path, hasContent, condition.ifIdentity!.id, condition.ifIdentity!.version]
+      : [path, true];
     // Own the expected bytes now; the mutation is queued behind earlier writes.
-    return this.mutate("remove", [path, true], new Uint8Array(condition.ifContent));
+    return this.mutate(
+      "remove",
+      args,
+      hasContent ? new Uint8Array(condition.ifContent!) : undefined,
+    );
   }
   async move(from: string, to: string): Promise<void> {
     const error = await this.mutate("move", [from, to]);

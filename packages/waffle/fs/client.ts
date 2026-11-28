@@ -211,7 +211,6 @@ export interface DirectDisabledIOControl {
 /** Operations whose inline replies the service keeps nothing for. */
 const PLAIN_REPLIES = new SetConstructor([
   "stat",
-  "fileIdentity",
   "create",
   "write",
   "append",
@@ -219,7 +218,6 @@ const PLAIN_REPLIES = new SetConstructor([
   "resize",
   "setTimes",
   "setMode",
-  "setModeIfVersion",
   "read",
   "readlink",
   "probe",

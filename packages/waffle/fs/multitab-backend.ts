@@ -94,13 +94,13 @@ const MUTATION_OPS = new Set([
   "resize",
   "setTimes",
   "setMode",
-  "setModeIfVersion",
   "create",
   "symlink",
   "link",
   "removePath",
   "rename",
   "writeFile",
+  "publishFile",
   "mkdirp",
   "remove",
   "move",
@@ -7913,11 +7913,9 @@ export class MultiTabBackend implements FilesystemBackend {
     switch (operation) {
       case "sync":
       case "stat":
-      case "fileIdentity":
       case "readlink":
       case "permissions":
       case "setMode":
-      case "setModeIfVersion":
       case "read":
       case "write":
       case "append":

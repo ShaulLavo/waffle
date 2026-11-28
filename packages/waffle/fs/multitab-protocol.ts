@@ -190,7 +190,6 @@ const PURE_STATELESS_READ_OPS = new Set<string>([
   "readExecutableChunk",
   "statPath",
   "stat",
-  "fileIdentity",
   "permissions",
   "read",
   "readdir",

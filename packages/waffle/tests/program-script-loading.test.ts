@@ -7,7 +7,6 @@ import {
 import { createRuntime, type Runtime, type GuestLauncher } from "../index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FilesystemClient } from "../fs/client.js";
-import { FilesystemClient as PackageFilesystemClient } from "@waffle-os/runtime/fs/client";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 
@@ -243,131 +242,129 @@ test("installGitProgram publishes executable mode on fresh install and upgrades 
     ),
   ).toBeInstanceOf(GitProgramConflictError);
   expect(await statMode(owner, "/usr/bin/git-conflict")).toBe(0o600);
-  // No leftover staging files in /usr/bin.
-  const remaining = await owner.filesystem.listFiles("/usr/bin");
-  expect(remaining.filter((file) => file.includes(".git-install-"))).toEqual([]);
 });
 
-test("installGitProgram never chmods or owns a concurrent replacement and conditions adoption on verified revision", async () => {
+async function createSymlinkAt(
+  owner: Runtime,
+  parentPath: string,
+  name: string,
+  target: string,
+): Promise<void> {
+  const client = new FilesystemClient(owner.filesystem.fork());
+  try {
+    const dir = (await client.asyncCall("preopen", [parentPath])) as number;
+    const resolved = await client.asyncCall("resolve", [dir, name, false]);
+    expect(await client.asyncCall("symlink", [resolved, target])).toBe(0);
+  } finally {
+    client.dispose();
+  }
+}
+
+test("publishFile and identity-conditional remove enforce canonical path, mode, adoption, and disposal", async () => {
   const { owner } = await create();
-  const source = "console.log('git-cli');\n";
-  const expected = `#!/bin/interpreter\n${source}`;
+  const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const originalAsyncCall = PackageFilesystemClient.prototype.asyncCall;
 
-  // Case 1: Concurrent writer replaces /usr/bin/git right after atomic link publishes the staged file.
-  // Because mode 0755 and owned ino come from the private staged handle before link (never re-resolved),
-  // the replacement keeps mode 0600 and survives dispose().
-  let interceptedLink = false;
-  PackageFilesystemClient.prototype.asyncCall = async function (
-    this: PackageFilesystemClient,
-    operation: string,
-    args?: unknown[],
-    data?: Uint8Array,
-  ) {
-    const result = await originalAsyncCall.call(this, operation, args, data);
-    if (!interceptedLink && operation === "link") {
-      interceptedLink = true;
-      await owner.filesystem.remove("/usr/bin/git");
-      await owner.filesystem.writeFile("/usr/bin/git", "caller replacement\n");
-    }
-    return result;
-  };
-  let fresh: Awaited<ReturnType<typeof installGitProgram>> | undefined;
-  try {
-    fresh = await installGitProgram(owner, {
-      source,
-      interpreter: "/bin/interpreter",
-      path: "/usr/bin/git",
-    });
-  } finally {
-    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
-  }
-  expect(interceptedLink).toBe(true);
-  expect(await statMode(owner, "/usr/bin/git")).toBe(0o600);
-  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git"))!)).toBe(
-    "caller replacement\n",
+  // 1. Immutable prepared bytes + required mode (including read-only executable 0555) + parent creation.
+  const prepared = encoder.encode("#!/bin/interpreter\npublished payload\n");
+  const expectedText = decoder.decode(prepared);
+  const pending = owner.filesystem.publishFile("/opt/tools/bin/tool", prepared, { mode: 0o555 });
+  // Mutating caller's buffer after queueing must not alter committed contents.
+  prepared.fill(0x58);
+  const created = await pending;
+  expect(created.outcome).toBe("created");
+  expect(created.id > 0n).toBe(true);
+  expect(created.version >= 0n).toBe(true);
+  expect(await statMode(owner, "/opt/tools/bin/tool")).toBe(0o555);
+  expect(decoder.decode((await owner.filesystem.readFile("/opt/tools/bin/tool"))!)).toBe(
+    expectedText,
   );
-  await fresh!.dispose();
-  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git"))!)).toBe(
-    "caller replacement\n",
-  );
+
+  // 2. Exact-byte adoption is a no-op when required owner bits are already present.
+  const adoptedNoop = await owner.filesystem.publishFile("/opt/tools/bin/tool", expectedText, {
+    mode: 0o555,
+    adoptExisting: true,
+  });
+  expect(adoptedNoop).toEqual({
+    outcome: "adopted",
+    id: created.id,
+    version: created.version,
+  });
+
+  // 3. Disposing with a stale version does nothing; exact (id, version) removes the file.
   expect(
-    (await owner.filesystem.listFiles("/usr/bin")).filter((f) => f.includes(".git-install-")),
-  ).toEqual([]);
-
-  // Case 2: Concurrent writer creates /usr/bin/git-race with different bytes before atomic link runs.
-  // link sees EEXIST, falls back to adoption, rejects with GitProgramConflictError, keeps mode 0600,
-  // and cleans up the staging file.
-  let interceptedPreLink = false;
-  PackageFilesystemClient.prototype.asyncCall = async function (
-    this: PackageFilesystemClient,
-    operation: string,
-    args?: unknown[],
-    data?: Uint8Array,
-  ) {
-    if (!interceptedPreLink && operation === "link") {
-      interceptedPreLink = true;
-      await owner.filesystem.writeFile("/usr/bin/git-race", "raced creator\n");
-    }
-    return originalAsyncCall.call(this, operation, args, data);
-  };
-  try {
-    expect(
-      await rejects(
-        installGitProgram(owner, {
-          source,
-          interpreter: "/bin/interpreter",
-          path: "/usr/bin/git-race",
-        }),
-      ),
-    ).toBeInstanceOf(GitProgramConflictError);
-  } finally {
-    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
-  }
-  expect(interceptedPreLink).toBe(true);
-  expect(await statMode(owner, "/usr/bin/git-race")).toBe(0o600);
-  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-race"))!)).toBe(
-    "raced creator\n",
-  );
+    await owner.filesystem.remove("/opt/tools/bin/tool", {
+      ifIdentity: { id: created.id, version: created.version + 1n },
+    }),
+  ).toBe(false);
+  expect((await owner.filesystem.lookup("/opt/tools/bin/tool"))?.kind).toBe("file");
   expect(
-    (await owner.filesystem.listFiles("/usr/bin")).filter((f) => f.includes(".git-install-")),
-  ).toEqual([]);
+    await owner.filesystem.remove("/opt/tools/bin/tool", {
+      ifIdentity: { id: created.id, version: created.version },
+    }),
+  ).toBe(true);
+  expect(await owner.filesystem.lookup("/opt/tools/bin/tool")).toBeUndefined();
 
-  // Case 3: Pre-K1 identical 0600 script is mutated in-place AFTER read verification and BEFORE
-  // conditional setModeIfVersion runs. setModeIfVersion rejects with EAGAIN without chmodding,
-  // retry sees the mutated bytes, rejects with GitProgramConflictError, and leaves mode 0600 intact.
-  await owner.filesystem.writeFile("/usr/bin/git-adopt-race", expected);
-  expect(await statMode(owner, "/usr/bin/git-adopt-race")).toBe(0o600);
-  let interceptedAdoptSetMode = false;
-  PackageFilesystemClient.prototype.asyncCall = async function (
-    this: PackageFilesystemClient,
-    operation: string,
-    args?: unknown[],
-    data?: Uint8Array,
-  ) {
-    if (!interceptedAdoptSetMode && operation === "setModeIfVersion") {
-      interceptedAdoptSetMode = true;
-      await owner.filesystem.writeFile("/usr/bin/git-adopt-race", "mutated payload\n");
-    }
-    return originalAsyncCall.call(this, operation, args, data);
-  };
-  try {
-    expect(
-      await rejects(
-        installGitProgram(owner, {
-          source,
-          interpreter: "/bin/interpreter",
-          path: "/usr/bin/git-adopt-race",
-        }),
-      ),
-    ).toBeInstanceOf(GitProgramConflictError);
-  } finally {
-    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
-  }
-  expect(interceptedAdoptSetMode).toBe(true);
-  expect(await statMode(owner, "/usr/bin/git-adopt-race")).toBe(0o600);
-  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-adopt-race"))!)).toBe(
-    "mutated payload\n",
+  // 4. Exact-byte adoption upgrades missing owner bits and returns the updated version.
+  await owner.filesystem.writeFile("/opt/tools/bin/pre-k1", expectedText);
+  expect(await statMode(owner, "/opt/tools/bin/pre-k1")).toBe(0o600);
+  const upgraded = await owner.filesystem.publishFile("/opt/tools/bin/pre-k1", expectedText, {
+    mode: 0o755,
+    adoptExisting: true,
+  });
+  expect(upgraded.outcome).toBe("adopted");
+  expect(await statMode(owner, "/opt/tools/bin/pre-k1")).toBe(0o700);
+  const adoptedAgain = await owner.filesystem.publishFile("/opt/tools/bin/pre-k1", expectedText, {
+    mode: 0o755,
+    adoptExisting: true,
+  });
+  expect(adoptedAgain).toEqual(upgraded);
+
+  // 5. Canonical resolution rejects symlink parents and symlink destinations.
+  await owner.filesystem.mkdirp("/real-dir");
+  await createSymlinkAt(owner, "/", "link-dir", "/real-dir");
+  expect(
+    await rejects(
+      owner.filesystem.publishFile("/link-dir/tool", expectedText, {
+        mode: 0o755,
+        adoptExisting: true,
+      }),
+    ),
+  ).toMatchObject({ errno: 54 });
+  await createSymlinkAt(owner, "/real-dir", "link-file", "/opt/tools/bin/pre-k1");
+  expect(
+    await rejects(
+      owner.filesystem.publishFile("/real-dir/link-file", expectedText, {
+        mode: 0o755,
+        adoptExisting: true,
+      }),
+    ),
+  ).toMatchObject({ errno: 20 });
+
+  // 6. Replacement (even with identical bytes) or in-place modification survives installGitProgram.dispose().
+  const source = "console.log('git-cli');\n";
+  const scriptText = `#!/bin/interpreter\n${source}`;
+  const first = await installGitProgram(owner, {
+    source,
+    interpreter: "/bin/interpreter",
+    path: "/usr/bin/git-replaced",
+  });
+  await owner.filesystem.remove("/usr/bin/git-replaced");
+  await owner.filesystem.writeFile("/usr/bin/git-replaced", scriptText);
+  await first.dispose();
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-replaced"))!)).toBe(
+    scriptText,
+  );
+  expect(await statMode(owner, "/usr/bin/git-replaced")).toBe(0o600);
+
+  const second = await installGitProgram(owner, {
+    source,
+    interpreter: "/bin/interpreter",
+    path: "/usr/bin/git-edited",
+  });
+  await owner.filesystem.writeFile("/usr/bin/git-edited", "edited by caller\n");
+  await second.dispose();
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-edited"))!)).toBe(
+    "edited by caller\n",
   );
 });

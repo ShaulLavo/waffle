@@ -79,7 +79,6 @@ export type MutationIntent =
       readonly kind: "setMode";
       readonly handle: number;
       readonly mode: number;
-      readonly expectedVersion?: string;
     }
   /** Each time is resolved before admission; null leaves it alone. */
   | {
@@ -90,12 +89,23 @@ export type MutationIntent =
     }
   | { readonly kind: "preopen" | "mkdirp"; readonly path: string }
   /** With ifContent, the mutation input holds the expected bytes. */
-  | { readonly kind: "remove"; readonly path: string; readonly ifContent: boolean }
+  | {
+      readonly kind: "remove";
+      readonly path: string;
+      readonly ifContent: boolean;
+      readonly ifIdentity?: { readonly id: string; readonly version: string };
+    }
   | {
       readonly kind: "writeFile";
       readonly path: string;
       readonly append: boolean;
       readonly exclusive: boolean;
+    }
+  | {
+      readonly kind: "publishFile";
+      readonly path: string;
+      readonly mode: number;
+      readonly adoptExisting: boolean;
     }
   | { readonly kind: "move"; readonly from: string; readonly to: string }
   | {
@@ -114,6 +124,12 @@ export type MutationResult =
   | { readonly kind: "number"; readonly value: number }
   | { readonly kind: "boolean"; readonly value: boolean }
   | { readonly kind: "append"; readonly written: number; readonly offset: number }
+  | {
+      readonly kind: "published-file";
+      readonly outcome: "created" | "adopted";
+      readonly id: string;
+      readonly version: string;
+    }
   | { readonly kind: "error"; readonly errno: number }
   | { readonly kind: "create-error"; readonly errno: number };
 /** Every reference carries the resulting group revision, including removed namespace edges.
@@ -408,6 +424,19 @@ function json(value: unknown, bound: number): Uint8Array {
   if (result.length > bound) throw new FilesystemError(6, "publication record bound exceeded");
   return result;
 }
+function parsePublishedFileResult(value: Record<string, unknown>): MutationResult | undefined {
+  if (value.kind !== "published-file") return undefined;
+  const { outcome, id, version } = value;
+  if (
+    (outcome !== "created" && outcome !== "adopted") ||
+    typeof id !== "string" ||
+    !/^\d+$/.test(id) ||
+    typeof version !== "string" ||
+    !/^\d+$/.test(version)
+  )
+    return undefined;
+  return { kind: "published-file", outcome, id, version };
+}
 function parseResult(bytes: Uint8Array): MutationResult {
   const value: unknown = parse(decodeText(bytes));
   if (!value || typeof value !== "object" || !("kind" in value)) throw new FilesystemError(29);
@@ -438,6 +467,8 @@ function parseResult(bytes: Uint8Array): MutationResult {
     typeof value.offset === "number"
   )
     return { kind: "append", written: value.written, offset: value.offset };
+  const published = parsePublishedFileResult(value as Record<string, unknown>);
+  if (published) return published;
   throw new FilesystemError(29, "invalid publication result");
 }
 
@@ -1715,24 +1746,39 @@ export function mutationIntent(
       return { kind: "resize", handle: integer(a), size: integer(b), truncate: c === true };
     case "setMode":
       return { kind: "setMode", handle: integer(a), mode: integer(b) };
-    case "setModeIfVersion":
-      if (typeof c !== "bigint" || c < 0n) throw new FilesystemError(28);
-      return {
-        kind: "setMode",
-        handle: integer(a),
-        mode: integer(b),
-        expectedVersion: c.toString(),
-      };
     case "setTimes":
       return { kind: "setTimes", handle: integer(a), atime: fileTime(b), mtime: fileTime(c) };
     case "preopen":
     case "mkdirp":
       return { kind: operation, path: text(a) };
-    case "remove":
+    case "remove": {
       if (b !== undefined && typeof b !== "boolean") throw new FilesystemError(28);
-      return { kind: "remove", path: text(a), ifContent: b === true };
+      const idArg = args[2];
+      const versionArg = args[3];
+      if (idArg === undefined && versionArg === undefined)
+        return { kind: "remove", path: text(a), ifContent: b === true };
+      if (
+        typeof idArg !== "bigint" ||
+        idArg <= 0n ||
+        typeof versionArg !== "bigint" ||
+        versionArg < 0n
+      )
+        throw new FilesystemError(28);
+      return {
+        kind: "remove",
+        path: text(a),
+        ifContent: b === true,
+        ifIdentity: { id: idArg.toString(), version: versionArg.toString() },
+      };
+    }
     case "writeFile":
       return { kind: "writeFile", path: text(a), append: b === true, exclusive: c === true };
+    case "publishFile": {
+      const mode = integer(b);
+      if (mode > 0o777) throw new FilesystemError(28);
+      if (c !== undefined && typeof c !== "boolean") throw new FilesystemError(28);
+      return { kind: "publishFile", path: text(a), mode, adoptExisting: c === true };
+    }
     case "move":
       return { kind: "move", from: text(a), to: text(b) };
     case "create":
@@ -1806,6 +1852,7 @@ export function mutationValue(
   | SocketBinding
   | { binding: SocketBinding; name: string }
   | { written: number; offset: number }
+  | { outcome: "created" | "adopted"; id: bigint; version: bigint }
   | { error: number }
   | undefined {
   switch (result.kind) {
@@ -1821,6 +1868,12 @@ export function mutationValue(
       return result.value;
     case "append":
       return { written: result.written, offset: result.offset };
+    case "published-file":
+      return {
+        outcome: result.outcome,
+        id: BigInt(result.id),
+        version: BigInt(result.version),
+      };
     case "error":
       throw new FilesystemError(result.errno);
     case "create-error":

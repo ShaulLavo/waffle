@@ -31,7 +31,7 @@ import {
   type FileTime,
   type ProbeKind,
 } from "../core/filesystem.js";
-import { MemFS, type Node, type NamespacePlan } from "./memory.js";
+import { MemFS, type FileNode, type Node, type NamespacePlan } from "./memory.js";
 import { FilesystemError, PAGE, type FilesystemIdentity } from "./protocol.js";
 import { machineIdFromWorkspace, SharedFilesystemState, type SharedSegment } from "./shared.js";
 import { validateMachineId } from "../core/devices.js";
@@ -188,7 +188,6 @@ type LocalMutationAction =
       readonly handle: FileHandle;
       readonly mode: number;
       readonly time: FileTime;
-      readonly expectedVersion?: bigint;
     }
   | {
       readonly kind: "setTimes";
@@ -207,6 +206,7 @@ type LocalMutationAction =
       readonly data: Uint8Array;
       readonly offset: number;
       readonly time: FileTime;
+      readonly mode?: number;
     };
 interface MutationPlan {
   readonly backing?: { rollback(): void; commit(): void };
@@ -541,11 +541,6 @@ export class MemoryBackend implements FilesystemBackend {
       case "stat":
         this.check(a);
         return this.shared.stat(a)!;
-      case "fileIdentity": {
-        this.check(a);
-        const identity = this.identity(a);
-        return { id: identity.id, version: identity.version };
-      }
       case "permissions":
         this.check(a);
         return this.fs.permissions(a);
@@ -735,8 +730,20 @@ export class MemoryBackend implements FilesystemBackend {
         if (!identity) throw new FilesystemError(29, "missing planned identity");
         return { ...key, ...identity };
       };
+      let result = plan.result;
+      if (result.kind === "published-file" && plan.changes.length && "handle" in plan.action) {
+        const committed = byInode.get(this.fs.nodeForHandle(plan.action.handle).ino);
+        if (!committed) throw new FilesystemError(29, "missing published file identity");
+        result = {
+          kind: "published-file",
+          outcome: result.outcome,
+          id: committed.id.toString(),
+          version: committed.version.toString(),
+        };
+      }
       return {
         ...plan,
+        result,
         allocation,
         identities,
         changes: plan.changes.map((effect) => mapPublicationFiles(effect, reference)),
@@ -927,6 +934,19 @@ export class MemoryBackend implements FilesystemBackend {
       }
       case "remove": {
         if (!intent.ifContent && data.length) throw new FilesystemError(28);
+        if (intent.ifIdentity) {
+          const expectedId = BigInt(intent.ifIdentity.id);
+          const expectedVersion = BigInt(intent.ifIdentity.version);
+          const expectedBytes = intent.ifContent ? data : undefined;
+          const prepared = this.fs.planCanonicalRemove(intent.path, this.effectBound, (node) =>
+            this.matchesRemovalTarget(node, expectedId, expectedVersion, expectedBytes),
+          );
+          return this.planNamespace(
+            prepared.plan,
+            { kind: "boolean", value: prepared.result },
+            allocation,
+          );
+        }
         const accept = intent.ifContent ? (node: Node) => this.hasContent(node, data) : undefined;
         const prepared = this.fs.planRemove(intent.path, this.effectBound, accept);
         return this.planNamespace(
@@ -957,6 +977,8 @@ export class MemoryBackend implements FilesystemBackend {
       }
       case "writeFile":
         return this.planPublicationHostWrite(intent, data, allocation);
+      case "publishFile":
+        return this.planPublicationPublishFile(intent, data, allocation);
       default: {
         const exhaustive: never = intent;
         return exhaustive;
@@ -1044,6 +1066,101 @@ export class MemoryBackend implements FilesystemBackend {
     if (!snapshot) throw new FilesystemError(58, "conditional remove needs the file's bytes");
     const bytes = snapshot.data;
     return bytes.length === expected.length && bytes.every((byte, i) => byte === expected[i]);
+  }
+  private matchesRemovalTarget(
+    node: Node,
+    expectedId: bigint,
+    expectedVersion: bigint,
+    expectedBytes?: Uint8Array,
+  ): boolean {
+    if (node.kind !== "file") return false;
+    const handle = this.fs.handleForNode(node);
+    const current = this.identity(handle);
+    if (current.id !== expectedId || current.version !== expectedVersion) return false;
+    return expectedBytes === undefined || this.hasContent(node, expectedBytes);
+  }
+  private planPublicationPublishFile(
+    intent: Extract<MutationIntent, { kind: "publishFile" }>,
+    data: Uint8Array,
+    allocation: IdentityAllocator,
+  ): MutationPlan {
+    const prepared = this.fs.planCanonicalPublishFile(intent.path, this.effectBound);
+    if (prepared.kind === "existing") {
+      if (!intent.adoptExisting || prepared.node.kind !== "file") throw new FilesystemError(20);
+      if (!this.hasContent(prepared.node, data)) throw new FilesystemError(20);
+      return this.planAdoptedFile(prepared.node, intent.mode);
+    }
+    const namespace = this.planNamespace(prepared.plan, { kind: "void" }, allocation);
+    if (namespace.action.kind !== "namespace") throw new FilesystemError(29);
+    try {
+      const handle = this.fs.handleForNode(prepared.node);
+      const info = this.publicationFile(handle);
+      const size = data.length;
+      if (!Number.isSafeInteger(size)) throw new FilesystemError(28);
+      const file = this.publicationKey(info.ino);
+      const version = this.shared.publication?.nextContentVersion(info.ino) ?? 0;
+      const time = prepared.plan.time;
+      const mtime = fileTimeMs(time);
+      const changes = namespace.changes.map((effect) =>
+        effect.kind === "inode" && effect.file.ino === info.ino
+          ? { ...effect, mode: intent.mode }
+          : effect,
+      );
+      if (size !== info.size) changes.push({ kind: "resize", file, size, version });
+      if (data.length) changes.push({ kind: "bytes", file, offset: 0, bytes: data, size, version });
+      if (info.mode !== intent.mode || fileTimeMs(info.mtime) !== mtime)
+        changes.push({ kind: "metadata", file, mode: intent.mode, mtime });
+      const identity = this.identity(handle);
+      return {
+        action: {
+          kind: "writeFile",
+          namespace: namespace.action,
+          handle,
+          append: false,
+          data,
+          offset: 0,
+          time,
+          mode: intent.mode,
+        },
+        result: {
+          kind: "published-file",
+          outcome: "created",
+          id: identity.id.toString(),
+          version: identity.version.toString(),
+        },
+        changes,
+      };
+    } catch (error) {
+      this.discardPublication(namespace);
+      throw error;
+    }
+  }
+  private planAdoptedFile(node: FileNode, requiredMode: number): MutationPlan {
+    const handle = this.fs.handleForNode(node);
+    this.sync(handle);
+    const identity = this.identity(handle);
+    const stat = this.shared.stat(handle)!;
+    const currentMode = stat.mode ?? node.mode;
+    const nextMode = (currentMode | (requiredMode & 0o700)) & 0o777;
+    const result: MutationResult = {
+      kind: "published-file",
+      outcome: "adopted",
+      id: identity.id.toString(),
+      version: identity.version.toString(),
+    };
+    if (nextMode === currentMode) return { action: { kind: "none" }, result, changes: [] };
+    return {
+      action: { kind: "setMode", handle, mode: nextMode, time: fileTimeNow() },
+      result,
+      changes: [
+        {
+          kind: "metadata",
+          file: this.publicationKey(stat.ino),
+          mode: nextMode,
+          mtime: fileTimeMs(stat.mtime),
+        },
+      ],
+    };
   }
   private planPublicationHostWrite(
     intent: Extract<MutationIntent, { kind: "writeFile" }>,
@@ -1197,10 +1314,6 @@ export class MemoryBackend implements FilesystemBackend {
   }
   private planPublicationMode(intent: Extract<MutationIntent, { kind: "setMode" }>): MutationPlan {
     this.check(intent.handle);
-    const expectedVersion =
-      intent.expectedVersion === undefined ? undefined : BigInt(intent.expectedVersion);
-    if (expectedVersion !== undefined && this.identity(intent.handle).version !== expectedVersion)
-      return { action: { kind: "none" }, result: { kind: "number", value: 6 }, changes: [] };
     const supported = this.fs.permissions(intent.handle).modeSupported;
     if (intent.mode > 0xffffffff)
       return { action: { kind: "none" }, result: { kind: "number", value: 28 }, changes: [] };
@@ -1219,13 +1332,7 @@ export class MemoryBackend implements FilesystemBackend {
             },
           ];
     return {
-      action: {
-        kind: "setMode",
-        handle: intent.handle,
-        mode: intent.mode,
-        time: fileTimeNow(),
-        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-      },
+      action: { kind: "setMode", handle: intent.handle, mode: intent.mode, time: fileTimeNow() },
       result: { kind: "number", value: 0 },
       changes,
     };
@@ -1298,17 +1405,10 @@ export class MemoryBackend implements FilesystemBackend {
         if (action.truncate) this.shared.setTimes(action.handle, null, action.time, action.time);
         if (action.truncate) this.shared.reclaimLocked(action.handle);
         return;
-      case "setMode": {
-        const errno = this.shared.setMode(
-          action.handle,
-          action.mode,
-          action.time,
-          action.expectedVersion,
-        );
-        if (errno) throw new FilesystemError(errno);
+      case "setMode":
+        this.shared.setMode(action.handle, action.mode, action.time);
         this.fs.setMode(action.handle, action.mode, action.time);
         return;
-      }
       case "setTimes":
         this.fs.setTimes(action.handle, action.atime, action.mtime, action.ctime);
         this.shared.setTimes(action.handle, action.atime, action.mtime, action.ctime);
@@ -1327,6 +1427,10 @@ export class MemoryBackend implements FilesystemBackend {
         if (action.data.length) this.shared.write(action.handle, [action.data], action.offset);
         this.setModified(action.handle, action.time);
         if (!action.append) this.shared.reclaimLocked(action.handle);
+        if (action.mode !== undefined) {
+          this.shared.setMode(action.handle, action.mode, action.time);
+          this.fs.setMode(action.handle, action.mode, action.time);
+        }
         return;
       default: {
         const exhaustive: never = action;

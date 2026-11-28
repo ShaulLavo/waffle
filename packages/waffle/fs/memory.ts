@@ -530,6 +530,18 @@ export function newFile(data: Uint8Array = new Uint8Array(0)): FileNode {
   return { kind: "file", mode: 0o600, data, ...nodeTimes(), ino: newIno() };
 }
 
+/** True only for non-root normalized absolute paths with no empty, `.`, or `..` segments. */
+export function isCanonicalAbsolutePath(path: string): boolean {
+  if (!path.startsWith("/") || path.length <= 1 || path.endsWith("/")) return false;
+  const parts = path.slice(1).split("/");
+  return parts.every((part) => part.length > 0 && part !== "." && part !== "..");
+}
+
+function canonicalSegments(path: string): readonly string[] {
+  if (!isCanonicalAbsolutePath(path)) throw new FilesystemError(28);
+  return path.slice(1).split("/");
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -1577,6 +1589,79 @@ export class MemFS implements FileSystem {
     created.push(child);
     return child;
   }
+  /** Lookup a canonical path without following symlinks in any parent or final component. */
+  lookupCanonical(path: string): Node | undefined {
+    if (!isCanonicalAbsolutePath(path)) return undefined;
+    const segments = path.slice(1).split("/");
+    let current: DirNode = this.root;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const next = current.children.get(segments[i]!);
+      if (next?.kind !== "dir") return undefined;
+      current = next;
+    }
+    return current.children.get(segments[segments.length - 1]!);
+  }
+  /** Resolve a canonical destination without following symlinks in any component, creating
+   * missing parent directories only when publishing a brand-new regular file. */
+  planCanonicalPublishFile(
+    path: string,
+    bound: number,
+  ):
+    | { readonly kind: "existing"; readonly node: Node }
+    | { readonly kind: "created"; readonly plan: NamespacePlan; readonly node: FileNode } {
+    const segments = canonicalSegments(path);
+    const name = segments[segments.length - 1]!;
+    const edges: NamespaceEdge[] = [];
+    const created: Node[] = [];
+    let current: DirNode = this.root;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const part = segments[i]!;
+      const existing = created.length ? undefined : current.children.get(part);
+      if (existing) {
+        if (existing.kind !== "dir") throw new FilesystemError(54);
+        this.require(current, 1);
+        current = existing;
+        continue;
+      }
+      if (!created.length) this.require(current, 3);
+      current = this.planDirectoryChild(current, part, edges, created, bound);
+    }
+    if (!created.length) {
+      this.require(current, 1);
+      const existing = current.children.get(name);
+      if (existing) return { kind: "existing", node: existing };
+      this.require(current, 3);
+    }
+    const node = newFile();
+    edges.push({ parent: current, name, before: undefined, after: node });
+    created.push(node);
+    const links = created.map((entry) => ({ node: entry, delta: 1 as const }));
+    return {
+      kind: "created",
+      plan: boundedNamespace(namespacePlan(edges, created, [], links), bound),
+      node,
+    };
+  }
+  /** Plan removal of a canonical path without following symlinks in any component. */
+  planCanonicalRemove(
+    path: string,
+    bound: number,
+    accept: (node: Node) => boolean,
+  ): { readonly plan: NamespacePlan; readonly result: boolean } {
+    const segments = canonicalSegments(path);
+    let current: DirNode = this.root;
+    for (let i = 0; i < segments.length - 1; i++) {
+      this.require(current, 1);
+      const next = current.children.get(segments[i]!);
+      if (next?.kind !== "dir") return { plan: namespacePlan(), result: false };
+      current = next;
+    }
+    const name = segments[segments.length - 1]!;
+    const node = current.children.get(name);
+    if (!node || !accept(node)) return { plan: namespacePlan(), result: false };
+    this.require(current, 3);
+    return this.planRemoveEdge({ parent: current, name, node }, bound);
+  }
   /** `accept` sees the entry the path names, without following a final symlink. Rejecting it
    * plans nothing, so check and removal happen in this one synchronous planning step. */
   planRemove(
@@ -1586,6 +1671,12 @@ export class MemFS implements FileSystem {
   ): { readonly plan: NamespacePlan; readonly result: boolean } {
     const edge = this.removalEdge(path);
     if (!edge || (accept && !accept(edge.node))) return { plan: namespacePlan(), result: false };
+    return this.planRemoveEdge(edge, bound);
+  }
+  private planRemoveEdge(
+    edge: { readonly parent: DirNode; readonly name: string; readonly node: Node },
+    bound: number,
+  ): { readonly plan: NamespacePlan; readonly result: boolean } {
     const { parent, name, node } = edge;
     const plan = namespacePlan(
       [{ parent, name, before: node, after: undefined }],

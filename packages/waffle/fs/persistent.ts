@@ -754,27 +754,35 @@ export class PersistentBackend extends MemoryBackend {
     if (["read", "write", "append", "grow", "resize"].includes(operation)) {
       if (operation === "resize" && args[1] === 0 && args[2]) this.sync(args[0]);
       else return this.ensureLoaded(args[0]);
+      return;
     }
-    if (operation === "remove") return this.prepareRemove(args);
-    if (operation === "readFile" || operation === "writeFile") {
-      const node = this.resolveNode(args[0]);
-      if (node?.kind === "file") {
-        const handle = this.fs.handleForNode(node);
-        if (operation === "writeFile") {
-          // Exclusive creation only needs the namespace entry. Avoid hydrating or registering
-          // an existing cold payload before execute can return EEXIST.
-          if (args[2]) return;
-          if (!args[1]) this.sync(handle);
-          else return this.ensureLoaded(handle);
-        } else return this.ensureLoaded(handle);
-      }
-    }
+    return this.preparePathOperation(operation, args);
   }
-  /** A conditional remove compares the current bytes, so load a cold payload first. */
-  private prepareRemove(args: readonly unknown[]): void | Promise<void> {
-    if (args[1] !== true || typeof args[0] !== "string") return;
+  /** Hydrate cold payloads required by path-based operations before synchronous execution. */
+  private preparePathOperation(operation: string, args: readonly unknown[]): void | Promise<void> {
+    if (typeof args[0] !== "string") return;
+    if (operation === "remove") {
+      if (args[1] !== true) return;
+      const node = this.resolveNode(args[0]);
+      if (node?.kind === "file") return this.ensureLoaded(this.fs.handleForNode(node));
+      return;
+    }
+    if (operation === "publishFile") {
+      if (args[2] !== true) return;
+      const node = this.fs.lookupCanonical(args[0]);
+      if (node?.kind === "file") return this.ensureLoaded(this.fs.handleForNode(node));
+      return;
+    }
+    if (operation !== "readFile" && operation !== "writeFile") return;
     const node = this.resolveNode(args[0]);
-    if (node?.kind === "file") return this.ensureLoaded(this.fs.handleForNode(node));
+    if (node?.kind !== "file") return;
+    const handle = this.fs.handleForNode(node);
+    if (operation === "readFile") return this.ensureLoaded(handle);
+    // Exclusive creation only needs the namespace entry. Avoid hydrating or registering
+    // an existing cold payload before execute can return EEXIST.
+    if (args[2]) return;
+    if (!args[1]) this.sync(handle);
+    else return this.ensureLoaded(handle);
   }
   /** Capture only dirty nodes and changed resident payloads. Cost is bounded by the shared
    * slot table plus changes, not by the number of cold files in a workspace. */
