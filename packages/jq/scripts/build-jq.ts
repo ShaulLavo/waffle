@@ -156,7 +156,7 @@ export function jqCompilerFlags(
     `-ffile-prefix-map=${sysroot}=wasi-sysroot`,
     `-ffile-prefix-map=${sdk}=wasi-sdk`,
   ];
-  const cflags = [targetFlags, "-Oz", "-D_WASI_EMULATED_SIGNAL"]
+  const cflags = [targetFlags, "-Oz", "--no-wasm-opt", "-D_WASI_EMULATED_SIGNAL"]
     .concat(depthDefines, prefixMaps)
     .join(" ");
   const ldflags = [

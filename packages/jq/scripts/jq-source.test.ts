@@ -134,6 +134,7 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
   assert.equal(configure.env.TZ, "UTC");
   const cflags = configure.env.CFLAGS ?? "";
   assert.match(cflags, /-Oz\b/);
+  assert.match(cflags, /--no-wasm-opt\b/);
   assert.match(cflags, /-D_WASI_EMULATED_SIGNAL\b/);
   assert.match(cflags, /-ffile-prefix-map=.*=jq-1\.8\.2/);
   for (const macro of jqDepthMacros) {
