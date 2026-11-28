@@ -70,6 +70,103 @@ async function proveDiffutils(session: FamilyAcceptanceSession) {
   }
 }
 
+interface CwdCommandCheck {
+  readonly executable: string;
+  readonly argv: readonly string[];
+  readonly exit: number;
+  readonly expectedContains: string;
+}
+
+const cwdCommandChecks: readonly CwdCommandCheck[] = [
+  {
+    executable: "/usr/bin/diff",
+    argv: ["diff", "-u", "a.txt", "b.txt"],
+    exit: 1,
+    expectedContains: "-nested-two\n+nested-three\n",
+  },
+  {
+    executable: "/bin/diff",
+    argv: ["diff", "-r", "dir-a", "dir-b"],
+    exit: 1,
+    expectedContains: "< left-dir\n---\n> right-dir\n",
+  },
+  {
+    executable: "/usr/bin/cmp",
+    argv: ["cmp", "a.txt", "b.txt"],
+    exit: 1,
+    expectedContains: "a.txt b.txt differ: char 20, line 2\n",
+  },
+  {
+    executable: "/bin/cmp",
+    argv: ["cmp", "a.txt", "a.txt"],
+    exit: 0,
+    expectedContains: "",
+  },
+];
+
+async function runCwdVariantChecks(
+  session: FamilyAcceptanceSession,
+  dir: string,
+  variant: { readonly label: string; readonly env: Readonly<Record<string, string>> },
+): Promise<void> {
+  for (const check of cwdCommandChecks) {
+    const stdinFd = session.filledPipe("");
+    try {
+      const result = await session.exec({
+        executable: check.executable,
+        argv: Array.from(check.argv),
+        cwd: dir,
+        env: { ...variant.env },
+        fds: [
+          { child: 0, parent: stdinFd },
+          { child: 1, parent: 1 },
+          { child: 2, parent: 2 },
+        ],
+      });
+      const label = `${dir} (${variant.label}) ${check.argv.join(" ")}`;
+      assert.equal(
+        result.exit.kind === "exited" && result.exit.code,
+        check.exit,
+        `${label}: stderr=${decoder.decode(result.stderr)}`,
+      );
+      assert.equal(decoder.decode(result.stderr), "", label);
+      const stdout = decoder.decode(result.stdout);
+      if (check.expectedContains === "") assert.equal(stdout, "", label);
+      else assert.ok(stdout.includes(check.expectedContains), `${label}: got ${stdout}`);
+    } finally {
+      session.descriptors.close(stdinFd);
+    }
+  }
+}
+
+async function proveCommandCwd(session: FamilyAcceptanceSession) {
+  await session.filesystem.writeFile("/a.txt", "wrong-root\n");
+  await session.filesystem.writeFile("/b.txt", "wrong-root\n");
+  const directories = ["/diff-cwd/nested", "/diff-cwd/café"] as const;
+  const envVariants: readonly {
+    readonly label: string;
+    readonly env: Readonly<Record<string, string>>;
+  }[] = [
+    { label: "PWD absent", env: { PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC" } },
+    { label: "forged PWD=/", env: { PATH: "/usr/bin:/bin", PWD: "/", LC_ALL: "C", TZ: "UTC" } },
+    {
+      label: "forged PWD=/absent",
+      env: { PATH: "/usr/bin:/bin", PWD: "/absent", LC_ALL: "C", TZ: "UTC" },
+    },
+  ];
+  for (const dir of directories) {
+    await session.filesystem.mkdirp(`${dir}/dir-a`);
+    await session.filesystem.mkdirp(`${dir}/dir-b`);
+    await session.filesystem.writeFile(`${dir}/a.txt`, "nested-one\nnested-two\n");
+    await session.filesystem.writeFile(`${dir}/b.txt`, "nested-one\nnested-three\n");
+    await session.filesystem.writeFile(`${dir}/dir-a/file.txt`, "left-dir\n");
+    await session.filesystem.writeFile(`${dir}/dir-b/file.txt`, "right-dir\n");
+    for (const variant of envVariants) {
+      await runCwdVariantChecks(session, dir, variant);
+    }
+  }
+}
+
 test("optional GNU diffutils catalog loads lazily and runs through Waffle", async () => {
   assert.ok(basePackages.every((pkg) => pkg.name !== diffutils.name));
   const runtime = createRuntime({
@@ -93,7 +190,14 @@ test("optional GNU diffutils catalog loads lazily and runs through Waffle", asyn
         sed: empty("sed"),
         ripgrep: empty("ripgrep"),
       },
-      cases: [{ name: "real GNU diffutils through onDemand", family: "coreutils", run: proveDiffutils }],
+      cases: [
+        { name: "real GNU diffutils through onDemand", family: "coreutils", run: proveDiffutils },
+        {
+          name: "shared command-cwd ignores absent or forged PWD",
+          family: "coreutils",
+          run: proveCommandCwd,
+        },
+      ],
     });
     assert.equal(runtime.programs.get("diff")?.state.kind, "loaded");
     assert.equal(runtime.programs.get("cmp")?.state.kind, "loaded");

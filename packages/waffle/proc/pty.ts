@@ -1,6 +1,6 @@
 import type { Readiness, Stream } from "../core/descriptors.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { ProcessErrno, ProcessError } from "./errors.ts";
+import { ProcessErrno, ProcessError } from "../core/control/errors.ts";
 import {
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,

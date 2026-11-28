@@ -201,7 +201,9 @@ async function checkAdmission(delivery: Delivery, transition: Transition, timing
     guard.mockRestore();
     expect(armed).toBe(false);
     expect(readOutcome(outcome)?.kind).toBe(
-      transition === "ordinary exit" ? "exited" : transition === "signal" ? "signaled" : undefined,
+      ({ "ordinary exit": "exited", signal: "signaled", revocation: undefined } as const)[
+        transition
+      ],
     );
     if (transition === "ordinary exit") {
       expect(fixture.events.filter((event) => event.stage === "rejected")).toEqual([]);

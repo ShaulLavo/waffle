@@ -27,6 +27,7 @@
     "tests/storage-lock-recovery-worker.ts",
     "testing/storage-open-worker.ts",
     "tests/browser-filesystem-cancel.test.ts",
+    "tests/core-import-boundaries.test.ts",
     "scripts/test-wasi-libc.ts",
     "tests/wasi-libc.test.ts",
     "tests/wasm-start-section.test.ts",

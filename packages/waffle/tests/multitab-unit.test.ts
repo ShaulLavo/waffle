@@ -22,7 +22,7 @@ import {
   type MultiTabTimings,
 } from "../fs/multitab-protocol.js";
 import { FilesystemClient } from "../fs/client.js";
-import { GuestWatchTable } from "../fs/guest-watch.js";
+import { GuestWatchTable } from "../core/guest-watch.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";
 import {
   FilesystemError,
@@ -2784,7 +2784,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
   test("guest watch_next uses host watchDrain, falls back on peer, upgrades on promotion, and retries late lease renewal", async () => {
     const clientUrl = new URL("../fs/client.ts", import.meta.url).href;
-    const guestWatchUrl = new URL("../fs/guest-watch.ts", import.meta.url).href;
+    const guestWatchUrl = new URL("../core/guest-watch.ts", import.meta.url).href;
     const workerSrc = `
       import { FilesystemClient } from ${JSON.stringify(clientUrl)};
       import { GuestWatchTable } from ${JSON.stringify(guestWatchUrl)};

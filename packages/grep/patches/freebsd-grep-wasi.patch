@@ -106,7 +106,7 @@
  
  bool		 matchall;
  
-@@ -135,6 +141,206 @@
+@@ -135,6 +141,178 @@
  
  /* Housekeeping */
  bool	 file_err;	/* file reading error */
@@ -208,34 +208,6 @@
 +#endif
 +
 +#ifdef __wasi__
-+__attribute__((import_module("runtime_proc"), import_name("cwd")))
-+extern int waffle_proc_cwd(char *buf, size_t len);
-+
-+static void
-+waffle_init_cwd(void)
-+{
-+	int need = waffle_proc_cwd(NULL, 0);
-+
-+	if (need < 0) {
-+		errno = -need;
-+		err(2, "cwd");
-+	}
-+	if (need == 0)
-+		return;
-+	char *buf = grep_malloc((size_t)need + 1);
-+	int got = waffle_proc_cwd(buf, (size_t)need);
-+	if (got < 0) {
-+		errno = -got;
-+		err(2, "cwd");
-+	}
-+	if (got != need)
-+		errx(2, "cwd changed length");
-+	buf[got] = '\0';
-+	if (chdir(buf) != 0)
-+		err(2, "%s", buf);
-+	free(buf);
-+}
-+
 +void
 +vwarn(const char *fmt, va_list ap)
 +{
@@ -313,7 +285,7 @@
  
  /*
   * Prints usage information and returns 2.
-@@ -188,6 +394,7 @@
+@@ -188,6 +366,7 @@
  	{"only-matching",	no_argument,		NULL, 'o'},
  	{"quiet",		no_argument,		NULL, 'q'},
  	{"silent",		no_argument,		NULL, 'q'},
@@ -321,7 +293,7 @@
  	{"recursive",		no_argument,		NULL, 'r'},
  	{"no-messages",		no_argument,		NULL, 's'},
  	{"binary",		no_argument,		NULL, 'U'},
-@@ -224,6 +431,7 @@
+@@ -224,6 +403,7 @@
  	pattern[patterns].pat = grep_malloc(len + 1);
  	memcpy(pattern[patterns].pat, pat, len);
  	pattern[patterns].len = len;
@@ -329,7 +301,7 @@
  	pattern[patterns].pat[len] = '\0';
  	++patterns;
  }
-@@ -319,7 +527,27 @@
+@@ -319,7 +499,24 @@
  	int c, lastc, needpattern, newarg, prevoptind;
  	bool matched;
  
@@ -351,13 +323,10 @@
 +#ifndef __FreeBSD__
 +	grep_setprogname(argc > 0 ? argv[0] : NULL);
 +#endif
-+#ifdef __wasi__
-+	waffle_init_cwd();
-+#endif
  
  	/*
  	 * Check how we've bene invoked to determine the behavior we should
-@@ -476,6 +704,7 @@
+@@ -476,6 +673,7 @@
  			break;
  		case 'H':
  			Hflag = true;
@@ -365,7 +334,7 @@
  			break;
  		case 'h':
  			Hflag = false;
-@@ -514,6 +743,7 @@
+@@ -514,6 +712,7 @@
  			break;
  		case 'O':
  			linkbehave = LINK_EXPLICIT;
@@ -373,7 +342,7 @@
  			break;
  		case 'o':
  			oflag = true;
-@@ -521,17 +751,26 @@
+@@ -521,17 +720,26 @@
  			break;
  		case 'p':
  			linkbehave = LINK_SKIP;
@@ -400,7 +369,7 @@
  			break;
  		case 's':
  			sflag = true;
-@@ -674,26 +913,59 @@
+@@ -674,26 +882,59 @@
  		usage();
  	}
  
@@ -472,7 +441,7 @@
  
  	if ((aargc == 0 || aargc == 1) && !Hflag)
  		hflag = true;
-@@ -701,24 +973,37 @@
+@@ -701,24 +942,37 @@
  	initqueue();
  
  	if (aargc == 0 && dirbehave != DIR_RECURSE)

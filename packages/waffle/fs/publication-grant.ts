@@ -5,14 +5,16 @@ import {
   atomicsStore,
   atomicsCompareExchange,
   Int32ArrayConstructor,
-  Uint8ArrayConstructor,
-  arrayFrom,
-  typedArraySubarray,
   typedArrayBuffer,
   typedArrayByteOffset,
   typedArrayLength,
+} from "../proc/intrinsics/core.js";
+import {
+  Uint8ArrayConstructor,
+  arrayFrom,
+  typedArraySubarray,
   typedArraySet,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import type { MemoryBackend, LocalMutationPlan } from "./backend.js";
 import type { PublicationSession } from "./publication-internal.js";
 import {

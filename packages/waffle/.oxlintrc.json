@@ -82,18 +82,6 @@
       }
     },
     {
-      "files": ["proc/directory.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 44,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["fs/service.ts"],
       "rules": {
         "complexity": [
@@ -158,7 +146,6 @@
         "browser/process-broker.ts",
         "fs/client.ts",
         "proc/abi.ts",
-        "proc/directory.ts",
         "proc/supervisor.ts",
         "proc/worker-broker.ts",
         "tests/process-recycling-browser-runner.ts"
@@ -182,14 +169,10 @@
         "proc/worker-client.ts",
         "scripts/test-wasi-libc.ts",
         "site/scripts/performance.ts",
-        "tests/fixtures/process-cell-clone.ts",
         "tests/fixtures/wasm-start-section.ts",
-        "tests/fixtures/worker-pipe-transfer-guest.ts",
         "tests/process-core.test.ts",
-        "tests/process-pipe-recycling.test.ts",
         "tests/process-recycling-browser.ts",
-        "tests/startup-diagnostic-browser.ts",
-        "tests/worker-pipes.test.ts"
+        "tests/startup-diagnostic-browser.ts"
       ],
       "rules": {
         "max-depth": ["error", 4]
@@ -229,44 +212,20 @@
         "fs/workspace.ts",
         "proc/abi.ts",
         "proc/access.ts",
-        "proc/command-stdio.ts",
-        "proc/directory.ts",
         "proc/node-wasi.ts",
-        "proc/observation.ts",
-        "proc/outcome.ts",
         "proc/registry.ts",
-        "proc/signals.ts",
-        "proc/start-diagnostic.ts",
-        "proc/start-failure.ts",
         "proc/supervisor.ts",
-        "proc/wait-status.ts",
         "proc/worker-broker.ts",
         "proc/worker-pipes.ts",
-        "tests/browser-matrix.test.ts",
-        "tests/browser-worker.test.ts",
-        "tests/fixtures/default-allocation-capture.ts",
-        "tests/fixtures/descendant-real-worker.ts",
         "tests/fixtures/nested-wasi.ts",
         "tests/fixtures/shared-caller-exec.ts",
         "tests/installer-symlinks-borrow.test.ts",
         "tests/installer-symlinks-readlink.test.ts",
         "tests/link-program.test.ts",
-        "tests/memory-budget.test.ts",
-        "tests/notification-command.ts",
-        "tests/notification-lifetime-cases.ts",
-        "tests/operation-diagnostics-browser.ts",
-        "tests/preview1-network-launch.test.ts",
-        "tests/process-abi.test.ts",
         "tests/process-access.test.ts",
         "tests/process-admission.test.ts",
         "tests/process-execve.test.ts",
-        "tests/process-navigation-observer.test.ts",
-        "tests/process-quiescence.test.ts",
         "tests/process-root-navigation-diagnostic.ts",
-        "tests/process-spawn-errno.test.ts",
-        "tests/process-start-failed.test.ts",
-        "tests/process-worker-ownership.test.ts",
-        "tests/sender-admission.test.ts",
         "tests/start-failure-quiet-browser.ts",
         "tooling/private-authority.ts",
         "tooling/vfs-benchmark.ts",

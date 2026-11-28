@@ -1,10 +1,10 @@
 import {
   FilesystemError,
   type FileHandle,
+  type WatchBatch,
   type WatchDrainResult,
   type WatchFileSystem,
-} from "../core/filesystem.js";
-import type { WatchBatch } from "./watch.js";
+} from "./filesystem.js";
 import {
   arrayAppend,
   atomicsLoad,

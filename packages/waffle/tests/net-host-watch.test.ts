@@ -3,7 +3,7 @@ import { NetHost } from "../browser/net/host.js";
 import { RingWriter, createRing } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
 import type { NotificationWaitSet } from "../browser/notification-wait.js";
-import type { GuestWatchReadiness } from "../fs/guest-watch.js";
+import type { GuestWatchReadiness } from "../core/guest-watch.js";
 
 /** A single-thread stand-in for the armed set: one sequence word plus the filesystem counter. */
 function waitSet(cells: Int32Array, onWait: (count: number, deadline: number) => void = () => {}) {

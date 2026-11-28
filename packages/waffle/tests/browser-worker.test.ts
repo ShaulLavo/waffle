@@ -2312,10 +2312,11 @@ for (const phase of ["entry", "start-section", "trap"] as const)
       { module: guest, runtimeProcess: transport },
     );
     expect(startStatus(state.signals.outcome)).toBe(phase === "start-section" ? -11 : 0);
+    const code = { entry: 127, "start-section": 23, trap: 1 }[phase];
     expect(readOutcome(state.signals.outcome)).toEqual({
       kind: "exited",
-      code: phase === "entry" ? 127 : phase === "start-section" ? 23 : 1,
-      status: phase === "entry" ? 127 : phase === "start-section" ? 23 : 1,
+      code,
+      status: code,
     });
     expect(ready).toBe(phase !== "start-section");
     expect(entered).toBe(phase === "entry");

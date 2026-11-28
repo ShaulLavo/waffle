@@ -1,11 +1,6 @@
 import { FilesystemError } from "../core/filesystem.js";
-import {
-  BigIntConstructor,
-  bigintToString,
-  Int32ArrayConstructor,
-  typedArrayLength,
-  typedArraySet,
-} from "../proc/intrinsics.js";
+import { Int32ArrayConstructor, typedArrayLength } from "../proc/intrinsics/core.js";
+import { BigIntConstructor, bigintToString, typedArraySet } from "../proc/intrinsics/host.js";
 
 export type FileId = bigint & { readonly __brand: "FileId" };
 export type FileVersion = bigint & { readonly __brand: "FileVersion" };
