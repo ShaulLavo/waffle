@@ -427,8 +427,8 @@ function phaseGuest(value: unknown, guest: Record<string, unknown>, kind: string
       calls(captured, "close").length === Math.min(kind === "open" ? cycle - 1 : cycle, 12) * 4,
     "later import substituted for C checkpoint",
   );
-  const marker =
-    kind === "open" ? "quota-open" : kind === "closed" ? "quota-close" : "quota-refused";
+  const settledMarker = kind === "closed" ? "quota-close" : "quota-refused";
+  const marker = kind === "open" ? "quota-open" : settledMarker;
   proof(captured.text.includes(`GPU_WAIT_STDIN stage=${marker}`), "actual C checkpoint missing");
   const last = prefix.at(-1)!;
   if (kind === "open") return;

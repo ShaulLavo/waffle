@@ -177,6 +177,12 @@ async function authority(backing: SharedArrayBuffer): Promise<void> {
   postMessage(result);
 }
 
+function pauseRingImport(request: RingWorkerRequest): () => void {
+  if (request.action === "pause") return pausePublication(request.gate);
+  if (request.action === "pause-read") return pauseRead(request.gate);
+  return () => {};
+}
+
 async function command(request: RingWorkerRequest): Promise<void> {
   if (request.action === "authority") return authority(request.backing);
   if (request.action === "release") {
@@ -190,12 +196,7 @@ async function command(request: RingWorkerRequest): Promise<void> {
     postMessage(held.tryWrite(request.record));
     return;
   }
-  const restore =
-    request.action === "pause"
-      ? pausePublication(request.gate)
-      : request.action === "pause-read"
-        ? pauseRead(request.gate)
-        : () => {};
+  const restore = pauseRingImport(request);
   const { RecordRing } = await import("../../../browser/gpu/ring.js");
   restore();
   const ring = new RecordRing(request.backing, 8);

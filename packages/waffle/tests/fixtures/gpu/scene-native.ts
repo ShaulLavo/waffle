@@ -454,12 +454,8 @@ export async function sceneNativeControl(control = "normal") {
       throw new Error(
         `Native scene lowering validation: ${Reflect.get(nativeObject(error), "message")}`,
       );
-    const expectedPixel =
-      control === "no-depth"
-        ? "0,255,0,255"
-        : control === "black-texture"
-          ? "0,0,0,255"
-          : "255,0,0,255";
+    const depthPixel = control === "black-texture" ? "0,0,0,255" : "255,0,0,255";
+    const expectedPixel = control === "no-depth" ? "0,255,0,255" : depthPixel;
     if (pixel.join(",") !== expectedPixel)
       throw new Error(`Depth/texture control ${control} pixels ${pixel}`);
     const invalid = await nativeValidation(connection, replies);

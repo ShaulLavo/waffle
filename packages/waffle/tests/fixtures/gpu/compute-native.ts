@@ -385,13 +385,11 @@ export async function computeNativeControl(control: string) {
     if (error)
       throw new Error(`Native compute validation: ${Reflect.get(nativeObject(error), "message")}`);
     if (replyKinds(replies).length) throw new Error("Unexpected compute call exception");
-    const expected = Array.from({ length: 16 }, (_, i) =>
-      control === "no-dispatch"
-        ? 0
-        : immediate
-          ? ((i + 1) * 17 + 3) ^ patternMask ^ 5
-          : ((i + 1) * 17) ^ patternMask,
-    );
+    const expected = Array.from({ length: 16 }, (_, i) => {
+      if (control === "no-dispatch") return 0;
+      const pattern = (i + 1) * 17;
+      return immediate ? (pattern + 3) ^ patternMask ^ 5 : pattern ^ patternMask;
+    });
     if (values.some((value, i) => value !== expected[i]))
       throw new Error(`Shader pattern mismatch for ${control}: ${values}`);
     const errors =

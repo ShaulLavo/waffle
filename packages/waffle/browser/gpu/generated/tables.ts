@@ -6669,12 +6669,12 @@ export const gpuStreamSources = {
   "browser/gpu/upstream/webgpu.h":
     "0314dc40d4641dfe9638ae82071926c0a4136a4bf525c54098b58be345e9b4ed",
   "browser/gpu/stream.json": "39ac0a803dfd25a09ce33506f9b80336f81e9ea83b5418a054bb15b946950795",
-  "tooling/gpu-stream.ts": "1c98faff564291046a185ab91f643e208eda200fcbf0acb43043211879d7580c",
+  "tooling/gpu-stream.ts": "22d5881bacc1c098c7a36cad505f6c0e0f688e2fab1245fe0f7caf2d11c3a46f",
   "tooling/gpu-stream-model.ts": "870f7f760af925a1a6b9c3afea31b9b944127df20c78d9ddaa4f8111157ead47",
   "tooling/gpu-stream-layout.ts":
     "02a5038bc7411a5b99cadbe54d74815494fddf74cd15940a9d0e59bdb81dc5c6",
-  "browser/gpu/metadata.ts": "e10598f34d3517aa9818aa7e864f909c1abccd4600a2cdb0a2f3da4b15d271af",
-  "browser/gpu/codec.ts": "bfe969d6379e86a5ea70afa9ffc7880177de19e4bfa49e87f5b64035088db2e5",
+  "browser/gpu/metadata.ts": "cb9ff68042a5339151a92af23e2b522cb0345b1c00f6a12b08bbdf3a90371ab7",
+  "browser/gpu/codec.ts": "7691241a965c684ac675c53fde445d5e01116979a1bc33b1730912a8ca30994e",
   "tests/fixtures/gpu/expected.json":
     "16a708a48026a3ac5ea0bd3ba38614953e2124bb4105b67eb591951560132350",
   "tests/fixtures/gpu/enums.json":

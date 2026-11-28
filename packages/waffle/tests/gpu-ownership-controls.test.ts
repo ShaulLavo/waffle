@@ -23,6 +23,11 @@ function cleanAuthority() {
   const leaks: string[] = [];
   return { canaries, leaks };
 }
+function heldHeapBytes(index: number, kind: string): number {
+  if (index !== 2) return 66_086;
+  return kind === "append" ? 4_932_356 : 131_622;
+}
+
 function proof(kind = "append") {
   const owner = (id: number, retired = false) => ({
     id,
@@ -111,7 +116,7 @@ function proof(kind = "append") {
       nativeReleased: index === 4,
       connections: index === 2 ? 2 : 1,
       devicesLive: index === 2 && kind === "append" ? 2 : 1,
-      heapBytes: index === 2 ? (kind === "append" ? 4_932_356 : 131_622) : 66_086,
+      heapBytes: heldHeapBytes(index, kind),
       fairness: {
         overflow: false,
         slices: [{ start: 1, end: 2 }],
