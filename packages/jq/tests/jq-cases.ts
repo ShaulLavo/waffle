@@ -3,10 +3,6 @@ export interface JqCase {
   readonly args: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
-  readonly error?: {
-    readonly candidateExit: number;
-    readonly candidateStderr: string;
-  };
 }
 
 const ghRows = JSON.stringify([
@@ -16,6 +12,7 @@ const ghRows = JSON.stringify([
 ]);
 
 export const jqCases: readonly JqCase[] = [
+  { name: "version flag", args: ["--version"] },
   { name: "identity compact", args: ["-c", "."], stdin: '{"b":[2,1],"a":true}' },
   { name: "raw top-level string", args: ["-r", ".full_name"], stdin: '{"full_name":"cli/cli"}' },
   { name: "raw top-level number", args: ["-r", ".number"], stdin: '{"number":231}' },
@@ -110,6 +107,24 @@ export const jqCases: readonly JqCase[] = [
     args: ["-c", 'capture("(?<word>[a-z]+)")'],
     stdin: '"123 hello 456"',
   },
+  {
+    name: "oniguruma unicode scan and splits",
+    args: ["-c", '{words: [scan("\\p{L}+")], parts: [splits("\\s*,\\s*")]}'],
+    stdin: '"שלום, café, 42"',
+  },
+  {
+    name: "decNumber literal preservation",
+    args: ["-c", "."],
+    stdin: '{"big":123456789012345678901234567890,"small":1e-300}',
+  },
+  {
+    name: "datetime builtins",
+    args: [
+      "-c",
+      '["2026-06-20T14:11:27Z" | fromdate | todate, (1781964687 | gmtime | strftime("%Y-%m-%d %H:%M:%S"))]',
+    ],
+    stdin: "null",
+  },
   { name: "string conversions", args: ["-c", "[tostring, (tonumber + 1)]"], stdin: '"41"' },
   { name: "Unicode lengths", args: ["-c", "[length, utf8bytelength]"], stdin: '"שלום🌍"' },
   {
@@ -149,29 +164,24 @@ export const jqCases: readonly JqCase[] = [
     name: "invalid expression",
     args: [".["],
     stdin: "null",
-    error: { candidateExit: 3, candidateStderr: "unexpected" },
   },
   {
     name: "unknown filter",
     args: ["definitely_not_a_filter"],
     stdin: "null",
-    error: { candidateExit: 3, candidateStderr: "definitely_not_a_filter" },
   },
   {
     name: "invalid JSON argument",
     args: ["-n", "--argjson", "value", "{", "$value"],
-    error: { candidateExit: 5, candidateStderr: "--argjson value" },
   },
   {
     name: "runtime type error",
     args: [".foo"],
     stdin: "1",
-    error: { candidateExit: 5, candidateStderr: 'cannot index 1 with "foo"' },
   },
   {
     name: "invalid JSON input",
     args: ["."],
     stdin: "{",
-    error: { candidateExit: 5, candidateStderr: "parse" },
   },
 ];

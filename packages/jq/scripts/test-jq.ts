@@ -16,16 +16,16 @@ const oracle = readOracle();
 const wasmtime = process.env.WASMTIME ?? "wasmtime";
 
 function executeWasm(fixture: JqCase): JqObservation {
-  const env = Object.entries(fixture.env ?? {}).flatMap(([name, value]) => [
+  const env = Object.entries(fixture.env ?? {}).flatMap(([key, value]) => [
     "--env",
-    `${name}=${value}`,
+    `${key}=${value}`,
   ]);
   const guest = resolve(root, "dist/jq.wasm");
   assert.ok(existsSync(guest), "Build dist/jq.wasm first");
   const result = runEvaluator({
     name: fixture.name,
     executable: wasmtime,
-    args: ["run"].concat(env, [guest], fixture.args),
+    args: ["run"].concat(env, ["--argv0", "jq", guest], fixture.args),
     input: fixture.stdin ?? "",
   });
   assert.equal(result.signal, null, fixture.name);
@@ -33,35 +33,19 @@ function executeWasm(fixture: JqCase): JqObservation {
   return { exit: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function checkExact(actual: JqObservation, expected: JqObservation, name: string) {
-  assert.equal(actual.exit, expected.exit, `${name}: exit; ${actual.stderr}`);
-  assert.equal(actual.stdout, expected.stdout, `${name}: stdout`);
-  assert.equal(actual.stderr, expected.stderr, `${name}: stderr`);
-}
-
-function checkCandidate(actual: JqObservation, fixture: JqCase) {
-  const expected = oracle.cases[fixture.name];
-  assert.ok(expected, `Missing oracle case: ${fixture.name}`);
-  if (!fixture.error) return checkExact(actual, expected, fixture.name);
-  assert.equal(actual.exit, fixture.error.candidateExit, `${fixture.name}: candidate exit`);
-  assert.equal(actual.stdout, expected.stdout, `${fixture.name}: candidate stdout`);
-  assert.ok(
-    actual.stderr.includes(fixture.error.candidateStderr),
-    `${fixture.name}: candidate stderr: ${actual.stderr}`,
-  );
+function checkExact(actual: JqObservation, expected: JqObservation, label: string) {
+  assert.equal(actual.exit, expected.exit, `${label}: exit; ${actual.stderr}`);
+  assert.equal(actual.stdout, expected.stdout, `${label}: stdout`);
+  assert.equal(actual.stderr, expected.stderr, `${label}: stderr`);
 }
 
 for (const fixture of jqCases) {
+  const expected = oracle.cases[fixture.name];
+  assert.ok(expected, `Missing oracle case: ${fixture.name}`);
   const actual = native ? executeNative(native, fixture) : executeWasm(fixture);
-  if (native) {
-    const expected = oracle.cases[fixture.name];
-    assert.ok(expected, `Missing oracle case: ${fixture.name}`);
-    checkExact(actual, expected, fixture.name);
-  } else {
-    checkCandidate(actual, fixture);
-  }
+  checkExact(actual, expected, fixture.name);
 }
 
 console.log(
-  `${native ? oracle.nativeVersion : "jaq WASI"}: ${jqCases.length} native-oracle cases passed`,
+  `${native ? oracle.nativeVersion : "jq 1.8.2 WASI"}: ${jqCases.length} exact native-oracle cases passed`,
 );

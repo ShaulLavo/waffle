@@ -1,19 +1,19 @@
-# jq compatibility
+# jq compatibility and WASI profile
 
-This package runs the real jaq 3.1.2 evaluator as WASI. It does not translate filters into TypeScript or recognize a fixed set of queries. Unsupported filters fail during compilation or evaluation.
+This package runs upstream jqlang/jq 1.8.2 compiled for `wasm32-wasip1` with bundled Oniguruma 6.9.10 and decNumber. No C source files in jq or Oniguruma are patched.
 
-The 43-case corpus in `tests/jq-cases.ts` was recorded from native jq 1.8.2 and runs unchanged against `dist/jq.wasm`. It covers raw scalars, compact arrays and objects, `-e`, `-s`, `-n`, `--arg`, `--argjson`, streams, pipes, `map`, `select`, constructors, strings, recursion, environment access, and invalid input. The gh fixture query is included verbatim.
+## Verified coverage
 
-This corpus is evidence for the covered behavior, not a claim of full jq 1.x or gojq parity.
+- **Native oracle parity.** Every case in `tests/jq-cases.ts` is recorded against native `jq-1.8.2` (`tests/jq-oracle.json`) and checked byte-for-byte for exit status, stdout, and stderr. This includes compile errors, runtime errors, `--arg`, `--argjson`, `-e`, `-s`, `-n`, Oniguruma Unicode regexes (`scan`, `splits`, named captures), decNumber literal preservation, and datetime builtins.
+- **Upstream test suites.** `scripts/test-upstream.ts` runs jq 1.8.2's own `--run-tests` suites (`onig.test`, `manonig.test`, `man.test`, `base64.test`, `uri.test`, `optional.test`, and the 532 general cases of `jq.test`) against `dist/jq.wasm`.
+- **Waffle runtime and package.** `tests/jq-wasi.test.ts` runs `dist/jq.wasm` through Waffle's real Preview 1 worker with interruption instrumentation, checks lazy `onDemand` loading for `/usr/bin/jq` and `/bin/jq`, tests multi-file `-s` slurping, `-f`, `-L`, `--rawfile`, and `--slurpfile`, verifies deadline interruption, and executes from a packed `@waffle-os/jq` tarball.
 
-## Known differences
+## WASI profile limits
 
-- jaq's diagnostics and compile-error exits differ from jq and gojq. In particular, an invalid filter exits 3 here, while gh's `--jq` contract requires its adapter to report exit 1. Runtime evaluation errors exit 5.
-- The interactive jaq `repl` extension is omitted on WASI because rustyline is not portable to this target. Calling `repl` fails as an undefined filter. Noninteractive evaluation is unaffected.
-- Upstream jaq emits one slurped array per file when `-s` receives multiple files. jq emits one combined array. Stdin slurping, which gh uses, matches the native oracle.
-- jaq also accepts non-JSON input and output formats. Those extensions are not part of the jq compatibility corpus.
-
-The gh integration must preserve its own output contract: raw top-level scalars and compact arrays or objects. It must not treat every jaq diagnostic as a gh-compatible message without mapping it.
+- **Bounded nesting depth (512).** Upstream jq sets `MAX_PARSING_DEPTH`, `MAX_PRINT_DEPTH`, `MAX_PATH_DEPTH`, `MAX_CMP_DEPTH`, `MAX_OBJECT_MERGE_DEPTH`, `MAX_EQUAL_DEPTH`, and `MAX_CONTAINS_DEPTH` to `10000`. On WebAssembly, depth `10000` exhausts host call stacks before those checks trigger. This build links with a 1 MiB C stack (`-Wl,-z,stack-size=1048576`) and sets all seven `MAX_*_DEPTH` macros to `512` so deeply nested inputs return jq's structured depth errors instead of trapping.
+- **Memory cap and signals.** The guest links with `-Wl,--max-memory=268435456` (256 MiB) and `-D_WASI_EMULATED_SIGNAL` / `-lwasi-emulated-signal` to satisfy decNumber's `<signal.h>` reference.
+- **Initial working directory.** `packages/jq` links against Waffle's shared patched `wasi-libc` sysroot with no jq-specific cwd adapter. Root-cwd (`/`) relative file and module paths work today; non-root guest `cwd` support attaches automatically once the shared K2 CRT startup lands in `wasi-libc`.
+- **Documentation excluded.** Upstream `docs/` (CC-BY-3.0) is excluded with `--disable-docs`.
 
 ## Recheck
 
@@ -21,7 +21,8 @@ The gh integration must preserve its own output contract: raw top-level scalars 
 node packages/jq/tests/record-jq-oracle.ts jq
 node packages/jq/scripts/test-jq.ts --native jq
 node packages/jq/scripts/test-jq.ts
+node packages/jq/scripts/test-upstream.ts
 bun test packages/jq/tests/jq-wasi.test.ts
 ```
 
-`dist/jq.sizes.json` records the raw Cargo output, name-stripped Wasm, and Brotli sizes for the exact pinned revision.
+`dist/jq.sizes.json` records the raw linked Wasm, name-stripped Wasm, Brotli, and gzip sizes for the pinned upstream archive.

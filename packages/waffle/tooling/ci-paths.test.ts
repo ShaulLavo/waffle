@@ -154,6 +154,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(searchOnly.need_rust_wasip1).toBe("true");
   expect(searchOnly.need_optimizer).toBe("true");
 
+  const jqOnly = runSelect({ P_JQ: "true" });
+  expect(jqOnly.jq).toBe("true");
+  expect(jqOnly.need_wasi_sdk).toBe("true");
+  expect(jqOnly.need_wasi_libc).toBe("true");
+  expect(jqOnly.need_wasmtime).toBe("true");
+  expect(jqOnly.need_optimizer).toBe("true");
+  expect(jqOnly.need_rust_wasip1).toBe("false");
+
   const browserOnly = runSelect({ P_BROWSER: "true" });
   expect(browserOnly.browser).toBe("true");
   expect(browserOnly.libc).toBe("false");
@@ -843,7 +851,8 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("curl", "packages/curl/src/index.ts")).toBe(true);
   expect(selected("awk", "packages/awk/scripts/build-awk.ts")).toBe(true);
   expect(selected("awk", "packages/jq/src/index.ts")).toBe(false);
-  expect(selected("jq", "packages/jq/scripts/build-jaq.ts")).toBe(true);
+  expect(selected("jq", "packages/jq/scripts/build-jq.ts")).toBe(true);
+  expect(selected("jq", "rust-toolchain.toml")).toBe(false);
   expect(selected("jq", "packages/coreutils/src/lib.rs")).toBe(false);
   expect(selected("diffutils", "packages/diffutils/src/index.ts")).toBe(true);
   expect(selected("diffutils", "packages/grep/src/index.ts")).toBe(false);
