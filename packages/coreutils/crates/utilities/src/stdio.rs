@@ -12,6 +12,9 @@ mod wasi {
     use std::sync::atomic::{AtomicU16, Ordering};
 
     const EBADF: u16 = 8;
+    const EPIPE: u16 = 64;
+    const SIGPIPE_STATUS: u32 = 141;
+    const FILETYPE_DIRECTORY: u8 = 3;
 
     static STDIN_INIT_ERRNO: AtomicU16 = AtomicU16::new(0);
     static STDOUT_INIT_ERRNO: AtomicU16 = AtomicU16::new(0);
@@ -34,6 +37,7 @@ mod wasi {
     #[link(wasm_import_module = "wasi_snapshot_preview1")]
     unsafe extern "C" {
         fn fd_fdstat_get(fd: u32, stat: *mut Fdstat) -> u16;
+        fn proc_exit(code: u32) -> !;
     }
 
     fn probe_descriptor(fd: u32) -> u16 {
@@ -44,6 +48,18 @@ mod wasi {
             rights_inheriting: 0,
         };
         unsafe { fd_fdstat_get(fd, &mut stat) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn waffle_fd_is_dir(fd: u32) -> u8 {
+        let mut stat = Fdstat {
+            filetype: 0,
+            flags: 0,
+            rights_base: 0,
+            rights_inheriting: 0,
+        };
+        let errno = unsafe { fd_fdstat_get(fd, &mut stat) };
+        u8::from(errno == 0 && stat.filetype == FILETYPE_DIRECTORY)
     }
 
     pub fn initialize() {
@@ -116,8 +132,13 @@ mod wasi {
             return write_initially_closed_stdout(init_errno, iovs, count, written);
         }
         let result = unsafe { __real___wasi_fd_write(fd, iovs, count, written) };
-        if fd == 1 && result == EBADF && has_nonempty_payload(iovs, count) {
-            CLOSED_STDOUT_WRITE.store(EBADF, Ordering::Relaxed);
+        if fd == 1 && has_nonempty_payload(iovs, count) {
+            if result == EPIPE {
+                unsafe { proc_exit(SIGPIPE_STATUS) };
+            }
+            if result == EBADF {
+                CLOSED_STDOUT_WRITE.store(EBADF, Ordering::Relaxed);
+            }
         }
         result
     }

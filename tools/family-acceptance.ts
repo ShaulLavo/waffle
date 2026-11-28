@@ -77,8 +77,8 @@ export interface FamilyAcceptanceSession {
   filledPipe(input: string | Uint8Array): number;
   pipe(): ReturnType<WorkerPipeHost["createPipe"]>;
   outputFile(path: string): Promise<number>;
-  inputFile(path: string, offset?: number): Promise<number>;
-  directoryFile(path: string): Promise<number>;
+  inputFile(path: string, offset?: number, rights?: bigint): Promise<number>;
+  directoryFile(path: string, rights?: bigint): Promise<number>;
   outputBytes(): { stdout: number; stderr: number };
   resetOutput(): void;
   waitForOutput(text: string): Promise<void>;
@@ -299,12 +299,12 @@ class Session implements FamilyAcceptanceSession {
     return this.openPathDescriptor(path, "file", WRITE_RIGHTS, 0);
   }
 
-  async inputFile(path: string, offset = 0) {
-    return this.openPathDescriptor(path, "file", FILE_READ_RIGHTS, offset);
+  async inputFile(path: string, offset = 0, rights = FILE_READ_RIGHTS) {
+    return this.openPathDescriptor(path, "file", rights, offset);
   }
 
-  async directoryFile(path: string) {
-    return this.openPathDescriptor(path, "directory", DIR_READ_RIGHTS, 0);
+  async directoryFile(path: string, rights = DIR_READ_RIGHTS) {
+    return this.openPathDescriptor(path, "directory", rights, 0);
   }
 
   private async openPathDescriptor(

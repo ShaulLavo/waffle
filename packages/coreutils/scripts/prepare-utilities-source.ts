@@ -88,7 +88,7 @@ function materialize(source: string, destination: string) {
   );
   assert.match(
     readFileSync(resolve(destination, "src/uu/tail/src/tail.rs"), "utf8"),
-    /open_wasi_file/,
+    /open_wasi_file[\s\S]*can_use_bounded_tail/,
   );
 }
 

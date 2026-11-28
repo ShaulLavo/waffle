@@ -19,7 +19,15 @@ import { coreutils } from "../src/index.ts";
 const artifactDirectory = process.env.UTILITIES_ARTIFACTS;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
-const PIPE_READ_RIGHTS = (1n << 1n) | (1n << 21n) | (1n << 27n);
+const RIGHT_FD_READ = 1n << 1n;
+const RIGHT_FD_TELL = 1n << 5n;
+const RIGHT_FD_WRITE = 1n << 6n;
+const RIGHT_FD_READDIR = 1n << 14n;
+const RIGHT_FD_FILESTAT_GET = 1n << 21n;
+const RIGHT_POLL_FD_READWRITE = 1n << 27n;
+const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE;
+const PIPE_READ_NO_STAT_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
+const PIPE_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE;
 
 function guestUrl(name: string, packaged: URL | undefined) {
   if (artifactDirectory) return pathToFileURL(resolve(artifactDirectory, `${name}.wasm`));
@@ -53,6 +61,7 @@ interface ExecOptions {
   readonly cwd?: string;
   readonly env?: Record<string, string>;
   readonly stdin?: string | Uint8Array | number;
+  readonly stdout?: number;
   readonly closed?: readonly number[];
   readonly extraFds?: readonly DescriptorBinding[];
   readonly executable?: string;
@@ -72,7 +81,7 @@ async function execUtility(
   const stdinFd = typeof options.stdin === "number" ? options.stdin : ownedStdin;
   const fds: DescriptorBinding[] = [];
   if (!closed.includes(0)) fds.push({ child: 0, parent: stdinFd ?? 0 });
-  if (!closed.includes(1)) fds.push({ child: 1, parent: 1 });
+  if (!closed.includes(1)) fds.push({ child: 1, parent: options.stdout ?? 1 });
   if (!closed.includes(2)) fds.push({ child: 2, parent: 2 });
   if (options.extraFds) fds.push(...options.extraFds);
   const launched: LaunchRequest = {
@@ -104,6 +113,37 @@ function expectOk(result: Execution, expected: string | Uint8Array, label: strin
 function expectFail(result: Execution, code: number, label: string) {
   assert.equal(result.exit.kind, "exited", `${label}: ${JSON.stringify(result.exit)}`);
   assert.equal(result.exit.code, code, `${label}: expected ${code}, got ${result.exit.code}`);
+}
+
+function expectBrokenPipe(result: Execution, label: string) {
+  assert.equal(result.exit.kind, "exited", `${label}: ${JSON.stringify(result.exit)}`);
+  assert.equal(
+    result.exit.code,
+    141,
+    `${label}: expected 141, got ${result.exit.code} stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
+  );
+  assert.equal(
+    result.stderr.length,
+    0,
+    `${label}: unexpected stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
+  );
+}
+
+async function openBrokenStdoutPipe(session: FamilyAcceptanceSession): Promise<number> {
+  const [reader, writer] = session.pipe();
+  reader.close?.();
+  return session.descriptors.open(writer, PIPE_WRITE_RIGHTS, 0n);
+}
+
+async function openFilledPipeWithRights(
+  session: FamilyAcceptanceSession,
+  payload: string,
+  rights: bigint,
+): Promise<number> {
+  const [reader, writer] = session.pipe();
+  await writeChunk(writer, encoder.encode(payload));
+  writer.close?.();
+  return session.descriptors.open(reader, rights, 0n);
 }
 
 async function writeChunk(writer: PipeEndpoint, chunk: Uint8Array) {
@@ -506,6 +546,44 @@ async function testHead(session: FamilyAcceptanceSession) {
     session.descriptors.close(largeBytesFd);
   }
 
+  // 4b. FD_READ | FD_TELL without FD_SEEK (both with and without FD_FILESTAT_GET) must stay usable
+  // without attempting seek restoration.
+  for (const [label, rights] of [
+    ["FD_READ|FD_TELL|FD_FILESTAT_GET", RIGHT_FD_READ | RIGHT_FD_TELL | RIGHT_FD_FILESTAT_GET],
+    ["FD_READ|FD_TELL", RIGHT_FD_READ | RIGHT_FD_TELL],
+  ] as const) {
+    const noSeekLineFd = await session.inputFile("/head-small", 0, rights);
+    try {
+      expectOk(
+        await execUtility(session, ["head", "-n1"], { stdin: noSeekLineFd }),
+        "one\n",
+        `head -n1 on ${label}`,
+      );
+    } finally {
+      session.descriptors.close(noSeekLineFd);
+    }
+    const noSeekBackFd = await session.inputFile("/head-large", 5, rights);
+    try {
+      expectOk(
+        await execUtility(session, ["head", "-n", "-1"], { stdin: noSeekBackFd }),
+        encoder.encode("aaaa\n".repeat(20_000)),
+        `head -n -1 on ${label} from nonzero offset`,
+      );
+    } finally {
+      session.descriptors.close(noSeekBackFd);
+    }
+    const noSeekBytesFd = await session.inputFile("/head-small", 4, rights);
+    try {
+      expectOk(
+        await execUtility(session, ["head", "-c", "-5"], { stdin: noSeekBytesFd }),
+        "two\nthree\n",
+        `head -c -5 on ${label} from nonzero offset`,
+      );
+    } finally {
+      session.descriptors.close(noSeekBytesFd);
+    }
+  }
+
   // 5. Live open pipe: head -n0 leaves data, head -n1 returns immediately while writer stays open.
   const [reader, writer] = session.pipe();
   const pipeFd = session.descriptors.open(reader, PIPE_READ_RIGHTS, 0n);
@@ -628,6 +706,73 @@ async function testTail(session: FamilyAcceptanceSession) {
     );
   } finally {
     session.descriptors.close(pipeFd);
+  }
+
+  // Readable pipe lacking FD_FILESTAT_GET must stream cleanly via /dev/fd/N (including read-only
+  // FD_READ and live -n0 exit).
+  for (const [label, rights] of [
+    ["FD_READ|POLL", PIPE_READ_NO_STAT_RIGHTS],
+    ["FD_READ only", RIGHT_FD_READ],
+  ] as const) {
+    const noStatPipeFd = await openFilledPipeWithRights(session, "ns1\nns2\nns3\n", rights);
+    try {
+      expectOk(
+        await execUtility(session, ["tail", "-n2", "/dev/fd/7"], {
+          extraFds: [{ child: 7, parent: noStatPipeFd }],
+        }),
+        "ns2\nns3\n",
+        `tail /dev/fd/7 stat-less pipe (${label})`,
+      );
+    } finally {
+      session.descriptors.close(noStatPipeFd);
+    }
+    const noStatCatFd = await openFilledPipeWithRights(session, "cat-ns\n", rights);
+    try {
+      expectOk(
+        await execUtility(session, ["cat", "/dev/fd/7"], {
+          extraFds: [{ child: 7, parent: noStatCatFd }],
+        }),
+        "cat-ns\n",
+        `cat /dev/fd/7 stat-less pipe (${label})`,
+      );
+    } finally {
+      session.descriptors.close(noStatCatFd);
+    }
+  }
+
+  const [liveNoStatReader, liveNoStatWriter] = session.pipe();
+  const liveNoStatFd = session.descriptors.open(liveNoStatReader, PIPE_READ_NO_STAT_RIGHTS, 0n);
+  try {
+    expectOk(
+      await execUtility(session, ["tail", "-n0", "/dev/fd/7"], {
+        extraFds: [{ child: 7, parent: liveNoStatFd }],
+      }),
+      "",
+      "tail -n0 /dev/fd/7 live stat-less pipe",
+    );
+  } finally {
+    liveNoStatWriter.close?.();
+    session.descriptors.close(liveNoStatFd);
+  }
+
+  const noStatDirFd = await session.directoryFile("/tail-dir", RIGHT_FD_READDIR);
+  try {
+    expectFail(
+      await execUtility(session, ["tail", "/dev/fd/7"], {
+        extraFds: [{ child: 7, parent: noStatDirFd }],
+      }),
+      1,
+      "tail /dev/fd/7 stat-less dir",
+    );
+    expectFail(
+      await execUtility(session, ["cat", "/dev/fd/7"], {
+        extraFds: [{ child: 7, parent: noStatDirFd }],
+      }),
+      1,
+      "cat /dev/fd/7 stat-less dir",
+    );
+  } finally {
+    session.descriptors.close(noStatDirFd);
   }
 
   const dirFd = await session.directoryFile("/tail-dir");
@@ -779,6 +924,54 @@ async function testTail(session: FamilyAcceptanceSession) {
   );
 }
 
+async function testBrokenStdoutPipe(session: FamilyAcceptanceSession) {
+  const brokenOut = await openBrokenStdoutPipe(session);
+  try {
+    expectBrokenPipe(
+      await execUtility(session, ["cat", "/cat-b"], { stdout: brokenOut }),
+      "cat EPIPE 141",
+    );
+    expectBrokenPipe(
+      await execUtility(session, ["seq", "3"], { stdout: brokenOut }),
+      "seq small EPIPE 141",
+    );
+    expectBrokenPipe(
+      await execUtility(session, ["seq", "1", "100000"], { stdout: brokenOut }),
+      "seq large EPIPE 141",
+    );
+    expectBrokenPipe(
+      await execUtility(session, ["tail", "-n2", "/tail-small"], { stdout: brokenOut }),
+      "tail EPIPE 141",
+    );
+    expectBrokenPipe(
+      await execUtility(session, ["head", "-n1", "/head-small"], { stdout: brokenOut }),
+      "head EPIPE 141",
+    );
+    expectOk(
+      await execUtility(session, ["cat", "/cat-empty"], { stdout: brokenOut }),
+      "",
+      "cat empty on broken pipe exits 0",
+    );
+    expectOk(
+      await execUtility(session, ["seq", "5", "1"], { stdout: brokenOut }),
+      "",
+      "seq empty on broken pipe exits 0",
+    );
+    expectOk(
+      await execUtility(session, ["tail", "-n0", "/tail-small"], { stdout: brokenOut }),
+      "",
+      "tail -n0 on broken pipe exits 0",
+    );
+    expectOk(
+      await execUtility(session, ["head", "-n0", "/head-small"], { stdout: brokenOut }),
+      "",
+      "head -n0 on broken pipe exits 0",
+    );
+  } finally {
+    session.descriptors.close(brokenOut);
+  }
+}
+
 /**
  * Non-root cwd coverage powered by Waffle's shared wasi-libc command-cwd startup
  * (`waffle-command-cwd.o`). Exercises relative operands with PWD absent and forged.
@@ -878,6 +1071,7 @@ test("upstream cat, mkdir, seq, tail and head pass real Waffle worker qualificat
         await testSeq(session);
         await testHead(session);
         await testTail(session);
+        await testBrokenStdoutPipe(session);
         await runNonRootCwdSuite(session);
         assert.deepEqual(session.descriptors.inheritable(), [0, 1, 2]);
         const supervisor = await (await session.runtime.processes()).ready();

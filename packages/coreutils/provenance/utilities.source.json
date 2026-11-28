@@ -62,20 +62,20 @@
   },
   "localChanges": [
     "uu_seq and uucore are unmodified upstream code.",
-    "Each local bin probes initial fd 0 and fd 1 state before opening any file and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF while zero-output calls and closed-stdin named-file calls succeed.",
+    "Each local bin probes initial fd 0 and fd 1 state before opening any file, exports waffle_fd_is_dir via zero-right fd_fdstat_get, and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF and nonempty writes to a broken stdout pipe (EPIPE) exit silently with status 141 while zero-output calls and closed-stdin named-file calls succeed.",
     "All five binaries link Waffle's shared wasi-libc command-cwd object (waffle-command-cwd.o) at final link with no per-program cwd startup hook.",
     "Each guest embeds only its own English utility catalog and the two common uucore catalogs, bound to the sealed source receipt."
   ],
   "dependencyPatch": {
     "path": "crates/utilities/patches/wasi-utilities.patch",
-    "sha256": "3343575a2f1faa0325f3f4dfe7462ae81063dbecf13d4d0a3e64cb404a9b4796",
+    "sha256": "455dcea9a252c26a2f7d5bffabf90de3db98f3144014628aba56e2f6807f4466",
     "preparation": "scripts/prepare-utilities-source.ts",
     "generatedSource": ".sources/utilities",
     "changes": [
-      "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories, and report initial closed stdin as EBADF.",
+      "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories via zero-right fd_fdstat_get, and report initial closed stdin as EBADF.",
       "mkdir: reject unsupported -m mode bits outside Waffle's 01777 directory mask with ENOTSUP before mutating the filesystem, apply explicit -m permissions on newly created leaf directories via Waffle runtime_fs.path_filestat_set_mode resolved through __wasilibc_find_relpath, and remove a newly created leaf if setting its mode fails so no bad 0700 directory remains.",
-      "tail: route /dev/stdin through tail_stdin on WASI, skip the Windows pre-open metadata check so /dev/null and /dev/fd/N open cleanly, reject directory descriptors through open_wasi_file, and report initial closed stdin as EBADF.",
-      "head: enable seekable-stdin continuation on WASI using ManuallyDrop<File> on fd 0 with initial closed-stdin reporting, and fix backward negative-count scans to respect nonzero starting offsets."
+      "tail: route /dev/stdin through tail_stdin on WASI, skip the Windows pre-open metadata check so /dev/null and /dev/fd/N open cleanly, reject directory descriptors through open_wasi_file via zero-right fd_fdstat_get, fall back to unbounded_tail when fd_filestat_get is unavailable on readable pipe descriptors, and report initial closed stdin as EBADF.",
+      "head: enable seekable-stdin continuation on WASI using ManuallyDrop<File> on fd 0 with initial closed-stdin reporting, skip seek restoration when FD_SEEK is unavailable (e.g. FD_READ|FD_TELL descriptors), fall back to non-seeking backward scans when metadata is unavailable, and fix backward negative-count scans to respect nonzero starting offsets."
     ]
   }
 }

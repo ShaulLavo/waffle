@@ -565,33 +565,38 @@ English locale catalog, and the patch digest. `uu_seq` and `uucore` stay unpatch
 `packages/coreutils/scripts/prepare-utilities-source.ts` exports that revision into
 `packages/coreutils/.sources/utilities`, applies
 `packages/coreutils/crates/utilities/patches/wasi-utilities.patch` (SHA-256
-`3343575a2f1faa0325f3f4dfe7462ae81063dbecf13d4d0a3e64cb404a9b4796`), and seals the generated tree in
+`455dcea9a252c26a2f7d5bffabf90de3db98f3144014628aba56e2f6807f4466`), and seals the generated tree in
 `waffle-source.json`. The patch edits five upstream files only for WASI behavior:
 
 - `src/uu/cat/src/cat.rs`: opens non-stdin operands before stat on WASI so `/dev/null`,
-  `/dev/stdin`, and `/dev/fd/N` work, rejects directories, and checks initial stdin state on `-`.
+  `/dev/stdin`, and `/dev/fd/N` work, rejects directories via zero-right `fd_fdstat_get`, and
+  checks initial stdin state on `-`.
 - `src/uu/head/src/head.rs`: enables seekable stdin continuation on WASI through
-  `ManuallyDrop<File>` on fd 0 with an initial closed-stdin check, and updates
-  `find_nth_line_from_end` and `head_backwards_on_seekable_file` to preserve nonzero starting
-  offsets on seekable inputs.
+  `ManuallyDrop<File>` on fd 0 with an initial closed-stdin check, skips seek restoration when
+  `FD_SEEK` is unavailable so `FD_READ | FD_TELL` descriptors stay usable, falls back to streaming
+  backward scans when metadata is unavailable, and updates `find_nth_line_from_end` and
+  `head_backwards_on_seekable_file` to preserve nonzero starting offsets on seekable inputs.
 - `src/uu/mkdir/src/mkdir.rs`: rejects `-m` bits outside Waffle's `01777` directory mask with
   `ENOTSUP` before mutating the filesystem, applies explicit `-m` modes on newly created leaf
   directories through `__wasilibc_find_relpath` and `runtime_fs.path_filestat_set_mode`, and
   removes the newly created leaf if setting its mode fails.
 - `src/uu/tail/src/paths.rs` and `src/uu/tail/src/tail.rs`: reads initial stdin state for
   `stdin_is_bad_fd`, routes `/dev/stdin` through `tail_stdin`, limits the pre-open `metadata()`
-  not-found guard to Windows so `/dev/null` and `/dev/fd/N` open cleanly, and rejects opened
-  directory descriptors in `open_wasi_file`.
+  not-found guard to Windows so `/dev/null` and `/dev/fd/N` open cleanly, rejects opened directory
+  descriptors in `open_wasi_file` via zero-right `fd_fdstat_get`, and falls back to
+  `unbounded_tail` when `file.metadata()` is unavailable on stat-less readable pipes.
 
 Original Waffle adapters in this crate and family are `crates/utilities/src/stdio.rs`,
 `crates/utilities/src/bin/{cat,head,mkdir,seq,tail}.rs`, `crates/utilities/build.rs`,
 `crates/utilities/tests/utilities.rs`, `scripts/prepare-utilities-source.ts`,
 `scripts/build-utilities.ts`, `scripts/utilities-source.test.ts`, and `tests/utilities-wasi.test.ts`.
-`stdio.rs` records initial `fd_fdstat_get(0)` and `fd_fdstat_get(1)` before file opens and wraps
-`__wasi_fd_write` so nonempty writes to an initially closed fd 1 fail with `EBADF` without touching
-a reused descriptor. Working directory setup comes from Waffle's shared `waffle-command-cwd.o`
-startup object, with no local cwd hook. Each binary embeds only its own English catalog and the two
-common `uucore` catalogs through `tools/program-locales`.
+`stdio.rs` records initial `fd_fdstat_get(0)` and `fd_fdstat_get(1)` before file opens, exports
+`waffle_fd_is_dir` via `fd_fdstat_get`, and wraps `__wasi_fd_write` so nonempty writes to an
+initially closed fd 1 fail with `EBADF` without touching a reused descriptor while nonempty writes
+to a broken stdout pipe (`EPIPE`) exit silently with status `141`. Working directory setup comes
+from Waffle's shared `waffle-command-cwd.o` startup object, with no local cwd hook. Each binary
+embeds only its own English catalog and the two common `uucore` catalogs through
+`tools/program-locales`.
 
 ## Pipe slot lifetimes
 

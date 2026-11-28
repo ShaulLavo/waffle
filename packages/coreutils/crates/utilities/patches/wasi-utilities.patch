@@ -1,8 +1,8 @@
 diff --git a/src/uu/cat/src/cat.rs b/src/uu/cat/src/cat.rs
-index 768cb16..4371f32 100644
+index 768cb16..819d07a 100644
 --- a/src/uu/cat/src/cat.rs
 +++ b/src/uu/cat/src/cat.rs
-@@ -369,7 +369,40 @@ fn cat_handle<R: FdReadable>(
+@@ -369,7 +369,45 @@ fn cat_handle<R: FdReadable>(
      }
  }
  
@@ -24,8 +24,13 @@ index 768cb16..4371f32 100644
 +    options: &OutputOptions,
 +    state: &mut OutputState,
 +) -> CatResult<()> {
++    use std::os::fd::AsRawFd;
++
++    unsafe extern "C" {
++        fn waffle_fd_is_dir(fd: u32) -> u8;
++    }
 +    let file = File::open(path)?;
-+    if file.metadata().is_ok_and(|md| md.is_dir()) {
++    if unsafe { waffle_fd_is_dir(file.as_raw_fd() as u32) } != 0 {
 +        return Err(CatError::IsDirectory);
 +    }
 +    let mut handle = InputHandle {
@@ -43,7 +48,7 @@ index 768cb16..4371f32 100644
      match get_input_type(path)? {
          InputType::StdIn => {
              // A closed stdin is reopened as /dev/null before `uumain` runs, so
-@@ -378,6 +411,8 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
+@@ -378,6 +416,8 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
              if uucore::signals::stdin_was_closed() {
                  return Err(io::Error::from(rustix::io::Errno::BADF).into());
              }
@@ -53,7 +58,7 @@ index 768cb16..4371f32 100644
              let is_interactive = stdin.is_terminal();
              if !is_safe_overwrite(&stdin, &io::stdout()) {
 diff --git a/src/uu/head/src/head.rs b/src/uu/head/src/head.rs
-index 8164d28..ea38ca5 100644
+index 8164d28..0e7e258 100644
 --- a/src/uu/head/src/head.rs
 +++ b/src/uu/head/src/head.rs
 @@ -331,19 +331,24 @@ fn find_nth_line_from_end<R>(input: &mut R, n: u64, separator: u8) -> io::Result
@@ -113,7 +118,18 @@ index 8164d28..ea38ca5 100644
              return Ok(0);
          }
      }
-@@ -412,11 +417,13 @@ fn head_backwards_without_seek_file(input: &mut File, options: &HeadOptions) ->
+@@ -391,7 +396,9 @@ fn is_seekable(input: &mut File) -> bool {
+ }
+ 
+ fn head_backwards_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
+-    let st = input.metadata()?;
++    let Ok(st) = input.metadata() else {
++        return head_backwards_without_seek_file(input, options);
++    };
+     let seekable = is_seekable(input);
+     let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&st);
+     if !seekable || st.len() <= blksize_limit || options.presume_input_pipe {
+@@ -412,11 +419,13 @@ fn head_backwards_without_seek_file(input: &mut File, options: &HeadOptions) ->
  fn head_backwards_on_seekable_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
      match options.mode {
          Mode::AllButLastBytes(n) => {
@@ -129,7 +145,7 @@ index 8164d28..ea38ca5 100644
              }
          }
          Mode::AllButLastLines(n) => {
-@@ -439,6 +446,28 @@ fn head_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
+@@ -439,6 +448,30 @@ fn head_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
      }
  }
  
@@ -146,19 +162,21 @@ index 8164d28..ea38ca5 100644
 +        return Err(io::Error::from_raw_os_error(i32::from(errno)));
 +    }
 +    let mut stdin_file = ManuallyDrop::new(unsafe { File::from_raw_fd(stdin.as_raw_fd()) });
-+    let Ok(current_pos) = stdin_file.stream_position() else {
-+        let _bytes_read = head_file(&mut stdin_file, options)?;
-+        return Ok(());
-+    };
++    let restore_pos = stdin_file
++        .stream_position()
++        .ok()
++        .filter(|&pos| stdin_file.seek(SeekFrom::Start(pos)).is_ok());
 +    let bytes_read = head_file(&mut stdin_file, options)?;
-+    stdin_file.seek(SeekFrom::Start(current_pos + bytes_read))?;
++    if let Some(current_pos) = restore_pos {
++        stdin_file.seek(SeekFrom::Start(current_pos + bytes_read))?;
++    }
 +    Ok(())
 +}
 +
  #[allow(clippy::cognitive_complexity)]
  fn uu_head(options: &HeadOptions) -> UResult<()> {
      let mut stdout = io::stdout().lock();
-@@ -471,7 +500,10 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
+@@ -471,7 +504,10 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
                  }
              }
  
@@ -170,7 +188,7 @@ index 8164d28..ea38ca5 100644
              {
                  let mut stdin = stdin.lock();
  
-@@ -485,6 +517,11 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
+@@ -485,6 +521,11 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
                  }?;
              }
  
@@ -328,7 +346,7 @@ index 8959560..45ae37d 100644
      false
  }
 diff --git a/src/uu/tail/src/tail.rs b/src/uu/tail/src/tail.rs
-index ad794bf..7798131 100644
+index ad794bf..cb8c6bd 100644
 --- a/src/uu/tail/src/tail.rs
 +++ b/src/uu/tail/src/tail.rs
 @@ -81,7 +81,7 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
@@ -340,7 +358,7 @@ index ad794bf..7798131 100644
                  tail_stdin(settings, &mut printer, input, &mut observer)?;
              }
              InputKind::File(path) => {
-@@ -110,6 +110,29 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
+@@ -110,6 +110,46 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
      Ok(())
  }
  
@@ -350,11 +368,16 @@ index ad794bf..7798131 100644
 +    header_printer: &mut HeaderPrinter,
 +    input: &Input,
 +) -> UResult<Option<io::Result<File>>> {
++    use std::os::fd::AsRawFd;
++
++    unsafe extern "C" {
++        fn waffle_fd_is_dir(fd: u32) -> u8;
++    }
 +    let file = match File::open(path) {
 +        Ok(file) => file,
 +        Err(err) => return Ok(Some(Err(err))),
 +    };
-+    if !file.metadata()?.is_dir() {
++    if unsafe { waffle_fd_is_dir(file.as_raw_fd() as u32) } == 0 {
 +        return Ok(Some(Ok(file)));
 +    }
 +    set_exit_code(1);
@@ -367,10 +390,22 @@ index ad794bf..7798131 100644
 +    Ok(None)
 +}
 +
++#[cfg(target_os = "wasi")]
++fn can_use_bounded_tail(file: &mut File, settings: &Settings, seek_offset: u64) -> bool {
++    if settings.presume_input_pipe {
++        return false;
++    }
++    let Ok(st) = file.metadata() else {
++        return false;
++    };
++    let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&st);
++    file.is_seekable(seek_offset) && (!st.is_file() || st.len() > blksize_limit)
++}
++
  fn tail_file(
      settings: &Settings,
      header_printer: &mut HeaderPrinter,
-@@ -119,7 +142,7 @@ fn tail_file(
+@@ -119,7 +159,7 @@ fn tail_file(
      offset: u64,
  ) -> UResult<()> {
      // some platform has different read error message
@@ -379,7 +414,7 @@ index ad794bf..7798131 100644
      if path
          .metadata()
          .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-@@ -165,7 +188,11 @@ fn tail_file(
+@@ -165,19 +205,32 @@ fn tail_file(
      } else {
          #[cfg(unix)]
          let open_result = open_file(path, settings.pid.is_some_and(|pid| pid != 0));
@@ -392,3 +427,30 @@ index ad794bf..7798131 100644
          let open_result = File::open(path);
  
          match open_result {
+             Ok(mut file) => {
+-                let st = file.metadata()?;
+-                let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&st);
++                #[cfg(not(target_os = "wasi"))]
++                let use_bounded = {
++                    let st = file.metadata()?;
++                    let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&st);
++                    !settings.presume_input_pipe
++                        && file.is_seekable(if input.is_stdin() { offset } else { 0 })
++                        && (!st.is_file() || st.len() > blksize_limit)
++                };
++                #[cfg(target_os = "wasi")]
++                let use_bounded = can_use_bounded_tail(
++                    &mut file,
++                    settings,
++                    if input.is_stdin() { offset } else { 0 },
++                );
+                 header_printer.print_input(input)?;
+                 let mut reader;
+-                if !settings.presume_input_pipe
+-                    && file.is_seekable(if input.is_stdin() { offset } else { 0 })
+-                    && (!st.is_file() || st.len() > blksize_limit)
+-                {
++                if use_bounded {
+                     bounded_tail(&mut file, settings)?;
+                     reader = BufReader::new(file);
+                 } else {

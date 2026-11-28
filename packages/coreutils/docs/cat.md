@@ -8,7 +8,7 @@ Concatenate files or standard input to standard output. The `coreutils` `Program
 - Standard flags including `-n`, `-b`, `-E`, `-T`, `-s`, `-v`, `-A`, `-e`, `-t`, `-u`, `--help`, and `--version`.
 - Preserves raw bytes including NUL and invalid UTF-8.
 - Reads `/dev/null`, `/dev/stdin`, and `/dev/fd/N` streams alongside regular files and `-`.
-- Reports closed stdin (when stdin is selected) and closed stdout (when nonempty output is written) with exit status 1. Named-file-only runs succeed when stdin is closed, and empty output succeeds when stdout is closed.
+- Reports closed stdin (when stdin is selected) and closed stdout (when nonempty output is written) with exit status 1. Named-file-only runs succeed when stdin is closed, empty output succeeds when stdout is closed, and nonempty writes to a broken stdout pipe (`EPIPE`) exit silently with status `141`.
 
 ## Source and verification
 
