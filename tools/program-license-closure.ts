@@ -702,8 +702,35 @@ function isolatedSubcrateCandidates(
   return candidates;
 }
 
+function addManifestDotSourceNames(
+  manifestPath: string,
+  repoRoot: string,
+  sourceDirectory: string,
+  names: Set<string>,
+): void {
+  const prefix = `${sourceDirectory}/.sources/`;
+  for (const ref of cargoManifestLocalSourceRefs(manifestPath, repoRoot, sourceDirectory)) {
+    const name = ref.sourceDir.slice(prefix.length);
+    if (name) names.add(name);
+  }
+}
+
+function trackedLocalDotSourceNames(
+  repoRoot: string,
+  sourceRoot: string,
+  trackedManifests: readonly string[],
+): Set<string> {
+  const sourceDirectory = relative(repoRoot, sourceRoot).split(sep).join("/");
+  const names = new Set<string>();
+  for (const manifestPath of trackedManifests) {
+    addManifestDotSourceNames(manifestPath, repoRoot, sourceDirectory, names);
+  }
+  return names;
+}
+
 function addExistingPreparedSources(
   sourceRoot: string,
+  excludedDotSources: ReadonlySet<string>,
   candidatesByManifest: Map<string, StandaloneCargoCandidate>,
 ): void {
   const sourcesDir = resolve(sourceRoot, ".sources");
@@ -712,7 +739,7 @@ function addExistingPreparedSources(
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || excludedDotSources.has(entry.name)) continue;
     const manifestPath = resolve(sourcesDir, entry.name, "Cargo.toml");
     if (!existsSync(manifestPath)) continue;
     const lockPath = resolve(sourcesDir, entry.name, "Cargo.lock");
@@ -757,15 +784,32 @@ function preparedSourcesCargoCandidates(
   sourceRoot: string,
   artifacts: readonly { readonly path: string }[] | undefined,
   hasTrackedCargoToml: boolean,
+  excludedDotSources: ReadonlySet<string>,
 ): StandaloneCargoCandidate[] {
   const candidatesByManifest = new Map<string, StandaloneCargoCandidate>();
-  addExistingPreparedSources(sourceRoot, candidatesByManifest);
+  addExistingPreparedSources(sourceRoot, excludedDotSources, candidatesByManifest);
   if (artifactWasmNames(artifacts).size > 0) {
     addRequiredPreparedSources(repoRoot, sourceRoot, hasTrackedCargoToml, candidatesByManifest);
   }
   return Array.from(candidatesByManifest.values()).sort((a, b) =>
     a.manifestPath.localeCompare(b.manifestPath),
   );
+}
+
+function allTrackedSubcrateManifests(sourceRoot: string): string[] {
+  const manifests: string[] = [];
+  for (const rel of ["Cargo.toml", "producer/Cargo.toml"]) {
+    const full = resolve(sourceRoot, rel);
+    if (existsSync(full)) manifests.push(full);
+  }
+  const cratesDir = resolve(sourceRoot, "crates");
+  if (!existsSync(cratesDir) || !lstatSync(cratesDir).isDirectory()) return manifests;
+  for (const entry of readdirSync(cratesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = resolve(cratesDir, entry.name, "Cargo.toml");
+    if (existsSync(full)) manifests.push(full);
+  }
+  return manifests;
 }
 
 function discoverStandaloneCargoCandidates(
@@ -797,15 +841,18 @@ function discoverStandaloneCargoCandidates(
     });
   }
   const isolated = isolatedSubcrateCandidates(sourceRoot, artifacts);
-  const hasTrackedCargoToml = Boolean(
-    inRootWorkspace ||
-    existsSync(topManifest) ||
-    existsSync(producerManifest) ||
-    isolated.length > 0,
-  );
+  const trackedManifests = allTrackedSubcrateManifests(sourceRoot);
+  const excludedDotSources = trackedLocalDotSourceNames(repoRoot, sourceRoot, trackedManifests);
+  const hasTrackedCargoToml = Boolean(inRootWorkspace || trackedManifests.length > 0);
   return candidates.concat(
     isolated,
-    preparedSourcesCargoCandidates(repoRoot, sourceRoot, artifacts, hasTrackedCargoToml),
+    preparedSourcesCargoCandidates(
+      repoRoot,
+      sourceRoot,
+      artifacts,
+      hasTrackedCargoToml,
+      excludedDotSources,
+    ),
   );
 }
 

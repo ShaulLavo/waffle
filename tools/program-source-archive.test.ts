@@ -1076,7 +1076,8 @@ describe("content-addressed corresponding source archive", () => {
       allowCopyleftFamilies: new Set(),
     });
     const cargoComponents = spdx.components.filter((c) => c.role === "cargo-dependency");
-    expect(cargoComponents.length).toBeGreaterThanOrEqual(45);
+    expect(cargoComponents.length).toBeGreaterThanOrEqual(30);
+    expect(cargoComponents.some((c) => c.name === "ripgrep")).toBe(true);
     expect(spdx.category).toBe("permissive");
 
     const outDir = resolve(scratch, "ripgrep-source-out");
