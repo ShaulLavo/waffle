@@ -41,6 +41,7 @@ import {
 } from "../tools/program-license-closure.ts";
 import {
   buildCorrespondingSourceArchive,
+  ensurePinnedUpstreamPayloads,
   formatSourceSums,
   type CorrespondingSourceReceipt,
   type UpstreamPayloadInput,
@@ -1213,7 +1214,7 @@ interface PackageCompliance {
   readonly correspondingSource: CorrespondingSourceReceipt;
 }
 
-function buildPackageCompliance(
+async function buildPackageCompliance(
   item: StagedPackage,
   root: string,
   sourceCommit: string,
@@ -1222,8 +1223,9 @@ function buildPackageCompliance(
   baseClosure: ReadonlySet<string>,
   allowCopyleft: ReadonlySet<string>,
   cargoMetadataCache: Map<string, unknown>,
+  signal: AbortSignal | undefined,
   upstreamPayloads?: Readonly<Record<string, readonly UpstreamPayloadInput[]>>,
-): PackageCompliance {
+): Promise<PackageCompliance> {
   const sourceDirectory = `packages/${item.entry.directory}`;
   const sourceTree = git(root, ["rev-parse", `HEAD:${sourceDirectory}`]);
   const artifacts = artifactRecords(item);
@@ -1239,7 +1241,15 @@ function buildPackageCompliance(
     allowCopyleftFamilies: allowCopyleft,
     cargoMetadataCache,
   });
-  const payloads = upstreamPayloads?.[item.entry.name] ?? upstreamPayloads?.[item.entry.directory];
+  const explicitPayloads =
+    upstreamPayloads?.[item.entry.name] ?? upstreamPayloads?.[item.entry.directory] ?? [];
+  const payloads = await ensurePinnedUpstreamPayloads(
+    root,
+    sourceCommit,
+    sourceDirectory,
+    explicitPayloads,
+    { signal },
+  );
   const correspondingSource = buildCorrespondingSourceArchive({
     repoRoot: root,
     packageName: item.entry.name,
@@ -1423,7 +1433,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
     const complianceByName = new Map<string, PackageCompliance>();
     const allAssetUrls = new Map(urls);
     for (const item of staged) {
-      const compliance = buildPackageCompliance(
+      const compliance = await buildPackageCompliance(
         item,
         root,
         source.commit,
@@ -1432,6 +1442,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
         baseClosure,
         allowCopyleft,
         cargoMetadataCache,
+        control.signal,
         options.upstreamPayloads,
       );
       complianceByName.set(item.entry.name, compliance);

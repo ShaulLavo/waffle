@@ -29,7 +29,16 @@ describe("artifact-level SPDX license closure", () => {
     const coreutilsDir = resolve(repository, "packages/coreutils");
     const packed = resolve(scratch, "coreutils-packed");
     mkdirSync(resolve(packed, "dist"), { recursive: true });
-    cpSync(resolve(coreutilsDir, "LICENSE"), resolve(packed, "LICENSE"));
+    for (const rel of [
+      "LICENSE",
+      "clear/LICENSE.ncurses",
+      "crates/du/LICENSE",
+      "crates/echo/LICENSE",
+      "provenance/LICENSE.uutils",
+    ]) {
+      mkdirSync(resolve(packed, rel, ".."), { recursive: true });
+      cpSync(resolve(coreutilsDir, rel), resolve(packed, rel));
+    }
     const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/ls.wasm"), wasm);
     writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# notices\nMIT\n");
@@ -58,6 +67,8 @@ describe("artifact-level SPDX license closure", () => {
     expect(closure.components.some((c) => c.role === "cargo-dependency")).toBe(true);
     expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
     expect(closure.selectedBranches).toContain("MIT");
+    expect(closure.selectedBranches).toContain("MIT-open-group");
+    expect(closure.licenseTexts.map((item) => item.path)).toContain("clear/LICENSE.ncurses");
     expect(closure.artifacts).toHaveLength(2);
     expect(closure.artifacts[0]?.effectiveSpdx).toBe(closure.effectiveSpdx);
 
@@ -216,7 +227,7 @@ describe("artifact-level SPDX license closure", () => {
     ).toThrow(/Standalone Cargo manifest.*missing its Cargo\.lock/);
   });
 
-  test("real git package resolves all 42 bundled/transitive npm dependencies and fails closed on missing manifests", () => {
+  test("real git package resolves full bundled and transitive npm closure and expands overlapping direct children", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-packed");
     mkdirSync(packed, { recursive: true });
@@ -234,13 +245,62 @@ describe("artifact-level SPDX license closure", () => {
       allowCopyleftFamilies: new Set(),
     });
     const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
-    expect(npmDeps.length).toBe(42);
+    expect(npmDeps.length).toBe(56);
     expect(npmDeps.some((c) => c.name === "pako" && c.effectiveSpdx === "MIT AND Zlib")).toBe(true);
     expect(
       npmDeps.some((c) => c.name === "sha.js" && c.effectiveSpdx === "BSD-3-Clause AND MIT"),
     ).toBe(true);
+    expect(npmDeps.some((c) => c.name === "simple-get")).toBe(true);
+    expect(npmDeps.some((c) => c.name === "readable-stream")).toBe(true);
     expect(closure.category).toBe("permissive");
     verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(), "git");
+
+    // Pre-seeded bundled entries must still expand overlapping direct dependencies.
+    const overlapRoot = resolve(scratch, "overlap-npm-pkg");
+    mkdirSync(resolve(overlapRoot, ".build"), { recursive: true });
+    mkdirSync(resolve(overlapRoot, "node_modules/pkg-a"), { recursive: true });
+    mkdirSync(resolve(overlapRoot, "node_modules/pkg-b"), { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "LICENSE"));
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "node_modules/pkg-a/LICENSE"));
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "node_modules/pkg-b/LICENSE"));
+    writeFileSync(
+      resolve(overlapRoot, "node_modules/pkg-a/package.json"),
+      JSON.stringify({
+        name: "pkg-a",
+        version: "1.0.0",
+        license: "MIT",
+        dependencies: { "pkg-b": "1.0.0" },
+      }),
+    );
+    writeFileSync(
+      resolve(overlapRoot, "node_modules/pkg-b/package.json"),
+      JSON.stringify({ name: "pkg-b", version: "1.0.0", license: "ISC" }),
+    );
+    writeFileSync(
+      resolve(overlapRoot, ".build/test-inputs.json"),
+      JSON.stringify(["node_modules/pkg-a/index.js"]),
+    );
+    const overlapClosure = collectPackageSpdxClosure({
+      repoRoot: overlapRoot,
+      packageName: "@waffle-os/overlap-npm",
+      packageDirectory: "overlap-npm",
+      sourceRoot: overlapRoot,
+      packedRoot: overlapRoot,
+      manifest: {
+        name: "@waffle-os/overlap-npm",
+        version: "0.0.0",
+        license: "MIT",
+        dependencies: { "pkg-a": "1.0.0" },
+      },
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const overlapDeps = overlapClosure.components
+      .filter((c) => c.role === "npm-dependency")
+      .map((c) => c.name);
+    expect(overlapDeps).toEqual(["pkg-a", "pkg-b"]);
+    expect(overlapClosure.selectedBranches).toEqual(["ISC", "MIT"]);
 
     // Missing npm dependency manifest must fail closed, never silently skip.
     const brokenDir = resolve(scratch, "broken-npm-pkg");

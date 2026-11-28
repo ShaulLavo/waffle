@@ -122,6 +122,7 @@ jobs:
             ~/.cargo/git
             target
             .build/wasi-libc
+            .build/upstream-cache
             .build/program-locales
             .build/coreutils
             .build/findutils
@@ -135,7 +136,10 @@ jobs:
           cargo fetch --locked
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun test tools/program-spdx.test.ts tools/program-license-closure.test.ts tools/program-source-archive.test.ts scripts/program-release.test.ts scripts/publish-programs-npm.test.ts
+      - name: Preflight JS program preparation before release-gate tests
+        run: bun run programs:prepare
+      - name: Verify release gate tests
+        run: bun test tools/program-spdx.test.ts tools/program-license-closure.test.ts tools/program-source-archive.test.ts scripts/program-release.test.ts scripts/publish-programs-npm.test.ts
       - name: Prepare every family in the closure with its own route
         env:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}

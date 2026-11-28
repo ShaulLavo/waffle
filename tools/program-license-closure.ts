@@ -235,15 +235,12 @@ function buildComponent(
 
 function assertExpectedLicenseFile(
   packedRoot: string,
-  sourceRoot: string,
   licensePath: unknown,
   licenseSha256: unknown,
   context: string,
 ): LicenseTextRecord | undefined {
   if (typeof licensePath !== "string" || !licensePath.length) return undefined;
-  const record = existsSync(resolve(packedRoot, licensePath))
-    ? readLocalFile(packedRoot, licensePath)
-    : readLocalFile(sourceRoot, licensePath);
+  const record = readLocalFile(packedRoot, licensePath);
   if (typeof licenseSha256 === "string" && licenseSha256.length > 0) {
     assert.equal(
       record.sha256,
@@ -273,7 +270,6 @@ function collectSourcesLockComponent(
   const version = upstreamVersion(upstream);
   const pinnedText = assertExpectedLicenseFile(
     options.packedRoot,
-    options.sourceRoot,
     upstream.licensePath,
     upstream.licenseSha256,
     `${options.packageName} sources.lock.json`,
@@ -362,36 +358,62 @@ function collectBuildRecipeComponent(
   );
 }
 
+function provenanceName(receipt: Record<string, unknown>, file: string): string {
+  if (typeof receipt.repository === "string") return `${receipt.repository} (${file})`;
+  if (isRecord(receipt.upstream) && typeof receipt.upstream.name === "string") {
+    return `${receipt.upstream.name} (${file})`;
+  }
+  return file;
+}
+
+function provenanceVersion(receipt: Record<string, unknown>): string {
+  if (typeof receipt.revision === "string") return receipt.revision;
+  if (isRecord(receipt.upstream) && typeof receipt.upstream.version === "string") {
+    return receipt.upstream.version;
+  }
+  return "pinned";
+}
+
 function collectProvenanceFiles(
   provenanceDir: string,
   options: CollectSpdxOptions,
   policy: LicensePolicy,
   rootRefs: readonly { readonly path: string; readonly sha256: string }[],
-): SpdxComponentRecord[] {
-  if (!existsSync(provenanceDir) || !lstatSync(provenanceDir).isDirectory()) return [];
+): { readonly components: SpdxComponentRecord[]; readonly extraTexts: LicenseTextRecord[] } {
+  if (!existsSync(provenanceDir) || !lstatSync(provenanceDir).isDirectory()) {
+    return { components: [], extraTexts: [] };
+  }
   const files = readdirSync(provenanceDir)
     .filter((name) => name.endsWith(".source.json"))
     .sort();
   const components: SpdxComponentRecord[] = [];
+  const extraTexts: LicenseTextRecord[] = [];
   for (const file of files) {
     const receipt = readJsonIfExists(resolve(provenanceDir, file));
     const spdx = receipt ? extractProvenanceSpdx(receipt) : undefined;
     if (!receipt || !spdx) continue;
-    const version = typeof receipt.revision === "string" ? receipt.revision : "pinned";
-    const name = typeof receipt.repository === "string" ? `${receipt.repository} (${file})` : file;
+    const licenseObj = isRecord(receipt.license) ? receipt.license : undefined;
+    const pinnedText = assertExpectedLicenseFile(
+      options.packedRoot,
+      licenseObj?.localPath,
+      licenseObj?.sha256,
+      `${options.packageName} provenance/${file}`,
+    );
+    if (pinnedText) extraTexts.push(pinnedText);
+    const refs = pinnedText ? [{ path: pinnedText.path, sha256: pinnedText.sha256 }] : rootRefs;
     components.push(
       buildComponent(
-        name,
-        version,
+        provenanceName(receipt, file),
+        provenanceVersion(receipt),
         "upstream",
         spdx,
         policy,
-        rootRefs,
+        refs,
         `${options.packageName} provenance/${file}`,
       ),
     );
   }
-  return components;
+  return { components, extraTexts };
 }
 
 function collectProvenanceComponents(
@@ -400,13 +422,12 @@ function collectProvenanceComponents(
   rootTexts: readonly LicenseTextRecord[],
 ): { readonly components: SpdxComponentRecord[]; readonly extraTexts: LicenseTextRecord[] } {
   const rootRefs = rootTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
-  const components = collectProvenanceFiles(
+  const { components, extraTexts } = collectProvenanceFiles(
     resolve(options.sourceRoot, "provenance"),
     options,
     policy,
     rootRefs,
   );
-  const extraTexts: LicenseTextRecord[] = [];
   const cpythonProvenance = readJsonIfExists(
     resolve(options.sourceRoot, "third-party/cpython/provenance.json"),
   );
@@ -730,7 +751,7 @@ function findNpmPackageDir(
   return undefined;
 }
 
-function extractNpmSpdx(manifest: Record<string, unknown>, context: string): string {
+export function extractNpmSpdx(manifest: Record<string, unknown>, context: string): string {
   if (typeof manifest.license === "string" && manifest.license.trim().length > 0) {
     return manifest.license.trim();
   }
@@ -803,11 +824,18 @@ export function resolveFamilyNpmPackages(
 ): ResolvedNpmPackage[] {
   const workspaceNames = workspacePackageNames(repoRoot);
   const resolved = new Map<string, ResolvedNpmPackage>();
+  const expanded = new Set<string>();
   const queue: { readonly fromDir: string; readonly name: string }[] = [];
 
   for (const dir of bundledNpmDirectories(sourceRoot)) {
     const record = readNpmPackageRecord(dir, packageName);
-    resolved.set(`${record.name}@${record.version}`, record);
+    const key = `${record.name}@${record.version}`;
+    resolved.set(key, record);
+    if (expanded.has(key)) continue;
+    expanded.add(key);
+    for (const child of directExternalDeps(record.manifest, workspaceNames)) {
+      queue.push({ fromDir: dir, name: child });
+    }
   }
   for (const name of directExternalDeps(manifest, workspaceNames)) {
     queue.push({ fromDir: sourceRoot, name });
@@ -820,8 +848,9 @@ export function resolveFamilyNpmPackages(
     );
     const record = readNpmPackageRecord(dir, packageName);
     const key = `${record.name}@${record.version}`;
-    if (resolved.has(key)) continue;
     resolved.set(key, record);
+    if (expanded.has(key)) continue;
+    expanded.add(key);
     for (const child of directExternalDeps(record.manifest, workspaceNames)) {
       queue.push({ fromDir: dir, name: child });
     }

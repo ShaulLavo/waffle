@@ -82,19 +82,26 @@ test("the program publish job retries from the qualified artifact without buildi
   );
 });
 
-test("program qualification fetches the full locked Cargo graph before offline notices", () => {
+test("program qualification fetches the full locked Cargo graph and prepares JS inputs before gate tests", () => {
   const build = steps(record(programReleaseJobs().release).steps);
   const fetch = build.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for offline notices",
   );
+  const preflight = build.findIndex(
+    (step) => step.name === "Preflight JS program preparation before release-gate tests",
+  );
+  const gateTests = build.findIndex((step) => step.name === "Verify release gate tests");
   const prepare = build.findIndex(
     (step) => step.name === "Prepare every family in the closure with its own route",
   );
   expect(fetch).toBeGreaterThanOrEqual(0);
-  expect(prepare).toBeGreaterThan(fetch);
+  expect(preflight).toBeGreaterThan(fetch);
+  expect(gateTests).toBeGreaterThan(preflight);
+  expect(prepare).toBeGreaterThan(gateTests);
   const fetchScript = String(build[fetch]?.run);
   expect(fetchScript).toContain("cargo fetch --locked");
   expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml");
+  expect(String(build[preflight]?.run)).toContain("bun run programs:prepare");
   const script = String(build[prepare]?.run);
   const prepareChecksums = script.indexOf(
     "node packages/coreutils/scripts/prepare-checksum-source.ts",
@@ -105,6 +112,16 @@ test("program qualification fetches the full locked Cargo graph before offline n
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
   expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchChecksums);
+
+  const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
+  const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
+  const ciFetch = coreSteps.find(
+    (step) => step.name === "Fetch locked Cargo sources for selected program checks",
+  );
+  expect(String(ciFetch?.run)).toContain("cargo fetch --locked");
+  expect(String(ciFetch?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
+  );
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {
