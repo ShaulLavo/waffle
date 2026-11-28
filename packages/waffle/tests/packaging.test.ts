@@ -69,7 +69,7 @@ test("framework browser controls prepare only their bootstrap in a clean output"
   }
 });
 
-test("WASI libc package-input check rejects a missing scanner patch", async () => {
+test("WASI libc package-input check rejects a missing patch", async () => {
   const root = await mkdtemp(
     join(
       process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
@@ -80,9 +80,15 @@ test("WASI libc package-input check rejects a missing scanner patch", async () =
   const builder = join(root, "scripts/build-wasi-libc.sh");
   try {
     await mkdir(join(root, "scripts"), { recursive: true });
+    await mkdir(join(root, "patches/wasi-libc"), { recursive: true });
     expect(() => assertWasiLibcBuildInputs(packageRoot)).not.toThrow();
     await copyFile(join(packageRoot, "scripts/build-wasi-libc.sh"), builder);
     expect(() => assertWasiLibcBuildInputs(root)).toThrow("preopen-scan.patch");
+    await copyFile(
+      join(packageRoot, "patches/wasi-libc/preopen-scan.patch"),
+      join(root, "patches/wasi-libc/preopen-scan.patch"),
+    );
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("command-cwd-startup.patch");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

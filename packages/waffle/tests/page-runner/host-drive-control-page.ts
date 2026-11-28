@@ -3,6 +3,7 @@ import {
   cleanupStorage,
   type HostPageRun,
 } from "@waffle-os/runtime/testing/page-runner/page";
+import { record } from "../../testing/page-runner/protocol.js";
 
 declare const HOST_CONTROL: string;
 type Request = { mode: string };
@@ -21,6 +22,11 @@ if (HOST_CONTROL.startsWith("query-deadline")) {
     window.__queryOpens = (window.__queryOpens ?? 0) + 1;
     return open(...args);
   };
+}
+let hookClockFloor = 0;
+if (HOST_CONTROL === "separate-hook" && window.__suiteConfiguration.role === "case") {
+  const now = performance.now.bind(performance);
+  performance.now = () => Math.max(now(), hookClockFloor);
 }
 const originalFetch = globalThis.fetch.bind(globalThis);
 let lostTaskAck = false;
@@ -60,9 +66,17 @@ const run: HostPageRun<Request> = {
       const until = performance.now() + 80;
       while (performance.now() < until) performance.now();
     }
-    // Longer than SEPARATE_HOOK_MARGIN_MS in host-drive-controls.ts: the body ends that
-    // margin before its deadline, so charging this hook to the body clock would fail the case.
-    if (request.mode === "separate-hook") await new Promise((resolve) => setTimeout(resolve, 800));
+    if (request.mode === "separate-hook" && body.status === "pass") {
+      const result = body.result;
+      if (
+        !record(result) ||
+        typeof result.bodyDeadline !== "number" ||
+        !Number.isFinite(result.bodyDeadline)
+      )
+        throw new Error("Missing body deadline");
+      // Settle past the body cutoff without spending the host's retirement budget.
+      hookClockFloor = result.bodyDeadline - performance.timeOrigin + 1;
+    }
     if (
       ["verdict-delivery", "teardown-report", "interruption", "deadline-teardown"].includes(
         request.mode,

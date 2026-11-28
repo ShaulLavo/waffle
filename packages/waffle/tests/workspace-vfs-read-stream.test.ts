@@ -611,12 +611,10 @@ for (const backing of ["subarray", "shared", "resizable", "subclass"] as const) 
           backing === "shared"
             ? new SharedArrayBuffer(3)
             : new ArrayBuffer(3, { maxByteLength: 6 });
-        const bytes =
-          backing === "subarray"
-            ? new Uint8Array(4).subarray(1)
-            : backing === "subclass"
-              ? new Borrowed(3)
-              : new Uint8Array(buffer);
+        let bytes: Uint8Array;
+        if (backing === "subarray") bytes = new Uint8Array(4).subarray(1);
+        else if (backing === "subclass") bytes = new Borrowed(3);
+        else bytes = new Uint8Array(buffer);
         return {
           kind: "ok",
           value: Object.defineProperty({ ...result.value }, "bytes", { value: bytes }),

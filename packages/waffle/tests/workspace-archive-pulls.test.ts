@@ -125,12 +125,10 @@ async function copyProbe(kind: "ordinary" | "buffer" | "subclass"): Promise<void
     }
   }
   const backing = new ArrayBuffer(1024 * 1024);
-  const transport: Uint8Array =
-    kind === "buffer"
-      ? Buffer.from(backing, 0, bytes.length)
-      : kind === "subclass"
-        ? new CustomBytes(backing, 0, bytes.length)
-        : new Uint8Array(backing, 0, bytes.length);
+  let transport: Uint8Array;
+  if (kind === "buffer") transport = Buffer.from(backing, 0, bytes.length);
+  else if (kind === "subclass") transport = new CustomBytes(backing, 0, bytes.length);
+  else transport = new Uint8Array(backing, 0, bytes.length);
   transport.set(bytes);
   const normalSet = Uint8Array.prototype.set;
   const normalSlice = transport.slice.bind(transport);

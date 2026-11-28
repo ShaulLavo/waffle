@@ -51,14 +51,15 @@ const cells: Cell[] = [
   fault("remove", "payload", 1, "new-complete", "fulfilled"),
   { id: "opfs-control", schedule: null, outcome: "new-complete", flush: "fulfilled" },
 ];
+function faultTarget(name: string): "snapshot" | "payload" | "identity" {
+  if (name.startsWith("snapshot-")) return "snapshot";
+  if (name.startsWith("p-")) return "payload";
+  return "identity";
+}
 function installFault(fixture: ReturnType<typeof identityOpfsFixture>, scheduler: FaultScheduler) {
   const thrown: Error[] = [];
   fixture.fault((operation, name) => {
-    const target = name.startsWith("snapshot-")
-      ? "snapshot"
-      : name.startsWith("p-")
-        ? "payload"
-        : "identity";
+    const target = faultTarget(name);
     try {
       scheduler.inject({ adapter: "opfs", operation, target, resource: name });
     } catch (error) {
