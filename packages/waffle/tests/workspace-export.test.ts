@@ -1514,7 +1514,7 @@ for (const limit of ["page", "window", "target-units"] as const) {
         const original = page.entries.find((entry) => entry.kind === "symlink");
         if (!original) return page;
         const path = limit === "window" ? `/${"p".repeat(4000)}` : "/link";
-        const target = "x".repeat(limit === "page" ? 10855 : limit === "window" ? 16415 : 32769);
+        const target = "x".repeat({ page: 10855, window: 16415, "target-units": 32769 }[limit]);
         const entry = { ...original, path, kind: "symlink" as const, target, size: target.length };
         return {
           kind: "entries",

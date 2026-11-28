@@ -1,7 +1,7 @@
 import * as production from "../../proc/pipes.js";
 import { isolatedPipes } from "./pipes-intrinsics.ts";
 
-/** Every named step boundary in proc/pipes.ts, in the order an operation reaches them. */
+/** Every named pipe step boundary, in the order an operation reaches them. */
 export const PIPE_PAUSE_POINTS = [
   "write.loaded",
   "write.record",
@@ -37,7 +37,7 @@ interface Pause {
   run: () => void;
 }
 
-/** One module instance of proc/pipes.ts, standing in for one Worker or the page. Pipe code
+/** One instance of the pipe module graph, standing in for one Worker or the page. Pipe code
  * keeps per-realm scratch, so a party that runs while another is paused must live in its own
  * realm, as it would in production. `pause` runs a callback when this realm reaches a named
  * point; the callback usually drives the other realm, which runs to completion before the

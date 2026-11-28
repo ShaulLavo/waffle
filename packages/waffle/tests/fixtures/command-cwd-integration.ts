@@ -1,0 +1,219 @@
+import { BrowserProcessBroker } from "../../browser/process-broker.js";
+import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
+import { DescriptorTable } from "../../core/descriptors.js";
+import { MemoryBackend } from "../../fs/backend.js";
+import { createFilesystemIdentity } from "../../fs/protocol.js";
+import { FilesystemService } from "../../fs/service.js";
+import { rewriteInterrupts } from "../../interrupt/rewriter.js";
+import { declareModuleMemory } from "../../memory/declarations.js";
+import { SharedMemoryLedger, declareSharedMemoryPlatform } from "../../memory/reservations.js";
+import { ProcessIdentityAllocator } from "../../proc/identity.js";
+import { ExecutableRegistry } from "../../proc/registry.js";
+import { ProcessTable } from "../../proc/table.js";
+import type { ExecRequest, ProcessExit } from "../../proc/types.js";
+import {
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  type WorkerProcessMessage,
+} from "../../proc/worker-client.js";
+import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
+import { execCallerGuest } from "./exec-guest.js";
+import { installExecNodeWorkers } from "./exec-node-host.js";
+import { processFilesystem } from "./process-filesystem.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+async function bounded<T>(promise: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("command-cwd integration deadline")), 15_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type CommandCwdMode = "spawn" | "exec" | "exec-stdout-only";
+
+interface CommandCwdRunOptions {
+  readonly mode: CommandCwdMode;
+  readonly guestBytes: Uint8Array;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly files: Readonly<Record<string, string>>;
+  readonly args?: readonly string[];
+}
+
+interface CommandCwdRunResult {
+  readonly result: ProcessExit;
+  readonly output: string;
+  readonly errors: readonly unknown[];
+}
+
+function compileAdmittedGuest(bytes: Uint8Array): WebAssembly.Module {
+  const rewritten = rewriteInterrupts(bytes);
+  const module = new WebAssembly.Module(rewritten);
+  declareModuleMemory(module, rewritten);
+  return module;
+}
+
+function createStdioDescriptors(): DescriptorTable {
+  const descriptors = new DescriptorTable();
+  const rights = (1n << 29n) - 1n;
+  for (const fd of [1, 2]) {
+    descriptors.openAt(
+      fd,
+      {
+        kind: "terminal",
+        read: () => 0,
+        write: () => 0,
+        readiness: () => ({ readable: true, writable: true, hangup: false }),
+      },
+      rights,
+      0n,
+    );
+  }
+  return descriptors;
+}
+
+function registerCommandPrograms(
+  registry: ExecutableRegistry,
+  options: CommandCwdRunOptions,
+): { readonly targetArgs: string[]; readonly targetEnv: Record<string, string> } {
+  const targetModule = compileAdmittedGuest(options.guestBytes);
+  const targetArgs = ["command-cwd"].concat(options.args ?? []);
+  const targetEnv: Record<string, string> = { ...options.env };
+  registry.register("target", { adapter: "preview1", module: targetModule });
+  if (options.mode === "spawn") return { targetArgs, targetEnv };
+
+  const fds =
+    options.mode === "exec-stdout-only"
+      ? [{ parent: 1, child: 1 }]
+      : [
+          { parent: 1, child: 1 },
+          { parent: 3, child: 3 },
+        ];
+  const execRequest: ExecRequest = {
+    executable: "target",
+    argv: targetArgs,
+    env: targetEnv,
+    cwd: options.cwd,
+    fds,
+  };
+  registry.register("caller", {
+    adapter: "preview1",
+    module: () => execCallerGuest(execRequest),
+  });
+  return { targetArgs, targetEnv };
+}
+
+/**
+ * Run a final-linked C or Rust command guest through real Waffle
+ * `BrowserProcessBroker`, `FilesystemService`, and real `preview1Executor`
+ * Workers via either `spawn` or `exec` (with or without `/` preopen).
+ */
+export async function runCommandCwdIntegration(
+  options: CommandCwdRunOptions,
+): Promise<CommandCwdRunResult> {
+  const restoreWorkers = installExecNodeWorkers();
+  const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const identities = new ProcessIdentityAllocator();
+  const table = new ProcessTable(identities);
+  const registry = new ExecutableRegistry();
+  const backend = new MemoryBackend();
+  for (const [path, contents] of Object.entries(options.files)) {
+    backend.fs.writeFile(path, encoder.encode(contents));
+  }
+  const filesystem = new FilesystemService(backend);
+  const ports: MessagePort[] = [];
+  const errors: unknown[] = [];
+  const notices: WorkerProcessMessage[] = [];
+  const chunks: string[] = [];
+
+  const { targetArgs, targetEnv } = registerCommandPrograms(registry, options);
+  const workerUrl = new URL("./exec-node-worker.ts", import.meta.url).href;
+  const broker = new BrowserProcessBroker({
+    reservations,
+    identities,
+    table,
+    registry,
+    onError: (error) => errors.push(error),
+    filesystem: processFilesystem(filesystem, reservations, ports),
+    launch: (context) =>
+      broker.launchWorker(context, {
+        workerUrl,
+        request: {
+          module: context.module,
+          args: context.request.argv,
+          env: context.request.env,
+        },
+      }),
+  });
+
+  const descriptors = createStdioDescriptors();
+  const rootFs = createFilesystemIdentity();
+  const rootTransport = createWorkerProcessTransport({ identity: identities.buffer, capacity: 16 });
+  rootTransport.data = { filesystem: rootFs };
+  const client = new WorkerProcessClient({
+    transport: rootTransport,
+    descriptors,
+    codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
+    postMessage: (message) => notices.push(message),
+    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(rootFs) } }),
+  });
+
+  try {
+    await broker.adoptRuntimeRoot(rootTransport, {
+      memory: [],
+      output: (_fd, data) => {
+        chunks.push(decoder.decode(data));
+      },
+    });
+    const supervisor = await broker.ready();
+    const initialFds = [
+      { parent: 1, child: 1 },
+      { parent: 2, child: 2 },
+    ];
+    const initialRequest =
+      options.mode === "spawn"
+        ? {
+            executable: "target",
+            argv: targetArgs,
+            env: targetEnv,
+            cwd: options.cwd,
+            job: -1,
+            fds: initialFds,
+          }
+        : {
+            executable: "caller",
+            argv: ["caller"],
+            env: {},
+            cwd: "/",
+            job: -1,
+            fds: initialFds,
+          };
+    const pid = client.spawn(rootTransport.pid, initialRequest);
+    while (notices.length > 0) await broker.runtimeMessage(notices.shift()!, rootTransport.pid);
+    await supervisor.start(pid);
+    const record = table.require(pid);
+    const result = await bounded(supervisor.waitForExit(rootTransport.pid, pid));
+    await bounded(record.stopping!.complete);
+    return { result, output: chunks.join(""), errors };
+  } finally {
+    try {
+      await broker.dispose();
+    } finally {
+      descriptors.dispose();
+      filesystem.dispose();
+      for (const port of ports) port.close();
+      reservations.dispose();
+      restoreWorkers();
+    }
+  }
+}

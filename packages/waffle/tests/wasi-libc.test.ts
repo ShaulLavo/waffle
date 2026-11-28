@@ -13,6 +13,7 @@ import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
 import { openVfsBackend, VFS_BACKEND_KINDS } from "./fixtures/vfs-backends.js";
+import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
 
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
 const all = (1n << 29n) - 1n;
@@ -305,3 +306,212 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
     });
   }
 });
+
+interface CommandCwdGuestSpec {
+  readonly label: string;
+  readonly file: string;
+}
+
+interface CommandCwdMatrixRow extends CommandCwdGuestSpec {
+  readonly pwdName: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly expectedPwd: string;
+}
+
+const commandCwdGuests: readonly CommandCwdGuestSpec[] = [
+  { label: "C", file: "command-cwd-c.wasm" },
+  { label: "C (optimized)", file: "command-cwd-c-opt.wasm" },
+  { label: "Rust", file: "command-cwd-rust.wasm" },
+  { label: "Rust (optimized)", file: "command-cwd-rust-opt.wasm" },
+];
+
+const commandCwdPwdVariants: readonly {
+  readonly pwdName: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly expectedPwd: string;
+}[] = [
+  { pwdName: "absent PWD", env: {}, expectedPwd: "<unset>" },
+  { pwdName: "forged PWD", env: { PWD: "/forged" }, expectedPwd: "/forged" },
+];
+
+const commandCwdMatrix: readonly CommandCwdMatrixRow[] = commandCwdGuests.flatMap((guestSpec) =>
+  commandCwdPwdVariants.map((variant) => ({ ...guestSpec, ...variant })),
+);
+
+const invalidCwdResponses: readonly {
+  readonly label: string;
+  readonly handler: (mem: WebAssembly.Memory, ptr: number, cap: number) => number;
+}[] = [
+  { label: "negative errno", handler: () => -71 },
+  {
+    label: "relative path",
+    handler: (mem, ptr, cap) => {
+      const payload = new TextEncoder().encode("relative");
+      if (cap >= payload.length) new Uint8Array(mem.buffer, ptr, payload.length).set(payload);
+      return payload.length;
+    },
+  },
+  {
+    label: "invalid UTF-8",
+    handler: (mem, ptr, cap) => {
+      const payload = Uint8Array.of(0x2f, 0xff, 0xfe);
+      if (cap >= payload.length) new Uint8Array(mem.buffer, ptr, payload.length).set(payload);
+      return payload.length;
+    },
+  },
+];
+
+async function loadLibcFixtureBytes(file: string): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await Bun.file(join(fixtures!, file)).arrayBuffer());
+}
+
+function runBadCwdStartupCase(
+  module: WebAssembly.Module,
+  handler: (mem: WebAssembly.Memory, ptr: number, cap: number) => number,
+): { exit: number; stdout: string } {
+  const stdout: string[] = [];
+  let instanceMemory: WebAssembly.Memory | undefined;
+  const wasi = new Wasi({
+    args: ["command-cwd"],
+    env: {},
+    fs: new MemFS(),
+    preopens: { "/": "/" },
+    namespaces: {
+      runtime_proc: {
+        cwd: (ptr: number, cap: number) => handler(instanceMemory!, ptr >>> 0, cap >>> 0),
+      },
+    },
+    stdout(chunk) {
+      stdout.push(decoder.decode(chunk));
+    },
+    stderr() {},
+    sleep() {},
+  });
+  try {
+    const instance = new WebAssembly.Instance(module, wasi.imports(module));
+    instanceMemory = instance.exports.memory as WebAssembly.Memory;
+    return { exit: wasi.start(instance), stdout: stdout.join("") };
+  } finally {
+    wasi.descriptors.dispose();
+  }
+}
+
+async function assertSpawnCwdCase(row: CommandCwdMatrixRow): Promise<void> {
+  const run = await runCommandCwdIntegration({
+    mode: "spawn",
+    guestBytes: await loadLibcFixtureBytes(row.file),
+    cwd: "/work/深",
+    env: row.env,
+    files: {
+      "/rel.txt": "root-decoy",
+      "/forged/rel.txt": "forged-decoy",
+      "/work/深/rel.txt": "deep-spawn",
+    },
+  });
+  expect(run.errors).toEqual([]);
+  expect(run.result).toMatchObject({ kind: "exited", code: 0 });
+  expect(run.output).toBe(
+    `ctor_cwd=/work/深\nctor_rel=deep-spawn\nmain_cwd=/work/深\nmain_rel=deep-spawn\npwd=${row.expectedPwd}\n`,
+  );
+}
+
+async function assertExecCwdCase(row: CommandCwdMatrixRow): Promise<void> {
+  const run = await runCommandCwdIntegration({
+    mode: "exec",
+    guestBytes: await loadLibcFixtureBytes(row.file),
+    cwd: "/next",
+    env: row.env,
+    files: {
+      "/rel.txt": "root-decoy",
+      "/forged/rel.txt": "forged-decoy",
+      "/next/rel.txt": "after-exec",
+    },
+  });
+  expect(run.errors).toEqual([]);
+  expect(run.result).toMatchObject({ kind: "exited", code: 0 });
+  expect(run.output).toBe(
+    `ctor_cwd=/next\nctor_rel=after-exec\nmain_cwd=/next\nmain_rel=after-exec\npwd=${row.expectedPwd}\n`,
+  );
+}
+
+async function assertStdoutOnlyExecCwdCase(row: CommandCwdMatrixRow): Promise<void> {
+  const run = await runCommandCwdIntegration({
+    mode: "exec-stdout-only",
+    guestBytes: await loadLibcFixtureBytes(row.file),
+    cwd: "/next",
+    env: row.env,
+    args: ["--stdout-only"],
+    files: {
+      "/fixture": "fixture",
+      "/next/rel.txt": "must-stay-unreachable",
+    },
+  });
+  expect(run.errors).toEqual([]);
+  expect(run.result).toMatchObject({ kind: "exited", code: 0 });
+  expect(run.output).toBe(
+    `ctor_cwd=/next\nmain_cwd=/next\npwd=${row.expectedPwd}\nctor_fs_denied=1\nmain_fs_denied=1\n`,
+  );
+}
+
+async function assertInvalidCwdExitsBeforeConstructors(entry: CommandCwdGuestSpec): Promise<void> {
+  const module = new WebAssembly.Module(await loadLibcFixtureBytes(entry.file));
+  for (const bad of invalidCwdResponses) {
+    const result = runBadCwdStartupCase(module, bad.handler);
+    expect(result.exit, `${entry.label}: ${bad.label}`).toBe(71);
+    expect(result.stdout, `${entry.label}: ${bad.label}`).toBe("");
+  }
+}
+
+describe.skipIf(!fixtures)(
+  "shared wasi-libc Preview 1 command-cwd startup (bun run test:libc)",
+  () => {
+    for (const row of commandCwdMatrix) {
+      test(
+        `${row.label} spawn initializes libc cwd before constructors with ${row.pwdName}`,
+        () => assertSpawnCwdCase(row),
+        20_000,
+      );
+
+      test(
+        `${row.label} exec initializes libc cwd before constructors with ${row.pwdName}`,
+        () => assertExecCwdCase(row),
+        20_000,
+      );
+
+      test(
+        `${row.label} stdout-only exec reads kernel cwd without filesystem capability (${row.pwdName})`,
+        () => assertStdoutOnlyExecCwdCase(row),
+        20_000,
+      );
+    }
+
+    for (const entry of commandCwdGuests) {
+      test(`${entry.label} startup exits EX_OSERR before constructors on invalid runtime_proc.cwd`, () =>
+        assertInvalidCwdExitsBeforeConstructors(entry));
+    }
+
+    test("patched reactor does not import runtime_proc.cwd", async () => {
+      const module = new WebAssembly.Module(await loadLibcFixtureBytes("reactor-cwd.wasm"));
+      const imports = WebAssembly.Module.imports(module);
+      expect(imports.some((item) => item.module === "runtime_proc")).toBe(false);
+      const wasi = new Wasi({
+        args: [],
+        env: {},
+        fs: new MemFS(),
+        preopens: {},
+        stdout() {},
+        stderr() {},
+        sleep() {},
+      });
+      try {
+        const instance = new WebAssembly.Instance(module, wasi.imports(module));
+        const initialize = instance.exports._initialize as () => void;
+        const ping = instance.exports.reactor_ping as () => number;
+        initialize();
+        expect(ping()).toBe(42);
+      } finally {
+        wasi.descriptors.dispose();
+      }
+    });
+  },
+);
