@@ -700,7 +700,7 @@
     "pack:check": "bun tooling/tarball-smoke.ts",
     "check:gpu-stream": "bun tooling/gpu-stream.ts --check",
     "size:gpu": "bun tooling/gpu-size.ts",
-    "build:gpu-fixture": "bun scripts/build-gpu-fixture.ts"
+    "build:gpu-fixture": "bun tooling/build-gpu-fixture.ts"
   },
   "dependencies": {},
   "devDependencies": {

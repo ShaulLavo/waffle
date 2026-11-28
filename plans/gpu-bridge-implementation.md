@@ -52,7 +52,7 @@ All production code is TypeScript under `packages/waffle/`.
 | `tooling/gpu-stream.ts`              | Generator and freshness check.                                                                             |
 | `tooling/gpu-size.ts`                | Display, guest and service bundle gates.                                                                   |
 | `tooling/gpu-measure.ts`             | Portable measurement runner for G0.3 and G4.                                                               |
-| `scripts/build-gpu-fixture.ts`       | Pinned wasi-sdk C fixture build and verification.                                                          |
+| `tooling/build-gpu-fixture.ts`       | Pinned wasi-sdk C fixture build and verification.                                                          |
 | `tests/gpu-*`, `tests/fixtures/gpu/` | Unit tests, browser runner, C programs, generated fixture header and golden vectors.                       |
 
 `await runtime.display()` dynamically imports the owner, without starting a service Worker or

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { verifiedGpuFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuFixture } from "../tooling/build-gpu-fixture.js";
 import { gpuStream } from "../browser/gpu/generated/tables.js";
 import { encodeGpuCompletion } from "../tooling/gpu-stream-layout.js";
 import { FixtureProtocolHost, type ReplyFault } from "./gpu-fixture-host.js";
