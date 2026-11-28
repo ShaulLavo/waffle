@@ -1292,7 +1292,11 @@ for (const end of ["extended", "decreased", "cancelled", "operation"] as const) 
   );
 }
 
-for (const limit of ["run", "document", "heartbeat"] as const) {
+for (const [limit, remainingBudget] of [
+  ["run", 300],
+  ["document", 2000],
+  ["heartbeat", 5000],
+] as const) {
   test(
     `timeout extension never changes the ${limit} clock`,
     withHostFixture(async (root) => {
@@ -1300,9 +1304,7 @@ for (const limit of ["run", "document", "heartbeat"] as const) {
       let bounded = false;
       const a = adapter(async (host) => {
         host.setTimeout(100_000);
-        expect(host.remainingMs()).toBeLessThanOrEqual(
-          limit === "run" ? 300 : limit === "heartbeat" ? 5000 : 2000,
-        );
+        expect(host.remainingMs()).toBeLessThanOrEqual(remainingBudget);
         const now = spyOn(performance, "now").mockReturnValue(performance.now() + 2100);
         try {
           expect(() => host.setTimeout(200_000)).toThrow();
