@@ -172,20 +172,19 @@ test("desktop driver refuses missing positive controls before measuring any arm"
     {
       reset: async () => {},
       screenshot: async () => "unused",
-      call: async (_module, method) =>
-        method === "runDesktopWorkload"
-          ? { fairness: boundedObservation() }
-          : method === "retireDesktopArm"
-            ? {
-                service: {
-                  connections: 0,
-                  devicesLive: 0,
-                  heapBytes: 0,
-                  frameTexturesLive: 0,
-                  presentCanvasesLive: 0,
-                },
-              }
-            : undefined,
+      call: async (_module, method) => {
+        if (method === "runDesktopWorkload") return { fairness: boundedObservation() };
+        if (method !== "retireDesktopArm") return undefined;
+        return {
+          service: {
+            connections: 0,
+            devicesLive: 0,
+            heapBytes: 0,
+            frameTexturesLive: 0,
+            presentCanvasesLive: 0,
+          },
+        };
+      },
     },
     1,
   );

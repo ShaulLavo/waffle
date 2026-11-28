@@ -1047,7 +1047,8 @@ class Endpoint implements Stream {
     if (denied) return errno(denied);
     if (!byteCapacity(chunks)) return 0;
     const result = this.run(() => this.readInput(chunks));
-    return result.kind === "ok" ? result.value : result.code === "CLOSED" ? 0 : errno(result.code);
+    if (result.kind === "ok") return result.value;
+    return result.code === "CLOSED" ? 0 : errno(result.code);
   }
   private readInput(chunks: readonly Uint8Array[]): TerminalResult<number> {
     const a = this.attachment;
@@ -1375,7 +1376,8 @@ class ControlReceipt implements TerminalControlReceipt {
     )
       return "stale";
     const state = this.words[handle.row + 1];
-    return state === BOUND ? "bound" : state === PENDING ? "pending" : "removed";
+    if (state === BOUND) return "bound";
+    return state === PENDING ? "pending" : "removed";
   }
   lease(handle: TerminalLease): boolean | "unknown" {
     if (!this.words) return "unknown";

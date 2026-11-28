@@ -65,6 +65,11 @@ const bindings = [
   ["localhost", "127.0.0.1", "IPv4", "127.0.0.1", "IPv4"],
 ] as const;
 
+function listenerAddress(bind: string): string {
+  if (bind === "localhost") return "127.0.0.1";
+  return bind === "0:0:0:0:0:0:0:1" ? "::1" : bind;
+}
+
 for (const shared of [false, true]) {
   test.each(bindings)(
     `endpoint metadata shared=${shared} bind=%s connect=%s`,
@@ -75,8 +80,7 @@ for (const shared of [false, true]) {
         const client = shared ? f.add().host : server;
         const listener = server.listen(bind, 0);
         const port = server.localPort(listener);
-        const address =
-          bind === "localhost" ? "127.0.0.1" : bind === "0:0:0:0:0:0:0:1" ? "::1" : bind;
+        const address = listenerAddress(bind);
         expect(JSON.parse(String(server.localAddr(listener)))).toEqual({ address, family, port });
         const conn = client.connect(target, port);
         expect(conn).toBeGreaterThan(0);

@@ -28,13 +28,17 @@ export async function pixels(page: Page, slot = 0, waitForRenderingUpdate = true
     };
   }, Array.from(png));
 }
+function triangleColour(colour: string): number[] {
+  if (colour === "green") return [0, 255, 0, 255];
+  return colour === "blue" ? [0, 0, 255, 255] : [255, 0, 0, 255];
+}
+
 export function assertTrianglePixels(
   value: { center: number[]; corner: number[] },
   colour = "red",
   background = [0, 0, 0, 255],
 ) {
-  const expected =
-    colour === "green" ? [0, 255, 0, 255] : colour === "blue" ? [0, 0, 255, 255] : [255, 0, 0, 255];
+  const expected = triangleColour(colour);
   const close = (actual: number[], wanted: number[]) =>
     actual.length === 4 && actual.every((byte, at) => Math.abs(byte - wanted[at]!) <= 8);
   if (!close(value.center, expected) || !close(value.corner, background))

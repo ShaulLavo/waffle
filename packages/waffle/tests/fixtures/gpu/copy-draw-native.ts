@@ -284,6 +284,12 @@ function drawRecords(control: string, immediate: boolean) {
     encoded("command_encoder.pop_debug_group"),
   ]);
 }
+function drawColor(control: string, visible: boolean): number[] {
+  if (!visible) return [0, 0, 255, 255];
+  if (["no-blend", "zero-immediates"].includes(control)) return [0, 0, 0, 255];
+  return control === "changed-blend" ? [0, 255, 0, 255] : [255, 0, 0, 255];
+}
+
 function drawExpected(control: string): number[] {
   const result = new Uint8Array(1024);
   for (let pixel = 0; pixel < 16; pixel++) {
@@ -300,13 +306,7 @@ function drawExpected(control: string): number[] {
           x < (control === "changed-scissor" ? 2 : 3) &&
           y >= 1 &&
           y < 3));
-    const color = !visible
-      ? [0, 0, 255, 255]
-      : ["no-blend", "zero-immediates"].includes(control)
-        ? [0, 0, 0, 255]
-        : control === "changed-blend"
-          ? [0, 255, 0, 255]
-          : [255, 0, 0, 255];
+    const color = drawColor(control, visible);
     result.set(color, y * 256 + x * 4);
   }
   return Array.from(result);
@@ -552,6 +552,28 @@ async function frameCopy(connection: GpuConnection, device: object, ring: Record
     surfaces.dispose(1);
   }
 }
+function invalidRenderCommand(control: string, limit: number): Uint8Array {
+  if (control.startsWith("immediate-invalid-")) {
+    let offset = 0;
+    if (control.endsWith("offset")) offset = 1;
+    else if (control.endsWith("range")) offset = limit;
+    return encoded("render_pass_encoder.set_immediates", {
+      offset,
+      data: control.endsWith("length") ? [1, 2, 3] : [1, 2, 3, 4],
+    });
+  }
+  if (control === "webidl-viewport")
+    return encoded("render_pass_encoder.set_viewport", {
+      x: NaN,
+      y: 0,
+      width: 2,
+      height: 2,
+      min_depth: 0,
+      max_depth: 1,
+    });
+  return encoded("render_pass_encoder.set_scissor_rect", { x: 3, y: 0, width: 2, height: 2 });
+}
+
 async function invalidCalls(
   connection: GpuConnection,
   device: object,
@@ -582,21 +604,7 @@ async function invalidCalls(
       "maxImmediateSize",
     );
     const limit = typeof rawLimit === "number" ? rawLimit : 0;
-    const command = control.startsWith("immediate-invalid-")
-      ? encoded("render_pass_encoder.set_immediates", {
-          offset: control.endsWith("offset") ? 1 : control.endsWith("range") ? limit : 0,
-          data: control.endsWith("length") ? [1, 2, 3] : [1, 2, 3, 4],
-        })
-      : control === "webidl-viewport"
-        ? encoded("render_pass_encoder.set_viewport", {
-            x: NaN,
-            y: 0,
-            width: 2,
-            height: 2,
-            min_depth: 0,
-            max_depth: 1,
-          })
-        : encoded("render_pass_encoder.set_scissor_rect", { x: 3, y: 0, width: 2, height: 2 });
+    const command = invalidRenderCommand(control, limit);
     submit(connection, [
       encoded("command_encoder.begin_render_pass", { result: h(21), descriptor }),
       command,

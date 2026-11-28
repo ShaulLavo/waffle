@@ -158,7 +158,10 @@ class DirectorySource implements CandidateSource {
   private list(path: string, handle: number, entries: SourceEntry[]): void {
     try {
       const listing = this.context.fs.readdir(handle);
-      listing.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+      listing.sort((left, right) => {
+        if (left.name < right.name) return -1;
+        return left.name > right.name ? 1 : 0;
+      });
       this.stack.push({ path, handle, entries: listing, at: 0 });
     } catch (error) {
       this.context.fs.release(handle);

@@ -209,7 +209,8 @@ class ListenerStream extends SocketStream {
     const handle = this.io(
       () => {
         const result = this.host.accept(this.handle);
-        return result === AGAIN ? -EAGAIN : result === BADF ? -8 : result;
+        if (result === AGAIN) return -EAGAIN;
+        return result === BADF ? -8 : result;
       },
       !(this.fdflags & 4),
     );

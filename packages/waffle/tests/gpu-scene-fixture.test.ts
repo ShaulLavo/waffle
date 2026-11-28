@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { verifiedGpuSceneFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuSceneFixture } from "../tooling/build-gpu-fixture.js";
 import {
   decodeCall,
   WireReader,
