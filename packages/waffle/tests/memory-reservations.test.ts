@@ -29,7 +29,7 @@ import {
   retireRequestMemory,
 } from "../fs/request-memory.js";
 import { startFailure } from "../proc/start-failure.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };

@@ -1,20 +1,14 @@
-import { FilesystemError } from "../core/filesystem.js";
+import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import type { FilesystemClient } from "./client.js";
-import { isRevoked } from "./section.js";
-import { atomicsLoad, atomicsWaitAsync } from "../proc/intrinsics.js";
+import { isRevoked } from "../core/filesystem-section.js";
+import { atomicsLoad } from "../proc/intrinsics/core.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 
 export interface WatchOptions {
   readonly recursive?: boolean;
   readonly signal?: AbortSignal;
 }
-export interface WatchEvent {
-  readonly type: "change" | "rename";
-  readonly id: bigint;
-  readonly name: string | null;
-}
-export type WatchBatch =
-  | { readonly kind: "events"; readonly events: readonly WatchEvent[] }
-  | { readonly kind: "overflow" | "closed"; readonly events: readonly [] };
+export type { WatchBatch, WatchEvent } from "../core/filesystem.js";
 
 /** Readiness is advisory. read() owns delivery; next() waits without polling or holding an RPC. */
 export class FilesystemWatch {

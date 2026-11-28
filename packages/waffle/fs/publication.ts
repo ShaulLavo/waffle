@@ -6,19 +6,21 @@ import type { CheckpointPublication } from "./storage.js";
 import { parseFileIdentity, type FileIdentity } from "./file-identity.js";
 import {
   arrayAppend,
+  typedArrayLength,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  reflectApply,
+} from "../proc/intrinsics/core.js";
+import {
   bigintToString,
   Uint8ArrayConstructor,
   DataViewConstructor,
   dataViewGetUint32,
   dataViewSetUint32,
-  typedArrayLength,
-  typedArrayBuffer,
-  typedArrayByteOffset,
   typedArrayByteLength,
   typedArraySubarray,
-  reflectApply,
   typedArraySet,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import type { FilesystemSection } from "./protocol.js";
 import {
   FilesystemError,

@@ -1,5 +1,5 @@
 import { allocateSharedControl } from "../memory/control.ts";
-import { ProcessError, ProcessErrno } from "./errors.js";
+import { ProcessError, ProcessErrno } from "../core/control/errors.js";
 import { atomicsWait, Int32ArrayConstructor } from "./intrinsics.ts";
 
 let controlDepth = 0;

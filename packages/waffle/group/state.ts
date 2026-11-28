@@ -5,7 +5,7 @@ import type {
   Headroom,
   ReservationSizing,
 } from "../memory/reservations.js";
-import { ProcessErrno, ProcessError } from "../proc/errors.js";
+import { ProcessErrno, ProcessError } from "../core/control/errors.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,

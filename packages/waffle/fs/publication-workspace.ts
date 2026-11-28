@@ -1,4 +1,4 @@
-import { Int32ArrayConstructor } from "../proc/intrinsics.js";
+import { Int32ArrayConstructor } from "../proc/intrinsics/core.js";
 import { cooperativeResolveOptions } from "../core/filesystem.js";
 import { FilesystemClient, type FilesystemCompletion } from "./client.js";
 import { localPublication } from "./publication-internal.js";
