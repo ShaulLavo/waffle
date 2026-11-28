@@ -1,0 +1,61 @@
+diff --git a/misc/terminfo.src b/misc/terminfo.src
+--- a/misc/terminfo.src
++++ b/misc/terminfo.src
+@@ -8531,7 +8531,7 @@
+ #
+ # The developers set "Tc" in their terminal description to hint that it
+ # supports direct-colors, but the feature did not work with this version -TD
+-ghostty|Ghostty terminal emulator,
++ghostty|xterm-ghostty|Ghostty terminal emulator,
+ 	am, bce, km, mc5i, mir, msgr, npc, xenl, AX, XT,
+ 	cols#80, lines#24, pairs#0x7fff,
+ 	acsc=++\,\,--..00``aaffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxy
+diff --git a/progs/clear.c b/progs/clear.c
+--- a/progs/clear.c
++++ b/progs/clear.c
+@@ -63,6 +63,24 @@
+     ExitProgram(EXIT_FAILURE);
+ }
+ 
++static void
++check_stdout(void)
++{
++    int failed = ferror(stdout);
++    int err = failed ? errno : 0;
++    if (fflush(stdout) == EOF) {
++	if (!failed || err == 0)
++	    err = errno;
++	failed = 1;
++    }
++    if (failed) {
++	(void) fprintf(stderr, "%s: write failed: %s\n",
++		       _nc_progname,
++		       err ? strerror(err) : "I/O error");
++	ExitProgram(EXIT_FAILURE);
++    }
++}
++
+ int
+ main(
+ 	int argc GCC_UNUSED,
+@@ -86,6 +104,7 @@
+ 	    break;
+ 	case 'V':
+ 	    puts(curses_version());
++	    check_stdout();
+ 	    ExitProgram(EXIT_SUCCESS);
+ 	case 'x':		/* do not try to clear scrollback */
+ 	    opt_x = TRUE;
+@@ -102,7 +121,9 @@
+ 
+     setupterm(term, fd, (int *) 0);
+ 
+-    ExitProgram((clear_cmd(opt_x) == ERR)
+-		? EXIT_FAILURE
+-		: EXIT_SUCCESS);
++    if (clear_cmd(opt_x) == ERR)
++	ExitProgram(EXIT_FAILURE);
++
++    check_stdout();
++    ExitProgram(EXIT_SUCCESS);
+ }

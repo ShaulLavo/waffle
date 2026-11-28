@@ -9,10 +9,7 @@ const artifacts = process.env.COREUTILS_ARTIFACTS;
 if (artifacts) {
   stageCoreutilsArtifacts(workspaceRoot, resolve(workspaceRoot, artifacts), releaseDirectory);
 } else {
-  buildFamilyPrograms(
-    ["-p", "waffle-cut", "-p", "waffle-tr", "-p", "waffle-clear", "--bins"],
-    ["cut", "tr", "clear"],
-  );
+  buildFamilyPrograms(["-p", "waffle-cut", "-p", "waffle-tr", "--bins"], ["cut", "tr"]);
   buildWc();
   buildFamilyPrograms(
     ["-p", "waffle-coreutils", "--bins", "--features", "cooperative-wasi"],

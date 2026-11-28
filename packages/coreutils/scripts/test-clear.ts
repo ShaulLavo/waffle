@@ -4,93 +4,107 @@ import { closeSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import { verifyNativeClearOracle } from "./build-clear.ts";
 
 const guest = resolve(import.meta.dirname, "../dist/clear.wasm");
-verifyWasiGuest(guest);
-function invoke(args: readonly string[], term?: string, host = false) {
-  const command = host ? "/usr/bin/clear" : "wasmtime";
-  const parameters = host
-    ? Array.from(args)
-    : ["run"].concat(term === undefined ? [] : ["--env", `TERM=${term}`], [guest], args);
-  const result = spawnSync(command, parameters, {
+const releaseGuest = resolve(
+  import.meta.dirname,
+  "../../../.build/coreutils/wasm32-wasip1/release/clear.wasm",
+);
+verifyWasiGuest(releaseGuest);
+const oracle = verifyNativeClearOracle();
+
+function runWasi(args: readonly string[], term?: string) {
+  const parameters = ["run"].concat(
+    term === undefined ? [] : ["--env", `TERM=${term}`],
+    [guest],
+    args,
+  );
+  const result = spawnSync("wasmtime", parameters, {
     env: { PATH: process.env.PATH },
-    timeout: 10000,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
   });
   if (result.error) throw result.error;
   assert.equal(result.signal, null);
   return result;
 }
 
-for (const term of ["xterm", "xterm-256color", "xterm-ghostty"]) {
-  for (const args of [[], ["-x"], ["--"], ["-T", term], ["-x", "-T", term]]) {
-    test(`clear WASI bytes: TERM=${term} ${args.join(" ")}`, () => {
-      const actual = invoke(args, term);
-      const expected = "\x1b[H\x1b[2J" + (args.includes("-x") ? "" : "\x1b[3J");
-      assert.equal(actual.status, 0, actual.stderr.toString());
-      assert.deepEqual(actual.stdout, Buffer.from(expected));
-      assert.equal(actual.stderr.length, 0);
-    });
-  }
+function runOracle(args: readonly string[], term?: string) {
+  const env: NodeJS.ProcessEnv = { TERMINFO: oracle.terminfo };
+  if (term !== undefined) env.TERM = term;
+  const result = spawnSync(oracle.clear, Array.from(args), {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.signal, null);
+  return result;
 }
 
-test("clear explicit profile works without TERM and last -T wins", () => {
-  for (const args of [
-    ["-T", "xterm"],
-    ["-T", "dumb", "-T", "xterm"],
-  ])
-    assert.equal(invoke(args).stdout.toString(), "\x1b[H\x1b[2J\x1b[3J");
+test("clear matches pinned native ncurses 6.6 across fallbacks, flags, and invalid terminals", () => {
+  const cases: Array<[string[], string | undefined]> = [
+    [[], "xterm"],
+    [["-x"], "xterm"],
+    [["-xx"], "xterm"],
+    [["--"], "xterm"],
+    [[], "xterm-256color"],
+    [["-x"], "xterm-256color"],
+    [[], "ghostty"],
+    [["-x"], "ghostty"],
+    [[], "vt100"],
+    [[], "ansi"],
+    [[], "screen"],
+    [[], "tmux-256color"],
+    [["-x"], "tmux-256color"],
+    [[], "dumb"],
+    [["-T", "xterm"], undefined],
+    [["-Txterm"], undefined],
+    [["-xT", "xterm"], undefined],
+    [["-T", "dumb", "-T", "xterm"], undefined],
+    [["-V"], undefined],
+    [[], undefined],
+    [[], ""],
+    [[], "waffle-no-such-terminal"],
+    [["-T"], "xterm"],
+    [["-bad"], "xterm"],
+    [["--", "file"], "xterm"],
+  ];
+  for (const [args, term] of cases) {
+    const actual = runWasi(args, term);
+    const expected = runOracle(args, term);
+    assert.equal(actual.status, expected.status, `${term} ${args.join(" ")}`);
+    assert.deepEqual(actual.stdout, expected.stdout, `${term} ${args.join(" ")}`);
+    assert.equal(
+      actual.stderr.length > 0,
+      expected.stderr.length > 0,
+      `stderr presence for ${term} ${args.join(" ")}`,
+    );
+  }
 });
 
-for (const term of [undefined, "", "dumb", "vt100", "unknown", "xterm-custom"]) {
-  test(`clear rejects unsupported TERM=${String(term)} without output`, () => {
-    const actual = invoke([], term);
-    assert.equal(actual.status, 1);
-    assert.equal(actual.stdout.length, 0);
-    assert.match(actual.stderr.toString(), /TERM is not set|unsupported terminal/);
-  });
-}
-for (const args of [
-  ["-x", "-bad"],
-  ["file"],
-  ["-T"],
-  ["--", "file"],
-  ["-V"],
-  ["-xx"],
-  ["-Txterm"],
-  ["--help"],
-]) {
-  test(`clear rejects ${args.join(" ")} before terminal output`, () => {
-    const actual = invoke(args, "xterm");
-    assert.equal(actual.status, 1);
-    assert.equal(actual.stdout.length, 0);
-    assert.match(actual.stderr.toString(), /usage|requires/);
-  });
-}
-
-test("clear supported bytes and status match controlled host ncurses", () => {
-  for (const term of ["xterm", "xterm-256color"]) {
-    for (const args of [[], ["-x"]]) compareHost(term, args);
+test("clear xterm-ghostty alias matches upstream ghostty", () => {
+  for (const args of [[], ["-x"]]) {
+    const actual = runWasi(args, "xterm-ghostty");
+    const expected = runOracle(args, "ghostty");
+    assert.equal(actual.status, 0);
+    assert.deepEqual(actual.stdout, expected.stdout);
+    assert.equal(actual.stderr.length, 0);
   }
 });
-function compareHost(term: string, args: string[]) {
-  // -T controls ncurses independently of the host login environment or its TERM.
-  const expected = invoke(["-T", term].concat(args), undefined, true);
-  const actual = invoke(args, term);
-  assert.equal(actual.status, expected.status, expected.stderr.toString());
-  assert.deepEqual(actual.stdout, expected.stdout);
-}
 
-test("clear reports a WASI stdout write failure", () => {
+test("clear reports a WASI stdout write failure on /dev/full", () => {
   const sink = openSync("/dev/full", "w");
   try {
     const result = spawnSync("wasmtime", ["run", "--env", "TERM=xterm", guest], {
       stdio: ["ignore", sink, "pipe"],
       env: { PATH: process.env.PATH },
-      timeout: 10000,
+      timeout: 10_000,
     });
     if (result.error) throw result.error;
     assert.equal(result.status, 1);
-    assert.match(result.stderr.toString(), /clear: write failed:/);
+    assert.match(result.stderr.toString(), /clear(?:\.wasm)?: write failed:/);
   } finally {
     closeSync(sink);
   }
