@@ -1,9 +1,28 @@
 import { expect, test } from "bun:test";
-import { createRuntime } from "../../waffle/runtime.ts";
+import { FilesystemClient } from "../../waffle/fs/client.ts";
+import { createRuntime, type Runtime } from "../../waffle/runtime.ts";
 import { ExecutableRegistry } from "../../waffle/proc/registry.ts";
 import { ProcessSupervisor } from "../../waffle/proc/supervisor.ts";
 import { checkedSignal } from "../../waffle/proc/types.ts";
 import { processRows } from "../src/index.ts";
+
+async function setExecutableMode(runtime: Runtime, path: string, mode = 0o755): Promise<void> {
+  await runtime.filesystem.resolvePath("/");
+  const client = new FilesystemClient(runtime.filesystem.fork());
+  try {
+    const root = (await client.asyncCall("preopen", ["/"])) as number;
+    const rel = path.replace(/^\/+/, "");
+    const resolved = (await client.asyncCall("resolve", [root, rel, false])) as
+      | { node?: number }
+      | number;
+    if (typeof resolved === "number" || resolved.node === undefined)
+      throw new Error(`Failed to resolve ${path} for chmod`);
+    const errno = (await client.asyncCall("setMode", [resolved.node, mode])) as number;
+    if (errno !== 0) throw new Error(`setMode(${path}, ${mode.toString(8)}) failed: ${errno}`);
+  } finally {
+    client.dispose();
+  }
+}
 
 // These controls distinguish incomplete Wasm definitions from the supported command contract.
 test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host commands", async () => {
@@ -22,6 +41,7 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
     });
     await runtime.filesystem.mkdirp("/usr/bin");
     await runtime.filesystem.writeFile("/usr/bin/ps", "procps registration control\n");
+    await setExecutableMode(runtime, "/usr/bin/ps");
     expect(() =>
       Reflect.apply(runtime.registerProgram, runtime, [
         "/usr/bin/ps",
