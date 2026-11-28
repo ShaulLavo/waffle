@@ -20,6 +20,7 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi");
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
 });
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {
@@ -111,9 +112,7 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
   try {
     const vfsPath = resolve(root, "vfs-guest.wasm");
     writeFileSync(vfsPath, guestFixture());
-    verifyLinkedInventoryArtifacts([
-      { routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsPath },
-    ]);
+    verifyLinkedInventoryArtifacts([{ routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsPath }]);
 
     // A stock artifact that imports runtime_proc.cwd must be rejected on the VFS stock route.
     const encoder = new TextEncoder();

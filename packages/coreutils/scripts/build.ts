@@ -14,9 +14,6 @@ if (artifacts) {
     ["cut", "tr", "clear"],
   );
   buildWc();
-  buildFamilyPrograms(
-    ["-p", "waffle-coreutils", "--bins", "--features", "cooperative-wasi"],
-    coreutilsPackageNames,
-  );
+  buildFamilyPrograms(["-p", "waffle-coreutils", "--bins"], coreutilsPackageNames);
 }
 stageFamilyPrograms(coreutilsNames);

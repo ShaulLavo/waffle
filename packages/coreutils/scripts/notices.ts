@@ -5,7 +5,9 @@ import { dirname, resolve } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { generateRustNotices } from "../../../tools/program-notices.ts";
 import { prepareChecksumSource } from "./prepare-checksum-source.ts";
+import { prepareUtilitiesSource } from "./prepare-utilities-source.ts";
 import fileOperations from "../provenance/file-operations.source.json" with { type: "json" };
+import utilitiesSource from "../provenance/utilities.source.json" with { type: "json" };
 import envSource from "../provenance/env.source.json" with { type: "json" };
 import envProvenance from "../vendor/uutils-env/provenance.json" with { type: "json" };
 
@@ -91,10 +93,14 @@ for (const [path, digest] of Object.entries(envProvenance.files)) {
     `Patched env source digest: ${path}`,
   );
 }
+assert.equal(utilitiesSource.repository, fileOperations.repository);
+assert.equal(utilitiesSource.revision, fileOperations.revision);
+assert.equal(utilitiesSource.license.sha256, fileOperations.license.sha256);
 output += `## uutils env source\n\n${envSource.repository} at ${envSource.revision}. Local WASI changes are recorded in vendor/uutils-env/wasi.patch.\n\n`;
 await include(`uutils coreutils ${fileOperations.revision}`, upstreamRoot);
-// The isolated checksum workspace resolves its patched dependency from the owned source.
+// The isolated workspaces resolve their patched dependencies from owned sealed sources.
 prepareChecksumSource();
+prepareUtilitiesSource();
 generateRustNotices({
   root,
   packages: [
@@ -106,12 +112,15 @@ generateRustNotices({
     "waffle-echo",
     "waffle-date",
   ],
-  features: "cooperative-wasi",
   prefix: output,
   isolated: [
     {
       manifest: resolve(root, "crates/checksums/Cargo.toml"),
       packages: ["waffle-coreutils-checksums"],
+    },
+    {
+      manifest: resolve(root, "crates/utilities/Cargo.toml"),
+      packages: ["waffle-coreutils-utilities"],
     },
   ],
 });

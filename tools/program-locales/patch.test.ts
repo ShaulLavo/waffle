@@ -24,22 +24,16 @@ test("grouped coreutils invocations become explicit single-program Cargo calls",
     { program: "tr", args: ["-p", "waffle-tr", "--bin", "tr"] },
     { program: "clear", args: ["-p", "waffle-clear", "--bin", "clear"] },
   ]);
-  assert.deepEqual(
-    singleProgramBuilds(
-      ["-p", "waffle-coreutils", "--bins", "--features", "cooperative-wasi"],
-      ["ls", "head"],
-    ),
-    [
-      {
-        program: "ls",
-        args: ["--features", "cooperative-wasi", "-p", "waffle-coreutils", "--bin", "ls"],
-      },
-      {
-        program: "head",
-        args: ["--features", "cooperative-wasi", "-p", "waffle-coreutils", "--bin", "head"],
-      },
-    ],
-  );
+  assert.deepEqual(singleProgramBuilds(["-p", "waffle-coreutils", "--bins"], ["ls", "sort"]), [
+    {
+      program: "ls",
+      args: ["-p", "waffle-coreutils", "--bin", "ls"],
+    },
+    {
+      program: "sort",
+      args: ["-p", "waffle-coreutils", "--bin", "sort"],
+    },
+  ]);
   assert.throws(() => singleProgramBuilds(["--all"], ["echo"]));
   assert.throws(() => singleProgramBuilds([], ["multicall"]));
 });

@@ -100,9 +100,17 @@ test("program qualification fetches the full locked Cargo graph before offline n
   const fetchChecksums = script.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  const prepareUtilities = script.indexOf(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  const fetchUtilities = script.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
-  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchChecksums);
+  expect(prepareUtilities).toBeGreaterThan(fetchChecksums);
+  expect(fetchUtilities).toBeGreaterThan(prepareUtilities);
+  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchUtilities);
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {

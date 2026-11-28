@@ -265,7 +265,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote:
-      "Cut over to waffle-command-cwd.o, remove getenv(\"PWD\")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.",
+      'Cut over to waffle-command-cwd.o, remove getenv("PWD")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.',
   },
   {
     id: "diffutils-gnu-c",
@@ -310,10 +310,29 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
 
   // Maintained Rust Preview 1 command producers (subsequent cutover PRs dependent on this foundation)
   {
+    id: "coreutils-utilities-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["cat", "head", "mkdir", "seq", "tail"],
+    buildRoute: "packages/coreutils/scripts/build-utilities.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/crates/utilities/src/stdio.rs",
+      "packages/coreutils/crates/utilities/src/bin/cat.rs",
+      "packages/coreutils/crates/utilities/src/bin/head.rs",
+      "packages/coreutils/crates/utilities/src/bin/mkdir.rs",
+      "packages/coreutils/crates/utilities/src/bin/seq.rs",
+      "packages/coreutils/crates/utilities/src/bin/tail.rs",
+      "packages/coreutils/crates/utilities/patches/wasi-utilities.patch",
+    ],
+    note: "Upstream uutils 0.13.0 cat, head, mkdir, seq and tail link waffle-command-cwd.o with no local cwd startup hook.",
+  },
+  {
     id: "coreutils-file-ops-rust",
     packageName: "coreutils",
     producer: "rust-command",
-    commands: ["cp", "head", "mv", "nl", "rm", "touch"],
+    commands: ["cp", "mv", "nl", "rm", "touch"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
     status: "pending-cutover",
     legacyAdapter: "legacy-pwd-adapter",
@@ -325,7 +344,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote:
-      "Cut over to waffle-command-cwd.o and delete packages/coreutils/src/bin/file_operations/mod.rs. Upstream port worker owns head replacement and will adopt the shared final-link profile.",
+      "Cut over to waffle-command-cwd.o and delete packages/coreutils/src/bin/file_operations/mod.rs.",
   },
   {
     id: "coreutils-ls-rust",
@@ -395,24 +414,6 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote: "Cut over coreutils workspace build to waffle-command-cwd.o.",
-  },
-  {
-    id: "coreutils-cooperative-rust",
-    packageName: "coreutils",
-    producer: "rust-command",
-    commands: ["cat", "mkdir", "seq", "tail"],
-    buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter-cooperative",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/lib.rs",
-        pattern: /cwd:\s*std::env::var\("PWD"\)/,
-        description: "Bespoke cooperative guest_main still reads PWD",
-      },
-    ],
-    cutoverNote:
-      "Upstream port worker owns replacing bespoke cat/mkdir/seq/tail with upstream MIT/BSD WASI builds adopting waffle-command-cwd.o.",
   },
   {
     id: "coreutils-checksums-crate-rust",
@@ -560,7 +561,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
         description: "find.rs still reads PWD and calls set_current_dir",
       },
     ],
-    cutoverNote: "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
+    cutoverNote:
+      "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
   },
   {
     id: "findutils-xargs-rust",
@@ -627,7 +629,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       {
         file: "packages/tar/patches/wasi.patch",
         pattern: /std::env::set_current_dir\(path\)/,
-        description: "tar patch still installs a per-program runtime_proc.cwd + set_current_dir hook",
+        description:
+          "tar patch still installs a per-program runtime_proc.cwd + set_current_dir hook",
       },
     ],
     cutoverNote:
@@ -715,7 +718,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: [],
     buildRoute: "packages/program-support/Cargo.toml",
     status: "non-wasi-runtime",
-    reason: "Shared Rust library crate linked into cooperative WASI guests, not a standalone command binary.",
+    reason:
+      "Shared Rust library crate linked into cooperative WASI guests, not a standalone command binary.",
   },
   {
     id: "process-consumer-crate",
@@ -724,7 +728,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: [],
     buildRoute: "packages/process-consumer/Cargo.toml",
     status: "non-wasi-runtime",
-    reason: "Shared Rust process-ABI library crate linked into WASI guests, not a standalone command binary.",
+    reason:
+      "Shared Rust process-ABI library crate linked into WASI guests, not a standalone command binary.",
   },
   {
     id: "external-third-party-engines",
@@ -738,25 +743,27 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
   },
 ];
 
-const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly { readonly pattern: RegExp; readonly label: string }[] =
-  [
-    {
-      pattern: /import_module\("runtime_proc"\)\s*,\s*import_name\("cwd"\)/,
-      label: "per-program C runtime_proc.cwd import",
-    },
-    {
-      pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
-      label: "per-program Rust runtime_proc import",
-    },
-    {
-      pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
-      label: "per-program C PWD chdir adapter",
-    },
-    {
-      pattern: /set_current_dir\s*\([^)]*PWD/,
-      label: "per-program Rust PWD set_current_dir adapter",
-    },
-  ];
+const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
+  readonly pattern: RegExp;
+  readonly label: string;
+}[] = [
+  {
+    pattern: /import_module\("runtime_proc"\)\s*,\s*import_name\("cwd"\)/,
+    label: "per-program C runtime_proc.cwd import",
+  },
+  {
+    pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
+    label: "per-program Rust runtime_proc import",
+  },
+  {
+    pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
+    label: "per-program C PWD chdir adapter",
+  },
+  {
+    pattern: /set_current_dir\s*\([^)]*PWD/,
+    label: "per-program Rust PWD set_current_dir adapter",
+  },
+];
 
 function verifySharedCrtRoute(root: string, route: SharedCrtRoute): void {
   assert.ok(route.sourceFiles.length > 0, `${route.id}: shared-crt route must list sourceFiles`);

@@ -25,6 +25,8 @@ import { rgCases } from "../packages/ripgrep/tests/helpers/rg-fixtures.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const PIPE_READ_RIGHTS = (1n << 1n) | (1n << 21n) | (1n << 27n);
+const FILE_READ_RIGHTS = PIPE_READ_RIGHTS | (1n << 2n) | (1n << 5n);
+const DIR_READ_RIGHTS = (1n << 14n) | (1n << 21n);
 const WRITE_RIGHTS = (1n << 6n) | (1n << 21n) | (1n << 27n);
 const PATH = "/usr/bin:/bin";
 
@@ -75,6 +77,8 @@ export interface FamilyAcceptanceSession {
   filledPipe(input: string | Uint8Array): number;
   pipe(): ReturnType<WorkerPipeHost["createPipe"]>;
   outputFile(path: string): Promise<number>;
+  inputFile(path: string, offset?: number): Promise<number>;
+  directoryFile(path: string): Promise<number>;
   outputBytes(): { stdout: number; stderr: number };
   resetOutput(): void;
   waitForOutput(text: string): Promise<void>;
@@ -292,9 +296,26 @@ class Session implements FamilyAcceptanceSession {
   }
 
   async outputFile(path: string) {
+    return this.openPathDescriptor(path, "file", WRITE_RIGHTS, 0);
+  }
+
+  async inputFile(path: string, offset = 0) {
+    return this.openPathDescriptor(path, "file", FILE_READ_RIGHTS, offset);
+  }
+
+  async directoryFile(path: string) {
+    return this.openPathDescriptor(path, "directory", DIR_READ_RIGHTS, 0);
+  }
+
+  private async openPathDescriptor(
+    path: string,
+    kind: "file" | "directory",
+    rights: bigint,
+    offset: number,
+  ) {
     const files = required(this.files, "file descriptor client");
     const slash = path.lastIndexOf("/");
-    assert(slash >= 0 && slash < path.length - 1, "Expected a file path");
+    assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path");
     const directory: number = await files.asyncCall("preopen", [path.slice(0, slash) || "/"]);
     files.retain(directory);
     try {
@@ -304,12 +325,11 @@ class Session implements FamilyAcceptanceSession {
       ]);
       files.retain(handle);
       try {
-        return this.descriptors.open(
-          { kind: "file", handle, offset: 0, append: false },
-          WRITE_RIGHTS,
-          0n,
-          () => files.release(handle),
-        );
+        const resource =
+          kind === "file"
+            ? ({ kind: "file", handle, offset, append: false } as const)
+            : ({ kind: "directory", handle } as const);
+        return this.descriptors.open(resource, rights, 0n, () => files.release(handle));
       } catch (error) {
         files.release(handle);
         throw error;

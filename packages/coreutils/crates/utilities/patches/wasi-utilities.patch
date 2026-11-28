@@ -1,0 +1,394 @@
+diff --git a/src/uu/cat/src/cat.rs b/src/uu/cat/src/cat.rs
+index 768cb16..4371f32 100644
+--- a/src/uu/cat/src/cat.rs
++++ b/src/uu/cat/src/cat.rs
+@@ -369,7 +369,40 @@ fn cat_handle<R: FdReadable>(
+     }
+ }
+ 
++#[cfg(target_os = "wasi")]
++fn check_wasi_stdin() -> CatResult<()> {
++    unsafe extern "C" {
++        fn waffle_stdin_init_errno() -> u16;
++    }
++    let errno = unsafe { waffle_stdin_init_errno() };
++    if errno != 0 {
++        return Err(io::Error::from_raw_os_error(i32::from(errno)).into());
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "wasi")]
++fn cat_wasi_path(
++    path: &OsString,
++    options: &OutputOptions,
++    state: &mut OutputState,
++) -> CatResult<()> {
++    let file = File::open(path)?;
++    if file.metadata().is_ok_and(|md| md.is_dir()) {
++        return Err(CatError::IsDirectory);
++    }
++    let mut handle = InputHandle {
++        reader: file,
++        is_interactive: false,
++    };
++    cat_handle(&mut handle, options, state)
++}
++
+ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -> CatResult<()> {
++    #[cfg(target_os = "wasi")]
++    if path != "-" {
++        return cat_wasi_path(path, options, state);
++    }
+     match get_input_type(path)? {
+         InputType::StdIn => {
+             // A closed stdin is reopened as /dev/null before `uumain` runs, so
+@@ -378,6 +411,8 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
+             if uucore::signals::stdin_was_closed() {
+                 return Err(io::Error::from(rustix::io::Errno::BADF).into());
+             }
++            #[cfg(target_os = "wasi")]
++            check_wasi_stdin()?;
+             let stdin = io::stdin();
+             let is_interactive = stdin.is_terminal();
+             if !is_safe_overwrite(&stdin, &io::stdout()) {
+diff --git a/src/uu/head/src/head.rs b/src/uu/head/src/head.rs
+index 8164d28..ea38ca5 100644
+--- a/src/uu/head/src/head.rs
++++ b/src/uu/head/src/head.rs
+@@ -331,19 +331,24 @@ fn find_nth_line_from_end<R>(input: &mut R, n: u64, separator: u8) -> io::Result
+ where
+     R: Read + Seek,
+ {
++    let start_pos = input.stream_position()?;
+     let file_size = input.seek(SeekFrom::End(0))?;
++    if file_size <= start_pos {
++        input.seek(SeekFrom::Start(start_pos))?;
++        return Ok(0);
++    }
+ 
+     let mut buffer = [0u8; BUF_SIZE];
+ 
+     let mut lines = 0u64;
+     let mut check_last_byte_first_loop = true;
+-    let mut bytes_remaining_to_search = file_size;
++    let mut bytes_remaining_to_search = file_size - start_pos;
+ 
+     loop {
+         // the casts here are ok, `buffer.len()` should never be above a few k
+         let bytes_to_read_this_loop =
+             bytes_remaining_to_search.min(buffer.len().try_into().unwrap());
+-        let read_start_offset = bytes_remaining_to_search - bytes_to_read_this_loop;
++        let read_start_offset = start_pos + bytes_remaining_to_search - bytes_to_read_this_loop;
+         let buffer = &mut buffer[..bytes_to_read_this_loop.try_into().unwrap()];
+         bytes_remaining_to_search -= bytes_to_read_this_loop;
+ 
+@@ -359,8 +364,8 @@ where
+             check_last_byte_first_loop = false;
+             if buffer.last().is_some_and(|&b| b != separator) {
+                 if n == 0 {
+-                    input.rewind()?;
+-                    return Ok(file_size);
++                    input.seek(SeekFrom::Start(start_pos))?;
++                    return Ok(file_size - start_pos);
+                 }
+                 assert_eq!(lines, 0);
+                 lines = 1;
+@@ -370,14 +375,14 @@ where
+         for separator_offset in memrchr_iter(separator, &buffer[..]) {
+             lines += 1;
+             if lines > n {
+-                input.rewind()?;
+-                return Ok(read_start_offset
++                input.seek(SeekFrom::Start(start_pos))?;
++                return Ok((read_start_offset - start_pos)
+                     + TryInto::<u64>::try_into(separator_offset).unwrap()
+                     + 1);
+             }
+         }
+-        if read_start_offset == 0 {
+-            input.rewind()?;
++        if read_start_offset == start_pos {
++            input.seek(SeekFrom::Start(start_pos))?;
+             return Ok(0);
+         }
+     }
+@@ -412,11 +417,13 @@ fn head_backwards_without_seek_file(input: &mut File, options: &HeadOptions) ->
+ fn head_backwards_on_seekable_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
+     match options.mode {
+         Mode::AllButLastBytes(n) => {
++            let start_pos = input.stream_position()?;
+             let size = input.metadata()?.len();
+-            if n >= size {
++            let remaining = size.saturating_sub(start_pos);
++            if n >= remaining {
+                 Ok(0)
+             } else {
+-                print_n_bytes(input, size - n)
++                print_n_bytes(input, remaining - n)
+             }
+         }
+         Mode::AllButLastLines(n) => {
+@@ -439,6 +446,28 @@ fn head_file(input: &mut File, options: &HeadOptions) -> io::Result<u64> {
+     }
+ }
+ 
++#[cfg(target_os = "wasi")]
++fn head_wasi_stdin(stdin: &io::Stdin, options: &HeadOptions) -> io::Result<()> {
++    use std::mem::ManuallyDrop;
++    use std::os::fd::{AsRawFd, FromRawFd};
++
++    unsafe extern "C" {
++        fn waffle_stdin_init_errno() -> u16;
++    }
++    let errno = unsafe { waffle_stdin_init_errno() };
++    if errno != 0 {
++        return Err(io::Error::from_raw_os_error(i32::from(errno)));
++    }
++    let mut stdin_file = ManuallyDrop::new(unsafe { File::from_raw_fd(stdin.as_raw_fd()) });
++    let Ok(current_pos) = stdin_file.stream_position() else {
++        let _bytes_read = head_file(&mut stdin_file, options)?;
++        return Ok(());
++    };
++    let bytes_read = head_file(&mut stdin_file, options)?;
++    stdin_file.seek(SeekFrom::Start(current_pos + bytes_read))?;
++    Ok(())
++}
++
+ #[allow(clippy::cognitive_complexity)]
+ fn uu_head(options: &HeadOptions) -> UResult<()> {
+     let mut stdout = io::stdout().lock();
+@@ -471,7 +500,10 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
+                 }
+             }
+ 
+-            #[cfg(not(unix))]
++            #[cfg(target_os = "wasi")]
++            let stdin_result = head_wasi_stdin(&stdin, options);
++
++            #[cfg(not(any(unix, target_os = "wasi")))]
+             {
+                 let mut stdin = stdin.lock();
+ 
+@@ -485,6 +517,11 @@ fn uu_head(options: &HeadOptions) -> UResult<()> {
+                 }?;
+             }
+ 
++            #[cfg(target_os = "wasi")]
++            {
++                stdin_result
++            }
++            #[cfg(not(target_os = "wasi"))]
+             Ok(())
+         } else {
+             // When 0 bytes or 0 lines are requested, there is nothing to
+diff --git a/src/uu/mkdir/src/mkdir.rs b/src/uu/mkdir/src/mkdir.rs
+index 09989d0..42860ec 100644
+--- a/src/uu/mkdir/src/mkdir.rs
++++ b/src/uu/mkdir/src/mkdir.rs
+@@ -95,6 +95,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     let matches = uucore::clap_localization::handle_clap_result(uu_app(), args)?;
+ 
+     let mode = get_mode(&matches, diag_args.as_deref())?;
++    #[cfg(target_os = "wasi")]
++    validate_wasi_mode(mode)?;
+     let dirs = matches
+         .get_many::<OsString>(options::DIRS)
+         .unwrap_or_default();
+@@ -259,6 +261,100 @@ fn create_dir_with_mode(path: &Path, mode: u32, shaped_umask: u32) -> std::io::R
+     })
+ }
+ 
++#[cfg(target_os = "wasi")]
++fn set_wasi_dir_mode(path: &Path, mode: u32) -> std::io::Result<()> {
++    use std::ffi::{CStr, CString, c_char, c_int};
++    use std::os::wasi::ffi::OsStrExt;
++    use std::ptr;
++
++    #[link(wasm_import_module = "runtime_fs")]
++    unsafe extern "C" {
++        fn path_filestat_set_mode(
++            dirfd: u32,
++            path_ptr: *const u8,
++            path_len: usize,
++            lookupflags: u32,
++            mode: u32,
++        ) -> i32;
++    }
++
++    unsafe extern "C" {
++        fn __wasilibc_find_relpath(
++            path: *const c_char,
++            abs_prefix: *mut *const c_char,
++            relative_path: *mut *mut c_char,
++            relative_path_len: usize,
++        ) -> c_int;
++    }
++
++    let c_path = CString::new(path.as_os_str().as_bytes())
++        .map_err(|_| std::io::Error::from_raw_os_error(28))?;
++    let mut buffer = vec![0u8; path.as_os_str().as_bytes().len().max(256) + 64];
++    let (dirfd, rel_bytes) = loop {
++        let mut abs_prefix: *const c_char = ptr::null();
++        let mut rel_ptr = buffer.as_mut_ptr().cast::<c_char>();
++        let fd = unsafe {
++            __wasilibc_find_relpath(
++                c_path.as_ptr(),
++                &mut abs_prefix,
++                &mut rel_ptr,
++                buffer.len(),
++            )
++        };
++        if fd >= 0 {
++            let bytes = unsafe { CStr::from_ptr(rel_ptr) }.to_bytes().to_vec();
++            break (fd as u32, bytes);
++        }
++        let err = std::io::Error::last_os_error();
++        if err.raw_os_error() != Some(68) {
++            return Err(err);
++        }
++        buffer.resize(buffer.len().saturating_mul(2), 0);
++    };
++    let errno = unsafe {
++        path_filestat_set_mode(dirfd, rel_bytes.as_ptr(), rel_bytes.len(), 0, mode)
++    };
++    if errno != 0 {
++        return Err(std::io::Error::from_raw_os_error(errno));
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "wasi")]
++fn validate_wasi_mode(mode: Option<u32>) -> UResult<()> {
++    const WAFFLE_DIR_MODE_SUPPORTED: u32 = 0o1777;
++    let Some(mode) = mode else {
++        return Ok(());
++    };
++    if (mode & !WAFFLE_DIR_MODE_SUPPORTED) != 0 {
++        let err: std::io::Result<()> = Err(std::io::Error::from_raw_os_error(58));
++        err.map_err_context(|| format!("cannot set permissions with mode '{mode:o}'"))?;
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "wasi")]
++fn apply_wasi_dir_mode(path: &Path, is_parent: bool, mode: Option<u32>) -> UResult<()> {
++    if is_parent {
++        return Ok(());
++    }
++    let Some(mode) = mode else {
++        return Ok(());
++    };
++    let Err(err) = set_wasi_dir_mode(path, mode) else {
++        return Ok(());
++    };
++    let _ = std::fs::remove_dir(path);
++    let result: std::io::Result<()> = Err(err);
++    result.map_err_context(|| {
++        format!(
++            "cannot set permissions of {}",
++            locale_aware_c_single_escape(path)
++        )
++    })?;
++    Ok(())
++}
++
+ #[cfg(not(unix))]
+ fn create_dir_with_mode(path: &Path, _mode: u32, _shaped_umask: u32) -> std::io::Result<()> {
+     std::fs::create_dir(path)
+@@ -305,6 +401,8 @@ fn create_single_dir(path: &Path, is_parent: bool, config: &Config) -> UResult<(
+ 
+     match create_dir_with_mode(path, mkdir_mode, shaped_umask) {
+         Ok(()) => {
++            #[cfg(target_os = "wasi")]
++            apply_wasi_dir_mode(path, is_parent, config.mode)?;
+             if config.verbose {
+                 writeln!(
+                     stdout(),
+diff --git a/src/uu/tail/src/paths.rs b/src/uu/tail/src/paths.rs
+index 8959560..45ae37d 100644
+--- a/src/uu/tail/src/paths.rs
++++ b/src/uu/tail/src/paths.rs
+@@ -248,7 +248,16 @@ pub fn stdin_is_bad_fd() -> bool {
+ }
+ 
+ #[inline]
+-#[cfg(not(all(unix, not(target_os = "fuchsia"))))]
++#[cfg(target_os = "wasi")]
++pub fn stdin_is_bad_fd() -> bool {
++    unsafe extern "C" {
++        fn waffle_stdin_init_errno() -> u16;
++    }
++    unsafe { waffle_stdin_init_errno() != 0 }
++}
++
++#[inline]
++#[cfg(not(any(all(unix, not(target_os = "fuchsia")), target_os = "wasi")))]
+ pub fn stdin_is_bad_fd() -> bool {
+     false
+ }
+diff --git a/src/uu/tail/src/tail.rs b/src/uu/tail/src/tail.rs
+index ad794bf..7798131 100644
+--- a/src/uu/tail/src/tail.rs
++++ b/src/uu/tail/src/tail.rs
+@@ -81,7 +81,7 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
+             InputKind::Stdin => {
+                 tail_stdin(settings, &mut printer, input, &mut observer)?;
+             }
+-            InputKind::File(path) if cfg!(unix) && path == &PathBuf::from(text::DEV_STDIN) => {
++            InputKind::File(path) if cfg!(any(unix, target_os = "wasi")) && path == &PathBuf::from(text::DEV_STDIN) => {
+                 tail_stdin(settings, &mut printer, input, &mut observer)?;
+             }
+             InputKind::File(path) => {
+@@ -110,6 +110,29 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
+     Ok(())
+ }
+ 
++#[cfg(target_os = "wasi")]
++fn open_wasi_file(
++    path: &Path,
++    header_printer: &mut HeaderPrinter,
++    input: &Input,
++) -> UResult<Option<io::Result<File>>> {
++    let file = match File::open(path) {
++        Ok(file) => file,
++        Err(err) => return Ok(Some(Err(err))),
++    };
++    if !file.metadata()?.is_dir() {
++        return Ok(Some(Ok(file)));
++    }
++    set_exit_code(1);
++    header_printer.print_input(input)?;
++    let err_msg = translate!("tail-is-a-directory");
++    show_error!(
++        "{}",
++        translate_text!("tail-error-reading-file", "file" => input.display_name, "error" => err_msg)
++    );
++    Ok(None)
++}
++
+ fn tail_file(
+     settings: &Settings,
+     header_printer: &mut HeaderPrinter,
+@@ -119,7 +142,7 @@ fn tail_file(
+     offset: u64,
+ ) -> UResult<()> {
+     // some platform has different read error message
+-    #[cfg(not(unix))]
++    #[cfg(windows)]
+     if path
+         .metadata()
+         .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+@@ -165,7 +188,11 @@ fn tail_file(
+     } else {
+         #[cfg(unix)]
+         let open_result = open_file(path, settings.pid.is_some_and(|pid| pid != 0));
+-        #[cfg(not(unix))]
++        #[cfg(target_os = "wasi")]
++        let Some(open_result) = open_wasi_file(path, header_printer, input)? else {
++            return Ok(());
++        };
++        #[cfg(not(any(unix, target_os = "wasi")))]
+         let open_result = File::open(path);
+ 
+         match open_result {
