@@ -320,9 +320,8 @@ for (const mode of ["winning-unsupported", "winning-invalid", "post-resource"] a
     try {
       const open = guest.imports.runtime_gpu?.open;
       if (typeof open !== "function") throw new Error("Missing open import");
-      expect(open(0, 0)).toBe(
-        mode === "post-resource" ? -48 : mode === "winning-invalid" ? -28 : -58,
-      );
+      const errno = { "post-resource": -48, "winning-invalid": -28, "winning-unsupported": -58 };
+      expect(open(0, 0)).toBe(errno[mode]);
       expect(output.getUint32(0, true)).toBe(0xaabbccdd);
       expect(receipts.map((buffer) => buffer.byteLength)).toEqual([
         64,

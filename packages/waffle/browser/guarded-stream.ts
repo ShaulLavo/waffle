@@ -12,6 +12,19 @@ import {
 } from "../proc/intrinsics.ts";
 import type { Stream } from "../core/descriptors.js";
 
+function guardsAdmission(key: PropertyKey): boolean {
+  return (
+    key === "read" ||
+    key === "write" ||
+    key === "tryRead" ||
+    key === "tryWrite" ||
+    key === "readiness" ||
+    key === "recv" ||
+    key === "shutdown" ||
+    key === "accept"
+  );
+}
+
 /** Preserve endpoint prototypes, private receivers and optional immediate I/O while guarding
  * every admission operation. Cleanup remains available after logical death. */
 export function guardedStream(
@@ -34,25 +47,20 @@ export function guardedStream(
       const value = reflectGet(stream, key, stream);
       if (typeof value !== "function") return value;
       if (mapHas(methods, key)) return mapGet(methods, key);
-      const method =
-        key === "forProcess"
-          ? (pid: number) => {
-              checkActive();
-              return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned);
-            }
-          : key === "read" ||
-              key === "write" ||
-              key === "tryRead" ||
-              key === "tryWrite" ||
-              key === "readiness" ||
-              key === "recv" ||
-              key === "shutdown" ||
-              key === "accept"
-            ? (...args: unknown[]) => {
-                checkActive();
-                return reflectApply(value, stream, args);
-              }
-            : (...args: unknown[]) => reflectApply(value, stream, args);
+      let method;
+      if (key === "forProcess") {
+        method = (pid: number) => {
+          checkActive();
+          return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned);
+        };
+      } else if (guardsAdmission(key)) {
+        method = (...args: unknown[]) => {
+          checkActive();
+          return reflectApply(value, stream, args);
+        };
+      } else {
+        method = (...args: unknown[]) => reflectApply(value, stream, args);
+      }
       mapSet(methods, key, method);
       return method;
     },

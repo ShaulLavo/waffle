@@ -35,6 +35,11 @@ type QuotaObservation =
 type AuthorityObservation = () =>
   | ReturnType<ReturnType<typeof poisonProcessIntrinsics>["restore"]>
   | undefined;
+function extraObservedImports(payload: boolean, quota: QuotaObservation): string[] {
+  if (payload) return ["payload", "close"];
+  return quota ? ["close"] : [];
+}
+
 function observeImports(
   imports: WebAssembly.Imports,
   token: string | undefined,
@@ -45,7 +50,7 @@ function observeImports(
   if (!token || !imports.runtime_gpu) return;
   RecordRing.prototype.wait = observeWait;
   for (const name of ["open", "append", "completions"].concat(
-    payload.enabled ? ["payload", "close"] : quota ? ["close"] : [],
+    extraObservedImports(payload.enabled, quota),
   )) {
     const original = imports.runtime_gpu[name];
     if (typeof original !== "function") throw new Error("Missing observed GPU import");

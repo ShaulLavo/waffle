@@ -127,10 +127,10 @@ export class AsyncProtocolHost extends FixtureProtocolHost {
       };
     else if (opcode === 110 || opcode === 113) {
       const limits = Object.fromEntries(
-        gpuStream.structs.limits.fields.map((field) => [
-          field.name,
-          field.name === "next_in_chain" ? [] : field.type === "uint64" ? 65536n : 1024,
-        ]),
+        gpuStream.structs.limits.fields.map((field) => {
+          if (field.name === "next_in_chain") return [field.name, []];
+          return [field.name, field.type === "uint64" ? 65536n : 1024];
+        }),
       );
       value = { returned: 1, limits };
     } else if (opcode === 109 || opcode === 112 || opcode === 120) value = { returned: true };

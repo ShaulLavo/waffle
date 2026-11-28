@@ -153,10 +153,11 @@ test("compiled-suite report guard rejects missing, empty, filtered or failed ass
     "real compiled C decoder under protocol controls, not native acceptance",
     "compiled C closed replies during waits",
   ];
+  const counts = [31, 1, 1, 1, 1, 20, 84];
   const passing = suites
     .map(
       (name, index) =>
-        `<testsuite name="${name}">${"<testcase/>".repeat(index === 0 ? 31 : index === 5 ? 20 : index === 6 ? 84 : 1)}</testsuite>`,
+        `<testsuite name="${name}">${"<testcase/>".repeat(counts[index] ?? 1)}</testsuite>`,
     )
     .join("");
   const root = mkdtempSync(join(tmpdir(), "gpu-ci-report-"));

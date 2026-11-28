@@ -103,14 +103,20 @@ function native(surface: number, live: boolean) {
 }
 function attempt(surface: number, live: boolean) {
   const refused = surface === 10;
-  const before = surface <= 2 ? 0 : surface === 11 ? 6 : Math.min(8, surface - 2);
-  const reason = refused ? 3 : live ? 0 : 1;
+  const recovered = surface === 11;
+  let before: number;
+  if (surface <= 2) before = 0;
+  else before = recovered ? 6 : Math.min(8, surface - 2);
+  const visibleOwner = recovered ? 10 : surface;
+  const liveReason = live ? 0 : 1;
+  const liveStatus = live ? 1 : -64;
+  const reason = refused ? 3 : liveReason;
   return {
     grant: surface,
     surface,
     connection: 1,
-    owner: refused ? null : surface === 11 ? 10 : surface,
-    status: refused ? -48 : live ? 1 : -64,
+    owner: refused ? null : visibleOwner,
+    status: refused ? -48 : liveStatus,
     reason,
     arenaTerminal: reason,
     commands: ring(reason, true, refused),

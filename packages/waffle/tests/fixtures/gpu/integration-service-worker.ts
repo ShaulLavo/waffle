@@ -17,12 +17,15 @@ const host = globalThis as unknown as {
 };
 const params = new URL(location.href).searchParams;
 const hold = params.get("hold");
-const desktopCaps = hold === "desktop-on" ? "on" : hold === "desktop-off" ? "off" : undefined;
-const fairness = desktopCaps
-  ? installFairnessObserver({ caps: desktopCaps, blobThreshold: 400000 })
-  : hold === "fairness"
-    ? installFairnessObserver()
-    : undefined;
+const desktopCaps = selectedDesktopCaps(hold);
+let fairness: ReturnType<typeof installFairnessObserver> | undefined;
+if (desktopCaps) fairness = installFairnessObserver({ caps: desktopCaps, blobThreshold: 400000 });
+else if (hold === "fairness") fairness = installFairnessObserver();
+
+function selectedDesktopCaps(hold: string | null) {
+  if (hold === "desktop-on") return "on";
+  return hold === "desktop-off" ? "off" : undefined;
+}
 const gate = Promise.withResolvers<void>();
 let held: string | undefined;
 let delayedOpen: Extract<GpuServiceRequest, { type: "open" }> | undefined;
