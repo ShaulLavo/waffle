@@ -32,7 +32,7 @@ import {
   type ProcessAdmissionEvent,
   type ProcessAdmissionObserver,
 } from "./admission.js";
-import { requestSignal } from "./signals.js";
+import { requestSignal, type SignalTransport } from "./signals.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -40,6 +40,7 @@ import {
   checkedJobLifetime,
   checkedProcessCwd,
   checkedProcessKind,
+  type ProcessExit,
 } from "./types.js";
 import {
   confirmWorkerProcessJob,
@@ -51,6 +52,35 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js";
+
+function preselectedReason(outcome: ProcessExit | null): ProcessAdmissionEvent["reason"] {
+  if (!outcome) return undefined;
+  if (outcome.kind === "exited") return "preselected-exit";
+  if (outcome.kind === "signaled") return "preselected-signal";
+  return "preselected-start-failed";
+}
+
+function observeSharedOutcome(
+  supervisor: ProcessSupervisor,
+  pid: number,
+  signals: SignalTransport,
+): void {
+  const outcome = readOutcome(signals.outcome);
+  if (outcome?.kind === "signaled") {
+    supervisor.defaultSignal(pid, outcome.code);
+    return;
+  }
+  if (outcome?.kind === "start-failed") {
+    supervisor.failStart(pid, { code: outcome.error });
+    return;
+  }
+  if (outcome) {
+    supervisor.exit(pid, outcome.code);
+    return;
+  }
+  const signal = controlLoad(signals.requestedSignal, 0);
+  if (signal) supervisor.observeSignal(pid, signal);
+}
 
 export interface WorkerProcessBrokerOptions {
   /** Reuse the host's supervisor and executable registry, including its legacy Bun children. */
@@ -249,28 +279,9 @@ export class WorkerProcessBroker {
         this.publishRetirement(job);
       });
       if (!this.disposed) {
-        const stopQuiescent = supervisor.onProcessQuiescent((event) => {
-          if (this.disposed) return;
-          const transport = this.transports.get(event.pid);
-          if (transport && !this.failedCleanup.has(event.pid)) {
-            confirmWorkerProcessJob(transport);
-            // Disposal may have removed the host process record while its asynchronous
-            // fence was pending. Honor that retirement after safe shared confirmation.
-            if (!supervisor.get(event.pid)) {
-              try {
-                collectDirectoryProcess(transport);
-              } catch (error) {
-                if (
-                  !(error instanceof ProcessError) ||
-                  (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-                )
-                  throw error;
-              }
-              this.transports.delete(event.pid);
-              this.failedCleanup.delete(event.pid);
-            }
-          }
-        });
+        const stopQuiescent = supervisor.onProcessQuiescent((event) =>
+          this.confirmQuiescentTransport(supervisor, event.pid),
+        );
         const stopReadiness = supervisor.registerJobReadiness((job) => {
           const shared = this.sharedJob(job);
           if (!shared) {
@@ -335,6 +346,22 @@ export class WorkerProcessBroker {
       }
       return supervisor;
     }));
+  }
+  private confirmQuiescentTransport(supervisor: ProcessSupervisor, pid: number): void {
+    if (this.disposed) return;
+    const transport = this.transports.get(pid);
+    if (!transport || this.failedCleanup.has(pid)) return;
+    confirmWorkerProcessJob(transport);
+    // Disposal may have removed the host process record while its asynchronous
+    // fence was pending. Honor that retirement after safe shared confirmation.
+    if (supervisor.get(pid)) return;
+    try {
+      collectDirectoryProcess(transport);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+    this.transports.delete(pid);
+    this.failedCleanup.delete(pid);
   }
   handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
     if (message.operation === "exec") {
@@ -673,14 +700,7 @@ export class WorkerProcessBroker {
       // start() adopts the shared decision and never launches an already-dead worker.
       if (this.options.onAdmission) {
         const selected = readOutcome(state.signals.outcome);
-        const selectedReason = !selected
-          ? undefined
-          : selected.kind === "exited"
-            ? "preselected-exit"
-            : selected.kind === "signaled"
-              ? "preselected-signal"
-              : "preselected-start-failed";
-        this.trace(transport, selected ? "skipped" : "starting", selectedReason);
+        this.trace(transport, selected ? "skipped" : "starting", preselectedReason(selected));
       }
       void supervisor.start(state.pid).catch((error) => this.report(error));
       this.pump();
@@ -714,15 +734,7 @@ export class WorkerProcessBroker {
       try {
         const state = workerProcessState(transport);
         if (!record || record.result) continue;
-        const outcome = readOutcome(state.signals.outcome);
-        if (outcome?.kind === "signaled") supervisor.defaultSignal(pid, outcome.code);
-        else if (outcome?.kind === "start-failed")
-          supervisor.failStart(pid, { code: outcome.error });
-        else if (outcome) supervisor.exit(pid, outcome.code);
-        else {
-          const signal = controlLoad(state.signals.requestedSignal, 0);
-          if (signal) supervisor.observeSignal(pid, signal);
-        }
+        observeSharedOutcome(supervisor, pid, state.signals);
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;
         if (record?.result) supervisor.table.remove(pid);
