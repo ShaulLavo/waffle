@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { GPU_ASYNC_FIXTURE_WASM, verifiedGpuAsyncFixture } from "../scripts/build-gpu-fixture.js";
+import { GPU_ASYNC_FIXTURE_WASM, verifiedGpuAsyncFixture } from "../tooling/build-gpu-fixture.js";
 import { AsyncProtocolHost, type AsyncReplyFault } from "./fixtures/gpu/async-host.js";
 import expected from "./fixtures/gpu/async-expected.json";
 

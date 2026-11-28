@@ -14,7 +14,7 @@ import {
   measure,
   type MeasurementOptions,
 } from "../tests/fixtures/gpu/measurement-contract.js";
-import { verifiedGpuFixture, verifiedGpuSceneFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuFixture, verifiedGpuSceneFixture } from "./build-gpu-fixture.js";
 
 import { runDesktopMeasurements, type MeasurementController } from "./gpu-desktop-measure.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
