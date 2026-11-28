@@ -5,15 +5,9 @@ import {
   atomicsAdd,
   atomicsNotify,
 } from "../proc/intrinsics/core.js";
+import type { FilesystemIdentity } from "../fs/protocol.js";
 
-export interface FilesystemSectionIdentity {
-  readonly sections: SharedArrayBuffer;
-  readonly ownerStates: SharedArrayBuffer;
-  readonly revocations: readonly SharedArrayBuffer[];
-  readonly publication?: { readonly buffers: { readonly control: SharedArrayBuffer } };
-}
-
-export function isRevoked(connection: FilesystemSectionIdentity): boolean {
+export function isRevoked(connection: FilesystemIdentity): boolean {
   if (
     connection.publication &&
     atomicsLoad(new Int32ArrayConstructor(connection.publication.buffers.control), 0)
@@ -31,7 +25,7 @@ export function isRevoked(connection: FilesystemSectionIdentity): boolean {
 export class FilesystemSection {
   private readonly cells: Int32Array;
   constructor(
-    connection: FilesystemSectionIdentity,
+    connection: FilesystemIdentity,
     private readonly revoked: () => boolean = () => isRevoked(connection),
   ) {
     this.cells = new Int32ArrayConstructor(connection.sections);

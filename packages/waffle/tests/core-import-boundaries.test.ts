@@ -1,6 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
+import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/core/open-file";
+import type {
+  FilesystemIdentity,
+  FilesystemSection as PublicSection,
+  isRevoked as publicIsRevoked,
+} from "@waffle-os/runtime/fs/protocol";
 
 import * as Intrinsics from "../proc/intrinsics.ts";
 import * as CoreIntrinsics from "../proc/intrinsics/core.ts";
@@ -20,6 +26,15 @@ import {
 } from "../fs/protocol.js";
 
 const root = resolve(import.meta.dir, "..");
+
+test("public filesystem helpers accept the full identity", () => {
+  expectTypeOf<Parameters<typeof publicIsRevoked>[0]>().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<
+    ConstructorParameters<typeof PublicSection>[0]
+  >().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<Parameters<typeof shareDirectoryOfd>[1]>().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<Parameters<typeof shareFileResource>[1]>().toEqualTypeOf<FilesystemIdentity>();
+});
 
 test("full core omits unrelated host captures, signal constants and publication initialization", async () => {
   const built = await Bun.build({

@@ -479,8 +479,8 @@ test("repeated joined resident stop never posts cancellation on its closed chann
 });
 
 function observeTransferStores(
-  connection: FilesystemIdentity,
-  child: FilesystemIdentity,
+  connection: Parameters<typeof isRevoked>[0],
+  child: Parameters<typeof isRevoked>[0],
   sourceCount: number,
   targetCount: number,
   changed: string[],

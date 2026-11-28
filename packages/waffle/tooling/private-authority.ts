@@ -277,8 +277,6 @@ const authority = new Set([
   "PipePublicationRegistryHandle",
   "FilesystemConnection",
   "FilesystemIdentity",
-  "FilesystemSectionIdentity",
-  "OpenFileIdentity",
   "FilesystemReservation",
   "FilesystemCompletion",
   "FilesystemClient",

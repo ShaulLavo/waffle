@@ -13,11 +13,8 @@ import {
 } from "../proc/intrinsics/core.ts";
 import type { Resource } from "./descriptors.js";
 import { FilesystemError, type FileSystem } from "./filesystem.js";
-import {
-  FilesystemSection,
-  isRevoked,
-  type FilesystemSectionIdentity,
-} from "./filesystem-section.js";
+import { FilesystemSection, isRevoked } from "./filesystem-section.js";
+import type { FilesystemIdentity } from "../fs/protocol.js";
 
 const atomicsOr = Atomics.or;
 const atomicsAnd = Atomics.and;
@@ -34,10 +31,6 @@ type FileResource = Extract<Resource, { kind: "file" }>;
 type DirectoryResource = Extract<Resource, { kind: "directory" }>;
 type LockableResource = FileResource | DirectoryResource;
 
-interface OpenFileIdentity extends FilesystemSectionIdentity {
-  readonly owner: number;
-}
-
 interface LocalOfd {
   readonly id: string;
   readonly originOwner: number;
@@ -48,7 +41,7 @@ interface SharedOfdCells {
   readonly buffer: SharedArrayBuffer;
   readonly cells: Int32Array<SharedArrayBuffer>;
   readonly idPair: BigUint64Array<SharedArrayBuffer>;
-  readonly identity: OpenFileIdentity;
+  readonly identity: FilesystemIdentity;
 }
 interface SharedOffset extends SharedOfdCells {
   ownerStates: Int32Array<SharedArrayBuffer>;
@@ -95,7 +88,7 @@ function unpackOfdPair(packed: bigint): { readonly owner: number; readonly seq: 
 function initOfdCells(
   buffer: SharedArrayBuffer,
   resource: LockableResource,
-  identity: OpenFileIdentity,
+  identity: FilesystemIdentity,
 ): { cells: Int32Array<SharedArrayBuffer>; idPair: BigUint64Array<SharedArrayBuffer> } {
   const cells = new Int32ArrayConstructor(buffer);
   const idPair = new BigUint64ArrayConstructor(buffer, 16, 1);
@@ -215,7 +208,7 @@ export function readSharedOfdBuffer(buffer: SharedArrayBuffer): SharedOfdMetadat
 /** Promote a directory description so inherited copies share one OFD identity and lock lifetime. */
 export function shareDirectoryOfd(
   resource: DirectoryResource,
-  identity: OpenFileIdentity,
+  identity: FilesystemIdentity,
   buffer?: SharedArrayBuffer,
 ): SharedArrayBuffer {
   const existing = getSharedOfd(resource);
@@ -234,7 +227,7 @@ export function shareDirectoryOfd(
 /** Promote the existing description in place, so every local dup keeps the same offset. */
 export function shareFileResource(
   resource: FileResource,
-  identity: OpenFileIdentity,
+  identity: FilesystemIdentity,
   buffer?: SharedArrayBuffer,
 ): SharedArrayBuffer {
   const existing = getSharedOffset(resource);
