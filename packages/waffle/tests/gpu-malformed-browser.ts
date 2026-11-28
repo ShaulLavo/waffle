@@ -118,12 +118,16 @@ function retiredVictim(victim: Record<string, unknown>, mode: Mode, heap: number
       "missing logical assembly service credit",
     );
 }
+function injectedWords(mode: Mode) {
+  if (mode === "header") return { offset: 0, before: 69636, after: 4294901761 };
+  if (mode === "chunk") return { offset: 12, before: 65512, after: 65520 };
+  return { offset: 44, before: 12, after: 4097 };
+}
+
 /** The service stamps the victim's ring-read count at mutation, so it follows the armed hold. */
 function injectionProof(value: unknown, victim: Record<string, unknown>, mode: Mode, held: Held) {
   const injection = record(value);
-  const offset = mode === "header" ? 0 : mode === "chunk" ? 12 : 44;
-  const before = mode === "header" ? 69636 : mode === "chunk" ? 65512 : 12;
-  const after = mode === "header" ? 4294901761 : mode === "chunk" ? 65520 : 4097;
+  const { offset, before, after } = injectedWords(mode);
   requireProof(
     injection.owner === victim.id &&
       injection.mode === mode &&

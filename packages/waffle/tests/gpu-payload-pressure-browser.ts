@@ -696,8 +696,10 @@ function controls(
   reason: number,
 ) {
   const attempt = originalControls(service, native, reason);
+  const terminalStatus = reason === 3 ? -48 : -64;
+  const status = reason === 0 ? 1 : terminalStatus;
   proof(
-    attempt.status === (reason === 0 ? 1 : reason === 3 ? -48 : -64) && attempt.reason === reason,
+    attempt.status === status && attempt.reason === reason,
     "original control/ring/arena reason differs",
   );
 }
@@ -914,12 +916,8 @@ function checkpointGuest(value: unknown, guest: Record<string, unknown>, kind: s
     equal(captured, guest, "stopped compiled record differs");
     return;
   }
-  const marker =
-    kind === "committed"
-      ? "payload-last-committed"
-      : kind === "terminal"
-        ? "payload-refusal-requested"
-        : "payload-terminal";
+  const terminalMarker = kind === "terminal" ? "payload-refusal-requested" : "payload-terminal";
+  const marker = kind === "committed" ? "payload-last-committed" : terminalMarker;
   proof(output.endsWith(`GPU_WAIT_STDIN stage=${marker}\n`), "compiled checkpoint substituted");
   const payloads = events.filter((event) => event.name === "payload" && event.phase === "return");
   const last = events.at(-1)!;
@@ -966,10 +964,12 @@ function payloadState(
   const native = owner(service, victim.id, "original payload owner");
   controls(service, native, terminal ? 3 : 0);
   payloadNative(service, native, results, requested, terminal);
+  const retainedBytes = terminal ? 64 : 40;
+  const replyBytes = drained ? 0 : retainedBytes;
   proof(
     native.payloadReadySlots === 64 &&
       integer(record(native.replies).capacity) === 262144 &&
-      record(native.replies).used === (drained ? 0 : terminal ? 64 : 40) &&
+      record(native.replies).used === replyBytes &&
       record(native.commands).used === 0 &&
       record(native.commands).writer === 0,
     "unread slots or retained reply bytes differ",
@@ -1054,6 +1054,11 @@ function validateSequence(
     "missing original owner retirement history",
   );
 }
+function historyReason(native: Record<string, unknown>, victim: Record<string, unknown>): number {
+  if (native.state === "ready") return 0;
+  return native.id === victim.id ? 3 : 1;
+}
+
 function validateNativeHistory(
   service: Record<string, unknown>,
   native: Record<string, unknown>,
@@ -1072,7 +1077,7 @@ function validateNativeHistory(
     );
   identities.set(native.id, prior);
   if (service === refusal && native.id === victim.id) refusalControls(service, native);
-  else controls(service, native, native.state === "ready" ? 0 : native.id === victim.id ? 3 : 1);
+  else controls(service, native, historyReason(native, victim));
   const before = terminalAt.get(native.id);
   if (before)
     frozen(

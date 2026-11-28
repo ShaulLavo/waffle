@@ -176,11 +176,8 @@ export function createGraphicsGuest(
       return operation();
     } catch (error) {
       live();
-      return error instanceof GpuResourceError
-        ? -48
-        : error instanceof ProcessError
-          ? -error.errno
-          : -28;
+      if (error instanceof GpuResourceError) return -48;
+      return error instanceof ProcessError ? -error.errno : -28;
     }
   };
   const imports: WebAssembly.Imports = objectCreate(null);
