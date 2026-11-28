@@ -191,7 +191,7 @@ function buildWasi(
   sysrootCommand: typeof wasiSysrootCommand,
   buildConfig: typeof wasiBuildConfiguration,
 ): { guest: string; sdk: string; identity: string; sysroot: string; linker: string } {
-  const config = buildConfig(familyRecipe);
+  const config = buildConfig(familyRecipe, { commandCwd: true });
   const [command, args] = sysrootCommand(familyRecipe);
   execute(command, args, { cwd: familyRecipe.root });
   const guest = resolve(releaseDirectory, "grep.wasm");
@@ -207,10 +207,10 @@ function buildWasi(
       "-Wl,--max-memory=268435456",
       "-o",
       guest,
-    ].concat(sourceFiles),
+    ].concat(sourceFiles, config.cLinkFlags),
     { cwd: source },
   );
-  verifier(guest, { sdk: config.sdk });
+  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
   return {
     guest,
     sdk: config.sdk,
@@ -226,7 +226,11 @@ export function stageGrep(sdk?: string) {
     resolve(packageRoot, directory, "grep.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  return stageProgram(guest, destinations, sdk ? { sdk } : {});
+  return stageProgram(
+    guest,
+    destinations,
+    sdk ? { sdk, commandCwd: "shared" } : { commandCwd: "shared" },
+  );
 }
 
 export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {

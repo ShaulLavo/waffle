@@ -8,5 +8,5 @@
     "archiveSha256": "7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd",
     "license": "GPL-3.0-or-later"
   },
-  "localAdaptation": "Original Waffle build, packaging, and verification recipes. patches/gnu-wasi.patch disables unsupported process, signal, timezone, and locale recovery APIs without replacing the diff or cmp algorithms. Configure disables NLS and uses byte-order directory sorting on WASI."
+  "localAdaptation": "Original Waffle build, packaging, and verification recipes. The WASI build links Waffle's shared waffle-command-cwd.o startup object so wasi-libc initializes cwd from runtime_proc.cwd before constructors and main. patches/gnu-wasi.patch disables unsupported process, signal, timezone, and locale recovery APIs without replacing the diff or cmp algorithms. Configure disables NLS and uses byte-order directory sorting on WASI."
 }
