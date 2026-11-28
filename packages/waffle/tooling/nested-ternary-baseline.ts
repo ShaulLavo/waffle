@@ -21,14 +21,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
     "e35f9267ee19",
     "f41c59f60a44",
   ],
-  "browser/worker.ts": [
-    "2ddaf5649a6e",
-    "68c8ffb41617",
-    "8da17f239a06",
-    "8f2a776531a7",
-    "bb4e546b2be2",
-    "d80eacf38902",
-  ],
   "core/wasi.ts": [
     "0fc75e5038fb",
     "70148179c619",

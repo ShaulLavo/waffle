@@ -70,6 +70,10 @@ async function run(): Promise<void> {
     "search/matcher.ts",
     "dist/search/matcher.js",
     "browser/worker.ts",
+    "browser/worker/memory.ts",
+    "dist/browser/worker/memory.js",
+    "browser/worker/process-bindings.ts",
+    "dist/browser/worker/process-bindings.js",
     "browser/net/network.wasm",
     "dist/browser/net/network.wasm",
   ].concat(

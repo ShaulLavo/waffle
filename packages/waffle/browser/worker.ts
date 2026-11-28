@@ -17,9 +17,16 @@ import {
   installSharedControlAllocator,
   type SharedControlGrant,
 } from "../memory/control.js";
+import {
+  adoptStdio,
+  bindingTargets,
+  installProcessImports,
+  processBindingOptions,
+  type ExecDescriptorHandoff,
+} from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
 import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
-import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker-memory.js";
+import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
 import {
@@ -45,12 +52,7 @@ import {
 import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js";
 import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
 import { FilesystemClient } from "../fs/client.js";
-import {
-  isRevoked,
-  revokeFilesystem,
-  reapFilesystem,
-  type FilesystemConnection,
-} from "../fs/protocol.js";
+import { isRevoked, revokeFilesystem, type FilesystemConnection } from "../fs/protocol.js";
 import { sharedRevoked } from "../fs/shared.js";
 import { registerResolveObservation } from "../fs/resolve-observation.js";
 import { Wasi, WasiExit, type Stream } from "../core/index.js";
@@ -58,10 +60,8 @@ import { guardedStream } from "./guarded-stream.js";
 import {
   attachTerminalOutput,
   hostTerminalStream,
-  deliveredTerminalOutput,
   type TerminalOutputWriter,
   type TerminalOutputWriterOptions,
-  type RuntimeTerminalOutput,
 } from "./terminal-output.js";
 import { drainAsyncFileDiagnostic, drainDiagnostic } from "./diagnostic.js";
 import { withFileOffset } from "../core/open-file.js";
@@ -84,7 +84,6 @@ import {
   SharedArrayBufferConstructor,
   typedArrayLength,
   atomicsWait,
-  objectEntries,
   reflectApply,
   SetConstructor,
   setHas,
@@ -97,8 +96,6 @@ import {
   typedArraySet,
   typedArraySubarray,
   wasmMemoryBuffer,
-  listenAbort,
-  unlistenAbort,
   isInstance,
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
@@ -187,16 +184,16 @@ export type WorkerResult =
   | { error: unknown }
   | { replaced: true };
 function workerFinishResult(result: WorkerResult, started: boolean, generation = 1) {
-  const ownCode = "code" in result ? result.code : started && generation === 1 ? 1 : 126;
+  const errorCode = started && generation === 1 ? 1 : 126;
+  const ownCode = "code" in result ? result.code : errorCode;
   const replacementFailure = generation > 1 && "error" in result;
   const ownSignal = "signal" in result ? result.signal : undefined;
   const startupFailure = "error" in result && !started;
-  const ownResult: Pick<ProcessExit, "kind" | "code"> =
-    startupFailure && !replacementFailure
-      ? startFailure(result.error)
-      : ownSignal === undefined
-        ? { kind: "exited", code: ownCode }
-        : { kind: "signaled", code: ownSignal };
+  const exit: Pick<ProcessExit, "kind" | "code"> =
+    ownSignal === undefined
+      ? { kind: "exited", code: ownCode }
+      : { kind: "signaled", code: ownSignal };
+  const ownResult = startupFailure && !replacementFailure ? startFailure(result.error) : exit;
   const startupDiagnostic = startupFailure ? describeStartError(result.error) : undefined;
   return { ownCode, ownSignal, startupFailure, ownResult, startupDiagnostic, replacementFailure };
 }
@@ -390,6 +387,25 @@ function workerErrorText(err: unknown): string {
   return frames.length ? `${head}\n${frames.map((frame) => `    ${frame}`).join("\n")}` : head;
 }
 
+function writeRuntimeDiagnostic(
+  error: unknown,
+  wasi: Wasi | null,
+  fs: FilesystemClient,
+  write: (data: Uint8Array) => number,
+): void | Promise<void> {
+  const bytes = new TextEncoder().encode(`${describeWorkerError(error)}\n`);
+  const stderr = wasi?.descriptors.get(2);
+  if (
+    stderr &&
+    (stderr.rightsBase & (1n << 6n)) !== 0n &&
+    stderr.resource.kind === "file" &&
+    fs.shared.isDirectDisabled()
+  ) {
+    return drainAsyncFileDiagnostic(fs, stderr.resource, bytes, () => !isRevoked(fs.connection));
+  }
+  return drainDiagnostic(bytes, write);
+}
+
 function createSleepCell(host: RuntimeWorkerHost): Int32Array | null {
   if (!host.crossOriginIsolated || typeof SharedArrayBufferConstructor !== "function") return null;
   return new Int32ArrayConstructor(allocateSharedControl(4));
@@ -459,17 +475,6 @@ function hostOutputWriter(
   options: TerminalOutputWriterOptions,
 ): TerminalOutputWriter | undefined {
   return buffer ? attachTerminalOutput(buffer, options) : undefined;
-}
-
-/** Without a broker buffer, host terminal output is posted to a host that takes every byte. */
-function codecOutput(
-  hostOutput: TerminalOutputWriter | undefined,
-  output: (type: "stdout" | "stderr", data: Uint8Array) => number,
-): RuntimeTerminalOutput {
-  return (
-    hostOutput ??
-    deliveredTerminalOutput((target, data) => output(target === 2 ? "stderr" : "stdout", data))
-  );
 }
 
 function initialStdio(
@@ -566,23 +571,6 @@ function disposeProcessDescriptors(
   if (errors.length) throw new AggregateError(errors, "descriptor release failed");
 }
 
-function transferStdio(stream: Stream | undefined, discarded: Stream[]): Stream | undefined {
-  if (stream === undefined) return;
-  for (let index = discarded.length - 1; index >= 0; index--) {
-    if (discarded[index] !== stream) continue;
-    discarded[index] = discarded[discarded.length - 1]!;
-    discarded.length--;
-  }
-  return stream;
-}
-
-function adoptStdio(descriptors: Wasi["descriptors"], discarded: Stream[]): void {
-  for (let index = discarded.length - 1; index >= 0; index--) {
-    const stream = discarded[index]!;
-    if (descriptors.hasResource(stream)) transferStdio(stream, discarded);
-  }
-}
-
 function initialProcessOutcome<R extends RuntimeWorkerRequest>(
   request: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
@@ -671,9 +659,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let runtimeProcess: WorkerProcessClient | null = null;
   let isThreadMember = false;
   let hasSpawnedThread = false;
-  let execHandoff:
-    | { readonly successorOwner: number; readonly keptFds: ReadonlySet<number> }
-    | undefined;
+  let execHandoff: ExecDescriptorHandoff | undefined;
   let process: ProcessABI | undefined;
   let processSignalExit: typeof import("../proc/abi.js").ProcessSignalExit | undefined;
   let discardedStdio: Stream[] = [];
@@ -832,12 +818,13 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       started &&
       "error" in result &&
       !settled;
-    let winner =
-      replacing || terminated || observationFailure
-        ? null
-        : replacementFailure || runtimeDiagnostic || !executor.complete || startupFailure
+    let winner: ProcessExit | null = null;
+    if (!replacing && !terminated && !observationFailure) {
+      winner =
+        replacementFailure || runtimeDiagnostic || !executor.complete || startupFailure
           ? claim(ownResult, startupDiagnostic)
           : settled;
+    }
     const cleanupErrors: string[] = [];
     const collect = (error: unknown): void => {
       if (error instanceof AggregateError && error.errors.length)
@@ -859,24 +846,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     attempt(() => groupMember.dispose());
     if (runtimeDiagnostic && "error" in result) {
       try {
-        const bytes = new TextEncoder().encode(`${describeWorkerError(result.error)}\n`);
-        const stderr = wasi?.descriptors.get(2);
-        if (
-          stderr &&
-          (stderr.rightsBase & (1n << 6n)) !== 0n &&
-          stderr.resource.kind === "file" &&
-          fs.shared.isDirectDisabled()
-        ) {
-          await drainAsyncFileDiagnostic(
-            fs,
-            stderr.resource,
-            bytes,
-            () => !isRevoked(fs.connection),
-          );
-        } else {
-          const pending = drainDiagnostic(bytes, (data) => writeDiagnostic!(data));
-          if (pending) await pending;
-        }
+        const pending = writeRuntimeDiagnostic(result.error, wasi, fs, (data) =>
+          writeDiagnostic!(data),
+        );
+        if (pending) await pending;
       } catch (error) {
         collect(error);
       }
@@ -1211,12 +1184,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       // Instrumented source checkpoints use the private fatal import below so a pre-existing
       // interrupted import is never rebound to immutable supervisor-outcome semantics.
       interrupted: () => executor.signal?.(0, 0) ?? 0,
-      __waffle_fatal: () =>
-        observer
-          ? observedOutcome()?.kind === "signaled"
-            ? localOutcome!.code
-            : 0
-          : fatalInterrupt(outcome),
+      __waffle_fatal: () => {
+        if (!observer) return fatalInterrupt(outcome);
+        return observedOutcome()?.kind === "signaled" ? localOutcome!.code : 0;
+      },
       default_signal: (signal) => {
         try {
           defaultSignal(signal!);
@@ -1263,11 +1234,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       },
       checkActive,
       interrupt,
-      interruptPending: runtimeState
-        ? () => signalPending(runtimeState.signals)
-        : executor.interruptPending
-          ? () => executor.interruptPending!()
-          : undefined,
+      interruptPending: workerSignalProbe(runtimeState, executor),
       wait: (word, expected, ms) => {
         checkActive();
         assertTerminalWaitAllowed();
@@ -1301,130 +1268,36 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       ] = await processModules!.host;
       startStep(memorySampler, "modules-loaded");
       processSignalExit = ProcessSignalExit;
-      const postMessage = (message: WorkerProcessMessage) => postToHost(message);
-      const pipes = new WorkerPipeHost({
-        allocateShared,
-        transport: req.runtimeProcess,
-        postMessage,
-        fallback: createFilesystemDescriptorCodec(fs),
-        registry: runtime!.workerProcessPipeRegistry(req.runtimeProcess),
-      });
-      const transport = req.runtimeProcess;
-      const descriptors = wasi.descriptors;
-      const clientOptions = {
-        transport,
-        descriptors,
-        // Terminal provenance takes priority even when its resolved stream is a PipeEndpoint.
-        codec: createRuntimeTerminalCodec({
-          fallback: pipes.codec(),
-          descriptors: wasi.descriptors,
-          resolveTerminal: executor.resolveTerminal
-            ? (...args) => transferStdio(executor.resolveTerminal!(...args), discardedStdio)
-            : undefined,
-          output: codecOutput(hostOutput, output),
-          checkActive: checkIoActive,
-        }),
-        postMessage,
-        createPipe: () => {
-          checkActive();
-          return pipes.createPipe();
+      const clientOptions = processBindingOptions(
+        {
+          fs,
+          transport: req.runtimeProcess,
+          wasi,
+          executor,
+          discardedStdio,
+          hostOutput,
+          output,
+          cancellation,
+          allocateShared,
+          postMessage: (message) => postToHost(message),
+          checkActive,
+          checkIoActive,
+          onExecCommit: (handoff) => {
+            execHandoff = handoff;
+          },
+          onThreadSpawn: () => {
+            hasSpawnedThread = true;
+          },
         },
-        createPty: (cols, rows) => {
-          checkActive();
-          return pipes.createPty(cols, rows);
+        {
+          WorkerPipeHost,
+          createFilesystemDescriptorCodec,
+          createProcessFilesystemIdentity,
+          createRuntimeTerminalCodec,
+          workerProcessPipeRegistry: runtime!.workerProcessPipeRegistry,
         },
-        revokeProcess: (pid) => pipes.revokeProcess(pid),
-        registerRevocation: (hook) => {
-          listenAbort(cancellation.signal, hook);
-          return () => unlistenAbort(cancellation.signal, hook);
-        },
-        prepareExec: (_pid, cleanupFailed, keptFds) => {
-          checkActive();
-          const end = fs.beginTransfer();
-          let filesystem: ReturnType<typeof createProcessFilesystemIdentity> | undefined;
-          const cancel = () => {
-            if (!filesystem) return;
-            revokeFilesystem(filesystem);
-            reapFilesystem(filesystem);
-          };
-          try {
-            const data = executor.spawnData?.();
-            checkActive();
-            const posixOwner = fs.connection.posixOwner ?? fs.connection.owner;
-            filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner);
-            const keptSet = new SetConstructor<number>();
-            if (keptFds) {
-              for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!);
-            }
-            const successorOwner = filesystem.owner;
-            return {
-              cancel,
-              commit: () => {
-                execHandoff = { successorOwner, keptFds: keptSet };
-              },
-              release: end,
-              data: { ...data, filesystem, pipeRegistry: pipes.registry.handle() },
-              codec: createRuntimeTerminalCodec({
-                fallback: pipes.codec(createFilesystemDescriptorCodec(fs, filesystem), true),
-              }),
-            };
-          } catch (error) {
-            try {
-              cancel();
-            } catch (cleanup) {
-              cleanupFailed?.(cleanup);
-            } finally {
-              end();
-            }
-            throw error;
-          }
-        },
-        beginSpawnTransfer: () => fs.beginTransfer(),
-        prepareSpawn: (pid, cleanupFailed, processKind) => {
-          checkActive();
-          let filesystem: ReturnType<typeof createProcessFilesystemIdentity> | undefined;
-          let enrolled = false;
-          const cancel = () => {
-            if (filesystem) {
-              revokeFilesystem(filesystem);
-              reapFilesystem(filesystem);
-            }
-            if (enrolled) pipes.registry.collectProcess(pid);
-          };
-          try {
-            const data = executor.spawnData?.();
-            checkActive();
-            pipes.registry.registerProcess(pid);
-            enrolled = true;
-            const threadSpawn = processKind === "thread";
-            const posixOwner = threadSpawn
-              ? (fs.connection.posixOwner ?? fs.connection.owner)
-              : undefined;
-            filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner);
-            const childOwner = filesystem.owner;
-            return {
-              cancel,
-              commit: threadSpawn
-                ? () => {
-                    hasSpawnedThread = true;
-                    if (fs.locks.hasActivePosixLocks?.()) fs.locks.handoffPosix?.(childOwner);
-                  }
-                : undefined,
-              data: { ...data, filesystem, pipeRegistry: pipes.registry.handle() },
-              codec: createRuntimeTerminalCodec({
-                fallback: pipes.codec(createFilesystemDescriptorCodec(fs, filesystem)),
-              }),
-            };
-          } catch (error) {
-            try {
-              cancel();
-            } catch (cleanup) {
-              cleanupFailed?.(cleanup);
-            }
-            throw error;
-          }
-        },
-      } satisfies import("../proc/worker-client.js").WorkerProcessClientOptions;
+      );
+      const descriptors = clientOptions.descriptors;
       runtimeProcess = acquire(() => new runtime!.WorkerProcessClient(clientOptions));
       // Record original default-terminal destinations before the hook moves/closes any fd.
       executor.beforeBindings?.(bindingsContext);
@@ -1470,11 +1343,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     const enter = () => {
       checkActive();
-      const committed = runtimeProcess
-        ? runtimeProcess.started()
-        : outcome
-          ? markStarted(outcome)
-          : true;
+      let committed = true;
+      if (runtimeProcess) committed = runtimeProcess.started();
+      else if (outcome) committed = markStarted(outcome);
       if (!committed) checkActive();
       releaseStartupStderr?.();
       started = true;
@@ -1551,6 +1422,15 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   }
 }
 
+function workerSignalProbe(
+  runtimeState: RuntimeWorkerState | null,
+  executor: Pick<WorkerExecutor, "interruptPending">,
+): (() => boolean) | undefined {
+  if (runtimeState) return () => signalPending(runtimeState.signals);
+  if (executor.interruptPending) return () => executor.interruptPending!();
+  return undefined;
+}
+
 async function captureOperations(
   binding: GuestOperationBinding,
   filesystem: FilesystemConnection,
@@ -1602,26 +1482,6 @@ function setupPipeObservation(
   }
 }
 
-function installProcessImports(
-  target: Record<string, (...args: number[]) => number | void>,
-  imports: ProcessABI["imports"],
-  checkActive: () => void,
-  observedPoll: ReturnType<PipeObserver> | undefined,
-): void {
-  const entries = objectEntries(imports);
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index]!;
-    const name = entry[0];
-    const call = name === "poll" && observedPoll ? observedPoll.wrap(entry[1]) : entry[1];
-    target[name] = (...args) => {
-      checkActive();
-      const result = call(...args);
-      checkActive();
-      return result;
-    };
-  }
-}
-
 function socketWait(checkActive: () => void): (word: Int32Array, expected: number) => void {
   return (word, expected) => {
     checkActive();
@@ -1636,26 +1496,6 @@ function captureNetworkPort(connection: { readonly port: MessagePort } | undefin
   const port = connection.port;
   const close = port.close;
   return () => reflectApply(close, port, []);
-}
-
-/** Child descriptor numbers the process's bindings reserve before preopens are placed. */
-function bindingTargets(
-  transport: WorkerProcessTransport | undefined,
-  network?: Preview1NetworkConnection,
-  hostCallFd?: number,
-): number[] {
-  const fds: number[] = [];
-  if (transport)
-    for (let index = 0; index < transport.bindings.length; index++)
-      arrayAppend(fds, transport.bindings[index]!.fd);
-  if (!network) return fds;
-  for (let index = 0; index < network.sockets.length; index++) {
-    const fd = network.sockets[index]!.fd;
-    if (fd === hostCallFd)
-      throw new ExecutableFormatError("socket descriptor collides with executor.hostCallFd");
-    arrayAppend(fds, fd);
-  }
-  return fds;
 }
 
 // Iovec and nwritten in the first page, payload in the second.
