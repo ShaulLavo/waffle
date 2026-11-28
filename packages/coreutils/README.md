@@ -17,6 +17,8 @@ From the scratch workspace, with Rust 1.98.1 and cached dependencies:
 ```sh
 cargo test --offline -p waffle-program-support -p waffle-coreutils
 node scripts/verify-transfer.ts
+node scripts/prepare-checksum-source.ts
+cargo fetch --locked --manifest-path crates/checksums/Cargo.toml
 node scripts/notices.ts
 node scripts/build.ts
 ```

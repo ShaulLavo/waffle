@@ -53,9 +53,9 @@ diff --git a/progs/clear.c b/progs/clear.c
 -    ExitProgram((clear_cmd(opt_x) == ERR)
 -		? EXIT_FAILURE
 -		: EXIT_SUCCESS);
-+    if (clear_cmd(opt_x) == ERR)
-+	ExitProgram(EXIT_FAILURE);
-+
-+    check_stdout();
-+    ExitProgram(EXIT_SUCCESS);
++    {
++	int status = clear_cmd(opt_x);
++	check_stdout();
++	ExitProgram((status == ERR) ? EXIT_FAILURE : EXIT_SUCCESS);
++    }
  }

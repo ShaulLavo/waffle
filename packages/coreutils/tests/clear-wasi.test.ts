@@ -68,6 +68,22 @@ function runNativeOracle(
   };
 }
 
+function compileTerminfoEntry(
+  oracle: NativeClearOracle,
+  directory: string,
+  name: string,
+  capabilities: string,
+): Uint8Array {
+  const srcPath = resolve(directory, `${name}.ti`);
+  const dbDir = resolve(directory, "db");
+  mkdirSync(dbDir, { recursive: true });
+  writeFileSync(srcPath, `${name}|Waffle custom test terminal,\n\t${capabilities},\n`);
+  execFileSync(oracle.tic, ["-o", dbDir, "-x", srcPath], { stdio: "pipe", timeout: 15_000 });
+  const compiled = resolve(dbDir, name[0]!, name);
+  assert.ok(existsSync(compiled), `tic did not compile ${name}`);
+  return new Uint8Array(readFileSync(compiled));
+}
+
 function compileCustomTerminfo(
   oracle: NativeClearOracle,
   directory: string,
@@ -75,17 +91,7 @@ function compileCustomTerminfo(
   clearSeq: string,
   e3Seq: string,
 ): Uint8Array {
-  const srcPath = resolve(directory, `${name}.ti`);
-  const dbDir = resolve(directory, "db");
-  mkdirSync(dbDir, { recursive: true });
-  writeFileSync(
-    srcPath,
-    `${name}|Waffle custom test terminal,\n\tclear=${clearSeq}, E3=${e3Seq},\n`,
-  );
-  execFileSync(oracle.tic, ["-o", dbDir, "-x", srcPath], { stdio: "pipe", timeout: 15_000 });
-  const compiled = resolve(dbDir, name[0]!, name);
-  assert.ok(existsSync(compiled), `tic did not compile ${name}`);
-  return new Uint8Array(readFileSync(compiled));
+  return compileTerminfoEntry(oracle, directory, name, `clear=${clearSeq}, E3=${e3Seq}`);
 }
 
 type CoreutilsCatalog = typeof import("../src/index.ts").coreutils;
@@ -283,6 +289,8 @@ async function qualifyVfsTerminfo(
     "\\E[55Z",
     "\\E[44Z",
   );
+  const e3OnlyDir = resolve(scratch, "terminfo-e3-only");
+  const e3OnlyEntry = compileTerminfoEntry(oracle, e3OnlyDir, "waffle-e3-only", "E3=\\E[88Z");
 
   await session.filesystem.mkdirp("/custom/terminfo/w");
   await session.filesystem.writeFile("/custom/terminfo/w/waffle-test-term", customEntry);
@@ -322,6 +330,46 @@ async function qualifyVfsTerminfo(
     });
     assertMatchesOracle(actual, expected, `VFS default /usr/share/terminfo ${args.join(" ")}`);
   }
+
+  await session.filesystem.mkdirp("/e3only/terminfo/w");
+  await session.filesystem.writeFile("/e3only/terminfo/w/waffle-e3-only", e3OnlyEntry);
+  for (const args of [[], ["-x"]]) {
+    const actual = await execClear(session, args, {
+      TERM: "waffle-e3-only",
+      TERMINFO: "/e3only/terminfo",
+    });
+    const expected = runNativeOracle(oracle, args, {
+      TERM: "waffle-e3-only",
+      TERMINFO: resolve(e3OnlyDir, "db"),
+    });
+    assertMatchesOracle(actual, expected, `VFS E3-only open stdout ${args.join(" ")}`);
+  }
+  const e3OnlyClosed = await execClear(
+    session,
+    [],
+    { TERM: "waffle-e3-only", TERMINFO: "/e3only/terminfo" },
+    { closeStdout: true },
+  );
+  assert.equal(e3OnlyClosed.exit.status, 1, "E3-only closed stdout status");
+  assert.equal(e3OnlyClosed.stdout.length, 0, "E3-only closed stdout bytes");
+  assert.match(
+    decoder.decode(e3OnlyClosed.stderr),
+    /clear: write failed:/,
+    "stdout write failure must take precedence when clear_cmd emits E3 yet returns ERR",
+  );
+  const e3OnlyClosedSkipE3 = await execClear(
+    session,
+    ["-x"],
+    { TERM: "waffle-e3-only", TERMINFO: "/e3only/terminfo" },
+    { closeStdout: true },
+  );
+  assert.equal(e3OnlyClosedSkipE3.exit.status, 1, "E3-only -x closed stdout status");
+  assert.equal(e3OnlyClosedSkipE3.stdout.length, 0, "E3-only -x closed stdout bytes");
+  assert.equal(
+    e3OnlyClosedSkipE3.stderr.length,
+    0,
+    "E3-only -x writes nothing and must not fabricate a write failure",
+  );
 }
 
 async function qualifyInvalidAndClosedStdout(

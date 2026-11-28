@@ -4,12 +4,16 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -28,7 +32,7 @@ import { stageFamilyPrograms } from "./build-family.ts";
 
 export const clearSourceLock = clearProvenance;
 
-const recipeVersion = "ncurses-6.6-clear-v1";
+const recipeVersion = "ncurses-6.6-clear-v2";
 const scriptPath = fileURLToPath(import.meta.url);
 const clearRoot = resolve(packageRoot, "clear");
 const compatDirectory = resolve(clearRoot, "compat");
@@ -37,7 +41,8 @@ const termiosPath = resolve(packageRoot, clearSourceLock.localFiles.termiosShim.
 const licensePath = resolve(packageRoot, clearSourceLock.license.localPath);
 const cacheRoot = resolve(workspaceRoot, ".build/clear");
 const cachedArchivePath = resolve(cacheRoot, "ncurses-6.6.tar.gz");
-const defaultOracleRoot = resolve(cacheRoot, "native-oracle");
+const oracleEntries = ["bin", "metadata.json", "terminfo"] as const;
+const oracleBinaries = ["clear", "infocmp", "tic"] as const;
 
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const fileSha256 = (path: string) => sha256(readFileSync(path));
@@ -49,7 +54,12 @@ function scratchRoot(): string {
 }
 
 function oracleRoot(): string {
-  return resolve(process.env.NCURSES_ORACLE_ROOT ?? defaultOracleRoot);
+  if (process.env.NCURSES_ORACLE_ROOT) return resolve(process.env.NCURSES_ORACLE_ROOT);
+  return resolve(cacheRoot, "native-oracle", clearOracleCacheKey());
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
 function runCommand(
@@ -178,22 +188,73 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+type DestinationState = "absent" | "empty-dir" | "populated-dir";
+
+export function inspectOracleDestination(root: string): DestinationState {
+  let stat;
+  try {
+    stat = lstatSync(root);
+  } catch (error) {
+    if (isMissing(error)) return "absent";
+    throw error;
+  }
+  assert.ok(stat.isDirectory(), `Refusing non-directory oracle path: ${root}`);
+  return readdirSync(root).length === 0 ? "empty-dir" : "populated-dir";
+}
+
+function assertRegularFile(path: string, message: string): void {
+  const stat = lstatSync(path);
+  assert.ok(stat.isFile(), message);
+}
+
+function assertExecutableFile(path: string, message: string): void {
+  const stat = lstatSync(path);
+  assert.ok(stat.isFile() && (stat.mode & 0o111) !== 0, message);
+}
+
 export function verifyNativeClearOracle(root = oracleRoot()): NativeClearOracle {
+  assert.equal(
+    inspectOracleDestination(root),
+    "populated-dir",
+    `Native ncurses oracle is absent: ${root}`,
+  );
+  assert.deepEqual(
+    readdirSync(root).sort(),
+    Array.from(oracleEntries),
+    `Native ncurses oracle contains unexpected entries: ${root}`,
+  );
   const metadataPath = resolve(root, "metadata.json");
-  assert.ok(existsSync(metadataPath), `Native ncurses oracle is absent: ${root}`);
+  assertRegularFile(metadataPath, `Oracle metadata is not a regular file: ${metadataPath}`);
   const saved: unknown = JSON.parse(readFileSync(metadataPath, "utf8"));
   assert.ok(isRecord(saved) && saved.schema === 1 && isRecord(saved.binaries));
   assert.deepEqual(saved.identity, clearOracleIdentity(), "Native ncurses oracle identity changed");
+  assert.deepEqual(
+    Object.keys(saved.binaries).sort(),
+    Array.from(oracleBinaries),
+    "Native ncurses oracle binary inventory changed",
+  );
   const binDir = resolve(root, "bin");
+  assert.ok(lstatSync(binDir).isDirectory(), `Oracle bin is not a directory: ${binDir}`);
+  assert.deepEqual(
+    readdirSync(binDir).sort(),
+    Array.from(oracleBinaries),
+    `Oracle bin contains unexpected entries: ${binDir}`,
+  );
   const clear = resolve(binDir, "clear");
   const tic = resolve(binDir, "tic");
   const infocmp = resolve(binDir, "infocmp");
   const terminfo = resolve(root, "terminfo");
-  assert.equal(fileSha256(clear), saved.binaries.clear, "Native clear oracle hash changed");
-  assert.equal(fileSha256(tic), saved.binaries.tic, "Native tic hash changed");
-  assert.equal(fileSha256(infocmp), saved.binaries.infocmp, "Native infocmp hash changed");
-  assert.ok(existsSync(resolve(terminfo, "x/xterm")), "Pinned terminfo xterm missing");
-  assert.ok(existsSync(resolve(terminfo, "g/ghostty")), "Pinned terminfo ghostty missing");
+  for (const [name, binary] of [
+    ["clear", clear],
+    ["tic", tic],
+    ["infocmp", infocmp],
+  ] as const) {
+    assertExecutableFile(binary, `Oracle ${name} is not an executable file: ${binary}`);
+    assert.equal(fileSha256(binary), saved.binaries[name], `Native ${name} oracle hash changed`);
+  }
+  assert.ok(lstatSync(terminfo).isDirectory(), `Oracle terminfo is not a directory: ${terminfo}`);
+  assertRegularFile(resolve(terminfo, "x/xterm"), "Pinned terminfo xterm missing");
+  assertRegularFile(resolve(terminfo, "g/ghostty"), "Pinned terminfo ghostty missing");
   const version = runCommand(clear, ["-V"], { cwd: root }).toString("utf8").trim();
   assert.equal(version, clearSourceLock.oracle.version, "Unexpected native clear version");
   return {
@@ -206,6 +267,46 @@ export function verifyNativeClearOracle(root = oracleRoot()): NativeClearOracle 
     version,
     clearSha256: String(saved.binaries.clear),
   };
+}
+
+/**
+ * Copy a built directory into a private sibling directory on destinationPath's
+ * filesystem, verify it, and publish via same-filesystem rename without ever
+ * deleting unowned or non-empty pre-existing data.
+ */
+export function publishDirectoryAtomically(
+  sourceDir: string,
+  destinationPath: string,
+  verify: (stagedDir: string) => void,
+): void {
+  const target = resolve(destinationPath);
+  const initialState = inspectOracleDestination(target);
+  assert.notEqual(
+    initialState,
+    "populated-dir",
+    `Refusing to overwrite non-empty oracle destination: ${target}`,
+  );
+  const parent = dirname(target);
+  mkdirSync(parent, { recursive: true });
+  const siblingStage = mkdtempSync(resolve(parent, ".ncurses-oracle-stage-"));
+  try {
+    cpSync(sourceDir, siblingStage, {
+      recursive: true,
+      verbatimSymlinks: true,
+      force: true,
+    });
+    verify(siblingStage);
+    const currentState = inspectOracleDestination(target);
+    assert.notEqual(
+      currentState,
+      "populated-dir",
+      `Refusing to overwrite non-empty oracle destination: ${target}`,
+    );
+    if (currentState === "empty-dir") rmdirSync(target);
+    renameSync(siblingStage, target);
+  } finally {
+    rmSync(siblingStage, { recursive: true, force: true });
+  }
 }
 
 function extractArchive(archive: string, destination: string): void {
@@ -221,13 +322,8 @@ function extractArchive(archive: string, destination: string): void {
 }
 
 function buildNativeOracleUnlocked(archive: string, root: string): NativeClearOracle {
-  if (existsSync(resolve(root, "metadata.json"))) {
-    try {
-      return verifyNativeClearOracle(root);
-    } catch {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
+  const state = inspectOracleDestination(root);
+  if (state === "populated-dir") return verifyNativeClearOracle(root);
   const baseScratch = existsSync(scratchRoot()) ? scratchRoot() : tmpdir();
   mkdirSync(baseScratch, { recursive: true });
   const work = mkdtempSync(resolve(baseScratch, "waffle-ncurses-native-"));
@@ -271,7 +367,7 @@ function buildNativeOracleUnlocked(archive: string, root: string): NativeClearOr
         "--disable-widec",
         "--enable-ext-funcs",
         "--enable-ext-colors",
-        `--with-default-terminfo-dir=${terminfoDir}`,
+        `--with-default-terminfo-dir=${resolve(root, "terminfo")}`,
       ],
       { cwd: build, env },
     );
@@ -284,7 +380,7 @@ function buildNativeOracleUnlocked(archive: string, root: string): NativeClearOr
       cwd: build,
       env,
     });
-    for (const binary of ["tic", "infocmp", "clear"]) {
+    for (const binary of oracleBinaries) {
       const target = resolve(binDir, binary);
       copyFileSync(resolve(build, "progs", binary), target);
       chmodSync(target, 0o755);
@@ -303,9 +399,9 @@ function buildNativeOracleUnlocked(archive: string, root: string): NativeClearOr
       resolve(stage, "metadata.json"),
       JSON.stringify({ schema: 1, identity, binaries }, null, 2) + "\n",
     );
-    mkdirSync(dirname(root), { recursive: true });
-    rmSync(root, { recursive: true, force: true });
-    renameSync(stage, root);
+    publishDirectoryAtomically(stage, root, (stagedDir) => {
+      verifyNativeClearOracle(stagedDir);
+    });
     return verifyNativeClearOracle(root);
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -314,13 +410,8 @@ function buildNativeOracleUnlocked(archive: string, root: string): NativeClearOr
 
 export async function ensureNativeClearOracle(root = oracleRoot()): Promise<NativeClearOracle> {
   verifyClearSourceFiles();
-  if (existsSync(resolve(root, "metadata.json"))) {
-    try {
-      return verifyNativeClearOracle(root);
-    } catch {
-      // Rebuild stale oracle under flock below.
-    }
-  }
+  const state = inspectOracleDestination(root);
+  if (state === "populated-dir") return verifyNativeClearOracle(root);
   const archive = await ensureArchive();
   mkdirSync(cacheRoot, { recursive: true });
   const lockFile = resolve(cacheRoot, "native-oracle.lock");
