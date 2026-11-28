@@ -39,7 +39,8 @@ export function isDict(value: unknown): value is PlistDict {
 }
 
 function width(value: number): number {
-  return value < 256 ? 1 : value < 65536 ? 2 : 4;
+  if (value < 256) return 1;
+  return value < 65536 ? 2 : 4;
 }
 
 function uint(value: number, size: number): Buffer {

@@ -143,15 +143,13 @@ async function start(
 ): Promise<void> {
   if (fs) throw new Error("filesystem already started");
   holdOwnershipLoss = gatedRecovery === "recovered";
+  let workerURL = "/fs-worker.js";
+  if (holdOwnershipLoss) workerURL = `${recoveryWorkerURL}?recovered`;
+  else if (gatedRecovery) workerURL = recoveryWorkerURL;
   const options: SharedFilesystemOptions = withVfsImplementation(
     backend === "opfs" ? "opfs-memory" : "indexeddb",
     {
-      workerURL:
-        gatedRecovery === "recovered"
-          ? `${recoveryWorkerURL}?recovered`
-          : gatedRecovery
-            ? recoveryWorkerURL
-            : "/fs-worker.js",
+      workerURL,
       name,
       mode: "fast",
       onStateChange: record,

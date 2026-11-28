@@ -1,5 +1,5 @@
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 9;
+export const INTERRUPT_REWRITER_REVISION = 11;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -739,13 +739,21 @@ function rewriteImportSection(
   return { ...summary, bytes: writer.finish() };
 }
 
-/** Rewrite a private synchronous snapshot without copying it again. */
-export function rewriteInterruptsOwned(
-  bytes: Uint8Array<ArrayBuffer>,
-  options: InterruptRewriteOptions = {},
-): Uint8Array<ArrayBuffer> {
-  const { interval, policy, supervised, addedImports } = rewriteSettings(options);
-  if (!WebAssembly.validate(bytes)) fail("original module is not valid WebAssembly");
+type Sections = Map<number, Uint8Array>;
+
+function checkCustomSection(data: Uint8Array): void {
+  const name = new Reader(data).name();
+  if (
+    name === "linking" ||
+    name === "dylink" ||
+    name.startsWith("dylink.") ||
+    name.startsWith("reloc.")
+  ) {
+    fail(`linker metadata ${name} is unsupported`);
+  }
+}
+
+function readSections(bytes: Uint8Array): Sections {
   const reader = new Reader(bytes);
   const header = reader.take(8);
   if (!header.every((byte, i) => byte === HEADER[i])) fail("not a core Wasm version 1 module");
@@ -755,15 +763,7 @@ export function rewriteInterruptsOwned(
     const id = reader.byte();
     const data = reader.take(reader.u32());
     if (id === 0) {
-      const name = new Reader(data).name();
-      if (
-        name === "linking" ||
-        name === "dylink" ||
-        name.startsWith("dylink.") ||
-        name.startsWith("reloc.")
-      ) {
-        fail(`linker metadata ${name} is unsupported`);
-      }
+      checkCustomSection(data);
       continue;
     }
     const order = SECTION_ORDER.indexOf(id);
@@ -772,22 +772,19 @@ export function rewriteInterruptsOwned(
     previousSection = order;
     sections.set(id, data);
   }
-  const get = (id: number) => new Reader(sections.get(id) ?? new Uint8Array([0]));
-  let importedFunctions = 0;
-  let globals = 0;
-  let memories = 0;
+  return sections;
+}
 
-  const types = rewriteTypeSection(get(1), supervised);
-  const functionTypes = types.functionTypes;
-  const typeCount = functionTypes.length;
-  sections.set(1, types.bytes);
-  const importSummary = rewriteImportSection(get(2), functionTypes, supervised);
-  importedFunctions = importSummary.importedFunctions;
-  memories += importSummary.memories;
-  globals += importSummary.globals;
-  sections.set(2, importSummary.bytes);
+function sectionReader(sections: Sections, id: number): Reader {
+  return new Reader(sections.get(id) ?? new Uint8Array([0]));
+}
 
-  const functionReader = get(3);
+function rewriteFunctionSection(
+  sections: Sections,
+  supervised: boolean,
+  typeCount: number,
+): number {
+  const functionReader = sectionReader(sections, 3);
   const functionCount = functionReader.u32();
   const functionStart = functionReader.position;
   for (let i = 0; i < functionCount; i++) functionReader.u32();
@@ -800,40 +797,37 @@ export function rewriteInterruptsOwned(
     writer.u32(typeCount + 2);
     sections.set(3, writer.finish());
   }
+  return functionCount;
+}
 
-  const tableReader = get(4);
+function validateTables(tableReader: Reader): void {
   const tables = tableReader.u32();
   for (let i = 0; i < tables; i++) {
     referenceType(tableReader);
     limits(tableReader, false);
   }
   tableReader.done();
-  const memoryReader = get(5);
+}
+
+function validateMemories(
+  memoryReader: Reader,
+  imports: ReturnType<typeof validateImports>,
+  supervised: boolean,
+): void {
   const memoryCount = memoryReader.u32();
-  memories += memoryCount;
-  if (memories > 1) fail("multi-memory is unsupported");
+  if (imports.memories + memoryCount > 1) fail("multi-memory is unsupported");
   for (let i = 0; i < memoryCount; i++) limits(memoryReader, true);
   memoryReader.done();
-  if (supervised && (importSummary.sharedEnvMemories !== 1 || memoryCount !== 0))
+  if (supervised && (imports.sharedEnvMemories !== 1 || memoryCount !== 0))
     fail("supervised threads require one imported shared env.memory with a maximum");
+}
 
-  const tags = importSummary.tags + tagSection(get(13), functionTypes);
-
-  const globalReader = get(6);
-  const definedGlobals = globalReader.u32();
-  globals += definedGlobals;
-  const context: InstructionContext = {
-    importedFunctions,
-    addedImports,
-    waits: supervised
-      ? {
-          wait32: importedFunctions + addedImports + functionCount,
-          wait64: importedFunctions + addedImports + functionCount + 1,
-        }
-      : null,
-    tags,
-    checkpoint: checkpoint(globals, importedFunctions, interval),
-  };
+function rewriteGlobalSection(
+  globalReader: Reader,
+  definedGlobals: number,
+  context: InstructionContext,
+  interval: number,
+): Uint8Array {
   const globalWriter = new Writer();
   globalWriter.u32(definedGlobals + 1);
   for (let i = 0; i < definedGlobals; i++) {
@@ -849,9 +843,11 @@ export function rewriteInterruptsOwned(
   globalWriter.byte(0x41);
   globalWriter.i32(interval);
   globalWriter.byte(0x0b);
-  sections.set(6, globalWriter.finish());
+  return globalWriter.finish();
+}
 
-  const exportReader = get(7);
+function rewriteExportSection(sections: Sections, context: InstructionContext): void {
+  const exportReader = sectionReader(sections, 7);
   const exportWriter = new Writer();
   const exportCount = exportReader.u32();
   exportWriter.u32(exportCount);
@@ -862,51 +858,72 @@ export function rewriteInterruptsOwned(
     if (kind > 4) fail("unsupported export kind");
     exportWriter.bytes(exportReader.bytes.subarray(start, exportReader.position));
     const index = exportReader.u32();
-    if (kind === 4 && index >= tags) fail("invalid exported tag index");
+    if (kind === 4 && index >= context.tags) fail("invalid exported tag index");
     exportWriter.u32(kind === 0 ? shifted(index, context) : index);
   }
   exportReader.done();
   if (sections.has(7)) sections.set(7, exportWriter.finish());
-  const start = sections.get(8);
-  if (start) {
-    const reader = new Reader(start);
-    const writer = new Writer();
-    writer.u32(shifted(reader.u32(), context));
-    reader.done();
-    sections.set(8, writer.finish());
-  }
+}
 
-  const elementReader = get(9);
+function rewriteStartSection(sections: Sections, context: InstructionContext): void {
+  const start = sections.get(8);
+  if (!start) return;
+  const reader = new Reader(start);
+  const writer = new Writer();
+  writer.u32(shifted(reader.u32(), context));
+  reader.done();
+  sections.set(8, writer.finish());
+}
+
+function rewriteElementSegment(
+  elementReader: Reader,
+  elementWriter: Writer,
+  context: InstructionContext,
+): void {
+  const flags = elementReader.u32();
+  if (flags > 7) fail("unsupported element segment flags");
+  elementWriter.u32(flags);
+  if (flags === 2 || flags === 6) elementWriter.u32(elementReader.u32());
+  if (flags === 0 || flags === 2 || flags === 4 || flags === 6)
+    instructions(elementReader, elementWriter, context, true);
+  if (flags === 1 || flags === 2 || flags === 3) {
+    if (elementReader.byte() !== 0) fail("unsupported element kind");
+    elementWriter.byte(0);
+  }
+  if (flags === 5 || flags === 6 || flags === 7) {
+    const start = elementReader.position;
+    referenceType(elementReader);
+    elementWriter.bytes(elementReader.bytes.subarray(start, elementReader.position));
+  }
+  const count = elementReader.u32();
+  elementWriter.u32(count);
+  for (let j = 0; j < count; j++) {
+    if (flags < 4) elementWriter.u32(shifted(elementReader.u32(), context));
+    else instructions(elementReader, elementWriter, context, true);
+  }
+}
+
+function rewriteElementSection(sections: Sections, context: InstructionContext): void {
+  const elementReader = sectionReader(sections, 9);
   const elementWriter = new Writer();
   const elementCount = elementReader.u32();
   elementWriter.u32(elementCount);
   for (let i = 0; i < elementCount; i++) {
-    const flags = elementReader.u32();
-    if (flags > 7) fail("unsupported element segment flags");
-    elementWriter.u32(flags);
-    if (flags === 2 || flags === 6) elementWriter.u32(elementReader.u32());
-    if (flags === 0 || flags === 2 || flags === 4 || flags === 6)
-      instructions(elementReader, elementWriter, context, true);
-    if (flags === 1 || flags === 2 || flags === 3) {
-      if (elementReader.byte() !== 0) fail("unsupported element kind");
-      elementWriter.byte(0);
-    }
-    if (flags === 5 || flags === 6 || flags === 7) {
-      const start = elementReader.position;
-      referenceType(elementReader);
-      elementWriter.bytes(elementReader.bytes.subarray(start, elementReader.position));
-    }
-    const count = elementReader.u32();
-    elementWriter.u32(count);
-    for (let j = 0; j < count; j++) {
-      if (flags < 4) elementWriter.u32(shifted(elementReader.u32(), context));
-      else instructions(elementReader, elementWriter, context, true);
-    }
+    rewriteElementSegment(elementReader, elementWriter, context);
   }
   elementReader.done();
   if (sections.has(9)) sections.set(9, elementWriter.finish());
+}
 
-  const codeReader = get(10);
+function rewriteCodeSection(
+  sections: Sections,
+  context: InstructionContext,
+  functionCount: number,
+  settings: ReturnType<typeof rewriteSettings>,
+): void {
+  const { policy, supervised } = settings;
+  const { importedFunctions } = context;
+  const codeReader = sectionReader(sections, 10);
   const codeWriter = new Writer(sections.get(10)?.length);
   const bodies = codeReader.u32();
   if (bodies !== functionCount) fail("function/code count mismatch");
@@ -934,8 +951,10 @@ export function rewriteInterruptsOwned(
     appendWaitWrapper(codeWriter, importedFunctions + 2);
   }
   if (sections.has(10) || supervised) sections.set(10, codeWriter.finish());
+}
 
-  const dataReader = get(11);
+function rewriteDataSection(sections: Sections, context: InstructionContext): void {
+  const dataReader = sectionReader(sections, 11);
   const dataWriter = new Writer();
   const segments = dataReader.u32();
   dataWriter.u32(segments);
@@ -960,7 +979,10 @@ export function rewriteInterruptsOwned(
     if (reader.u32() !== segments) fail("data count mismatch");
     reader.done();
   }
-  const output = new Writer(bytes.length + 256);
+}
+
+function writeModule(sections: Sections, capacity: number): Uint8Array<ArrayBuffer> {
+  const output = new Writer(capacity);
   output.bytes(HEADER);
   for (const id of SECTION_ORDER) {
     const data = sections.get(id);
@@ -972,4 +994,47 @@ export function rewriteInterruptsOwned(
   const result = output.finish();
   if (!WebAssembly.validate(result)) fail("rewritten module failed validation");
   return result;
+}
+
+/** Rewrite a private synchronous snapshot without copying it again. */
+export function rewriteInterruptsOwned(
+  bytes: Uint8Array<ArrayBuffer>,
+  options: InterruptRewriteOptions = {},
+): Uint8Array<ArrayBuffer> {
+  const settings = rewriteSettings(options);
+  const { interval, supervised, addedImports } = settings;
+  if (!WebAssembly.validate(bytes)) fail("original module is not valid WebAssembly");
+  const sections = readSections(bytes);
+
+  const { functionTypes, bytes: types } = rewriteTypeSection(
+    sectionReader(sections, 1),
+    supervised,
+  );
+  sections.set(1, types);
+  const imports = rewriteImportSection(sectionReader(sections, 2), functionTypes, supervised);
+  sections.set(2, imports.bytes);
+
+  const functionCount = rewriteFunctionSection(sections, supervised, functionTypes.length);
+  validateTables(sectionReader(sections, 4));
+  validateMemories(sectionReader(sections, 5), imports, supervised);
+  const tags = imports.tags + tagSection(sectionReader(sections, 13), functionTypes);
+
+  const globalReader = sectionReader(sections, 6);
+  const definedGlobals = globalReader.u32();
+  const { importedFunctions } = imports;
+  const firstWaitWrapper = importedFunctions + addedImports + functionCount;
+  const context: InstructionContext = {
+    importedFunctions,
+    addedImports,
+    waits: supervised ? { wait32: firstWaitWrapper, wait64: firstWaitWrapper + 1 } : null,
+    tags,
+    checkpoint: checkpoint(imports.globals + definedGlobals, importedFunctions, interval),
+  };
+  sections.set(6, rewriteGlobalSection(globalReader, definedGlobals, context, interval));
+  rewriteExportSection(sections, context);
+  rewriteStartSection(sections, context);
+  rewriteElementSection(sections, context);
+  rewriteCodeSection(sections, context, functionCount, settings);
+  rewriteDataSection(sections, context);
+  return writeModule(sections, bytes.length + 256);
 }

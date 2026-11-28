@@ -9,8 +9,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { generate } from "../tooling/gpu-stream.ts";
-import { CommandCleanupError, runOwned } from "./owned-command.ts";
+import { generate } from "./gpu-stream.ts";
+import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const repositoryRoot = resolve(packageRoot, "../..");
@@ -33,7 +33,7 @@ const flags = [
   "-Wl,--strip-debug",
 ];
 const inputs = [
-  "scripts/build-gpu-fixture.ts",
+  "tooling/build-gpu-fixture.ts",
   "scripts/owned-command.ts",
   "tests/fixtures/gpu/triangle.c",
   "tests/fixtures/gpu/scene.c",

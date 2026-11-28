@@ -56,6 +56,17 @@ function vector(name: string): Uint8Array {
   if (!entry) throw new Error("Missing independent golden vector");
   return hex(entry.hex);
 }
+function omittedLimits(): WireObject {
+  const limits: WireObject = {};
+  for (const field of gpuStream.structs.limits.fields) {
+    if (field.type.startsWith("chain")) {
+      limits[field.name] = [];
+      continue;
+    }
+    limits[field.name] = field.type === "uint64" ? 0xffffffffffffffffn : 0xffffffff;
+  }
+  return limits;
+}
 function passDescriptor() {
   return {
     next_in_chain: [],
@@ -414,13 +425,7 @@ describe("generated-layout GPU replay", () => {
     const table = new HandleTable({}, () => {});
     const lower = new DescriptorLowering(table);
     try {
-      const limits: WireObject = {};
-      for (const field of gpuStream.structs.limits.fields)
-        limits[field.name] = field.type.startsWith("chain")
-          ? []
-          : field.type === "uint64"
-            ? 0xffffffffffffffffn
-            : 0xffffffff;
+      const limits = omittedLimits();
       expect(lower.dictionary("limits", limits)).toEqual({});
       expect(() =>
         lower.dictionary("limits", { ...limits, max_buffer_size: 9007199254740992n }),

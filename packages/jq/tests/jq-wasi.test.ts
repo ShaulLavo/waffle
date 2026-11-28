@@ -38,20 +38,27 @@ const selectedNames = new Set([
 ]);
 const selected = jqCases.filter((fixture) => selectedNames.has(fixture.name));
 
+interface JqRunOptions {
+  readonly executable?: string;
+  readonly cwd?: string;
+  readonly stdin?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly omitPwd?: boolean;
+}
+
 function makeRequest(
   session: FamilyAcceptanceSession,
   args: readonly string[],
-  options: {
-    readonly executable?: string;
-    readonly stdin?: string;
-    readonly env?: Readonly<Record<string, string>>;
-  } = {},
+  options: JqRunOptions = {},
 ): LaunchRequest {
+  const baseEnv: Record<string, string> = options.omitPwd
+    ? { PATH: "/usr/bin:/bin", NO_COLOR: "1" }
+    : { PATH: "/usr/bin:/bin", PWD: options.cwd ?? "/", NO_COLOR: "1" };
   return {
     executable: options.executable ?? "/usr/bin/jq",
     argv: ["jq"].concat(args),
-    cwd: "/",
-    env: { PATH: "/usr/bin:/bin", PWD: "/", NO_COLOR: "1", ...options.env },
+    cwd: options.cwd ?? "/",
+    env: { ...baseEnv, ...options.env },
     fds: [
       { child: 0, parent: session.filledPipe(options.stdin ?? "") },
       { child: 1, parent: 1 },
@@ -63,11 +70,7 @@ function makeRequest(
 async function runJq(
   session: FamilyAcceptanceSession,
   args: readonly string[],
-  options: {
-    readonly executable?: string;
-    readonly stdin?: string;
-    readonly env?: Readonly<Record<string, string>>;
-  } = {},
+  options: JqRunOptions = {},
 ) {
   const launched = makeRequest(session, args, options);
   try {
@@ -95,7 +98,7 @@ async function proveOracleParity(session: FamilyAcceptanceSession) {
   }
 }
 
-async function proveRootFilesystemOperations(session: FamilyAcceptanceSession) {
+async function seedCwdFixtures(session: FamilyAcceptanceSession) {
   await session.filesystem.mkdirp("/mods");
   await session.filesystem.writeFile("/a.json", '{"id":1,"name":"alpha"}\n');
   await session.filesystem.writeFile("/b.json", '{"id":2,"name":"beta"}\n');
@@ -103,40 +106,98 @@ async function proveRootFilesystemOperations(session: FamilyAcceptanceSession) {
   await session.filesystem.writeFile("/raw.txt", "hello from rawfile");
   await session.filesystem.writeFile("/mods/helper.jq", "def twice: . * 2;\n");
 
-  // Multi-file -s must emit one combined array (upstream jq behavior, unlike jaq).
-  const multiSlurp = await runJq(session, ["-s", "-c", "map(.id)", "a.json", "b.json"], {
+  await session.filesystem.mkdirp("/work/sub/mods");
+  await session.filesystem.writeFile("/work/sub/a.json", '{"id":10,"name":"sub-alpha"}\n');
+  await session.filesystem.writeFile("/work/sub/b.json", '{"id":32,"name":"sub-beta"}\n');
+  await session.filesystem.writeFile("/work/sub/filter.jq", 'sub("(?<tag>[a-z]+)"; "[\\(.tag)]")');
+  await session.filesystem.writeFile("/work/sub/raw.txt", "sub-rawfile");
+  await session.filesystem.writeFile("/work/sub/mods/helper.jq", "def twice: . * 2;\n");
+
+  await session.filesystem.mkdirp("/wrong/mods");
+  await session.filesystem.writeFile("/wrong/a.json", '{"id":999,"name":"wrong-decoy"}\n');
+  await session.filesystem.writeFile("/wrong/b.json", '{"id":998,"name":"wrong-decoy"}\n');
+  await session.filesystem.writeFile("/wrong/filter.jq", '"WRONG"');
+  await session.filesystem.writeFile("/wrong/raw.txt", "wrong-rawfile");
+  await session.filesystem.writeFile("/wrong/mods/helper.jq", "def twice: 0;\n");
+}
+
+async function proveFilesystemAndCwdOperations(session: FamilyAcceptanceSession) {
+  await seedCwdFixtures(session);
+
+  // Root cwd operations, including multi-file -s combined array (upstream jq behavior).
+  const rootSlurp = await runJq(session, ["-s", "-c", "map(.id)", "a.json", "b.json"], {
     executable: "/bin/jq",
   });
-  assert.equal(multiSlurp.exit.kind === "exited" && multiSlurp.exit.code, 0);
-  assert.equal(decoder.decode(multiSlurp.stdout), "[1,2]\n");
+  assert.equal(rootSlurp.exit.kind === "exited" && rootSlurp.exit.code, 0);
+  assert.equal(decoder.decode(rootSlurp.stdout), "[1,2]\n");
 
-  const filterFile = await runJq(session, ["-r", "-f", "filter.jq"], { stdin: '"world"' });
-  assert.equal(filterFile.exit.kind === "exited" && filterFile.exit.code, 0);
-  assert.equal(decoder.decode(filterFile.stdout), "<world>\n");
+  // Non-root cwd (/work/sub) via shared K2 startup with PWD absent and forged (/wrong).
+  const cwdVariants: readonly {
+    readonly label: string;
+    readonly options: JqRunOptions;
+    readonly expectedPwd: string;
+  }[] = [
+    {
+      label: "absent PWD",
+      options: { cwd: "/work/sub", omitPwd: true },
+      expectedPwd: "null\n",
+    },
+    {
+      label: "forged PWD",
+      options: { cwd: "/work/sub", env: { PWD: "/wrong" } },
+      expectedPwd: '"/wrong"\n',
+    },
+  ];
 
-  const moduleImport = await runJq(session, ["-n", "-L", "mods", 'include "helper"; 21 | twice']);
-  assert.equal(moduleImport.exit.kind === "exited" && moduleImport.exit.code, 0);
-  assert.equal(decoder.decode(moduleImport.stdout), "42\n");
+  for (const variant of cwdVariants) {
+    const multiSlurp = await runJq(session, ["-s", "-c", "map(.id)", "a.json", "b.json"], {
+      ...variant.options,
+      executable: "/bin/jq",
+    });
+    assert.equal(multiSlurp.exit.kind === "exited" && multiSlurp.exit.code, 0, variant.label);
+    assert.equal(decoder.decode(multiSlurp.stdout), "[10,32]\n", variant.label);
 
-  const fileArgs = await runJq(session, [
-    "-n",
-    "-c",
-    "--rawfile",
-    "txt",
-    "raw.txt",
-    "--slurpfile",
-    "items",
-    "a.json",
-    "{txt: $txt, first: $items[0].name}",
-  ]);
-  assert.equal(fileArgs.exit.kind === "exited" && fileArgs.exit.code, 0);
-  assert.equal(decoder.decode(fileArgs.stdout), '{"txt":"hello from rawfile","first":"alpha"}\n');
+    const filterFile = await runJq(session, ["-r", "-f", "filter.jq"], {
+      ...variant.options,
+      stdin: '"world"',
+    });
+    assert.equal(filterFile.exit.kind === "exited" && filterFile.exit.code, 0, variant.label);
+    assert.equal(decoder.decode(filterFile.stdout), "[world]\n", variant.label);
 
-  const pwdPreserved = await runJq(session, ["-n", "-r", "env.PWD"], {
-    env: { PWD: "/preserved-env-pwd" },
-  });
-  assert.equal(pwdPreserved.exit.kind === "exited" && pwdPreserved.exit.code, 0);
-  assert.equal(decoder.decode(pwdPreserved.stdout), "/preserved-env-pwd\n");
+    const moduleImport = await runJq(
+      session,
+      ["-n", "-L", "mods", 'include "helper"; 21 | twice'],
+      variant.options,
+    );
+    assert.equal(moduleImport.exit.kind === "exited" && moduleImport.exit.code, 0, variant.label);
+    assert.equal(decoder.decode(moduleImport.stdout), "42\n", variant.label);
+
+    const fileArgs = await runJq(
+      session,
+      [
+        "-n",
+        "-c",
+        "--rawfile",
+        "txt",
+        "raw.txt",
+        "--slurpfile",
+        "items",
+        "a.json",
+        "{txt: $txt, first: $items[0].name}",
+      ],
+      variant.options,
+    );
+    assert.equal(fileArgs.exit.kind === "exited" && fileArgs.exit.code, 0, variant.label);
+    assert.equal(
+      decoder.decode(fileArgs.stdout),
+      '{"txt":"sub-rawfile","first":"sub-alpha"}\n',
+      variant.label,
+    );
+
+    const pwdPreserved = await runJq(session, ["-n", "-c", "env.PWD"], variant.options);
+    assert.equal(pwdPreserved.exit.kind === "exited" && pwdPreserved.exit.code, 0, variant.label);
+    assert.equal(decoder.decode(pwdPreserved.stdout), variant.expectedPwd, variant.label);
+  }
 }
 
 async function proveBoundedDepthInWorker(session: FamilyAcceptanceSession) {
@@ -195,7 +256,7 @@ async function proveInterruption(session: FamilyAcceptanceSession) {
 
 async function proveJq(session: FamilyAcceptanceSession) {
   await proveOracleParity(session);
-  await proveRootFilesystemOperations(session);
+  await proveFilesystemAndCwdOperations(session);
   await proveBoundedDepthInWorker(session);
   await proveInterruption(session);
 }
@@ -300,6 +361,27 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
     assert.ok(existsSync(resolve(installedJq, "licenses/oniguruma-COPYING.txt")));
     assert.ok(existsSync(resolve(installedJq, "licenses/wasi-libc.json")));
 
+    const receipt = JSON.parse(
+      readFileSync(resolve(installedJq, "dist/jq.sizes.json"), "utf8"),
+    ) as {
+      startupRouteId: string;
+      commandCwd: string;
+      libcRecipeIdentity: string;
+      commandCwdObjectSha256: string;
+    };
+    assert.equal(receipt.startupRouteId, "jq-upstream-c");
+    assert.equal(receipt.commandCwd, "shared");
+    assert.match(receipt.libcRecipeIdentity, /^[0-9a-f]{64}$/);
+    assert.match(receipt.commandCwdObjectSha256, /^[0-9a-f]{64}$/);
+
+    const packedModule = new WebAssembly.Module(readFileSync(resolve(installedJq, "dist/jq.wasm")));
+    assert.ok(
+      WebAssembly.Module.imports(packedModule).some(
+        (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
+      ),
+      "packed dist/jq.wasm must import runtime_proc.cwd",
+    );
+
     const script = [
       'import assert from "node:assert/strict";',
       'import { realpathSync } from "node:fs";',
@@ -323,21 +405,48 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
       "});",
       "try {",
       "  await runtime.programs.ready;",
-      '  await runtime.filesystem.writeFile("/one.json", \'{"n":10}\\n\');',
-      '  await runtime.filesystem.writeFile("/two.json", \'{"n":32}\\n\');',
-      '  const slurp = await startCommand(runtime, "/bin/jq", {',
-      '    filesystem: "runtime-root",',
-      '    args: ["-s", "-c", "map(.n) | add", "one.json", "two.json"],',
-      '    cwd: "/",',
-      '    env: { PATH: "/usr/bin:/bin", NO_COLOR: "1" },',
-      "  }).result;",
-      '  assert.equal(slurp.exit?.kind === "exited" && slurp.exit.code, 0);',
-      '  assert.equal(decoder.decode(slurp.stdout.bytes), "42\\n");',
+      '  await runtime.filesystem.mkdirp("/work/sub/mods");',
+      '  await runtime.filesystem.mkdirp("/wrong/mods");',
+      '  await runtime.filesystem.writeFile("/work/sub/one.json", \'{"n":10}\\n\');',
+      '  await runtime.filesystem.writeFile("/work/sub/two.json", \'{"n":32}\\n\');',
+      '  await runtime.filesystem.writeFile("/work/sub/mods/helper.jq", "def add1: . + 1;\\n");',
+      '  await runtime.filesystem.writeFile("/wrong/one.json", \'{"n":999}\\n\');',
+      '  await runtime.filesystem.writeFile("/wrong/two.json", \'{"n":998}\\n\');',
+      '  await runtime.filesystem.writeFile("/wrong/mods/helper.jq", "def add1: 0;\\n");',
+      "  for (const variant of [",
+      '    { env: { PATH: "/usr/bin:/bin", NO_COLOR: "1" }, expectedPwd: "null\\n" },',
+      '    { env: { PATH: "/usr/bin:/bin", PWD: "/wrong", NO_COLOR: "1" }, expectedPwd: \'"/wrong"\\n\' },',
+      "  ]) {",
+      '    const slurp = await startCommand(runtime, "/bin/jq", {',
+      '      filesystem: "runtime-root",',
+      '      args: ["-s", "-c", "map(.n) | add", "one.json", "two.json"],',
+      '      cwd: "/work/sub",',
+      "      env: variant.env,",
+      "    }).result;",
+      '    assert.equal(slurp.exit?.kind === "exited" && slurp.exit.code, 0);',
+      '    assert.equal(decoder.decode(slurp.stdout.bytes), "42\\n");',
+      '    const mod = await startCommand(runtime, "/usr/bin/jq", {',
+      '      filesystem: "runtime-root",',
+      '      args: ["-n", "-L", "mods", \'include "helper"; 41 | add1\'],',
+      '      cwd: "/work/sub",',
+      "      env: variant.env,",
+      "    }).result;",
+      '    assert.equal(mod.exit?.kind === "exited" && mod.exit.code, 0);',
+      '    assert.equal(decoder.decode(mod.stdout.bytes), "42\\n");',
+      '    const pwd = await startCommand(runtime, "/usr/bin/jq", {',
+      '      filesystem: "runtime-root",',
+      '      args: ["-n", "-c", "env.PWD"],',
+      '      cwd: "/work/sub",',
+      "      env: variant.env,",
+      "    }).result;",
+      '    assert.equal(pwd.exit?.kind === "exited" && pwd.exit.code, 0);',
+      "    assert.equal(decoder.decode(pwd.stdout.bytes), variant.expectedPwd);",
+      "  }",
       '  const regex = await startCommand(runtime, "/usr/bin/jq", {',
       '    filesystem: "runtime-root",',
       `    args: ["-c", ${JSON.stringify('[scan("\\\\p{L}+")]')}],`,
       "    stdin: encoder.encode('\"שלום café 123\"'),",
-      '    cwd: "/",',
+      '    cwd: "/work/sub",',
       '    env: { PATH: "/usr/bin:/bin", NO_COLOR: "1" },',
       "  }).result;",
       '  assert.equal(regex.exit?.kind === "exited" && regex.exit.code, 0);',
@@ -346,7 +455,7 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
       '    filesystem: "runtime-root",',
       '    args: ["."],',
       '    stdin: encoder.encode("[".repeat(600) + "]".repeat(600)),',
-      '    cwd: "/",',
+      '    cwd: "/work/sub",',
       '    env: { PATH: "/usr/bin:/bin", NO_COLOR: "1" },',
       "  }).result;",
       '  assert.equal(deep.exit?.kind === "exited" && deep.exit.code, 5);',

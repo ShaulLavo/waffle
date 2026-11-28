@@ -4,8 +4,10 @@ import { resolve } from "node:path";
 import { jqCases, type JqCase } from "../tests/jq-cases.ts";
 import { runEvaluator } from "../tests/evaluator-command.ts";
 import { executeNative, readOracle, type JqObservation } from "../tests/record-jq-oracle.ts";
+import { workspaceRoot } from "./build-config.ts";
 
 const root = resolve(import.meta.dirname, "..");
+const wasiHarness = resolve(workspaceRoot, "tools/program-wasi-command.ts");
 const nativeIndex = process.argv.indexOf("--native");
 const native = nativeIndex < 0 ? undefined : process.argv[nativeIndex + 1];
 assert.ok(
@@ -13,7 +15,6 @@ assert.ok(
   "Use [--native <jq executable>]",
 );
 const oracle = readOracle();
-const wasmtime = process.env.WASMTIME ?? "wasmtime";
 
 function executeWasm(fixture: JqCase): JqObservation {
   const env = Object.entries(fixture.env ?? {}).flatMap(([key, value]) => [
@@ -24,8 +25,12 @@ function executeWasm(fixture: JqCase): JqObservation {
   assert.ok(existsSync(guest), "Build dist/jq.wasm first");
   const result = runEvaluator({
     name: fixture.name,
-    executable: wasmtime,
-    args: ["run"].concat(env, ["--argv0", "jq", guest], fixture.args),
+    executable: process.execPath,
+    args: ["--no-warnings=ExperimentalWarning", wasiHarness, "--cwd", "/", "--argv0", "jq"].concat(
+      env,
+      ["--", guest],
+      fixture.args,
+    ),
     input: fixture.stdin ?? "",
   });
   assert.equal(result.signal, null, fixture.name);

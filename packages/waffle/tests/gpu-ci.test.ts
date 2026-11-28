@@ -47,7 +47,7 @@ test("GPU source freshness covers schema, generated C layouts and the handwritte
   expect(
     (
       producer.match(
-        /run: bun packages\/waffle\/scripts\/build-gpu-fixture.ts "\$RUNNER_TEMP\/gpu-fixture"/g,
+        /run: bun packages\/waffle\/tooling\/build-gpu-fixture.ts "\$RUNNER_TEMP\/gpu-fixture"/g,
       ) ?? []
     ).length,
   ).toBe(1);
@@ -62,7 +62,7 @@ test("browser steps consume the verified producer fixture without recompiling", 
 });
 
 test("GPU cache inputs match the fixture receipt and all generator freshness inputs and outputs", () => {
-  const builder = readFileSync(new URL("../scripts/build-gpu-fixture.ts", import.meta.url), "utf8");
+  const builder = readFileSync(new URL("../tooling/build-gpu-fixture.ts", import.meta.url), "utf8");
   const inventory = builder.match(/const inputs = \[([\s\S]*?)\n\];/)?.[1];
   const generator = readFileSync(new URL("../tooling/gpu-stream.ts", import.meta.url), "utf8");
   const fixed = generator.match(/const fixedInputs = \[([\s\S]*?)\n\];/)?.[1];
@@ -153,10 +153,11 @@ test("compiled-suite report guard rejects missing, empty, filtered or failed ass
     "real compiled C decoder under protocol controls, not native acceptance",
     "compiled C closed replies during waits",
   ];
+  const counts = [31, 1, 1, 1, 1, 20, 84];
   const passing = suites
     .map(
       (name, index) =>
-        `<testsuite name="${name}">${"<testcase/>".repeat(index === 0 ? 31 : index === 5 ? 20 : index === 6 ? 84 : 1)}</testsuite>`,
+        `<testsuite name="${name}">${"<testcase/>".repeat(counts[index] ?? 1)}</testsuite>`,
     )
     .join("");
   const root = mkdtempSync(join(tmpdir(), "gpu-ci-report-"));

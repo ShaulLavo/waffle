@@ -21,6 +21,7 @@ import {
   wasiBuildEnvironment,
   wasiTarget,
 } from "../../../tools/program-build-tools.ts";
+import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import {
   buildDirectory,
   familyRecipe,
@@ -40,6 +41,8 @@ import {
 import { generateJqNotices } from "./notices.ts";
 
 export { packageRoot, source, sourceLock, workspaceRoot } from "./build-config.ts";
+
+export const jqStartupRouteId = "jq-upstream-c" as const;
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -80,8 +83,8 @@ function verifyExtractedLicenses(root: string): void {
     "staged oniguruma-COPYING.txt checksum",
   );
   for (const notice of onig.sourceNotices) {
-    const source = readFileSync(resolve(root, notice.sourcePath), "utf8");
-    const header = source.match(/\/\*-\n \* Copyright \(c\) [\s\S]*?\n \*\//)?.[0];
+    const sourceText = readFileSync(resolve(root, notice.sourcePath), "utf8");
+    const header = sourceText.match(/\/\*-\n \* Copyright \(c\) [\s\S]*?\n \*\//)?.[0];
     assert.ok(header, `Missing Oniguruma source notice: ${notice.sourcePath}`);
     const staged = readFileSync(resolve(packageRoot, "licenses", notice.fileName));
     assert.equal(staged.toString("utf8"), `${header}\n`, notice.sourcePath);
@@ -132,11 +135,18 @@ export async function prepareJqSource(targetSource = source, archivePath?: strin
   }
 }
 
+function libtoolLinkFlags(flags: readonly string[]): string[] {
+  // Pass object files directly to wasm-ld via -Wl, so libtool never drops them
+  // when linking the final jq command or packs them into static libjq.a.
+  return flags.map((flag) => (flag.endsWith(".o") ? `-Wl,${flag}` : flag));
+}
+
 export function jqCompilerFlags(
   sourceDir: string,
   buildDir: string,
   sysroot: string,
   sdk: string,
+  cLinkFlags: readonly string[] = [],
 ): { readonly cflags: string; readonly ldflags: string } {
   const targetFlags = `--target=${wasiTarget} --sysroot=${sysroot}`;
   const depthDefines = jqDepthMacros.map((macro) => `-D${macro}=${jqWasiDepthLimit}`);
@@ -154,7 +164,9 @@ export function jqCompilerFlags(
     `-Wl,--max-memory=${jqWasiMaxMemoryBytes}`,
     `-Wl,-z,stack-size=${jqWasiStackSizeBytes}`,
     "-lwasi-emulated-signal",
-  ].join(" ");
+  ]
+    .concat(libtoolLinkFlags(cLinkFlags))
+    .join(" ");
   return { cflags, ldflags };
 }
 
@@ -169,9 +181,15 @@ export async function buildJq(options: JqBuildOptions = {}): Promise<string> {
   const jobs = options.jobs ?? 4;
 
   await prepare(sourceDir);
-  const config = configuration(familyRecipe);
-  const inherited = environment(familyRecipe, targetDirectory);
-  const { cflags, ldflags } = jqCompilerFlags(sourceDir, buildDir, config.sysroot, config.sdk);
+  const config = configuration(familyRecipe, { commandCwd: true });
+  const inherited = environment(familyRecipe, targetDirectory, { commandCwd: true });
+  const { cflags, ldflags } = jqCompilerFlags(
+    sourceDir,
+    buildDir,
+    config.sysroot,
+    config.sdk,
+    config.cLinkFlags,
+  );
   const env: NodeJS.ProcessEnv = {
     ...inherited,
     CC: config.linker,
@@ -213,25 +231,38 @@ export async function buildJq(options: JqBuildOptions = {}): Promise<string> {
   });
 
   const guest = resolve(buildDir, "jq");
-  verifier(guest, { sdk: config.sdk });
+  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
+  if (options.verifier === undefined) {
+    verifyLinkedInventoryArtifacts([{ routeId: jqStartupRouteId, wasmPath: guest }], {
+      sdk: config.sdk,
+    });
+  }
   return guest;
 }
 
 export function stageJq(guest = guestBinary, distDirectory = resolve(packageRoot, "dist")) {
   mkdirSync(distDirectory, { recursive: true });
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
   const destination = resolve(distDirectory, "jq.wasm");
-  const derivation = stageProgram(guest, destination);
+  const derivation = stageProgram(guest, destination, { sdk: config.sdk, commandCwd: "shared" });
   const sizes = {
     schemaVersion: 1,
     upstreamVersion: sourceLock.upstream.version,
     upstreamRevision: sourceLock.upstream.revision,
     archiveSha256: sourceLock.upstream.archiveSha256,
     wasiDepthLimit: jqWasiDepthLimit,
+    startupRouteId: jqStartupRouteId,
+    commandCwd: "shared",
+    libcRecipeIdentity: config.identity,
+    libcSha256: sha256(readFileSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a"))),
+    commandCwdObjectSha256: sha256(readFileSync(config.commandCwdObject)),
     rawBytes: derivation.input.bytes,
     strippedBytes: derivation.output.bytes,
     brotliBytes: statSync(`${destination}.br`).size,
     gzipBytes: statSync(`${destination}.gz`).size,
     strippedSha256: derivation.output.sha256,
+    operation: derivation.operation,
+    transformer: derivation.transformer,
   };
   writeFileSync(resolve(distDirectory, "jq.sizes.json"), `${JSON.stringify(sizes, null, 2)}\n`);
   generateJqNotices(distDirectory);

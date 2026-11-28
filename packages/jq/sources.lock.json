@@ -33,5 +33,5 @@
       }
     }
   },
-  "localAdaptation": "Original Waffle build, packaging, notices, and verification recipes with zero C source patches. Compiles upstream jq 1.8.2 and bundled Oniguruma 6.9.10 for wasm32-wasip1 against Waffle's shared patched wasi-libc sysroot with --disable-docs, -D_WASI_EMULATED_SIGNAL, -lwasi-emulated-signal, a 1 MiB C stack, a 256 MiB memory cap, deterministic sanitized src/config_opts.inc, and all seven MAX_*_DEPTH macros set to 512."
+  "localAdaptation": "Original Waffle build, packaging, notices, and verification recipes with zero C source patches. Compiles upstream jq 1.8.2 and bundled Oniguruma 6.9.10 for wasm32-wasip1 against Waffle's shared patched wasi-libc sysroot and waffle-command-cwd.o with --disable-docs, -D_WASI_EMULATED_SIGNAL, -lwasi-emulated-signal, a 1 MiB C stack, a 256 MiB memory cap, deterministic sanitized src/config_opts.inc, and all seven MAX_*_DEPTH macros set to 512."
 }

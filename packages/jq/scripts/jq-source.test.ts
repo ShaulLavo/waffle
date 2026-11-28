@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import type {
+  WasiBuildOptions,
+  WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts";
 import {
   jqConfigureArgs,
   jqDepthMacros,
@@ -39,6 +43,13 @@ test("upstream jq archive and license closure are immutably pinned", () => {
     sha256(readFileSync(resolve(packageRoot, "licenses/oniguruma-COPYING.txt"))),
     sourceLock.upstream.bundled.oniguruma.licenseSha256,
   );
+  for (const notice of sourceLock.upstream.bundled.oniguruma.sourceNotices) {
+    assert.equal(
+      sha256(readFileSync(resolve(packageRoot, "licenses", notice.fileName))),
+      notice.sha256,
+      notice.fileName,
+    );
+  }
   const libc = JSON.parse(
     readFileSync(resolve(packageRoot, "licenses/wasi-libc.json"), "utf8"),
   ) as { files: Record<string, { sha256: string }> };
@@ -71,31 +82,44 @@ test("catalog stays separately selectable and lazy", () => {
   assert.equal(jq.pick("/bin/jq").programs[0], jq.programs[0]);
 });
 
-test("build recipe compiles upstream jq with bundled Oniguruma and bounded WASI flags", async () => {
+test("build recipe compiles upstream jq with shared K2 command-cwd startup and bounded WASI flags", async () => {
   const invocations: Array<{
     command: string;
     args: readonly string[];
     cwd: string;
     env: NodeJS.ProcessEnv;
   }> = [];
-  const verified: string[] = [];
+  const verified: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
+  const configOptions: Array<WasiBuildOptions | undefined> = [];
+  const envOptions: Array<WasiBuildOptions | undefined> = [];
+  const commandCwdObject = "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
   await buildJq({
     prepare: async () => {},
     execute: (command, args, options) => {
       invocations.push({ command, args, cwd: options.cwd, env: options.env });
     },
-    environment: () => ({ INHERITED: "yes" }),
-    configuration: () => ({
-      sdk: "/sdk",
-      builder: "/builder",
-      directory: "/cache",
-      sysroot: "/sysroot",
-      linker: "/sdk/bin/clang",
-      rustflags: [],
-      identity: "test",
-    }),
-    verifier: (path) => verified.push(path),
+    environment: (_recipe, _target, options) => {
+      envOptions.push(options);
+      return { INHERITED: "yes" };
+    },
+    configuration: (_recipe, options) => {
+      configOptions.push(options);
+      return {
+        sdk: "/sdk",
+        builder: "/builder",
+        directory: "/cache",
+        sysroot: "/sysroot",
+        linker: "/sdk/bin/clang",
+        commandCwdObject,
+        cLinkFlags: options?.commandCwd ? [commandCwdObject] : [],
+        rustflags: [],
+        identity: "test",
+      };
+    },
+    verifier: (path, options) => verified.push({ path, options }),
   });
+  assert.deepEqual(configOptions, [{ commandCwd: true }]);
+  assert.deepEqual(envOptions, [{ commandCwd: true }]);
   assert.equal(invocations.length, 2);
   const configure = invocations[0];
   assert.ok(configure);
@@ -119,12 +143,14 @@ test("build recipe compiles upstream jq with bundled Oniguruma and bounded WASI 
   assert.ok(ldflags.includes(`-Wl,--max-memory=${jqWasiMaxMemoryBytes}`));
   assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`));
   assert.ok(ldflags.includes("-lwasi-emulated-signal"));
+  assert.ok(ldflags.includes(`-Wl,${commandCwdObject}`));
   const make = invocations[1];
   assert.ok(make);
   assert.equal(make.command, "make");
   assert.equal(make.args[0], "-C");
   assert.equal(verified.length, 1);
-  assert.ok(verified[0]?.endsWith("/jq"));
+  assert.ok(verified[0]?.path.endsWith("/jq"));
+  assert.deepEqual(verified[0]?.options, { sdk: "/sdk", commandCwd: "shared" });
   assert.ok(canonicalConfigOptionsLine.includes("--with-oniguruma=builtin"));
   assert.ok(!canonicalConfigOptionsLine.includes("/sysroot"));
 });

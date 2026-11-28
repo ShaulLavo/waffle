@@ -138,15 +138,15 @@ function runLinked(req: Extract<SymbolsWorkerRequest, { mode: "linked" }>): Work
   }
 }
 
+function runRequest(data: SymbolsWorkerRequest): WorkerTrapResult {
+  if (data.mode === "direct") return runDirect(data);
+  if (data.mode === "bridge") return runBridge(data);
+  return runLinked(data);
+}
+
 self.onmessage = ({ data }: MessageEvent<SymbolsWorkerRequest>) => {
   try {
-    const result =
-      data.mode === "direct"
-        ? runDirect(data)
-        : data.mode === "bridge"
-          ? runBridge(data)
-          : runLinked(data);
-    self.postMessage({ ok: true, result });
+    self.postMessage({ ok: true, result: runRequest(data) });
   } catch (error) {
     self.postMessage({ ok: false, error: captureTrap(error) });
   }

@@ -18,14 +18,10 @@ export function lifecycleModule(
   const returning = [0, 11];
   const exiting = [0, 65, 0, 16, 0, 11];
   const waiting = [0, 16, 1, 65, 0, 66, 0, 66, 127, 254, 2, 3, 0, 26, 11];
-  const body =
-    initial === "wait64"
-      ? waiting
-      : initial === "exit"
-        ? exiting
-        : initial === "trap"
-          ? [0, 0, 11]
-          : returning;
+  let body = returning;
+  if (initial === "wait64") body = waiting;
+  else if (initial === "exit") body = exiting;
+  else if (initial === "trap") body = [0, 0, 11];
   const child = initial === "return" ? returning : exiting;
   const bytes = Uint8Array.from(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(

@@ -19,6 +19,11 @@ import type { Collector, DocumentState, PeerTransition } from "./collector.js";
 type ScriptMode = "host" | "body" | "peer-admission";
 class ExpressionFailure extends Error {}
 class ObservationFailure extends Error {}
+function scriptPhases(mode: ScriptMode): string[] {
+  if (mode === "body") return ["driving"];
+  if (mode === "peer-admission") return ["admitting", "driving"];
+  return ["admitting", "ready", "driving", "teardown", "terminal"];
+}
 function compact(value: unknown): unknown {
   const encoded = JSON.stringify(value);
   if (encoded === undefined || new TextEncoder().encode(encoded).byteLength > resultByteLimit)
@@ -173,12 +178,7 @@ export class HostDrive {
     if (!this.active) throw new Error("Host case capability revoked");
   }
   private guard(source: string, mode: ScriptMode, recovery: boolean, state = this.state): string {
-    const phases =
-      mode === "body"
-        ? ["driving"]
-        : mode === "peer-admission"
-          ? ["admitting", "driving"]
-          : ["admitting", "ready", "driving", "teardown", "terminal"];
+    const phases = scriptPhases(mode);
     const identity = JSON.stringify({
       run: this.collector.run,
       token: state.token,

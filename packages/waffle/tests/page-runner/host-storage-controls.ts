@@ -245,10 +245,10 @@ function checkStorageResult(
   mode: string,
   infra: boolean,
 ): void {
-  check(
-    result.exit === (infra ? 2 : mode === "ordinary" ? 1 : 0),
-    `Storage ${mode} wrong exit: ${JSON.stringify(result)}`,
-  );
+  let expectedExit = 0;
+  if (infra) expectedExit = 2;
+  else if (mode === "ordinary") expectedExit = 1;
+  check(result.exit === expectedExit, `Storage ${mode} wrong exit: ${JSON.stringify(result)}`);
   check(result.ledger.length === (mode === "policy" ? 0 : 1), "Incorrect accepted ledger");
   check(driver?.admissionRejected, "Actual pre-admission receiver guard was not exercised");
   if (!infra) check(driver.terminalRejected, "Actual terminal receiver guard was not exercised");
