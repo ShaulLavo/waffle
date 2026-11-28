@@ -79,19 +79,18 @@ function expectedParallelMarkers(runner: string): readonly [string, string][] {
       ]
     : [[`${runner}.parallel.finished`, "chromium,firefox"]];
 }
+function expectedRunnerPath(entry: string, name: string | undefined): string {
+  if (entry.startsWith(`${gpuAsyncControls}:`))
+    return "tests/page-runner/gpu-async-controls-runner.ts";
+  if (entry.startsWith("reporter-controls-")) return "tests/page-runner/browser-controls-runner.ts";
+  if (entry.startsWith(`${processControls}:`)) return "tests/process-recycling-browser-runner.ts";
+  if (entry.startsWith(`${networkControls}:`)) return "tests/network-browser-runner.ts";
+  if (entry.startsWith(`${rootControls}:`)) return `tests/${rootContinuity}-browser-runner.ts`;
+  return `${name === "storage" ? "testing" : "tests"}/${name}-browser-runner.ts`;
+}
 function expectedFailureMessage(entry: string): string {
   const [name, rawEngines = ""] = entry.split(":");
-  const runner = entry.startsWith(`${gpuAsyncControls}:`)
-    ? "tests/page-runner/gpu-async-controls-runner.ts"
-    : entry.startsWith("reporter-controls-")
-      ? "tests/page-runner/browser-controls-runner.ts"
-      : entry.startsWith(`${processControls}:`)
-        ? "tests/process-recycling-browser-runner.ts"
-        : entry.startsWith(`${networkControls}:`)
-          ? "tests/network-browser-runner.ts"
-          : entry.startsWith(`${rootControls}:`)
-            ? `tests/${rootContinuity}-browser-runner.ts`
-            : `${name === "storage" ? "testing" : "tests"}/${name}-browser-runner.ts`;
+  const runner = expectedRunnerPath(entry, name);
   const engines = rawEngines ? rawEngines.split(",").join(" ") : "";
   return engines ? `${runner} ${engines} failed` : `${runner} failed`;
 }
