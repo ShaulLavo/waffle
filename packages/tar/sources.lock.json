@@ -15,7 +15,19 @@
         "libarchive/archive_parse_date.c": "Public Domain (no copyright)"
       },
       "licensePath": "licenses/LICENSE.libarchive",
-      "licenseSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229"
+      "licenseSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229",
+      "sourceNotices": [
+        {
+          "sourcePath": "libarchive/archive_read_support_filter_compress.c",
+          "licensePath": "licenses/archive_read_support_filter_compress.txt",
+          "sha256": "fbd1688e007a7b9b99c607177e007f8e72ccbc6422f24800e09c450355e40ade"
+        },
+        {
+          "sourcePath": "libarchive/archive_write_add_filter_compress.c",
+          "licensePath": "licenses/archive_write_add_filter_compress.txt",
+          "sha256": "16c181887d692d7369d3388bfb632f8663f626a3b0c98a3a9a0bbaf5282a8303"
+        }
+      ]
     },
     "zlib": {
       "name": "zlib",
@@ -32,7 +44,7 @@
   },
   "patch": {
     "path": "patches/wasi.patch",
-    "sha256": "f1eda8ccc4afc8a0421c1c41dc99077ff3625db449f42c9971dc079f6dfd3522"
+    "sha256": "405c8378e377c33eaf7e783f94b209ddf52e9a92b8fe9ac9227392a877889a54"
   },
   "wasiShim": {
     "files": {

@@ -427,6 +427,28 @@ async function proveGenuineSourceArchives(session: FamilyAcceptanceSession) {
   );
 }
 
+async function proveImplicitDirectoryModes(session: FamilyAcceptanceSession) {
+  const destination = "/owned-tar/implicit-mode";
+  await session.filesystem.mkdirp(destination);
+  const archive = makeRawTar([
+    { name: "implicit/sub/file.txt", mode: 0o644, content: "payload\n" },
+  ]);
+  const extracted = await execute(session, {
+    name: "extract omitted parent directory entries",
+    args: ["-xf", "-", "-C", destination],
+    input: archive,
+  });
+  expectExited(extracted, 0, "extract omitted parents");
+  await withFsHelper(session.runtime, async (fs) => {
+    assert.equal((await fs.stat(`${destination}/implicit`)).mode, 0o755);
+    assert.equal((await fs.stat(`${destination}/implicit/sub`)).mode, 0o755);
+  });
+  assert.equal(
+    text((await session.filesystem.readFile(`${destination}/implicit/sub/file.txt`))!),
+    "payload\n",
+  );
+}
+
 async function proveNegativeControls(session: FamilyAcceptanceSession) {
   const emptyTarget = "/owned-tar/neg-empty";
   await session.filesystem.mkdirp(emptyTarget);
@@ -474,6 +496,8 @@ async function proveNegativeControls(session: FamilyAcceptanceSession) {
     ["--use-compress-program=cat", "-tf", "/owned-tar/fixture.tar"],
     ["-cJf", "/owned-tar/must-not-exist.tar.xz", "-C", "/owned-tar", "fixture.tar"],
     ["-caf", "/owned-tar/must-not-exist.tar.zst", "-C", "/owned-tar", "fixture.tar"],
+    ["-cJaf", "/owned-tar/must-not-exist.tar.gz", "-C", "/owned-tar", "fixture.tar"],
+    ["-caf", "/owned-tar/must-not-exist.tar.Z", "-C", "/owned-tar", "fixture.tar"],
   ]) {
     const res = await execute(session, { name: `reject filter ${args[0]}`, args });
     expectFailed(res, `reject filter ${args.join(" ")}`);
@@ -481,6 +505,8 @@ async function proveNegativeControls(session: FamilyAcceptanceSession) {
   }
   assert.equal(await session.filesystem.lookup("/owned-tar/must-not-exist.tar.xz"), undefined);
   assert.equal(await session.filesystem.lookup("/owned-tar/must-not-exist.tar.zst"), undefined);
+  assert.equal(await session.filesystem.lookup("/owned-tar/must-not-exist.tar.gz"), undefined);
+  assert.equal(await session.filesystem.lookup("/owned-tar/must-not-exist.tar.Z"), undefined);
 
   // 3. Auto-detected unsupported compressed streams return explicit error, never (null).
   const xzMagic = Uint8Array.from([
@@ -569,6 +595,12 @@ async function withPackedTar<T>(run: (pkg: typeof tar) => Promise<T>): Promise<T
   const stage = mkdtempSync(resolve(buildRoot, "packed-tar-"));
   try {
     execFileSync("tar", ["-xzf", archive, "-C", stage], { stdio: "pipe", timeout: 15_000 });
+    const notices = readFileSync(resolve(stage, "package/dist/THIRD_PARTY_NOTICES.txt"), "utf8");
+    for (const notice of lock.upstream.libarchive.sourceNotices) {
+      const license = readFileSync(resolve(stage, "package", notice.licensePath), "utf8");
+      assert.match(license, /The Regents of the University of California/);
+      assert.ok(notices.includes(license), notice.sourcePath);
+    }
     const entry = pathToFileURL(resolve(stage, "package/src/index.ts")).href;
     const loaded: unknown = await import(entry);
     assert.ok(loaded && typeof loaded === "object" && "tar" in loaded);
@@ -615,80 +647,91 @@ async function withTarRuntime(
   });
 }
 
+async function runRootTarCases(session: FamilyAcceptanceSession, fixtures: FixtureSet) {
+  await seedFixtureArchives(session, fixtures);
+  await proveOracleListing(session, fixtures);
+  await proveCreateListExtractRoundTrip(session);
+  await proveGenuineSourceArchives(session);
+  await proveImplicitDirectoryModes(session);
+  await proveNegativeControls(session);
+}
+
+async function runRootTarFixtures(runtime: Runtime, fixtures: FixtureSet) {
+  await runFamilyAcceptance({
+    runtime,
+    workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),
+    assets: {
+      coreutils: empty("coreutils"),
+      findutils: empty("findutils"),
+      grep: empty("grep"),
+      sed: empty("sed"),
+      ripgrep: empty("ripgrep"),
+    },
+    cases: [
+      {
+        name: "tar full create/list/extract, source archives, and negative controls",
+        family: "coreutils",
+        run: (session) => runRootTarCases(session, fixtures),
+      },
+    ],
+  });
+}
+
+async function disposeAndRestoreFetch(runtime: Runtime, restore: () => void) {
+  try {
+    await runtime.dispose();
+  } finally {
+    restore();
+  }
+}
+
+async function provePackedRootTar(tarPackage: typeof tar) {
+  assert.deepEqual(tarPackage.pick("tar").programs, tarPackage.pick("/bin/tar").programs);
+  assert.equal(tarPackage.pick("tar").programs[0], tarPackage.programs[0]);
+  const definition = tarPackage.programs[0];
+  assert.ok(definition?.wasm);
+  const originalFetch = globalThis.fetch;
+  let downloads = 0;
+  const trackedFetch = Object.assign(
+    (...args: Parameters<typeof fetch>) => {
+      const input = args[0];
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === definition.wasm?.href) downloads++;
+      return originalFetch(...args);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch);
+  const runtime = createRuntime({
+    filesystem: {
+      mode: "memory",
+      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
+    },
+    programs: { onDemand: [tarPackage.pick("tar")] },
+  });
+  try {
+    await runtime.programs.ready;
+    assert.equal(downloads, 0);
+    assert.equal(runtime.programs.get("tar"), runtime.programs.get("/bin/tar"));
+    assert.equal(runtime.programs.get("tar")?.state.kind, "registered");
+    await withFixtures((fixtures) => runRootTarFixtures(runtime, fixtures));
+    assert.equal(downloads, 1);
+    assert.equal(runtime.programs.get("tar")?.state.kind, "loaded");
+    const handle = runtime.programs.get("tar");
+    assert.ok(handle);
+    await handle.remove();
+    assert.equal(handle.state.kind, "removed");
+    assert.equal(await runtime.filesystem.lookup("/usr/bin/tar"), undefined);
+    assert.equal(await runtime.filesystem.lookup("/bin/tar"), undefined);
+  } finally {
+    await disposeAndRestoreFetch(runtime, fetchSpy.mockRestore.bind(fetchSpy));
+  }
+}
+
 test("upstream bsdtar loads once on demand and passes root/Unicode create, list, extract, mode, link, source-archive, and negative-control acceptance", async () => {
   const identity = nativeIdentity();
   console.log(JSON.stringify(identity));
-  await withPackedTar(async (tarPackage) => {
-    assert.deepEqual(tarPackage.pick("tar").programs, tarPackage.pick("/bin/tar").programs);
-    assert.equal(tarPackage.pick("tar").programs[0], tarPackage.programs[0]);
-    const definition = tarPackage.programs[0];
-    assert.ok(definition?.wasm);
-    const originalFetch = globalThis.fetch;
-    let downloads = 0;
-    const trackedFetch = Object.assign(
-      (...args: Parameters<typeof fetch>) => {
-        const input = args[0];
-        const url = input instanceof Request ? input.url : String(input);
-        if (url === definition.wasm?.href) downloads++;
-        return originalFetch(...args);
-      },
-      { preconnect: originalFetch.preconnect },
-    );
-    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch);
-    const runtime = createRuntime({
-      filesystem: {
-        mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
-      },
-      programs: { onDemand: [tarPackage.pick("tar")] },
-    });
-    try {
-      await runtime.programs.ready;
-      assert.equal(downloads, 0);
-      assert.equal(runtime.programs.get("tar"), runtime.programs.get("/bin/tar"));
-      assert.equal(runtime.programs.get("tar")?.state.kind, "registered");
-      await withFixtures(async (fixtures) => {
-        await runFamilyAcceptance({
-          runtime,
-          workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),
-          assets: {
-            coreutils: empty("coreutils"),
-            findutils: empty("findutils"),
-            grep: empty("grep"),
-            sed: empty("sed"),
-            ripgrep: empty("ripgrep"),
-          },
-          cases: [
-            {
-              name: "tar full create/list/extract, source archives, and negative controls",
-              family: "coreutils",
-              run: async (session) => {
-                await seedFixtureArchives(session, fixtures);
-                await proveOracleListing(session, fixtures);
-                await proveCreateListExtractRoundTrip(session);
-                await proveGenuineSourceArchives(session);
-                await proveNegativeControls(session);
-              },
-            },
-          ],
-        });
-      });
-      assert.equal(downloads, 1);
-      assert.equal(runtime.programs.get("tar")?.state.kind, "loaded");
-      const handle = runtime.programs.get("tar");
-      assert.ok(handle);
-      await handle.remove();
-      assert.equal(handle.state.kind, "removed");
-      assert.equal(await runtime.filesystem.lookup("/usr/bin/tar"), undefined);
-      assert.equal(await runtime.filesystem.lookup("/bin/tar"), undefined);
-    } finally {
-      try {
-        await runtime.dispose();
-      } finally {
-        fetchSpy.mockRestore();
-      }
-    }
-  });
+  await withPackedTar(provePackedRootTar);
 }, 120_000);
 
 test("K2: upstream bsdtar resolves relative archives and -C operands from non-root guest cwd without PWD", async () => {

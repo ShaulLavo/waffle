@@ -222,7 +222,8 @@
  #ifdef HAVE_LCHMOD
 -			lchmod(p->name, p->mode & 07777);
 +			r2 = lchmod(p->name, p->mode & 07777);
-+#else
+ #else
+-			chmod(p->name, p->mode & 07777);
 +			r2 = chmod(p->name, p->mode & 07777);
 +#endif
 +#ifdef __wasi__
@@ -232,13 +233,30 @@
 +				    (unsigned int)(p->mode & 07777), p->name);
 +				ret = ARCHIVE_WARN;
 +			}
- #else
--			chmod(p->name, p->mode & 07777);
++#else
 +			(void)r2;
  #endif
  		}
  		if (p->fixup & TODO_ACLS)
-@@ -3757,6 +3793,10 @@
+@@ -3450,10 +3486,16 @@
+ 	mode |= MINIMUM_DIR_MODE;
+ 	mode &= MAXIMUM_DIR_MODE;
+ 	if (mkdir(path, mode) == 0) {
+-		if (mode != mode_final) {
++#ifndef __wasi__
++		if (mode != mode_final)
++#endif
++		{
+ 			le = new_fixup(a, path);
+ 			if (le == NULL)
+ 				return (ARCHIVE_FATAL);
++#ifdef __wasi__
++			le->filetype = AE_IFDIR;
++#endif
+ 			le->fixup |= TODO_MODE_BASE;
+ 			le->mode = mode_final;
+ 		}
+@@ -3757,6 +3799,10 @@
  	int r2;
  	mode &= 07777; /* Strip off file type bits. */
  
@@ -249,7 +267,7 @@
  	if (a->todo & TODO_SGID_CHECK) {
  		/*
  		 * If we don't know the GID is right, we must stat()
-@@ -3809,6 +3849,7 @@
+@@ -3809,6 +3855,7 @@
  		}
  		a->todo &= ~TODO_SUID_CHECK;
  	}
@@ -380,7 +398,20 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_XATTR;
  			bsdtar->readdisk_flags &= ~ARCHIVE_READDISK_NO_XATTR;
  			bsdtar->flags |= OPTFLAG_XATTRS;
-@@ -956,6 +983,9 @@
+@@ -948,6 +975,12 @@
+ 	if (bsdtar->flags & OPTFLAG_WARN_LINKS)
+ 		only_mode(bsdtar, "--check-links", "cr");
+ 
++#ifdef __wasi__
++	if (compression_name != NULL && strcmp(compression_name, "gzip") != 0)
++		lafe_errc(1, 0, "Unsupported compression option %s on WASI", compression_name);
++	if (compression2_name != NULL && strcmp(compression2_name, "gzip") != 0)
++		lafe_errc(1, 0, "Unsupported compression option %s on WASI", compression2_name);
++#endif
+ 	if ((bsdtar->flags & OPTFLAG_AUTO_COMPRESS) &&
+ 	    cset_auto_compress(bsdtar->cset, bsdtar->filename)) {
+ 		/* Ignore specified compressions if auto-compress works. */
+@@ -956,6 +989,9 @@
  	}
  	/* Check other parameters only permitted in certain modes. */
  	if (compress_program != NULL) {
@@ -390,18 +421,7 @@
  		only_mode(bsdtar, "--use-compress-program", "cxt");
  		cset_add_filter_program(bsdtar->cset, compress_program);
  		/* Ignore specified compressions. */
-@@ -974,6 +1004,10 @@
- 			break;
- 		}
- 		only_mode(bsdtar, buff, "cxt");
-+#ifdef __wasi__
-+		if (strcmp(compression_name, "gzip") != 0)
-+			lafe_errc(1, 0, "Unsupported compression option %s on WASI", buff);
-+#endif
- 		cset_add_filter(bsdtar->cset, compression_name);
- 	}
- 	if (compression2 != '\0') {
-@@ -1096,7 +1130,11 @@
+@@ -1096,7 +1132,11 @@
  	"  -w    Interactive\n"
  	"Create: %p -c [options] [<file> | <dir> | @<archive> | -C <dir> ]\n"
  	"  <file>, <dir>  add these items to archive\n"
@@ -413,7 +433,7 @@
  	"  --format {ustar|pax|cpio|shar}  Select archive format\n"
  	"  --exclude <pattern>  Skip files that match pattern\n"
  	"  --mtime <date>  Set modification times for added files\n"
-@@ -1110,7 +1148,11 @@
+@@ -1110,7 +1150,11 @@
  	"  -k    Keep (don't overwrite) existing files\n"
  	"  -m    Don't restore modification times\n"
  	"  -O    Write entries to stdout, don't restore to disk\n"
@@ -438,5 +458,18 @@
 +	}
 +#endif
  	archive_write_free(writer);
+ }
+ 
+--- a/tar/creation_set.c
++++ b/tar/creation_set.c
+@@ -108,6 +108,10 @@
+ void
+ cset_add_filter(struct creation_set *cset, const char *filter)
+ {
++#ifdef __wasi__
++	if (strcmp(filter, "gzip") != 0)
++		lafe_errc(1, 0, "Unsupported compression option %s on WASI", filter);
++#endif
+ 	_cset_add_filter(cset, 0, filter);
  }
  

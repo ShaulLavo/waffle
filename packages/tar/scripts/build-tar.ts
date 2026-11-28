@@ -28,7 +28,8 @@ import { generateNotices } from "./notices.ts";
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
-export const sourcesDirectory = resolve(packageRoot, ".sources");
+const lockedSourceKey = createHash("sha256").update(JSON.stringify(lock)).digest("hex");
+export const sourcesDirectory = resolve(packageRoot, ".sources", lockedSourceKey);
 export const libarchiveSourceRoot = resolve(sourcesDirectory, "libarchive");
 export const zlibSourceRoot = resolve(sourcesDirectory, "zlib");
 export const zlibArchivePath = resolve(sourcesDirectory, "zlib-1.4.tar.gz");
@@ -111,6 +112,14 @@ function verifyExtractedLicenses(): void {
     lock.upstream.libarchive.licenseSha256,
     "tracked LICENSE.libarchive checksum",
   );
+  for (const notice of lock.upstream.libarchive.sourceNotices) {
+    const source = readFileSync(resolve(libarchiveSourceRoot, notice.sourcePath), "utf8");
+    const codeStart = source.indexOf("#include");
+    assert.ok(codeStart > 0, `Missing libarchive notice prelude: ${notice.sourcePath}`);
+    const staged = readFileSync(resolve(packageRoot, notice.licensePath));
+    assert.equal(staged.toString("utf8"), source.slice(0, codeStart).trimEnd() + "\n");
+    assert.equal(sha256(staged), notice.sha256, notice.licensePath);
+  }
   assert.equal(
     sha256(readFileSync(resolve(zlibSourceRoot, "LICENSE"))),
     lock.upstream.zlib.licenseSha256,

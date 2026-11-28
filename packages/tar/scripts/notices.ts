@@ -46,6 +46,10 @@ export function generateNotices(): string {
     lock.upstream.zlib.licensePath,
     lock.upstream.zlib.licenseSha256,
   );
+  const libarchiveSections = lock.upstream.libarchive.sourceNotices.map((notice) => {
+    const text = readVerifiedLicense(notice.licensePath, notice.sha256);
+    return `## libarchive / ${notice.sourcePath}\n\n${text}\n`;
+  });
   const libcSections = readWasiLibcNotices();
 
   const branches = Object.entries(lock.upstream.libarchive.selectedLicenseBranches)
@@ -65,7 +69,7 @@ export function generateNotices(): string {
       `Archive SHA-256: ${lock.upstream.zlib.archiveSha256}\n` +
       `SPDX: ${lock.upstream.zlib.spdx}\n\n` +
       `${zlibLicense}\n`,
-  ].concat(libcSections);
+  ].concat(libarchiveSections, libcSections);
 
   const notices = sections.join("\n");
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
