@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
 import { indexeddbCallerDelivery } from "./fixtures/indexeddb-caller-delivery.js";
 import { openFilesystemWorkerBackend } from "../browser/filesystem-worker-backend.js";
 

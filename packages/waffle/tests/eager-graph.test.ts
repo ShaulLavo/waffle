@@ -40,12 +40,12 @@ const filesystemWorkerOnly = [
   "fs/service.ts",
   "fs/backend.ts",
   "fs/memory.ts",
-  "fs/persistent.ts",
-  "fs/indexeddb.ts",
-  "fs/opfs.ts",
+  "fs/storage/persistent.ts",
+  "fs/storage/indexeddb.ts",
+  "fs/storage/opfs.ts",
   "fs/safe-staging.ts",
-  "fs/workspace-read.ts",
-  "fs/watch-service.ts",
+  "fs/workspace/workspace-read.ts",
+  "fs/watch/watch-service.ts",
 ];
 
 for (const entry of ["index.ts", "runtime.ts", "browser/worker.ts"]) {

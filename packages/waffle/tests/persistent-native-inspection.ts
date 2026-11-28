@@ -4,16 +4,16 @@ import {
   parseChunk,
   parseManifest,
   type ChunkManifest,
-} from "../fs/indexeddb-chunks";
-import { recoverIndex } from "../fs/indexeddb";
+} from "../fs/storage/indexeddb-chunks";
+import { recoverIndex } from "../fs/storage/indexeddb";
 import {
   decodeRecord,
   decodeSnapshot,
   validInteger,
   validatePersistedNode,
   type PersistedNode,
-} from "../fs/storage";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
+} from "../fs/storage/storage";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format";
 
 type Journal =
   Parameters<typeof recoverIndex>[1] extends ReadonlyMap<number, infer Entry> ? Entry : never;

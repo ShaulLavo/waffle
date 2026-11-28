@@ -7,11 +7,16 @@ import {
   WorkspaceReadContractError,
   type WorkspaceReadStream,
   type WorkspaceReadStep,
-} from "../fs/workspace-stream.js";
+} from "../fs/workspace/workspace-stream.js";
 import { publicReadFixture, heldNativeReadFixture } from "./fixtures/workspace-read.js";
 
-import type { WorkspaceVfs, VersionLease, VersionStat, ByteRange } from "../fs/workspace-types.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import type {
+  WorkspaceVfs,
+  VersionLease,
+  VersionStat,
+  ByteRange,
+} from "../fs/workspace/workspace-types.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { RangeFixture, pattern } from "./fixtures/opfs-range-storage.js";
 
 const CHUNK = 65536;

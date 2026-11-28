@@ -5,7 +5,7 @@ import {
   FilesystemService,
   PersistentBackend,
 } from "../../fs";
-import type { OpfsStorage } from "../../fs/opfs";
+import type { OpfsStorage } from "../../fs/storage/opfs";
 import { RangeFixture } from "./opfs-range-storage";
 
 type Settlement<T> = { kind: "fulfilled"; value: T } | { kind: "rejected"; reason: unknown };

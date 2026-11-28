@@ -16,11 +16,11 @@ Waffle owns the reusable browser runtime extracted from bun-wasm. This ledger re
 | `tests/fixtures/memory-group-member.c` | Adaptation | The Engines shared-memory design prototype `member.c` (original Engines code, 2026-10-29, not published elsewhere). Its statics, data relocation, function-pointer table, stack probe, heap churn and atomics are kept; its heap now grows through `runtime_shm.group_grow` and a page-driven command loop, including group-pin conversion, replaces the Node host script. |
 | `proc/node-wasi.ts` | Adaptation | bun-wasm `web/scripts/node-process.ts:188-397` at `c16ff39435cc33465b999ea06c1ee9d20b952354`; descriptor namespace, Node WASI translation, file/pipe routing and mixed polling moved without behavior redesign. Waffle keeps WASI flags on native open descriptions and rejects unsupported synchronous I/O. Bun retains process policy, signal exit, worker controls, engine/native stdio, JSON and host APIs. |
 | `proc/worker-broker.ts`, `proc/filesystem-codec.ts`, `browser/process-broker.ts` | Original adapter | Queued PID/directory ownership, acquired directory/slot/PID lifetimes, metadata-independent token discard and retained rejection fences, based on Waffle `15ba700`. |
-| `fs/opfs.ts` | Adaptation | The sync-access retry constants and retry loop are adapted from SLICC-kernel `src/fs/opfs.ts` at revision `88c5bb3` (Apache-2.0); Waffle's snapshot reads and invalidation handling, native read/decode separation, bounded payload comparison, quota, queued lock ownership, startup milestones, failed-close ownership, acquisition registration, bounded range reads and pre-attempt cancellation/failed-owner guards are original glue. Attribution is in the source header and `LICENSES/Apache-2.0.txt`. |
+| `fs/storage/opfs.ts` | Adaptation | The sync-access retry constants and retry loop are adapted from SLICC-kernel `src/fs/opfs.ts` at revision `88c5bb3` (Apache-2.0); Waffle's snapshot reads and invalidation handling, native read/decode separation, bounded payload comparison, quota, queued lock ownership, startup milestones, failed-close ownership, acquisition registration, bounded range reads and pre-attempt cancellation/failed-owner guards are original glue. Attribution is in the source header and `LICENSES/Apache-2.0.txt`. |
 | `tests/opfs-close{,-browser-observer}.test.ts`, `tests/opfs-close-browser{,-runner}.ts`, `tests/fixtures/opfs-close-{page,worker}.ts` | Original adapter | Waffle failed-close source controls and original-native-object browser observations. Test-only interception and labelled pre-physical-close injection; no upstream source copied. |
-| `fs/indexeddb.ts`, `browser/shared-fs.ts`, `runtime.ts` | Original adapter | Extend the existing startup abort/disposal handshake to every persistent open, including IndexedDB takeover; fence consumers before cleanup, abandon an unresolved database open, close late successes and abort in-flight epoch allocation without publishing ownership. |
-| `fs/vfs.ts`, `browser/{shared-fs,fs-worker,filesystem-worker-backend}.ts`, `fs/{service,indexeddb,opfs}.ts`, `runtime.ts` | Original adapter | FAST/SAFE mode selection, descriptors, persisted format identities and typed startup diagnostics; existing payload layouts, locks and checkpoint algorithms remain unchanged. |
-| `browser/shared-fs.ts`, `fs/{service,persistent}.ts` | Original adapter | Ordinary ready disposal and terminal backend shutdown ownership, integrated from Waffle `e7d4e35` and `6a979e0` onto `93698f1`. Retain the original ACK, section/work joins and failed cleanup reasons; no upstream implementation copied. |
+| `fs/storage/indexeddb.ts`, `browser/shared-fs.ts`, `runtime.ts` | Original adapter | Extend the existing startup abort/disposal handshake to every persistent open, including IndexedDB takeover; fence consumers before cleanup, abandon an unresolved database open, close late successes and abort in-flight epoch allocation without publishing ownership. |
+| `fs/storage/vfs.ts`, `browser/{shared-fs,fs-worker,filesystem-worker-backend}.ts`, `fs/service.ts`, `fs/storage/{indexeddb,opfs}.ts`, `runtime.ts` | Original adapter | FAST/SAFE mode selection, descriptors, persisted format identities and typed startup diagnostics; existing payload layouts, locks and checkpoint algorithms remain unchanged. |
+| `browser/shared-fs.ts`, `fs/service.ts`, `fs/storage/persistent.ts` | Original adapter | Ordinary ready disposal and terminal backend shutdown ownership, integrated from Waffle `e7d4e35` and `6a979e0` onto `93698f1`. Retain the original ACK, section/work joins and failed cleanup reasons; no upstream implementation copied. |
 | Inode permission query and enforcement | Original adapter | Original Waffle code, 2026-10-21; stored owner read/write, directory search/sticky, shared direct I/O checks and explicit saved-metadata adoption. No upstream source copied. |
 | `core/memory-views.ts` | Original adapter | Resizable-memory view helpers with exported TypeScript types; emitted JavaScript retains the runtime ABI's exact view identity. |
 | `patches/wasi-libc/preopen-scan.patch` | Adaptation | The `__wasilibc_populate_preopens` scan is adapted from wasi-libc `libc-bottom-half/sources/preopens.c` at revision `2e6fb9d8ee0c` (the wasi-sdk 34 source). When `fd_prestat_get` returns `BADF`, the patch probes `fd_fdstat_get` so open inherited descriptors are skipped while the first truly empty descriptor still ends the scan. |
@@ -61,7 +61,7 @@ Waffle owns the reusable browser runtime extracted from bun-wasm. This ledger re
 | `tools/ci-release-download.ts`, `tools/ci-bootstrap-tools.ts`, CI download actions                                                                       | Adapted code          | bun-wasm at `1bf9291451587b9b36786513dba817e855d470cb` and `b753bcd1fa4aff3089c304286c248a3da8a6e1e6`. Node-compatible API downloads and tool bootstrap, adapted to Waffle paths and inventory-based cache saving. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                 |
 | `tools/ci-native-prebuild.ts`                                                                                                                            | Adapted code          | Cache filename calculation from `prebuild-install` 7.1.3 `util.js`, with Waffle-owned archive checksum validation. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                                                                 |
 | `tools/ci-release-cache.ts`, Wasmtime action, CI coverage tests                                                                                          | Original adapter      | Waffle-owned complete-asset inventory, pinned Wasmtime setup, and CI download guards. No external implementation copied. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                                                           |
-| `fs/{storage-maintenance,idle-owner,publication-attachment}.ts`                                                                                          | Original adapter      | Same-context broker release confirmation. No upstream implementation copied. See [Web Locks release confirmation](#web-locks-release-confirmation).                                                                                                                                                                                                                                                                                                                                                                   |
+| `fs/storage/{storage-maintenance,idle-owner}.ts`, `fs/publication-attachment.ts`                                                                                          | Original adapter      | Same-context broker release confirmation. No upstream implementation copied. See [Web Locks release confirmation](#web-locks-release-confirmation).                                                                                                                                                                                                                                                                                                                                                                   |
 | `.internal/wit-surface/microsoft-browser-init.patch`                                                                                                     | Adaptation            | Microsoft vscode-wasm `wasm-component-model/src/browser/ril.ts` at `7585d3902cad4948f2f8852006d3714b2a9afb1f`, MIT. Defer the connection imports until their factories are called so the browser entry can initialize. See [WIT surface experiment](#wit-surface-experiment).                                                                                                                                                                                                                                         |
 
 ## FreeBSD grep
@@ -90,7 +90,7 @@ Microsoft header in scratch, and the upstream source tree carries the MIT notice
 
 ## Web Locks release confirmation
 
-`fs/storage-maintenance.ts` and the lease in `fs/publication-attachment.ts` are original
+`fs/storage/storage-maintenance.ts` and the lease in `fs/publication-attachment.ts` are original
 Waffle interop code, not copied or adapted Chromium implementations. After releasing
 a maintenance or publication guard, Waffle joins the original native request and
 queries that same context's lock manager once. The idle owner's writer is released
@@ -156,7 +156,7 @@ was copied or adapted, and no filesystem storage implementation changed.
 
 ## Original inode permission adapter
 
-`core/{filesystem,wasi}.ts` and `fs/{memory,backend,client,service,shared,storage,persistent}.ts`
+`core/{filesystem,wasi}.ts` and `fs/{memory,backend,client,service,shared}.ts`, `fs/storage/{storage,persistent}.ts`
 implement Waffle's original single-principal inode policy and guest query. No Bun, Node,
 WebKit or other upstream implementation was copied. Saved mode-less metadata adopts enforced
 0600/0700 defaults on load and records them at checkpoint without changing format identities.
@@ -169,7 +169,7 @@ limits are in [permissions](permissions.md).
 
 ## SLICC-kernel Apache-2.0 notice
 
-The sync-access retry fragment in `fs/opfs.ts` is adapted from SLICC-kernel `src/fs/opfs.ts`, revision `88c5bb3`, licensed under the Apache License, Version 2.0. The complete license text is shipped at `LICENSES/Apache-2.0.txt`; the source header identifies the adapted fragment. No SLICC source is generated at build time.
+The sync-access retry fragment in `fs/storage/opfs.ts` is adapted from SLICC-kernel `src/fs/opfs.ts`, revision `88c5bb3`, licensed under the Apache License, Version 2.0. The complete license text is shipped at `LICENSES/Apache-2.0.txt`; the source header identifies the adapted fragment. No SLICC source is generated at build time.
 
 ## Extraction provenance
 
@@ -204,17 +204,17 @@ Neither page has bitmap images or video: the page at `/` draws inline SVG with C
 
 ## Filesystem startup observation
 
-`fs/startup.ts` and the hooks in `runtime.ts`, `browser/{shared-fs,fs-worker}.ts`,
-`fs/{service,indexeddb,opfs}.ts` are original Waffle adapters. They report fixed
+`fs/storage/startup.ts` and the hooks in `runtime.ts`, `browser/{shared-fs,fs-worker}.ts`,
+`fs/service.ts`, `fs/storage/{indexeddb,opfs}.ts` are original Waffle adapters. They report fixed
 startup stages around existing operations without copying upstream implementation
 or changing storage policy. The lock milestones are outside the SLICC-kernel
-retry fragment in `fs/opfs.ts`; its later ownership additions are described below. See
+retry fragment in `fs/storage/opfs.ts`; its later ownership additions are described below. See
 [runtime-startup.md](runtime-startup.md) for the clock and stage boundaries.
 
 ## Filesystem ownership policy
 
 The queued ownership requests, `whenBusy` settings, lifecycle state and abort/disposal
-handshake in `fs/{opfs,indexeddb,service}.ts`, `browser/{shared-fs,fs-worker}.ts` and
+handshake in `fs/storage/{opfs,indexeddb}.ts`, `fs/service.ts`, `browser/{shared-fs,fs-worker}.ts` and
 `runtime.ts` are original Waffle adapters. They change only original ownership glue;
 the SLICC-kernel sync-handle retry algorithm at revision `88c5bb3` is retained.
 The fragment now also contains the original failed-close guards described below. The original
@@ -228,7 +228,7 @@ that ownership. Pending IndexedDB opens now observe the same startup signal unde
 `core/memory-views.ts` remains an original Waffle adapter. Exported TypeScript
 types replace its separate declaration file. Fallback views initialize eagerly,
 and both branches construct the same bounded-range method. View identity and
-refresh semantics are unchanged. The original storage glue in `fs/opfs.ts` now validates storage presence
+refresh semantics are unchanged. The original storage glue in `fs/storage/opfs.ts` now validates storage presence
 on deletion and shares submission-time batch snapshotting with IndexedDB. Its
 SLICC-kernel `src/fs/opfs.ts` revision `88c5bb3` retry algorithm is unchanged, apart
 from repository-wide formatting. The owner-supplied scene is excluded from that
@@ -237,8 +237,8 @@ No new upstream code was copied for the quality tools or failure probes.
 
 ## VFS selection contract
 
-The descriptor/selection API in `fs/vfs.ts` and its browser/runtime wiring are original
-Waffle adapters, including `fs/vfs-internal.ts` and `fs/vfs-format.ts`. Public selection
+The descriptor/selection API in `fs/storage/vfs.ts` and its browser/runtime wiring are original
+Waffle adapters, including `fs/storage/vfs-internal.ts` and `fs/storage/vfs-format.ts`. Public selection
 uses FAST/SAFE semantics; backend overrides remain internal conformance controls. SAFE
 is unsupported until a durable-ACK engine exists. Startup diagnostics retain typed
 error names/codes, including invalid established metadata, incompatible database versions
@@ -262,7 +262,7 @@ See [network.md](network.md) for the consumer launcher contract and browser test
 
 ## OPFS failed-close ownership and native observations
 
-The adapter-wide ownership map in `fs/opfs.ts` is original Waffle glue. It retains
+The adapter-wide ownership map in `fs/storage/opfs.ts` is original Waffle glue. It retains
 each native sync-access original whose close fails, its exact reason and the
 existing WebLock. Only successful physical close removes ownership. Cached,
 evicted and transient originals share that ownership; terminal failed close is
@@ -299,7 +299,7 @@ controls. [Internal OPFS qualification](opfs-qualification.md) records their sco
 
 ## Ordinary filesystem shutdown
 
-`browser/shared-fs.ts` and `fs/{service,persistent}.ts` are original Waffle adapters.
+`browser/shared-fs.ts`, `fs/service.ts` and `fs/storage/persistent.ts` are original Waffle adapters.
 This integration retains Waffle's page disposal from revision
 `e7d4e35d0ef512bd36387a80d87246d8b0231ea9` and service/backend close from
 `6a979e034b3419f5545a54ec6952f07bb898fff4`, against main revision

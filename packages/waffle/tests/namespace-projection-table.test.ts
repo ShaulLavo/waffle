@@ -7,8 +7,12 @@ import {
   NamespaceProjectionPressure,
 } from "../fs/namespace-projection-table.js";
 import type { PublicationEffect } from "../fs/publication.js";
-import { ChangeBudget, NamespaceIndex, ProjectionPressure } from "../fs/workspace-index.js";
-import { workspacePublication, type NamespaceRecord } from "../fs/workspace-protocol.js";
+import {
+  ChangeBudget,
+  NamespaceIndex,
+  ProjectionPressure,
+} from "../fs/workspace/workspace-index.js";
+import { workspacePublication, type NamespaceRecord } from "../fs/workspace/workspace-protocol.js";
 import {
   createFilesystemConnection,
   createWorkspaceVfs,
@@ -24,7 +28,7 @@ import {
   type WorkspaceChange,
   type Watermark,
 } from "../fs/index.js";
-import type { PersistedIndex, PersistedNode, StorageBackend } from "../fs/storage.js";
+import type { PersistedIndex, PersistedNode, StorageBackend } from "../fs/storage/storage.js";
 import { SIZES } from "../tooling/vfs-workloads.js";
 import type { ResolvedPath } from "../core/filesystem.js";
 

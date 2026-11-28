@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import { IndexedDBStorage } from "../../fs/indexeddb.js";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb.js";
 import { indexeddbCallerDelivery } from "./indexeddb-caller-delivery.js";
 
 const mode = process.argv[2];

@@ -1,7 +1,7 @@
 import { allocateSharedControl } from "../memory/control.js";
 import type { OperationWriter } from "../browser/operations/writer.js";
-import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./walk.js";
-import { FilesystemWatch, type WatchOptions } from "./watch.js";
+import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./traversal/walk.js";
+import { FilesystemWatch, type WatchOptions } from "./watch/watch.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import { DirtyCapacityError } from "./dirty-admission.js";
 import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachment.js";

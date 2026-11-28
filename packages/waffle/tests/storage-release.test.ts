@@ -1,10 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
-import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance";
+import { maintenanceLock, type StorageLockManager } from "../fs/storage/storage-maintenance";
 import { acquirePublicationGuard } from "../fs/publication-attachment";
-import { openIdle } from "../fs/idle-owner";
-import { storedNames } from "../fs/idle-database";
-import { IndexedDBStorage } from "../fs/indexeddb";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
+import { openIdle } from "../fs/storage/idle-owner";
+import { storedNames } from "../fs/storage/idle-database";
+import { IndexedDBStorage } from "../fs/storage/indexeddb";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format";
 
 const turns = async () => {
   for (let turn = 0; turn < 24; turn++) await Promise.resolve();

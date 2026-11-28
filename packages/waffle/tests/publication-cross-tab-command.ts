@@ -1,6 +1,6 @@
 import { readyPersistent } from "./fixtures/persistent-ready.js";
 import { workspaceCleanupPostFailure } from "./fixtures/publication-cleanup-failure.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format.js";
 import { installWorkspaceChannelObserver } from "./fixtures/publication-channel-observer.js";
 import type {
   CrossTabLifecycle,

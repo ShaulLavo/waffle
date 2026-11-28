@@ -9,8 +9,8 @@ import {
   createPublicationBuffers,
   snapshotPublicationCheckpoint,
 } from "../fs/publication.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
-import { getVfsDescriptor, VfsError } from "../fs/vfs.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
+import { getVfsDescriptor, VfsError } from "../fs/storage/vfs.js";
 import {
   StagedCommitDriver,
   StagingCapacity,
@@ -31,7 +31,7 @@ import {
   encodeRecord,
   type CheckpointPublication,
   type PersistenceBatch,
-} from "../fs/storage.js";
+} from "../fs/storage/storage.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);

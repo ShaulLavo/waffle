@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { DATA_PAGE_BYTES } from "../fs/storage-geometry";
 import { PAGE } from "../fs/protocol";
-import type { ReadOutcome, ReadValue, WorkspaceVfs } from "../fs/workspace-types";
+import type { ReadOutcome, ReadValue, WorkspaceVfs } from "../fs/workspace/workspace-types";
 import { residentReadFixture } from "./fixtures/workspace-read";
 import {
   assertWorkspaceQuiescent,

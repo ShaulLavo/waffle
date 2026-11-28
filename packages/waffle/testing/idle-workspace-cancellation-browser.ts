@@ -1,6 +1,6 @@
 import { openIdleWorkspace } from "../index.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
-import type { PersistedNode, PersistenceBatch } from "../fs/storage.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
+import type { PersistedNode, PersistenceBatch } from "../fs/storage/storage.js";
 import { assert, type StorageContractCase } from "./storage-browser-helpers.js";
 import { storedTimes } from "./fixtures/file-times.js";
 

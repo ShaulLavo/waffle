@@ -9,7 +9,7 @@ import {
   PersistentBackend,
 } from "../../fs";
 import { MemFS } from "../../fs/memory";
-import { workspacePublication } from "../../fs/workspace-protocol";
+import { workspacePublication } from "../../fs/workspace/workspace-protocol";
 import type { SharedPageVersion } from "../../fs/shared-version-pages";
 
 export async function residentReadFixture(size: number, maxBytes?: number, inputBytes?: number) {

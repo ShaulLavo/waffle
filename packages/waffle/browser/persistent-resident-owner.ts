@@ -1,10 +1,10 @@
 import { ResidentConstruction } from "../fs/root-construction.js";
 import { attemptCleanup, throwCleanupFailures } from "../fs/cleanup.js";
 import { MemoryBudget } from "../fs/memory-budget.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { filesystemOwnerPlan } from "../fs/protocol.js";
 import { FilesystemError } from "../core/filesystem.js";
-import type { StorageBackend } from "../fs/storage.js";
+import type { StorageBackend } from "../fs/storage/storage.js";
 import { validatePublicationLimits, type PublicationCut } from "../fs/publication.js";
 import type { PublicationConfiguration, PublicationLimits } from "../fs/publication-internal.js";
 import type { ResidentDescriptor } from "../fs/publication-grant.js";
@@ -15,9 +15,9 @@ import {
   text,
   type PublicationGuard,
 } from "../fs/publication-attachment.js";
-import { reportRuntimeStartup, type RuntimeStartupObserver } from "../fs/startup.js";
-import { vfsImplementation } from "../fs/vfs-internal.js";
-import { resolveVfs, VfsError } from "../fs/vfs.js";
+import { reportRuntimeStartup, type RuntimeStartupObserver } from "../fs/storage/startup.js";
+import { vfsImplementation } from "../fs/storage/vfs-internal.js";
+import { resolveVfs, VfsError } from "../fs/storage/vfs.js";
 import type { SharedFilesystemOptions } from "./shared-fs.js";
 import { openFilesystemBackend } from "./filesystem-backend.js";
 import { ResidentAuthorityServer } from "./publication-authority.js";

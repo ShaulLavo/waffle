@@ -1,6 +1,6 @@
 import { DATA_PAGE_BYTES } from "../fs/storage-geometry.ts";
 import { storedTimes } from "../testing/fixtures/file-times.ts";
-import { PersistentBackend } from "../fs/persistent.ts";
+import { PersistentBackend } from "../fs/storage/persistent.ts";
 import { FilesystemService } from "../fs/service.ts";
 import { PAGE, type FilesystemConnection } from "../fs/protocol.ts";
 import { fixturePayloadHooks } from "./fixtures/publication-storage.ts";

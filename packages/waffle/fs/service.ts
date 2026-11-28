@@ -1,4 +1,4 @@
-import { WalkTable, type WalkTransaction } from "./walk.js";
+import { WalkTable, type WalkTransaction } from "./traversal/walk.js";
 import { LockContentionError, LockTable, type OfdLiveness } from "./locks.js";
 import { readSharedOfdBuffer } from "../core/open-file.js";
 import type { OperationBinding } from "../browser/operations/protocol.js";
@@ -26,13 +26,13 @@ import {
 } from "./request-memory.js";
 import { typedArrayBuffer } from "../proc/intrinsics/core.js";
 import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
-import { WatchService } from "./watch-service.js";
+import { WatchService } from "./watch/watch-service.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import type { SocketBinding, ResolvedPath } from "../core/filesystem.js";
-import { ReaderLifetime } from "./workspace-protocol.js";
-import { WorkspaceReadAuthority, WorkspaceReadBudget } from "./workspace-read.js";
+import { ReaderLifetime } from "./workspace/workspace-protocol.js";
+import { WorkspaceReadAuthority, WorkspaceReadBudget } from "./workspace/workspace-read.js";
 import { DirtyCapacityError } from "./dirty-admission.js";
-import { NamespaceAuthority } from "./workspace-namespace.js";
+import { NamespaceAuthority } from "./workspace/workspace-namespace.js";
 import { ResidentGrantAuthority } from "./publication-grant.js";
 import {
   encodeEffects,
@@ -42,7 +42,7 @@ import {
   publicationCut,
   type PublicationAdmission,
 } from "./publication.js";
-import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
+import { reportRuntimeStartup, type RuntimeStartupObserver } from "./storage/startup.js";
 import { MemoryBackend, type FilesystemBackend } from "./backend.js";
 import { POSIX_LOCK_COUNT, type SharedFilesystemState, type StagedWrite } from "./shared.js";
 import { HEADER_WORDS } from "./storage-geometry.js";
@@ -1114,7 +1114,7 @@ export class FilesystemService {
     }
     if (operation === "watchRead") {
       if (this.backend.watchRead) {
-        const register = (held: import("./watch-subscriptions.js").HeldWatchBatch) => {
+        const register = (held: import("./watch/watch-subscriptions.js").HeldWatchBatch) => {
           if (cancelled()) {
             held.rollback();
             throw new FilesystemError(11);
@@ -1141,7 +1141,7 @@ export class FilesystemService {
     }
     if (operation === "watchDrain") {
       if (this.backend.watchDrain) {
-        const register = (held: import("./watch-service.js").HeldWatchDrain) => {
+        const register = (held: import("./watch/watch-service.js").HeldWatchDrain) => {
           if (cancelled()) {
             held.rollback();
             throw new FilesystemError(11);

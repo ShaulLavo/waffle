@@ -17,7 +17,7 @@ const originalHashes = {
   "workspace-browser.ts": "efd231caac240a656454f8bce4c16c466bd12f9f211b797bba9d308229c27e18",
   // File-only fixture supplies the required bound logical pair; its publication body is unchanged.
   "fixtures/publication-guest.ts":
-    "78619558fa3965ebad62b27063be171cb560a37e6cee4446e7f01ea2e98bd06f",
+    "29dde1dce50bf2ac3cb090205466110b0cdc8efefd971d73ad6b3cb9eb68ac97",
   "workspace-vfs-read-browser.ts":
     "b04780cd00034d31acc1cced82f420be0ba19797dc2dcc9f5c1744aea18f0537",
   "fixtures/publication-channel-observer.ts":

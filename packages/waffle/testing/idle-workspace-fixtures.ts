@@ -1,5 +1,5 @@
 import { openIdleWorkspace, type IdleWorkspace } from "../index.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
 import { assert, batch } from "./storage-browser-helpers.js";
 
 export async function idle(name: string): Promise<IdleWorkspace> {

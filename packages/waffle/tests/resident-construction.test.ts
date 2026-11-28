@@ -5,7 +5,7 @@ import { MemoryBudget, type MemoryAllocator, type MemoryBackingSpec } from "../f
 import { FilesystemService } from "../fs/service";
 import { FILESYSTEM_SECTION_BYTES, type FilesystemConnection } from "../fs/protocol";
 import { publicationBufferPlan } from "../fs/publication";
-import { OPFS_FORMAT } from "../fs/vfs-format";
+import { OPFS_FORMAT } from "../fs/storage/vfs-format";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs";
 
 const MiB = 1024 * 1024;

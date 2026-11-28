@@ -1,6 +1,6 @@
 import { FilesystemClient } from "./client.js";
 import { FilesystemService } from "./service.js";
-import type { CheckpointPublication } from "./storage.js";
+import type { CheckpointPublication } from "./storage/storage.js";
 import type { MemoryBackend } from "./backend.js";
 import {
   MemoryBudgetError,

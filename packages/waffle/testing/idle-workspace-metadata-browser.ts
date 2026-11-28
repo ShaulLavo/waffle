@@ -1,5 +1,5 @@
 import type { IdleWorkspaceWalk, StoredWorkspaceEntry } from "../index.js";
-import type { PersistenceBatch } from "../fs/storage.js";
+import type { PersistenceBatch } from "../fs/storage/storage.js";
 import { idle } from "./idle-workspace-fixtures.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import { assert, bytes, rejects, type StorageContractCase } from "./storage-browser-helpers.js";

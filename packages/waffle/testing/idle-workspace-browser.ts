@@ -5,7 +5,7 @@ import { idleCancellationCases } from "./idle-workspace-cancellation-browser.js"
 import { storageQuotaControl } from "./storage-quota-control.js";
 import { storageLifecycleMarker } from "./storage-lifecycle-marker.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format.js";
 import {
   createRuntime,
   openIdleWorkspace,

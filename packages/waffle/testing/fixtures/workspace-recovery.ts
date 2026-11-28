@@ -1,11 +1,11 @@
 import { createRuntime, deleteWorkspace, VfsError } from "../../index.js";
-import { withVfsImplementation, type VfsImplementation } from "../../fs/vfs-internal.js";
+import { withVfsImplementation, type VfsImplementation } from "../../fs/storage/vfs-internal.js";
 import {
   encodeRecord,
   type ChecksummedRecord,
   type PersistenceBatch,
   type StorageBackend,
-} from "../../fs/storage.js";
+} from "../../fs/storage/storage.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);

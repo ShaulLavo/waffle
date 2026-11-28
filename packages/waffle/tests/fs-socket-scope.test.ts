@@ -11,7 +11,7 @@ import {
   revokeFilesystem,
   type FilesystemIdentity,
 } from "../fs/protocol.js";
-import { workspacePublication } from "../fs/workspace-protocol.js";
+import { workspacePublication } from "../fs/workspace/workspace-protocol.js";
 import type { SocketBinding } from "../core/filesystem.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];

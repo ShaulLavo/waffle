@@ -11,7 +11,7 @@ import {
 import { NamespaceProjectionOwner } from "../fs/namespace-projection-owner";
 import { namespaceProjectionPlan } from "../fs/namespace-projection-table";
 import { localMemory } from "../fs/publication-internal";
-import type { NamespaceRecord } from "../fs/workspace-protocol";
+import type { NamespaceRecord } from "../fs/workspace/workspace-protocol";
 import {
   createFilesystemConnection,
   createWorkspaceVfs,

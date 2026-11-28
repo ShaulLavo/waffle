@@ -94,7 +94,7 @@
       }
     },
     {
-      "files": ["fs/indexeddb.ts", "proc/supervisor.ts"],
+      "files": ["fs/storage/indexeddb.ts", "proc/supervisor.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -106,7 +106,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "fs/opfs.ts"],
+      "files": ["browser/process-broker.ts", "fs/storage/opfs.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -160,10 +160,10 @@
         "browser/worker.ts",
         "build.ts",
         "fs/backend.ts",
-        "fs/indexeddb.ts",
+        "fs/storage/indexeddb.ts",
         "fs/memory.ts",
-        "fs/opfs.ts",
-        "fs/persistent.ts",
+        "fs/storage/opfs.ts",
+        "fs/storage/persistent.ts",
         "fs/service.ts",
         "fs/shared.ts",
         "proc/worker-client.ts",
@@ -195,21 +195,21 @@
         "fs/client.ts",
         "fs/directory-pages.ts",
         "fs/identity-allocation.ts",
-        "fs/idle-owner.ts",
-        "fs/indexeddb.ts",
+        "fs/storage/idle-owner.ts",
+        "fs/storage/indexeddb.ts",
         "fs/memory.ts",
-        "fs/multitab-backend.ts",
+        "fs/storage/multitab-backend.ts",
         "fs/namespace-projection-table.ts",
-        "fs/opfs.ts",
-        "fs/persistent.ts",
+        "fs/storage/opfs.ts",
+        "fs/storage/persistent.ts",
         "fs/publication-attachment.ts",
         "fs/request-memory.ts",
         "fs/service.ts",
         "fs/shared.ts",
-        "fs/watch-ring.ts",
-        "fs/watch-service.ts",
-        "fs/workspace-archive.ts",
-        "fs/workspace.ts",
+        "fs/watch/watch-ring.ts",
+        "fs/watch/watch-service.ts",
+        "fs/workspace/workspace-archive.ts",
+        "fs/workspace/workspace.ts",
         "proc/abi.ts",
         "proc/access.ts",
         "proc/node-wasi.ts",

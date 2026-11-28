@@ -1,8 +1,8 @@
-import { RootWatchAccount, type WatchResourceLimits } from "./watch-account.js";
-import type { WalkStep } from "./walk.js";
+import { RootWatchAccount, type WatchResourceLimits } from "./watch/watch-account.js";
+import type { WalkStep } from "./traversal/walk.js";
 import { truncateBoundaryEnd } from "./shared-version-pages.js";
-import type { ReaderMetadataBudget } from "./storage.js";
-import type { ReadBacking } from "./workspace-read.js";
+import type { ReaderMetadataBudget } from "./storage/storage.js";
+import type { ReadBacking } from "./workspace/workspace-read.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import {
   mapPublicationFiles,
@@ -62,14 +62,14 @@ export interface FilesystemBackend {
     watchId: number,
     cancelled: () => boolean,
   ):
-    | import("./watch-subscriptions.js").HeldWatchBatch
-    | Promise<import("./watch-subscriptions.js").HeldWatchBatch>;
+    | import("./watch/watch-subscriptions.js").HeldWatchBatch
+    | Promise<import("./watch/watch-subscriptions.js").HeldWatchBatch>;
   watchDrain?(
     owner: number,
     cancelled: () => boolean,
   ):
-    | import("./watch-service.js").HeldWatchDrain
-    | Promise<import("./watch-service.js").HeldWatchDrain>;
+    | import("./watch/watch-service.js").HeldWatchDrain
+    | Promise<import("./watch/watch-service.js").HeldWatchDrain>;
   watchClose?(owner: number, watchId: number): void;
   closeWatchOwner?(owner: number): void;
   /** Called in FilesystemService.request() finally after finishResult() to settle provisional pins. */

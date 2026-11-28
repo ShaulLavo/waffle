@@ -5,7 +5,7 @@ import { mutants, verifyMatrix, type Mutation } from "./storage-crash-r2-mutatio
 export async function crashMatrixBundle(mutant?: Mutation): Promise<Blob> {
   let transformed = 0;
   const load = async ({ path }: { path: string }) => {
-    if (!mutant || !path.endsWith(`/fs/${mutant.file}`)) return;
+    if (!mutant || !path.endsWith(`/fs/storage/${mutant.file}`)) return;
     const source = await Bun.file(path).text();
     if (source.split(mutant.old).length !== 2)
       throw new Error(`Mutation must match exactly once: ${mutant.id}`);
@@ -17,7 +17,7 @@ export async function crashMatrixBundle(mutant?: Mutation): Promise<Blob> {
         {
           name: mutant.id,
           setup(build) {
-            build.onLoad({ filter: /\/fs\/(persistent|opfs)\.ts$/ }, load);
+            build.onLoad({ filter: /\/fs\/storage\/(persistent|opfs)\.ts$/ }, load);
           },
         },
       ]

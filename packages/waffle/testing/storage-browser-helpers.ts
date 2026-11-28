@@ -1,4 +1,4 @@
-import type { PersistenceBatch, StorageBackend } from "../fs/storage.js";
+import type { PersistenceBatch, StorageBackend } from "../fs/storage/storage.js";
 import { storedTimes } from "./fixtures/file-times.js";
 
 export function assert(value: unknown, message: string): asserts value {

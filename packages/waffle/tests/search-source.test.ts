@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { WalkSource, outputBound } from "../search/engine.js";
 import { FilesystemError } from "../core/filesystem.js";
-import type { WalkPage } from "../fs/walk.js";
+import type { WalkPage } from "../fs/traversal/walk.js";
 import type { Candidate } from "../search/shards.js";
 import type { SearchPlan } from "../search/types.js";
 

@@ -173,8 +173,8 @@ async function startupDurabilityMs(page: Page): Promise<number> {
 }
 
 async function nativeCheckpointPressure() {
-  const { IndexedDBStorage } = await import("../fs/indexeddb");
-  const { PersistentBackend } = await import("../fs/persistent");
+  const { IndexedDBStorage } = await import("../fs/storage/indexeddb");
+  const { PersistentBackend } = await import("../fs/storage/persistent");
   const { FilesystemService } = await import("../fs/service");
   const { FilesystemClient } = await import("../fs/client");
   const { createFilesystemConnection } = await import("../fs/protocol");

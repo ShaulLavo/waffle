@@ -1,5 +1,5 @@
 import { attemptCleanup, throwCleanupFailures } from "../fs/cleanup.js";
-import type { StorageBackend } from "../fs/storage.js";
+import type { StorageBackend } from "../fs/storage/storage.js";
 import {
   openFilesystemBackend,
   type FilesystemBackendLifecycle,

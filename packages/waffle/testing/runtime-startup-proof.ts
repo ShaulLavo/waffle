@@ -1,4 +1,4 @@
-import type { RuntimeStartupStage } from "../fs/startup.js";
+import type { RuntimeStartupStage } from "../fs/storage/startup.js";
 
 export function assertRuntimeStartupTrace(
   seen: readonly (readonly [RuntimeStartupStage, number])[],

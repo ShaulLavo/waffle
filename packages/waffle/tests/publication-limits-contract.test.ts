@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createPersistentResidentOwner } from "../browser/persistent-resident-owner";
 import { createPublicationBuffers, validatePublicationLimits } from "../fs/publication";
 import type { PublicationLimits } from "../fs/publication-internal";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format";
 
 import { residentMemory } from "./fixtures/resident-memory";
 

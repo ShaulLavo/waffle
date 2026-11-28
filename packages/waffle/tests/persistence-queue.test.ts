@@ -4,8 +4,8 @@ import { nextReservation, storeReservation, type StoredReservation } from "../fs
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
 import { MemoryBackend } from "../fs/backend";
-import { PersistentBackend } from "../fs/persistent";
-import type { PersistedIndex, StorageBackend } from "../fs/storage";
+import { PersistentBackend } from "../fs/storage/persistent";
+import type { PersistedIndex, StorageBackend } from "../fs/storage/storage";
 
 function deferred() {
   let resolve!: () => void;

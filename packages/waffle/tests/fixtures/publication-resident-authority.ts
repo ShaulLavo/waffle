@@ -17,8 +17,8 @@ import {
 } from "../../browser/publication-authority";
 import { record, text } from "../../fs/publication-attachment";
 
-import { IndexedDBStorage } from "../../fs/indexeddb";
-import type { RuntimeStartupStage } from "../../fs/startup";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb";
+import type { RuntimeStartupStage } from "../../fs/storage/startup";
 import {
   createPersistentResidentOwner,
   selectPersistentWorkspace,

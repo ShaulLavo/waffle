@@ -838,7 +838,7 @@ test("production publication growth prepares no bytes and retry captures the new
   }
 });
 
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 
 function deferred() {
   let resolve!: () => void;

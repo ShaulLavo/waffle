@@ -1,8 +1,8 @@
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format.js";
 import { expect, test } from "bun:test";
 import { getVfsDescriptor, VfsError, type VfsSelection } from "../index.js";
-import { resolveVfs } from "../fs/vfs.js";
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { resolveVfs } from "../fs/storage/vfs.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 
 const selections: VfsSelection[] = [{}, { mode: "fast", whenBusy: "wait" }, { mode: "memory" }];

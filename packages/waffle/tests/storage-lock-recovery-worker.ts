@@ -1,4 +1,4 @@
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 
 // Gate only recovery. Storage still opens through the real production worker,
 // allocating its real IndexedDB epoch and holding the actual workspace Web Lock.

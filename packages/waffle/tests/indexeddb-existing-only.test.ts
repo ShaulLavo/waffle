@@ -5,7 +5,7 @@ import {
   IndexedDBStorageMissingError,
   VfsError,
 } from "../fs/index.js";
-import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
+import { maintenanceLock, type StorageLockManager } from "../fs/storage/storage-maintenance.js";
 
 interface LockRecord {
   readonly name: string;

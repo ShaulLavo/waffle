@@ -17,7 +17,7 @@ import {
   encodeRecord,
   encodeSnapshot,
   type CheckpointPublication,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 import { coldPublicationRoot } from "./fixtures/publication-storage";
 
 const limits: PublicationLimits = {

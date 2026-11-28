@@ -1,6 +1,6 @@
-import { PersistentBackend } from "../../fs/persistent.js";
+import { PersistentBackend } from "../../fs/storage/persistent.js";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../../fs/index.js";
-import type { StorageBackend } from "../../fs/storage.js";
+import type { StorageBackend } from "../../fs/storage/storage.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);

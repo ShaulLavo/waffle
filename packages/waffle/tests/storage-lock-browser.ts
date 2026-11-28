@@ -5,7 +5,7 @@ import {
   filesystemConstructions,
 } from "./storage-lock-observation.js";
 import type { StorageAllocationHooks } from "../testing/storage-allocation.js";
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 import {
   SharedFilesystem,
   VfsError,

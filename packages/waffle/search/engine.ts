@@ -1,6 +1,6 @@
 import type { HostProgramContext, RuntimeWorkerRequest } from "../browser/worker.js";
 import { WasiExit } from "../core/wasi.js";
-import type { WalkCursor, WalkEntry } from "../fs/walk.js";
+import type { WalkCursor, WalkEntry } from "../fs/traversal/walk.js";
 import { compileMatcher } from "./matcher.js";
 import {
   BATCHES_PER_SHARD,

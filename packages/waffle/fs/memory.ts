@@ -3,7 +3,7 @@ import { DirectoryPages, checkDirectoryPage } from "./directory-pages.js";
 import { LockTable } from "./locks.js";
 import { utf8ByteLength } from "./utf8-size.js";
 import type { FileIdentity } from "./file-identity.js";
-import type { NodeMetadata } from "./workspace-types.js";
+import type { NodeMetadata } from "./workspace/workspace-types.js";
 import {
   permissionsFor,
   FilesystemError,

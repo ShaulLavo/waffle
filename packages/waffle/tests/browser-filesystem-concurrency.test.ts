@@ -13,7 +13,7 @@ import {
 } from "../fs/request-memory.js";
 import { FilesystemService } from "../fs/service.js";
 import { MemoryBackend } from "../fs/backend.js";
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 
 const MAX_CONCURRENT = Math.max(1, Math.floor(FILESYSTEM_REQUEST_LIMITS.outstanding / 4));
 const BURST_SIZE = FILESYSTEM_REQUEST_LIMITS.outstanding + 512;

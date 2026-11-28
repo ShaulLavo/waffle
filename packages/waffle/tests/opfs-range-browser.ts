@@ -1,7 +1,7 @@
-import { OpfsStorage } from "../fs/opfs.js";
+import { OpfsStorage } from "../fs/storage/opfs.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
-import { encodeSnapshot, type PersistedIndex } from "../fs/storage.js";
-import { OPFS_FORMAT } from "../fs/vfs-format.js";
+import { encodeSnapshot, type PersistedIndex } from "../fs/storage/storage.js";
+import { OPFS_FORMAT } from "../fs/storage/vfs-format.js";
 
 const size = 128 * 1024 * 1024;
 const offset = 65539;

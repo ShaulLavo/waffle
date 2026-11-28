@@ -11,8 +11,8 @@ import {
   validatePersistedIndex,
   type PersistedIndex,
   type PersistenceBatch,
-} from "../fs/storage";
-import { IndexedDBStorage, recoverIndex, type StorageLockManager } from "../fs/indexeddb";
+} from "../fs/storage/storage";
+import { IndexedDBStorage, recoverIndex, type StorageLockManager } from "../fs/storage/indexeddb";
 import { storedTimes } from "../testing/fixtures/file-times";
 
 const index = (): PersistedIndex => ({

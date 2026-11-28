@@ -8,8 +8,8 @@ import {
   type PersistedIndex,
   type PersistenceBatch,
   type StorageBackend,
-} from "./storage.js";
-import { VfsError } from "./vfs.js";
+} from "./storage/storage.js";
+import { VfsError } from "./storage/vfs.js";
 
 export const STAGED_FORMAT = "waffle-indexeddb-staged-v1";
 const PROTOCOL = "waffle-staged-commit-v1";

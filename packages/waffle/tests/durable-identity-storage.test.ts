@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { OpfsStorage } from "../fs/opfs";
-import { PersistentBackend } from "../fs/persistent";
+import { OpfsStorage } from "../fs/storage/opfs";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs";
 import { MAX_IDENTITY_PART } from "../fs/file-identity";
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity.js";
 import {
   decodeSnapshot,
@@ -8,7 +8,7 @@ import {
   type PersistenceBatch,
   type PersistedIndex,
   type StorageBackend,
-} from "../fs/storage.js";
+} from "../fs/storage/storage.js";
 import { fixturePayloadHooks } from "./fixtures/publication-storage.js";
 import type { ResolvedPath } from "../core/filesystem.js";
 

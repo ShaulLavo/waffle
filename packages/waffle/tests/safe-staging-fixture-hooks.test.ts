@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
 import { checkpointDecodeControl } from "./indexeddb-checkpoint-decode-browser.js";
 import { safeStagingNative } from "./safe-staging-browser.js";
 import { stagingDatabaseName } from "./page-runner/safe-staging-allocation.js";

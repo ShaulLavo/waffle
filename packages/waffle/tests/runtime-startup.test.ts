@@ -7,10 +7,10 @@ import {
   type RuntimeStartupStage,
 } from "../index.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { IndexedDBStorage, type StorageLockManager } from "../fs/indexeddb.js";
+import { IndexedDBStorage, type StorageLockManager } from "../fs/storage/indexeddb.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { installFilesystemWorker } from "../fs/service.js";
-import { reportRuntimeStartup } from "../fs/startup.js";
+import { reportRuntimeStartup } from "../fs/storage/startup.js";
 import type { FilesystemConnection } from "../fs/protocol.js";
 
 const originalWorker = globalThis.Worker;

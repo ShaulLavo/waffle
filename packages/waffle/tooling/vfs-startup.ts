@@ -1,4 +1,4 @@
-import type { RuntimeStartupStage } from "../fs/startup.js";
+import type { RuntimeStartupStage } from "../fs/storage/startup.js";
 
 /** Production worker-realm timestamps share one monotonic epoch; do not mix
  * requested→resolved IndexedDB open with later ownership/tree recovery time. */

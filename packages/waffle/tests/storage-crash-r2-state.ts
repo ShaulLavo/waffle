@@ -1,6 +1,6 @@
-import { PersistentBackend } from "../fs/persistent.js";
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
-import type { StorageBackend } from "../fs/storage.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
+import { CHUNK_SIZE } from "../fs/storage/indexeddb-chunks.js";
+import type { StorageBackend } from "../fs/storage/storage.js";
 
 export function invariant(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);

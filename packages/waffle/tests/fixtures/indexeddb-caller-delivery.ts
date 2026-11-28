@@ -1,4 +1,4 @@
-import type { StorageLockManager } from "../../fs/storage-maintenance.js";
+import type { StorageLockManager } from "../../fs/storage/storage-maintenance.js";
 
 interface Delivery<T> {
   result: T;

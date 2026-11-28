@@ -9,7 +9,7 @@ import {
   type ArchiveManifest,
   type ArchiveSourceEntry,
   type ArchiveStagingSink,
-} from "../fs/workspace-archive.js";
+} from "../fs/workspace/workspace-archive.js";
 
 const manifest: ArchiveManifest = {
   format: "waffle-workspace-archive-v2",

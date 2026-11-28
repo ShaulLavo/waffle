@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { storedTimes } from "../testing/fixtures/file-times";
-import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs";
-import type { StorageLockManager } from "../fs/indexeddb";
-import type { PersistenceBatch, PersistedNode } from "../fs/storage";
+import { OpfsStorage, type OpfsStorageOptions } from "../fs/storage/opfs";
+import type { StorageLockManager } from "../fs/storage/indexeddb";
+import type { PersistenceBatch, PersistedNode } from "../fs/storage/storage";
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -435,7 +435,7 @@ test("failed-open cleanup cannot discard a format-marker original", () =>
     const workspace = Array.from(fixture.root.children.values())[0];
     if (!(workspace instanceof DirectoryStandIn)) throw new Error("Workspace missing");
     const metadata = await workspace.getDirectoryHandle("metadata");
-    const { OPFS_FORMAT } = await import("../fs/vfs-format");
+    const { OPFS_FORMAT } = await import("../fs/storage/vfs-format");
     const marker = await metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true });
     const reason = null;
     marker.onAccess = (access) => {

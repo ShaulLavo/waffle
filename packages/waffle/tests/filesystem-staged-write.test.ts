@@ -12,7 +12,7 @@ import {
 import { DirtyCapacityError } from "../fs/dirty-admission";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { State } from "../fs/protocol";
-import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage";
+import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage/storage";
 import { CommandStdio } from "../proc/command-stdio";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { requestBudgetBytes, requestMemorySections } from "../fs/request-memory";

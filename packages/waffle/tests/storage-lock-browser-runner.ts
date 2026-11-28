@@ -956,8 +956,8 @@ try {
       {
         name: "waffle-recovery-source",
         setup(build) {
-          build.onResolve({ filter: /^\.\.\/fs\/persistent\.js$/ }, () => ({
-            path: resolve(source, "fs/persistent.ts"),
+          build.onResolve({ filter: /^\.\.\/fs\/storage\/persistent\.js$/ }, () => ({
+            path: resolve(source, "fs/storage/persistent.ts"),
           }));
           build.onResolve({ filter: /^\.\.\/browser\/fs-worker\.js$/ }, () => ({
             path: resolve(source, "browser/fs-worker.ts"),

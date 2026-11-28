@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { storedTimes } from "../testing/fixtures/file-times";
-import { encodeRecord } from "../fs/storage.js";
+import { encodeRecord } from "../fs/storage/storage.js";
 import {
   initialEnvelope,
   encodeCommit,

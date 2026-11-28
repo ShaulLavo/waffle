@@ -1,6 +1,6 @@
 import { PersistentBackend, FilesystemService, createFilesystemConnection } from "../fs/index.js";
 import { FilesystemError, errno } from "../fs/protocol.js";
-import type { StorageBackend } from "../fs/storage.js";
+import type { StorageBackend } from "../fs/storage/storage.js";
 import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
 import { assert, bytes, type StorageContractCase } from "./storage-browser-helpers.js";
 import { storageQuotaControl } from "./storage-quota-control.js";

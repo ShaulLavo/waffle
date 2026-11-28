@@ -1,4 +1,4 @@
-import { WatchRing } from "./watch-ring.js";
+import { WatchRing } from "./watch/watch-ring.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import { allocateStartupRoot } from "./root-memory-budget.js";
 import { DirtyAdmission, DIRTY_NODE_UNITS } from "./dirty-admission.js";

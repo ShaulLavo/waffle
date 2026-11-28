@@ -2,7 +2,7 @@ import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { ms, storedTimes } from "../testing/fixtures/file-times";
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { MemoryBackend } from "../fs/backend";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
 import { publicationObserver, type PublicationLimits } from "../fs/publication-internal";
@@ -11,7 +11,7 @@ import {
   type PersistedIndex,
   type PersistenceBatch,
   type StorageBackend,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 import { MAX_IDENTITY_PART, storeIdentity, type IdentityReservation } from "../fs/file-identity";
 
 const bytes = (value: string) => new TextEncoder().encode(value);

@@ -1,6 +1,6 @@
-import type { OpfsStorage, OpfsStorageOptions } from "../fs/opfs.js";
-import type { PersistenceBatch } from "../fs/storage.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import type { OpfsStorage, OpfsStorageOptions } from "../fs/storage/opfs.js";
+import type { PersistenceBatch } from "../fs/storage/storage.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { assert, batch, bytes } from "./storage-browser-helpers.js";
 import { storedTimes } from "./fixtures/file-times.js";
 

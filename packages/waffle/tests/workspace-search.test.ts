@@ -29,8 +29,8 @@ import {
   type SearchQuery,
   type WorkspaceSearch,
 } from "../fs";
-import { getVfsDescriptor } from "../fs/vfs";
-import { workspacePublication } from "../fs/workspace-protocol";
+import { getVfsDescriptor } from "../fs/storage/vfs";
+import { workspacePublication } from "../fs/workspace/workspace-protocol";
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 const query: SearchQuery = { kind: "text", prefix: "/", text: "TODO" };

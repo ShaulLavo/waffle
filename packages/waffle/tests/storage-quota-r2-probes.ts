@@ -1,6 +1,6 @@
-import { IndexedDBStorage } from "../fs/indexeddb.js";
-import { OpfsStorage } from "../fs/opfs.js";
-import { decodeRecord, decodeSnapshot, type StorageBackend } from "../fs/storage.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
+import { OpfsStorage } from "../fs/storage/opfs.js";
+import { decodeRecord, decodeSnapshot, type StorageBackend } from "../fs/storage/storage.js";
 
 export type AdapterKind = "indexeddb" | "opfs";
 export type Fault = "payload-quota" | "commit" | "cleanup";

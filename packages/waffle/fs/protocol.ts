@@ -4,10 +4,13 @@ import {
   type FilesystemIdentityAllocation,
 } from "./identity-allocation.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { wakeFilesystemWatch } from "./watch-ring.js";
+import { wakeFilesystemWatch } from "./watch/watch-ring.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 export { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
-import { workspacePublication, type WorkspaceConfiguration } from "./workspace-protocol.js";
+import {
+  workspacePublication,
+  type WorkspaceConfiguration,
+} from "./workspace/workspace-protocol.js";
 import {
   atomicsAdd,
   atomicsNotify,

@@ -1,8 +1,8 @@
 import type { MemoryBudget } from "./memory-budget.js";
 import { TOTAL_DATA_PAGES } from "./storage-geometry.js";
 import { withPublicationMemory } from "./publication-memory-budget.js";
-import type { InodeMetadata } from "./workspace-types.js";
-import type { CheckpointPublication } from "./storage.js";
+import type { InodeMetadata } from "./workspace/workspace-types.js";
+import type { CheckpointPublication } from "./storage/storage.js";
 import { parseFileIdentity, type FileIdentity } from "./file-identity.js";
 import {
   arrayAppend,

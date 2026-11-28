@@ -1,4 +1,4 @@
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 import { afterEach, expect, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import { createRuntime } from "../runtime.js";

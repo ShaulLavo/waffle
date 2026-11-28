@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend";
 import { openFilesystemBackend } from "../browser/filesystem-backend";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import {
   MemoryBudget,
   MemoryBudgetError,
@@ -9,16 +9,16 @@ import {
   type MemoryBackingSpec,
 } from "../fs/memory-budget";
 import { nextReservation } from "../fs/file-identity";
-import { preparePayload } from "../fs/indexeddb-chunks";
+import { preparePayload } from "../fs/storage/indexeddb-chunks";
 import {
   snapshotBatch,
   type PayloadRetention,
   type PersistenceBatch,
   type StorageBackend,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 import { SharedFilesystemState } from "../fs/shared";
 import { createPublicationBuffers } from "../fs/publication";
-import { workspacePublication } from "../fs/workspace-protocol";
+import { workspacePublication } from "../fs/workspace/workspace-protocol";
 
 const MiB = 1024 * 1024;
 

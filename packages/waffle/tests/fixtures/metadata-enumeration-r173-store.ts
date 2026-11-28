@@ -9,7 +9,7 @@ import {
   snapshotBatch,
   type StorageBackend,
   type PersistenceBatch,
-} from "../../fs/storage.js";
+} from "../../fs/storage/storage.js";
 import { fixturePayloadHooks } from "./publication-storage.js";
 
 export class MetadataStore implements StorageBackend {

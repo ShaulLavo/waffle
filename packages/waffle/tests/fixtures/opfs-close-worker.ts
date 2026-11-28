@@ -1,5 +1,5 @@
-import { OpfsStorage } from "../../fs/opfs.js";
-import type { StorageLockManager } from "../../fs/indexeddb.js";
+import { OpfsStorage } from "../../fs/storage/opfs.js";
+import type { StorageLockManager } from "../../fs/storage/indexeddb.js";
 import { batch, bytes } from "../../testing/indexeddb-storage-browser.js";
 import {
   OpfsCloseSetupInvalid,

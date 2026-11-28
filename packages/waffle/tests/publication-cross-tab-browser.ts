@@ -1,5 +1,5 @@
 import { SharedFilesystem } from "../browser/shared-fs";
-import { decodeRecord } from "../fs/storage";
+import { decodeRecord } from "../fs/storage/storage";
 import { inspectNativeWorkspace } from "./persistent-native-inspection";
 import { FilesystemClient } from "../fs/client";
 import {

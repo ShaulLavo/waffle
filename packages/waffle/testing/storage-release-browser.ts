@@ -1,6 +1,6 @@
-import { maintenanceLock } from "../fs/storage-maintenance.js";
-import { openIdle } from "../fs/idle-owner.js";
-import type { IdleWorkspace } from "../fs/idle-workspace.js";
+import { maintenanceLock } from "../fs/storage/storage-maintenance.js";
+import { openIdle } from "../fs/storage/idle-owner.js";
+import type { IdleWorkspace } from "../fs/storage/idle-workspace.js";
 import { assert, type StorageContractCase } from "./storage-browser-helpers.js";
 import { idle, seed, request } from "./idle-workspace-fixtures.js";
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";

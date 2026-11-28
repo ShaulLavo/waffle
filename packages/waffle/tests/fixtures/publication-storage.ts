@@ -1,4 +1,4 @@
-import type { PersistedIndex } from "../../fs/storage";
+import type { PersistedIndex } from "../../fs/storage/storage";
 import { storedTimes } from "../../testing/fixtures/file-times";
 
 export function coldPublicationRoot(): PersistedIndex {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { CheckpointPressure } from "../fs/checkpoint-pressure";
 import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
 import { residentReadFixture, publicReadFixture } from "./fixtures/workspace-read";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { RangeFixture } from "./fixtures/opfs-range-storage";
 
 function constrain(value: Awaited<ReturnType<typeof residentReadFixture>>, pages: number) {

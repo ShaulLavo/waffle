@@ -13,8 +13,8 @@ import {
 } from "../fs";
 import { MemFS, type Node } from "../fs/memory";
 import { createPublicationBuffers, PublicationDomain } from "../fs/publication";
-import type { PersistedIndex, PersistedNode } from "../fs/storage";
-import { NamespaceAuthority } from "../fs/workspace-namespace";
+import type { PersistedIndex, PersistedNode } from "../fs/storage/storage";
+import { NamespaceAuthority } from "../fs/workspace/workspace-namespace";
 import { SIZES } from "../tooling/vfs-workloads";
 
 function fixture(backend = new MemoryBackend()) {

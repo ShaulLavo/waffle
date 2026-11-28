@@ -8,8 +8,8 @@ import { ExecutableRegistry } from "../proc/registry.js";
 import { permissionStorageCase } from "../testing/fixtures/permissions-storage.js";
 import { rootedSymlinkStorageCase } from "../testing/fixtures/rooted-symlinks-storage.js";
 import { afterEach, expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
-import { validatePersistedIndex, type StorageBackend } from "../fs/storage";
+import { PersistentBackend } from "../fs/storage/persistent";
+import { validatePersistedIndex, type StorageBackend } from "../fs/storage/storage";
 import {
   FilesystemService,
   FilesystemClient,

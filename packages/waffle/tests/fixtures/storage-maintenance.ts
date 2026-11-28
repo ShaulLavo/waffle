@@ -1,4 +1,4 @@
-import type { StorageLockManager } from "../../fs/indexeddb.js";
+import type { StorageLockManager } from "../../fs/storage/indexeddb.js";
 
 /** Native stand-ins schedule only the writer claim; the maintenance gate is uncontended. */
 export function withUncontendedMaintenance(writer: StorageLockManager): StorageLockManager {

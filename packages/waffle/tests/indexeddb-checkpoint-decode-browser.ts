@@ -1,5 +1,5 @@
 import { IdentityAllocator } from "../fs/file-identity.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
 import {
   PublicationDomain,
   createPublicationBuffers,
@@ -7,8 +7,8 @@ import {
   encodeEffects,
   snapshotPublicationCheckpoint,
 } from "../fs/publication.js";
-import { decodeRecord, encodeRecord, type CheckpointPublication } from "../fs/storage.js";
-import { VfsError } from "../fs/vfs.js";
+import { decodeRecord, encodeRecord, type CheckpointPublication } from "../fs/storage/storage.js";
+import { VfsError } from "../fs/storage/vfs.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
 
 function assert(value: unknown, message: string): asserts value {

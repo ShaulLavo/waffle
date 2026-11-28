@@ -149,9 +149,9 @@ test("plain-data evaluation preserves bigint, undefined, nested arrays and tag-l
 
 const originalFixtures = {
   "publication-cross-tab-browser.ts":
-    "31df8f8bc13a4c53cf098b9a8467f007ac615db21813a225ffdb9c6ff97e063c",
+    "198f8895f9ed9a85be6e8d5635933153b31dff854d16222d432211518fa8f6c7",
   "fixtures/publication-resident-authority.ts":
-    "cb935be601bf25b76fdbfdff1c90f68968e9bb380e04a56c7bcc1302a3ae80ea",
+    "911f960b0478ef205fa9803e30c9edd2360e8c6048ac48e9e209e78beb3d21fd",
   "fixtures/publication-resident-guest.ts":
     "9b9652caae3250579d44fe87c2d635722d4c1ea71309f0ee5758ce8663e3ae3c",
   "fixtures/publication-channel-observer.ts":
@@ -159,7 +159,7 @@ const originalFixtures = {
   "fixtures/publication-wasm.ts":
     "cb34c61cbd68ba7df510e4d8ddbae1b9e60cd68e49503dd792125a841c224a76",
   "persistent-native-inspection.ts":
-    "e9871b752cf88c647765f925ce926b57f61208db63aaa052b434a6d9ee73516d",
+    "218332126d7503d95a09a9f1fd683410d01ccb7f6f08c2b4883122eb39f6249e",
 };
 test("original cross-tab fixtures and compiled CLAIMED observer are frozen", async () => {
   for (const [name, expected] of Object.entries(originalFixtures))

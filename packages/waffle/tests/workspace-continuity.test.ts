@@ -12,7 +12,7 @@ import {
   snapshotPublicationCheckpoint,
   decodeEffects,
 } from "../fs/publication";
-import { snapshotBatch } from "../fs/storage";
+import { snapshotBatch } from "../fs/storage/storage";
 const smallLimits: PublicationLimits = {
   sessions: 4,
   operations: 4,

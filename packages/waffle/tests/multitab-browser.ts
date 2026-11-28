@@ -1,8 +1,8 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { openIdleWorkspace, deleteWorkspace } from "../fs/idle-workspace.js";
-import { withVfsImplementation } from "../fs/vfs-internal.js";
-import type { FilesystemWatch } from "../fs/watch.js";
-import type { VfsWhenBusy } from "../fs/vfs.js";
+import { openIdleWorkspace, deleteWorkspace } from "../fs/storage/idle-workspace.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
+import type { FilesystemWatch } from "../fs/watch/watch.js";
+import type { VfsWhenBusy } from "../fs/storage/vfs.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

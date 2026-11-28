@@ -11,7 +11,7 @@ import {
 } from "../core/rights";
 import { MemFS } from "../fs/memory";
 import { MemoryBackend } from "../fs/backend";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { FilesystemService } from "../fs/service";
 import { FilesystemClient } from "../fs/client";
 import { createFilesystemConnection } from "../fs/protocol";

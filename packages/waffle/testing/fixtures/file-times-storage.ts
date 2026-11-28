@@ -1,5 +1,5 @@
 import type { FileStat } from "../../core/filesystem.js";
-import type { StorageBackend } from "../../fs/storage.js";
+import type { StorageBackend } from "../../fs/storage/storage.js";
 import { storageSession } from "./permissions-storage.js";
 
 // Linux keeps nanoseconds; these need all of them.

@@ -12,7 +12,7 @@ import { shareFileResource } from "../../core/open-file";
 import { ProcessABI, type ProcessService } from "../../proc/abi";
 import { createSignalState } from "../../proc/signals";
 import { outcomeWord } from "../../proc/outcome";
-import { PersistentBackend } from "../../fs/persistent";
+import { PersistentBackend } from "../../fs/storage/persistent";
 import { guestFunction, publicationProcModule, publicationWasiModule } from "./publication-wasm";
 
 interface Setup {

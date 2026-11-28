@@ -1,9 +1,9 @@
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 import { indexeddbStartupIntervals } from "./vfs-startup.js";
-import type { RuntimeStartupStage } from "../fs/startup.js";
+import type { RuntimeStartupStage } from "../fs/storage/startup.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
-import { OpfsStorage } from "../fs/opfs.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
+import { OpfsStorage } from "../fs/storage/opfs.js";
 import type { ResolvedPath } from "../core/filesystem.js";
 import { GuestIO, guestFixture } from "./vfs-guest.js";
 import {

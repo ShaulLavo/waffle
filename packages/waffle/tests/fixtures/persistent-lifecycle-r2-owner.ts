@@ -6,7 +6,7 @@ import {
   type PersistentOwnerRequest,
 } from "../../browser/persistent-resident-owner";
 import { FilesystemClient } from "../../fs/client";
-import { IndexedDBStorage } from "../../fs/indexeddb";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb";
 import { publicationObserver } from "../../fs/publication-internal";
 import { publicationCut } from "../../fs/publication";
 import { integer, record, text } from "../../fs/publication-attachment";

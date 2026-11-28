@@ -4,7 +4,7 @@ import { MemoryBackend } from "../fs/backend.js";
 import { FilesystemService } from "../fs/service.js";
 import { createFilesystemConnection } from "../fs/protocol.js";
 import { mutationIntent } from "../fs/publication.js";
-import { decodeSnapshot, encodeRecord } from "../fs/storage.js";
+import { decodeSnapshot, encodeRecord } from "../fs/storage/storage.js";
 import type { ResolvedPath } from "../core/filesystem.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
 
@@ -106,7 +106,7 @@ test("the service distinguishes link metadata from final-follow metadata", async
 
 test("snapshot metadata stores the raw target as a link, not a payload file", async () => {
   const target = "../packages//mémber/./index.ts";
-  const snapshot: import("../fs/storage.js").PersistedIndex = {
+  const snapshot: import("../fs/storage/storage.js").PersistedIndex = {
     version: 1,
     generation: 1,
     root: 1,

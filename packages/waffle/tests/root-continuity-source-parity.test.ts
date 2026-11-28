@@ -47,9 +47,9 @@ function originalFixture(source: string): string {
 function digest(source: string): string {
   return createHash("sha256").update(source).digest("hex");
 }
-test("fixture differs from merged baseline only at four pre-open and two name sites", async () => {
+test("fixture differs from the relocated baseline only at four pre-open and two name sites", async () => {
   const source = await Bun.file(`${import.meta.dir}/root-continuity-browser.ts`).text();
-  const baseline = "b989a831d826507690f175f175f1062747203f6fae7196a8b89a636865b7983a";
+  const baseline = "0e7e0df6142ad7f6bc58104f7ae14459caf93121775b7502d840be3305602c13";
   expect(digest(originalFixture(source))).toBe(baseline);
   expect(
     digest(originalFixture(source.replace("error === failure", "error !== failure"))),

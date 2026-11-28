@@ -1,5 +1,5 @@
 import { FIXTURE_SEED, type Workload } from "./vfs-score-config.js";
-import type { PersistedNode, PersistenceBatch } from "../fs/storage.js";
+import type { PersistedNode, PersistenceBatch } from "../fs/storage/storage.js";
 
 export const SIZES = {
   W1: { directories: 5_000, files: 50_000, bytes: 4096, largeFiles: 32, largeBytes: 1024 ** 2 },

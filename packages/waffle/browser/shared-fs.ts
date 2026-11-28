@@ -32,23 +32,29 @@ import {
   reportRuntimeStartup,
   isWorkerStartupMessage,
   type RuntimeStartupObserver,
-} from "../fs/startup.js";
-import { createWorkspaceVfs } from "../fs/workspace.js";
-import type { WorkspaceVfs } from "../fs/workspace-types.js";
+} from "../fs/storage/startup.js";
+import { createWorkspaceVfs } from "../fs/workspace/workspace.js";
+import type { WorkspaceVfs } from "../fs/workspace/workspace-types.js";
 import { FilesystemClient, resolveWriteFileMode, type WriteFileMode } from "../fs/client.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
 
-import { vfsImplementation } from "../fs/vfs-internal.js";
+import { vfsImplementation } from "../fs/storage/vfs-internal.js";
 import {
   resolveVfs,
   VfsError,
   type VfsDescriptor,
   type VfsErrorCode,
   type VfsSelection,
-} from "../fs/vfs.js";
-export { getVfsDescriptor, VfsError } from "../fs/vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "../fs/vfs.js";
+} from "../fs/storage/vfs.js";
+export { getVfsDescriptor, VfsError } from "../fs/storage/vfs.js";
+export type {
+  VfsMode,
+  VfsDescriptor,
+  VfsSelection,
+  VfsWhenBusy,
+  VfsErrorCode,
+} from "../fs/storage/vfs.js";
 
 export interface DirectoryHandleLease {
   readonly handle: import("../core/filesystem.js").FileHandle;

@@ -7,15 +7,18 @@ import {
   type FilesystemConnection,
 } from "../../fs/index.js";
 import { FilesystemError } from "../../fs/protocol.js";
-import { PersistentBackend } from "../../fs/persistent.js";
-import { MultiTabBackend, type MultiTabOpenStorageOptions } from "../../fs/multitab-backend.js";
+import { PersistentBackend } from "../../fs/storage/persistent.js";
+import {
+  MultiTabBackend,
+  type MultiTabOpenStorageOptions,
+} from "../../fs/storage/multitab-backend.js";
 import {
   storageLockNameFor,
   type BroadcastChannelLike,
   type LockManagerLike,
   type MultiTabTimings,
-} from "../../fs/multitab-protocol.js";
-import type { PersistedIndex, PersistenceBatch, StorageBackend } from "../../fs/storage.js";
+} from "../../fs/storage/multitab-protocol.js";
+import type { PersistedIndex, PersistenceBatch, StorageBackend } from "../../fs/storage/storage.js";
 
 export type VfsBackendKind = "memory" | "persistent" | "multitab-host" | "multitab-peer";
 

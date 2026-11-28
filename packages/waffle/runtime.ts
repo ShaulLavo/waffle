@@ -78,8 +78,8 @@ import type { ProcessSupervisor } from "./proc/supervisor.js";
 import type { ProcessContext, ProcessHandle } from "./proc/types.js";
 import type { FilesystemIdentity } from "./fs/protocol.js";
 import type { ProcessAdmissionObserver } from "./proc/admission.js";
-import type { RuntimeStartupObserver } from "./fs/startup.js";
-export type { RuntimeStartupStage, RuntimeStartupObserver } from "./fs/startup.js";
+import type { RuntimeStartupObserver } from "./fs/storage/startup.js";
+export type { RuntimeStartupStage, RuntimeStartupObserver } from "./fs/storage/startup.js";
 export type {
   SharedFilesystemOptions,
   SharedFilesystemState,
@@ -89,8 +89,14 @@ export type {
   StatOptions,
   PathStat,
 } from "./browser/shared-fs.js";
-export { getVfsDescriptor, VfsError } from "./fs/vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./fs/vfs.js";
+export { getVfsDescriptor, VfsError } from "./fs/storage/vfs.js";
+export type {
+  VfsMode,
+  VfsDescriptor,
+  VfsSelection,
+  VfsWhenBusy,
+  VfsErrorCode,
+} from "./fs/storage/vfs.js";
 export type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
 
 /** Adapter-only ownership of a synchronously accepted consumer before lazy process admission. */

@@ -3,7 +3,7 @@ import type { FilesystemRequestBuffer } from "../fs/request-memory.js";
 // The lock is held by a real second thread, taken between readMetadata's stat() and identity(),
 // which is where browser `next build` saw EAGAIN on waffle 0.0.90.
 import { afterEach, expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { FilesystemClient } from "../fs/client";
 import { FilesystemService } from "../fs/service";
 import {
@@ -19,7 +19,7 @@ import {
   type PersistedIndex,
   type PersistenceBatch,
   type StorageBackend,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { storedTimes } from "../testing/fixtures/file-times";
 

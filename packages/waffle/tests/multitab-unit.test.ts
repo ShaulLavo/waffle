@@ -3,7 +3,7 @@ import {
   MultiTabBackend,
   type MultiTabOpenStorageOptions,
   type MultiTabTestHooks,
-} from "../fs/multitab-backend.js";
+} from "../fs/storage/multitab-backend.js";
 import {
   BoundedWireBuilder,
   MAX_FRAME_BYTES,
@@ -20,7 +20,7 @@ import {
   type ControlMessage,
   type LockManagerLike,
   type MultiTabTimings,
-} from "../fs/multitab-protocol.js";
+} from "../fs/storage/multitab-protocol.js";
 import { FilesystemClient } from "../fs/client.js";
 import { GuestWatchTable } from "../core/guest-watch.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";
@@ -30,8 +30,8 @@ import {
   createProcessFilesystemIdentity,
   revokeFilesystemService,
 } from "../fs/protocol.js";
-import { readIndexedDBEpochMetadata } from "../fs/indexeddb.js";
-import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage.js";
+import { readIndexedDBEpochMetadata } from "../fs/storage/indexeddb.js";
+import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage/storage.js";
 import { NetHost } from "../browser/net/host.js";
 import { createRing } from "../browser/net/ring.js";
 import { createNotificationBridge } from "../browser/notification-relay.js";

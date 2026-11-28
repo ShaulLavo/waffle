@@ -1,4 +1,4 @@
-import { OpfsStorage } from "../fs/opfs.js";
+import { OpfsStorage } from "../fs/storage/opfs.js";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs.js";
 import {
   type FaultScheduler,

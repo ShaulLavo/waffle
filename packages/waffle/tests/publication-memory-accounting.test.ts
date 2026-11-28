@@ -8,7 +8,7 @@ import {
 } from "../fs/memory-budget";
 import { parseFileIdentity } from "../fs/file-identity";
 import { createPublicationBuffers, PublicationDomain } from "../fs/publication";
-import type { CheckpointPublication } from "../fs/storage";
+import type { CheckpointPublication } from "../fs/storage/storage";
 import type { PublicationBuffers, PublicationLimits } from "../fs/publication-internal";
 
 const limits: PublicationLimits = {

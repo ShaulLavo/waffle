@@ -10,7 +10,7 @@ import {
   createFilesystemDescriptorCodec,
   type FilesystemDescriptorToken,
 } from "../../proc/filesystem-codec";
-import type { StorageBackend } from "../../fs/storage";
+import type { StorageBackend } from "../../fs/storage/storage";
 import { storedTimes } from "../../testing/fixtures/file-times";
 
 export const coldSize = 32 * 1024 * 1024;

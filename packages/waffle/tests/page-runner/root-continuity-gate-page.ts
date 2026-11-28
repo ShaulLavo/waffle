@@ -1,4 +1,4 @@
-import { IndexedDBStorage } from "../../fs/indexeddb.js";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb.js";
 import { selectedRootComposition, startupFenceComposition } from "../root-continuity-browser.js";
 import { rootContinuityOpenPaths, type RootContinuityControl } from "../root-continuity-command.js";
 import type { StorageEntry } from "../../testing/storage-allocation.js";

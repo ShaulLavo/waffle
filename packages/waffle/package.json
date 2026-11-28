@@ -149,11 +149,11 @@
       "default": "./fs/backend.ts"
     },
     "./fs/watch": {
-      "types": "./fs/watch.ts",
-      "node": "./dist/fs/watch.js",
-      "bun": "./fs/watch.ts",
-      "browser": "./fs/watch.ts",
-      "default": "./fs/watch.ts"
+      "types": "./fs/watch/watch.ts",
+      "node": "./dist/fs/watch/watch.js",
+      "bun": "./fs/watch/watch.ts",
+      "browser": "./fs/watch/watch.ts",
+      "default": "./fs/watch/watch.ts"
     },
     "./fs/client": {
       "types": "./fs/client.ts",
@@ -163,11 +163,11 @@
       "default": "./fs/client.ts"
     },
     "./fs/indexeddb": {
-      "types": "./fs/indexeddb.ts",
-      "node": "./dist/fs/indexeddb.js",
-      "bun": "./fs/indexeddb.ts",
-      "browser": "./fs/indexeddb.ts",
-      "default": "./fs/indexeddb.ts"
+      "types": "./fs/storage/indexeddb.ts",
+      "node": "./dist/fs/storage/indexeddb.js",
+      "bun": "./fs/storage/indexeddb.ts",
+      "browser": "./fs/storage/indexeddb.ts",
+      "default": "./fs/storage/indexeddb.ts"
     },
     "./fs/memory": {
       "types": "./fs/memory.ts",
@@ -177,18 +177,18 @@
       "default": "./fs/memory.ts"
     },
     "./fs/opfs": {
-      "types": "./fs/opfs.ts",
-      "node": "./dist/fs/opfs.js",
-      "bun": "./fs/opfs.ts",
-      "browser": "./fs/opfs.ts",
-      "default": "./fs/opfs.ts"
+      "types": "./fs/storage/opfs.ts",
+      "node": "./dist/fs/storage/opfs.js",
+      "bun": "./fs/storage/opfs.ts",
+      "browser": "./fs/storage/opfs.ts",
+      "default": "./fs/storage/opfs.ts"
     },
     "./fs/persistent": {
-      "types": "./fs/persistent.ts",
-      "node": "./dist/fs/persistent.js",
-      "bun": "./fs/persistent.ts",
-      "browser": "./fs/persistent.ts",
-      "default": "./fs/persistent.ts"
+      "types": "./fs/storage/persistent.ts",
+      "node": "./dist/fs/storage/persistent.js",
+      "bun": "./fs/storage/persistent.ts",
+      "browser": "./fs/storage/persistent.ts",
+      "default": "./fs/storage/persistent.ts"
     },
     "./fs/protocol": {
       "types": "./fs/protocol.ts",
@@ -212,11 +212,11 @@
       "default": "./fs/shared.ts"
     },
     "./fs/storage": {
-      "types": "./fs/storage.ts",
-      "node": "./dist/fs/storage.js",
-      "bun": "./fs/storage.ts",
-      "browser": "./fs/storage.ts",
-      "default": "./fs/storage.ts"
+      "types": "./fs/storage/storage.ts",
+      "node": "./dist/fs/storage/storage.js",
+      "bun": "./fs/storage/storage.ts",
+      "browser": "./fs/storage/storage.ts",
+      "default": "./fs/storage/storage.ts"
     },
     "./proc": {
       "types": "./proc/index.ts",

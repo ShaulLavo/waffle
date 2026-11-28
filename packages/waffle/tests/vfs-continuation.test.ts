@@ -26,14 +26,14 @@ async function repository() {
     git(root, "config", "user.name", "VFS fixture");
     git(root, "config", "user.email", "fixture@example.test");
     await mkdir(resolve(root, "tooling"));
-    await mkdir(resolve(root, "fs"));
+    await mkdir(resolve(root, "fs/storage"), { recursive: true });
     // A synthetic text controller exercises every exact insertion without depending
     // on old history being present in a shallow CI checkout. It is never executed.
     const controller = CONTROLLER_EDITS.map(([before]) => before)
       .join("\n")
       .concat("\n// measured clock stays unchanged\n");
     await writeFile(resolve(root, "tooling/vfs-benchmark.ts"), controller);
-    await writeFile(resolve(root, "fs/indexeddb.ts"), "// unchanged storage\n");
+    await writeFile(resolve(root, "fs/storage/indexeddb.ts"), "// unchanged storage\n");
     await writeFile(resolve(root, "tooling/vfs-workloads.ts"), "// unchanged fixture\n");
     git(root, "add", ".");
     git(root, "commit", "-qm", "baseline");
@@ -229,7 +229,7 @@ test("continuation audit rejects a clock edit even inside the allowed controller
 });
 test("continuation audit rejects storage, fixture, adapter and startup-observer changes", async () => {
   for (const path of [
-    "fs/indexeddb.ts",
+    "fs/storage/indexeddb.ts",
     "tooling/vfs-workloads.ts",
     "tooling/vfs-browser.ts",
     "tooling/vfs-guest.ts",

@@ -1,4 +1,4 @@
-import type { CheckpointPublication } from "./storage.js";
+import type { CheckpointPublication } from "./storage/storage.js";
 import type { FilesystemClient } from "./client.js";
 import type {
   ChangePage,

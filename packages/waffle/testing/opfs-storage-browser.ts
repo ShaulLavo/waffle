@@ -1,8 +1,8 @@
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";
-import { OPFS_FORMAT } from "../fs/vfs-format.js";
+import { OPFS_FORMAT } from "../fs/storage/vfs-format.js";
 import { opfsQualificationCases } from "./opfs-qualification-browser.js";
-import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
-import type { PersistenceBatch, PersistedNode } from "../fs/storage.js";
+import { OpfsStorage, type OpfsStorageOptions } from "../fs/storage/opfs.js";
+import type { PersistenceBatch, PersistedNode } from "../fs/storage/storage.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import { oldFormatRecord, startFreshCase } from "./fixtures/workspace-recovery.js";
 import {

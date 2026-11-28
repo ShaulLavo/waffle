@@ -7,7 +7,7 @@ import {
   createFilesystemConnection,
 } from "../fs";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store.js";
 import type { PublicationLimits } from "../fs/publication-internal.js";
 

@@ -1,10 +1,10 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { MemoryBackend } from "../fs/backend";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
-import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage";
+import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage/storage";
 
 class Store implements StorageBackend {
   private identityReservation?: StoredReservation;

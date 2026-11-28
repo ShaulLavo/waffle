@@ -1,6 +1,6 @@
-import { withVfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation } from "../fs/storage/vfs-internal.js";
 import { expect, test } from "bun:test";
-import { VfsError } from "../fs/vfs.js";
+import { VfsError } from "../fs/storage/vfs.js";
 import { SharedFilesystem } from "../browser/shared-fs";
 
 // The application, not the package's physical install path, owns worker URLs and workspace names.

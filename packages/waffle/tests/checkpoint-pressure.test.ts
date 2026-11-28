@@ -2,14 +2,14 @@ import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, spyOn, test } from "bun:test";
 import { SharedFilesystemState } from "../fs/shared";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { errno } from "../fs/protocol";
 import {
   snapshotBatch,
   type PersistedIndex,
   type PersistenceBatch,
   type StorageBackend,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));

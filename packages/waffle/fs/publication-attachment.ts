@@ -1,5 +1,5 @@
 import { allocateSharedControl } from "../memory/control.js";
-import { releasedAtBroker } from "./storage-maintenance.js";
+import { releasedAtBroker } from "./storage/storage-maintenance.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
 import {
   REQUEST_BUDGET_BYTES,

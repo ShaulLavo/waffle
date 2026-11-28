@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
 import { nextReservation } from "../fs/file-identity";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { snapshotBatch, type PersistenceBatch, type StorageBackend } from "../fs/storage";
+import { snapshotBatch, type PersistenceBatch, type StorageBackend } from "../fs/storage/storage";
 
 async function check(publication: boolean): Promise<void> {
   const payloads = new Map<string, Uint8Array>();

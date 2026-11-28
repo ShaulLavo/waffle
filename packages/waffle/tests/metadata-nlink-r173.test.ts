@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import { MemFS, type Node } from "../fs/memory.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { linkLifecycle, metadataGuest } from "./fixtures/metadata-enumeration-r173-wasi.js";
 import { metadataWorker } from "./fixtures/metadata-enumeration-r173-service.js";
 import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store.js";

@@ -2,8 +2,8 @@ import type { FileId } from "./file-identity.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import { allocateNamespaceProjectionBacking } from "./namespace-projection-memory-budget.js";
 import type { PublicationEffect, PublicationFile } from "./publication.js";
-import type { NamespaceRecord } from "./workspace-protocol.js";
-import { WORKSPACE_LIMITS, type WorkspaceChange } from "./workspace-types.js";
+import type { NamespaceRecord } from "./workspace/workspace-protocol.js";
+import { WORKSPACE_LIMITS, type WorkspaceChange } from "./workspace/workspace-types.js";
 
 const NONE = 65535;
 const EMPTY = 0xffffffff;

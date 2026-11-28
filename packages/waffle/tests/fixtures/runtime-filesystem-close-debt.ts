@@ -2,7 +2,7 @@ import { createRuntime, type Runtime } from "../../index.js";
 import { MemoryBackend } from "../../fs/backend.js";
 import { FilesystemService } from "../../fs/service.js";
 import type { FilesystemConnection } from "../../fs/protocol.js";
-import { withVfsImplementation } from "../../fs/vfs-internal.js";
+import { withVfsImplementation } from "../../fs/storage/vfs-internal.js";
 
 export const runtimeFilesystemCloseDebtPath = import.meta.filename;
 

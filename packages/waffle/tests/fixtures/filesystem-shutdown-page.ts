@@ -1,8 +1,8 @@
 import { SharedFilesystem } from "../../browser/shared-fs.js";
-import { withVfsImplementation } from "../../fs/vfs-internal.js";
+import { withVfsImplementation } from "../../fs/storage/vfs-internal.js";
 import { FilesystemClient } from "../../fs/client.js";
-import { IndexedDBStorage } from "../../fs/indexeddb.js";
-import { PersistentBackend } from "../../fs/persistent.js";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb.js";
+import { PersistentBackend } from "../../fs/storage/persistent.js";
 import { createFilesystemConnection } from "../../fs/protocol.js";
 import {
   before,

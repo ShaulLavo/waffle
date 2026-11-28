@@ -1,9 +1,9 @@
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { expect, test } from "bun:test";
 import { BrowserRunnerLifecycle, browserBundle } from "../testing/browser-runner-lifecycle.js";
-import { recoverIndex } from "../fs/indexeddb.js";
+import { recoverIndex } from "../fs/storage/indexeddb.js";
 import { publicationAdapter } from "./indexeddb-publication-browser.js";
-import type { PersistedIndex } from "../fs/storage.js";
+import type { PersistedIndex } from "../fs/storage/storage.js";
 
 async function nativeControls(): Promise<void> {
   const lifecycle = new BrowserRunnerLifecycle(180000);

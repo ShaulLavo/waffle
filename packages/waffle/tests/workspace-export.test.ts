@@ -7,12 +7,12 @@ import {
   exportWorkspaceArchive,
   WorkspaceExportError,
   WORKSPACE_EXPORT_LIMITS,
-} from "../fs/workspace-export";
+} from "../fs/workspace/workspace-export";
 import {
   parseWorkspaceArchive,
   type ArchiveEvent,
   type ArchiveOptions,
-} from "../fs/workspace-archive";
+} from "../fs/workspace/workspace-archive";
 import type {
   ByteRange,
   ReadOutcome,
@@ -21,7 +21,7 @@ import type {
   VersionLease,
   VersionStat,
   WorkspaceVfs,
-} from "../fs/workspace-types";
+} from "../fs/workspace/workspace-types";
 import { publicReadFixture, heldNativeReadFixture } from "./fixtures/workspace-read";
 import { RangeFixture } from "./fixtures/opfs-range-storage";
 

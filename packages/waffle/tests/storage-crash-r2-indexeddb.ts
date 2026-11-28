@@ -1,4 +1,4 @@
-import { IndexedDBStorage } from "../fs/indexeddb.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
 import {
   type FaultScheduler,
   type FaultSchedule,

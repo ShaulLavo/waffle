@@ -4,12 +4,12 @@ import {
   type MemoryBackendSharedRoot,
 } from "../fs/backend.js";
 import type { MemoryBudget } from "../fs/memory-budget.js";
-import { PersistentBackend } from "../fs/persistent.js";
-import { IndexedDBStorage } from "../fs/indexeddb.js";
-import { OpfsStorage } from "../fs/opfs.js";
-import type { StorageBackend } from "../fs/storage.js";
-import type { RuntimeStartupObserver } from "../fs/startup.js";
-import { resolveVfs, requireVfsCapabilities, type VfsWhenBusy } from "../fs/vfs.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
+import { IndexedDBStorage } from "../fs/storage/indexeddb.js";
+import { OpfsStorage } from "../fs/storage/opfs.js";
+import type { StorageBackend } from "../fs/storage/storage.js";
+import type { RuntimeStartupObserver } from "../fs/storage/startup.js";
+import { resolveVfs, requireVfsCapabilities, type VfsWhenBusy } from "../fs/storage/vfs.js";
 
 export interface FilesystemBackendOptions {
   readonly mode?: "fast" | "safe" | "memory";
@@ -47,7 +47,7 @@ export async function openFilesystemBackend(
       options.machineId,
     );
   if (whenBusy === "attach") {
-    const { MultiTabBackend } = await import("../fs/multitab-backend.js");
+    const { MultiTabBackend } = await import("../fs/storage/multitab-backend.js");
     return MultiTabBackend.open({
       implementation: descriptor.implementation,
       name: options.name ?? "waffle-workspace",

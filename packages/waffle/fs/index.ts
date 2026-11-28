@@ -36,20 +36,31 @@ export {
   type SharedFileInfo,
 } from "./shared.js";
 
-export { PersistentBackend } from "./persistent.js";
+export { PersistentBackend } from "./storage/persistent.js";
 export {
   IndexedDBStorage,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
   type IndexedDBStorageOptions,
-} from "./indexeddb.js";
-export { OpfsStorage, type OpfsStorageOptions } from "./opfs.js";
-export type { StorageBackend, PersistedIndex, PersistedNode, PersistenceBatch } from "./storage.js";
+} from "./storage/indexeddb.js";
+export { OpfsStorage, type OpfsStorageOptions } from "./storage/opfs.js";
+export type {
+  StorageBackend,
+  PersistedIndex,
+  PersistedNode,
+  PersistenceBatch,
+} from "./storage/storage.js";
 
-export { getVfsDescriptor, VfsError } from "./vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./vfs.js";
+export { getVfsDescriptor, VfsError } from "./storage/vfs.js";
+export type {
+  VfsMode,
+  VfsDescriptor,
+  VfsSelection,
+  VfsWhenBusy,
+  VfsErrorCode,
+} from "./storage/vfs.js";
 
-export * from "./workspace.js";
+export * from "./workspace/workspace.js";
 
 export {
   createWorkspaceSearch,
@@ -63,7 +74,7 @@ export {
   type SearchCursor,
   type WorkspaceSearch,
   type SearchLimits,
-} from "./workspace-search.js";
+} from "./workspace/workspace-search.js";
 
 export {
   exportWorkspaceArchive,
@@ -71,10 +82,15 @@ export {
   WORKSPACE_EXPORT_LIMITS,
   type WorkspaceExportOptions,
   type ExportRefusal,
-} from "./workspace-export.js";
-export { WorkspaceArchiveError } from "./workspace-archive.js";
+} from "./workspace/workspace-export.js";
+export { WorkspaceArchiveError } from "./workspace/workspace-archive.js";
 
-export { FilesystemWatch, type WatchOptions, type WatchEvent, type WatchBatch } from "./watch.js";
+export {
+  FilesystemWatch,
+  type WatchOptions,
+  type WatchEvent,
+  type WatchBatch,
+} from "./watch/watch.js";
 export {
   LOCK_SH,
   LOCK_EX,
@@ -97,4 +113,4 @@ export {
   WorkspaceReadContractError,
   type WorkspaceReadStream,
   type WorkspaceReadStep,
-} from "./workspace-stream.js";
+} from "./workspace/workspace-stream.js";

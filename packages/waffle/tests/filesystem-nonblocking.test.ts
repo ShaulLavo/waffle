@@ -10,7 +10,7 @@ import {
   createFilesystemConnection,
 } from "../fs";
 import { PAGE } from "../fs/protocol";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { storedTimes } from "../testing/fixtures/file-times";
 
 const cleanups: (() => void)[] = [];

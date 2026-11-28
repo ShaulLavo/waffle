@@ -1,7 +1,7 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { FilesystemClient } from "../fs/client";
 import { FilesystemService } from "../fs/service";
 import { DescriptorTable } from "../core/descriptors";
@@ -14,7 +14,7 @@ import {
   type PersistedIndex,
   type PersistenceBatch,
   type StorageBackend,
-} from "../fs/storage";
+} from "../fs/storage/storage";
 
 import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
 import { ms } from "../testing/fixtures/file-times";

@@ -22,7 +22,7 @@ import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
 import { permissionStorageCase } from "./fixtures/permissions-storage.js";
 import { rootedSymlinkStorageCase } from "./fixtures/rooted-symlinks-storage.js";
 import { fileTimesStorageCase } from "./fixtures/file-times-storage.js";
-import { withVfsImplementation, type VfsImplementation } from "../fs/vfs-internal.js";
+import { withVfsImplementation, type VfsImplementation } from "../fs/storage/vfs-internal.js";
 /** Real browser storage tests. Shared contract cases run unchanged against both backends. */
 import {
   createRuntime,
@@ -37,14 +37,14 @@ import {
   PersistentBackend,
   createFilesystemConnection,
 } from "../fs/index.js";
-import { existingDatabase } from "../fs/idle-database.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
+import { existingDatabase } from "../fs/storage/idle-database.js";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format.js";
+import { CHUNK_SIZE } from "../fs/storage/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
-} from "../fs/indexeddb.js";
+} from "../fs/storage/indexeddb.js";
 import { FilesystemError, PAGE } from "../fs/protocol.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
 import { assertRuntimeStartupTrace } from "./runtime-startup-proof.js";
@@ -53,7 +53,7 @@ import type {
   PersistenceBatch,
   PersistedNode,
   StorageBackend,
-} from "../fs/storage.js";
+} from "../fs/storage/storage.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import {
   busyDeletesNothingCase,

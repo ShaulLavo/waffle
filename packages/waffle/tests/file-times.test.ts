@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import type { FileSystem } from "../core/filesystem.js";
 import { MemFS } from "../fs/memory.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import type { PublicationLimits } from "../fs/publication-internal.js";
 import {
   FilesystemClient,

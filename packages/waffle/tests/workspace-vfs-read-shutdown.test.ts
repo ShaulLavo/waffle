@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { PAGE, revokeFilesystem } from "../fs/protocol";
 import { RangeFixture } from "./fixtures/opfs-range-storage";
 import { publicReadFixture } from "./fixtures/workspace-read";

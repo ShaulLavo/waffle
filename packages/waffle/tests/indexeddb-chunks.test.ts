@@ -7,7 +7,7 @@ import {
   preparePayload,
   preparePayloads,
   validateRange,
-} from "../fs/indexeddb-chunks.js";
+} from "../fs/storage/indexeddb-chunks.js";
 
 for (const size of [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1]) {
   test(`chunk representation and checksums for ${size} bytes`, async () => {

@@ -807,8 +807,8 @@ async function buildRoles(state: CampaignState, root: string): Promise<Record<st
     };
     compressedBytes[role] = {
       sharedFacade: await size("browser/shared-fs.ts"),
-      indexeddbStandalone: await size("fs/indexeddb.ts"),
-      opfsStandalone: await size("fs/opfs.ts"),
+      indexeddbStandalone: await size("fs/storage/indexeddb.ts"),
+      opfsStandalone: await size("fs/storage/opfs.ts"),
       sharedWorker: await size("browser/fs-worker.ts"),
       interpretation:
         "standalone entry bundles including dependencies, not additive marginal backend contributions; current worker includes both persistent backends",

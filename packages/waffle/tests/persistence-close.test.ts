@@ -1,8 +1,8 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
 import { expect, spyOn, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent";
-import type { PersistedIndex, PersistenceBatch, StorageBackend } from "../fs/storage";
+import { PersistentBackend } from "../fs/storage/persistent";
+import type { PersistedIndex, PersistenceBatch, StorageBackend } from "../fs/storage/storage";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const closedPersistence = "filesystem persistence backend is closed";

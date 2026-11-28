@@ -1,14 +1,14 @@
 import type { RootContinuityStorage } from "./root-continuity-command.js";
 import { createPersistentResidentOwner } from "../browser/persistent-resident-owner";
 import { MemoryBackend } from "../fs/backend";
-import { PersistentBackend } from "../fs/persistent";
-import { IndexedDBStorage } from "../fs/indexeddb";
+import { PersistentBackend } from "../fs/storage/persistent";
+import { IndexedDBStorage } from "../fs/storage/indexeddb";
 import { FilesystemService } from "../fs/service";
 import { ResidentConstruction } from "../fs/root-construction";
 import type { FilesystemConnection } from "../fs/protocol";
 import { ResidentGrantAuthority } from "../fs/publication-grant";
-import type { PersistenceBatch } from "../fs/storage";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
+import type { PersistenceBatch } from "../fs/storage/storage";
+import { INDEXEDDB_FORMAT } from "../fs/storage/vfs-format";
 import { residentMemory } from "./fixtures/resident-memory";
 import { publicationAdapter } from "./indexeddb-publication-browser";
 

@@ -83,7 +83,7 @@ test("rename preserves the socket inode and permissions", () => {
 import { metadataGuest } from "./fixtures/metadata-enumeration-r173-wasi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { publicReadFixture } from "./fixtures/workspace-read.js";
-import { exportWorkspaceArchive } from "../fs/workspace-export.js";
+import { exportWorkspaceArchive } from "../fs/workspace/workspace-export.js";
 
 test("preview1 reports SOCKET_STREAM and rejects ordinary path_open", () => {
   const { fs } = socketFixture();

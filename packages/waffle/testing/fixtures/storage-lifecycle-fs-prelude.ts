@@ -1,6 +1,6 @@
 import { installStorageLifecycleObserver } from "../storage-lifecycle-observer.js";
 import { storageLifecycleMarker } from "../storage-lifecycle-marker.js";
-import { IndexedDBStorage } from "../../fs/indexeddb.js";
+import { IndexedDBStorage } from "../../fs/storage/indexeddb.js";
 
 installStorageLifecycleObserver("filesystem-service");
 const close = IndexedDBStorage.prototype.close;

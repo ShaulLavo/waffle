@@ -1,6 +1,6 @@
 import { SharedFilesystem } from "../../browser/shared-fs.js";
 import { createRuntime, type Runtime } from "../../runtime.js";
-import { withVfsImplementation } from "../../fs/vfs-internal.js";
+import { withVfsImplementation } from "../../fs/storage/vfs-internal.js";
 import { isRecord, observe, type Outcome } from "../filesystem-shutdown-browser.js";
 
 export const shutdownDebtPagePath = import.meta.filename;

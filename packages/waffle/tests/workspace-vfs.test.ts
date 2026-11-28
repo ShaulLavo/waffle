@@ -20,7 +20,7 @@ import {
 import { MemFS } from "../fs/memory";
 import { nextReservation } from "../fs/file-identity";
 import { type PublicationLimits } from "../fs/publication-internal";
-import type { PersistedIndex, PersistedNode } from "../fs/storage";
+import type { PersistedIndex, PersistedNode } from "../fs/storage/storage";
 import { Wasi } from "../core/wasi";
 import { shareFileResource } from "../core/open-file";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm";

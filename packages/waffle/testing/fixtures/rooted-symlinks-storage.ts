@@ -1,4 +1,4 @@
-import type { StorageBackend } from "../../fs/storage.js";
+import type { StorageBackend } from "../../fs/storage/storage.js";
 import { storageSession } from "./permissions-storage.js";
 
 function assert(value: unknown, message: string): asserts value {

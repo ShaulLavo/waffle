@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
-import { OpfsStorage } from "../../fs/opfs";
-import { encodeSnapshot, type PersistedIndex } from "../../fs/storage";
-import type { StorageLockManager } from "../../fs/indexeddb";
+import { OpfsStorage } from "../../fs/storage/opfs";
+import { encodeSnapshot, type PersistedIndex } from "../../fs/storage/storage";
+import type { StorageLockManager } from "../../fs/storage/indexeddb";
 import { storedTimes } from "../../testing/fixtures/file-times";
 
 export const payloadSize = 128 * 1024 * 1024;

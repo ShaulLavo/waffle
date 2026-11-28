@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { RuntimeStartupStage } from "../fs/startup.js";
+import type { RuntimeStartupStage } from "../fs/storage/startup.js";
 import { assertRuntimeStartupTrace } from "../testing/runtime-startup-proof.js";
 
 const timeOrigin = 1_790_000_000_000;

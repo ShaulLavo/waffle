@@ -4,7 +4,7 @@ import { openFilesystemBackend } from "../browser/filesystem-backend.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { MemFS } from "../fs/memory.js";
 import { createFilesystemIdentity } from "../fs/protocol.js";
-import { PersistentBackend } from "../fs/persistent.js";
+import { PersistentBackend } from "../fs/storage/persistent.js";
 import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store.js";
 import { SharedFilesystemState } from "../fs/shared.js";
 import {

@@ -7,7 +7,7 @@ import * as fs from "@waffle-os/runtime/fs";
 import type { WorkspaceExportOptions as FsOptions } from "@waffle-os/runtime/fs";
 import * as fsIndex from "@waffle-os/runtime/fs/index";
 import type { WorkspaceExportOptions as AliasOptions } from "@waffle-os/runtime/fs/index";
-import { parseWorkspaceArchive, type ArchiveEvent } from "../fs/workspace-archive";
+import { parseWorkspaceArchive, type ArchiveEvent } from "../fs/workspace/workspace-archive";
 import { storeIdentity } from "../fs/file-identity";
 import { MemoryBackend } from "../fs/backend";
 import { MemFS } from "../fs/memory";
@@ -112,7 +112,7 @@ test("prepared Node root and fs entries expose the same bounded exporter, not im
     import * as fs from "@waffle-os/runtime/fs";
     import * as alias from "@waffle-os/runtime/fs/index";
     import { MemFS } from "@waffle-os/runtime/fs/memory";
-    import { parseWorkspaceArchive } from "./dist/fs/workspace-archive.js";
+    import { parseWorkspaceArchive } from "./dist/fs/workspace/workspace-archive.js";
     assert.equal(typeof root.exportWorkspaceArchive, "function");
     assert.equal(root.exportWorkspaceArchive, fs.exportWorkspaceArchive);
     assert.equal(root.exportWorkspaceArchive, alias.exportWorkspaceArchive);

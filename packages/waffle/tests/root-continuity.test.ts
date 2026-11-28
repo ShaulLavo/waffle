@@ -1,13 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import { FilesystemService } from "../fs/service";
 import { MemoryBudget, type MemoryBackingSpec } from "../fs/memory-budget";
-import { OpfsStorage } from "../fs/opfs";
-import { PersistentBackend } from "../fs/persistent";
+import { OpfsStorage } from "../fs/storage/opfs";
+import { PersistentBackend } from "../fs/storage/persistent";
 import { PublicationDomain } from "../fs/publication";
 import { ResidentConstruction } from "../fs/root-construction";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs";
 import { publicationAdapter } from "./indexeddb-publication-browser";
-import type { CheckpointPublication } from "../fs/storage";
+import type { CheckpointPublication } from "../fs/storage/storage";
 
 function authority(failAt = Infinity) {
   const specs: MemoryBackingSpec[] = [];
