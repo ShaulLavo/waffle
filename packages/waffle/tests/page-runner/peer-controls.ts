@@ -137,11 +137,10 @@ export async function peerControl(
     "peer-late-error",
     "peer-inactive-heartbeat",
   ].includes(mode);
-  assert.equal(
-    result.exit,
-    infrastructure ? 2 : mode === "peer-assertion" ? 1 : 0,
-    JSON.stringify(result),
-  );
+  let expectedExit = 0;
+  if (infrastructure) expectedExit = 2;
+  else if (mode === "peer-assertion") expectedExit = 1;
+  assert.equal(result.exit, expectedExit, JSON.stringify(result));
   if (infrastructure && mode !== "peer-ack-lost") {
     const peer = result.documents.find((state) => state.peer !== null && state.generation === 0);
     assert.ok(peer?.doc, "Fault has no original peer generation");

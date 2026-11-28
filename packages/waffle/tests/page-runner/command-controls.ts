@@ -114,11 +114,12 @@ export async function commandControl(
   });
   const success = ["objectResult", "arrayResult", "snapshotResult"].includes(mode);
   const listFailure = mode === "missing-export" || mode === "import-failure";
-  checkedResult(result, success ? 0 : listFailure ? 2 : 1);
   if (success) {
+    checkedResult(result, 0);
     checkedSuccess(result, mode);
     return;
   }
+  checkedResult(result, listFailure ? 2 : 1);
   if (listFailure) {
     if (
       !result.failures.some(
@@ -173,6 +174,17 @@ export async function storagePageLabelControl(
     throw new Error(`Production storage page lost ${label} label check: ${JSON.stringify(result)}`);
 }
 
+const cleanupConditions: Readonly<Partial<Record<NotificationControl, string>>> = {
+  terminated: "!revoke && !relayFailure",
+  revoked: "revoke",
+  relayStopFailure: "relayFailure",
+};
+const startupModes: Readonly<Partial<Record<NotificationControl, string>>> = {
+  startupCancel: "arm",
+  relayArmFailure: "relay",
+  startupReject: "reject",
+};
+
 function notificationFailure(mode: NotificationControl) {
   if (mode === "mixed")
     return {
@@ -181,18 +193,20 @@ function notificationFailure(mode: NotificationControl) {
       replacement: 'check(false, "common pipe must be covered");',
       message: "common pipe must be covered",
     };
-  if (["terminated", "revoked", "relayStopFailure"].includes(mode))
+  const cleanupCondition = cleanupConditions[mode];
+  if (cleanupCondition !== undefined)
     return {
       path: "notification-lifetime-cases.ts",
       old: 'check(hostCleanups === 1, "host cleanup did not run exactly once after physical stop");',
-      replacement: `check(hostCleanups === (${mode === "revoked" ? "revoke" : mode === "relayStopFailure" ? "relayFailure" : "!revoke && !relayFailure"} ? 2 : 1), "host cleanup did not run exactly once after physical stop");`,
+      replacement: `check(hostCleanups === (${cleanupCondition} ? 2 : 1), "host cleanup did not run exactly once after physical stop");`,
       message: "host cleanup did not run exactly once after physical stop",
     };
-  if (["startupCancel", "relayArmFailure", "startupReject"].includes(mode))
+  const startupMode = startupModes[mode];
+  if (startupMode !== undefined)
     return {
       path: "notification-lifetime-cases.ts",
       old: 'check(Atomics.load(marker, 0) === 0, "cancelled/rejected startup entered guest");',
-      replacement: `check(Atomics.load(marker, 0) === (mode === "${mode === "startupCancel" ? "arm" : mode === "relayArmFailure" ? "relay" : "reject"}" ? 1 : 0), "cancelled/rejected startup entered guest");`,
+      replacement: `check(Atomics.load(marker, 0) === (mode === "${startupMode}" ? 1 : 0), "cancelled/rejected startup entered guest");`,
       message: "cancelled/rejected startup entered guest",
     };
   if (mode === "releaseFailure" || mode === "sendFailure")
