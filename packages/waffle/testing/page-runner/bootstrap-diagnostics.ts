@@ -25,11 +25,9 @@ export function bootstrapIdentityClasses(
   const url = record(identity) ? identity.url : undefined;
   const marker = record(identity) ? identity.marker : undefined;
   const expected = new URL(binding.bootstrapURL).searchParams.get("token");
-  const markerClass =
-    marker === null || marker === undefined
-      ? "absent"
-      : marker === expected
-        ? "present"
-        : "different";
+  let markerClass = "absent";
+  if (marker !== null && marker !== undefined) {
+    markerClass = marker === expected ? "present" : "different";
+  }
   return `url=${bootstrapURLClass(url, binding)} marker=${markerClass}`;
 }

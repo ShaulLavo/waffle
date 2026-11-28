@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
-import { verifiedGpuAsyncFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuAsyncFixture } from "../tooling/build-gpu-fixture.js";
 import { browserBundle } from "../testing/browser-runner-lifecycle.js";
 import { qualificationRoutes } from "./gpu-browser-qualification.js";
 

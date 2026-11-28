@@ -110,17 +110,14 @@ if (import.meta.main) {
   const configuredPath =
     process.env.BROWSER_CONTROLS_RESULT ??
     resolve(".browser-controls", `results-${crypto.randomUUID()}.json`);
-  const phase = engines.includes("--prepare")
-    ? "prepare"
-    : engines.includes("--prepared")
-      ? engines.filter((argument) => argument !== "--prepared").join("-")
-      : undefined;
-  const resultPath =
-    resultIndex < 0
-      ? phase
-        ? `${configuredPath}.${phase}.json`
-        : configuredPath
-      : args[resultIndex + 1];
+  let phase: string | undefined;
+  if (engines.includes("--prepare")) phase = "prepare";
+  else if (engines.includes("--prepared")) {
+    phase = engines.filter((argument) => argument !== "--prepared").join("-");
+  }
+  let resultPath: string | undefined;
+  if (resultIndex >= 0) resultPath = args[resultIndex + 1];
+  else resultPath = phase ? `${configuredPath}.${phase}.json` : configuredPath;
   if (!resultPath || !isAbsolute(resultPath))
     throw new Error("Use chromium webkit --result /absolute/control-results.json");
   process.exitCode = await runControlProcess(

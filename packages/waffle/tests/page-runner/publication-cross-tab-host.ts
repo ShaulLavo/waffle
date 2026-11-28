@@ -23,6 +23,11 @@ import {
 
 export type CrossTabWorkerEvent = { peer: number; worker: number; kind: string; url: string };
 
+function pollStatus(answer: unknown): "poll-pending" | "poll-pass" | "poll-fail" {
+  if (answer === null) return "poll-pending";
+  return record(answer) && answer.status === "pass" ? "poll-pass" : "poll-fail";
+}
+
 function nativePage(
   peer: HostPeer,
   host: HostCase,
@@ -101,15 +106,7 @@ function nativePage(
       );
       polls++;
       if (ordinal !== undefined)
-        diagnostics?.evaluations.mark(
-          ordinal,
-          answer === null
-            ? "poll-pending"
-            : record(answer) && answer.status === "pass"
-              ? "poll-pass"
-              : "poll-fail",
-          { polls },
-        );
+        diagnostics?.evaluations.mark(ordinal, pollStatus(answer), { polls });
       if (record(answer) && answer.status === "fail") throw new Error(String(answer.error));
       if (record(answer) && answer.status === "pass") {
         if (ordinal !== undefined) diagnostics?.evaluations.end(ordinal, "completed");
