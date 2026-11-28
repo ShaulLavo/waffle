@@ -82,18 +82,6 @@
       }
     },
     {
-      "files": ["proc/directory.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 44,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["fs/service.ts"],
       "rules": {
         "complexity": [
@@ -158,7 +146,6 @@
         "browser/process-broker.ts",
         "fs/client.ts",
         "proc/abi.ts",
-        "proc/directory.ts",
         "proc/supervisor.ts",
         "proc/worker-broker.ts",
         "tests/process-recycling-browser-runner.ts"
@@ -229,17 +216,9 @@
         "fs/workspace.ts",
         "proc/abi.ts",
         "proc/access.ts",
-        "proc/command-stdio.ts",
-        "proc/directory.ts",
         "proc/node-wasi.ts",
-        "proc/observation.ts",
-        "proc/outcome.ts",
         "proc/registry.ts",
-        "proc/signals.ts",
-        "proc/start-diagnostic.ts",
-        "proc/start-failure.ts",
         "proc/supervisor.ts",
-        "proc/wait-status.ts",
         "proc/worker-broker.ts",
         "proc/worker-pipes.ts",
         "tests/browser-matrix.test.ts",
