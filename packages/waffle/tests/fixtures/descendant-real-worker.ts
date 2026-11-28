@@ -17,7 +17,10 @@ export interface DescendantWorkerRequest extends RuntimeWorkerRequest {
 
 async function execute(request: DescendantWorkerRequest) {
   const role = request.args[0];
-  const marker = role === "child" ? 0 : role === "grandchild" ? 1 : role === "probe" ? 2 : 3;
+  let marker = 3;
+  if (role === "child") marker = 0;
+  else if (role === "grandchild") marker = 1;
+  else if (role === "probe") marker = 2;
   const state = workerProcessState(request.runtimeProcess);
   let terminal: TerminalAttachment | undefined;
   let input: SharedArrayBuffer | undefined;

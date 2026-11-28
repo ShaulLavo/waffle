@@ -27,10 +27,18 @@ function observation(result: ReturnType<typeof runCommand>, name: string): Obser
   return { exit: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
+const commandHarness = resolve(import.meta.dirname, "../../../tools/program-wasi-command.ts");
+
+export interface WasmExecutionOptions {
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 export function executeNative(
   root: string,
   executables: Executables,
   fixture: DiffutilsCase,
+  options: { readonly env?: Readonly<Record<string, string>> } = {},
 ): Observation {
   const result = runCommand({
     name: `native ${fixture.name}`,
@@ -39,28 +47,34 @@ export function executeNative(
     args: fixture.args,
     cwd: root,
     input: fixture.stdin ?? "",
-    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC", ...options.env },
   });
   return observation(result, fixture.name);
 }
 
-export function executeWasm(root: string, wasmtime: string, fixture: DiffutilsCase): Observation {
+export function executeWasm(
+  root: string,
+  fixture: DiffutilsCase,
+  options: WasmExecutionOptions = {},
+): Observation {
   const guest = resolve(import.meta.dirname, `../dist/${fixture.program}.wasm`);
+  const cwd = options.cwd ?? "/";
+  const envArgs = Object.entries({ LC_ALL: "C", TZ: "UTC", ...options.env }).flatMap(
+    ([key, value]) => ["--env", `${key}=${value}`],
+  );
   const args = [
-    "run",
-    "--env",
-    "LC_ALL=C",
-    "--env",
-    "TZ=UTC",
+    "--disable-warning=ExperimentalWarning",
+    commandHarness,
+    "--cwd",
+    cwd,
     "--dir",
-    `${root}::/`,
+    `/=${root}`,
     "--argv0",
     fixture.program,
-    guest,
-  ].concat(fixture.args);
+  ].concat(envArgs, ["--", guest], fixture.args);
   const result = runCommand({
     name: `Wasm ${fixture.name}`,
-    executable: wasmtime,
+    executable: process.execPath,
     args,
     input: fixture.stdin ?? "",
   });

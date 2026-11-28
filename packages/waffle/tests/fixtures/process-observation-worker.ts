@@ -1,6 +1,6 @@
 import { isProcessExecutionTerminated } from "../../proc/observation.ts";
 import { bootstrap, RuntimeWorkerSignal, type RuntimeWorkerRequest } from "../../browser/worker.ts";
-import { FilesystemSection } from "../../fs/section.ts";
+import { FilesystemSection } from "../../core/filesystem-section.ts";
 
 declare const self: Worker;
 self.onmessage = ({ data }: MessageEvent<RuntimeWorkerRequest & { gate: SharedArrayBuffer }>) => {

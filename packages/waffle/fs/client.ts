@@ -1,6 +1,5 @@
 import { allocateSharedControl } from "../memory/control.js";
 import type { OperationWriter } from "../browser/operations/writer.js";
-import { isInstance } from "../proc/intrinsics/core.js";
 import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./walk.js";
 import { FilesystemWatch, type WatchOptions } from "./watch.js";
 import { checkDirectoryPage } from "./directory-pages.js";
@@ -54,40 +53,43 @@ import {
 } from "../core/filesystem.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import {
-  ArrayBufferConstructor,
   Int32ArrayConstructor,
-  RangeErrorConstructor,
-  Uint8ArrayConstructor,
-  symbolIterator,
   atomicsLoad,
   atomicsStore,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsNotify,
-  PromiseConstructor,
-  scheduleTimeout,
-  cancelTimeout,
   atomicsWait,
-  atomicsWaitAsync,
-  afterNativePromise,
   typedArrayLength,
-  typedArraySet,
-  typedArraySubarray,
   MapConstructor,
-  SetConstructor,
   mapGet,
   mapSet,
   mapHas,
   mapDelete,
-  mapClear,
   mapSize,
   mapForEach,
+  arrayAppend,
+  isInstance,
+} from "../proc/intrinsics/core.ts";
+import {
+  ArrayBufferConstructor,
+  RangeErrorConstructor,
+  Uint8ArrayConstructor,
+  symbolIterator,
+  PromiseConstructor,
+  scheduleTimeout,
+  cancelTimeout,
+  atomicsWaitAsync,
+  afterNativePromise,
+  typedArraySet,
+  typedArraySubarray,
+  SetConstructor,
+  mapClear,
   setAdd,
   setHas,
   setDelete,
   setForEach,
-  arrayAppend,
-} from "../proc/intrinsics.ts";
+} from "../proc/intrinsics/host.ts";
 import type {
   FileSystem,
   FileHandle,

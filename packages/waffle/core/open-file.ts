@@ -13,7 +13,7 @@ import {
 } from "../proc/intrinsics/core.ts";
 import type { Resource } from "./descriptors.js";
 import { FilesystemError, type FileSystem } from "./filesystem.js";
-import { FilesystemSection, isRevoked } from "../fs/section.js";
+import { FilesystemSection, isRevoked } from "./filesystem-section.js";
 import type { FilesystemIdentity } from "../fs/protocol.js";
 
 const atomicsOr = Atomics.or;

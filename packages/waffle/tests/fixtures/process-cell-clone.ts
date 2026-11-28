@@ -404,6 +404,15 @@ async function broker(): Promise<void> {
   }
 }
 
+function checkTerminalCopies(cells: Cells, transfer: Transfer): void {
+  for (const copy of [cells, revive(transfer)]) {
+    assert.equal(outcome.startStatus(copy.outcome), 0);
+    assert.deepEqual(outcome.readOutcome(copy.outcome), exited);
+    assert.deepEqual(outcome.claimOutcome(copy.outcome, { kind: "signaled", code: 9 }), exited);
+    assert.equal(outcome.markStarted(copy.outcome), false);
+  }
+}
+
 async function runWorker(): Promise<void> {
   const port = workerData.port as MessagePort;
   const descriptors = new DescriptorTable();
@@ -484,15 +493,7 @@ async function runWorker(): Promise<void> {
         return;
       }
       if (command.command === "terminal") {
-        for (const copy of [cells, revive(command)]) {
-          assert.equal(outcome.startStatus(copy.outcome), 0);
-          assert.deepEqual(outcome.readOutcome(copy.outcome), exited);
-          assert.deepEqual(
-            outcome.claimOutcome(copy.outcome, { kind: "signaled", code: 9 }),
-            exited,
-          );
-          assert.equal(outcome.markStarted(copy.outcome), false);
-        }
+        checkTerminalCopies(cells, command);
         port.postMessage({ phase: "terminal" });
         continue;
       }

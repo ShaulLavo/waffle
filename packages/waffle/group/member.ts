@@ -31,7 +31,7 @@ import {
   WATCH_SLOT_WORDS,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;

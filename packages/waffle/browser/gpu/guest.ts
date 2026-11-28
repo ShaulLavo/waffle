@@ -28,7 +28,7 @@ import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
 import { PayloadDirectory, terminalErrno } from "./payload.js";
 import { RecordRing } from "./ring.js";
 import { LogicalAppend } from "./transport.js";
-import { ProcessError } from "../../proc/errors.js";
+import { ProcessError } from "../../core/control/errors.js";
 import { GPU_TERMINAL, GpuResourceError } from "./protocol.js";
 
 interface GuestGpuConnection {

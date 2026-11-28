@@ -431,9 +431,6 @@ test("optional leaf staging leaves compression to the shared final-output helper
   for (const recipe of ["jq/scripts/build-jq.ts", "diffutils/scripts/build-diffutils.ts"]) {
     const source = readFileSync(new URL(`../packages/${recipe}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /brotliCompressSync|gzipSync/);
-    assert.equal(
-      Array.from(source.matchAll(/stageProgram\(guest, destination(?:\)|,)/g)).length,
-      1,
-    );
+    assert.equal(Array.from(source.matchAll(/stageProgram\(guest, destination(?:,|\))/g)).length, 1);
   }
 });

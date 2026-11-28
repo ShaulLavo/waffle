@@ -342,13 +342,15 @@ test("shared workflow inputs select the gates that consume them", () => {
     ])
       expect(selected(name, path), `${name}: ${path}`).toBe(true);
   }
-  for (const name of ["diffutils", "awk", "tar", "libc"])
+  for (const name of ["tar", "libc"])
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(true);
   for (const name of [
     "network",
     "coreutils",
     "findutils",
     "programs",
+    "diffutils",
+    "awk",
     "gh",
     "jq",
     "curl",
@@ -356,6 +358,8 @@ test("shared workflow inputs select the gates that consume them", () => {
     "browser",
   ])
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(false);
+  for (const name of ["awk", "diffutils"])
+    expect(selected(name, "tools/program-wasi-command.ts"), name).toBe(true);
   expect(selected("findutils", ".github/workflows/findutils-xargs.yml")).toBe(true);
   expect(selected("coreutils", ".github/workflows/findutils-xargs.yml")).toBe(true);
   expect(selected("coreutils", ".github/workflows/coreutils-echo.yml")).toBe(true);

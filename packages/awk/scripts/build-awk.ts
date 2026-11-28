@@ -86,7 +86,7 @@ function buildNative(source: string): void {
 }
 
 function buildWasi(source: string): string {
-  const config = wasiBuildConfiguration(familyRecipe);
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
   const [command, args] = wasiSysrootCommand(familyRecipe);
   run(command, args, familyRecipe.root);
   const guest = resolve(releaseDirectory, "awk.wasm");
@@ -105,10 +105,10 @@ function buildWasi(source: string): string {
       "-Wl,--max-memory=268435456",
       "-o",
       guest,
-    ].concat(files, ["-lsetjmp", "-lm"]),
+    ].concat(files, config.cLinkFlags, ["-lsetjmp", "-lm"]),
     source,
   );
-  verifyWasiGuest(guest, { sdk: config.sdk });
+  verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });
   return guest;
 }
 
@@ -116,8 +116,8 @@ function stage(guest: string): void {
   const directory = resolve(packageRoot, "dist");
   mkdirSync(directory, { recursive: true });
   const output = resolve(directory, "awk.wasm");
-  const config = wasiBuildConfiguration(familyRecipe);
-  const derivation = stageProgram(guest, output, { sdk: config.sdk });
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
+  const derivation = stageProgram(guest, output, { sdk: config.sdk, commandCwd: "shared" });
   const raw = readFileSync(guest);
   const stripped = readFileSync(output);
   const compressed = readFileSync(`${output}.br`);

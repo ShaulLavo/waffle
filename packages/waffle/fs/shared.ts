@@ -15,7 +15,8 @@ import {
   type FileId,
   type FileVersion,
 } from "./file-identity.js";
-import { Int32ArrayConstructor, atomicsLoad, typedArraySet } from "../proc/intrinsics.js";
+import { Int32ArrayConstructor, atomicsLoad } from "../proc/intrinsics/core.js";
+import { typedArraySet } from "../proc/intrinsics/host.js";
 import {
   PublicationDomain,
   type PublicationAdmission,

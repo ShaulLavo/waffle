@@ -1,5 +1,10 @@
 import type { OperationWriter } from "../browser/operations/writer.js";
-import { WeakMapConstructor, weakMapDelete, weakMapGet, weakMapSet } from "../proc/intrinsics.js";
+import {
+  WeakMapConstructor,
+  weakMapDelete,
+  weakMapGet,
+  weakMapSet,
+} from "../proc/intrinsics/host.js";
 import type { FilesystemConnection } from "./protocol.js";
 
 export interface ResolveObservation {
