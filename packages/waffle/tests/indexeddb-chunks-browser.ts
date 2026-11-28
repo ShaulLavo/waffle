@@ -47,15 +47,22 @@ async function rejected(promise: Promise<unknown>, expected: unknown): Promise<v
       String(outcome.error).includes(expected),
       `Expected ${expected}, got ${String(outcome.error)}`,
     );
-  else assert(outcome.error === expected, "exact rejection reason survives");
+  else
+    assert(
+      outcome.error === expected,
+      `exact rejection reason survives: expected ${JSON.stringify(expected)}, got ${String(outcome.error)}`,
+    );
 }
 async function owned<T>(
-  run: (name: string, open: () => Promise<IndexedDBStorage>) => Promise<T>,
+  run: (
+    name: string,
+    open: (options?: { signal?: AbortSignal }) => Promise<IndexedDBStorage>,
+  ) => Promise<T>,
 ): Promise<T> {
   const name = `waffle-indexeddb-chunks-${crypto.randomUUID()}`;
   const connections: IndexedDBStorage[] = [];
-  const open = async () => {
-    const storage = await IndexedDBStorage.open(name, { compactEvery: 2 });
+  const open = async (options?: { signal?: AbortSignal }) => {
+    const storage = await IndexedDBStorage.open(name, { compactEvery: 2, ...options });
     connections.push(storage);
     return storage;
   };
@@ -383,7 +390,6 @@ async function assertMigrated(storage: IndexedDBStorage, name: string): Promise<
 async function migrationInterruption(schedule: number, marked: boolean) {
   return owned(async (name, open) => {
     await seedV1(name, marked);
-    const storage = await open();
     const controller = new AbortController();
     const reason = { schedule };
     const put = IDBObjectStore.prototype.put;
@@ -400,11 +406,9 @@ async function migrationInterruption(schedule: number, marked: boolean) {
       return put.call(this, record, key);
     };
     try {
-      const read = storage.readRange("file:2", { offset: 0, length: 4, signal: controller.signal });
-      await rejected(read, schedule === 4 ? reason : "interruption");
+      await rejected(open({ signal: controller.signal }), schedule === 4 ? reason : "interruption");
     } finally {
       IDBObjectStore.prototype.put = put;
-      await storage.close();
     }
     if (schedule < 4) await assertLegacy(name, marked);
     const reopened = await open();
@@ -425,7 +429,6 @@ async function migrationInterruption(schedule: number, marked: boolean) {
 async function migrationCancellation() {
   return owned(async (name, open) => {
     await seedV1(name);
-    const storage = await open();
     const controller = new AbortController();
     const reason = { migration: "copy cancellation" };
     const put = IDBObjectStore.prototype.put;
@@ -437,13 +440,9 @@ async function migrationCancellation() {
       return put.call(this, record, key);
     };
     try {
-      await rejected(
-        storage.readRange("file:2", { offset: 0, length: 4, signal: controller.signal }),
-        reason,
-      );
+      await rejected(open({ signal: controller.signal }), reason);
     } finally {
       IDBObjectStore.prototype.put = put;
-      await storage.close();
     }
     await assertLegacy(name, true);
     const reopened = await open();
@@ -455,6 +454,13 @@ async function breakSnapshots(name: string): Promise<void> {
   await edit(name, "metadata", 0, { json: "bad", checksum: "bad" });
   await edit(name, "metadata", 1, { json: "bad", checksum: "bad" });
 }
+const CORRUPT_LEGACY_EXPECTED = {
+  metadata: "metadata layout",
+  snapshot: "corrupt",
+  size: "corrupt",
+  payload: "Invalid",
+  key: "Invalid",
+} as const;
 async function corruptLegacy() {
   for (const corrupt of ["metadata", "payload", "size", "key", "snapshot"] as const)
     await owned(async (name, open) => {
@@ -464,13 +470,11 @@ async function corruptLegacy() {
       if (corrupt === "size") await edit(name, "data", "file:2", new Uint8Array(1));
       if (corrupt === "key") await edit(name, "data", 7, new Uint8Array(1));
       if (corrupt === "snapshot") await breakSnapshots(name);
-      const storage = await open();
-      const expected =
-        corrupt === "metadata" ? "metadata layout" : corrupt === "snapshot" ? "corrupt" : "Invalid";
-      await rejected(storage.load(), expected);
+      const expected = CORRUPT_LEGACY_EXPECTED[corrupt];
+      await rejected(open(), expected);
       assert(
         (await value(name, "metadata", "format")) === "waffle-indexeddb-v1",
-        "corrupt legacy data is never stamped v2",
+        "corrupt legacy data is never stamped v3",
       );
     });
   return "saved-v1 metadata, payload, length and key corruption rejected";
@@ -504,14 +508,6 @@ function migrationEpochFence() {
 }
 async function migrationEpochFenceCase(name: string) {
   await seedV1(name);
-  const locks = {
-    query: () => Promise.resolve(undefined),
-    async request<T>(_name: string, _options: unknown, callback: (lock: unknown) => Promise<T>) {
-      return callback({});
-    },
-  };
-  const stale = await IndexedDBStorage.open(name, { locks });
-  let newest: IndexedDBStorage | undefined;
   const put = IDBObjectStore.prototype.put;
   const digest = crypto.subtle.digest.bind(crypto.subtle);
   const entered = Promise.withResolvers<void>();
@@ -535,25 +531,30 @@ async function migrationEpochFenceCase(name: string) {
     }
     return digest(...args);
   };
-  const pending = stale.readRange("file:2", { offset: 0, length: 4 });
+  const firstOpening = IndexedDBStorage.open(name);
+  let first: IndexedDBStorage | undefined;
+  let second: IndexedDBStorage | undefined;
   try {
     await entered.promise;
     IDBObjectStore.prototype.put = put;
     crypto.subtle.digest = digest;
     await assertLegacy(name, true);
-    newest = await IndexedDBStorage.open(name, { locks });
-    await assertMigrated(newest, name);
+    // While migration holds the exclusive maintenance lock, ifAvailable must refuse cleanly.
+    await rejected(IndexedDBStorage.open(name, { whenBusy: "ifAvailable" }), "currently held");
     release.resolve();
-    await rejected(pending, "opened in another tab");
-    await assertMigrated(newest, name);
-    return "stale migration paused after first durable copy cannot write after exact epoch changes";
+    first = await firstOpening;
+    await assertMigrated(first, name);
+    second = await IndexedDBStorage.open(name);
+    await assertMigrated(second, name);
+    await rejected(first.readRange("file:2", { offset: 0, length: 4 }), "opened in another tab");
+    return "exclusive maintenance lock fences concurrent openers during migration and epoch fences after";
   } finally {
     IDBObjectStore.prototype.put = put;
     crypto.subtle.digest = digest;
     release.resolve();
-    await pending.catch(() => {});
-    await stale.close();
-    await newest?.close();
+    await firstOpening.catch(() => {});
+    await first?.close();
+    await second?.close();
   }
 }
 function migrationCloseDrain() {
@@ -562,6 +563,7 @@ function migrationCloseDrain() {
 async function migrationCloseDrainCase(name: string, open: () => Promise<IndexedDBStorage>) {
   await seedV1(name);
   const storage = await open();
+  await assertMigrated(storage, name);
   const digest = crypto.subtle.digest.bind(crypto.subtle);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -578,7 +580,7 @@ async function migrationCloseDrainCase(name: string, open: () => Promise<Indexed
       closed = true;
     });
     await Promise.resolve();
-    assert(!closed, "close owns admitted migration until drain");
+    assert(!closed, "close owns admitted range read until drain");
     await rejected(storage.readRange("file:2", { offset: 0, length: 4 }), "closed");
     crypto.subtle.digest = digest;
     release.resolve();
@@ -589,7 +591,7 @@ async function migrationCloseDrainCase(name: string, open: () => Promise<Indexed
     await closing;
     const reopened = await open();
     await assertMigrated(reopened, name);
-    return "close drains admitted migration, rejects new admission, releases ownership after complete root";
+    return "close drains admitted range read, rejects new admission, releases ownership after complete root";
   } finally {
     crypto.subtle.digest = digest;
     release.resolve();
@@ -736,10 +738,17 @@ async function fatalReopen(damage: "marker" | "layout" | "key" | "manifests") {
     if (damage === "layout") await edit(name, "metadata", "foreign-layout", 1);
     if (damage === "key") await edit(name, "data", ["file:1", -1], new Uint8Array(1));
     if (damage === "manifests") await edit(name, "data", "file:1", { invalid: true });
-    const reopened = await open();
-    const expected = damage === "manifests" ? "corrupt" : "Invalid";
-    if (damage === "marker" || damage === "layout") await rejected(reopened.load(), "Incompatible");
-    else await rejected(reopened.load(), expected);
+    if (damage === "marker") {
+      await rejected(open(), "Incompatible");
+    } else {
+      const reopened = await open();
+      const expectedByDamage: Record<"layout" | "key" | "manifests", string> = {
+        layout: "metadata layout",
+        manifests: "corrupt",
+        key: "Invalid",
+      };
+      await rejected(reopened.load(), expectedByDamage[damage]);
+    }
     assert(
       (await value(name, "data", ["file:1", 0])) !== undefined,
       "fatal recovery never erases existing chunks",

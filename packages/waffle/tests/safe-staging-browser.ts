@@ -635,13 +635,8 @@ async function formatIsolation(name: string, open: () => Promise<CommittedStorag
   const storage = await open();
   await storage.close();
   assert((await readRaw(name, "metadata", "format")) === STAGED_FORMAT, "private marker installed");
-  const fast = await IndexedDBStorage.open(name);
-  try {
-    await formatFailure(fast.load());
-  } finally {
-    await fast.close();
-  }
-  await change(name, "metadata", "format", "waffle-indexeddb-chunks-v2");
+  await formatFailure(IndexedDBStorage.open(name));
+  await change(name, "metadata", "format", "waffle-indexeddb-chunks-v3");
   await formatFailure(open());
   try {
     getVfsDescriptor("safe");

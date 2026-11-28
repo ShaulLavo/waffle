@@ -1,8 +1,10 @@
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";
-import { OPFS_FORMAT } from "../fs/vfs-format.js";
+import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "../fs/vfs-format.js";
 import { opfsQualificationCases } from "./opfs-qualification-browser.js";
 import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
-import type { PersistenceBatch, PersistedNode } from "../fs/storage.js";
+import { encodeRecord, type PersistenceBatch, type PersistedNode } from "../fs/storage.js";
+import { projectLegacyPath } from "../fs/path-bytes.js";
+import { workspacePublication } from "../fs/workspace-protocol.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import { oldFormatRecord, startFreshCase } from "./fixtures/workspace-recovery.js";
 import {
@@ -1027,6 +1029,105 @@ function focusedCases(filesystemWorkerURL?: string | URL): OpfsCase[] {
         await reopened.close();
         if (filesystemWorkerURL !== undefined)
           await runtimeInvalidStorageCase(name, "opfs-memory", filesystemWorkerURL);
+      },
+    },
+    {
+      label: "K10 OPFS marker-first cutover and interrupted recovery",
+      async run(name, open) {
+        // Seed a real browser OPFS v1 workspace with lone surrogates, literal U+FFFD, and legacy publication.
+        const root = await navigator.storage.getDirectory();
+        const dir = await root.getDirectoryHandle(`bun-wasm-${encodedTestName(name)}`, {
+          create: true,
+        });
+        const metadata = (await dir.getDirectoryHandle("metadata", { create: true })) as Directory;
+        const data = await dir.getDirectoryHandle("data", { create: true });
+        await metadata.getFileHandle(`format-${LEGACY_OPFS_FORMAT}`, { create: true });
+        const payloadFile = await data.getFileHandle(`p-${encodedTestName("p:1")}`, {
+          create: true,
+        });
+        await writeRaw(payloadFile, bytes("opfs-legacy-bytes"));
+        const legacySnapshot = await encodeRecord({
+          version: 1,
+          generation: 3,
+          root: 1,
+          publication: {
+            kind: "settled-publication-v1",
+            cut: { history: "old-opfs-history", generation: 3 },
+            sessionSerial: 1,
+            limits: workspacePublication.limits,
+            receipts: [],
+            changes: [],
+            contentVersions: [],
+          },
+          nodes: [
+            {
+              ino: 1,
+              kind: "dir",
+              ...storedTimes(10),
+              mode: 0o700,
+              size: 0,
+              children: [
+                ["bad\ud800", 2],
+                ["\ufffd", 3],
+                ["sym", 4],
+              ],
+            },
+            { ino: 2, kind: "file", ...storedTimes(11), mode: 0o600, size: 17, data: "p:1" },
+            { ino: 3, kind: "file", ...storedTimes(12), mode: 0o600, size: 0 },
+            { ino: 4, kind: "symlink", ...storedTimes(13), mode: 0o600, size: 3, target: "\udc80" },
+          ],
+        });
+        const snapHandle = await metadata.getFileHandle("snapshot-3-legacy.json", { create: true });
+        await writeRaw(snapHandle, bytes(JSON.stringify(legacySnapshot)));
+        // Simulate interrupted cutover: format-v2 already written + torn v2 snapshot + intact v1 snapshot.
+        await metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true });
+        const tornHandle = await metadata.getFileHandle("snapshot-4-torn.json", { create: true });
+        await writeRaw(tornHandle, bytes('{"json":"{corrupt'));
+
+        const storage = await open();
+        try {
+          const loaded = await storage.load();
+          assert(
+            loaded?.generation === 4,
+            `expected migrated generation 4, got ${loaded?.generation}`,
+          );
+          assert(loaded?.publication === undefined, "OPFS migration strips legacy publication");
+          const rootNode = loaded?.nodes.find((node) => node.ino === 1);
+          assert(
+            rootNode?.children?.some(([entry]) => entry === projectLegacyPath("bad\ud800")),
+            "OPFS migration projected lone surrogate name",
+          );
+          assert(
+            rootNode?.children?.some(([entry]) => entry === "\ufffd"),
+            "OPFS migration preserved literal U+FFFD",
+          );
+          assert(
+            loaded?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+            "OPFS migration projected lone surrogate target",
+          );
+          assert(
+            new TextDecoder().decode(await storage.read("p:1")) === "opfs-legacy-bytes",
+            "OPFS migration preserved payload bytes",
+          );
+          await metadata.getFileHandle(`format-${OPFS_FORMAT}`);
+          await rejects(metadata.getFileHandle(`format-${LEGACY_OPFS_FORMAT}`), "NotFound");
+        } finally {
+          await storage.close();
+        }
+
+        // Reopen with stale format-v1 re-introduced -> must NOT double-project the migrated v2 snapshot!
+        await metadata.getFileHandle(`format-${LEGACY_OPFS_FORMAT}`, { create: true });
+        const reopened = await open();
+        try {
+          const loaded = await reopened.load();
+          assert(
+            loaded?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+            "OPFS recovery must not double-project migrated target",
+          );
+          await rejects(metadata.getFileHandle(`format-${LEGACY_OPFS_FORMAT}`), "NotFound");
+        } finally {
+          await reopened.close();
+        }
       },
     },
   ];

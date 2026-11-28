@@ -19,7 +19,10 @@ export function gatedIndexedDB(factory: IDBFactory, onOpened?: () => void, onClo
         let success: IDBOpenDBRequest["onsuccess"] = null;
         request.addEventListener(
           "error",
-          () => failed(request.error ?? new Error("Gated IndexedDB open failed")),
+          () => {
+            if (args.length < 2 && request.error?.name === "AbortError") return;
+            failed(request.error ?? new Error("Gated IndexedDB open failed"));
+          },
           { once: true },
         );
         request.addEventListener(

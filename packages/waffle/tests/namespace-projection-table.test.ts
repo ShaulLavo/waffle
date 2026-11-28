@@ -6,6 +6,7 @@ import {
   NamespaceProjectionTable,
   NamespaceProjectionPressure,
 } from "../fs/namespace-projection-table.js";
+import { pathByteLength, projectLegacyPath } from "../fs/path-bytes.js";
 import type { PublicationEffect } from "../fs/publication.js";
 import { ChangeBudget, NamespaceIndex, ProjectionPressure } from "../fs/workspace-index.js";
 import { workspacePublication, type NamespaceRecord } from "../fs/workspace-protocol.js";
@@ -177,12 +178,14 @@ test.each([
   "café",
   "文件",
   "🧇",
-  "\ud800",
-  "\udc00",
-  "a\ud800b\udc00",
-  "\ud800🧇\udfff",
+  "\udc80",
+  "\udcff",
+  projectLegacyPath("\ud800"),
+  projectLegacyPath("\udc00"),
+  projectLegacyPath("a\ud800b\udc00"),
+  projectLegacyPath("\ud800🧇\udfff"),
   "a\u0000b",
-])("round-trips every JS code unit in %j", (name) => {
+])("round-trips every canonical code sequence in %j", (name) => {
   const table = small();
   table.add(record(2, 1, name));
   expect(paths(table, 2)).toEqual([`/${name}`]);
@@ -190,10 +193,10 @@ test.each([
   expect(table.allocation().edges).toBe(1);
 });
 
-test("distinguishes all single UTF-16 units, including adjacent unpaired surrogates", () => {
+test("distinguishes all single canonical characters and projected legacy surrogates", () => {
   const table = small({ nameBytes: 1024 });
   for (let unit = 0; unit < 65536; unit++) {
-    const name = String.fromCharCode(unit);
+    const name = projectLegacyPath(String.fromCharCode(unit));
     table.add(record(2, 1, name));
     expect(paths(table, 2)).toEqual([`/${name}`]);
     table.project([entry(1, name, 2, null)], budget());
@@ -499,7 +502,7 @@ test("an inline rename needs no overflow slot and a no-op replacement needs no n
 
 test("accepts the existing maximum path-unit filename without replacement encoding", () => {
   const table = small({ nameBytes: 16384 });
-  const name = "\ud800".repeat(4095);
+  const name = projectLegacyPath("\ud800".repeat(4095));
   table.add(record(2, 1, name));
   expect(paths(table, 2)).toEqual([`/${name}`]);
   expect(table.allocation().nameBytes).toBe(12285);
@@ -1157,32 +1160,28 @@ test("compact symlink projection preserves raw leaf metadata and ordinary varian
   expect(Object.values(table).includes(target)).toBe(false);
 });
 
-test("compact symlink projection debits exact UTF16 and UTF8 including repeated long targets", () => {
+test("compact symlink projection debits exact UTF16 and raw target bytes including repeated long targets", () => {
   const targets = [
     "ascii",
     "café",
     "文件",
     "🧇",
-    "\ud800",
-    "\udc00",
-    "a\ud800b\udc00",
+    "\udc80",
+    "\udcff",
+    projectLegacyPath("a\ud800b\udc00"),
     "é".repeat(32768),
   ];
   for (const target of targets) {
     const table = small(),
       charges = recordedBudget();
     table.project([linkInode(2, target)], charges);
-    expect(charges.debits).toEqual([
-      256,
-      2 * target.length,
-      new TextEncoder().encode(target).length,
-    ]);
+    expect(charges.debits).toEqual([256, 2 * target.length, pathByteLength(target)]);
     expect(table.allocation().nameBytes).toBe(0);
   }
-  const target = "🧇/\ud800",
+  const target = "🧇/\udc80",
     charges = recordedBudget();
   small().project([linkInode(2, target), linkInode(3, target)], charges);
-  const each = [256, 2 * target.length, new TextEncoder().encode(target).length];
+  const each = [256, 2 * target.length, pathByteLength(target)];
   expect(charges.debits).toEqual(each.concat(each));
 });
 
@@ -1203,7 +1202,7 @@ function refuseTargetDebit(debit: 1 | 2) {
   table.add(record(6, 1, "gone"));
   table.project([entry(1, "gone", 6, null)], budget());
   const before = table.allocation(),
-    target = "raw//🧇/\ud800";
+    target = "raw//🧇/\udc80";
   const effects = [
     entry(1, "old", 2, null),
     {
@@ -1219,19 +1218,19 @@ function refuseTargetDebit(debit: 1 | 2) {
   ];
   const refusal = new Error(`target debit ${debit}`);
   const charges = refusingTargetBudget(4 + debit, refusal);
-  const charCodeAt = String.prototype.charCodeAt;
+  const codePointAt = String.prototype.codePointAt;
   let scanned = 0;
-  String.prototype.charCodeAt = function (this: string, at: number) {
+  String.prototype.codePointAt = function (this: string, at: number) {
     if (this.valueOf() === target) scanned++;
-    return charCodeAt.call(this, at);
+    return codePointAt.call(this, at);
   };
   try {
     expect(() => table.project(effects, charges)).toThrow(refusal);
   } finally {
-    String.prototype.charCodeAt = charCodeAt;
+    String.prototype.codePointAt = codePointAt;
   }
   const expected = [256, 256, 256, 256, 2 * target.length];
-  if (debit === 2) expected.push(new TextEncoder().encode(target).length);
+  if (debit === 2) expected.push(pathByteLength(target));
   expect(charges.debits).toEqual(expected);
   expect(scanned === 0).toBe(debit === 1);
   expect(table.allocation()).toEqual(before);
@@ -1266,8 +1265,8 @@ function expectChangePressure(action: () => void) {
 }
 
 test("compact symlink projection honors the real ChangeBudget boundary and pressure identity", () => {
-  const target = "🧇/\ud800",
-    cost = 2 * target.length + new TextEncoder().encode(target).length;
+  const target = "🧇/\udc80",
+    cost = 2 * target.length + pathByteLength(target);
   const table = small(),
     before = table.allocation(),
     charges = new ChangeBudget();

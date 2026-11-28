@@ -22,6 +22,7 @@ import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
 import { permissionStorageCase } from "./fixtures/permissions-storage.js";
 import { rootedSymlinkStorageCase } from "./fixtures/rooted-symlinks-storage.js";
 import { fileTimesStorageCase } from "./fixtures/file-times-storage.js";
+import { k10RawPathStorageCase } from "./fixtures/k10-raw-path-storage.js";
 import { withVfsImplementation, type VfsImplementation } from "../fs/vfs-internal.js";
 /** Real browser storage tests. Shared contract cases run unchanged against both backends. */
 import {
@@ -38,21 +39,25 @@ import {
   createFilesystemConnection,
 } from "../fs/index.js";
 import { existingDatabase } from "../fs/idle-database.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
+import { INDEXEDDB_FORMAT, LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT } from "../fs/vfs-format.js";
+import { CHUNK_SIZE, preparePayload } from "../fs/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
+  readIndexedDBEpochMetadata,
 } from "../fs/indexeddb.js";
+import { projectLegacyPath } from "../fs/path-bytes.js";
+import { workspacePublication } from "../fs/workspace-protocol.js";
 import { FilesystemError, PAGE } from "../fs/protocol.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
 import { assertRuntimeStartupTrace } from "./runtime-startup-proof.js";
-import type {
-  ChecksummedRecord,
-  PersistenceBatch,
-  PersistedNode,
-  StorageBackend,
+import {
+  encodeRecord,
+  type ChecksummedRecord,
+  type PersistenceBatch,
+  type PersistedNode,
+  type StorageBackend,
 } from "../fs/storage.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import {
@@ -461,6 +466,9 @@ export function storageContractCases(): StorageContractCase[] {
   test("nanosecond file times persist across reopen", async (_name, open) => {
     await fileTimesStorageCase(open);
   });
+  test("K10 raw-byte pathnames, watches, links, modes, and v3 export persist across reopen", async (_name, open) => {
+    await k10RawPathStorageCase(open);
+  });
   test("deleteWorkspace deletes nothing while either store's writer lock is held", (name, open) =>
     busyDeletesNothingCase(name, open, batch(1)));
   test("host writeFile exclusive creation is atomic", async (_name, open) => {
@@ -589,6 +597,7 @@ export function storageContractCases(): StorageContractCase[] {
     });
     assert((await storage.load())?.nodes.length === 1, "removed inode disappears");
   });
+
   return cases;
 }
 
@@ -727,12 +736,12 @@ export async function runtimeInvalidStorageCase(
 
 async function runtimeInvalidFormatCase(name: string, workerURL: string | URL): Promise<void> {
   // An existing higher database version is incompatible, not a new empty workspace.
-  const db = await request(indexedDB.open(name, 2));
+  const db = await request(indexedDB.open(name, 3));
   db.close();
   await runtimeInvalidStorageCase(name, "indexeddb", workerURL);
   const unchanged = await request(indexedDB.open(name));
   try {
-    assert(unchanged.version === 2, "incompatible database was not reset");
+    assert(unchanged.version === 3, "incompatible database was not reset");
   } finally {
     unchanged.close();
   }
@@ -988,9 +997,19 @@ function indexedDBCases(
             tx.onabort = () => reject(tx.error);
           }),
       );
-      const reopened = await open();
-      const error = await reopened.load().catch((failure) => failure);
-      await reopened.close();
+      const error = await open().then(
+        async (reopened) => {
+          try {
+            return await reopened.load().then(
+              () => undefined,
+              (failure) => failure,
+            );
+          } finally {
+            await reopened.close();
+          }
+        },
+        (failure) => failure,
+      );
       assert(
         error instanceof VfsError && error.code === "INVALID_VFS_FORMAT",
         "malformed identity produces the typed format error",
@@ -1029,9 +1048,7 @@ function indexedDBCases(
     await storage.close();
     await change(name, "metadata", "format");
     await change(name, "metadata", "foreign-layout", "untouched");
-    const reopened = await open();
-    await rejects(reopened.load(), "metadata layout");
-    await reopened.close();
+    await rejects(open(), "metadata layout");
     if (filesystemWorkerURL !== undefined)
       await runtimeInvalidStorageCase(name, "indexeddb", filesystemWorkerURL);
     await raw(name, async (db) => {
@@ -2086,6 +2103,163 @@ function indexedDBCases(
         (await deleteWorkspace({ mode: "fast", name: target })) === "deleted",
         `round ${round}: cleanup delete`,
       );
+    }
+  });
+
+  test("K10 IndexedDB v1 migration, fencing, blocked probe, and read-only inspection", async (name) => {
+    // Seed a real browser version-1 IndexedDB (waffle-indexeddb-chunks-v2) with lone surrogates and legacy publication.
+    const payload = bytes("legacy-browser-bytes");
+    const prepared = await preparePayload(payload);
+    const legacySnapshot = await encodeRecord({
+      version: 1,
+      generation: 2,
+      root: 1,
+      publication: {
+        kind: "settled-publication-v1",
+        cut: { history: "old-browser-history", generation: 2 },
+        sessionSerial: 1,
+        limits: workspacePublication.limits,
+        receipts: [],
+        changes: [],
+        contentVersions: [],
+      },
+      nodes: [
+        {
+          ino: 1,
+          kind: "dir",
+          ...storedTimes(5),
+          mode: 0o700,
+          size: 0,
+          children: [
+            ["bad\ud800", 2],
+            ["\ufffd", 3],
+            ["sym", 4],
+          ],
+        },
+        { ino: 2, kind: "file", ...storedTimes(6), mode: 0o600, size: payload.length, data: "p:1" },
+        { ino: 3, kind: "file", ...storedTimes(7), mode: 0o600, size: 0 },
+        { ino: 4, kind: "symlink", ...storedTimes(8), mode: 0o600, size: 3, target: "\udc80" },
+      ],
+    });
+    const seededDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("metadata");
+        db.createObjectStore("journal");
+        db.createObjectStore("data");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = seededDb.transaction(["metadata", "data"], "readwrite", {
+          durability: "strict",
+        });
+        tx.objectStore("metadata").put(LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT, "format");
+        tx.objectStore("metadata").put(legacySnapshot, 0);
+        tx.objectStore("metadata").put(2, "active");
+        tx.objectStore("metadata").put(5, "epoch");
+        tx.objectStore("metadata").put(5, "lastExclusiveEpoch");
+        tx.objectStore("data").put(prepared.manifest, "p:1");
+        for (const [index, chunk] of prepared.chunks.entries()) {
+          tx.objectStore("data").put(chunk, ["p:1", index]);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      seededDb.close();
+    }
+
+    // Unversioned epoch probe must refuse authorization on v1 legacy storage.
+    const beforeProbe = await readIndexedDBEpochMetadata(name);
+    assert(beforeProbe === undefined, "epoch probe must return undefined on v1 legacy database");
+
+    // Read-only idle inspection projects legacy names without upgrading version 1 -> 2.
+    const roDb = await existingDatabase(name);
+    assert(roDb !== undefined && roDb.version === 1, "existing database starts at version 1");
+    const ro = IndexedDBStorage.readOnlyConnection(roDb, async () => {});
+    try {
+      const inspected = await ro.storage.load();
+      assert(
+        inspected?.publication === undefined,
+        "read-only projection strips legacy publication",
+      );
+      assert(
+        inspected?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+        "read-only projection maps lone surrogate target via WTF-8",
+      );
+      assert(
+        new TextDecoder().decode(await ro.storage.read("p:1")) === "legacy-browser-bytes",
+        "read-only inspection reads legacy chunked payload",
+      );
+    } finally {
+      await ro.storage.close();
+    }
+    const stillV1 = await existingDatabase(name);
+    assert(stillV1 !== undefined && stillV1.version === 1, "read-only inspection did not upgrade");
+    stillV1.close();
+
+    // Parked unleased v1 connection blocks v2 upgrade with bounded refusal; closing allows retry to migrate.
+    const parked = await request(indexedDB.open(name, 1));
+    parked.onversionchange = () => {
+      /* Deliberately ignore versionchange to simulate an unleased legacy probe. */
+    };
+    const debts: Promise<void>[] = [];
+    try {
+      await rejects(
+        IndexedDBStorage.open(name, {
+          retainOpeningDebt: (debt) => debts.push(debt),
+        }),
+        "blocked",
+      );
+    } finally {
+      parked.close();
+    }
+    await Promise.all(debts);
+
+    // Retry migrates atomically to version 2 + waffle-indexeddb-chunks-v3.
+    const migrated = await IndexedDBStorage.open(name);
+    try {
+      const loaded = await migrated.load();
+      assert(loaded?.generation === 2, "migrated generation preserved");
+      assert(loaded?.publication === undefined, "migrated publication stripped");
+      const root = loaded?.nodes.find((node) => node.ino === 1);
+      assert(
+        root?.children?.some(([entry]) => entry === projectLegacyPath("bad\ud800")),
+        "migrated lone surrogate filename projected",
+      );
+      assert(
+        root?.children?.some(([entry]) => entry === "\ufffd"),
+        "literal U+FFFD preserved",
+      );
+      assert(
+        loaded?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+        "migrated symlink target projected",
+      );
+      assert(
+        new TextDecoder().decode(await migrated.read("p:1")) === "legacy-browser-bytes",
+        "migrated payload preserved",
+      );
+
+      // Old v1 open is now natively fenced with VersionError.
+      const v1Error = await new Promise<DOMException | null>((resolve) => {
+        const req = indexedDB.open(name, 1);
+        req.onerror = () => resolve(req.error);
+        req.onsuccess = () => {
+          req.result.close();
+          resolve(null);
+        };
+      });
+      assert(v1Error?.name === "VersionError", `expected VersionError, got ${String(v1Error)}`);
+
+      // Unversioned epoch probe now succeeds on completed v2/chunks-v3 storage.
+      const afterProbe = await readIndexedDBEpochMetadata(name);
+      assert(afterProbe?.epoch === 6, `expected epoch 6, got ${JSON.stringify(afterProbe)}`);
+    } finally {
+      await migrated.close();
     }
   });
 

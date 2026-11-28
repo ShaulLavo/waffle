@@ -12,7 +12,7 @@ import {
 } from "../fs/workspace-archive.js";
 
 const manifest: ArchiveManifest = {
-  format: "waffle-workspace-archive-v2",
+  format: "waffle-workspace-archive-v3",
   sourceFormat: null,
   sourceWorkspace: null,
 };

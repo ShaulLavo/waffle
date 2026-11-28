@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { encodePathBase64Url, isCanonicalPath, pathByteLength } from "../fs/path-bytes.js";
 import {
   encodeWorkspaceArchive,
   importWorkspaceArchive,
@@ -16,8 +17,8 @@ import {
 } from "../fs/workspace-archive.js";
 
 const manifest: ArchiveManifest = {
-  format: "waffle-workspace-archive-v2",
-  sourceFormat: "waffle-indexeddb-chunks-v2",
+  format: "waffle-workspace-archive-v3",
+  sourceFormat: "waffle-indexeddb-chunks-v3",
   sourceWorkspace: "d66ef453-eaa9-4133-9133-022d96260fce",
 };
 function directory(path = "/"): ArchiveEntry & { kind: "directory" } {
@@ -69,8 +70,19 @@ function json(value: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(value));
 }
 type RawFrame = readonly [number, Uint8Array];
+function encodeWireEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const copy: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+  if (typeof copy.path === "string" && isCanonicalPath(copy.path)) {
+    copy.path = encodePathBase64Url(copy.path);
+  }
+  if (typeof copy.target === "string" && isCanonicalPath(copy.target)) {
+    copy.target = encodePathBase64Url(copy.target);
+  }
+  return copy;
+}
 function entryFrames(entry: unknown, chunks: readonly Uint8Array[] = []): RawFrame[] {
-  const start: RawFrame[] = [[2, json(entry)]];
+  const start: RawFrame[] = [[2, json(encodeWireEntry(entry))]];
   return start.concat(
     chunks.map((chunk): RawFrame => [3, chunk]),
     [[4, new Uint8Array()]],
@@ -88,7 +100,7 @@ function validFrames(): RawFrame[] {
   ]);
 }
 async function* raw(frames: readonly RawFrame[]): AsyncGenerator<Uint8Array> {
-  yield new TextEncoder().encode("WAFLAR02");
+  yield new TextEncoder().encode("WAFLAR03");
   let previous = new Uint8Array(32);
   for (const [type, payload] of frames) {
     const header = new Uint8Array(5);
@@ -478,7 +490,7 @@ describe("archive validation before publication", () => {
   test("rejects oversized frame length before pulling its body", async () => {
     let bodyRead = false;
     async function* oversized(): AsyncGenerator<Uint8Array> {
-      yield new TextEncoder().encode("WAFLAR02");
+      yield new TextEncoder().encode("WAFLAR03");
       yield new Uint8Array([1, 255, 255, 255, 255]);
       bodyRead = true;
       yield new Uint8Array(0);
@@ -933,7 +945,7 @@ describe("logical namespace streaming", () => {
     for (const { type, size } of cases) {
       let readBody = false;
       async function* input(): AsyncGenerator<Uint8Array> {
-        yield* raw(rootFrames().concat([[2, json(file("/a", 65537))]]));
+        yield* raw(rootFrames().concat([[2, json(encodeWireEntry(file("/a", 65537)))]]));
         const header = new Uint8Array(5);
         header[0] = type;
         new DataView(header.buffer).setUint32(1, size);
@@ -985,7 +997,7 @@ test("v2 encoder rejects mismatched link size without pulling a referent", async
 
 function linkEntry(target: string, path = "/link") {
   return {
-    ...file(path, new TextEncoder().encode(target).length),
+    ...file(path, pathByteLength(target)),
     kind: "symlink" as const,
     target,
   };
@@ -999,7 +1011,7 @@ async function archiveEvents(
   return events;
 }
 test("R68 codec losslessly roundtrips raw link code units with no DATA", async () => {
-  const entry = linkEntry('./../é/😀/\ud800/\udfff/\\"\n');
+  const entry = linkEntry('./../é/😀/\udc80/\udcff/\\"\n');
   const events = await archiveEvents(
     encodeWorkspaceArchive(
       manifest,
@@ -1040,15 +1052,12 @@ async function encodingFailure(
   expect(types).not.toContain(5);
   return error;
 }
-for (const unit of ["x", "é", "😀", "\ud800", "\udfff", '"', "\\", "\n", "\u0001"]) {
-  test(`R68 exact metadata preflight boundary for ${JSON.stringify(unit)}`, async () => {
-    const length = (target: string) => json(linkEntry(target)).length;
-    const overhead = length(unit) - json(unit).length + 2;
-    const perUnit = json(unit).length - 2;
-    let repetitions = Math.floor((16384 - overhead) / perUnit);
-    while (length(unit.repeat(repetitions)) > 16384) repetitions--;
+for (const unit of ["x", "é", "😀", "\udc80", "\udcff", '"', "\\", "\n", "\u0001"]) {
+  test(`R68 exact target byte boundary for ${JSON.stringify(unit)}`, async () => {
+    const perUnit = pathByteLength(unit);
+    const repetitions = Math.floor(WORKSPACE_ARCHIVE_LIMITS.targetBytes / perUnit);
     const target = unit.repeat(repetitions);
-    expect(length(target)).toBeLessThanOrEqual(16384);
+    expect(pathByteLength(target)).toBeLessThanOrEqual(WORKSPACE_ARCHIVE_LIMITS.targetBytes);
     const entry = linkEntry(target);
     const events = await archiveEvents(
       encodeWorkspaceArchive(
@@ -1057,7 +1066,7 @@ for (const unit of ["x", "é", "😀", "\ud800", "\udfff", '"', "\\", "\n", "\u0
       ),
     );
     expect(events).toContainEqual({ kind: "entry", entry });
-    expect(length(target + unit)).toBeGreaterThan(16384);
+    expect(pathByteLength(target + unit)).toBeGreaterThan(WORKSPACE_ARCHIVE_LIMITS.targetBytes);
     expect(await encodingFailure(linkEntry(target + unit))).toMatchObject({ code: "LIMIT" });
   });
 }
@@ -1163,7 +1172,7 @@ test("R68 maxFileBytes applies only to files while combined bytes remain bounded
 });
 
 test("R68 oversized escaped metadata fails before object stringify or target encoding", async () => {
-  const entry = linkEntry("\u0001".repeat(3000));
+  const entry = linkEntry("a".repeat(WORKSPACE_ARCHIVE_LIMITS.targetBytes + 1));
   const stringify = spyOn(JSON, "stringify");
   const encode = spyOn(TextEncoder.prototype, "encode");
   try {
