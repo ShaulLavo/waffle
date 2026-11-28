@@ -263,7 +263,7 @@ export type CaptureReceipt = (phase: "rolled-back" | "committed") => TerminalCon
 
 /** Acquisition contention is "busy"; an operation's own result, including AGAIN, is "done". */
 export type ControlAttempt<T> = { kind: "busy" } | { kind: "done"; result: TerminalResult<T> };
-function done<T>(result: TerminalResult<T>): ControlAttempt<T> {
+export function done<T>(result: TerminalResult<T>): ControlAttempt<T> {
   return { kind: "done", result };
 }
 export function settledAttempt<T>(attempt: ControlAttempt<T>): TerminalResult<T> {
