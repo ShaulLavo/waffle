@@ -50,11 +50,12 @@ test("sed uses its own Cargo route and the singular patched-sysroot recipe", () 
       CARGO_TARGET_DIR: resolve(workspaceRoot, sedTarget),
       WAFFLE_PROGRAM_LOCALE_INPUTS: program,
     }),
-    environment(recipe, target) {
+    environment(recipe, target, options) {
       assert.deepEqual(recipe, sedRecipe);
       assert.equal(recipe.root, workspaceRoot);
       assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
       assert.equal(target, sedTarget);
+      assert.deepEqual(options, { commandCwd: true });
       return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
     },
     verifier(path, options = {}) {
@@ -79,7 +80,9 @@ test("sed uses its own Cargo route and the singular patched-sysroot recipe", () 
     "sed",
   ]);
   assert.equal(call.env.CARGO_ENCODED_RUSTFLAGS, "fixture-flags");
-  assert.deepEqual(checks, [{ path: resolve(sedRelease, "sed.wasm"), options: {} }]);
+  assert.deepEqual(checks, [
+    { path: resolve(sedRelease, "sed.wasm"), options: { commandCwd: "shared" } },
+  ]);
 });
 
 test("ripgrep retains its pinned Cargo flags, release settings and final verification", async () => {
@@ -91,11 +94,12 @@ test("ripgrep retains its pinned Cargo flags, release settings and final verific
     async prepare() {
       prepared++;
     },
-    environment(recipe, target) {
+    environment(recipe, target, options) {
       assert.deepEqual(recipe, ripgrepRecipe);
       assert.equal(recipe.root, workspaceRoot);
       assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
       assert.equal(target, ripgrepTarget);
+      assert.deepEqual(options, { commandCwd: true });
       return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
     },
     verifier(path, options = {}) {
@@ -126,6 +130,9 @@ test("ripgrep retains its pinned Cargo flags, release settings and final verific
   assert.equal(call.env.CARGO_PROFILE_RELEASE_STRIP, "debuginfo");
   assert.equal(call.env.GIT_CEILING_DIRECTORIES, resolve(ripgrepRoot, ".sources"));
   assert.deepEqual(checks, [
-    { path: resolve(ripgrepTargetRoot, "wasm32-wasip1/release/rg.wasm"), options: {} },
+    {
+      path: resolve(ripgrepTargetRoot, "wasm32-wasip1/release/rg.wasm"),
+      options: { commandCwd: "shared" },
+    },
   ]);
 });

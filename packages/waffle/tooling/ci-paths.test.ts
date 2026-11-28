@@ -109,6 +109,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
           P_PROGRAMS: "false",
           P_COREUTILS: "false",
           P_CHECKSUMS: "false",
+          P_SED: "false",
           P_FINDUTILS: "false",
           P_SEARCH: "false",
           P_DIFFUTILS: "false",
@@ -154,6 +155,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(searchOnly.need_rust_wasip1).toBe("true");
   expect(searchOnly.need_optimizer).toBe("true");
 
+  const sedOnly = runSelect({ P_SED: "true" });
+  expect(sedOnly.sed).toBe("true");
+  expect(sedOnly.need_wasi_sdk).toBe("true");
+  expect(sedOnly.need_wasi_libc).toBe("true");
+  expect(sedOnly.need_rust_wasip1).toBe("true");
+  expect(sedOnly.need_optimizer).toBe("true");
+  expect(sedOnly.need_wasmtime).toBe("false");
+
   const browserOnly = runSelect({ P_BROWSER: "true" });
   expect(browserOnly.browser).toBe("true");
   expect(browserOnly.libc).toBe("false");
@@ -175,6 +184,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "programs",
       "coreutils",
       "checksums",
+      "sed",
       "findutils",
       "xargs_or_echo",
       "diffutils",
@@ -734,6 +744,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   for (const filter of [
     "programs",
     "coreutils",
+    "sed",
     "findutils",
     "jq",
     "diffutils",
@@ -867,23 +878,50 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("checksums", "packages/coreutils/crates/date/src/main.rs")).toBe(false);
 });
 
-test("grep and ripgrep use one real-guest streaming check in PR CI", () => {
+test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
     "packages/ripgrep/src/index.ts",
     "rust-toolchain.toml",
     "tools/family-acceptance.ts",
+    "tools/program-wasi-command.ts",
     "tools/search-wasi.test.ts",
     "tools/waffle-family-metadata.ts",
   ]) {
     expect(selected("search", path), path).toBe(true);
   }
+  expect(selected("sed", "packages/sed/src/main.rs")).toBe(true);
+  expect(selected("sed", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-package.ts")).toBe(true);
+
   const step = coreSteps.find((item) => item.name === "Build and qualify grep and ripgrep");
   expect(step?.if).toBe("steps.select.outputs.search == 'true'");
   expect(String(step?.run).trim().split("\n")).toEqual([
     "bun run programs:grep",
     "bun run --cwd packages/ripgrep build",
+    "bun run --cwd packages/ripgrep test:wasi",
+    "bun run --cwd packages/ripgrep pack",
+    "bun test packages/ripgrep/tests/rg-wasi.test.ts",
     "bun test tools/search-wasi.test.ts",
+  ]);
+
+  const sedStep = coreSteps.find((item) => item.name === "Build and qualify sed");
+  expect(sedStep?.if).toBe("steps.select.outputs.sed == 'true'");
+  expect(String(sedStep?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/sed prepare:package",
+    "bun run --cwd packages/sed pack",
+    "bun run --cwd packages/sed test:wasi",
+  ]);
+
+  const findutilsPackedStep = coreSteps.find(
+    (item) => item.name === "Stage, pack and test findutils packed worker cwd",
+  );
+  expect(findutilsPackedStep?.if).toBe("steps.select.outputs.findutils == 'true'");
+  expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/findutils prepare:package",
+    "bun run --cwd packages/findutils pack",
+    "bun test packages/findutils/tests/findutils-packed-cwd.test.ts",
   ]);
 });
 

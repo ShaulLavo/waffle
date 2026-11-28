@@ -7,6 +7,7 @@ import {
   verifyWasiGuest,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import {
@@ -27,7 +28,11 @@ export type Execute = (
   args: readonly string[],
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
 ) => unknown;
-export type BuildEnvironment = (recipe: WasiBuildRecipe, target: string) => NodeJS.ProcessEnv;
+export type BuildEnvironment = (
+  recipe: WasiBuildRecipe,
+  target: string,
+  options?: WasiBuildOptions,
+) => NodeJS.ProcessEnv;
 
 export interface SedBuildOptions {
   readonly execute?: Execute;
@@ -45,7 +50,7 @@ export function buildSed(options: SedBuildOptions = {}) {
     root: workspaceRoot,
     program: "sed",
     manifest: resolve(packageRoot, "Cargo.toml"),
-    env: environment(familyRecipe, targetDirectory),
+    env: environment(familyRecipe, targetDirectory, { commandCwd: true }),
   });
   const buildArgs = [
     "build",
@@ -68,7 +73,7 @@ export function buildSed(options: SedBuildOptions = {}) {
     buildArgs,
   );
   execute(command, args, { cwd: workspaceRoot, env, stdio: "inherit" });
-  verifier(resolve(releaseDirectory, "sed.wasm"));
+  verifier(resolve(releaseDirectory, "sed.wasm"), { commandCwd: "shared" });
 }
 
 export function stageSed() {
@@ -77,7 +82,7 @@ export function stageSed() {
     resolve(packageRoot, directory, "sed.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations);
+  stageProgram(guest, destinations, { commandCwd: "shared" });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

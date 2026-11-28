@@ -556,17 +556,13 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["find"],
     buildRoute: "packages/findutils/scripts/build-find.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/findutils/src/bin/find.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "find.rs still reads PWD and calls set_current_dir",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/findutils/src/bin/find.rs",
+      "packages/findutils/scripts/build-findutils.ts",
     ],
-    cutoverNote:
-      "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
+    note: "Final-linked find command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from find.rs.",
   },
   {
     id: "findutils-xargs-rust",
@@ -574,17 +570,16 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["xargs"],
     buildRoute: "packages/findutils/scripts/build-xargs.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/findutils/vendor/uutils-xargs/src/lib.rs",
-        pattern: /wasm_import_module = "runtime_proc"/,
-        description: "xargs still declares a per-program runtime_proc.cwd import",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/findutils/src/bin/xargs.rs",
+      "packages/findutils/vendor/uutils-xargs/src/lib.rs",
+      "packages/findutils/vendor/uutils-xargs/wasi.patch",
+      "packages/findutils/scripts/build-findutils.ts",
+      "packages/findutils/tests/fixtures/xargs-child.c",
     ],
-    cutoverNote:
-      "Cut over build-xargs.ts to waffle-command-cwd.o and remove per-program runtime_proc.cwd bootstrap from uutils-xargs.",
+    note: "Final-linked xargs command using shared waffle-command-cwd.o startup; per-program runtime_proc.cwd bootstrap removed from uutils-xargs, xargs.rs, and xargs-child.c.",
   },
   {
     id: "sed-uutils-rust",
@@ -592,16 +587,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["sed"],
     buildRoute: "packages/sed/scripts/build-sed.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/sed/scripts/build-sed.ts",
-        pattern: /wasiBuildEnvironment/,
-        description: "sed currently builds without commandCwd opt-in",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/sed/src/main.rs",
+      "packages/sed/third-party/uutils-sed/wasi.patch",
+      "packages/sed/scripts/build-sed.ts",
     ],
-    cutoverNote: "Cut over build-sed.ts to waffle-command-cwd.o.",
+    note: "Final-linked sed command using shared waffle-command-cwd.o startup.",
   },
   {
     id: "ripgrep-rust",
@@ -609,17 +602,13 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["rg"],
     buildRoute: "packages/ripgrep/scripts/build-rg.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/ripgrep/patches/ripgrep-wasi.patch",
-        pattern: /std::env::var_os\("PWD"\)/,
-        description: "ripgrep patch still reads PWD and calls set_current_dir",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/ripgrep/patches/ripgrep-wasi.patch",
+      "packages/ripgrep/scripts/build-rg.ts",
     ],
-    cutoverNote:
-      "Cut over build-rg.ts to waffle-command-cwd.o, remove PWD chdir from ripgrep-wasi.patch, and move test-rg-wasi.ts onto tools/program-wasi-command.ts.",
+    note: "Final-linked ripgrep command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from ripgrep-wasi.patch.",
   },
   {
     id: "tar-uutils-rust",
@@ -756,8 +745,8 @@ const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
     label: "per-program C runtime_proc.cwd import",
   },
   {
-    pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
-    label: "per-program Rust runtime_proc import",
+    pattern: /wasm_import_module\s*=\s*"runtime_proc"[\s\S]*?extern\s*"C"\s*\{[^}]*\bfn\s+cwd\b/,
+    label: "per-program Rust runtime_proc.cwd import",
   },
   {
     pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
@@ -765,6 +754,10 @@ const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
   },
   {
     pattern: /set_current_dir\s*\([^)]*PWD/,
+    label: "per-program Rust PWD set_current_dir adapter",
+  },
+  {
+    pattern: /std::env::var(?:_os)?\s*\(\s*"PWD"\s*\)[\s\S]*?set_current_dir/,
     label: "per-program Rust PWD set_current_dir adapter",
   },
 ];
