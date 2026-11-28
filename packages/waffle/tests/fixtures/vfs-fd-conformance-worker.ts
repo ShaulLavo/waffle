@@ -827,6 +827,20 @@ function runPoisonedDiagnostic(
   }
 }
 
+function runConformance(fs: FilesystemClient, data: WorkerRequest) {
+  if (data.scenario === "wasi-fd") return runWasiFdConformance(fs);
+  if (data.scenario === "proc-redirection") return runProcRedirectionConformance(fs, data.seedText);
+  if (data.scenario === "live-descriptor")
+    return runLiveDescriptorTransitions(fs, data.gate!, Boolean(data.checkFailoverWrite));
+  return runSharedOffsetWrite(
+    fs,
+    data.sharedHandle!,
+    data.sharedOffset!,
+    data.barrier!,
+    data.byteValue!,
+  );
+}
+
 self.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
   if (data.scenario === "diagnostic") {
     void runBootstrapDiagnostic(data.connection, data.sharedHandle, data.sharedOffset).then(
@@ -844,20 +858,7 @@ self.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
   }
   const fs = new FilesystemClient(data.connection);
   try {
-    const result =
-      data.scenario === "wasi-fd"
-        ? runWasiFdConformance(fs)
-        : data.scenario === "proc-redirection"
-          ? runProcRedirectionConformance(fs, data.seedText)
-          : data.scenario === "live-descriptor"
-            ? runLiveDescriptorTransitions(fs, data.gate!, Boolean(data.checkFailoverWrite))
-            : runSharedOffsetWrite(
-                fs,
-                data.sharedHandle!,
-                data.sharedOffset!,
-                data.barrier!,
-                data.byteValue!,
-              );
+    const result = runConformance(fs, data);
     self.postMessage({ value: result });
   } catch (error) {
     self.postMessage({

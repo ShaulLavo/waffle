@@ -200,10 +200,8 @@ test.each(["watchRead", "watchDrain", "watchOpen"] as const)(
           ? await f.guest.asyncCall("watchOpen", [f.root, false])
           : undefined;
       await f.page.asyncCall("writeFile", ["/a", false], new Uint8Array([1]));
-      const completion = f.guest.submit(
-        operation,
-        operation === "watchRead" ? [id] : operation === "watchDrain" ? [] : [f.root, false],
-      );
+      const args = { watchRead: [id], watchDrain: [], watchOpen: [f.root, false] };
+      const completion = f.guest.submit(operation, args[operation]);
       interception = interceptReply(f.service, completion);
       try {
         await expect(completion.value()).rejects.toMatchObject({ errno: 11 });
