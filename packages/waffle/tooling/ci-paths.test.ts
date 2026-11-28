@@ -700,7 +700,9 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     (step) => step.uses === "./.github/actions/program-optimizer",
   );
   const sdk = coreSteps.findIndex((step) => step.id === "sdk");
-  const fetchCargo = coreSteps.findIndex((step) => step.run === "cargo fetch --locked");
+  const fetchCargo = coreSteps.findIndex((step) =>
+    step.run?.split(/\r?\n/).includes("cargo fetch --locked"),
+  );
   expect(optimizer).toBeGreaterThanOrEqual(0);
   expect(sdk).toBeGreaterThanOrEqual(0);
   expect(fetchCargo).toBeGreaterThan(optimizer);
