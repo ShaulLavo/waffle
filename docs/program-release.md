@@ -68,15 +68,19 @@ The command:
 7. Builds a deterministic, content-addressed corresponding-source tarball
    (`<slug>-source-<sha256>.tar.gz`) for every package (`tools/program-source-archive.ts`) from
    tracked sources at the exact commit, root Cargo workspace members and `[patch]` targets whenever
-   a family belongs to the root workspace, local patches, shared build and locale tools
-   (`tools/program-locales/**`, `tools/program-*.ts`, `build-wasi-libc.sh`), toolchain identities,
-   locked dependency files, `cargo vendor`-normalized external Cargo crate tarballs, bundled and
-   transitive npm dependency tarballs, pinned external upstream source archives or file sets
-   declared by `sources.lock.json` or `build-recipe.json`, linked license texts, and bound produced
-   artifact hashes. Readback verification checks every file digest, opens every nested dependency
-   `.tar.gz` to bind its package identity and checksums, enforces workspace-member and pinned
-   upstream payload completeness (refusing manifest-only archives even with recomputed hashes), and
-   checks tracked git-tree contents when a repo root is available before writing the manifest.
+   a family belongs to the root workspace, prepared producer lockfiles (such as
+   `prepared/packages/ripgrep/.sources/ripgrep/Cargo.lock`) and sealed prepared local source
+   directories (such as `prepared/packages/coreutils/.sources/checksums.tar.gz`), local patches,
+   shared build and locale tools (`tools/program-locales/**`, `tools/program-*.ts`,
+   `build-wasi-libc.sh`), toolchain identities, locked dependency files, `cargo vendor`-normalized
+   external Cargo crate tarballs, bundled and transitive npm dependency tarballs, pinned external
+   upstream source archives or file sets declared by `sources.lock.json`, `build-recipe.json`, or
+   `provenance/*.source.json`, linked license texts, and bound produced artifact hashes. Readback
+   verification checks every file digest, opens every nested dependency and prepared `.tar.gz` to
+   bind its package identity, seal, and checksums, binds prepared `Cargo.lock` files against pinned
+   upstream archives, enforces workspace-member and pinned upstream payload completeness (refusing
+   manifest-only archives even with recomputed hashes), and checks tracked git-tree contents when a
+   repo root is available before writing the manifest.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

@@ -86,8 +86,6 @@ function sealed(): OwnedLocaleSource {
 
 /** Exports, patches and seals the dependency tree; locale selection binds its receipt hash. */
 export function prepareChecksumSource(): OwnedLocaleSource {
-  const source = upstreamSource();
-  assert.equal(git(source, ["rev-parse", "HEAD"]).trim(), checksumRevision);
   const expectedInputs = inputs();
   if (existsSync(checksumSource)) {
     const receipt: unknown = JSON.parse(
@@ -104,6 +102,8 @@ export function prepareChecksumSource(): OwnedLocaleSource {
     );
     return sealed();
   }
+  const source = upstreamSource();
+  assert.equal(git(source, ["rev-parse", "HEAD"]).trim(), checksumRevision);
   mkdirSync(dirname(checksumSource), { recursive: true });
   const temporary = mkdtempSync(resolve(dirname(checksumSource), ".checksums-"));
   try {

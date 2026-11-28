@@ -8,20 +8,27 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, dirname, posix, relative, resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { releaseDownload } from "./ci-release-download.ts";
 import { transformationSourceIdentity } from "./program-derivation.ts";
 import {
+  cargoManifestBinNamesFromFiles,
+  cargoManifestLocalSourceRefs,
+  cargoManifestLocalSourceRefsFromText,
+  detectPreparedCargoWorkspacesFromTexts,
   extractNpmSpdx,
   resolveFamilyCargoGraphs,
   resolveFamilyNpmPackages,
+  type LocalSourceReference,
   type PackageSpdxClosure,
+  type ResolvedCargoManifest,
   type SpdxComponentRecord,
 } from "./program-license-closure.ts";
 import {
@@ -149,6 +156,8 @@ export interface CorrespondingSourceManifest {
   };
   readonly patches: FileDigestRecord[];
   readonly buildInputs: FileDigestRecord[];
+  readonly preparedFiles?: FileDigestRecord[];
+  readonly preparedArchives?: FileDigestRecord[];
   readonly licenseFiles: FileDigestRecord[];
   readonly dependencyArchives: DependencyArchiveRecord[];
   readonly cargoVendorConfig: FileDigestRecord | null;
@@ -197,6 +206,7 @@ interface TarEntry {
   readonly path: string;
   readonly bytes: Uint8Array;
   readonly mode: number;
+  readonly linkname?: string;
 }
 
 interface VendoredManifestResult {
@@ -274,7 +284,13 @@ function writeOctal(buffer: Buffer, offset: number, length: number, value: numbe
   buffer.write(`${digits}\0`, offset, length, "ascii");
 }
 
-function tarHeader(name: string, size: number, mode: number, typeflag: string): Buffer {
+function tarHeader(
+  name: string,
+  size: number,
+  mode: number,
+  typeflag: string,
+  linkname = "",
+): Buffer {
   const header = Buffer.alloc(512);
   const nameBytes = Buffer.from(name, "utf8");
   assert.ok(nameBytes.length <= 100, `Tar header name exceeds 100 bytes: ${name}`);
@@ -286,6 +302,11 @@ function tarHeader(name: string, size: number, mode: number, typeflag: string): 
   writeOctal(header, 136, 12, 0);
   header.fill(0x20, 148, 156);
   header.write(typeflag, 156, 1, "ascii");
+  if (linkname.length > 0) {
+    const linkBytes = Buffer.from(linkname, "utf8");
+    assert.ok(linkBytes.length <= 100, `Tar header linkname exceeds 100 bytes: ${linkname}`);
+    linkBytes.copy(header, 157);
+  }
   header.write("ustar\0", 257, 6, "ascii");
   header.write("00", 263, 2, "ascii");
   let checksum = 0;
@@ -316,14 +337,30 @@ function encodeTarEntry(entry: TarEntry): Buffer[] {
     `Unsafe tar entry path: ${entry.path}`,
   );
   const chunks: Buffer[] = [];
+  const paxChunks: Buffer[] = [];
   const pathBytes = Buffer.from(entry.path, "utf8");
   let shortName = entry.path;
   if (pathBytes.length > 100) {
-    const paxData = paxRecord("path", entry.path);
+    paxChunks.push(paxRecord("path", entry.path));
+    shortName = `longpath/${sha256(pathBytes).slice(0, 32)}`;
+  }
+  let shortLink = entry.linkname ?? "";
+  if (shortLink.length > 0) {
+    assert.ok(!shortLink.startsWith("/"), `Unsafe absolute tar symlink target: ${shortLink}`);
+    if (Buffer.byteLength(shortLink, "utf8") > 100) {
+      paxChunks.push(paxRecord("linkpath", shortLink));
+      shortLink = `longlink/${sha256(shortLink).slice(0, 32)}`;
+    }
+  }
+  if (paxChunks.length > 0) {
+    const paxData = Buffer.concat(paxChunks);
     const paxName = `PaxHeader/${sha256(pathBytes).slice(0, 24)}`;
     chunks.push(tarHeader(paxName, paxData.length, 0o644, "x"));
     chunks.push(padTarBlock(paxData));
-    shortName = `longpath/${sha256(pathBytes).slice(0, 32)}`;
+  }
+  if (entry.linkname !== undefined) {
+    chunks.push(tarHeader(shortName, 0, entry.mode, "2", shortLink));
+    return chunks;
   }
   chunks.push(tarHeader(shortName, entry.bytes.byteLength, entry.mode, "0"));
   if (entry.bytes.byteLength > 0) chunks.push(padTarBlock(entry.bytes));
@@ -367,9 +404,16 @@ function verifyTarHeaderChecksum(header: Buffer, label: string): void {
   assert.equal(actual, expected, `${label}: tar header checksum mismatch`);
 }
 
-function parsePaxPath(payload: Buffer): string | undefined {
+interface PaxFields {
+  readonly path?: string;
+  readonly linkpath?: string;
+}
+
+function parsePaxHeaders(payload: Buffer): PaxFields {
   const text = payload.toString("utf8");
   let index = 0;
+  let path: string | undefined;
+  let linkpath: string | undefined;
   while (index < text.length) {
     const space = text.indexOf(" ", index);
     if (space < 0) break;
@@ -377,9 +421,10 @@ function parsePaxPath(payload: Buffer): string | undefined {
     assert.ok(Number.isFinite(length) && length > 0, "Invalid PAX header record length");
     const recordText = text.slice(space + 1, index + length - 1);
     index += length;
-    if (recordText.startsWith("path=")) return recordText.slice(5);
+    if (recordText.startsWith("path=")) path = recordText.slice(5);
+    if (recordText.startsWith("linkpath=")) linkpath = recordText.slice(9);
   }
-  return undefined;
+  return { path, linkpath };
 }
 
 function assertSafeArchiveEntryPath(entryPath: string, label: string): void {
@@ -394,12 +439,36 @@ function assertSafeArchiveEntryPath(entryPath: string, label: string): void {
   );
 }
 
-/** Strictly parses a POSIX ustar/PAX .tar.gz archive into a regular-file map in memory. */
-export function readDeterministicTarGz(bytes: Uint8Array, label = "archive"): Map<string, Buffer> {
+function assertInternalRelativeSymlink(entryPath: string, linkname: string, label: string): void {
+  assert.ok(
+    linkname.length > 0 && !linkname.startsWith("/"),
+    `${label}: unsafe symlink target '${linkname}' for ${entryPath}`,
+  );
+  const slash = entryPath.indexOf("/");
+  assert.ok(slash > 0, `${label}: symlink outside root prefix: ${entryPath}`);
+  const rootPrefix = entryPath.slice(0, slash);
+  const resolvedTarget = posix.normalize(posix.join(posix.dirname(entryPath), linkname));
+  assert.ok(
+    resolvedTarget === rootPrefix || resolvedTarget.startsWith(`${rootPrefix}/`),
+    `${label}: symlink '${linkname}' at ${entryPath} escapes ${rootPrefix}`,
+  );
+}
+
+interface ParsedTarArchive {
+  readonly files: Map<string, Buffer>;
+  readonly symlinks: Map<string, string>;
+}
+
+function readDeterministicTarGzEntries(
+  bytes: Uint8Array,
+  label = "archive",
+  allowInternalSymlinks = false,
+): ParsedTarArchive {
   const tar = gunzipSync(bytes);
-  const entries = new Map<string, Buffer>();
+  const files = new Map<string, Buffer>();
+  const symlinks = new Map<string, string>();
   let offset = 0;
-  let pendingPaxPath: string | undefined;
+  let pendingPax: PaxFields = {};
 
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512);
@@ -416,26 +485,82 @@ export function readDeterministicTarGz(bytes: Uint8Array, label = "archive"): Ma
     offset = payloadStart + Math.ceil(size / 512) * 512;
 
     if (typeflag === "x") {
-      pendingPaxPath = parsePaxPath(payload);
+      pendingPax = parsePaxHeaders(payload);
       continue;
     }
     if (typeflag === "5") {
-      pendingPaxPath = undefined;
+      pendingPax = {};
+      continue;
+    }
+    const rawName = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 500);
+    const fullPath = pendingPax.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    const linkTarget = pendingPax.linkpath ?? readTarString(header, 157, 257);
+    pendingPax = {};
+    assertSafeArchiveEntryPath(fullPath, label);
+    assert.ok(
+      !files.has(fullPath) && !symlinks.has(fullPath),
+      `${label}: duplicate tar entry ${fullPath}`,
+    );
+    if (typeflag === "2" && allowInternalSymlinks) {
+      assert.equal(size, 0, `${label}: symlink entry has non-zero size ${fullPath}`);
+      assertInternalRelativeSymlink(fullPath, linkTarget, label);
+      symlinks.set(fullPath, linkTarget);
       continue;
     }
     assert.ok(
       typeflag === "0" || typeflag === "\0",
       `${label}: unsupported non-regular tar entry type '${typeflag}'`,
     );
+    files.set(fullPath, payload);
+  }
+  return { files, symlinks };
+}
+
+/** Strictly parses a POSIX ustar/PAX .tar.gz archive into a regular-file map in memory. */
+export function readDeterministicTarGz(bytes: Uint8Array, label = "archive"): Map<string, Buffer> {
+  return readDeterministicTarGzEntries(bytes, label, false).files;
+}
+
+/** Reads a single top-level file `<topDir>/<fileName>` from a pinned upstream `.tar.gz` archive. */
+function readUpstreamTarGzRootFile(
+  bytes: Uint8Array,
+  fileName: string,
+  label: string,
+): Buffer | undefined {
+  const tar = gunzipSync(bytes);
+  let offset = 0;
+  let pendingPath: string | undefined;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    verifyTarHeaderChecksum(header, label);
+    const sizeText = readTarString(header, 124, 136).trim();
+    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
+    const typeflag = String.fromCharCode(header[156] ?? 0);
+    const payloadStart = offset + 512;
+    const payloadEnd = payloadStart + size;
+    assert.ok(payloadEnd <= tar.length, `${label}: truncated upstream tar entry`);
+    const payload = tar.subarray(payloadStart, payloadEnd);
+    offset = payloadStart + Math.ceil(size / 512) * 512;
+    if (typeflag === "x") {
+      pendingPath = parsePaxHeaders(Buffer.from(payload)).path;
+      continue;
+    }
+    if (typeflag === "L") {
+      pendingPath = readTarString(Buffer.from(payload), 0, payload.length);
+      continue;
+    }
     const rawName = readTarString(header, 0, 100);
     const prefix = readTarString(header, 345, 500);
-    const fullPath = pendingPaxPath ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    pendingPaxPath = undefined;
-    assertSafeArchiveEntryPath(fullPath, label);
-    assert.ok(!entries.has(fullPath), `${label}: duplicate tar entry ${fullPath}`);
-    entries.set(fullPath, payload);
+    const fullPath = pendingPath ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    pendingPath = undefined;
+    if (typeflag !== "0" && typeflag !== "\0") continue;
+    const clean = fullPath.replace(/^\.\//, "");
+    const parts = clean.split("/");
+    if (parts.length === 2 && parts[1] === fileName) return Buffer.from(payload);
   }
-  return entries;
+  return undefined;
 }
 
 function listTrackedFiles(
@@ -906,6 +1031,7 @@ function collectDirectoryTarEntries(
   prefixInTar: string,
   skipNames: ReadonlySet<string>,
   rel = "",
+  includeInternalSymlinks = false,
 ): TarEntry[] {
   const dir = rel ? resolve(root, rel) : root;
   const items = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
@@ -917,7 +1043,26 @@ function collectDirectoryTarEntries(
     const childRel = rel ? `${rel}/${item.name}` : item.name;
     const full = resolve(root, childRel);
     if (item.isDirectory()) {
-      entries.push(...collectDirectoryTarEntries(root, prefixInTar, skipNames, childRel));
+      entries.push(
+        ...collectDirectoryTarEntries(
+          root,
+          prefixInTar,
+          skipNames,
+          childRel,
+          includeInternalSymlinks,
+        ),
+      );
+      continue;
+    }
+    if (item.isSymbolicLink() && includeInternalSymlinks) {
+      const linkname = readlinkSync(full);
+      assertInternalRelativeSymlink(`${prefixInTar}/${childRel}`, linkname, prefixInTar);
+      entries.push({
+        path: `${prefixInTar}/${childRel}`,
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        linkname,
+      });
       continue;
     }
     if (!item.isFile()) continue;
@@ -933,12 +1078,19 @@ function packDirectoryDeterministic(
   prefixInTar: string,
   skipNames: ReadonlySet<string>,
   cacheKey?: string,
+  includeInternalSymlinks = false,
 ): Buffer {
   if (cacheKey) {
     const cached = dependencyTarCache.get(cacheKey);
     if (cached) return cached;
   }
-  const entries = collectDirectoryTarEntries(directory, prefixInTar, skipNames);
+  const entries = collectDirectoryTarEntries(
+    directory,
+    prefixInTar,
+    skipNames,
+    "",
+    includeInternalSymlinks,
+  );
   const packed = createDeterministicTarGz(entries);
   if (cacheKey) dependencyTarCache.set(cacheKey, packed);
   return packed;
@@ -1074,6 +1226,7 @@ function vendorCargoManifest(
 }
 
 function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions): {
+  readonly manifests: ResolvedCargoManifest[];
   readonly records: DependencyArchiveRecord[];
   readonly entries: TarEntry[];
   readonly vendorConfig: { readonly record: FileDigestRecord; readonly entry: TarEntry } | null;
@@ -1083,8 +1236,10 @@ function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions
     options.repoRoot,
     sourceRoot,
     options.cargoMetadataCache,
+    options.artifacts,
   );
-  if (manifests.length === 0) return { records: [], entries: [], vendorConfig: null };
+  if (manifests.length === 0)
+    return { manifests: [], records: [], entries: [], vendorConfig: null };
 
   const recordsByPath = new Map<string, DependencyArchiveRecord>();
   const entriesByPath = new Map<string, TarEntry>();
@@ -1106,6 +1261,7 @@ function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions
   const configBytes = Buffer.from(formatCargoVendorConfig(gitStanzas), "utf8");
   const configPath = "deps/cargo/config.toml";
   return {
+    manifests,
     records,
     entries,
     vendorConfig: {
@@ -1113,6 +1269,80 @@ function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions
       entry: { path: configPath, bytes: configBytes, mode: 0o644 },
     },
   };
+}
+
+function packPreparedSourceDirs(
+  options: BuildCorrespondingSourceOptions,
+  localRefs: readonly LocalSourceReference[],
+  seenDirs: Set<string>,
+  preparedArchives: FileDigestRecord[],
+  entries: TarEntry[],
+): void {
+  for (const ref of localRefs) {
+    if (seenDirs.has(ref.sourceDir)) continue;
+    seenDirs.add(ref.sourceDir);
+    const fullDir = resolve(options.repoRoot, ref.sourceDir);
+    assert.ok(
+      existsSync(fullDir) && lstatSync(fullDir).isDirectory(),
+      `${options.packageName}: missing prepared source directory ${ref.sourceDir}`,
+    );
+    const dirName = basename(ref.sourceDir);
+    const bytes = packDirectoryDeterministic(
+      fullDir,
+      dirName,
+      new Set([".git", "target"]),
+      undefined,
+      true,
+    );
+    const archivePath = `prepared/${ref.sourceDir}.tar.gz`;
+    preparedArchives.push({ path: archivePath, bytes: bytes.length, sha256: sha256(bytes) });
+    entries.push({ path: archivePath, bytes, mode: 0o644 });
+  }
+}
+
+function collectPreparedProducerSources(
+  options: BuildCorrespondingSourceOptions,
+  manifests: readonly ResolvedCargoManifest[],
+  allTracked: ReadonlyMap<string, number>,
+): {
+  readonly preparedFiles: FileDigestRecord[];
+  readonly preparedArchives: FileDigestRecord[];
+  readonly preparedCargoLocks: FileDigestRecord[];
+  readonly entries: TarEntry[];
+} {
+  const preparedFiles: FileDigestRecord[] = [];
+  const preparedArchives: FileDigestRecord[] = [];
+  const preparedCargoLocks: FileDigestRecord[] = [];
+  const entries: TarEntry[] = [];
+  const seenFiles = new Set<string>();
+  const seenDirs = new Set<string>();
+
+  for (const manifest of manifests) {
+    const relLock = relative(options.repoRoot, manifest.lockPath).split(sep).join("/");
+    if (!allTracked.has(relLock) && !seenFiles.has(relLock)) {
+      seenFiles.add(relLock);
+      const bytes = readFileSync(manifest.lockPath);
+      const archivePath = `prepared/${relLock}`;
+      const record: FileDigestRecord = {
+        path: archivePath,
+        bytes: bytes.length,
+        sha256: sha256(bytes),
+      };
+      preparedFiles.push(record);
+      preparedCargoLocks.push(record);
+      entries.push({ path: archivePath, bytes, mode: 0o644 });
+    }
+    const localRefs = cargoManifestLocalSourceRefs(
+      manifest.manifestPath,
+      options.repoRoot,
+      options.sourceDirectory,
+    );
+    packPreparedSourceDirs(options, localRefs, seenDirs, preparedArchives, entries);
+  }
+  preparedFiles.sort((a, b) => lexCompare(a.path, b.path));
+  preparedArchives.sort((a, b) => lexCompare(a.path, b.path));
+  preparedCargoLocks.sort((a, b) => lexCompare(a.path, b.path));
+  return { preparedFiles, preparedArchives, preparedCargoLocks, entries };
 }
 
 function npmArchiveSlug(name: string, version: string): string {
@@ -1305,12 +1535,16 @@ export function buildCorrespondingSourceArchive(
   }
 
   const cargoDeps = collectCargoDependencyArchives(options);
+  const prepared = collectPreparedProducerSources(options, cargoDeps.manifests, allTracked);
   const npmDeps = collectNpmDependencyArchives(options);
   const dependencyArchives = cargoDeps.records
     .concat(npmDeps.records)
     .sort((a, b) => lexCompare(a.path, b.path));
-  tarEntries.push(...cargoDeps.entries, ...npmDeps.entries);
+  tarEntries.push(...cargoDeps.entries, ...prepared.entries, ...npmDeps.entries);
   if (cargoDeps.vendorConfig) tarEntries.push(cargoDeps.vendorConfig.entry);
+  const allCargoLocks = cargoLocks
+    .concat(prepared.preparedCargoLocks)
+    .sort((a, b) => lexCompare(a.path, b.path));
 
   const upstreamSources = collectUpstreamReferences(fileBytes, options.sourceDirectory);
   const upstream = resolveUpstreamPayloadsForBuild(options, upstreamSources, hasPkgCargo);
@@ -1327,7 +1561,7 @@ export function buildCorrespondingSourceArchive(
     toolchain: collectToolchainIdentity(fileBytes),
     upstreamSources,
     lockedDependencies: {
-      cargoLocks,
+      cargoLocks: allCargoLocks,
       bunLock,
       cargoCrates: options.spdx.components
         .filter((item) => item.role === "cargo-dependency")
@@ -1349,6 +1583,10 @@ export function buildCorrespondingSourceArchive(
     },
     patches,
     buildInputs,
+    ...(prepared.preparedFiles.length > 0 ? { preparedFiles: prepared.preparedFiles } : {}),
+    ...(prepared.preparedArchives.length > 0
+      ? { preparedArchives: prepared.preparedArchives }
+      : {}),
     licenseFiles,
     dependencyArchives,
     cargoVendorConfig: cargoDeps.vendorConfig?.record ?? null,
@@ -1479,6 +1717,254 @@ function assertUpstreamCompleteness(
       `${packageName}: corresponding source missing pinned upstream payload ${req.name} (${req.sha256})`,
     );
   }
+}
+
+function patchesTouchCargoLock(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+): boolean {
+  for (const patch of manifest.patches) {
+    const text = entries.get(`repo/${patch.path}`)?.toString("utf8") ?? "";
+    if (/^(?:\+\+\+|---)\s+[^\n]*Cargo\.lock$/m.test(text)) return true;
+  }
+  return false;
+}
+
+function verifyPreparedLockAgainstUpstream(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  lockBytes: Buffer,
+  lockPath: string,
+  packageName: string,
+): void {
+  if (patchesTouchCargoLock(entries, manifest)) return;
+  for (const payload of manifest.upstreamPayloads) {
+    if (!payload.path.endsWith(".tar.gz") && !payload.path.endsWith(".tgz")) continue;
+    const archiveBytes = entries.get(payload.path);
+    if (!archiveBytes) continue;
+    const upstreamLock = readUpstreamTarGzRootFile(
+      archiveBytes,
+      "Cargo.lock",
+      `${packageName} ${payload.path}`,
+    );
+    if (!upstreamLock) continue;
+    assert.ok(
+      lockBytes.equals(upstreamLock),
+      `${packageName}: prepared lockfile ${lockPath} differs from pinned upstream archive ${payload.path}`,
+    );
+    return;
+  }
+}
+
+function verifySealedChecksumInputs(
+  entries: ReadonlyMap<string, Buffer>,
+  receiptInputs: readonly unknown[],
+  sourceDirectory: string,
+  packageName: string,
+): void {
+  const checksumInputs = [
+    `${sourceDirectory}/scripts/prepare-checksum-source.ts`,
+    "tools/program-locales/prepare.ts",
+    `${sourceDirectory}/crates/checksums/patches/selected-io-and-escaped-records.patch`,
+    `${sourceDirectory}/crates/checksums/src/stdio.rs`,
+    `${sourceDirectory}/crates/checksums/src/record_tests.rs`,
+  ];
+  const allPresent = checksumInputs.every((path) => entries.has(`repo/${path}`));
+  if (!allPresent) return;
+  const expected = checksumInputs.map((path) => sha256(entries.get(`repo/${path}`)!));
+  assert.deepEqual(
+    receiptInputs,
+    expected,
+    `${packageName}: sealed prepared source inputs differ from tracked repo files`,
+  );
+}
+
+function verifySealedOwnedLocaleSource(
+  entries: ReadonlyMap<string, Buffer>,
+  nested: ParsedTarArchive,
+  dirName: string,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+): void {
+  const receiptBytes = nested.files.get(`${dirName}/waffle-source.json`);
+  if (!receiptBytes) return;
+  const parsed: unknown = JSON.parse(receiptBytes.toString("utf8"));
+  assert.ok(
+    isRecord(parsed) && typeof parsed.revision === "string" && isRecord(parsed.files),
+    `${packageName}: invalid waffle-source.json in prepared ${dirName}`,
+  );
+  const pinnedRevisions = new Set(
+    manifest.upstreamSources
+      .map((ref) => ref.revision)
+      .filter((rev): rev is string => typeof rev === "string"),
+  );
+  if (pinnedRevisions.size > 0) {
+    assert.ok(
+      pinnedRevisions.has(parsed.revision),
+      `${packageName}: prepared ${dirName} revision ${parsed.revision} is not pinned in upstreamSources`,
+    );
+  }
+  if (Array.isArray(parsed.inputs)) {
+    verifySealedChecksumInputs(entries, parsed.inputs, manifest.sourceDirectory, packageName);
+  }
+  const actual: Record<string, string> = {};
+  const prefix = `${dirName}/`;
+  for (const [path, fileBytes] of nested.files) {
+    const rel = path.slice(prefix.length);
+    if (rel === "waffle-source.json") continue;
+    actual[rel] = sha256(fileBytes);
+  }
+  for (const [path, linkname] of nested.symlinks) {
+    const rel = path.slice(prefix.length);
+    actual[rel] = sha256(`symlink\0${linkname}`);
+  }
+  assert.deepEqual(
+    actual,
+    parsed.files,
+    `${packageName}: prepared ${dirName} contents differ from waffle-source.json seal`,
+  );
+}
+
+function verifyPreparedSourceArchive(
+  entries: ReadonlyMap<string, Buffer>,
+  archiveBytes: Buffer,
+  ref: LocalSourceReference,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+): void {
+  const dirName = basename(ref.sourceDir);
+  const label = `${packageName} prepared/${ref.sourceDir}.tar.gz`;
+  const nested = readDeterministicTarGzEntries(archiveBytes, label, true);
+  assert.ok(nested.files.size > 0, `${label}: empty prepared source archive`);
+  const prefix = `${dirName}/`;
+  for (const path of nested.files.keys()) {
+    assert.ok(path.startsWith(prefix), `${label}: out-of-prefix file ${path}`);
+  }
+  for (const path of nested.symlinks.keys()) {
+    assert.ok(path.startsWith(prefix), `${label}: out-of-prefix symlink ${path}`);
+  }
+  for (const target of ref.targets) {
+    const exactFile = `${prefix}${target}`;
+    const crateManifest = `${prefix}${target}/Cargo.toml`;
+    const hasTarget = nested.files.has(exactFile) || nested.files.has(crateManifest);
+    assert.ok(hasTarget, `${label}: missing referenced target ${target}`);
+  }
+  verifySealedOwnedLocaleSource(entries, nested, dirName, manifest, packageName);
+}
+
+function collectPackageScriptTexts(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+): Map<string, string> {
+  const texts = new Map<string, string>();
+  const prefix = `${manifest.sourceDirectory}/`;
+  for (const input of manifest.buildInputs) {
+    if (!input.path.startsWith(prefix)) continue;
+    const isReceipt =
+      input.path === `${prefix}build-recipe.json` || input.path === `${prefix}sources.lock.json`;
+    const isScript = input.path.startsWith(`${prefix}scripts/`) && input.path.endsWith(".ts");
+    if (!isReceipt && !isScript) continue;
+    const bytes = entries.get(`repo/${input.path}`);
+    if (bytes) texts.set(input.path, bytes.toString("utf8"));
+  }
+  return texts;
+}
+
+function verifyTrackedManifestLocalSources(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+  builtWasms: ReadonlySet<string>,
+  preparedArchivePaths: ReadonlySet<string>,
+): void {
+  const prefix = `${manifest.sourceDirectory}/`;
+  const repoPaths = manifest.buildInputs.map((item) => item.path);
+  for (const input of manifest.buildInputs) {
+    if (!input.path.startsWith(prefix) || !input.path.endsWith("/Cargo.toml")) continue;
+    const text = entries.get(`repo/${input.path}`)?.toString("utf8");
+    if (!text) continue;
+    const localRefs = cargoManifestLocalSourceRefsFromText(
+      text,
+      input.path,
+      manifest.sourceDirectory,
+    );
+    if (localRefs.length === 0) continue;
+    const bins = cargoManifestBinNamesFromFiles(text, input.path, repoPaths);
+    const matchesArtifact = bins.some((bin) => builtWasms.has(`${bin}.wasm`));
+    const hasPreparedArchive = localRefs.some((ref) =>
+      preparedArchivePaths.has(`prepared/${ref.sourceDir}.tar.gz`),
+    );
+    if (!matchesArtifact && !hasPreparedArchive) continue;
+    for (const ref of localRefs) {
+      const archivePath = `prepared/${ref.sourceDir}.tar.gz`;
+      assert.ok(
+        preparedArchivePaths.has(archivePath),
+        `${packageName}: corresponding source missing prepared source archive ${archivePath}`,
+      );
+      const archiveBytes = entries.get(archivePath);
+      assert.ok(archiveBytes, `${packageName}: archive missing bytes for ${archivePath}`);
+      verifyPreparedSourceArchive(entries, archiveBytes, ref, manifest, packageName);
+    }
+  }
+}
+
+function assertPreparedProducerCompleteness(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+  expectedArtifacts: readonly FileDigestRecord[],
+): void {
+  const builtWasms = new Set(
+    expectedArtifacts
+      .filter((item) => item.path.endsWith(".wasm"))
+      .map((item) => basename(item.path)),
+  );
+  const preparedFilePaths = new Set((manifest.preparedFiles ?? []).map((item) => item.path));
+  const preparedArchivePaths = new Set((manifest.preparedArchives ?? []).map((item) => item.path));
+  const lockPaths = new Set(manifest.lockedDependencies.cargoLocks.map((item) => item.path));
+
+  if (builtWasms.size > 0) {
+    const prefix = `${manifest.sourceDirectory}/`;
+    const hasTrackedCargo = manifest.buildInputs.some(
+      (item) => item.path.startsWith(prefix) && item.path.endsWith("/Cargo.toml"),
+    );
+    const texts = collectPackageScriptTexts(entries, manifest);
+    const preparedWorkspaces = detectPreparedCargoWorkspacesFromTexts(
+      manifest.sourceDirectory,
+      texts,
+      hasTrackedCargo,
+    );
+    for (const relPrepared of preparedWorkspaces) {
+      const expectedLock = `prepared/${manifest.sourceDirectory}/${relPrepared}/Cargo.lock`;
+      assert.ok(
+        preparedFilePaths.has(expectedLock) && lockPaths.has(expectedLock),
+        `${packageName}: corresponding source missing prepared Cargo.lock ${expectedLock}`,
+      );
+      const lockBytes = entries.get(expectedLock);
+      assert.ok(lockBytes, `${packageName}: archive missing bytes for ${expectedLock}`);
+      verifyPreparedLockAgainstUpstream(entries, manifest, lockBytes, expectedLock, packageName);
+    }
+  }
+  for (const preparedFile of manifest.preparedFiles ?? []) {
+    if (!preparedFile.path.endsWith("/Cargo.lock")) continue;
+    const lockBytes = entries.get(preparedFile.path);
+    if (lockBytes) {
+      verifyPreparedLockAgainstUpstream(
+        entries,
+        manifest,
+        lockBytes,
+        preparedFile.path,
+        packageName,
+      );
+    }
+  }
+  verifyTrackedManifestLocalSources(
+    entries,
+    manifest,
+    packageName,
+    builtWasms,
+    preparedArchivePaths,
+  );
 }
 
 function assertBuildInputCompleteness(
@@ -1712,8 +2198,14 @@ function assertLicenseAndDependencyCompleteness(
 
   const lockChecksums = new Map<string, string>();
   for (const lock of manifest.lockedDependencies.cargoLocks) {
-    const lockBytes = entries.get(`repo/${lock.path}`);
-    if (lockBytes) addLockFileChecksums(lockBytes.toString("utf8"), lockChecksums);
+    const lockEntryPath = lock.path.startsWith("prepared/") ? lock.path : `repo/${lock.path}`;
+    const lockBytes = assertTarEntryRecord(
+      entries,
+      lockEntryPath,
+      lock,
+      `${packageName} cargo lock`,
+    );
+    addLockFileChecksums(lockBytes.toString("utf8"), lockChecksums);
   }
   const npmComponents = new Map(
     spdx.components
@@ -1877,6 +2369,14 @@ function verifyParsedCorrespondingSource(
     assertTarEntryRecord(entries, archiveEntry, input, packageName);
     accounted.add(archiveEntry);
   }
+  for (const file of manifest.preparedFiles ?? []) {
+    assertTarEntryRecord(entries, file.path, file, `${packageName} prepared file`);
+    accounted.add(file.path);
+  }
+  for (const archive of manifest.preparedArchives ?? []) {
+    assertTarEntryRecord(entries, archive.path, archive, `${packageName} prepared archive`);
+    accounted.add(archive.path);
+  }
   for (const patch of manifest.patches) {
     assertTarEntryRecord(entries, `repo/${patch.path}`, patch, `${packageName} patch`);
   }
@@ -1919,6 +2419,7 @@ function verifyParsedCorrespondingSource(
   );
 
   assertBuildInputCompleteness(entries, manifest, packageName, sortedExpected);
+  assertPreparedProducerCompleteness(entries, manifest, packageName, sortedExpected);
   assertLicenseAndDependencyCompleteness(entries, manifest, packageName, expectedSpdx);
   if (verifyContext) {
     assertGitTreeCompleteness(entries, manifest, receipt, packageName, verifyContext);
@@ -2010,10 +2511,26 @@ function hydrateCargoVendorDir(
   }
 }
 
+function hydratePreparedSources(
+  destination: string,
+  repoRoot: string,
+  manifest: CorrespondingSourceManifest,
+): void {
+  for (const archive of manifest.preparedArchives ?? []) {
+    if (!archive.path.startsWith("prepared/")) continue;
+    const rel = archive.path.slice("prepared/".length);
+    const targetParent = resolve(repoRoot, dirname(rel));
+    mkdirSync(targetParent, { recursive: true });
+    execFileSync("tar", ["-xzf", resolve(destination, archive.path), "-C", targetParent], {
+      timeout: localCommandTimeoutMs,
+    });
+  }
+}
+
 /**
  * Extracts a verified corresponding-source archive into an isolated directory and hydrates
- * vendored Cargo sources + offline `.cargo/config.toml` so an offline rebuild runs with zero
- * network access and an empty CARGO_HOME.
+ * vendored Cargo sources + offline `.cargo/config.toml` and prepared source directories so an
+ * offline rebuild runs with zero network access and an empty CARGO_HOME.
  */
 export function prepareExtractedOfflineBuild(
   archivePath: string,
@@ -2039,6 +2556,7 @@ export function prepareExtractedOfflineBuild(
   execFileSync("tar", ["-xzf", archivePath, "-C", destination], { timeout: localCommandTimeoutMs });
   const repoRoot = resolve(destination, "repo");
   hydrateCargoVendorDir(destination, repoRoot, manifest);
+  hydratePreparedSources(destination, repoRoot, manifest);
   return { repoRoot, upstreamRoot: resolve(destination, "upstream"), manifest };
 }
 

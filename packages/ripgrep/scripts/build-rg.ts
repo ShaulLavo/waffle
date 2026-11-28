@@ -46,12 +46,18 @@ async function recipeIdentity() {
     .digest("hex");
 }
 
+async function readRipgrepArchiveBytes(): Promise<Uint8Array> {
+  const localArchive = process.env.WAFFLE_UPSTREAM_ARCHIVE ?? process.env.RIPGREP_ARCHIVE;
+  if (localArchive) return new Uint8Array(await readFile(localArchive));
+  const response = await fetch(`https://codeload.github.com/BurntSushi/ripgrep/tar.gz/${revision}`);
+  if (!response.ok) throw new Error(`ripgrep source download failed: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 export async function prepareRipgrepSource() {
   const identity = await recipeIdentity();
   if ((await readFile(receipt, "utf8").catch(() => "")) === identity) return;
-  const response = await fetch(`https://codeload.github.com/BurntSushi/ripgrep/tar.gz/${revision}`);
-  if (!response.ok) throw new Error(`ripgrep source download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = await readRipgrepArchiveBytes();
   assert.equal(createHash("sha256").update(bytes).digest("hex"), archiveSha256);
   const archive = resolve(packageRoot, ".build/ripgrep.tar.gz");
   await mkdir(resolve(packageRoot, ".build"), { recursive: true });
@@ -111,6 +117,10 @@ export async function stageRipgrep() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await buildRipgrep();
-  await stageRipgrep();
+  if (process.argv.includes("--prepare-only")) {
+    await prepareRipgrepSource();
+  } else {
+    await buildRipgrep();
+    await stageRipgrep();
+  }
 }

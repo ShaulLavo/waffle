@@ -162,8 +162,17 @@ jobs:
               node packages/coreutils/scripts/prepare-checksum-source.ts
               cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
             fi
+            if [ "$directory" = ripgrep ]; then
+              node packages/ripgrep/scripts/build-rg.ts --prepare-only
+              cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
+            fi
             WAFFLE_NAMED_PROGRAMS_DIR="$named_programs" \
               bun run --cwd "packages/$directory" --if-present prepare:package
+            for prepared_manifest in "packages/$directory"/.sources/*/Cargo.toml; do
+              if [ -f "$prepared_manifest" ]; then
+                cargo fetch --locked --manifest-path "$prepared_manifest"
+              fi
+            done
           done
       - name: Stage, pack and verify the release closure
         id: closure

@@ -109,9 +109,16 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   const fetchChecksums = script.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  const prepareRipgrep = script.indexOf("node packages/ripgrep/scripts/build-rg.ts --prepare-only");
+  const fetchRipgrep = script.indexOf(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
+  expect(prepareRipgrep).toBeGreaterThanOrEqual(0);
+  expect(fetchRipgrep).toBeGreaterThan(prepareRipgrep);
   expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchChecksums);
+  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchRipgrep);
 
   const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
   const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
@@ -121,6 +128,12 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(String(ciFetch?.run)).toContain("cargo fetch --locked");
   expect(String(ciFetch?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
+  );
+  expect(String(ciFetch?.run)).toContain(
+    "node packages/coreutils/scripts/prepare-checksum-source.ts",
+  );
+  expect(String(ciFetch?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
 });
 

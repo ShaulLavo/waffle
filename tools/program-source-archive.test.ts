@@ -805,4 +805,410 @@ describe("content-addressed corresponding source archive", () => {
       ).toBeGreaterThan(10_000);
     }
   }, 300_000);
+
+  test("real prepared coreutils checksums pack sealed .sources/checksums, fail closed when absent or tampered, and rebuild offline", async () => {
+    const cloneRoot = resolve(scratch, "coreutils-checksums-repo");
+    execFileSync("git", ["clone", "--shared", "--quiet", repository, cloneRoot]);
+    const coreutilsDir = resolve(cloneRoot, "packages/coreutils");
+    const packed = resolve(scratch, "coreutils-checksums-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    for (const rel of [
+      "LICENSE",
+      "clear/LICENSE.ncurses",
+      "crates/du/LICENSE",
+      "crates/echo/LICENSE",
+      "provenance/LICENSE.uutils",
+    ]) {
+      mkdirSync(resolve(packed, rel, ".."), { recursive: true });
+      cpSync(resolve(coreutilsDir, rel), resolve(packed, rel));
+    }
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/sha256sum.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/sum.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# coreutils notices\nMIT\n");
+    const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
+    const artifacts = [
+      { path: "dist/sha256sum.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      { path: "dist/sum.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const pkgManifest = JSON.parse(readFileSync(resolve(coreutilsDir, "package.json"), "utf8"));
+
+    // Fail closed when checksum artifacts are built without preparing .sources/checksums.
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: cloneRoot,
+        packageName: "@waffle-os/coreutils",
+        packageDirectory: "coreutils",
+        sourceRoot: coreutilsDir,
+        packedRoot: packed,
+        manifest: pkgManifest,
+        artifacts,
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/missing prepared local target/);
+
+    execFileSync("node", [resolve(coreutilsDir, "scripts/prepare-checksum-source.ts")], {
+      cwd: cloneRoot,
+      stdio: "pipe",
+    });
+    const commit = git(cloneRoot, ["rev-parse", "HEAD"]);
+    const tree = git(cloneRoot, ["rev-parse", "HEAD:packages/coreutils"]);
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: cloneRoot,
+      packageName: "@waffle-os/coreutils",
+      packageDirectory: "coreutils",
+      sourceRoot: coreutilsDir,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(spdx.components.some((c) => c.name === "uu_sha256sum")).toBe(true);
+    expect(spdx.components.some((c) => c.name === "uu_checksum_common")).toBe(true);
+    expect(spdx.category).toBe("permissive");
+
+    const upstreamPayloads = await ensurePinnedUpstreamPayloads(
+      cloneRoot,
+      commit,
+      "packages/coreutils",
+    );
+    const outDir = resolve(scratch, "coreutils-checksums-out");
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: cloneRoot,
+      packageName: "@waffle-os/coreutils",
+      sourceDirectory: "packages/coreutils",
+      sourceCommit: commit,
+      sourceTree: tree,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      spdx,
+      artifacts,
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads,
+    });
+
+    const archivePath = resolve(outDir, receipt.filename);
+    const extracted = resolve(scratch, "coreutils-checksums-extracted");
+    const { repoRoot, manifest } = prepareExtractedOfflineBuild(
+      archivePath,
+      "@waffle-os/coreutils",
+      receipt,
+      artifacts,
+      extracted,
+      { repoRoot: cloneRoot, sourceDirectory: "packages/coreutils" },
+    );
+    expect(
+      manifest.preparedArchives?.some(
+        (item) => item.path === "prepared/packages/coreutils/.sources/checksums.tar.gz",
+      ),
+    ).toBe(true);
+    expect(
+      existsSync(resolve(repoRoot, "packages/coreutils/.sources/checksums/waffle-source.json")),
+    ).toBe(true);
+
+    // Negative gate: omitting prepared/packages/coreutils/.sources/checksums.tar.gz fails closed.
+    const entries = readDeterministicTarGz(readFileSync(archivePath));
+    entries.delete("prepared/packages/coreutils/.sources/checksums.tar.gz");
+    const strippedManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      preparedArchives: [],
+    };
+    const strippedBytes = Buffer.from(`${JSON.stringify(strippedManifest, null, 2)}\n`);
+    entries.set("source-manifest.json", strippedBytes);
+    const forgedOuter = createDeterministicTarGz(
+      Array.from(entries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const forgedSha = sha256(forgedOuter);
+    const forgedReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/coreutils", forgedSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
+      bytes: forgedOuter.length,
+      sha256: forgedSha,
+      manifestSha256: sha256(strippedBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        forgedOuter,
+        "@waffle-os/coreutils",
+        forgedReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(
+      /missing prepared source archive prepared\/packages\/coreutils\/\.sources\/checksums\.tar\.gz/,
+    );
+
+    // Offline verification with empty CARGO_HOME: sealed checksum source + cargo metadata + locale prep.
+    const emptyCargoHome = resolve(scratch, "coreutils-checksums-empty-cargo");
+    mkdirSync(emptyCargoHome, { recursive: true });
+    const offlineEnv = { ...process.env, CARGO_HOME: emptyCargoHome };
+    execFileSync(
+      "cargo",
+      [
+        "metadata",
+        "--offline",
+        "--locked",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        "wasm32-wasip1",
+        "--manifest-path",
+        resolve(repoRoot, "packages/coreutils/crates/checksums/Cargo.toml"),
+      ],
+      { cwd: repoRoot, env: offlineEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+
+    if (process.env.WAFFLE_VERIFY_OFFLINE_REBUILDS === "1") {
+      execFileSync(
+        "node",
+        [
+          "-e",
+          `
+            import { execFileSync } from "node:child_process";
+            import { resolve } from "node:path";
+            import { verifyWasiGuest, wasiBuildEnvironment, wasiTarget } from "./tools/program-build-tools.ts";
+            import { programReleaseEnvironment } from "./tools/program-optimize.ts";
+            import { prepareProgramLocales, programLocaleCargoCommand } from "./tools/program-locales/prepare.ts";
+            import { familyRecipe, releaseDirectory, targetDirectory, workspaceRoot } from "./packages/coreutils/scripts/build-config.ts";
+            import { stageFamilyPrograms } from "./packages/coreutils/scripts/build-family.ts";
+            import { prepareChecksumSource } from "./packages/coreutils/scripts/prepare-checksum-source.ts";
+            const manifest = resolve(workspaceRoot, "packages/coreutils/crates/checksums/Cargo.toml");
+            const ownedSource = prepareChecksumSource();
+            const env = { ...wasiBuildEnvironment(familyRecipe, ".build/coreutils-checksums"), ...programReleaseEnvironment };
+            for (const name of ["sha256sum", "sum"]) {
+              const buildEnv = prepareProgramLocales({ root: workspaceRoot, program: name, env, manifest, ownedSource });
+              const [command, args] = programLocaleCargoCommand(buildEnv, resolve(workspaceRoot, targetDirectory), name, [
+                "build", "--locked", "--release", "--target", wasiTarget, "--manifest-path", manifest, "--bin", name, "-j2",
+              ]);
+              execFileSync(command, args, { cwd: workspaceRoot, env: buildEnv, stdio: "inherit" });
+              verifyWasiGuest(resolve(releaseDirectory, name + ".wasm"));
+            }
+            stageFamilyPrograms(["sha256sum", "sum"]);
+          `,
+        ],
+        { cwd: repoRoot, env: offlineEnv, stdio: "inherit", timeout: 300_000 },
+      );
+      expect(
+        readFileSync(resolve(repoRoot, "packages/coreutils/dist/sha256sum.wasm")).length,
+      ).toBeGreaterThan(10_000);
+      expect(
+        readFileSync(resolve(repoRoot, "packages/coreutils/dist/sum.wasm")).length,
+      ).toBeGreaterThan(10_000);
+    }
+  }, 300_000);
+
+  test("real prepared ripgrep retains pinned upstream archive, exact prepared Cargo.lock, vendored crates, and rebuilds offline", async () => {
+    const cloneRoot = resolve(scratch, "ripgrep-prepared-repo");
+    execFileSync("git", ["clone", "--shared", "--quiet", repository, cloneRoot]);
+    const rgDir = resolve(cloneRoot, "packages/ripgrep");
+    const packed = resolve(scratch, "ripgrep-source-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(rgDir, "LICENSE.integration"), resolve(packed, "LICENSE.integration"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/rg.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/rg.NOTICES.txt"), "# ripgrep notices\nMIT\n");
+    const noticeBytes = readFileSync(resolve(packed, "dist/rg.NOTICES.txt"));
+    const artifacts = [
+      { path: "dist/rg.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      { path: "dist/rg.NOTICES.txt", bytes: noticeBytes.length, sha256: sha256(noticeBytes) },
+    ];
+    const pkgManifest = JSON.parse(readFileSync(resolve(rgDir, "package.json"), "utf8"));
+
+    // Fail closed when rg.wasm is present without prepared .sources/ripgrep Cargo workspace.
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: cloneRoot,
+        packageName: "@waffle-os/ripgrep",
+        packageDirectory: "ripgrep",
+        sourceRoot: rgDir,
+        packedRoot: packed,
+        manifest: pkgManifest,
+        artifacts,
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(
+      /Missing prepared Cargo workspace packages\/ripgrep\/\.sources\/ripgrep\/Cargo\.toml/,
+    );
+
+    const commit = git(cloneRoot, ["rev-parse", "HEAD"]);
+    const tree = git(cloneRoot, ["rev-parse", "HEAD:packages/ripgrep"]);
+    const upstreamPayloads = await ensurePinnedUpstreamPayloads(
+      cloneRoot,
+      commit,
+      "packages/ripgrep",
+    );
+    expect(upstreamPayloads).toHaveLength(1);
+    execFileSync("node", [resolve(rgDir, "scripts/build-rg.ts"), "--prepare-only"], {
+      cwd: cloneRoot,
+      env: { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: upstreamPayloads[0]!.path },
+      stdio: "pipe",
+    });
+    execFileSync(
+      "cargo",
+      ["fetch", "--locked", "--manifest-path", resolve(rgDir, ".sources/ripgrep/Cargo.toml")],
+      { cwd: cloneRoot, stdio: "pipe" },
+    );
+
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: cloneRoot,
+      packageName: "@waffle-os/ripgrep",
+      packageDirectory: "ripgrep",
+      sourceRoot: rgDir,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const cargoComponents = spdx.components.filter((c) => c.role === "cargo-dependency");
+    expect(cargoComponents.length).toBeGreaterThanOrEqual(45);
+    expect(spdx.category).toBe("permissive");
+
+    const outDir = resolve(scratch, "ripgrep-source-out");
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: cloneRoot,
+      packageName: "@waffle-os/ripgrep",
+      sourceDirectory: "packages/ripgrep",
+      sourceCommit: commit,
+      sourceTree: tree,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      spdx,
+      artifacts,
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads,
+    });
+
+    const archivePath = resolve(outDir, receipt.filename);
+    const extracted = resolve(scratch, "ripgrep-offline-extracted");
+    const { repoRoot, upstreamRoot, manifest } = prepareExtractedOfflineBuild(
+      archivePath,
+      "@waffle-os/ripgrep",
+      receipt,
+      artifacts,
+      extracted,
+      { repoRoot: cloneRoot, sourceDirectory: "packages/ripgrep" },
+    );
+    const preparedLockPath = "prepared/packages/ripgrep/.sources/ripgrep/Cargo.lock";
+    expect(manifest.preparedFiles?.some((f) => f.path === preparedLockPath)).toBe(true);
+    expect(manifest.lockedDependencies.cargoLocks.some((f) => f.path === preparedLockPath)).toBe(
+      true,
+    );
+    expect(
+      manifest.upstreamPayloads.some((p) => p.path === "upstream/ripgrep-6892bc2b7efe.tar.gz"),
+    ).toBe(true);
+
+    // Negative gate: tampering the prepared Cargo.lock fails pinned upstream archive/lock verification.
+    const entries = readDeterministicTarGz(readFileSync(archivePath));
+    const tamperedLock = Buffer.concat([
+      entries.get(preparedLockPath)!,
+      Buffer.from("\n# spoofed\n"),
+    ]);
+    entries.set(preparedLockPath, tamperedLock);
+    const tamperedManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      preparedFiles: manifest.preparedFiles?.map((item) =>
+        item.path === preparedLockPath
+          ? { path: item.path, bytes: tamperedLock.length, sha256: sha256(tamperedLock) }
+          : item,
+      ),
+      lockedDependencies: {
+        ...manifest.lockedDependencies,
+        cargoLocks: manifest.lockedDependencies.cargoLocks.map((item) =>
+          item.path === preparedLockPath
+            ? { path: item.path, bytes: tamperedLock.length, sha256: sha256(tamperedLock) }
+            : item,
+        ),
+      },
+    };
+    const tamperedManifestBytes = Buffer.from(`${JSON.stringify(tamperedManifest, null, 2)}\n`);
+    entries.set("source-manifest.json", tamperedManifestBytes);
+    const forgedOuter = createDeterministicTarGz(
+      Array.from(entries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const forgedSha = sha256(forgedOuter);
+    const forgedReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/ripgrep", forgedSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", forgedSha)}`,
+      bytes: forgedOuter.length,
+      sha256: forgedSha,
+      manifestSha256: sha256(tamperedManifestBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        forgedOuter,
+        "@waffle-os/ripgrep",
+        forgedReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/prepared lockfile .* differs from pinned upstream archive/);
+
+    // Offline verification with empty CARGO_HOME: prepare from upstream tarball + cargo metadata.
+    const emptyCargoHome = resolve(scratch, "ripgrep-empty-cargo");
+    mkdirSync(emptyCargoHome, { recursive: true });
+    const offlineEnv = {
+      ...process.env,
+      CARGO_HOME: emptyCargoHome,
+      WAFFLE_UPSTREAM_ARCHIVE: resolve(upstreamRoot, "ripgrep-6892bc2b7efe.tar.gz"),
+    };
+    execFileSync(
+      "node",
+      [resolve(repoRoot, "packages/ripgrep/scripts/build-rg.ts"), "--prepare-only"],
+      {
+        cwd: repoRoot,
+        env: offlineEnv,
+        stdio: "pipe",
+      },
+    );
+    const offlineMeta = JSON.parse(
+      execFileSync(
+        "cargo",
+        [
+          "metadata",
+          "--offline",
+          "--locked",
+          "--format-version",
+          "1",
+          "--filter-platform",
+          "wasm32-wasip1",
+        ],
+        {
+          cwd: resolve(repoRoot, "packages/ripgrep/.sources/ripgrep"),
+          env: offlineEnv,
+          encoding: "utf8",
+          maxBuffer: 32 * 1024 * 1024,
+        },
+      ),
+    ) as { packages: unknown[] };
+    expect(offlineMeta.packages.length).toBeGreaterThanOrEqual(45);
+
+    if (process.env.WAFFLE_VERIFY_OFFLINE_REBUILDS === "1") {
+      execFileSync("node", [resolve(repoRoot, "packages/ripgrep/scripts/build-rg.ts")], {
+        cwd: repoRoot,
+        env: offlineEnv,
+        stdio: "inherit",
+        timeout: 300_000,
+      });
+      expect(
+        readFileSync(resolve(repoRoot, "packages/ripgrep/dist/rg.wasm")).length,
+      ).toBeGreaterThan(100_000);
+      expect(existsSync(resolve(repoRoot, "packages/ripgrep/dist/rg-program.json"))).toBe(true);
+      expect(
+        readFileSync(resolve(repoRoot, "packages/ripgrep/dist/rg.NOTICES.txt"), "utf8"),
+      ).toContain("# Ripgrep third-party notices");
+    }
+  }, 300_000);
 });

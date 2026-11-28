@@ -700,6 +700,8 @@ jobs:
         run: |
           cargo fetch --locked
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
+          node packages/coreutils/scripts/prepare-checksum-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
       - name: Cache programs Cargo target
         if: steps.select.outputs.programs == 'true'
         uses: actions/cache@v4
