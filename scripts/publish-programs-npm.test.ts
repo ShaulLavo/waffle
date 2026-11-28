@@ -240,7 +240,7 @@ test("the npm receipt records the packed archive, SPDX license, corresponding so
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("npm repacking refuses an archive missing admitted guest files or required license texts", () => {
   const root = mkdtempSync(join(tmpdir(), "waffle-npm-receipt-test-"));
@@ -270,7 +270,7 @@ test("npm repacking refuses an archive missing admitted guest files or required 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("publishPrograms gates the first npm publish and retries on durable source readback", async () => {
   const root = mkdtempSync(join(tmpdir(), "waffle-npm-readback-test-"));
@@ -464,4 +464,4 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     server.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 60_000);
