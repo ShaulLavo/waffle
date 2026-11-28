@@ -106,7 +106,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "fs/opfs.ts"],
+      "files": ["fs/opfs.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -143,7 +143,6 @@
     },
     {
       "files": [
-        "browser/process-broker.ts",
         "fs/client.ts",
         "proc/abi.ts",
         "proc/supervisor.ts",
@@ -188,7 +187,6 @@
     },
     {
       "files": [
-        "browser/process-broker.ts",
         "browser/worker.ts",
         "core/wasi.ts",
         "fs/backend.ts",
