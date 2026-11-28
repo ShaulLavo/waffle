@@ -604,6 +604,11 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/coreutils/clear/LICENSE.ncurses")).toBe(true);
     expect(inputPaths.has("packages/coreutils/clear/compat/termios.h")).toBe(true);
     expect(inputPaths.has("packages/coreutils/clear/patches/clear-wasi.patch")).toBe(true);
+    expect(inputPaths.has("packages/waffle/package.json")).toBe(true);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
+      true,
+    );
+    expect(manifest.toolchain.wasiSdk?.commandCwdPatchSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),
     ).toBe(true);

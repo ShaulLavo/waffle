@@ -56,8 +56,10 @@ const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
+  "packages/waffle/package.json",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/patches/wasi-libc/preopen-scan.patch",
+  "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
 ] as const;
 
 export interface FileDigestRecord {
@@ -114,6 +116,7 @@ export interface ToolchainIdentity {
     readonly wasiLibc: string;
     readonly builderSha256: string;
     readonly patchSha256: string;
+    readonly commandCwdPatchSha256: string;
   };
   readonly optimizer: {
     readonly policy: string;
@@ -653,6 +656,7 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "tools/program-source-archive.ts",
     "tools/program-locales",
     "tools/licenses",
+    "packages/waffle/package.json",
     "packages/waffle/scripts/build-wasi-libc.sh",
     "packages/waffle/scripts/owned-command.ts",
     "packages/waffle/patches/wasi-libc",
@@ -995,6 +999,9 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
   const rustChannel = rustBytes?.toString("utf8").match(/channel\s*=\s*"([^"]+)"/)?.[1];
   const builderBytes = fileBytes.get("packages/waffle/scripts/build-wasi-libc.sh");
   const patchBytes = fileBytes.get("packages/waffle/patches/wasi-libc/preopen-scan.patch");
+  const commandCwdPatchBytes = fileBytes.get(
+    "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
+  );
   const transformer = transformationSourceIdentity();
   return {
     ...(rustBytes
@@ -1005,13 +1012,14 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
           },
         }
       : {}),
-    ...(builderBytes && patchBytes
+    ...(builderBytes && patchBytes && commandCwdPatchBytes
       ? {
           wasiSdk: {
             version: "34.0",
             wasiLibc: "2e6fb9d8ee0c",
             builderSha256: sha256(builderBytes),
             patchSha256: sha256(patchBytes),
+            commandCwdPatchSha256: sha256(commandCwdPatchBytes),
           },
         }
       : {}),

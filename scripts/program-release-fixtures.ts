@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { stageProgram } from "../tools/program-build-tools.ts";
 import { transformationProvenance } from "../tools/program-derivation.ts";
@@ -32,6 +32,7 @@ const sharedRepoFiles = [
   "tools/program-source-archive.ts",
   "tools/program-locales",
   "tools/licenses",
+  "packages/waffle/package.json",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/owned-command.ts",
   "packages/waffle/patches/wasi-libc",
@@ -39,6 +40,28 @@ const sharedRepoFiles = [
   "packages/waffle/LICENSE",
   "packages/waffle/LICENSES",
 ];
+
+function prepareFixtureProducerSources(root: string, families: readonly string[]): void {
+  if (families.includes("coreutils")) {
+    execFileSync("node", [resolve(root, "packages/coreutils/scripts/prepare-checksum-source.ts")], {
+      cwd: root,
+      stdio: "pipe",
+    });
+  }
+  if (!families.includes("ripgrep")) return;
+  const cachedRipgrep = resolve(
+    repository,
+    ".build/upstream-cache/bc5a3bc1c3d58a192a3c4731c6f2aa159e74b007ce6200d7f6ef05d8fb4e000e",
+  );
+  const env = existsSync(cachedRipgrep)
+    ? { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: cachedRipgrep }
+    : process.env;
+  execFileSync("node", [resolve(root, "packages/ripgrep/scripts/build-rg.ts"), "--prepare-only"], {
+    cwd: root,
+    env,
+    stdio: "pipe",
+  });
+}
 
 function git(root: string, args: string[]) {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
@@ -61,7 +84,7 @@ export function preparedFixture(
   for (const rel of sharedRepoFiles) {
     cpSync(resolve(repository, rel), resolve(root, rel), { recursive: true });
   }
-  writeFileSync(resolve(root, ".gitignore"), "dist/\nnode_modules/\n");
+  writeFileSync(resolve(root, ".gitignore"), "dist/\nnode_modules/\n.build/\n.sources/\n");
   git(root, ["init", "-q"]);
   git(root, ["add", "-A"]);
   git(root, [
@@ -73,6 +96,7 @@ export function preparedFixture(
     "-qm",
     "fixture",
   ]);
+  prepareFixtureProducerSources(root, families);
   for (const family of families) writeArtifacts(resolve(root, "packages", family));
   return root;
 }

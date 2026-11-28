@@ -135,6 +135,12 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(String(ciFetch?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  expect(String(ciFetch?.run)).toContain(
+    "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
+  );
+  expect(String(ciFetch?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {

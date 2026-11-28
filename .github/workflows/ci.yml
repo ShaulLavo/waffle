@@ -680,7 +680,7 @@ jobs:
             ~/.rustup/update-hashes
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/sed/Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/sed/Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/ripgrep/build-recipe.json', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
@@ -707,6 +707,8 @@ jobs:
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+          node packages/ripgrep/scripts/build-rg.ts --prepare-only
+          cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - name: Cache programs Cargo target
         if: steps.select.outputs.programs == 'true'
         uses: actions/cache@v4
