@@ -45,19 +45,6 @@
     "site/src/scripts/waffle-scene.ts"
   ],
   "overrides": [
-    // Bootstrap owns the order of capability acquisition, guest entry, and completion.
-    {
-      "files": ["browser/worker.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 67,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
     {
       "files": ["fs/backend.ts"],
       "rules": {

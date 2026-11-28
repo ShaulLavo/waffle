@@ -74,6 +74,8 @@ async function run(): Promise<void> {
     "dist/browser/worker/memory.js",
     "browser/worker/process-bindings.ts",
     "dist/browser/worker/process-bindings.js",
+    "browser/worker/stdio.ts",
+    "dist/browser/worker/stdio.js",
     "browser/net/network.wasm",
     "dist/browser/net/network.wasm",
   ].concat(

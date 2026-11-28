@@ -161,6 +161,7 @@ export const enforcedModules = [
   "browser/worker.ts",
   "browser/worker/process-bindings.ts",
   "browser/worker/memory.ts",
+  "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",
   "browser/guarded-stream.ts",
   "browser/runtime-terminals.ts",
