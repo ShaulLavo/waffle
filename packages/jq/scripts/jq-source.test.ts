@@ -134,13 +134,13 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
   assert.equal(configure.env.TZ, "UTC");
   const cflags = configure.env.CFLAGS ?? "";
   assert.match(cflags, /-Oz\b/);
-  assert.match(cflags, /--no-wasm-opt\b/);
   assert.match(cflags, /-D_WASI_EMULATED_SIGNAL\b/);
   assert.match(cflags, /-ffile-prefix-map=.*=jq-1\.8\.2/);
   for (const macro of jqDepthMacros) {
     assert.ok(cflags.includes(`-D${macro}=${jqWasiDepthLimit}`), `missing ${macro}`);
   }
   const ldflags = configure.env.LDFLAGS ?? "";
+  assert.match(ldflags, /--no-wasm-opt\b/);
   assert.ok(ldflags.includes(`-Wl,--max-memory=${jqWasiMaxMemoryBytes}`));
   assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`));
   assert.ok(ldflags.includes("-lwasi-emulated-signal"));
