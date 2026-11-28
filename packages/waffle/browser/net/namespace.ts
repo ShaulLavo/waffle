@@ -76,8 +76,9 @@ function address(bytes: Uint8Array): PeerAddr {
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const v4 = data.getUint32(0, true) === 4;
   const mapped = !v4 && bytes[18] === 255 && bytes[19] === 255;
+  const loopback = mapped ? "::ffff:127.0.0.1" : "::1";
   return {
-    address: v4 ? "127.0.0.1" : mapped ? "::ffff:127.0.0.1" : "::1",
+    address: v4 ? "127.0.0.1" : loopback,
     family: v4 ? "IPv4" : "IPv6",
     port: data.getUint32(4, true),
   };

@@ -303,43 +303,46 @@ test("large render-immediate spans survive chunk transport and close cancels a s
   expect(credit.used).toBe(0);
 });
 
+function oversizedOffsetRecords(control: string): Uint8Array[] {
+  const value = 0xffffffffffffffffn;
+  if (control === "copy-offset")
+    return [
+      encoded("command_encoder.copy_buffer_to_texture", {
+        source: {
+          layout: { offset: value, bytes_per_row: 256, rows_per_image: 1 },
+          buffer: h(4),
+        },
+        destination: {
+          texture: h(5),
+          mip_level: 0,
+          origin: { x: 0, y: 0, z: 0 },
+          aspect: 1,
+        },
+        copy_size: { width: 1, height: 1, depth_or_array_layers: 1 },
+      }),
+    ];
+  if (control === "clear-offset")
+    return [
+      encoded("command_encoder.clear_buffer", {
+        buffer: h(4),
+        offset: value,
+        size: value,
+      }),
+    ];
+  return [
+    passStart(),
+    encoded("render_pass_encoder.draw_indirect", {
+      indirect_buffer: h(4),
+      indirect_offset: value,
+    }),
+  ];
+}
+
 for (const name of ["copy-offset", "clear-offset", "indirect-offset"]) {
   test(`checked u64 conversion rejects ${name} without using a whole-size fallback`, () => {
     const { connection, calls } = recording();
     try {
-      const value = 0xffffffffffffffffn;
-      const records =
-        name === "copy-offset"
-          ? [
-              encoded("command_encoder.copy_buffer_to_texture", {
-                source: {
-                  layout: { offset: value, bytes_per_row: 256, rows_per_image: 1 },
-                  buffer: h(4),
-                },
-                destination: {
-                  texture: h(5),
-                  mip_level: 0,
-                  origin: { x: 0, y: 0, z: 0 },
-                  aspect: 1,
-                },
-                copy_size: { width: 1, height: 1, depth_or_array_layers: 1 },
-              }),
-            ]
-          : name === "clear-offset"
-            ? [
-                encoded("command_encoder.clear_buffer", {
-                  buffer: h(4),
-                  offset: value,
-                  size: value,
-                }),
-              ]
-            : [
-                passStart(),
-                encoded("render_pass_encoder.draw_indirect", {
-                  indirect_buffer: h(4),
-                  indirect_offset: value,
-                }),
-              ];
+      const records = oversizedOffsetRecords(name);
       send(connection, blob(0x1001, 6, records));
       expect(connection.state).toMatchObject({ kind: "terminal", reason: GPU_TERMINAL.protocol });
       expect(calls.every((entry) => entry.member === "beginRenderPass")).toBe(true);

@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "name": "ncurses",
+    "version": "6.6",
+    "releaseDate": "20251230",
+    "archive": "https://ftp.gnu.org/gnu/ncurses/ncurses-6.6.tar.gz",
+    "archiveSha256": "355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11",
+    "components": [
+      "progs/clear.c",
+      "progs/clear_cmd.c",
+      "progs/tty_settings.c",
+      "ncurses/tinfo (libtinfo.a)",
+      "misc/terminfo.src"
+    ],
+    "fallbacks": [
+      "xterm",
+      "xterm-256color",
+      "ghostty",
+      "vt100",
+      "ansi",
+      "dumb",
+      "screen",
+      "tmux-256color"
+    ],
+    "fallbackAliases": {
+      "xterm-ghostty": "ghostty"
+    }
+  },
+  "license": {
+    "spdx": "MIT-open-group",
+    "upstreamPath": "COPYING",
+    "localPath": "clear/LICENSE.ncurses",
+    "sha256": "708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226"
+  },
+  "localFiles": {
+    "patch": {
+      "path": "clear/patches/clear-wasi.patch",
+      "sha256": "1e9e1321b4fc7af3949f4edc5ba4943c280f36b13836a87e9bb968e5861cdbda"
+    },
+    "termiosShim": {
+      "path": "clear/compat/termios.h",
+      "sha256": "4fd44b7bb35dc75901fffb15b10d71121e4fda363fdf95c0a6bb6de501320fd8"
+    }
+  },
+  "classification": "Pinned upstream ncurses 6.6 clear and libtinfo built for wasm32-wasip1 with compiled-in terminfo fallbacks, VFS terminfo lookup, non-tty termios shim, xterm-ghostty alias, and stdout flush failure check",
+  "localChanges": [
+    "clear/compat/termios.h provides minimal WASI-only non-tty POSIX <termios.h> stubs (ENOTTY and B0) so unmodified libtinfo and progs/tty_settings.c compile on wasm32-wasip1.",
+    "clear/patches/clear-wasi.patch adds the xterm-ghostty alias to ghostty in misc/terminfo.src before MKfallback.sh generates fallback.c.",
+    "clear/patches/clear-wasi.patch checks ferror(stdout) and fflush(stdout) in progs/clear.c after -V and after clear_cmd(opt_x) before evaluating ERR so closed stdout and write errors take precedence even when clear_cmd emits E3 yet returns ERR.",
+    "Built against Waffle's common patched wasi-libc profile without a private cwd or PWD hook."
+  ],
+  "oracle": {
+    "name": "ncurses 6.6 clear",
+    "version": "ncurses 6.6.20251230",
+    "builtFrom": "unmodified upstream ncurses-6.6.tar.gz"
+  }
+}

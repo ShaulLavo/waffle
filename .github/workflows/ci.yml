@@ -754,7 +754,7 @@ jobs:
           cargo fmt --all -- --check
       - name: Run native Rust program tests
         if: steps.select.outputs.programs == 'true'
-        run: bash scripts/with-build-cache.sh cargo test --locked -p waffle-program-support -p waffle-process-consumer -p waffle-coreutils -p waffle-clear -p waffle-cut -p waffle-tr -p waffle-wc -p waffle-findutils-source -p upstream-xargs -p waffle-echo -p waffle-date
+        run: bash scripts/with-build-cache.sh cargo test --locked -p waffle-program-support -p waffle-process-consumer -p waffle-coreutils -p waffle-cut -p waffle-tr -p waffle-wc -p waffle-findutils-source -p upstream-xargs -p waffle-echo -p waffle-date
       - name: Verify the cached WASI root preopen
         if: steps.select.outputs.programs == 'true'
         env:
@@ -1028,6 +1028,31 @@ jobs:
           path: .build/echo-artifact
           if-no-files-found: error
           retention-days: 7
+      - name: Compute pinned ncurses 6.6 native oracle identity
+        if: steps.select.outputs.coreutils == 'true'
+        id: clear-oracle-identity
+        run: echo "key=$(node packages/coreutils/scripts/build-clear.ts --identity)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: steps.select.outputs.coreutils == 'true'
+        id: clear-cache
+        with:
+          path: .build/clear
+          key: ${{ runner.os }}-${{ runner.arch }}-ncurses-6.6-clear-v1-${{ steps.clear-oracle-identity.outputs.key }}
+      - name: Build and qualify coreutils clear
+        if: steps.select.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: |
+          bun run --cwd packages/coreutils test:clear:types
+          bun run --cwd packages/coreutils test:clear:source
+          bun run --cwd packages/coreutils build:clear
+          node packages/coreutils/scripts/prepare-checksum-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+          bun run --cwd packages/coreutils notices
+          bun run --cwd packages/coreutils test:clear:wasi
 
       # coreutils-checksums
       - uses: actions/cache@v4
