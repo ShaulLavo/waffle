@@ -1,6 +1,6 @@
 import type { ProcessObservationTransfer } from "./observation.js";
-import { ProcessError, ProcessErrno } from "./errors.ts";
-export { ProcessError, ProcessErrno } from "./errors.ts";
+import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
+export { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import { objectFreeze } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 import type { ControlCells } from "./control.js";

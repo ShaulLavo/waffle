@@ -24,7 +24,8 @@ import {
   type FilesystemRequestMemory,
   type FilesystemRequestBuffer,
 } from "./request-memory.js";
-import { atomicsWaitAsync, typedArrayBuffer } from "../proc/intrinsics.js";
+import { typedArrayBuffer } from "../proc/intrinsics/core.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { WatchService } from "./watch-service.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import type { SocketBinding, ResolvedPath } from "../core/filesystem.js";

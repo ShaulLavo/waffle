@@ -1,5 +1,5 @@
 import { bootstrap, type RuntimeWorkerRequest } from "../../browser/worker.ts";
-import { FilesystemSection } from "../../fs/section.ts";
+import { FilesystemSection } from "../../core/filesystem-section.ts";
 import { captureProcessObserver } from "../../proc/observation.ts";
 
 declare const self: Worker;

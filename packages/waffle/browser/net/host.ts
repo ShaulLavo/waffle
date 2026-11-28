@@ -34,7 +34,7 @@ import { ENOTSUP, unixCode } from "./unix-status.js";
 import { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET } from "./tcp-status.js";
 import { RingReader } from "./ring.js";
 import type { NotificationWaitSet } from "../notification-wait.js";
-import type { GuestWatchReadiness } from "../../fs/guest-watch.js";
+import type { GuestWatchReadiness } from "../../core/guest-watch.js";
 import {
   acceptedAddress,
   loopbackAddress,

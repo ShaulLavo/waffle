@@ -1,13 +1,13 @@
 import {
   MapConstructor,
   arrayAppend,
-  mapClear,
   mapDelete,
   mapGet,
   mapHas,
   mapSet,
   mapSize,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/core.js";
+import { mapClear } from "../proc/intrinsics/host.js";
 
 /** Answers that stay valid until the namespace epoch next changes. Each entry is served only at
  * the epoch it was answered in, and the epoch only moves forward, so a newer epoch makes every
