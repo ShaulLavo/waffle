@@ -5,10 +5,13 @@ import { test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
   packageRoot,
+  releaseDirectory,
   sha256,
   sourceIdentity,
+  startupInventoryRouteId,
   wasiCMakeConfiguration,
 } from "../scripts/build-tar.ts";
+import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const read = (name: string) => readFileSync(resolve(packageRoot, name), "utf8");
@@ -37,7 +40,7 @@ test("tar upstream pins, patch, WASI shim, and license closure have immutable id
   assert.doesNotMatch(lock.spdxClosure, /GPL|LGPL|AGPL/i);
 });
 
-test("WASI CMake build disables external libraries and wraps mode syscalls cleanly", () => {
+test("WASI CMake build disables external libraries, links shared command-cwd, and wraps mode syscalls cleanly", () => {
   const cfg = wasiCMakeConfiguration({
     linker: "/sdk/bin/clang",
     sdk: "/sdk",
@@ -45,6 +48,7 @@ test("WASI CMake build disables external libraries and wraps mode syscalls clean
     zlibIncludeDir: "/zlib/include",
     zlibLibrary: "/zlib/libz.a",
     shimObject: "/work/waffle_wasi_shim.o",
+    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"],
   });
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZLIB=ON"));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_BZip2=OFF"));
@@ -55,6 +59,7 @@ test("WASI CMake build disables external libraries and wraps mode syscalls clean
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_ICONV=OFF"));
   assert.ok(cfg.cmakeArgs.includes("-DPOSIX_REGEX_LIB=LIBC"));
   assert.match(cfg.linkerFlags, /-Wl,--max-memory=268435456/);
+  assert.match(cfg.linkerFlags, /\/sysroot\/lib\/wasm32-wasip1\/waffle-command-cwd\.o/);
   assert.match(cfg.linkerFlags, /-Wl,--wrap=chmod/);
   assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmod/);
   assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmodat/);
@@ -99,6 +104,11 @@ test(
       "zlibArchiveSha256" in receipt &&
         receipt.zlibArchiveSha256 === lock.upstream.zlib.archiveSha256,
     );
+    assert.ok(
+      "commandCwdObjectSha256" in receipt &&
+        typeof receipt.commandCwdObjectSha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(receipt.commandCwdObjectSha256),
+    );
     const derivation: unknown = JSON.parse(read("dist/tar-program.json"));
     assert.ok(derivation && typeof derivation === "object" && "input" in derivation);
     assert.ok(
@@ -115,10 +125,17 @@ test(
     assert.match(notices, /zlib 1\.4/);
     assert.match(notices, /CC0-1\.0/);
     assert.match(notices, /wasi-libc/);
+    verifyLinkedInventoryArtifacts([
+      { routeId: startupInventoryRouteId, wasmPath: resolve(releaseDirectory, "tar.wasm") },
+    ]);
     const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
-    assert.ok(
-      !imports.some((entry) => entry.module === "runtime_proc"),
-      "tar must not import runtime_proc (shared libc CRT owns cwd)",
+    const runtimeProcImports = imports
+      .filter((entry) => entry.module === "runtime_proc")
+      .map((entry) => entry.name);
+    assert.deepEqual(
+      runtimeProcImports,
+      ["cwd"],
+      "tar must import only runtime_proc.cwd from shared waffle-command-cwd.o CRT startup",
     );
     assert.ok(
       imports.some(

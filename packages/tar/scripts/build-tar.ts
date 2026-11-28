@@ -17,12 +17,12 @@ import { pathToFileURL } from "node:url";
 import { releaseDownload } from "../../../tools/ci-release-download.ts";
 import {
   stageProgram,
-  verifyWasiGuest,
   wasiBuildConfiguration,
   wasiSysrootCommand,
   wasiTarget,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
+import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 import { generateNotices } from "./notices.ts";
 
@@ -229,6 +229,8 @@ export function libarchiveCommonCMakeFlags(zlibIncludeDir: string, zlibLibrary: 
   ];
 }
 
+export const startupInventoryRouteId = "tar-libarchive-c";
+
 export function wasiCMakeConfiguration(options: {
   readonly linker: string;
   readonly sdk: string;
@@ -236,7 +238,12 @@ export function wasiCMakeConfiguration(options: {
   readonly zlibIncludeDir: string;
   readonly zlibLibrary: string;
   readonly shimObject: string;
+  readonly cLinkFlags: readonly string[];
 }): { readonly cFlags: string; readonly linkerFlags: string; readonly cmakeArgs: string[] } {
+  assert.ok(
+    options.cLinkFlags.some((flag) => flag.endsWith("waffle-command-cwd.o")),
+    "tar WASI build must link shared waffle-command-cwd.o",
+  );
   const cFlags = [
     `--target=${wasiTarget}`,
     `--sysroot=${options.sysroot}`,
@@ -249,11 +256,14 @@ export function wasiCMakeConfiguration(options: {
     `--target=${wasiTarget}`,
     `--sysroot=${options.sysroot}`,
     "-Wl,--max-memory=268435456",
-    options.shimObject,
-    "-Wl,--wrap=chmod",
-    "-Wl,--wrap=fchmod",
-    "-Wl,--wrap=fchmodat",
-  ].join(" ");
+  ]
+    .concat(options.cLinkFlags, [
+      options.shimObject,
+      "-Wl,--wrap=chmod",
+      "-Wl,--wrap=fchmod",
+      "-Wl,--wrap=fchmodat",
+    ])
+    .join(" ");
   const cmakeArgs = [
     "-G",
     "Ninja",
@@ -362,10 +372,11 @@ export async function buildWasi(): Promise<{
   readonly sdk: string;
   readonly identity: string;
   readonly sysroot: string;
+  readonly commandCwdObject: string;
   readonly linker: string;
 }> {
   await prepareSource();
-  const config = wasiBuildConfiguration(familyRecipe);
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
   const [sysrootCmd, sysrootArgs] = wasiSysrootCommand(familyRecipe);
   run(sysrootCmd, sysrootArgs, familyRecipe.root);
 
@@ -421,6 +432,7 @@ export async function buildWasi(): Promise<{
       zlibIncludeDir: zlib.includeDir,
       zlibLibrary: zlib.library,
       shimObject,
+      cLinkFlags: config.cLinkFlags,
     });
     const buildDir = resolve(work, "libarchive");
     run("cmake", ["-S", libarchiveSourceRoot, "-B", buildDir].concat(wasmCfg.cmakeArgs), work);
@@ -431,12 +443,15 @@ export async function buildWasi(): Promise<{
     const guest = resolve(releaseDirectory, "tar.wasm");
     mkdirSync(dirname(guest), { recursive: true });
     copyFileSync(built, guest);
-    verifyWasiGuest(guest, { sdk: config.sdk });
+    verifyLinkedInventoryArtifacts([{ routeId: startupInventoryRouteId, wasmPath: guest }], {
+      sdk: config.sdk,
+    });
     return {
       guest,
       sdk: config.sdk,
       identity: config.identity,
       sysroot: config.sysroot,
+      commandCwdObject: config.commandCwdObject,
       linker: config.linker,
     };
   } finally {
@@ -448,7 +463,10 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
   const directory = resolve(packageRoot, "dist");
   mkdirSync(directory, { recursive: true });
   const destination = resolve(directory, "tar.wasm");
-  const derivation = stageProgram(built.guest, destination, { sdk: built.sdk });
+  const derivation = stageProgram(built.guest, destination, {
+    sdk: built.sdk,
+    commandCwd: "shared",
+  });
   const raw = readFileSync(built.guest);
   const stripped = readFileSync(destination);
   const brotli = readFileSync(`${destination}.br`);
@@ -463,6 +481,7 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
     wasiShimFiles: lock.wasiShim.files,
     libcRecipeIdentity: built.identity,
     libcSha256: sha256(readFileSync(resolve(built.sysroot, "lib", wasiTarget, "libc.a"))),
+    commandCwdObjectSha256: sha256(readFileSync(built.commandCwdObject)),
     raw: { bytes: raw.length, sha256: sha256(raw) },
     stripped: { bytes: stripped.length, sha256: sha256(stripped) },
     brotli: { bytes: brotli.length, sha256: sha256(brotli) },

@@ -22,5 +22,5 @@ Waffle runs every guest under one virtual filesystem principal. The WASI build e
 
 ## Shared runtime dependencies
 
-- Guest `cwd` comes from Waffle's shared patched `wasi-libc` CRT (K2). This package adds no per-program `cwd` startup shim.
+- Guest `cwd` comes from Waffle's shared patched `wasi-libc` CRT (`waffle-command-cwd.o`, K2), verified via `tools/wasi-command-startup-inventory.ts` (`tar-libarchive-c`). This package adds no per-program `cwd` startup shim.
 - Non-UTF-8 raw byte filenames preserve exact bytes in `libarchive` and in `wasi/waffle_wasi_shim.c`, and require Waffle's byte-aware WASI and `runtime_fs` pathname codec (K10) for end-to-end guest round trips.

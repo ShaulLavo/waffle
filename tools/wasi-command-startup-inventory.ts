@@ -117,6 +117,21 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-rust.rs"],
     note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
+  {
+    id: "tar-libarchive-c",
+    packageName: "tar",
+    producer: "c-command",
+    commands: ["tar"],
+    buildRoute: "packages/tar/scripts/build-tar.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/tar/patches/wasi.patch",
+      "packages/tar/wasi/waffle_wasi_shim.c",
+      "packages/tar/wasi/waffle_wasi_shim.h",
+    ],
+    note: "Upstream libarchive 3.8.11 (bsdtar) + zlib 1.4 C command linked against patched sysroot + waffle-command-cwd.o with no per-program cwd hook.",
+  },
 
   // Intentional standalone stock-WASI routes, reactors, benches, and low-level fixtures
   {
@@ -633,25 +648,6 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     ],
     cutoverNote:
       "Cut over build-rg.ts to waffle-command-cwd.o, remove PWD chdir from ripgrep-wasi.patch, and move test-rg-wasi.ts onto tools/program-wasi-command.ts.",
-  },
-  {
-    id: "tar-uutils-rust",
-    packageName: "tar",
-    producer: "rust-command",
-    commands: ["tar"],
-    buildRoute: "packages/tar/scripts/build-tar.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/tar/patches/wasi.patch",
-        pattern: /std::env::set_current_dir\(path\)/,
-        description:
-          "tar patch still installs a per-program runtime_proc.cwd + set_current_dir hook",
-      },
-    ],
-    cutoverNote:
-      "Upstream port worker owns tar create/extract replacement and will adopt waffle-command-cwd.o, removing the per-program cwd startup hook.",
   },
   {
     id: "jq-jaq-rust",

@@ -20,6 +20,12 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi");
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
+  const tarRoute = byId.get("tar-libarchive-c");
+  assert.equal(tarRoute?.producer, "c-command");
+  assert.equal(tarRoute?.status, "shared-crt");
+  if (tarRoute?.status === "shared-crt") {
+    assert.equal(tarRoute.linkedAdmission, "waffle-command-cwd.o");
+  }
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
   assert.ok(!byId.get("coreutils-stateless-crates-rust")?.commands.includes("clear"));
@@ -114,9 +120,7 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
   try {
     const vfsPath = resolve(root, "vfs-guest.wasm");
     writeFileSync(vfsPath, guestFixture());
-    verifyLinkedInventoryArtifacts([
-      { routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsPath },
-    ]);
+    verifyLinkedInventoryArtifacts([{ routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsPath }]);
 
     // A stock artifact that imports runtime_proc.cwd must be rejected on the VFS stock route.
     const encoder = new TextEncoder();
