@@ -122,6 +122,7 @@ try {
       "new file with identical bytes": { entry: "file", optTarget: null },
       directory: { entry: "dir", optTarget: null },
       "changed bytes": { entry: "file", optTarget: null },
+      "pre-k1 identical": { entry: "file", optTarget: null },
     });
   assert.deepEqual(errors, []);
 } finally {

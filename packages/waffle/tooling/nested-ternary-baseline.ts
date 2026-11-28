@@ -92,7 +92,7 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "proc/node-wasi.ts": ["161e459946b4", "5981356ef7d7", "e26cd0ee1a55"],
   "proc/observation.ts": ["5840a29a354c"],
   "proc/outcome.ts": ["5840a29a354c", "e29c00d88bc6"],
-  "proc/registry.ts": ["153fe84c3ab3", "1ef7e706acec", "a5a12cb1e348"],
+  "proc/registry.ts": ["153fe84c3ab3", "1ef7e706acec"],
   "proc/signals.ts": ["20536a6c4657"],
   "proc/start-diagnostic.ts": ["493f28040dd5"],
   "proc/start-failure.ts": ["3ec9a9927d44", "59d5ddf83429", "716399ff0a2b"],

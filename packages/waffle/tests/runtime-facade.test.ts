@@ -1846,6 +1846,24 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
   await runtime.filesystem.writeFile("/bin/unregistered", "not executable");
   expect(await spawn("/bin/unregistered")).toEqual({
     kind: "start-failed",
+    code: 13,
+    error: "EACCES",
+    status: null,
+  });
+  const chmodClient = new FilesystemClient(runtime.filesystem.fork());
+  try {
+    const rootDir = (await chmodClient.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await chmodClient.asyncCall("resolve", [
+      rootDir,
+      "bin/unregistered",
+      false,
+    ])) as { node: number };
+    expect(await chmodClient.asyncCall("setMode", [resolved.node, 0o755])).toBe(0);
+  } finally {
+    chmodClient.dispose();
+  }
+  expect(await spawn("/bin/unregistered")).toEqual({
+    kind: "start-failed",
     code: 8,
     error: "ENOEXEC",
     status: null,
@@ -1864,6 +1882,17 @@ test("runtime launch executes a shebang file through its registered interpreter"
   });
   await runtime.filesystem.writeFile("/bin/interpreter", "registered interpreter");
   await runtime.filesystem.writeFile("/bin/script", "#!/bin/interpreter -x y\nscript body");
+  await runtime.filesystem.resolvePath("/bin/script");
+  const chmodClient = new FilesystemClient(runtime.filesystem.fork());
+  try {
+    const rootDir = (await chmodClient.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await chmodClient.asyncCall("resolve", [rootDir, "bin/script", false])) as {
+      node: number;
+    };
+    expect(await chmodClient.asyncCall("setMode", [resolved.node, 0o755])).toBe(0);
+  } finally {
+    chmodClient.dispose();
+  }
   runtime.registerProgram("/bin/interpreter", {
     adapter: "interpreter",
     module: emptyModule,

@@ -326,7 +326,7 @@ export class ProgramCollection implements RuntimePrograms {
   }
 }
 
-const preview1Launcher: GuestLauncher = (context, service) =>
+export const preview1Launcher: GuestLauncher = (context, service) =>
   service.launchWorker(context, {
     [preview1Launch]: true,
     workerUrl: new URL("../browser/preview1-worker.ts", import.meta.url).href,

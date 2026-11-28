@@ -31,6 +31,9 @@ export class GitProgramConflictError extends Error {
   }
 }
 
+const GIT_SCRIPT_MODE = 0o755;
+const READ_CHUNK_BYTES = 64 * 1024;
+
 const sameBytes = (left: Uint8Array | undefined, right: Uint8Array) =>
   left !== undefined &&
   left.length === right.length &&
@@ -63,8 +66,7 @@ export async function installGitProgram(
   let owned: number | undefined;
   try {
     await filesystem.asyncCall("mkdirp", [path.slice(0, path.lastIndexOf("/")) || "/"]);
-    if (await createScript(filesystem, path, bytes))
-      owned = (await filesystem.asyncCall("lookup", [path]))?.ino;
+    owned = await createOrAdoptScript(filesystem, path, bytes);
   } finally {
     filesystem.dispose();
   }
@@ -79,18 +81,74 @@ export async function installGitProgram(
   };
 }
 
-async function createScript(filesystem: FilesystemClient, path: string, bytes: Uint8Array) {
+async function createOrAdoptScript(
+  filesystem: FilesystemClient,
+  path: string,
+  bytes: Uint8Array,
+): Promise<number | undefined> {
   try {
     await filesystem.asyncCall("writeFile", [path, false, true], bytes);
-    return true;
+    const created = await resolveDirectFile(filesystem, path);
+    if (!created) throw new GitProgramConflictError(path);
+    await setExecutableMode(filesystem, created.handle, GIT_SCRIPT_MODE);
+    return created.ino;
   } catch (error) {
     if (!(error instanceof FilesystemError) || error.errno !== 20) throw error;
     // An identical script from an earlier install may be reused, but is not owned for deletion.
-    const entry = await filesystem.asyncCall("lookup", [path]);
-    if (entry?.kind !== "file" || !sameBytes(await filesystem.asyncCall("readFile", [path]), bytes))
-      throw new GitProgramConflictError(path);
-    return false;
+    // Pre-K1 installs wrote mode 0600; grant execute permission on the verified identical inode.
+    const existing = await resolveDirectFile(filesystem, path);
+    if (!existing || existing.size !== bytes.byteLength) throw new GitProgramConflictError(path);
+    const content = await readPinnedFile(filesystem, existing.handle, existing.size);
+    if (!sameBytes(content, bytes)) throw new GitProgramConflictError(path);
+    if (existing.mode !== undefined && (existing.mode & 0o100) === 0)
+      await setExecutableMode(filesystem, existing.handle, (existing.mode | 0o100) & 0o777);
+    return undefined;
   }
+}
+
+async function resolveDirectFile(
+  filesystem: FilesystemClient,
+  path: string,
+): Promise<{ readonly handle: number; readonly ino: number; readonly size: number; readonly mode?: number } | undefined> {
+  const root = (await filesystem.asyncCall("preopen", ["/"])) as number;
+  const resolved = (await filesystem.asyncCall("resolve", [root, path.slice(1), false])) as
+    | { node?: number }
+    | number;
+  if (typeof resolved === "number" || resolved.node === undefined) return undefined;
+  const stat = (await filesystem.asyncCall("stat", [resolved.node])) as {
+    kind: string;
+    ino: number;
+    size: number;
+    mode?: number;
+  };
+  if (stat.kind !== "file") return undefined;
+  return { handle: resolved.node, ino: stat.ino, size: stat.size, mode: stat.mode };
+}
+
+async function readPinnedFile(
+  filesystem: FilesystemClient,
+  handle: number,
+  size: number,
+): Promise<Uint8Array> {
+  const output = new Uint8Array(size);
+  let offset = 0;
+  while (offset < size) {
+    const length = Math.min(READ_CHUNK_BYTES, size - offset);
+    const chunk = (await filesystem.asyncCall("read", [handle, length, offset])) as Uint8Array;
+    if (!chunk.byteLength) break;
+    output.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return offset === size ? output : output.subarray(0, offset);
+}
+
+async function setExecutableMode(
+  filesystem: FilesystemClient,
+  handle: number,
+  mode: number,
+): Promise<void> {
+  const errno = (await filesystem.asyncCall("setMode", [handle, mode])) as number;
+  if (errno) throw new FilesystemError(errno, `setMode failed: errno ${errno}`);
 }
 
 /** Lookup does not follow a final symlink: only the created regular file, unchanged, is removed.

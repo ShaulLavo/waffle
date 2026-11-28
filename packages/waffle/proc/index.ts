@@ -29,7 +29,11 @@ export type {
   Executable,
   ResolvedExecutable,
   ExecutableLookup,
+  ExecutableMetadata,
   ExecutableRead,
+  ExecutableFileAdmission,
+  ExecutableAdmissionLimits,
+  ExecutableChunkReader,
 } from "./registry.js";
 export { ProcessTable } from "./table.js";
 export type { ProcessRecord, ProcessJob } from "./table.js";

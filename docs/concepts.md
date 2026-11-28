@@ -43,7 +43,7 @@ flowchart LR
   worker -->|posts| outcome["exited, signaled or start-failed"]
 ```
 
-The reservation snapshots argv, environment and working directory and retains the descriptors the child will inherit, so the parent can close them right away. Admission then walks the real filesystem tree to the registered path, which is why a missing file gives `ENOENT` and a directory gives `EACCES`. The adapter you registered decides what "launch" means. The bundled `preview1` worker runs a plain WASI command. Bun's adapter runs Bun compiled to WebAssembly. The `launching` and `launched` admission events mark the adapter's entry and exit, and a reservation alone is not proof that anything started.
+The reservation snapshots argv, environment and working directory and retains the descriptors the child will inherit, so the parent can close them right away. Admission then walks the real filesystem tree, which is why a missing file gives `ENOENT` and a directory gives `EACCES`. Explicit registrations run with their registered module and adapter. Unregistered executable files (`mode & 0100`) are admitted directly from the filesystem through a bounded, revision-bound snapshot: WebAssembly binaries compile through the interruption rewriter and launch on the default `preview1` worker, and `#!` scripts bind their admitted interpreter. The `launching` and `launched` admission events mark the adapter's entry and exit, and a reservation alone is not proof that anything started.
 
 ## Why a kill takes two steps
 

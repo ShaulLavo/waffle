@@ -988,6 +988,34 @@ export class MultiTabBackend implements FilesystemBackend {
     );
   }
 
+  prepareExecutableChunk(
+    path: string,
+    id: bigint,
+    version: bigint,
+    offset: number,
+    length: number,
+    cancelled: () => boolean,
+  ): Promise<Uint8Array | undefined> | undefined {
+    if (!this.isPreparedReadValid()) return undefined;
+    const admittedTerm = this.hostTerm;
+    return this.persistent!.prepareExecutableChunk(
+      path,
+      id,
+      version,
+      offset,
+      length,
+      () =>
+        cancelled() ||
+        this.hostTerm !== admittedTerm ||
+        (!this.isPreparedReadValid() && !this.leaseOnlyLapsed(admittedTerm)),
+    );
+  }
+
+  matchesExecutableSnapshot(path: string, id: bigint, version: bigint): boolean {
+    if (!this.isPreparedReadValid() || !this.persistent) return false;
+    return this.persistent.matchesExecutableSnapshot(path, id, version);
+  }
+
   prepare(operation: string, args: any[], _data: Uint8Array): void | Promise<void> {
     if (this.role !== "host" || !this.persistent || !this.isLeaseValid()) return;
     if (UNSUPPORTED_ATTACH_OPS.has(operation)) return;
@@ -4787,6 +4815,10 @@ export class MultiTabBackend implements FilesystemBackend {
         await this.handleHostPeerRead(session, admittedTerm, msg, reply, budget);
         return;
       }
+      if (msg.op === "readExecutableChunk") {
+        await this.handleHostPeerReadExecutableChunk(session, admittedTerm, msg, reply, budget);
+        return;
+      }
 
       await this.handleHostPeerGeneral(session, admittedTerm, msg, data, reply, budget);
     } finally {
@@ -5107,6 +5139,61 @@ export class MultiTabBackend implements FilesystemBackend {
       await this.publishHostPeerReadBytes(session, admittedTerm, budget, readBytes, reply);
       return;
     }
+  }
+
+  private async handleHostPeerReadExecutableChunk(
+    session: HostPeerSession,
+    admittedTerm: bigint,
+    msg: Extract<PeerMessage, { kind: "req" }>,
+    reply: (
+      partial: Omit<
+        Extract<PeerMessage, { kind: "res" }>,
+        "kind" | "hostTerm" | "sessionId" | "reqId" | "creditFrames" | "creditBytes"
+      >,
+    ) => void,
+    budget: LeaseRenewalBudget,
+  ): Promise<void> {
+    const persistent = this.persistent!;
+    const [path, id, version, offset, length] = msg.args as [
+      string,
+      bigint,
+      bigint,
+      number,
+      number,
+    ];
+    await this.ensurePeerLease(session, admittedTerm, budget);
+    const prep = persistent.prepareExecutableChunk(path, id, version, offset, length, () =>
+      this.peerAttemptStale(session, admittedTerm),
+    );
+    let chunk: Uint8Array | undefined;
+    if (prep) {
+      const coldBytes = await prep;
+      await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
+        this.enqueueHostSerial(() => {
+          this.assertPeerAttempt(session, admittedTerm);
+          chunk =
+            coldBytes && persistent.matchesExecutableSnapshot(path, id, version)
+              ? coldBytes
+              : undefined;
+        }),
+      );
+    } else {
+      await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
+        this.enqueueHostSerial(() => {
+          this.assertPeerAttempt(session, admittedTerm);
+          chunk = persistent.execute(
+            "readExecutableChunk",
+            [path, id, version, offset, length],
+            new Uint8Array(),
+          ) as Uint8Array | undefined;
+        }),
+      );
+    }
+    await this.hooks.beforeHostReplyPublish?.(msg.op, msg.reqId);
+    await this.ensurePeerLeaseAndPublish(session, admittedTerm, budget, () => {
+      if (chunk) reply({ ok: true, data: unsharedBytes(chunk), binary: true });
+      else reply({ ok: true, value: undefined });
+    });
   }
 
   private async tryColdPeerRead(
@@ -6170,6 +6257,11 @@ export class MultiTabBackend implements FilesystemBackend {
           this.executeLocalHostRead(persistent, admittedTerm, translated, cancelled),
         );
       }
+      if (operation === "readExecutableChunk") {
+        return await this.retryAfterLeaseRenewal(admittedTerm, cancelled, budget, () =>
+          this.executeLocalHostReadExecutableChunk(persistent, admittedTerm, translated, cancelled),
+        );
+      }
       const result = await this.retryAfterLeaseRenewal(admittedTerm, cancelled, budget, () =>
         this.executeLocalHostGeneral(
           persistent,
@@ -6221,6 +6313,48 @@ export class MultiTabBackend implements FilesystemBackend {
       });
       return readBytes;
     }
+  }
+
+  private async executeLocalHostReadExecutableChunk(
+    persistent: PersistentBackend,
+    admittedTerm: bigint,
+    translated: any[],
+    cancelled?: () => boolean,
+  ): Promise<Uint8Array | undefined> {
+    const [path, id, version, offset, length] = translated as [
+      string,
+      bigint,
+      bigint,
+      number,
+      number,
+    ];
+    const assertValid = () => this.assertLocalAttempt(admittedTerm, cancelled);
+    assertValid();
+    const prep = persistent.prepareExecutableChunk(path, id, version, offset, length, () =>
+      this.localAttemptStale(admittedTerm, cancelled),
+    );
+    if (prep) {
+      const coldBytes = await awaitUnlessCancelled(prep, cancelled);
+      let accepted: Uint8Array | undefined;
+      await this.enqueueHostSerial(() => {
+        assertValid();
+        accepted =
+          coldBytes && persistent.matchesExecutableSnapshot(path, id, version)
+            ? coldBytes
+            : undefined;
+      });
+      return accepted;
+    }
+    let chunk: Uint8Array | undefined;
+    await this.enqueueHostSerial(() => {
+      assertValid();
+      chunk = persistent.execute(
+        "readExecutableChunk",
+        [path, id, version, offset, length],
+        new Uint8Array(),
+      ) as Uint8Array | undefined;
+    });
+    return chunk;
   }
 
   private async executeLocalHostGeneral(

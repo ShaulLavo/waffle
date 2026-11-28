@@ -338,14 +338,17 @@ strings before returning. `cwd` must be absolute and `mode` must be X_OK (`1`); 
 invalid UTF-8, empty strings and NUL bytes return `-EINVAL` (`-28`). The returned positive
 request ID belongs to the calling process. `access_take(request)` is `-EAGAIN` (`-6`) until
 the asynchronous registry/filesystem check publishes, then consumes the request and returns
-zero or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). `access_cancel` retires
+zero or `-ENOENT` (`-44`), `-EACCES` (`-2`), `-ENOTDIR` (`-54`), or `-ELOOP` (`-32`). `access_cancel` retires
 ownership and causes a late completion to be discarded. Unknown or consumed IDs return
 `-EBADF` (`-8`). There are at most 64 live requests per process, and process death retires
 all of them. Queries call the same live `ExecutableRegistry.check(name, cwd)` used by spawn,
 without activating the module loader, supervisor, filesystem descriptors, or process launch.
-The result is point-in-time: spawn checks the live file and registration again, so an earlier
-success cannot authorize an unlinked or unregistered program. Other filesystem failures retain
-their WASI errno (unexpected failures are EIO, never invented ENOENT).
+For unregistered regular files, `X_OK` checks only canonical path traversal and execute
+permission (`0100`); it never reads file bytes, hydrates cold storage, or reserves staging.
+The result is point-in-time: spawn checks the live file, mode, and image format again, so an
+earlier `X_OK` success cannot authorize a file whose permissions, registration, or contents
+later fail admission. Other filesystem failures retain their WASI errno (unexpected failures
+are EIO, never invented ENOENT).
 
 The process broker owns worker requests because the filesystem worker has no executable registry.
 Reusing filesystem request kind 3 would couple storage to the optional process/module graph.
@@ -485,17 +488,24 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 
 | Error   | Host code | Guest WASI value | Cause                                                                                                     |
 | ------- | --------: | ---------------: | --------------------------------------------------------------------------------------------------------- |
-| ENOENT  |         2 |               44 | Missing executable or missing path component                                                              |
-| EACCES  |        13 |                2 | Directory or existing file without its admitted executable registration                                   |
-| ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
-| ELOOP   |        40 |               32 | Bounded interpreter-script recursion or an interpreter cycle                                              |
-| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
-| ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
-| EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
-| EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
+| ENOENT  |         2 |               44 | Missing executable or missing path component                                                                           |
+| EACCES  |        13 |                2 | Directory, socket, denied ancestor search, restricted policy, or unregistered regular file without execute permission  |
+| ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                                       |
+| ELOOP   |        40 |               32 | Symlink loop (>40 links), bounded interpreter-script recursion, or an interpreter cycle                                |
+| ENOEXEC |         8 |               45 | Unrecognized or malformed executable image/shebang, invalid Wasm at rewrite/compile, or invalid `_start`/`memory`      |
+| ENOMEM  |        12 |               48 | Allocation failure or executable source exceeding the 192 MiB admission size limit                                     |
+| EAGAIN  |        11 |                6 | Process/setup capacity, executable staging budget, or snapshot revision retries exhausted                              |
+| EIO     |         5 |               29 | Other loader or host setup failure                                                                                     |
 
-The current filesystem has no symlinks or name-length limits, so it does not
-produce ELOOP or ENAMETOOLONG; executing a directory uses EACCES, not EISDIR.
+Executing a directory uses `EACCES`, not `EISDIR`. Unregistered regular files with execute
+permission (`0100`) are admitted from one revision-bound snapshot: Waffle inspects at most
+259 bytes for a `#!` header or Wasm magic, reserves per-runtime staging (192 MiB and 32
+in-flight loads) before copying body chunks in 64 KiB ranges, compiles Wasm through the
+interruption rewriter, and launches the default `preview1` worker. If the inode revision
+changes mid-read, admission retries from a fresh walk and never mixes bytes across revisions.
+Ordinary shebang scripts bind their admitted interpreter module and adapter at admission; the
+interpreter then reads the live script pathname. Guest-only `startCommand` admission accepts
+ordinary executable Wasm files and preserves its refusal of shebang scripts.
 Loader, network, digest and arbitrary adapter exceptions are not evidence of an
 invalid executable and do not become ENOEXEC. RangeError allocation failures map
 to ENOMEM. Filesystem connection, Worker construction, postMessage and early

@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { createRuntime, type HostCommand, type Runtime } from "../index.js";
 import { defineProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { FilesystemClient } from "../fs/client.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 
 let runtime: Runtime | undefined;
@@ -185,6 +186,23 @@ test("live marker admission does not execute a deleted or replaced command", asy
     error: "ENOENT",
   });
   await owner.filesystem.writeFile("/usr/bin/fixture", "not a marker\n");
+  expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
+    kind: "start-failed",
+    error: "EACCES",
+  });
+  await owner.filesystem.resolvePath("/usr/bin/fixture");
+  const chmodClient = new FilesystemClient(owner.filesystem.fork());
+  try {
+    const rootDir = (await chmodClient.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await chmodClient.asyncCall("resolve", [
+      rootDir,
+      "usr/bin/fixture",
+      false,
+    ])) as { node: number };
+    expect(await chmodClient.asyncCall("setMode", [resolved.node, 0o755])).toBe(0);
+  } finally {
+    chmodClient.dispose();
+  }
   expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
     kind: "start-failed",
     error: "ENOEXEC",
@@ -472,6 +490,17 @@ test("a registered script rejects command interpreters but a live shebang rewrit
     ],
   });
   await owner.filesystem.writeFile("/shebang", "#!/bin/fixture --argument\ntext");
+  await owner.filesystem.resolvePath("/shebang");
+  const chmodClient = new FilesystemClient(owner.filesystem.fork());
+  try {
+    const rootDir = (await chmodClient.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await chmodClient.asyncCall("resolve", [rootDir, "shebang", false])) as {
+      node: number;
+    };
+    expect(await chmodClient.asyncCall("setMode", [resolved.node, 0o755])).toBe(0);
+  } finally {
+    chmodClient.dispose();
+  }
   const shell = await commandShell(owner, cleanups);
   expect(await (await shell.spawn("/registered")).collect()).toMatchObject({
     kind: "start-failed",

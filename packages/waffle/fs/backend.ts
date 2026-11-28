@@ -13,7 +13,13 @@ import {
   type MutationResult,
   type PublicationEffect,
 } from "./publication.js";
-import { type FileIdentity, type IdentityReservation, IdentityAllocator } from "./file-identity.js";
+import {
+  type FileIdentity,
+  type FileId,
+  type FileVersion,
+  type IdentityReservation,
+  IdentityAllocator,
+} from "./file-identity.js";
 import type { PublicationBuffers } from "./publication-internal.js";
 import { type FileHandle, type FileStat, type ResolvedPath } from "../core/index.js";
 import {
@@ -26,9 +32,26 @@ import {
   type ProbeKind,
 } from "../core/filesystem.js";
 import { MemFS, type Node, type NamespacePlan } from "./memory.js";
-import { FilesystemError, type FilesystemIdentity } from "./protocol.js";
+import { FilesystemError, PAGE, type FilesystemIdentity } from "./protocol.js";
 import { machineIdFromWorkspace, SharedFilesystemState, type SharedSegment } from "./shared.js";
 import { validateMachineId } from "../core/devices.js";
+
+/** Maximum chunk size for revision-bound executable reads; fits inline and below MultiTab frames. */
+export const EXECUTABLE_CHUNK_BYTES = PAGE;
+
+export type ExecutablePathMetadata =
+  | {
+      readonly path: string;
+      readonly kind: "file";
+      readonly mode: number;
+      readonly size: number;
+      readonly id: FileId;
+      readonly version: FileVersion;
+    }
+  | {
+      readonly path: string;
+      readonly kind: "dir" | "socket";
+    };
 
 /** Storage boundary. 3b can add asynchronous loading/commit without changing guest transport. */
 export interface FilesystemBackend {
@@ -98,6 +121,17 @@ export interface FilesystemBackend {
     length: number,
     cancelled: () => boolean,
   ): Promise<Uint8Array> | undefined;
+  /** Select a bounded cold revision-checked executable chunk before asynchronous storage work. */
+  prepareExecutableChunk?(
+    path: string,
+    id: bigint,
+    version: bigint,
+    offset: number,
+    length: number,
+    cancelled: () => boolean,
+  ): Promise<Uint8Array | undefined> | undefined;
+  /** Verify a canonical executable path still resolves to the exact admitted revision and +x mode. */
+  matchesExecutableSnapshot?(path: string, id: bigint, version: bigint): boolean;
   /** Lazy storage reads finish before the service acquires its mutation lock. */
   prepare?(operation: string, args: any[], data: Uint8Array): void | Promise<void>;
   waitForDirtyCapacity?(changed: number, cancelled: () => boolean): Promise<void>;
@@ -536,6 +570,10 @@ export class MemoryBackend implements FilesystemBackend {
           ? { path, kind: node.kind, target: node.target }
           : { path, kind: node.kind };
       }
+      case "resolveExecutable":
+        return this.resolveExecutable(a);
+      case "readExecutableChunk":
+        return this.readExecutableChunk(a, b, c, args[3], args[4]);
       case "lookup":
         return this.lookup(a);
       case "statPath":
@@ -551,6 +589,94 @@ export class MemoryBackend implements FilesystemBackend {
       default:
         throw new FilesystemError(52, `unknown filesystem operation ${operation}`);
     }
+  }
+  resolveExecutable(path: unknown): ExecutablePathMetadata | undefined {
+    if (typeof path !== "string" || !path.startsWith("/"))
+      throw new FilesystemError(28, "executable resolution requires an absolute path");
+    const resolved = this.fs.resolveAbsolute(path, true);
+    if (typeof resolved === "number") throw new FilesystemError(resolved);
+    if (resolved.node === undefined) return undefined;
+    const node = this.fs.nodeForHandle(resolved.node);
+    if (node.kind === "dir" || node.kind === "socket")
+      return { path: resolved.canonicalPath, kind: node.kind };
+    if (node.kind !== "file") return undefined;
+    const shared = this.shared.hasFile(resolved.node)
+      ? this.shared.executableMetadata(resolved.node)
+      : undefined;
+    if (shared) {
+      return {
+        path: resolved.canonicalPath,
+        kind: "file",
+        mode: shared.mode,
+        size: shared.size,
+        id: shared.id,
+        version: shared.version,
+      };
+    }
+    const meta = this.readMetadata(node);
+    return {
+      path: resolved.canonicalPath,
+      kind: "file",
+      mode: meta.mode ?? node.mode,
+      size: meta.size,
+      id: meta.id,
+      version: meta.version,
+    };
+  }
+  matchesExecutableSnapshot(path: string, id: bigint, version: bigint): boolean {
+    if (!path.startsWith("/")) return false;
+    const resolved = this.fs.resolveAbsolute(path, true);
+    if (typeof resolved === "number" || resolved.node === undefined) return false;
+    const node = this.fs.nodeForHandle(resolved.node);
+    if (node.kind !== "file") return false;
+    const shared = this.shared.hasFile(resolved.node)
+      ? this.shared.executableMetadata(resolved.node)
+      : undefined;
+    if (shared)
+      return shared.id === id && shared.version === version && (shared.mode & 0o100) !== 0;
+    const meta = this.readMetadata(node);
+    const mode = meta.mode ?? node.mode;
+    return meta.id === id && meta.version === version && (mode & 0o100) !== 0;
+  }
+  readExecutableChunk(
+    path: unknown,
+    id: unknown,
+    version: unknown,
+    offset: unknown,
+    length: unknown,
+  ): Uint8Array<ArrayBuffer> | undefined {
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/") ||
+      typeof id !== "bigint" ||
+      typeof version !== "bigint" ||
+      typeof offset !== "number" ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      typeof length !== "number" ||
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      length > EXECUTABLE_CHUNK_BYTES
+    )
+      throw new FilesystemError(28, "invalid executable chunk read arguments");
+    const resolved = this.fs.resolveAbsolute(path, true);
+    if (typeof resolved === "number" || resolved.node === undefined) return undefined;
+    const node = this.fs.nodeForHandle(resolved.node);
+    if (node.kind !== "file") return undefined;
+    if (this.shared.hasFile(resolved.node)) {
+      return this.shared.readExecutableRange(
+        resolved.node,
+        id as FileId,
+        version as FileVersion,
+        offset,
+        length,
+      );
+    }
+    const identity = this.ensureIdentity(node);
+    if (identity.id !== id || identity.version !== version) return undefined;
+    if ((node.mode & 0o100) === 0) return undefined;
+    if (offset > node.data.byteLength || length > node.data.byteLength - offset) return undefined;
+    return new Uint8Array(node.data.subarray(offset, offset + length));
   }
   private statPath(path: string, follow: boolean): unknown {
     const node = this.fs.lookup(path, follow);

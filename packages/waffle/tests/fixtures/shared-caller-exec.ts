@@ -16,6 +16,7 @@ import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pip
 import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { FilesystemSection, type FilesystemIdentity } from "../../fs/protocol.js";
+import { FilesystemClient } from "../../fs/client.js";
 
 export type SharedExecMode =
   | "replace"
@@ -287,6 +288,17 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     await runtime.filesystem.writeFile("/source", "registered");
     await runtime.filesystem.writeFile("/held-host", "registered");
     await runtime.filesystem.writeFile("/script", "#!/source\n");
+    await runtime.filesystem.resolvePath("/script");
+    const chmodClient = new FilesystemClient(runtime.filesystem.fork());
+    try {
+      const rootDir = (await chmodClient.asyncCall("preopen", ["/"])) as number;
+      const resolved = (await chmodClient.asyncCall("resolve", [rootDir, "script", false])) as {
+        node: number;
+      };
+      assert.equal(await chmodClient.asyncCall("setMode", [resolved.node, 0o755]), 0);
+    } finally {
+      chmodClient.dispose();
+    }
     await runtime.filesystem.writeFile("/still-usable", "original runtime filesystem");
     const service = await runtime.processes();
     const owner = processOwner;

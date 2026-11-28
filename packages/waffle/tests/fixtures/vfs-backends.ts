@@ -164,6 +164,7 @@ function assertUnsharedMessage(value: unknown): void {
 
 class InMemoryBroadcastHub {
   private channels = new Map<string, Set<InMemoryChannel>>();
+  onMessage?: (message: unknown) => void;
 
   create(name: string): BroadcastChannelLike {
     const channel = new InMemoryChannel(this, name);
@@ -174,6 +175,7 @@ class InMemoryBroadcastHub {
   }
 
   deliver(sender: InMemoryChannel, name: string, message: unknown): void {
+    this.onMessage?.(message);
     const peers = this.channels.get(name);
     if (!peers) return;
     assertUnsharedMessage(message);
@@ -218,6 +220,16 @@ class InMemoryPersistentStore {
   payloads = new Map<string, Uint8Array>();
   epoch = 0;
   lastExclusiveEpoch = 0;
+  wholeReads = 0;
+  rangeReads = 0;
+  ranges: { key: string; offset: number; length: number }[] = [];
+  onRangeRead?: (key: string, offset: number, length: number) => Promise<void> | void;
+
+  resetCounters(): void {
+    this.wholeReads = 0;
+    this.rangeReads = 0;
+    this.ranges = [];
+  }
 
   openStorage(
     locks?: LockManagerLike,
@@ -283,9 +295,17 @@ class InMemoryPersistentStore {
       lastExclusiveEpoch: this.lastExclusiveEpoch,
       verifyEpoch: () => Promise.resolve(!closed && this.epoch === myEpoch),
       load: async () => (this.index ? structuredClone(this.index) : undefined),
-      read: readPayload,
-      readRange: async (key, range) =>
-        (await readPayload(key)).slice(range.offset, range.offset + range.length),
+      read: async (key: string) => {
+        this.wholeReads++;
+        return readPayload(key);
+      },
+      readRange: async (key, range) => {
+        this.rangeReads++;
+        this.ranges.push({ key, offset: range.offset, length: range.length });
+        await this.onRangeRead?.(key, range.offset, range.length);
+        range.signal?.throwIfAborted();
+        return (await readPayload(key)).slice(range.offset, range.offset + range.length);
+      },
       retainPayload: () => ({ release() {} }),
       checkPayload: (key) => {
         if (!this.payloads.has(key)) throw new FilesystemError(44, `missing payload ${key}`);
@@ -499,6 +519,147 @@ export async function openVfsBackend(kind: VfsBackendKind): Promise<VfsBackendHa
       return forkReservedConnection(target.client, target.service, reserveHandles);
     },
     async close() {
+      await peer.close();
+      await host.close();
+    },
+  };
+}
+
+interface ColdVfsCounters {
+  readonly wholeReads: number;
+  readonly rangeReads: number;
+  readonly ranges: readonly {
+    readonly key: string;
+    readonly offset: number;
+    readonly length: number;
+  }[];
+  readonly maxFrameBytes: number;
+}
+
+export interface ColdVfsFixture {
+  readonly backend: FilesystemBackend;
+  readonly service: FilesystemService;
+  readonly client: FilesystemClient;
+  readonly hostClient?: FilesystemClient;
+  counters(): ColdVfsCounters;
+  resetCounters(): void;
+  pauseNextRange(): { readonly entered: Promise<void>; release(): void };
+  forkConnection(): FilesystemConnection;
+  close(): Promise<void>;
+}
+
+function measureFrameBytes(value: unknown): number {
+  if (!value || typeof value !== "object") return 0;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (value instanceof ArrayBuffer) return value.byteLength;
+  let total = 0;
+  for (const item of Array.isArray(value) ? value : Object.values(value)) {
+    total += measureFrameBytes(item);
+  }
+  return total;
+}
+
+export async function openColdVfsFixture(
+  kind: "persistent" | "multitab-peer",
+  seed: (client: FilesystemClient) => Promise<void>,
+): Promise<ColdVfsFixture> {
+  const store = new InMemoryPersistentStore();
+  // Seed and flush to storage, then close completely so reopened files start cold.
+  const seedStorage = await store.openStorage();
+  const seedBackend = await PersistentBackend.open(seedStorage, { intervalMs: 0 });
+  const seedService = new FilesystemService(seedBackend);
+  const seedPair = createFilesystemConnection();
+  seedService.connect(seedPair.server);
+  const seedClient = new FilesystemClient(seedPair.client);
+  try {
+    await seed(seedClient);
+    await seedClient.asyncCall("flush");
+  } finally {
+    seedClient.dispose();
+    await seedService.shutdown();
+    await seedBackend.close();
+    seedService.dispose();
+  }
+  store.resetCounters();
+
+  let maxFrameBytes = 0;
+  const gates: (() => void)[] = [];
+  const pauseNextRange = () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let armed = true;
+    store.onRangeRead = async () => {
+      if (!armed) return;
+      armed = false;
+      entered.resolve();
+      await gate.promise;
+    };
+    gates.push(gate.resolve);
+    return { entered: entered.promise, release: gate.resolve };
+  };
+  const counters = (): ColdVfsCounters => ({
+    wholeReads: store.wholeReads,
+    rangeReads: store.rangeReads,
+    ranges: store.ranges.slice(),
+    maxFrameBytes,
+  });
+  const resetCounters = () => {
+    store.resetCounters();
+    maxFrameBytes = 0;
+  };
+
+  if (kind === "persistent") {
+    const storage = await store.openStorage();
+    const backend = await PersistentBackend.open(storage, { intervalMs: 0 });
+    const service = new FilesystemService(backend);
+    const pair = createFilesystemConnection();
+    service.connect(pair.server);
+    const client = new FilesystemClient(pair.client);
+    return {
+      backend,
+      service,
+      client,
+      counters,
+      resetCounters,
+      pauseNextRange,
+      forkConnection: () => forkReservedConnection(client, service),
+      async close() {
+        for (const release of gates) release();
+        client.dispose();
+        await service.shutdown();
+        await backend.close();
+        service.dispose();
+      },
+    };
+  }
+
+  const broker = new InMemoryLockBroker();
+  const hub = new InMemoryBroadcastHub();
+  hub.onMessage = (message) => {
+    const size = measureFrameBytes(message);
+    if (size > maxFrameBytes) maxFrameBytes = size;
+  };
+  const name = `cold-exec-${crypto.randomUUID()}`;
+  const host = await openMultiTabNode(broker, hub, store, name, "tab-host");
+  const peer = await openMultiTabNode(broker, hub, store, name, "tab-peer");
+  if (host.backend.currentRole !== "host" || peer.backend.currentRole !== "peer") {
+    await peer.close();
+    await host.close();
+    throw new Error(
+      `unexpected roles: host=${host.backend.currentRole} peer=${peer.backend.currentRole}`,
+    );
+  }
+  return {
+    backend: peer.backend,
+    service: peer.service,
+    client: peer.client,
+    hostClient: host.client,
+    counters,
+    resetCounters,
+    pauseNextRange,
+    forkConnection: () => forkReservedConnection(peer.client, peer.service),
+    async close() {
+      for (const release of gates) release();
       await peer.close();
       await host.close();
     },

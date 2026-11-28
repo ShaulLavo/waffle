@@ -8,7 +8,7 @@ New files start with mode `0600`, and new directories start with mode `0700`. Re
 
 ## Query
 
-`FileSystem.permissions(handle)` returns `{ mode, modeSupported, access, accessSupported }`. An adapter without authoritative mode returns `undefined`. In `access`, a clear bit within `accessSupported` means access is denied. Access uses read `4`, write `2`, and search `1`. Directories report `accessSupported` as `7`, covering read, write, and search. Regular files report `accessSupported` as `6`, covering read and write. Stored file execute bits appear in `mode`, and the separate program registry governs executable admission.
+`FileSystem.permissions(handle)` returns `{ mode, modeSupported, access, accessSupported }`. An adapter without authoritative mode returns `undefined`. In `access`, a clear bit within `accessSupported` means access is denied. Access uses read `4`, write `2`, and search `1`. Directories report `accessSupported` as `7`, covering read, write, and search. Regular files report `accessSupported` as `6`, covering read and write. Stored regular-file execute permission (`0100`) governs ordinary unregistered filesystem execution and `X_OK`, while explicit program registrations keep their own contract. An execute-only regular file (`0100`) can execute without granting read permission to `readFile` or `path_open`.
 
 Directory reads list names. Directory writes modify entries and require both write and search for actual mutations. Path resolution checks each traversed directory's search bit, including dot segments. Querying a directory's own metadata requires search on its ancestors, not read or search on that final directory. Missing paths and denied traversal remain different errors.
 

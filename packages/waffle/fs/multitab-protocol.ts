@@ -186,6 +186,8 @@ const PURE_STATELESS_READ_OPS = new Set<string>([
   "lookup",
   "listFiles",
   "resolvePath",
+  "resolveExecutable",
+  "readExecutableChunk",
   "statPath",
   "stat",
   "permissions",

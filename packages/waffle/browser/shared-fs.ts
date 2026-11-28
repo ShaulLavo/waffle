@@ -770,6 +770,24 @@ export class SharedFilesystem {
     await this.drain();
     return this.request("resolvePath", [path]);
   }
+  /** Canonical executable walk (follows final symlinks); metadata only, without reading bytes. */
+  async resolveExecutable(
+    path: string,
+  ): Promise<import("../fs/backend.js").ExecutablePathMetadata | undefined> {
+    await this.drain();
+    return this.request("resolveExecutable", [path]);
+  }
+  /** Revision-bound chunk read for an execute-permitted file; returns undefined if changed. */
+  async readExecutableChunk(
+    path: string,
+    id: bigint,
+    version: bigint,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array | undefined> {
+    await this.drain();
+    return this.request("readExecutableChunk", [path, id, version, offset, length]);
+  }
   /** Read metadata for a single path without reading file bytes or listing directory children. */
   async stat(path: string, options?: StatOptions): Promise<PathStat | undefined> {
     await this.drain();

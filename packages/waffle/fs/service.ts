@@ -214,7 +214,12 @@ interface ShutdownOwner {
 interface PreparedRequest {
   handles: number[];
   failure?: { error: unknown };
-  read?: { value: unknown; startEpoch?: number; startVersion?: string };
+  read?: {
+    value: unknown;
+    startEpoch?: number;
+    startVersion?: string;
+    executable?: { readonly path: string; readonly id: bigint; readonly version: bigint };
+  };
 }
 /** One serial owner of the tree. No request ever waits for a guest acknowledgment. */
 export class FilesystemService {
@@ -1753,8 +1758,25 @@ export class FilesystemService {
   ): boolean {
     const read = prepared?.read;
     if (!read) return false;
+    if (read.executable) return false;
     if (read.startEpoch !== undefined && Atomics.load(epoch, 0) !== read.startEpoch) return true;
     return read.startVersion !== undefined && this.backend.readVersion?.() !== read.startVersion;
+  }
+  private resolvePreparedRead(
+    prepared: PreparedRequest | undefined,
+  ): { value: unknown } | undefined {
+    const read = prepared?.read;
+    if (!read) return undefined;
+    if (this.backend.isPreparedReadValid && !this.backend.isPreparedReadValid()) return undefined;
+    if (read.executable) {
+      const valid = this.backend.matchesExecutableSnapshot?.(
+        read.executable.path,
+        read.executable.id,
+        read.executable.version,
+      );
+      return { value: valid === false ? undefined : read.value };
+    }
+    return { value: read.value };
   }
   private dirtyRetryChange(error: unknown): number | undefined {
     if (
@@ -1836,10 +1858,7 @@ export class FilesystemService {
         else opened = this.beginEpochMutation(epoch);
       }
       const payload = bytes.subarray(inputLength, inputLength + dataLength);
-      const preparedRead =
-        prepared?.read && (!this.backend.isPreparedReadValid || this.backend.isPreparedReadValid())
-          ? prepared.read
-          : undefined;
+      const preparedRead = this.resolvePreparedRead(prepared);
       if (operation === "write" || operation === "append") session.inFlightWrites.add(id);
       const value = preparedRead
         ? this.finishResult(session, id, operation, preparedRead.value)
@@ -2023,6 +2042,17 @@ export class FilesystemService {
       );
       if (read) return this.prepareDescriptorRead(session, id, buffer, operation, args, read);
     }
+    if (operation === "readExecutableChunk") {
+      const read = this.backend.prepareExecutableChunk?.(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        () => sessionRevoked(session) || requestCancelled(buffer),
+      );
+      if (read) return this.prepareExecutableChunkRead(session, id, buffer, args, read);
+    }
     const preparation =
       operation === "dirtyWait"
         ? this.backend.waitForDirtyCapacity?.(
@@ -2061,6 +2091,25 @@ export class FilesystemService {
     this.checkRequest(session, operation, args, continuation.handles);
     const capture = read.then((value) => {
       continuation.read = { value, startEpoch, startVersion };
+    });
+    this.joinPreparation(session, id, buffer, continuation, capture);
+    return continuation;
+  }
+  private prepareExecutableChunkRead(
+    session: Session,
+    id: number,
+    buffer: FilesystemRequestBuffer,
+    args: unknown[],
+    read: Promise<Uint8Array | undefined>,
+  ): PreparedRequest {
+    const continuation: PreparedRequest = { handles: [] };
+    const executable = {
+      path: args[0] as string,
+      id: args[1] as bigint,
+      version: args[2] as bigint,
+    };
+    const capture = read.then((value) => {
+      continuation.read = { value, executable };
     });
     this.joinPreparation(session, id, buffer, continuation, capture);
     return continuation;

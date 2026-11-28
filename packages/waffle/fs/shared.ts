@@ -1529,6 +1529,96 @@ export class SharedFilesystemState {
       this.unlock(this.at(slot, FILE_LOCK), owner);
     }
   }
+  /** Read mode, size, and file identity under one file lock for canonical executable admission. */
+  executableMetadata(
+    handle: FileHandle,
+    revoked?: () => boolean,
+    owner = this.lockOwner,
+  ):
+    | {
+        readonly mode: number;
+        readonly size: number;
+        readonly id: FileId;
+        readonly version: FileVersion;
+      }
+    | undefined {
+    const slot = this.findSlot(handle);
+    if (!slot) return undefined;
+    this.lock(this.at(slot, FILE_LOCK), revoked, owner);
+    try {
+      const base = slot * SLOT_WORDS;
+      if (this.slots[base + HANDLE] !== handle + 1 || this.slots[base] !== 1) return undefined;
+      const id = readIdentityWords(this.slots, base + FILE_ID);
+      if (id === 0n) return undefined;
+      const mode = Atomics.load(this.slots, base + MODE);
+      return {
+        mode: mode < 0 ? 0o600 : mode,
+        size: Atomics.load(this.slots, base + FILE_SIZE),
+        id: id as FileId,
+        version: readIdentityWords(this.slots, base + FILE_VERSION) as FileVersion,
+      };
+    } finally {
+      this.unlock(this.at(slot, FILE_LOCK), owner);
+    }
+  }
+  /** Copy a byte range only while handle, execute mode, and exact file revision still match. */
+  readExecutableRange(
+    handle: FileHandle,
+    expectedId: FileId,
+    expectedVersion: FileVersion,
+    offset: number,
+    length: number,
+    revoked?: () => boolean,
+    owner = this.lockOwner,
+  ): Uint8Array<ArrayBuffer> | undefined {
+    const slot = this.findSlot(handle);
+    if (!slot) return undefined;
+    this.lock(this.at(slot, FILE_LOCK), revoked, owner);
+    try {
+      return this.copyExecutableRangeLocked(
+        slot,
+        handle,
+        expectedId,
+        expectedVersion,
+        offset,
+        length,
+      );
+    } finally {
+      this.unlock(this.at(slot, FILE_LOCK), owner);
+    }
+  }
+  private copyExecutableRangeLocked(
+    slot: number,
+    handle: FileHandle,
+    expectedId: FileId,
+    expectedVersion: FileVersion,
+    offset: number,
+    length: number,
+  ): Uint8Array<ArrayBuffer> | undefined {
+    const base = slot * SLOT_WORDS;
+    if (this.slots[base + HANDLE] !== handle + 1 || this.slots[base] !== 1) return undefined;
+    if (!(this.slots[base + REVISION_STATE]! & RESIDENT))
+      throw new MissingDataError("shared filesystem file has not been loaded");
+    const mode = Atomics.load(this.slots, base + MODE);
+    if (mode >= 0 && (mode & 0o100) === 0) return undefined;
+    const id = readIdentityWords(this.slots, base + FILE_ID);
+    const version = readIdentityWords(this.slots, base + FILE_VERSION);
+    if (id !== expectedId || version !== expectedVersion) return undefined;
+    const size = Atomics.load(this.slots, base + FILE_SIZE);
+    if (offset < 0 || length < 0 || offset > size || length > size - offset) return undefined;
+    const out = new Uint8Array(length);
+    let copied = 0;
+    while (copied < length) {
+      const position = offset + copied;
+      const page =
+        Atomics.load(this.pages, this.pageAt(slot, Math.floor(position / DATA_PAGE_BYTES))) - 1;
+      const inPage = position % DATA_PAGE_BYTES;
+      const count = Math.min(length - copied, DATA_PAGE_BYTES - inPage);
+      out.set(this.segmentFor(page).subarray(inPage, inPage + count), copied);
+      copied += count;
+    }
+    return out;
+  }
   /* Direct client paths. A live file's size, timestamp and page entries below its size change only
    * under its file lock; capacity and the page entries above it change only under the global lock.
    * Each direct path holds the lock covering every field it touches, so it uses plain Int32 reads

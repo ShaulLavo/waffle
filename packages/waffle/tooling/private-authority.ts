@@ -61,6 +61,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
+  "proc/executable-admission.ts":
+    "Page-owned executable snapshot admission, not imported by the guest bootstrap.",
   "proc/stub.ts": "Page-only lazy process facade, not a guest Worker implementation.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
   "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",

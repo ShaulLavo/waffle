@@ -8,6 +8,7 @@ import {
   type RuntimeReservations,
 } from "./memory/reservations.js";
 import {
+  preview1Launcher,
   ProgramCollection,
   type ProgramsOptions,
   type RuntimePrograms,
@@ -111,6 +112,8 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "beginRuntimeDispose"
   | "ownershipRetained"
+  | "resolveExecutable"
+  | "readExecutableChunk"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -501,11 +504,54 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const adapters = new Map<string, AdapterExecution>();
   const programs = new Map<string, Executable | ScriptExecutable | CommandExecutable>();
   let registryActivation: Promise<ExecutableRegistry> | undefined;
+  const compileOwnedWasm = async (
+    snapshot: Uint8Array<ArrayBuffer>,
+    sourceStart?: number,
+    sourceEnd?: number,
+  ): Promise<WebAssembly.Module> => {
+    const { compileInterruptibleOwned, programStage } =
+      await import("./interrupt/loader-internal.js");
+    if (sourceStart !== undefined && sourceEnd !== undefined)
+      programStage("source", sourceStart, { bytes: snapshot.byteLength }, sourceEnd);
+    const { inspectThreadSource, declareThreadModule } = await import("./memory/declarations.js");
+    const threaded = inspectThreadSource(snapshot);
+    const compiled = await compileInterruptibleOwned(
+      snapshot,
+      threaded ? "supervised-thread" : "ordinary",
+    );
+    if (threaded) declareThreadModule(compiled, threaded);
+    return compiled;
+  };
+  const defaultLauncher = options.programs?.launcher ?? preview1Launcher;
+  const defaultExecution: AdapterExecution = Object.freeze({
+    kind: "guest",
+    launch: (context: ProcessContext) =>
+      ownLaunch(() =>
+        defaultLauncher(
+          { ...context, identity: createProcessIdentity(context, hostIdentity) },
+          service!,
+        ),
+      ),
+  });
   const getRegistry = (): Promise<ExecutableRegistry> => {
     registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
       registry = new ExecutableRegistry(
         (path) => filesystem.resolvePath(path),
         (path) => filesystem.readFile(path),
+        {
+          resolve: (path) => filesystem.resolveExecutable(path),
+          readChunk: (path, id, version, offset, length) =>
+            filesystem.readExecutableChunk(path, id, version, offset, length),
+          compileWasm: async (snapshot, assertActive) => {
+            assertLive();
+            assertActive();
+            const compiled = await compileOwnedWasm(snapshot);
+            assertLive();
+            assertActive();
+            return compiled;
+          },
+          defaultExecution,
+        },
       );
       for (const [name, executable] of programs) registry.register(name, executable);
       return registry;
@@ -559,18 +605,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         // Function loaders need a private snapshot before an asynchronous import can yield;
         // direct sources were copied at registration and are already fixed and unshared.
         const snapshot = typeof ownedSource === "function" ? new Uint8Array(bytes) : ownedSource;
-        const { compileInterruptibleOwned, programStage } =
-          await import("./interrupt/loader-internal.js");
-        if (sourceStart !== undefined && sourceEnd !== undefined)
-          programStage("source", sourceStart, { bytes: snapshot.byteLength }, sourceEnd);
-        const { inspectThreadSource, declareThreadModule } =
-          await import("./memory/declarations.js");
-        const threaded = inspectThreadSource(snapshot);
-        const compiled = await compileInterruptibleOwned(
-          snapshot,
-          threaded ? "supervised-thread" : "ordinary",
-        );
-        if (threaded) declareThreadModule(compiled, threaded);
+        const compiled = await compileOwnedWasm(snapshot, sourceStart, sourceEnd);
         assertLive();
         onLoad?.({ kind: "loaded" });
         sourceOrModule = compiled;

@@ -244,10 +244,17 @@ be canceled by a later `..`; a regular file used as a directory or given a trail
 produces `ENOTDIR` (shell status 126). Absolute page paths treat the parent of `/` as `/`,
 without weakening the separate capability-relative WASI resolver. A missing file produces
 `ENOENT` (shell status 127).
-A directory or an existing regular file without a registered program produces `EACCES`
-(shell status 126); directory diagnostics explicitly identify the directory. Deleting a registered
-file or replacing it with a directory therefore prevents future execution. Releasing a registration
-leaves its file untouched, so an existing unregistered marker is non-runnable rather than missing.
+A directory, a socket, or an unregistered regular file without execute permission (`0100`)
+produces `EACCES` (shell status 126); directory diagnostics explicitly identify the directory.
+An unregistered regular file with execute permission is admitted from one canonical snapshot
+bound to its inode identity and content revision. Admission reads at most 259 header bytes
+first, reserves bounded staging before copying 64 KiB body chunks (including directly from
+cold persistence or across tabs without full hydration), compiles WebAssembly through the
+interruption rewriter into the shared module cache, and launches the default `preview1`
+worker. Unrecognized or malformed executable bytes produce `ENOEXEC`. Ordinary `#!` scripts
+bind their admitted interpreter at admission while the interpreter reads the live script
+pathname. Deleting a registered file or replacing it with a directory still prevents future
+execution, and releasing a registration leaves a `0600` marker non-runnable (`EACCES`).
 
 The low-level `ExecutableRegistry` remains usable with opaque names when constructed without a
 filesystem lookup. Supplying a lookup enables the same canonical path and live-file admission
@@ -545,7 +552,7 @@ is -64. Spawn reserves inherited capabilities before returning the child PID.
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `spawn(ptr, len)`                                           | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                    |
 | `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`  | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                          |
-| `access_take(request)`                                      | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`). |
+| `access_take(request)`                                      | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file or executable regular file (`0100`) passes metadata admission, or `-ENOENT` (`-44`), `-EACCES` (`-2`), `-ENOTDIR` (`-54`), or `-ELOOP` (`-32`). A consumed or unknown request returns `-EBADF` (`-8`). |
 | `access_cancel(request)`                                    | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                     |
 | `pipe(out)`                                                 | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                       |
 | `dup(fd)`                                                   | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                             |

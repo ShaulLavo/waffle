@@ -2,7 +2,20 @@ import { objectFreeze } from "./intrinsics.ts";
 import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
-import type { ProcessContext, ProcessHandle } from "./types.js";
+import { ProcessErrno, ProcessError, type ProcessContext, type ProcessHandle } from "./types.js";
+import {
+  ExecutableStagingBudget,
+  MAX_REVISION_RETRIES,
+  MAX_SHEBANG_DEPTH,
+  parseShebang,
+  readExecutableSnapshot,
+  resolveExecutableLimits,
+  type CanonicalExecutableFile,
+  type ExecutableAdmissionLimits,
+  type ExecutableChunkReader,
+} from "./executable-admission.js";
+
+export type { ExecutableAdmissionLimits, ExecutableChunkReader };
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
@@ -10,22 +23,48 @@ export interface AdapterExecution {
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
 }
 
+export interface ExecutableMetadata {
+  readonly path: string;
+  readonly kind: "file" | "dir" | "symlink" | "socket";
+  readonly target?: string;
+  readonly mode?: number;
+  readonly size?: number;
+  readonly id?: bigint;
+  readonly version?: bigint;
+}
+
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
 export type ExecutableLookup = (
   path: string,
-) =>
-  | { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" }
-  | undefined
-  | Promise<
-      { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" } | undefined
-    >;
+) => ExecutableMetadata | undefined | Promise<ExecutableMetadata | undefined>;
 export type ExecutableRead = (
   path: string,
 ) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
 
-const MAX_SHEBANG_DEPTH = 4;
-const MAX_SHEBANG_BYTES = 256;
+export interface ExecutableFileAdmission {
+  readonly resolve: ExecutableLookup;
+  readonly readChunk: ExecutableChunkReader;
+  readonly compileWasm: (
+    bytes: Uint8Array<ArrayBuffer>,
+    assertActive: () => void,
+  ) => Promise<WebAssembly.Module>;
+  readonly defaultExecution: AdapterExecution;
+  readonly defaultAdapter?: string;
+  readonly limits?: Partial<ExecutableAdmissionLimits>;
+}
+
 const MAX_SYMLINK_EXPANSIONS = 40;
+const DEFAULT_VFS_ADAPTER = "preview1";
+
+function isCanonicalFile(file: ExecutableMetadata): file is CanonicalExecutableFile {
+  return (
+    file.kind === "file" &&
+    typeof file.mode === "number" &&
+    typeof file.size === "number" &&
+    typeof file.id === "bigint" &&
+    typeof file.version === "bigint"
+  );
+}
 
 function rejectNonExecutableNode(file: {
   readonly kind: "file" | "dir" | "symlink" | "socket";
@@ -48,6 +87,17 @@ function symlinkExpansionBlocked(
   expansions: number,
 ): boolean {
   return seen.has(path) || expansions >= MAX_SYMLINK_EXPANSIONS;
+}
+
+function shebangArgv(
+  argv: readonly string[] | undefined,
+  interpreter: string,
+  argument: string | undefined,
+  scriptName: string,
+): readonly string[] | undefined {
+  if (!argv) return undefined;
+  const prefix = argument ? [interpreter, argument, scriptName] : [interpreter, scriptName];
+  return prefix.concat(argv.slice(1));
 }
 
 export interface Executable {
@@ -142,11 +192,25 @@ export class ExecutableRegistry {
   private readonly entries = new Map<string, RegisteredExecutable | ScriptExecutable>();
   private readonly modules = new WeakMap<Executable["module"], Promise<WebAssembly.Module>>();
   private readonly commands = new WeakMap<RegisteredCommand["load"], Promise<HostCommand>>();
+  private readonly staging: ExecutableStagingBudget | undefined;
+  private readonly defaultMetadataEntry: RegisteredModule | undefined;
   /** A page runtime supplies its filesystem; standalone registries may use opaque names. */
   constructor(
     private readonly lookup?: ExecutableLookup,
     private readonly read?: ExecutableRead,
-  ) {}
+    private readonly fileAdmission?: ExecutableFileAdmission,
+  ) {
+    if (!fileAdmission) return;
+    this.staging = new ExecutableStagingBudget(resolveExecutableLimits(fileAdmission.limits));
+    this.defaultMetadataEntry = objectFreeze({
+      adapter: fileAdmission.defaultAdapter ?? DEFAULT_VFS_ADAPTER,
+      execution: fileAdmission.defaultExecution,
+      interruptible: true,
+      module: () => {
+        throw new Error("ordinary filesystem executable metadata cannot be loaded directly");
+      },
+    });
+  }
   register(name: string, executable: Executable | ScriptExecutable | CommandExecutable): void {
     if ("command" in executable) {
       if (!name || typeof executable.command.load !== "function")
@@ -295,11 +359,12 @@ export class ExecutableRegistry {
     assertActive();
     if (!name) throw new ExecutableNotFound(name);
     const absolute = name.startsWith("/") ? name : `${cwd}/${name}`;
+    const activeLookup = this.fileAdmission?.resolve ?? this.lookup;
     // Predict the key only to snapshot its exact registration before yielding. The
     // filesystem must still walk the original path; lexical cancellation is not admission.
-    const predicted = this.lookup ? normalize(absolute) : name;
+    const predicted = activeLookup ? normalize(absolute) : name;
     const registered = this.entries.get(predicted);
-    if (!this.lookup)
+    if (!activeLookup)
       return this.admitEntry(
         registered,
         name,
@@ -312,7 +377,7 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
       );
-    const file = await this.lookupFile(this.lookup, absolute, assertActive);
+    const file = await this.lookupFile(activeLookup, absolute, assertActive);
     assertActive();
     if (!file) throw new ExecutableNotFound(absolute);
     rejectNonExecutableNode(file);
@@ -334,20 +399,60 @@ export class ExecutableRegistry {
       );
     }
     const resolved = file.path === predicted ? registered : this.entries.get(file.path);
-    if (mode === "byte-backed" || mode === "guest")
-      return this.admitGuest(file.kind === "file" ? resolved : undefined, file.path, argv, mode);
-    const admitted =
-      resolved &&
-      !(
-        "command" in resolved &&
-        resolved.command.marker &&
-        !(await this.matchesMarker(absolute, resolved.command.marker))
-      );
-    assertActive();
-    if (admitted && resolved && file.kind === "file")
-      return this.admitEntry(
-        resolved,
-        file.path,
+    return this.admitResolvedFile(
+      absolute,
+      file,
+      resolved,
+      cwd,
+      assertActive,
+      argv,
+      mode,
+      depth,
+      seen,
+      symlinks,
+      scriptName,
+    );
+  }
+
+  private async admitResolvedFile(
+    absolute: string,
+    file: ExecutableMetadata,
+    resolved: RegisteredExecutable | ScriptExecutable | undefined,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<AdmittedExecutable> {
+    if (resolved && file.kind === "file") {
+      if (mode === "byte-backed" || mode === "guest")
+        return this.admitGuest(resolved, file.path, argv, mode);
+      const markerMatches =
+        !("command" in resolved) ||
+        !resolved.command.marker ||
+        (await this.matchesMarker(absolute, resolved.command.marker));
+      assertActive();
+      if (markerMatches)
+        return this.admitEntry(
+          resolved,
+          file.path,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        );
+    }
+    if (this.fileAdmission)
+      return this.admitOrdinaryFile(
+        absolute,
+        file,
         cwd,
         assertActive,
         argv,
@@ -357,6 +462,10 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
       );
+    if (mode === "byte-backed" || mode === "guest")
+      throw new ExecutableNotRunnable(file.path, false);
+    if (file.mode !== undefined && (file.mode & 0o100) === 0)
+      throw new ExecutableNotRunnable(file.path, false);
     if (!this.read) throw this.notRunnable(file.path, mode);
     if (seen.has(file.path) || depth >= MAX_SHEBANG_DEPTH)
       throw new ExecutableNotRunnable(file.path, false, "ELOOP");
@@ -366,21 +475,173 @@ export class ExecutableRegistry {
     if (!bytes) throw new ExecutableNotFound(absolute);
     const shebang = parseShebang(bytes);
     if (!shebang) throw this.notRunnable(file.path, mode, true);
-    const nextArgv = argv
-      ? shebang.argument
-        ? [shebang.interpreter, shebang.argument, scriptName].concat(argv.slice(1))
-        : [shebang.interpreter, scriptName].concat(argv.slice(1))
-      : undefined;
     return this.admitScript(
       shebang.interpreter,
       cwd,
       assertActive,
-      nextArgv,
+      shebangArgv(argv, shebang.interpreter, shebang.argument, scriptName),
       mode,
       depth + 1,
       seen,
       symlinks,
     );
+  }
+
+  private async admitOrdinaryFile(
+    absolute: string,
+    initial: ExecutableMetadata,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<AdmittedExecutable> {
+    const admission = this.fileAdmission!;
+    let file = initial;
+    for (let attempt = 0; attempt < MAX_REVISION_RETRIES; attempt++) {
+      if (attempt > 0) {
+        const refreshed = await this.refreshOrdinaryFile(
+          absolute,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        );
+        if ("admitted" in refreshed) return refreshed.admitted;
+        file = refreshed.file;
+      }
+      if (!isCanonicalFile(file) || (file.mode & 0o100) === 0)
+        throw new ExecutableNotRunnable(file.path, false);
+      // X_OK checks canonical metadata and execute permission only, never reading file bytes.
+      if (mode === "access") return { entry: this.defaultMetadataEntry! };
+      const snapshot = await readExecutableSnapshot(
+        file,
+        admission.readChunk,
+        this.staging!,
+        assertActive,
+      );
+      if (snapshot.kind === "changed") continue;
+      if (snapshot.kind === "invalid")
+        throw new ExecutableFormatError(`invalid executable: ${file.path}`);
+      if (snapshot.kind === "shebang") {
+        // Guest-only / startCommand admission allows ordinary VFS Wasm, not shebang scripts.
+        if (mode === "byte-backed" || mode === "guest")
+          throw new ExecutableNotRunnable(file.path, false);
+        return this.admitShebang(
+          file.path,
+          snapshot.shebang,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        );
+      }
+      return this.compileOrdinaryWasm(snapshot.bytes, snapshot.release, argv, assertActive);
+    }
+    throw new ProcessError(ProcessErrno.AGAIN, `executable changed during admission: ${absolute}`);
+  }
+
+  private async refreshOrdinaryFile(
+    absolute: string,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<{ readonly file: ExecutableMetadata } | { readonly admitted: AdmittedExecutable }> {
+    const admission = this.fileAdmission!;
+    const predicted = normalize(absolute);
+    const registered = this.entries.get(predicted);
+    const file = await this.lookupFile(admission.resolve, absolute, assertActive);
+    assertActive();
+    if (!file) throw new ExecutableNotFound(absolute);
+    rejectNonExecutableNode(file);
+    const resolved = file.path === predicted ? registered : this.entries.get(file.path);
+    if (resolved && file.kind === "file") {
+      return {
+        admitted: await this.admitResolvedFile(
+          absolute,
+          file,
+          resolved,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        ),
+      };
+    }
+    return { file };
+  }
+
+  private admitShebang(
+    path: string,
+    shebang: { readonly interpreter: string; readonly argument?: string },
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<AdmittedExecutable> {
+    if (seen.has(path) || depth >= MAX_SHEBANG_DEPTH)
+      throw new ExecutableNotRunnable(path, false, "ELOOP");
+    seen.add(path);
+    return this.admitScript(
+      shebang.interpreter,
+      cwd,
+      assertActive,
+      shebangArgv(argv, shebang.interpreter, shebang.argument, scriptName),
+      mode,
+      depth + 1,
+      seen,
+      symlinks,
+    );
+  }
+
+  private async compileOrdinaryWasm(
+    bytes: Uint8Array<ArrayBuffer>,
+    release: () => void,
+    argv: readonly string[] | undefined,
+    assertActive: () => void,
+  ): Promise<AdmittedExecutable> {
+    const admission = this.fileAdmission!;
+    try {
+      const module = await admission.compileWasm(bytes, assertActive);
+      assertActive();
+      const entry: RegisteredModule = objectFreeze({
+        module,
+        adapter: admission.defaultAdapter ?? DEFAULT_VFS_ADAPTER,
+        execution: admission.defaultExecution,
+        interruptible: true,
+      });
+      return { entry, ...(argv ? { argv } : {}) };
+    } catch (error) {
+      if (error instanceof WebAssembly.CompileError)
+        throw new ExecutableFormatError(error.message, { cause: error });
+      throw error;
+    } finally {
+      release();
+    }
   }
 
   private async lookupFile(lookup: ExecutableLookup, path: string, assertActive: () => void) {
@@ -392,6 +653,8 @@ export class ExecutableRegistry {
         error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
       if (errno === 44) throw new ExecutableNotFound(path);
       if (errno === 54) throw new ExecutableNotRunnable(path, false, "ENOTDIR");
+      if (errno === 32) throw new ExecutableNotRunnable(path, false, "ELOOP");
+      if (errno === 2) throw new ExecutableNotRunnable(path, false, "EACCES");
       throw error;
     }
   }
@@ -506,32 +769,6 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
-}
-
-interface Shebang {
-  readonly interpreter: string;
-  readonly argument?: string;
-}
-
-function parseShebang(bytes: Uint8Array): Shebang | undefined {
-  if (bytes.length < 2 || bytes[0] !== 35 || bytes[1] !== 33) return;
-  const end = bytes.indexOf(10, 2);
-  if (end < 0 && bytes.length - 2 > MAX_SHEBANG_BYTES) return;
-  if (end >= 0 && end - 2 > MAX_SHEBANG_BYTES) return;
-  const lineEnd = end < 0 ? Math.min(bytes.length, MAX_SHEBANG_BYTES) : end;
-  let line: string;
-  try {
-    line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(2, lineEnd));
-  } catch {
-    return;
-  }
-  const match = /^[ \t]*([^ \t]+)(?:[ \t]+([\s\S]*))?$/.exec(line.replace(/[ \t]+$/, ""));
-  if (!match) return;
-  const interpreter = match[1];
-  if (!interpreter) return;
-  return match[2] === undefined
-    ? { interpreter }
-    : { interpreter, argument: match[2] || undefined };
 }
 
 function combineLoadObservers(

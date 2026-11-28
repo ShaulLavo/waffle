@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { createGitPackage } from "../../git/src/program.js";
+import {
+  createGitPackage,
+  GitProgramConflictError,
+  installGitProgram,
+} from "../../git/src/program.js";
 import { createRuntime, type Runtime, type GuestLauncher } from "../index.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { FilesystemClient } from "../fs/client.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 
@@ -171,4 +176,70 @@ test("an outer script preparation failure retires already prepared interpreter-s
   expect(owner.programs.get("inner")?.state.kind).toBe("error");
   await owner.programs.get("inner")!.remove();
   await owner.programs.get("git")!.remove();
+});
+
+async function statMode(owner: Runtime, path: string): Promise<number | undefined> {
+  await owner.filesystem.resolvePath("/");
+  const client = new FilesystemClient(owner.filesystem.fork());
+  try {
+    const root = (await client.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await client.asyncCall("resolve", [root, path.slice(1), false])) as
+      | { node?: number }
+      | number;
+    if (typeof resolved === "number" || resolved.node === undefined) return undefined;
+    const stat = (await client.asyncCall("stat", [resolved.node])) as { mode?: number };
+    return stat.mode;
+  } finally {
+    client.dispose();
+  }
+}
+
+test("installGitProgram publishes executable mode on fresh install and upgrades identical pre-K1 scripts", async () => {
+  const { owner } = await create();
+  const shell = await createProgramShell(owner, tables);
+  const source = "console.log('git-cli');\n";
+
+  // Fresh install publishes 0o755, passes X_OK, runs through interpreter, and disposes cleanly.
+  const fresh = await installGitProgram(owner, {
+    source,
+    interpreter: "/bin/interpreter",
+    path: "/usr/bin/git",
+  });
+  expect(await statMode(owner, "/usr/bin/git")).toBe(0o755);
+  expect(await shell.access("/usr/bin/git")).toBe(0);
+  expect(await shell.exec("/usr/bin/git", ["git"])).toMatchObject({ kind: "exited", code: 0 });
+  expect(shell.output.join("")).toBe(`#!/bin/interpreter\n${source}`);
+  await fresh.dispose();
+  expect(await owner.filesystem.lookup("/usr/bin/git")).toBeUndefined();
+
+  // Existing identical pre-K1 0o600 script is rejected before install, upgraded to executable
+  // without taking deletion ownership, executes, and survives dispose().
+  await owner.filesystem.writeFile("/usr/bin/git", `#!/bin/interpreter\n${source}`);
+  expect(await statMode(owner, "/usr/bin/git")).toBe(0o600);
+  expect(await shell.access("/usr/bin/git")).toBe(-2);
+  const adopted = await installGitProgram(owner, {
+    source,
+    interpreter: "/bin/interpreter",
+    path: "/usr/bin/git",
+  });
+  expect(await statMode(owner, "/usr/bin/git")).toBe(0o700);
+  expect(await shell.access("/usr/bin/git")).toBe(0);
+  shell.output.length = 0;
+  expect(await shell.exec("/usr/bin/git", ["git"])).toMatchObject({ kind: "exited", code: 0 });
+  expect(shell.output.join("")).toBe(`#!/bin/interpreter\n${source}`);
+  await adopted.dispose();
+  expect((await owner.filesystem.lookup("/usr/bin/git"))?.kind).toBe("file");
+
+  // Conflicting existing file rejects with GitProgramConflictError without changing mode.
+  await owner.filesystem.writeFile("/usr/bin/git-conflict", "other contents\n");
+  expect(
+    await rejects(
+      installGitProgram(owner, {
+        source,
+        interpreter: "/bin/interpreter",
+        path: "/usr/bin/git-conflict",
+      }),
+    ),
+  ).toBeInstanceOf(GitProgramConflictError);
+  expect(await statMode(owner, "/usr/bin/git-conflict")).toBe(0o600);
 });

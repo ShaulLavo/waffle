@@ -12,7 +12,12 @@ import {
 } from "./checkpoint-pressure.js";
 import { FilesystemError, PAGE } from "./protocol.js";
 import type { FileHandle, FileStat } from "../core/index.js";
-import { MemoryBackend, type LocalMutationPlan, type MemoryBackendSharedRoot } from "./backend.js";
+import {
+  EXECUTABLE_CHUNK_BYTES,
+  MemoryBackend,
+  type LocalMutationPlan,
+  type MemoryBackendSharedRoot,
+} from "./backend.js";
 import {
   MemFS,
   adoptInodes,
@@ -470,12 +475,16 @@ export class PersistentBackend extends MemoryBackend {
     offset: number,
     length: number,
     cancelled: () => boolean,
+    cache = true,
   ): Promise<Uint8Array> {
     if (cancelled() || this.stopped) throw new FilesystemError(11);
     const bytes = await backing.storage.readRange(backing.key, { offset, length });
     if (cancelled() || this.stopped) throw new FilesystemError(11);
-    if (bytes.length !== length) throw new Error("Short retained descriptor range");
-    this.coldReads.store(backing.key, offset, bytes, backing.size);
+    if (bytes.length !== length)
+      throw cache
+        ? new Error("Short retained descriptor range")
+        : new FilesystemError(29, "short cold executable range");
+    if (cache) this.coldReads.store(backing.key, offset, bytes, backing.size);
     return bytes;
   }
   private async cachedDescriptorRange(
@@ -484,6 +493,58 @@ export class PersistentBackend extends MemoryBackend {
   ): Promise<Uint8Array> {
     if (cancelled() || this.stopped) throw new FilesystemError(11);
     return bytes;
+  }
+  /** Read a cold executable chunk directly from storage without hydrating the full file. */
+  prepareExecutableChunk(
+    path: string,
+    id: bigint,
+    version: bigint,
+    offset: number,
+    length: number,
+    cancelled: () => boolean,
+  ): Promise<Uint8Array | undefined> | undefined {
+    this.assertAdmitting();
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/") ||
+      typeof id !== "bigint" ||
+      typeof version !== "bigint" ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      length > EXECUTABLE_CHUNK_BYTES
+    )
+      throw new FilesystemError(28, "invalid executable chunk read arguments");
+    if (cancelled()) throw new FilesystemError(11);
+    const resolved = this.fs.resolveAbsolute(path, true);
+    if (typeof resolved === "number" || resolved.node === undefined) return undefined;
+    const node = this.fs.nodeForHandle(resolved.node);
+    if (node.kind !== "file") return undefined;
+    const handle = resolved.node;
+    if (this.shared.isResident(handle) || node.size === undefined) return undefined;
+    const meta = this.readMetadata(node, cancelled);
+    const mode = meta.mode ?? node.mode;
+    if (meta.id !== id || meta.version !== version || (mode & 0o100) === 0)
+      return Promise.resolve(undefined);
+    if (offset > meta.size || length > meta.size - offset) return Promise.resolve(undefined);
+    if (!length) return Promise.resolve(new Uint8Array(0));
+    let key: string;
+    try {
+      key = this.coldKey(node, handle, cancelled);
+    } catch (error) {
+      if (error instanceof FilesystemError && error.errno === 6) return Promise.resolve(undefined);
+      throw error;
+    }
+    const backing = this.coldBacking(node, key, undefined, cancelled);
+    const drained = Promise.withResolvers<void>();
+    this.ownWork(drained.promise);
+    const reply = this.readDescriptorRange(backing, offset, length, cancelled, false);
+    return reply.finally(() => {
+      const release = Promise.resolve().then(() => backing.retention.release());
+      void release.then(drained.resolve, drained.reject);
+      return release;
+    });
   }
   private evictClean(except?: FileHandle): void {
     // Registration is bounded independently of workspace size. Idle metadata and clean payload
