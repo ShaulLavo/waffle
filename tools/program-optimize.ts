@@ -44,6 +44,7 @@ export const programOptimizationFlags = [
   "--no-inline=__waffle_init_command_cwd",
   "--no-inline=__wasilibc_set_initial_cwd",
   "--no-inline=__wasm_call_ctors",
+  "--no-inline=__main_void",
   "--strip-dwarf",
   "-Oz",
   "-g",
@@ -74,6 +75,7 @@ export const programOptimizationCoverage = {
 export interface ProgramOptimization {
   readonly source: string;
   readonly destination: string;
+  readonly verifyInput?: (path: string) => void;
   readonly verify: (optimizedPath: string) => void;
   readonly producerReceipt?: string;
 }
@@ -289,6 +291,14 @@ export function optimizeProgram(program: ProgramOptimization, options: Optimizer
     const stagedInput = resolve(scratch, "input.wasm");
     const optimized = resolve(scratch, "optimized.wasm");
     writeFileSync(stagedInput, input, { flag: "wx" });
+    if (program.verifyInput) {
+      program.verifyInput(stagedInput);
+      assert.equal(
+        sha256(readFileSync(stagedInput)),
+        sha256(input),
+        "Verifier changed optimizer input",
+      );
+    }
     optimizer.execute(
       optimizer.executable,
       [stagedInput].concat(programOptimizationFlags, ["-o", optimized]),

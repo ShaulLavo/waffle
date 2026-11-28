@@ -86,3 +86,14 @@ int main(int argc, char **argv) {
          ctor_cwd, ctor_rel, main_cwd, main_rel, pwd_text);
   return 0;
 }
+
+#ifdef WAFFLE_TEST_EARLY_MAIN
+extern int __main_void(void);
+extern void __waffle_init_command_cwd(void);
+
+__attribute__((export_name("_start"))) void _start(void) {
+  int status = __main_void();
+  __waffle_init_command_cwd();
+  exit(status);
+}
+#endif

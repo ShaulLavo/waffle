@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
   verifyLinkedInventoryArtifacts,
@@ -126,6 +126,7 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
+  await proveEarlyMainCannotStage(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -148,6 +149,30 @@ async function buildFixtures(): Promise<void> {
       { executable: wasmOptExecutable },
     );
   }
+}
+
+async function proveEarlyMainCannotStage(sysroot: string, commandCwdObject: string) {
+  const linked = join(root, "command-cwd-early-main.wasm");
+  const staged = join(root, "command-cwd-early-main-staged.wasm");
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "--no-wasm-opt",
+    "-nostartfiles",
+    "-O2",
+    "-DWAFFLE_TEST_EARLY_MAIN",
+    "-Wl,--max-memory=268435456",
+    join(repo, "tests/fixtures/command-cwd-guest.c"),
+    commandCwdObject,
+    "-o",
+    linked,
+  ]);
+  assert.throws(
+    () => stageProgram(linked, staged, { sdk, commandCwd: "shared" }),
+    /must run before __main_void/,
+  );
+  assert.ok(!existsSync(staged), "invalid command startup was published");
 }
 
 async function runVfsStockRouteProof(vfsWasmPath: string): Promise<void> {
