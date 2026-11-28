@@ -43,25 +43,32 @@ test("catalog exposes only separately selectable lazy diff and cmp guests", () =
 
 test("build recipe compiles only optimized diff and cmp guests", async () => {
   const invocations: Array<{ command: string; args: readonly string[]; env: NodeJS.ProcessEnv }> = [];
-  const verified: string[] = [];
+  const verified: Array<{ path: string; options: unknown }> = [];
+  const commandCwdObject = "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
   await buildDiffutils({
     prepare: async () => {},
     execute: (command, args, options) => {
       invocations.push({ command, args, env: options.env });
     },
-    environment: () => ({ INHERITED: "yes" }),
-    configuration: () => ({
-      sdk: "/sdk",
-      builder: "/builder",
-      directory: "/cache",
-      sysroot: "/sysroot",
-      linker: "/clang",
-      commandCwdObject: "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o",
-      cLinkFlags: [],
-      rustflags: [],
-      identity: "test",
-    }),
-    verifier: (path) => verified.push(path),
+    environment: (_recipe, _target, options) => {
+      assert.deepEqual(options, { commandCwd: true });
+      return { INHERITED: "yes" };
+    },
+    configuration: (_recipe, options) => {
+      assert.deepEqual(options, { commandCwd: true });
+      return {
+        sdk: "/sdk",
+        builder: "/builder",
+        directory: "/cache",
+        sysroot: "/sysroot",
+        linker: "/clang",
+        commandCwdObject,
+        cLinkFlags: [commandCwdObject],
+        rustflags: [],
+        identity: "test",
+      };
+    },
+    verifier: (path, options) => verified.push({ path, options }),
   });
   assert.equal(invocations.length, 3);
   const configure = invocations[0];
@@ -69,9 +76,13 @@ test("build recipe compiles only optimized diff and cmp guests", async () => {
   assert.ok(configure.command.endsWith("/.sources/diffutils/configure"));
   assert.ok(configure.args.includes("--disable-nls"));
   assert.match(configure.env.CFLAGS ?? "", /-Oz/);
+  assert.ok((configure.env.LDFLAGS ?? "").includes(commandCwdObject));
   assert.equal(configure.env.INHERITED, "yes");
   const targets = invocations[2];
   assert.ok(targets);
   assert.deepEqual(targets.args.slice(-2), ["diff", "cmp"]);
   assert.equal(verified.length, 2);
+  for (const check of verified) {
+    assert.deepEqual(check.options, { sdk: "/sdk", commandCwd: "shared" });
+  }
 });
