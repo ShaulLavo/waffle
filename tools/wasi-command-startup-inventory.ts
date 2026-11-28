@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { verifyWasiGuest, type CommandCwdVerification } from "./program-build-tools.ts";
+import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-tools.ts";
 
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
@@ -55,10 +55,20 @@ export interface PendingCutoverRoute extends BaseStartupRoute {
   readonly cutoverNote: string;
 }
 
+export type StandaloneAdmissionProfile =
+  | "patched-libc-capped"
+  | "stock-wasi-no-runtime-proc"
+  | "direct-abi-probe";
+
 export interface StandaloneStockWasiRoute extends BaseStartupRoute {
   readonly status: "standalone-stock-wasi";
-  /** True only for explicit ABI probe fixtures that declare their own `runtime_proc.cwd` import. */
-  readonly directAbiProbe?: boolean;
+  /**
+   * Linked admission profile for this standalone artifact:
+   * - `"patched-libc-capped"`: compiled against Waffle's patched libc + 256 MiB cap, without `runtime_proc.cwd`.
+   * - `"stock-wasi-no-runtime-proc"`: genuine stock-WASI or raw-Wasm route without Waffle's patched scanner/256 MiB cap and without `runtime_proc.cwd`.
+   * - `"direct-abi-probe"`: explicit low-level ABI probe that declares its own `runtime_proc.cwd` import without shared CRT startup.
+   */
+  readonly admissionProfile: StandaloneAdmissionProfile;
   readonly reason: string;
 }
 
@@ -116,6 +126,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["reactor-cwd"],
     buildRoute: "packages/waffle/tests/fixtures/reactor-cwd-guest.c",
     status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-capped",
     reason:
       "Reactor (-mexec-model=reactor, crt1-reactor.o) has no _start command entry and must not pull runtime_proc.cwd.",
   },
@@ -126,8 +137,9 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["patched", "patched-start", "stock", "stock-start"],
     buildRoute: "packages/waffle/tests/fixtures/preopen-guest.c",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason:
-      "Stock-WASI preopen discovery regression guest; runs on unmodified Wasmtime and Node WASI without runtime_proc.",
+      "Stock-WASI preopen discovery regression guest (16 MiB cap); runs on unmodified Wasmtime and Node WASI without runtime_proc.",
   },
   {
     id: "waffle-preview1-socket-guest",
@@ -136,6 +148,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["socket"],
     buildRoute: "packages/waffle/tests/fixtures/preview1-socket.c",
     status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-capped",
     reason: "Preview 1 socket guest runs in standalone socket worker without runtimeProcess.",
   },
   {
@@ -145,7 +158,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["wasi-command-guest"],
     buildRoute: "packages/waffle/tests/fixtures/wasi-command-guest.c",
     status: "standalone-stock-wasi",
-    directAbiProbe: true,
+    admissionProfile: "direct-abi-probe",
     reason:
       "Low-level Node command harness ABI probe that explicitly tests raw runtime_proc.cwd bounds and memory growth.",
   },
@@ -156,8 +169,9 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["vfs-guest"],
     buildRoute: "packages/waffle/tooling/vfs-guest.ts",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason:
-      "Existing stock-WASI/P1 VFS benchmark guest keeps its intentional standalone raw-Wasm route.",
+      "Existing stock-WASI/P1 VFS benchmark guest keeps its intentional standalone raw-Wasm route without libc or 256 MiB program cap.",
   },
   {
     id: "waffle-gpu-fixtures",
@@ -166,6 +180,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["triangle", "scene", "async"],
     buildRoute: "packages/waffle/scripts/build-gpu-fixture.ts",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "Standalone compiled GPU stream fixtures link against stock SDK without runtime_proc.",
   },
   {
@@ -175,7 +190,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["memory-group-member"],
     buildRoute: "packages/waffle/scripts/build-memory-group-fixture.ts",
     status: "standalone-stock-wasi",
-    directAbiProbe: true,
+    admissionProfile: "direct-abi-probe",
     reason:
       "PIE memory-group member links with a custom explicit initializer rather than crt1-command.o and directly probes runtime_proc.cwd.",
   },
@@ -186,6 +201,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["c-threads"],
     buildRoute: "packages/waffle/scripts/build-c-thread-fixture.ts",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "wasm32-wasip1-threads fixture uses stock SDK thread sysroot.",
   },
   {
@@ -195,6 +211,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["threads"],
     buildRoute: "packages/waffle/scripts/build-thread-fixture.ts",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "wasm32-wasip1-threads Rust fixture uses stock thread runtime.",
   },
   {
@@ -204,6 +221,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["network"],
     buildRoute: "packages/waffle/tooling/build-network.ts",
     status: "standalone-stock-wasi",
+    admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "Portable wasm32-unknown-unknown virtual network module has no WASI CRT.",
   },
 
@@ -825,15 +843,46 @@ export interface LinkedInventoryArtifact {
   readonly filesystemAdapter?: string;
 }
 
-function expectedCommandCwdMode(route: WasiCommandStartupRoute): CommandCwdVerification | undefined {
-  if (route.status === "shared-crt") return "shared";
-  if (route.status === "standalone-stock-wasi" && !route.directAbiProbe) return "none";
-  return undefined;
+function verifyRouteArtifact(
+  route: WasiCommandStartupRoute,
+  artifact: LinkedInventoryArtifact,
+  sdk?: string,
+): void {
+  if (route.status === "shared-crt") {
+    verifyWasiGuest(artifact.wasmPath, {
+      sdk,
+      filesystemAdapter: artifact.filesystemAdapter,
+      commandCwd: "shared",
+    });
+    return;
+  }
+  if (route.status === "standalone-stock-wasi") {
+    if (route.admissionProfile === "patched-libc-capped") {
+      verifyWasiGuest(artifact.wasmPath, {
+        sdk,
+        filesystemAdapter: artifact.filesystemAdapter,
+        commandCwd: "none",
+      });
+      return;
+    }
+    verifyStandaloneWasiModule(artifact.wasmPath, {
+      allowDirectAbiProbe: route.admissionProfile === "direct-abi-probe",
+    });
+    return;
+  }
+  if (route.status === "pending-cutover") {
+    verifyWasiGuest(artifact.wasmPath, {
+      sdk,
+      filesystemAdapter: artifact.filesystemAdapter,
+    });
+    return;
+  }
+  assert.fail(`${route.id}: non-wasi-runtime route cannot admit a Wasm artifact`);
 }
 
 /**
- * Verify compiled final-linked WebAssembly binaries against their declared
- * inventory admission status (`shared-crt` vs `standalone-stock-wasi`).
+ * Verify compiled final-linked and optimized WebAssembly binaries against their
+ * declared inventory admission status (`shared-crt` vs `standalone-stock-wasi`).
  */
 export function verifyLinkedInventoryArtifacts(
   artifacts: readonly LinkedInventoryArtifact[],
@@ -847,11 +896,6 @@ export function verifyLinkedInventoryArtifacts(
   for (const artifact of artifacts) {
     const route = byId.get(artifact.routeId);
     assert.ok(route !== undefined, `Unknown startup inventory route: ${artifact.routeId}`);
-    const commandCwd = expectedCommandCwdMode(route);
-    verifyWasiGuest(artifact.wasmPath, {
-      sdk: options.sdk,
-      filesystemAdapter: artifact.filesystemAdapter,
-      commandCwd,
-    });
+    verifyRouteArtifact(route, artifact, options.sdk);
   }
 }

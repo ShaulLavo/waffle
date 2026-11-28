@@ -192,7 +192,10 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
 test("the native WASI command harness and shared command-cwd startup inputs select libc qualification", () => {
   expect(selected("libc", "tools/program-wasi-command.ts")).toBe(true);
   expect(selected("libc", "tools/program-build-tools.ts")).toBe(true);
+  expect(selected("libc", "tools/program-optimize.ts")).toBe(true);
+  expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
     true,
   );

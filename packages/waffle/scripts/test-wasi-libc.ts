@@ -3,16 +3,24 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
+import { MemFS } from "../fs/memory.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
+import { GuestIO, guestFixture } from "../tooling/vfs-guest.ts";
 import { CommandCleanupError, runOwned } from "./owned-command.ts";
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const monorepoRoot = resolve(repo, "../..");
 const sdk = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
+const defaultWasmOpt = resolve(monorepoRoot, ".build/binaryen-version_133/bin/wasm-opt");
+const wasmOptExecutable =
+  process.env.WASM_OPT ??
+  (existsSync(defaultWasmOpt) ? defaultWasmOpt : "/work/cache/wasm-tools/binaryen/bin/wasm-opt");
 const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp";
 const root = mkdtempSync(join(scratch, "waffle-preopen-test-"));
 const temporary = join(root, "tmp");
@@ -130,6 +138,37 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "reactor-cwd.wasm"),
   ]);
+  for (const name of ["command-cwd-c", "command-cwd-rust"]) {
+    optimizeProgram(
+      {
+        source: join(root, `${name}.wasm`),
+        destination: join(root, `${name}-opt.wasm`),
+        verify: (path) => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      },
+      { executable: wasmOptExecutable },
+    );
+  }
+}
+
+async function runVfsStockRouteProof(vfsWasmPath: string): Promise<void> {
+  const bytes = guestFixture();
+  writeFileSync(vfsWasmPath, bytes);
+  verifyLinkedInventoryArtifacts(
+    [{ routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsWasmPath }],
+    { sdk },
+  );
+  const io = new GuestIO(new MemFS(), new WebAssembly.Module(bytes));
+  try {
+    await io.mkdir("/bench");
+    await io.write("/bench/item.txt", new TextEncoder().encode("stock-vfs"));
+    assert.equal((await io.stat("/bench/item.txt")).size, 9);
+    assert.equal(new TextDecoder().decode(await io.read("/bench/item.txt")), "stock-vfs");
+    assert.deepEqual(await io.readdir("/bench"), ["item.txt"]);
+    await io.rename("/bench/item.txt", "/bench/moved.txt");
+    await io.remove("/bench");
+  } finally {
+    io.dispose();
+  }
 }
 
 function runCommandHarnessProof(wasmPath: string, preopenRoot: string, cwd: string, pwd?: string) {
@@ -164,7 +203,9 @@ const fixtureNames = [
   "socket.wasm",
   "wasi-command-guest.wasm",
   "command-cwd-c.wasm",
+  "command-cwd-c-opt.wasm",
   "command-cwd-rust.wasm",
+  "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
 ];
 try {
@@ -174,15 +215,24 @@ try {
   verifyLinkedInventoryArtifacts(
     [
       { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c.wasm") },
+      { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c-opt.wasm") },
       {
         routeId: "waffle-proof-rust-command-cwd",
         wasmPath: join(fixtures, "command-cwd-rust.wasm"),
       },
+      {
+        routeId: "waffle-proof-rust-command-cwd",
+        wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
+      },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
+      { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
+      { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
+      { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
     ],
     { sdk },
   );
+  await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
   await run(["bun", "test", "./tests/wasi-libc.test.ts", "./tests/preview1-socket-libc.test.ts"], {
     ...process.env,
     WAFFLE_LIBC_FIXTURES: fixtures,
@@ -215,7 +265,12 @@ try {
     join(fixtures, "wasi-command-guest.wasm"),
     root,
   ]);
-  for (const guest of ["command-cwd-c.wasm", "command-cwd-rust.wasm"]) {
+  for (const guest of [
+    "command-cwd-c.wasm",
+    "command-cwd-c-opt.wasm",
+    "command-cwd-rust.wasm",
+    "command-cwd-rust-opt.wasm",
+  ]) {
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
   }

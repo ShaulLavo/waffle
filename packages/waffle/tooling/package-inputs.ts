@@ -1,11 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { wasiLibcBuildInputs } from "../../../tools/program-build-tools.ts";
 
-export const wasiLibcBuildInputs = [
-  "scripts/build-wasi-libc.sh",
-  "patches/wasi-libc/preopen-scan.patch",
-  "patches/wasi-libc/command-cwd-startup.patch",
-] as const;
+export { wasiLibcBuildInputs };
 
 function inputPath(root: string, relativePath: string): string {
   return join(resolve(root), relativePath);

@@ -112,10 +112,18 @@ test("policy covers every program family and leaves non-Wasm packages explicit",
   assert.equal(programReleaseEnvironment.CARGO_PROFILE_RELEASE_LTO, "fat");
   assert.equal(programReleaseEnvironment.CARGO_PROFILE_RELEASE_PANIC, "abort");
   assert.equal(programReleaseEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS, "1");
-  assert.ok(
-    programOptimizationFlags.indexOf("--no-inline=__wasilibc_populate_preopens") <
-      programOptimizationFlags.indexOf("-Oz"),
-  );
+  const flags: readonly string[] = programOptimizationFlags;
+  for (const symbol of [
+    "__wasilibc_populate_preopens",
+    "__waffle_init_command_cwd",
+    "__wasilibc_set_initial_cwd",
+    "__wasm_call_ctors",
+  ]) {
+    assert.ok(
+      flags.indexOf(`--no-inline=${symbol}`) < flags.indexOf("-Oz"),
+      `Expected --no-inline=${symbol} before -Oz`,
+    );
+  }
   assert.ok(programOptimizationFlags.includes("-g"));
   assert.ok(programOptimizationFlags.includes("--enable-exception-handling"));
   assert.ok(

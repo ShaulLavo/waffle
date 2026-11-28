@@ -145,7 +145,7 @@ new file mode 100644
 +  return 1;
 +}
 +
-+void __waffle_init_command_cwd(void) {
++__attribute__((noinline)) void __waffle_init_command_cwd(void) {
 +  int32_t len = __waffle_runtime_proc_cwd(NULL, 0);
 +  if (len <= 0 || (uint32_t)len == UINT32_MAX) {
 +    _Exit(EX_OSERR);
@@ -184,7 +184,7 @@ index 44e0fd9..b97236a 100644
 +// Installs an already-validated heap-allocated initial cwd string without
 +// probing preopens or accessing the filesystem. Keeping this in chdir.o also
 +// ensures __wasilibc_find_relpath_alloc is linked for opted-in commands.
-+void __wasilibc_set_initial_cwd(char *new_cwd) {
++__attribute__((noinline)) void __wasilibc_set_initial_cwd(char *new_cwd) {
 +  WEAK_LOCK(__wasilibc_cwd_lock);
 +  char *prev_cwd = __wasilibc_cwd;
 +  int prev_mallocd = __wasilibc_cwd_mallocd;

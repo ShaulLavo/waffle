@@ -66,10 +66,13 @@ export interface WasiGuestVerification {
   readonly commandCwd?: CommandCwdVerification;
 }
 
-const wasiLibcPatchPaths = [
+export const wasiLibcBuildInputs = [
+  "scripts/build-wasi-libc.sh",
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
 ] as const;
+
+export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
 
 function recipeEnvironment(recipe: WasiBuildRecipe): Environment {
   return recipe.env ?? process.env;
@@ -515,39 +518,20 @@ function commandCwdSummary(mode?: CommandCwdVerification): string {
   return "";
 }
 
-function verifyNamedCommandCwdHook(
+function verifyOrderInStart(
   path: string,
-  sdk: string,
   names: Map<string, number>,
   startDisassembly: string,
-  hookIndex: number,
-  ctorsOffset: number,
-  cwdImportIndex: number,
+  hookOffset: number,
+  targetSymbol: string,
 ) {
-  const hookOffset = firstCallOffset(startDisassembly, hookIndex);
-  assert.notEqual(
-    hookOffset,
-    -1,
-    `${path}: _start does not call __waffle_init_command_cwd; shared startup was not linked`,
-  );
-  if (ctorsOffset !== -1) {
-    assert.ok(
-      hookOffset < ctorsOffset,
-      `${path}: __waffle_init_command_cwd must run before __wasm_call_ctors`,
-    );
-  }
-  const hookDisassembly = disassembleSymbol(path, sdk, "__waffle_init_command_cwd");
-  assert.notEqual(
-    firstCallOffset(hookDisassembly, cwdImportIndex),
-    -1,
-    `${path}: __waffle_init_command_cwd does not call runtime_proc.cwd; weak default may have been linked`,
-  );
-  const setterIndex = names.get("__wasilibc_set_initial_cwd");
-  if (setterIndex === undefined) return;
-  assert.notEqual(
-    firstCallOffset(hookDisassembly, setterIndex),
-    -1,
-    `${path}: __waffle_init_command_cwd does not call __wasilibc_set_initial_cwd`,
+  const targetIndex = names.get(targetSymbol);
+  if (targetIndex === undefined) return;
+  const targetOffset = firstCallOffset(startDisassembly, targetIndex);
+  if (targetOffset === -1) return;
+  assert.ok(
+    hookOffset < targetOffset,
+    `${path}: __waffle_init_command_cwd must run before ${targetSymbol}`,
   );
 }
 
@@ -570,35 +554,53 @@ function verifySharedCommandCwd(
     `${path}: shared command-cwd startup requires a _start command export`,
   );
   assert.ok(names.has("_start"), `${path}: missing _start function name for startup verification`);
-  const startDisassembly = disassembleSymbol(path, sdk, "_start");
-  const ctorsIndex = names.get("__wasm_call_ctors");
-  const ctorsOffset =
-    ctorsIndex === undefined ? -1 : firstCallOffset(startDisassembly, ctorsIndex);
   const hookIndex = names.get("__waffle_init_command_cwd");
-  if (hookIndex !== undefined) {
-    verifyNamedCommandCwdHook(
-      path,
-      sdk,
-      names,
-      startDisassembly,
-      hookIndex,
-      ctorsOffset,
-      cwdImportIndex,
-    );
-    return;
-  }
-  const inlineCwdOffset = firstCallOffset(startDisassembly, cwdImportIndex);
   assert.notEqual(
-    inlineCwdOffset,
-    -1,
-    `${path}: _start neither calls __waffle_init_command_cwd nor invokes runtime_proc.cwd directly`,
+    hookIndex,
+    undefined,
+    `${path}: missing __waffle_init_command_cwd function name; shared startup object was not preserved`,
   );
-  if (ctorsOffset !== -1) {
-    assert.ok(
-      inlineCwdOffset < ctorsOffset,
-      `${path}: inlined runtime_proc.cwd startup must run before __wasm_call_ctors`,
-    );
-  }
+  const setterIndex = names.get("__wasilibc_set_initial_cwd");
+  assert.notEqual(
+    setterIndex,
+    undefined,
+    `${path}: missing __wasilibc_set_initial_cwd function name; shared libc setter was not linked`,
+  );
+  const startDisassembly = disassembleSymbol(path, sdk, "_start");
+  const hookOffset = firstCallOffset(startDisassembly, hookIndex!);
+  assert.notEqual(
+    hookOffset,
+    -1,
+    `${path}: _start does not call __waffle_init_command_cwd; shared startup was not linked`,
+  );
+  verifyOrderInStart(path, names, startDisassembly, hookOffset, "__wasm_call_ctors");
+  verifyOrderInStart(path, names, startDisassembly, hookOffset, "__main_void");
+  const hookDisassembly = disassembleSymbol(path, sdk, "__waffle_init_command_cwd");
+  const cwdCallOffset = firstCallOffset(hookDisassembly, cwdImportIndex);
+  assert.notEqual(
+    cwdCallOffset,
+    -1,
+    `${path}: __waffle_init_command_cwd does not call runtime_proc.cwd; weak default may have been linked`,
+  );
+  const setterCallOffset = firstCallOffset(hookDisassembly, setterIndex!);
+  assert.notEqual(
+    setterCallOffset,
+    -1,
+    `${path}: __waffle_init_command_cwd does not call __wasilibc_set_initial_cwd`,
+  );
+  assert.ok(
+    cwdCallOffset < setterCallOffset,
+    `${path}: __waffle_init_command_cwd must read runtime_proc.cwd before calling __wasilibc_set_initial_cwd`,
+  );
+}
+
+function findRuntimeProcCwdImport(module: WebAssembly.Module): number {
+  const functionImports = WebAssembly.Module.imports(module).filter(
+    (entry) => entry.kind === "function",
+  );
+  return functionImports.findIndex(
+    (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
+  );
 }
 
 function verifyCommandCwd(
@@ -609,21 +611,57 @@ function verifyCommandCwd(
   mode?: CommandCwdVerification,
 ) {
   if (mode === undefined) return;
-  const functionImports = WebAssembly.Module.imports(module).filter(
-    (entry) => entry.kind === "function",
-  );
-  const cwdImportIndex = functionImports.findIndex(
-    (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
-  );
+  const cwdImportIndex = findRuntimeProcCwdImport(module);
   if (mode === "none") {
     assert.equal(
       cwdImportIndex,
       -1,
       `${path}: standalone stock-WASI or reactor guest must not import runtime_proc.cwd`,
     );
+    assert.ok(
+      !names.has("__wasilibc_set_initial_cwd"),
+      `${path}: standalone stock-WASI or reactor guest must not link __wasilibc_set_initial_cwd`,
+    );
     return;
   }
   verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
+}
+
+export interface StandaloneWasiVerification {
+  /** Allow explicit low-level ABI probe fixtures that declare their own `runtime_proc.cwd` import. */
+  readonly allowDirectAbiProbe?: boolean;
+}
+
+/**
+ * Verify a standalone stock-WASI or raw-Wasm artifact that intentionally bypasses
+ * Waffle's patched libc scanner and 256 MiB program memory cap (for example the VFS
+ * benchmark guest, stock SDK preopen control, or low-level ABI probe).
+ */
+export function verifyStandaloneWasiModule(
+  path: string,
+  options: StandaloneWasiVerification = {},
+) {
+  const bytes = readFileSync(path);
+  const module = new WebAssembly.Module(bytes);
+  const cwdImportIndex = findRuntimeProcCwdImport(module);
+  const names = functionNames(module);
+  assert.ok(
+    !names.has("__wasilibc_set_initial_cwd"),
+    `${path}: standalone stock-WASI artifact must not link shared __wasilibc_set_initial_cwd`,
+  );
+  if (options.allowDirectAbiProbe) {
+    assert.notEqual(
+      cwdImportIndex,
+      -1,
+      `${path}: direct ABI probe artifact is missing expected runtime_proc.cwd import`,
+    );
+    return;
+  }
+  assert.equal(
+    cwdImportIndex,
+    -1,
+    `${path}: standalone stock-WASI artifact must not import runtime_proc.cwd`,
+  );
 }
 
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {

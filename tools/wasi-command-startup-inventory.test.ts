@@ -4,9 +4,11 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import {
   WASI_COMMAND_STARTUP_INVENTORY,
+  verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
   type WasiCommandStartupRoute,
 } from "./wasi-command-startup-inventory.ts";
+import { guestFixture } from "../packages/waffle/tooling/vfs-guest.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 
@@ -96,6 +98,40 @@ test("inventory rejects stale pending-cutover evidence and uninventoried package
     assert.throws(
       () => verifyWasiCommandStartupInventory(root, missingPackage),
       /packages\/beta is missing/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("inventory stock route admits the actual VFS benchmark guest and rejects runtime_proc.cwd", () => {
+  const parent = resolve(repoRoot, ".build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-inventory-vfs-"));
+  try {
+    const vfsPath = resolve(root, "vfs-guest.wasm");
+    writeFileSync(vfsPath, guestFixture());
+    verifyLinkedInventoryArtifacts([
+      { routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsPath },
+    ]);
+
+    // A stock artifact that imports runtime_proc.cwd must be rejected on the VFS stock route.
+    const encoder = new TextEncoder();
+    const encodeText = (value: string) => [value.length].concat(Array.from(encoder.encode(value)));
+    const importBody = [1].concat(encodeText("runtime_proc"), encodeText("cwd"), [0, 0]);
+    const forged = Uint8Array.from(
+      [0, 97, 115, 109, 1, 0, 0, 0]
+        .concat([1, 4, 1, 0x60, 0, 0])
+        .concat([2, importBody.length], importBody),
+    );
+    const forgedPath = resolve(root, "forged-vfs.wasm");
+    writeFileSync(forgedPath, forged);
+    assert.throws(
+      () =>
+        verifyLinkedInventoryArtifacts([
+          { routeId: "waffle-vfs-benchmark-guest", wasmPath: forgedPath },
+        ]),
+      /must not import runtime_proc\.cwd/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
