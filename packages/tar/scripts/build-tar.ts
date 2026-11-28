@@ -11,184 +11,467 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { brotliCompressSync, constants } from "node:zlib";
+import { releaseDownload } from "../../../tools/ci-release-download.ts";
 import {
   stageProgram,
   verifyWasiGuest,
-  wasiBuildEnvironment,
+  wasiBuildConfiguration,
+  wasiSysrootCommand,
   wasiTarget,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
-import { rustDependencyNotices } from "../../../tools/program-notices.ts";
 import lock from "../sources.lock.json" with { type: "json" };
+import { generateNotices } from "./notices.ts";
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
-export const sourceRoot = resolve(packageRoot, ".sources/tar");
-export const targetRoot = resolve(
-  process.env.TAR_TARGET_DIR ?? resolve(packageRoot, ".build/target"),
-);
+export const sourcesDirectory = resolve(packageRoot, ".sources");
+export const libarchiveSourceRoot = resolve(sourcesDirectory, "libarchive");
+export const zlibSourceRoot = resolve(sourcesDirectory, "zlib");
+export const zlibArchivePath = resolve(sourcesDirectory, "zlib-1.4.tar.gz");
+export const targetDirectory = ".build/tar";
+export const releaseDirectory = resolve(workspaceRoot, targetDirectory, wasiTarget, "release");
+export const nativeBinaryPath = resolve(packageRoot, ".build/native/tar");
+export const patchPath = resolve(packageRoot, lock.patch.path);
+export const shimSourcePath = resolve(packageRoot, "wasi/waffle_wasi_shim.c");
+export const shimHeaderPath = resolve(packageRoot, "wasi/waffle_wasi_shim.h");
+
 export const familyRecipe = {
   root: workspaceRoot,
   waffle: resolve(workspaceRoot, "packages/waffle"),
 } satisfies WasiBuildRecipe;
+
 export const sha256 = (bytes: Uint8Array | string) =>
   createHash("sha256").update(bytes).digest("hex");
-export const patchPath = resolve(packageRoot, lock.patch.path);
 
-export function sourceIdentity() {
-  assert.equal(sha256(readFileSync(patchPath)), lock.patch.sha256, "tar patch hash");
-  return sha256(lock.upstream.archiveSha256 + lock.patch.sha256);
+function scratchRoot(): string {
+  return process.env.TAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir();
 }
 
-function verifySource() {
-  for (const [path, expected] of Object.entries(lock.sourceFiles)) {
+function run(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  options: { env?: NodeJS.ProcessEnv; input?: Uint8Array; timeoutSeconds?: number } = {},
+): Buffer {
+  const seconds = options.timeoutSeconds ?? 600;
+  return execFileSync("timeout", ["--kill-after=2s", `${seconds}s`, command].concat(args), {
+    cwd,
+    input: options.input,
+    env: options.env ?? { ...process.env, TMPDIR: scratchRoot() },
+    stdio: ["pipe", "pipe", "inherit"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+export function sourceIdentity(): string {
+  assert.equal(sha256(readFileSync(patchPath)), lock.patch.sha256, "tar patch hash");
+  for (const [relativePath, expected] of Object.entries(lock.wasiShim.files)) {
     assert.equal(
-      sha256(readFileSync(resolve(sourceRoot, path))),
+      sha256(readFileSync(resolve(packageRoot, relativePath))),
       expected,
-      `tar source input: ${path}`,
+      `tar WASI shim hash: ${relativePath}`,
     );
   }
+  const hasher = createHash("sha256");
+  hasher.update(lock.upstream.libarchive.archiveSha256);
+  hasher.update(lock.upstream.zlib.archiveSha256);
+  hasher.update(lock.patch.sha256);
+  for (const [relativePath, digest] of Object.entries(lock.wasiShim.files).toSorted()) {
+    hasher.update(`${relativePath}:${digest}\n`);
+  }
+  return hasher.digest("hex");
 }
 
-export async function prepareSource() {
+async function fetchVerifiedArchive(
+  url: string,
+  expectedBytes: number,
+  expectedSha256: string,
+  label: string,
+): Promise<Uint8Array> {
+  const response = await releaseDownload(url, { timeoutMs: 120_000 });
+  assert.ok(response.ok, `${label} download failed: HTTP ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert.equal(bytes.length, expectedBytes, `${label} archive byte length`);
+  assert.equal(sha256(bytes), expectedSha256, `${label} archive checksum`);
+  return bytes;
+}
+
+function verifyExtractedLicenses(): void {
+  assert.equal(
+    sha256(readFileSync(resolve(libarchiveSourceRoot, "COPYING"))),
+    lock.upstream.libarchive.licenseSha256,
+    "libarchive COPYING checksum",
+  );
+  assert.equal(
+    sha256(readFileSync(resolve(packageRoot, lock.upstream.libarchive.licensePath))),
+    lock.upstream.libarchive.licenseSha256,
+    "tracked LICENSE.libarchive checksum",
+  );
+  assert.equal(
+    sha256(readFileSync(resolve(zlibSourceRoot, "LICENSE"))),
+    lock.upstream.zlib.licenseSha256,
+    "zlib LICENSE checksum",
+  );
+  assert.equal(
+    sha256(readFileSync(resolve(packageRoot, lock.upstream.zlib.licensePath))),
+    lock.upstream.zlib.licenseSha256,
+    "tracked LICENSE.zlib checksum",
+  );
+}
+
+export async function prepareSource(): Promise<void> {
   const identity = sourceIdentity();
-  const receipt = resolve(sourceRoot, ".waffle-source");
+  const receipt = resolve(sourcesDirectory, ".waffle-source");
   if (existsSync(receipt)) {
-    assert.equal(readFileSync(receipt, "utf8"), identity, "tar source receipt");
-    verifySource();
+    assert.equal(readFileSync(receipt, "utf8"), identity, "tar source receipt mismatch");
+    assert.ok(existsSync(libarchiveSourceRoot), "missing prepared libarchive source");
+    assert.ok(existsSync(zlibSourceRoot), "missing prepared zlib source");
+    assert.equal(
+      sha256(readFileSync(zlibArchivePath)),
+      lock.upstream.zlib.archiveSha256,
+      "retained zlib source archive checksum",
+    );
+    verifyExtractedLicenses();
     return;
   }
-  assert.ok(!existsSync(sourceRoot), `Unverified tar source directory: ${sourceRoot}`);
-  const response = await fetch(lock.upstream.archive, { signal: AbortSignal.timeout(30_000) });
-  assert.ok(response.ok, `tar source download: HTTP ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  assert.equal(bytes.length, lock.upstream.archiveBytes, "tar source archive length");
-  assert.equal(sha256(bytes), lock.upstream.archiveSha256, "tar source archive checksum");
-  const parent = dirname(sourceRoot);
-  mkdirSync(parent, { recursive: true });
-  const scratch = mkdtempSync(resolve(parent, "tar-source-"));
-  const archive = resolve(scratch, "upstream.tgz");
-  const extracted = resolve(scratch, "source");
+  assert.ok(!existsSync(libarchiveSourceRoot), `Unverified directory: ${libarchiveSourceRoot}`);
+  assert.ok(!existsSync(zlibSourceRoot), `Unverified directory: ${zlibSourceRoot}`);
+
+  const [libarchiveBytes, zlibBytes] = await Promise.all([
+    fetchVerifiedArchive(
+      lock.upstream.libarchive.archive,
+      lock.upstream.libarchive.archiveBytes,
+      lock.upstream.libarchive.archiveSha256,
+      "libarchive",
+    ),
+    fetchVerifiedArchive(
+      lock.upstream.zlib.archive,
+      lock.upstream.zlib.archiveBytes,
+      lock.upstream.zlib.archiveSha256,
+      "zlib",
+    ),
+  ]);
+
+  mkdirSync(sourcesDirectory, { recursive: true });
+  const scratch = mkdtempSync(resolve(sourcesDirectory, ".prepare-"));
   try {
-    writeFileSync(archive, bytes);
-    mkdirSync(extracted);
-    execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", extracted], {
-      timeout: 30_000,
-    });
-    execFileSync("patch", ["--batch", "--forward", "-p1", "-d", extracted], {
+    const libarchiveArchive = resolve(scratch, "libarchive.tar.xz");
+    const zlibArchive = resolve(scratch, "zlib.tar.gz");
+    const libarchiveStage = resolve(scratch, "libarchive");
+    const zlibStage = resolve(scratch, "zlib");
+    writeFileSync(libarchiveArchive, libarchiveBytes);
+    writeFileSync(zlibArchive, zlibBytes);
+    mkdirSync(libarchiveStage);
+    mkdirSync(zlibStage);
+    run("tar", ["-xJf", libarchiveArchive, "--strip-components=1", "-C", libarchiveStage], scratch);
+    run("tar", ["-xzf", zlibArchive, "--strip-components=1", "-C", zlibStage], scratch);
+    run("patch", ["--batch", "--forward", "-p1", "-d", libarchiveStage], scratch, {
       input: readFileSync(patchPath),
-      timeout: 30_000,
     });
-    assert.deepEqual(
-      readFileSync(resolve(extracted, "LICENSE")),
-      readFileSync(resolve(packageRoot, "licenses/LICENSE.uutils-tar")),
-    );
-    writeFileSync(resolve(extracted, ".waffle-source"), identity);
-    renameSync(extracted, sourceRoot);
-    verifySource();
+    renameSync(libarchiveStage, libarchiveSourceRoot);
+    renameSync(zlibStage, zlibSourceRoot);
+    copyFileSync(zlibArchive, zlibArchivePath);
+    verifyExtractedLicenses();
+    writeFileSync(receipt, identity);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-export interface BuildCommand {
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly env: NodeJS.ProcessEnv;
-  readonly timeout: number;
-}
-export function buildCommand(kind: "native" | "wasi", env: NodeJS.ProcessEnv): BuildCommand {
-  const args = [
-    "build",
-    "--release",
-    "--locked",
-    "--offline",
-    "-j2",
-    "--manifest-path",
-    resolve(packageRoot, "producer/Cargo.toml"),
-    "--bin",
-    "tar",
+export function libarchiveCommonCMakeFlags(zlibIncludeDir: string, zlibLibrary: string): string[] {
+  return [
+    "-DBUILD_SHARED_LIBS=OFF",
+    "-DENABLE_TAR=ON",
+    "-DENABLE_TAR_SHARED=OFF",
+    "-DENABLE_CPIO=OFF",
+    "-DENABLE_CAT=OFF",
+    "-DENABLE_UNZIP=OFF",
+    "-DENABLE_TEST=OFF",
+    "-DENABLE_INSTALL=OFF",
+    "-DENABLE_WERROR=OFF",
+    "-DENABLE_ZLIB=ON",
+    `-DZLIB_INCLUDE_DIR=${zlibIncludeDir}`,
+    `-DZLIB_LIBRARY=${zlibLibrary}`,
+    "-DENABLE_BZip2=OFF",
+    "-DENABLE_LIBXML2=OFF",
+    "-DENABLE_BSDXML=OFF",
+    "-DENABLE_EXPAT=OFF",
+    "-DENABLE_WIN32_XMLLITE=OFF",
+    "-DENABLE_PCREPOSIX=OFF",
+    "-DENABLE_PCRE2POSIX=OFF",
+    "-DENABLE_LIBB2=OFF",
+    "-DENABLE_LZ4=OFF",
+    "-DENABLE_LZO=OFF",
+    "-DENABLE_LZMA=OFF",
+    "-DENABLE_ZSTD=OFF",
+    "-DENABLE_CNG=OFF",
+    "-DENABLE_OPENSSL=OFF",
+    "-DENABLE_MBEDTLS=OFF",
+    "-DENABLE_NETTLE=OFF",
+    "-DENABLE_MD=OFF",
+    "-DENABLE_LIBGCC=OFF",
+    "-DENABLE_ICONV=OFF",
+    "-DENABLE_ACL=OFF",
+    "-DENABLE_XATTR=OFF",
   ];
-  if (kind === "wasi") args.push("--target", wasiTarget);
-  return {
-    command: "cargo",
-    args,
-    cwd: packageRoot,
-    env: { ...env, CARGO_TARGET_DIR: targetRoot },
-    timeout: 300_000,
-  };
-}
-export async function buildTar(kind: "native" | "wasi") {
-  await prepareSource();
-  const env = kind === "wasi" ? wasiBuildEnvironment(familyRecipe, targetRoot) : process.env;
-  const call = buildCommand(kind, env);
-  execFileSync(call.command, call.args, {
-    cwd: call.cwd,
-    env: call.env,
-    timeout: call.timeout,
-    stdio: "inherit",
-  });
-  const guest = resolve(targetRoot, wasiTarget, "release/tar.wasm");
-  if (kind === "wasi") verifyWasiGuest(guest);
-  return kind === "wasi" ? guest : resolve(targetRoot, "release/tar");
 }
 
-function dependencyNotices() {
-  const result = execFileSync(
-    "cargo",
+export function wasiCMakeConfiguration(options: {
+  readonly linker: string;
+  readonly sdk: string;
+  readonly sysroot: string;
+  readonly zlibIncludeDir: string;
+  readonly zlibLibrary: string;
+  readonly shimObject: string;
+}): { readonly cFlags: string; readonly linkerFlags: string; readonly cmakeArgs: string[] } {
+  const cFlags = [
+    `--target=${wasiTarget}`,
+    `--sysroot=${options.sysroot}`,
+    "-Oz",
+    `-ffile-prefix-map=${libarchiveSourceRoot}=libarchive`,
+    `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
+    `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
+  ].join(" ");
+  const linkerFlags = [
+    `--target=${wasiTarget}`,
+    `--sysroot=${options.sysroot}`,
+    "-Wl,--max-memory=268435456",
+    options.shimObject,
+    "-Wl,--wrap=chmod",
+    "-Wl,--wrap=fchmod",
+    "-Wl,--wrap=fchmodat",
+  ].join(" ");
+  const cmakeArgs = [
+    "-G",
+    "Ninja",
+    "-DCMAKE_BUILD_TYPE=MinSizeRel",
+    "-DCMAKE_SYSTEM_NAME=Generic",
+    "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
+    "-DCMAKE_C_COMPILER_WORKS=1",
+    `-DCMAKE_C_COMPILER=${options.linker}`,
+    `-DCMAKE_AR=${resolve(options.sdk, "bin/llvm-ar")}`,
+    `-DCMAKE_RANLIB=${resolve(options.sdk, "bin/llvm-ranlib")}`,
+    `-DCMAKE_C_FLAGS=${cFlags}`,
+    `-DCMAKE_EXE_LINKER_FLAGS=${linkerFlags}`,
+    "-DPOSIX_REGEX_LIB=LIBC",
+    `-DREGEX_INCLUDE_DIR=${resolve(options.sysroot, "include", wasiTarget)}`,
+    "-DHAVE_STATVFS=FALSE",
+    "-DHAVE_FSTATVFS=FALSE",
+    "-DHAVE_STATFS=FALSE",
+    "-DHAVE_FSTATFS=FALSE",
+  ].concat(libarchiveCommonCMakeFlags(options.zlibIncludeDir, options.zlibLibrary));
+  return { cFlags, linkerFlags, cmakeArgs };
+}
+
+function buildZlib(
+  buildDir: string,
+  extraArgs: readonly string[],
+  cwd: string,
+  env?: NodeJS.ProcessEnv,
+): { readonly includeDir: string; readonly library: string } {
+  run(
+    "cmake",
     [
-      "metadata",
-      "--locked",
-      "--offline",
-      "--format-version",
-      "1",
-      "--filter-platform",
-      "wasm32-wasip1",
-      "--manifest-path",
-      resolve(packageRoot, "producer/Cargo.toml"),
-    ],
-    { encoding: "utf8", timeout: 30_000 },
+      "-S",
+      zlibSourceRoot,
+      "-B",
+      buildDir,
+      "-G",
+      "Ninja",
+      "-DZLIB_BUILD_TESTING=OFF",
+      "-DZLIB_BUILD_SHARED=OFF",
+      "-DZLIB_BUILD_STATIC=ON",
+      "-DZLIB_INSTALL=OFF",
+    ].concat(extraArgs),
+    cwd,
+    { env },
   );
-  const metadata: unknown = JSON.parse(result);
-  return `uutils tar ${lock.upstream.revision}\n${readFileSync(resolve(packageRoot, "licenses/LICENSE.uutils-tar"), "utf8")}\n\n${rustDependencyNotices(metadata, ["waffle-tar-upstream"])}`;
+  run("cmake", ["--build", buildDir, "--target", "zlibstatic", "--parallel", "4"], cwd, { env });
+  const library = resolve(buildDir, "libz.a");
+  assert.ok(existsSync(library), `zlib static library missing: ${library}`);
+  // Copy zconf.h alongside zlib.h into a single clean include dir for libarchive.
+  const includeDir = resolve(buildDir, "include");
+  mkdirSync(includeDir, { recursive: true });
+  copyFileSync(resolve(zlibSourceRoot, "zlib.h"), resolve(includeDir, "zlib.h"));
+  copyFileSync(resolve(buildDir, "zconf.h"), resolve(includeDir, "zconf.h"));
+  return { includeDir, library };
 }
 
-export function stageTar(guest: string) {
+export async function buildNative(): Promise<string> {
+  await prepareSource();
+  const scratch = scratchRoot();
+  mkdirSync(scratch, { recursive: true });
+  const work = mkdtempSync(resolve(scratch, "waffle-tar-native-"));
+  try {
+    const zlib = buildZlib(resolve(work, "zlib"), ["-DCMAKE_BUILD_TYPE=Release"], work);
+    const buildDir = resolve(work, "libarchive");
+    run(
+      "cmake",
+      [
+        "-S",
+        libarchiveSourceRoot,
+        "-B",
+        buildDir,
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DPOSIX_REGEX_LIB=LIBC",
+      ].concat(libarchiveCommonCMakeFlags(zlib.includeDir, zlib.library)),
+      work,
+    );
+    run("cmake", ["--build", buildDir, "--target", "bsdtar", "--parallel", "4"], work);
+    const built = resolve(buildDir, "bin/bsdtar");
+    assert.ok(existsSync(built), `native bsdtar binary missing: ${built}`);
+    mkdirSync(dirname(nativeBinaryPath), { recursive: true });
+    copyFileSync(built, nativeBinaryPath);
+    writeFileSync(
+      `${nativeBinaryPath}.json`,
+      JSON.stringify(
+        {
+          libarchiveVersion: lock.upstream.libarchive.version,
+          zlibVersion: lock.upstream.zlib.version,
+          patchSha256: lock.patch.sha256,
+          executableSha256: sha256(readFileSync(nativeBinaryPath)),
+          compiler: run("cc", ["--version"], work).toString("utf8").split("\n")[0],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    return nativeBinaryPath;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+export async function buildWasi(): Promise<{
+  readonly guest: string;
+  readonly sdk: string;
+  readonly identity: string;
+  readonly sysroot: string;
+  readonly linker: string;
+}> {
+  await prepareSource();
+  const config = wasiBuildConfiguration(familyRecipe);
+  const [sysrootCmd, sysrootArgs] = wasiSysrootCommand(familyRecipe);
+  run(sysrootCmd, sysrootArgs, familyRecipe.root);
+
+  const scratch = scratchRoot();
+  mkdirSync(scratch, { recursive: true });
+  const work = mkdtempSync(resolve(scratch, "waffle-tar-wasi-"));
+  try {
+    const baseCFlags = [
+      `--target=${wasiTarget}`,
+      `--sysroot=${config.sysroot}`,
+      "-Oz",
+      `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
+      `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
+    ].join(" ");
+    const zlib = buildZlib(
+      resolve(work, "zlib"),
+      [
+        "-DCMAKE_BUILD_TYPE=MinSizeRel",
+        "-DCMAKE_SYSTEM_NAME=Generic",
+        "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
+        "-DCMAKE_C_COMPILER_WORKS=1",
+        `-DCMAKE_C_COMPILER=${config.linker}`,
+        `-DCMAKE_AR=${resolve(config.sdk, "bin/llvm-ar")}`,
+        `-DCMAKE_RANLIB=${resolve(config.sdk, "bin/llvm-ranlib")}`,
+        `-DCMAKE_C_FLAGS=${baseCFlags}`,
+      ],
+      work,
+    );
+
+    const shimObject = resolve(work, "waffle_wasi_shim.o");
+    run(
+      config.linker,
+      [
+        `--target=${wasiTarget}`,
+        `--sysroot=${config.sysroot}`,
+        "-Oz",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
+        "-c",
+        shimSourcePath,
+        "-o",
+        shimObject,
+      ],
+      work,
+    );
+
+    const wasmCfg = wasiCMakeConfiguration({
+      linker: config.linker,
+      sdk: config.sdk,
+      sysroot: config.sysroot,
+      zlibIncludeDir: zlib.includeDir,
+      zlibLibrary: zlib.library,
+      shimObject,
+    });
+    const buildDir = resolve(work, "libarchive");
+    run("cmake", ["-S", libarchiveSourceRoot, "-B", buildDir].concat(wasmCfg.cmakeArgs), work);
+    run("cmake", ["--build", buildDir, "--target", "bsdtar", "--parallel", "4"], work);
+
+    const built = resolve(buildDir, "bin/bsdtar");
+    assert.ok(existsSync(built), `WASI bsdtar binary missing: ${built}`);
+    const guest = resolve(releaseDirectory, "tar.wasm");
+    mkdirSync(dirname(guest), { recursive: true });
+    copyFileSync(built, guest);
+    verifyWasiGuest(guest, { sdk: config.sdk });
+    return {
+      guest,
+      sdk: config.sdk,
+      identity: config.identity,
+      sysroot: config.sysroot,
+      linker: config.linker,
+    };
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
   const directory = resolve(packageRoot, "dist");
   mkdirSync(directory, { recursive: true });
   const destination = resolve(directory, "tar.wasm");
-  stageProgram(guest, destination);
+  const derivation = stageProgram(built.guest, destination, { sdk: built.sdk });
+  const raw = readFileSync(built.guest);
   const stripped = readFileSync(destination);
-  const compressed = brotliCompressSync(stripped, {
-    params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-  });
-  writeFileSync(`${destination}.br`, compressed);
+  const brotli = readFileSync(`${destination}.br`);
+  const gzip = readFileSync(`${destination}.gz`);
   const receipt = {
-    schemaVersion: 1,
-    upstreamRevision: lock.upstream.revision,
-    sourceArchiveSha256: lock.upstream.archiveSha256,
-    producerLockSha256: sha256(readFileSync(resolve(packageRoot, "producer/Cargo.lock"))),
-    rawBytes: readFileSync(guest).length,
-    rawSha256: sha256(readFileSync(guest)),
-    strippedBytes: stripped.length,
-    strippedSha256: sha256(stripped),
-    brotliBytes: compressed.length,
-    producerManifestSha256: sha256(readFileSync(resolve(packageRoot, "producer/Cargo.toml"))),
+    schemaVersion: 2,
+    libarchiveVersion: lock.upstream.libarchive.version,
+    libarchiveArchiveSha256: lock.upstream.libarchive.archiveSha256,
+    zlibVersion: lock.upstream.zlib.version,
+    zlibArchiveSha256: lock.upstream.zlib.archiveSha256,
     patchSha256: lock.patch.sha256,
-    finalization: "pinned optimizer followed by name stripping; see tar-program.json",
+    wasiShimFiles: lock.wasiShim.files,
+    libcRecipeIdentity: built.identity,
+    libcSha256: sha256(readFileSync(resolve(built.sysroot, "lib", wasiTarget, "libc.a"))),
+    raw: { bytes: raw.length, sha256: sha256(raw) },
+    stripped: { bytes: stripped.length, sha256: sha256(stripped) },
+    brotli: { bytes: brotli.length, sha256: sha256(brotli) },
+    gzip: { bytes: gzip.length, sha256: sha256(gzip) },
+    operation: derivation.operation,
+    transformer: derivation.transformer,
+    compiler: run(built.linker, ["--version"], packageRoot).toString("utf8").split("\n")[0],
   };
   writeFileSync(resolve(directory, "tar.sizes.json"), JSON.stringify(receipt, null, 2) + "\n");
-  writeFileSync(resolve(directory, "THIRD_PARTY_NOTICES.txt"), dependencyNotices());
+  generateNotices();
   copyFileSync(resolve(packageRoot, "sources.lock.json"), resolve(directory, "tar.source.json"));
   return receipt;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  if (process.argv[2] === "--prepare") await prepareSource();
-  else if (process.argv[2] === "--native") console.log(await buildTar("native"));
-  else console.log(JSON.stringify(stageTar(await buildTar("wasi")), null, 2));
+  const arg = process.argv[2];
+  assert.ok(arg === undefined || arg === "--prepare" || arg === "--native");
+  if (arg === "--prepare") await prepareSource();
+  else if (arg === "--native") console.log(await buildNative());
+  else console.log(JSON.stringify(stageTar(await buildWasi()), null, 2));
 }

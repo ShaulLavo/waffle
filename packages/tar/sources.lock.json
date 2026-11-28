@@ -1,34 +1,50 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "upstream": {
-    "name": "uutils tar",
-    "version": "0.0.1",
-    "repository": "https://github.com/uutils/tar",
-    "revision": "dffa9350f78b3bfbc9b4fc70a0f0205a53a937b6",
-    "archive": "https://codeload.github.com/uutils/tar/tar.gz/dffa9350f78b3bfbc9b4fc70a0f0205a53a937b6",
-    "archiveSha256": "3da8820485fdac54f34cf34deabbbfdedc865d40c1d82b38eeb76b2e439c72ad",
-    "archiveBytes": 62016,
-    "license": "MIT"
+    "libarchive": {
+      "name": "libarchive (bsdtar)",
+      "version": "3.8.11",
+      "repository": "https://github.com/libarchive/libarchive",
+      "tag": "v3.8.11",
+      "archive": "https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz",
+      "archiveSha256": "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2",
+      "archiveBytes": 6754236,
+      "spdx": "BSD-2-Clause AND BSD-3-Clause AND CC0-1.0",
+      "selectedLicenseBranches": {
+        "libarchive/archive_blake2*": "CC0-1.0 (selected from CC0-1.0 OR OpenSSL OR Apache-2.0)",
+        "libarchive/archive_parse_date.c": "Public Domain (no copyright)"
+      },
+      "licensePath": "licenses/LICENSE.libarchive",
+      "licenseSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229"
+    },
+    "zlib": {
+      "name": "zlib",
+      "version": "1.4",
+      "repository": "https://github.com/madler/zlib",
+      "tag": "v1.4",
+      "archive": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+      "archiveSha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "archiveBytes": 1507140,
+      "spdx": "Zlib",
+      "licensePath": "licenses/LICENSE.zlib",
+      "licenseSha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    }
   },
   "patch": {
     "path": "patches/wasi.patch",
-    "sha256": "98f2df11df80fb5789803c160e828e8303654ab0ad046a859ca99d653f505d99"
+    "sha256": "f1eda8ccc4afc8a0421c1c41dc99077ff3625db449f42c9971dc079f6dfd3522"
   },
-  "producer": "producer/Cargo.toml and producer/Cargo.lock",
-  "adaptation": "Standalone package-only upstream build; pure Rust gzip; zstd rejected; -C resolves archive against original cwd; WASI rejects create/extract before file changes rather than fabricating ownership or dropping permission metadata. Member filters are rejected instead of silently ignored. Gzip uses MultiGzDecoder and list drains the reader to validate trailers. Invalid numeric metadata/timestamps fail instead of invented zero/current-time values. Startup obtains cwd from the existing runtime_proc.cwd ABI, never from user PWD. Target-specific help exposes read-only WASI support and rejects advertised create/extract and zstd capabilities explicitly.",
-  "finalizerDependency": "Waffle PR 231 owns size optimizer and served compression finalizer. This accepted-main recipe calls stageProgram, which strips names only.",
-  "sourceFiles": {
-    "src/uu/tar/src/compression.rs": "2e5fd9c25890aa4b682583ebe358ef5dca97c35665e04082a46d4e4c1ef5b9c4",
-    "src/uu/tar/src/errors.rs": "9453ebde7acb2a58a6b12632093f75d4bb47409717479c9ec0e2b2ab7d9a606c",
-    "src/uu/tar/src/main.rs": "dba93c6a4ec0e5d240a22496a7b40bedea78bc1216c908268c51201d95af293a",
-    "src/uu/tar/src/operations/create.rs": "928e10cbe7c39e9633e503906385b5d51d7b6f13b0fd67bfa61e176bdad61912",
-    "src/uu/tar/src/operations/create_tests.rs": "0d274ec6b7b9d45949320639ee9a80b120aa780490644d18d908dc205dcf6017",
-    "src/uu/tar/src/operations/extract.rs": "ed7c3f0714e1f7ed1612a464d7bcca9a81d683cab11cfa3cf3ae818e18205696",
-    "src/uu/tar/src/operations/extract_tests.rs": "c0498fbe4d4f68b1618d08bf449f929e8a765e9d5047c7672737fb10ff9a7557",
-    "src/uu/tar/src/operations/list.rs": "c255672a02758e4f4d8fe1f8b2524546150def035f8643dfb40709c8ce86cabd",
-    "src/uu/tar/src/operations/list_tests.rs": "5572f6c3173b764a0aeaae06ebc3c5eb4859d7d5e48df277e80d22c92ceb6c0b",
-    "src/uu/tar/src/operations/mod.rs": "15d30e2166f13ae2f50206325d726dab3cea7ebe2f7f6d00d41f68aeeb2d1425",
-    "src/uu/tar/src/tar.rs": "7195b649ee361d2cdb895968191f64f78d93d2512ffd78271575a22a7850abc0",
-    "src/uu/tar/src/tar_tests.rs": "213ded6d9971885c5788c24c95e3017c5bc739bde08535d04e6de5b57d06a838"
-  }
+  "wasiShim": {
+    "files": {
+      "wasi/waffle_wasi_shim.c": "4851c0f9f04b11f99f3ee940e73f2f4741c588a664ff7e6918fa1e97533ad71e",
+      "wasi/waffle_wasi_shim.h": "efeb360e4f078169bef1021b951d8c07d98b329a5b7002fe5d4fe0a00490d29f"
+    }
+  },
+  "wasiLibc": {
+    "metadataPath": "licenses/wasi-libc.json",
+    "revision": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
+    "spdx": "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause"
+  },
+  "spdxClosure": "BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND Zlib AND Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT",
+  "adaptation": "Pinned upstream libarchive 3.8.11 (bsdtar) statically linked with pinned zlib 1.4 on Waffle's shared patched wasi-libc sysroot with no per-program cwd override. WASI adaptations provide fixed 0022 umask and non-root single-owner defaults, implement directory fd duplication via openat(fd, \".\"), bridge mode queries and chmod/fchmod/fchmodat through Waffle's capability-scoped runtime_fs ABI, ensure deferred directory mode fixups run and surface errors honestly, propagate ENOTSUP on unsupported SUID/SGID/file-sticky bits under -p, and reject unsupported ownership, ACL/xattr/fflag/chroot metadata flags, special device/FIFO/socket nodes, and external compression filters explicitly."
 }
