@@ -176,16 +176,19 @@ async function proveBoundedDepthInWorker(session: FamilyAcceptanceSession) {
 }
 
 async function proveInterruption(session: FamilyAcceptanceSession) {
-  const launched = makeRequest(session, ["-n", "while(true; . + 1) | empty"]);
-  const running = await session.spawn(launched);
-  const timer = setTimeout(() => {
-    void running.interrupt();
-  }, 150);
+  session.resetOutput();
+  const launched = makeRequest(session, [
+    "-n",
+    "-r",
+    "--unbuffered",
+    '"jq-interrupt-ready", (while(true; . + 1) | empty)',
+  ]);
   try {
-    const exit = await running.exit;
-    assert.equal(exit.kind, "signaled", JSON.stringify(exit));
+    const running = await session.spawn(launched);
+    await session.waitForOutput("jq-interrupt-ready\n");
+    await running.interrupt();
+    assert.deepEqual(await running.exit, { kind: "signaled", code: 2, status: 130 });
   } finally {
-    clearTimeout(timer);
     session.descriptors.close(launched.fds[0]!.parent);
   }
 }
@@ -290,6 +293,8 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
     const notices = readFileSync(resolve(installedJq, "dist/THIRD_PARTY_NOTICES.txt"), "utf8");
     assert.ok(notices.includes("## jq 1.8.2"));
     assert.ok(notices.includes("## oniguruma 6.9.10"));
+    assert.ok(notices.includes("Copyright (c) 2016-2024  K.Kosako"));
+    assert.ok(notices.includes("Copyright (c) 2017-2024  K.Kosako"));
     assert.ok(notices.includes("## wasi-libc "));
     assert.ok(existsSync(resolve(installedJq, "LICENSE.jq")));
     assert.ok(existsSync(resolve(installedJq, "licenses/oniguruma-COPYING.txt")));

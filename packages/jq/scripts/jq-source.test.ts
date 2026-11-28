@@ -10,6 +10,7 @@ import {
   jqWasiMaxMemoryBytes,
   jqWasiStackSizeBytes,
   packageRoot,
+  source,
   sourceLock,
 } from "./build-config.ts";
 import { buildJq, canonicalConfigOptionsLine } from "./build-jq.ts";
@@ -98,7 +99,7 @@ test("build recipe compiles upstream jq with bundled Oniguruma and bounded WASI 
   assert.equal(invocations.length, 2);
   const configure = invocations[0];
   assert.ok(configure);
-  assert.ok(configure.command.endsWith("/.sources/jq/configure"));
+  assert.equal(configure.command, resolve(source, "configure"));
   assert.deepEqual(configure.args, jqConfigureArgs);
   assert.equal(configure.env.INHERITED, "yes");
   assert.equal(configure.env.CC, "/sdk/bin/clang");

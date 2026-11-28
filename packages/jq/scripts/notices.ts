@@ -57,6 +57,10 @@ export function generateJqNotices(distDirectory = resolve(packageRoot, "dist")):
     onig.licenseSha256,
     "licenses/oniguruma-COPYING.txt",
   );
+  const onigSourceSections = onig.sourceNotices.map(({ sourcePath, fileName, sha256 }) => {
+    const license = readVerifiedFile(resolve(packageRoot, "licenses", fileName), sha256, fileName);
+    return `## Oniguruma / ${sourcePath}\n\n${license}\n`;
+  });
   const libc = readLibcMetadata();
   const libcSections = Object.entries(libc.files).map(([fileName, entry]) => {
     const text = readVerifiedFile(
@@ -93,7 +97,7 @@ export function generateJqNotices(distDirectory = resolve(packageRoot, "dist")):
       "",
     ].join("\n"),
     `## wasi-libc ${libc.revision}\n\nArchive SHA-256: ${libc.archiveSha256}\n`,
-  ].concat(libcSections);
+  ].concat(onigSourceSections, libcSections);
 
   const notices = sections.join("\n");
   mkdirSync(distDirectory, { recursive: true });

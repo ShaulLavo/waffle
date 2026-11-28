@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { releaseDownload } from "../../../tools/ci-release-download.ts";
 import {
   stageProgram,
   verifyWasiGuest,
@@ -31,6 +32,7 @@ import {
   jqWasiStackSizeBytes,
   packageRoot,
   source,
+  sourceIdentity,
   sourceLock,
   targetDirectory,
   workspaceRoot,
@@ -40,13 +42,6 @@ import { generateJqNotices } from "./notices.ts";
 export { packageRoot, source, sourceLock, workspaceRoot } from "./build-config.ts";
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-
-const sourceIdentity = createHash("sha256")
-  .update(sourceLock.upstream.revision)
-  .update(sourceLock.upstream.archiveSha256)
-  .update(sourceLock.upstream.licenseSha256)
-  .update(sourceLock.upstream.bundled.oniguruma.licenseSha256)
-  .digest("hex");
 
 export const canonicalConfigOptionsLine = `#define JQ_CONFIG "${jqConfigureArgs.join(" ")}"\n`;
 
@@ -84,6 +79,14 @@ function verifyExtractedLicenses(root: string): void {
     onig.licenseSha256,
     "staged oniguruma-COPYING.txt checksum",
   );
+  for (const notice of onig.sourceNotices) {
+    const source = readFileSync(resolve(root, notice.sourcePath), "utf8");
+    const header = source.match(/\/\*-\n \* Copyright \(c\) [\s\S]*?\n \*\//)?.[0];
+    assert.ok(header, `Missing Oniguruma source notice: ${notice.sourcePath}`);
+    const staged = readFileSync(resolve(packageRoot, "licenses", notice.fileName));
+    assert.equal(staged.toString("utf8"), `${header}\n`, notice.sourcePath);
+    assert.equal(sha256(staged), notice.sha256, notice.fileName);
+  }
 }
 
 async function readOrDownloadArchive(archivePath?: string): Promise<Uint8Array> {
@@ -96,9 +99,7 @@ async function readOrDownloadArchive(archivePath?: string): Promise<Uint8Array> 
     );
     return localBytes;
   }
-  const response = await fetch(sourceLock.upstream.archive, {
-    signal: AbortSignal.timeout(60_000),
-  });
+  const response = await releaseDownload(sourceLock.upstream.archive, { timeoutMs: 60_000 });
   assert.ok(response.ok, `jq source download failed: ${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
   assert.equal(sha256(bytes), sourceLock.upstream.archiveSha256, "jq source archive checksum");

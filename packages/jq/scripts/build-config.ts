@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { WasiBuildRecipe } from "../../../tools/program-build-tools.ts";
@@ -9,6 +10,11 @@ export interface BundledLicenseLock {
   readonly license: string;
   readonly licensePath: string;
   readonly licenseSha256: string;
+  readonly sourceNotices: readonly {
+    readonly sourcePath: string;
+    readonly fileName: string;
+    readonly sha256: string;
+  }[];
 }
 
 export interface SourceLock {
@@ -33,7 +39,6 @@ export interface SourceLock {
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
-export const source = resolve(packageRoot, ".sources/jq");
 export const buildDirectory = resolve(packageRoot, ".build/jq-build");
 export const targetDirectory = ".build/jq";
 export const guestBinary = resolve(buildDirectory, "jq");
@@ -74,7 +79,13 @@ function readSourceLock(): SourceLock {
   assert.match(parsed.upstream.archiveSha256, /^[0-9a-f]{64}$/);
   assert.match(parsed.upstream.licenseSha256, /^[0-9a-f]{64}$/);
   assert.match(parsed.upstream.bundled.oniguruma.licenseSha256, /^[0-9a-f]{64}$/);
+  for (const notice of parsed.upstream.bundled.oniguruma.sourceNotices)
+    assert.match(notice.sha256, /^[0-9a-f]{64}$/);
   return parsed;
 }
 
 export const sourceLock: SourceLock = readSourceLock();
+export const sourceIdentity = createHash("sha256")
+  .update(JSON.stringify(sourceLock.upstream))
+  .digest("hex");
+export const source = resolve(packageRoot, ".sources", `jq-${sourceIdentity}`);
