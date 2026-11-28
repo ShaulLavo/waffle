@@ -1,17 +1,31 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
 import { collectPackageSpdxClosure } from "../tools/program-license-closure.ts";
 import {
   buildCorrespondingSourceArchive,
+  createDeterministicTarGz,
   formatSourceSums,
+  sourceArchiveFilename,
+  verifyCorrespondingSourceArchive,
+  type CorrespondingSourceManifest,
 } from "../tools/program-source-archive.ts";
 import type { ReleasedPackage, ReleaseManifest } from "./program-release.ts";
 import { packNpmProgram, publishPrograms } from "./publish-programs-npm.ts";
+
+const repository = resolve(import.meta.dirname, "..");
+const requiredWasmTools = [
+  "tools/program-build-tools.ts",
+  "tools/program-optimize.ts",
+  "tools/program-derivation.ts",
+  "tools/program-symbols.ts",
+  "packages/waffle/scripts/build-wasi-libc.sh",
+  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
+];
 
 function identity(bytes: Uint8Array) {
   return { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -44,6 +58,11 @@ function createFixtureClosure(root: string, files: string[], extraPackage = fals
       JSON.stringify({ name: `@waffle-os/${dir}`, version: "0.0.0", license: "MIT" }, null, 2) +
         "\n",
     );
+  }
+  for (const rel of requiredWasmTools) {
+    const dest = join(repo, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(join(repository, rel), dest);
   }
   git(repo, ["init", "-q"]);
   git(repo, ["add", "-A"]);
@@ -382,6 +401,71 @@ test("publishPrograms gates the first npm publish and retries on durable source 
         testHooks: { registryBase },
       }),
     ).rejects.toThrow(/Refusing pre-gate or unsupported manifest schema/);
+
+    // 5. Manifest-only archive with recomputed manifestSha256 and archiveSha256 is refused before publish.
+    const fakeAssets = join(root, "manifest-only-assets");
+    mkdirSync(fakeAssets, { recursive: true });
+    const firstPkg = manifest.packages[0]!;
+    const realManifest = verifyCorrespondingSourceArchive(
+      join(assets, firstPkg.correspondingSource.filename),
+      firstPkg.name,
+      firstPkg.correspondingSource,
+      firstPkg.artifacts,
+      firstPkg.spdx,
+    );
+    const emptyManifest: CorrespondingSourceManifest = {
+      ...realManifest,
+      patches: [],
+      buildInputs: [],
+      licenseFiles: [],
+      dependencyArchives: [],
+      cargoVendorConfig: null,
+      transformerReceipt: null,
+      upstreamPayloads: [],
+    };
+    const emptyManifestBytes = Buffer.from(`${JSON.stringify(emptyManifest, null, 2)}\n`);
+    const fakeTar = createDeterministicTarGz([
+      { path: "source-manifest.json", bytes: emptyManifestBytes, mode: 0o644 },
+    ]);
+    const fakeSha = identity(fakeTar).sha256;
+    const fakeFilename = sourceArchiveFilename(firstPkg.name, fakeSha);
+    cpSync(assets, fakeAssets, { recursive: true });
+    writeFileSync(join(fakeAssets, fakeFilename), fakeTar);
+    const fakePackages = manifest.packages.map((pkg, idx) =>
+      idx === 0
+        ? {
+            ...pkg,
+            correspondingSource: {
+              ...pkg.correspondingSource,
+              filename: fakeFilename,
+              url: `${manifest.assetBase}/${fakeFilename}`,
+              bytes: fakeTar.length,
+              sha256: fakeSha,
+              manifestSha256: identity(emptyManifestBytes).sha256,
+            },
+          }
+        : pkg,
+    );
+    const fakeReleaseManifest: ReleaseManifest = { ...manifest, packages: fakePackages };
+    writeFileSync(
+      join(fakeAssets, "program-release.json"),
+      `${JSON.stringify(fakeReleaseManifest, null, 2)}\n`,
+    );
+    writeFileSync(
+      join(fakeAssets, "SOURCE-SHA256SUMS"),
+      formatSourceSums(fakePackages.map((pkg) => pkg.correspondingSource)),
+    );
+    const publishedOnFake: string[] = [];
+    await expect(
+      publishPrograms(fakeAssets, join(root, "fake-out.json"), {
+        sourceReadbackBase: sourceBase,
+        testHooks: {
+          registryBase,
+          publishArchive: (_archive, pkg) => publishedOnFake.push(pkg.name),
+        },
+      }),
+    ).rejects.toThrow(/corresponding source has no build inputs/);
+    expect(publishedOnFake).toEqual([]);
   } finally {
     server.stop(true);
     rmSync(root, { recursive: true, force: true });

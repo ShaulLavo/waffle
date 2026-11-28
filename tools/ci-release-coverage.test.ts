@@ -92,7 +92,9 @@ test("program qualification fetches the full locked Cargo graph before offline n
   );
   expect(fetch).toBeGreaterThanOrEqual(0);
   expect(prepare).toBeGreaterThan(fetch);
-  expect(build[fetch]?.run).toBe("cargo fetch --locked");
+  const fetchScript = String(build[fetch]?.run);
+  expect(fetchScript).toContain("cargo fetch --locked");
+  expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml");
   const script = String(build[prepare]?.run);
   const prepareChecksums = script.indexOf(
     "node packages/coreutils/scripts/prepare-checksum-source.ts",

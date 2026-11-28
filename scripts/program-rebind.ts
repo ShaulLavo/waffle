@@ -493,6 +493,7 @@ async function loadVerifiedSourceProof(
         item.correspondingSource,
         item.artifacts,
         item.spdx,
+        { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
       );
       byPackage.set(item.name, {
         spdx: item.spdx,
@@ -569,6 +570,7 @@ async function loadVerifiedSourceProof(
       correspondingSource,
       item.artifacts,
       spdx,
+      { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
     );
     byPackage.set(item.name, { spdx, correspondingSource, archiveBytes });
     orderedSources.push(correspondingSource);
@@ -1151,6 +1153,7 @@ async function stageReboundPackage(
     correspondingSource,
     item.artifacts,
     proofEntry.spdx,
+    { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
   );
   const bytes = readFileSync(archive);
   const reboundPackage: ReboundPackage = {

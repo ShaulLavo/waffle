@@ -1247,11 +1247,13 @@ function buildPackageCompliance(
     sourceCommit,
     sourceTree,
     packedRoot: item.packed,
+    manifest: item.rewrite.manifest,
     spdx,
     artifacts,
     destinationDir: assetsDir,
     assetBase,
     upstreamPayloads: payloads,
+    cargoMetadataCache,
   });
   return { spdx, correspondingSource };
 }

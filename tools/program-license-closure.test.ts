@@ -158,4 +158,111 @@ describe("artifact-level SPDX license closure", () => {
       verifyPackedSpdxClosure(packed, "@waffle-os/grep", closure, [], true, new Set(), "grep"),
     ).toThrow(/license text (size|hash) differs/);
   });
+
+  test("real sed standalone Cargo workspace resolves all locked crates and fails closed without Cargo.lock", () => {
+    const sedDir = resolve(repository, "packages/sed");
+    const packed = resolve(scratch, "sed-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(packed, "LICENSE"));
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/sed.wasm"), wasm);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# sed notices\nMIT\n");
+    const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
+    const artifacts = [
+      { path: "dist/sed.wasm", bytes: wasm.length, sha256: sha256(wasm) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: packed,
+      manifest: JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8")),
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const cargoComponents = closure.components.filter((c) => c.role === "cargo-dependency");
+    expect(cargoComponents.length).toBeGreaterThanOrEqual(60);
+    expect(cargoComponents.some((c) => c.name === "uucore")).toBe(true);
+    expect(closure.category).toBe("permissive");
+    expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
+    verifyPackedSpdxClosure(packed, "@waffle-os/sed", closure, artifacts, true, new Set(), "sed");
+
+    // Standalone Cargo manifest missing Cargo.lock must fail closed, never silently skip.
+    const noLockRepo = resolve(scratch, "sed-no-lock");
+    const noLockPkg = resolve(noLockRepo, "packages/sed");
+    mkdirSync(noLockPkg, { recursive: true });
+    cpSync(resolve(sedDir, "Cargo.toml"), resolve(noLockPkg, "Cargo.toml"));
+    cpSync(resolve(sedDir, "package.json"), resolve(noLockPkg, "package.json"));
+    cpSync(resolve(sedDir, "LICENSE"), resolve(noLockPkg, "LICENSE"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: noLockRepo,
+        packageName: "@waffle-os/sed",
+        packageDirectory: "sed",
+        sourceRoot: noLockPkg,
+        packedRoot: packed,
+        manifest: JSON.parse(readFileSync(resolve(noLockPkg, "package.json"), "utf8")),
+        artifacts,
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/Standalone Cargo manifest.*missing its Cargo\.lock/);
+  });
+
+  test("real git package resolves all 42 bundled/transitive npm dependencies and fails closed on missing manifests", () => {
+    const gitDir = resolve(repository, "packages/git");
+    const packed = resolve(scratch, "git-packed");
+    mkdirSync(packed, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(packed, "LICENSE"));
+    const manifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      packageDirectory: "git",
+      sourceRoot: gitDir,
+      packedRoot: packed,
+      manifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
+    expect(npmDeps.length).toBe(42);
+    expect(npmDeps.some((c) => c.name === "pako" && c.effectiveSpdx === "MIT AND Zlib")).toBe(true);
+    expect(
+      npmDeps.some((c) => c.name === "sha.js" && c.effectiveSpdx === "BSD-3-Clause AND MIT"),
+    ).toBe(true);
+    expect(closure.category).toBe("permissive");
+    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(), "git");
+
+    // Missing npm dependency manifest must fail closed, never silently skip.
+    const brokenDir = resolve(scratch, "broken-npm-pkg");
+    mkdirSync(brokenDir, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(brokenDir, "LICENSE"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: brokenDir,
+        packageName: "@waffle-os/broken-npm",
+        packageDirectory: "broken-npm",
+        sourceRoot: brokenDir,
+        packedRoot: brokenDir,
+        manifest: {
+          name: "@waffle-os/broken-npm",
+          version: "0.0.0",
+          license: "MIT",
+          dependencies: { "nonexistent-waffle-dep-xyz": "1.0.0" },
+        },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/missing npm dependency manifest for nonexistent-waffle-dep-xyz/);
+  });
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { cargoLicenseFiles, readCargoMetadata, selectedCargoPackages } from "./program-notices.ts";
 import {
@@ -22,6 +22,7 @@ export interface SpdxComponentRecord {
   readonly name: string;
   readonly version: string;
   readonly role: "package" | "upstream" | "cargo-dependency" | "npm-dependency" | "wasi-libc";
+  readonly source?: string | null;
   readonly declaredSpdx: string;
   readonly selectedBranches: string[];
   readonly effectiveSpdx: string;
@@ -50,6 +51,27 @@ export interface PackageSpdxClosure {
   readonly licenseTexts: LicenseTextRecord[];
   readonly components: SpdxComponentRecord[];
   readonly artifacts: ArtifactSpdxBinding[];
+}
+
+export interface ResolvedCargoManifest {
+  readonly manifestPath: string;
+  readonly lockPath: string;
+  readonly roots: string[];
+  readonly metadata: unknown;
+}
+
+export interface ResolvedCargoGraphs {
+  readonly manifests: ResolvedCargoManifest[];
+  readonly selected: Map<string, Record<string, unknown>>;
+}
+
+export interface ResolvedNpmPackage {
+  readonly name: string;
+  readonly version: string;
+  readonly directory: string;
+  readonly manifest: Record<string, unknown>;
+  readonly declaredSpdx: string;
+  readonly licenseFiles: string[];
 }
 
 export interface CollectSpdxOptions {
@@ -134,11 +156,10 @@ function inferLicenseFromText(content: string, context: string): string {
 }
 
 function collectRootLicenseTexts(packedRoot: string): LicenseTextRecord[] {
-  const rootFiles = readdirSync(packedRoot)
+  return readdirSync(packedRoot)
     .filter((name) => LICENSE_FILE_PATTERN.test(name))
     .sort()
     .map((name) => readLocalFile(packedRoot, name));
-  return rootFiles;
 }
 
 function collectNestedLicenseTexts(
@@ -166,9 +187,10 @@ function collectDirectoryLicenses(
   directory: string,
   target: LicenseTextRecord[],
 ): void {
-  for (const entry of readdirSync(directory, { withFileTypes: true }).toSorted((a, b) =>
+  const entries = readdirSync(directory, { withFileTypes: true }).toSorted((a, b) =>
     a.name.localeCompare(b.name),
-  )) {
+  );
+  for (const entry of entries) {
     const full = resolve(directory, entry.name);
     if (entry.isDirectory()) {
       collectDirectoryLicenses(packedRoot, full, target);
@@ -194,6 +216,7 @@ function buildComponent(
   policy: LicensePolicy,
   licenseTexts: readonly { readonly path: string; readonly sha256: string }[],
   context: string,
+  source?: string | null,
 ): SpdxComponentRecord {
   const normalizedLabel = normalizeUpstreamLicenseLabel(rawSpdx);
   const evaluation = evaluateSpdxExpression(normalizedLabel, policy, context);
@@ -201,6 +224,7 @@ function buildComponent(
     name,
     version,
     role,
+    ...(source !== undefined ? { source } : {}),
     declaredSpdx: evaluation.declared,
     selectedBranches: evaluation.selectedBranches,
     effectiveSpdx: evaluation.effectiveSpdx,
@@ -338,58 +362,70 @@ function collectBuildRecipeComponent(
   );
 }
 
+function collectProvenanceFiles(
+  provenanceDir: string,
+  options: CollectSpdxOptions,
+  policy: LicensePolicy,
+  rootRefs: readonly { readonly path: string; readonly sha256: string }[],
+): SpdxComponentRecord[] {
+  if (!existsSync(provenanceDir) || !lstatSync(provenanceDir).isDirectory()) return [];
+  const files = readdirSync(provenanceDir)
+    .filter((name) => name.endsWith(".source.json"))
+    .sort();
+  const components: SpdxComponentRecord[] = [];
+  for (const file of files) {
+    const receipt = readJsonIfExists(resolve(provenanceDir, file));
+    const spdx = receipt ? extractProvenanceSpdx(receipt) : undefined;
+    if (!receipt || !spdx) continue;
+    const version = typeof receipt.revision === "string" ? receipt.revision : "pinned";
+    const name = typeof receipt.repository === "string" ? `${receipt.repository} (${file})` : file;
+    components.push(
+      buildComponent(
+        name,
+        version,
+        "upstream",
+        spdx,
+        policy,
+        rootRefs,
+        `${options.packageName} provenance/${file}`,
+      ),
+    );
+  }
+  return components;
+}
+
 function collectProvenanceComponents(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
   rootTexts: readonly LicenseTextRecord[],
 ): { readonly components: SpdxComponentRecord[]; readonly extraTexts: LicenseTextRecord[] } {
-  const components: SpdxComponentRecord[] = [];
+  const rootRefs = rootTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
+  const components = collectProvenanceFiles(
+    resolve(options.sourceRoot, "provenance"),
+    options,
+    policy,
+    rootRefs,
+  );
   const extraTexts: LicenseTextRecord[] = [];
-  const provenanceDir = resolve(options.sourceRoot, "provenance");
-  if (existsSync(provenanceDir) && lstatSync(provenanceDir).isDirectory()) {
-    for (const file of readdirSync(provenanceDir)
-      .filter((name) => name.endsWith(".source.json"))
-      .sort()) {
-      const receipt = readJsonIfExists(resolve(provenanceDir, file));
-      if (!receipt) continue;
-      const spdx = extractProvenanceSpdx(receipt);
-      if (!spdx) continue;
-      const version = typeof receipt.revision === "string" ? receipt.revision : "pinned";
-      const name =
-        typeof receipt.repository === "string" ? `${receipt.repository} (${file})` : file;
-      components.push(
-        buildComponent(
-          name,
-          version,
-          "upstream",
-          spdx,
-          policy,
-          rootTexts.map((item) => ({ path: item.path, sha256: item.sha256 })),
-          `${options.packageName} provenance/${file}`,
-        ),
-      );
-    }
-  }
   const cpythonProvenance = readJsonIfExists(
     resolve(options.sourceRoot, "third-party/cpython/provenance.json"),
   );
-  if (cpythonProvenance) {
-    const cpythonLicense = readLocalFile(options.packedRoot, "third-party/cpython/LICENSE");
-    extraTexts.push(cpythonLicense);
-    const version =
-      typeof cpythonProvenance.release === "string" ? cpythonProvenance.release : "CPython";
-    components.push(
-      buildComponent(
-        "cpython",
-        version,
-        "upstream",
-        "PSF-2.0",
-        policy,
-        [{ path: cpythonLicense.path, sha256: cpythonLicense.sha256 }],
-        `${options.packageName} cpython`,
-      ),
-    );
-  }
+  if (!cpythonProvenance) return { components, extraTexts };
+  const cpythonLicense = readLocalFile(options.packedRoot, "third-party/cpython/LICENSE");
+  extraTexts.push(cpythonLicense);
+  const version =
+    typeof cpythonProvenance.release === "string" ? cpythonProvenance.release : "CPython";
+  components.push(
+    buildComponent(
+      "cpython",
+      version,
+      "upstream",
+      "PSF-2.0",
+      policy,
+      [{ path: cpythonLicense.path, sha256: cpythonLicense.sha256 }],
+      `${options.packageName} cpython`,
+    ),
+  );
   return { components, extraTexts };
 }
 
@@ -409,45 +445,93 @@ function parseCargoCrateName(cargoTomlPath: string): string | undefined {
   return packageSection.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
 }
 
-function discoverFamilyCargoRoots(sourceRoot: string): {
-  readonly workspaceRoots: string[];
-  readonly isolatedManifests: { readonly manifest: string; readonly roots: string[] }[];
-} {
-  const workspaceRoots: string[] = [];
-  const isolatedManifests: { readonly manifest: string; readonly roots: string[] }[] = [];
-  const topName = parseCargoCrateName(resolve(sourceRoot, "Cargo.toml"));
-  if (topName) workspaceRoots.push(topName);
-  const cratesDir = resolve(sourceRoot, "crates");
-  if (existsSync(cratesDir) && lstatSync(cratesDir).isDirectory()) {
-    for (const entry of readdirSync(cratesDir, { withFileTypes: true }).toSorted((a, b) =>
-      a.name.localeCompare(b.name),
-    )) {
-      if (!entry.isDirectory()) continue;
-      const manifest = resolve(cratesDir, entry.name, "Cargo.toml");
-      const crateName = parseCargoCrateName(manifest);
-      if (!crateName) continue;
-      const content = readFileSync(manifest, "utf8");
-      if (/^\[workspace\]/m.test(content)) {
-        isolatedManifests.push({ manifest, roots: [crateName] });
-      } else {
-        workspaceRoots.push(crateName);
-      }
-    }
-  }
-  const producerManifest = resolve(sourceRoot, "producer/Cargo.toml");
-  const producerName = parseCargoCrateName(producerManifest);
-  if (producerName) isolatedManifests.push({ manifest: producerManifest, roots: [producerName] });
-  return { workspaceRoots, isolatedManifests };
+function isStandaloneCargoWorkspace(cargoTomlPath: string): boolean {
+  if (!existsSync(cargoTomlPath)) return false;
+  if (existsSync(resolve(dirname(cargoTomlPath), "Cargo.lock"))) return true;
+  return /^\[workspace\]/m.test(readFileSync(cargoTomlPath, "utf8"));
 }
 
-function isolatedManifestReady(manifestPath: string): boolean {
-  if (!existsSync(resolve(dirname(manifestPath), "Cargo.lock"))) return false;
+interface StandaloneCargoCandidate {
+  readonly manifestPath: string;
+  readonly lockPath: string;
+  readonly roots: string[];
+  readonly required: boolean;
+}
+
+function isolatedSubcrateCandidates(sourceRoot: string): StandaloneCargoCandidate[] {
+  const cratesDir = resolve(sourceRoot, "crates");
+  if (!existsSync(cratesDir) || !lstatSync(cratesDir).isDirectory()) return [];
+  const entries = readdirSync(cratesDir, { withFileTypes: true }).toSorted((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  const candidates: StandaloneCargoCandidate[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = resolve(cratesDir, entry.name, "Cargo.toml");
+    const lockPath = resolve(cratesDir, entry.name, "Cargo.lock");
+    const crateName = parseCargoCrateName(manifestPath);
+    if (!crateName || !existsSync(lockPath)) continue;
+    candidates.push({ manifestPath, lockPath, roots: [crateName], required: false });
+  }
+  return candidates;
+}
+
+function preparedSourcesCargoCandidates(sourceRoot: string): StandaloneCargoCandidate[] {
+  const sourcesDir = resolve(sourceRoot, ".sources");
+  if (!existsSync(sourcesDir) || !lstatSync(sourcesDir).isDirectory()) return [];
+  const entries = readdirSync(sourcesDir, { withFileTypes: true }).toSorted((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  const candidates: StandaloneCargoCandidate[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = resolve(sourcesDir, entry.name, "Cargo.toml");
+    const lockPath = resolve(sourcesDir, entry.name, "Cargo.lock");
+    const crateName = parseCargoCrateName(manifestPath);
+    if (!crateName || !existsSync(lockPath)) continue;
+    candidates.push({ manifestPath, lockPath, roots: [crateName], required: true });
+  }
+  return candidates;
+}
+
+function discoverStandaloneCargoCandidates(
+  sourceRoot: string,
+  inRootWorkspace: boolean,
+): StandaloneCargoCandidate[] {
+  const candidates: StandaloneCargoCandidate[] = [];
+  const topManifest = resolve(sourceRoot, "Cargo.toml");
+  const topCrate = parseCargoCrateName(topManifest);
+  if (topCrate && (!inRootWorkspace || isStandaloneCargoWorkspace(topManifest))) {
+    candidates.push({
+      manifestPath: topManifest,
+      lockPath: resolve(sourceRoot, "Cargo.lock"),
+      roots: [topCrate],
+      required: true,
+    });
+  }
+  const producerManifest = resolve(sourceRoot, "producer/Cargo.toml");
+  const producerCrate = parseCargoCrateName(producerManifest);
+  if (producerCrate) {
+    candidates.push({
+      manifestPath: producerManifest,
+      lockPath: resolve(sourceRoot, "producer/Cargo.lock"),
+      roots: [producerCrate],
+      required: true,
+    });
+  }
+  return candidates.concat(
+    isolatedSubcrateCandidates(sourceRoot),
+    preparedSourcesCargoCandidates(sourceRoot),
+  );
+}
+
+function hasMissingLocalPatchTargets(manifestPath: string): boolean {
   const content = readFileSync(manifestPath, "utf8");
   for (const match of content.matchAll(/path\s*=\s*"([^"]+)"/g)) {
     const target = resolve(dirname(manifestPath), match[1]!);
-    if (!existsSync(target)) return false;
+    if (!existsSync(target)) return true;
   }
-  return true;
+  return false;
 }
 
 function cachedCargoMetadata(
@@ -480,10 +564,65 @@ function workspaceCargoRootsForPackage(metadata: unknown, sourceRoot: string): s
   for (const item of metadata.packages) {
     if (!isRecord(item) || typeof item.id !== "string" || !members.has(item.id)) continue;
     if (typeof item.manifest_path !== "string" || typeof item.name !== "string") continue;
-    const manifestPath = resolve(item.manifest_path);
-    if (manifestPath.startsWith(prefix)) roots.push(item.name);
+    if (resolve(item.manifest_path).startsWith(prefix)) roots.push(item.name);
   }
   return roots.sort();
+}
+
+function addRootWorkspaceCargoGraph(
+  repoRoot: string,
+  sourceRoot: string,
+  cache: Map<string, unknown> | undefined,
+  manifests: ResolvedCargoManifest[],
+  selected: Map<string, Record<string, unknown>>,
+): boolean {
+  const rootManifest = resolve(repoRoot, "Cargo.toml");
+  const rootLock = resolve(repoRoot, "Cargo.lock");
+  if (!existsSync(rootManifest) || !existsSync(rootLock)) return false;
+  const metadata = cachedCargoMetadata(repoRoot, cache);
+  const workspaceRoots = workspaceCargoRootsForPackage(metadata, sourceRoot);
+  if (workspaceRoots.length === 0) return false;
+  manifests.push({
+    manifestPath: rootManifest,
+    lockPath: rootLock,
+    roots: workspaceRoots,
+    metadata,
+  });
+  for (const [id, pkg] of selectedCargoPackages(metadata, workspaceRoots)) selected.set(id, pkg);
+  return true;
+}
+
+export function resolveFamilyCargoGraphs(
+  repoRoot: string,
+  sourceRoot: string,
+  cache?: Map<string, unknown>,
+): ResolvedCargoGraphs {
+  const manifests: ResolvedCargoManifest[] = [];
+  const selected = new Map<string, Record<string, unknown>>();
+  const inRootWorkspace = addRootWorkspaceCargoGraph(
+    repoRoot,
+    sourceRoot,
+    cache,
+    manifests,
+    selected,
+  );
+  const standalone = discoverStandaloneCargoCandidates(sourceRoot, inRootWorkspace);
+  for (const candidate of standalone) {
+    if (!candidate.required && hasMissingLocalPatchTargets(candidate.manifestPath)) continue;
+    assert.ok(
+      existsSync(candidate.lockPath),
+      `Standalone Cargo manifest ${candidate.manifestPath} is missing its Cargo.lock`,
+    );
+    const metadata = cachedCargoMetadata(repoRoot, cache, undefined, candidate.manifestPath);
+    manifests.push({
+      manifestPath: candidate.manifestPath,
+      lockPath: candidate.lockPath,
+      roots: candidate.roots,
+      metadata,
+    });
+    for (const [id, pkg] of selectedCargoPackages(metadata, candidate.roots)) selected.set(id, pkg);
+  }
+  return { manifests, selected };
 }
 
 function collectCargoComponents(
@@ -491,29 +630,11 @@ function collectCargoComponents(
   policy: LicensePolicy,
   noticeTexts: readonly LicenseTextRecord[],
 ): SpdxComponentRecord[] {
-  const { isolatedManifests } = discoverFamilyCargoRoots(options.sourceRoot);
-  const selected = new Map<string, Record<string, unknown>>();
-  if (
-    existsSync(resolve(options.repoRoot, "Cargo.toml")) &&
-    existsSync(resolve(options.repoRoot, "Cargo.lock"))
-  ) {
-    const metadata = cachedCargoMetadata(options.repoRoot, options.cargoMetadataCache);
-    const workspaceRoots = workspaceCargoRootsForPackage(metadata, options.sourceRoot);
-    if (workspaceRoots.length > 0) {
-      for (const [id, pkg] of selectedCargoPackages(metadata, workspaceRoots))
-        selected.set(id, pkg);
-    }
-  }
-  for (const isolated of isolatedManifests) {
-    if (!isolatedManifestReady(isolated.manifest)) continue;
-    const metadata = cachedCargoMetadata(
-      options.repoRoot,
-      options.cargoMetadataCache,
-      undefined,
-      isolated.manifest,
-    );
-    for (const [id, pkg] of selectedCargoPackages(metadata, isolated.roots)) selected.set(id, pkg);
-  }
+  const { selected } = resolveFamilyCargoGraphs(
+    options.repoRoot,
+    options.sourceRoot,
+    options.cargoMetadataCache,
+  );
   if (selected.size === 0) return [];
   const components: SpdxComponentRecord[] = [];
   for (const id of Array.from(selected.keys()).sort()) {
@@ -536,6 +657,7 @@ function collectCargoComponents(
       textRefs.length > 0
         ? textRefs
         : noticeTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
+    const source = typeof pkg.source === "string" ? pkg.source : null;
     components.push(
       buildComponent(
         name,
@@ -545,10 +667,168 @@ function collectCargoComponents(
         policy,
         refs,
         `${options.packageName} cargo crate ${name}@${version}`,
+        source,
       ),
     );
   }
   return components;
+}
+
+function bundledNpmDirectories(sourceRoot: string): string[] {
+  const buildDir = resolve(sourceRoot, ".build");
+  if (!existsSync(buildDir) || !lstatSync(buildDir).isDirectory()) return [];
+  const inputFiles = readdirSync(buildDir)
+    .filter((name) => name.endsWith("-inputs.json"))
+    .sort();
+  const directories = new Set<string>();
+  for (const file of inputFiles) {
+    const parsed: unknown = JSON.parse(readFileSync(resolve(buildDir, file), "utf8"));
+    if (!Array.isArray(parsed)) continue;
+    addBundledInputDirectories(sourceRoot, parsed, directories);
+  }
+  return Array.from(directories).sort();
+}
+
+function addBundledInputDirectories(
+  sourceRoot: string,
+  inputs: readonly unknown[],
+  directories: Set<string>,
+): void {
+  for (const input of inputs) {
+    if (typeof input !== "string") continue;
+    const marker = input.lastIndexOf("node_modules/");
+    if (marker < 0) continue;
+    const segments = input.slice(marker + 13).split("/");
+    const first = segments[0] ?? "";
+    const packagePath = segments.slice(0, first.startsWith("@") ? 2 : 1).join("/");
+    if (!packagePath) continue;
+    directories.add(resolve(sourceRoot, input.slice(0, marker + 13), packagePath));
+  }
+}
+
+function walkUpForNpmPackage(root: string, depName: string): string | undefined {
+  let current = existsSync(root) ? realpathSync(root) : resolve(root);
+  for (;;) {
+    const candidate = resolve(current, "node_modules", depName);
+    if (existsSync(resolve(candidate, "package.json"))) return realpathSync(candidate);
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+function findNpmPackageDir(
+  fromDir: string,
+  sourceRoot: string,
+  repoRoot: string,
+  depName: string,
+): string | undefined {
+  for (const root of [fromDir, sourceRoot, repoRoot]) {
+    const found = walkUpForNpmPackage(root, depName);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function extractNpmSpdx(manifest: Record<string, unknown>, context: string): string {
+  if (typeof manifest.license === "string" && manifest.license.trim().length > 0) {
+    return manifest.license.trim();
+  }
+  if (isRecord(manifest.license) && typeof manifest.license.type === "string") {
+    return manifest.license.type.trim();
+  }
+  throw new Error(`${context}: missing SPDX license metadata in package.json`);
+}
+
+function npmLicenseFiles(directory: string): string[] {
+  return readdirSync(directory)
+    .filter((name) => LICENSE_FILE_PATTERN.test(name))
+    .sort()
+    .map((name) => resolve(directory, name));
+}
+
+function readNpmPackageRecord(directory: string, packageName: string): ResolvedNpmPackage {
+  const manifestPath = resolve(directory, "package.json");
+  assert.ok(
+    existsSync(manifestPath),
+    `${packageName}: missing npm dependency manifest at ${manifestPath}`,
+  );
+  const manifest = readJsonIfExists(manifestPath);
+  assert.ok(manifest, `${packageName}: unreadable npm dependency manifest at ${manifestPath}`);
+  assert.ok(
+    typeof manifest.name === "string" && typeof manifest.version === "string",
+    `${packageName}: npm dependency manifest lacks name/version at ${manifestPath}`,
+  );
+  const declaredSpdx = extractNpmSpdx(
+    manifest,
+    `${packageName} npm dependency ${manifest.name}@${manifest.version}`,
+  );
+  return {
+    name: manifest.name,
+    version: manifest.version,
+    directory,
+    manifest,
+    declaredSpdx,
+    licenseFiles: npmLicenseFiles(directory),
+  };
+}
+
+function workspacePackageNames(repoRoot: string): Set<string> {
+  const names = new Set<string>();
+  const packagesDir = resolve(repoRoot, "packages");
+  if (!existsSync(packagesDir) || !lstatSync(packagesDir).isDirectory()) return names;
+  for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifest = readJsonIfExists(resolve(packagesDir, entry.name, "package.json"));
+    if (manifest && typeof manifest.name === "string") names.add(manifest.name);
+  }
+  return names;
+}
+
+function directExternalDeps(
+  manifest: Record<string, unknown>,
+  workspaceNames: ReadonlySet<string>,
+): string[] {
+  const deps = isRecord(manifest.dependencies) ? manifest.dependencies : {};
+  return Object.keys(deps)
+    .filter((name) => !name.startsWith("@waffle-os/") && !workspaceNames.has(name))
+    .sort();
+}
+
+export function resolveFamilyNpmPackages(
+  packageName: string,
+  sourceRoot: string,
+  repoRoot: string,
+  manifest: Record<string, unknown>,
+): ResolvedNpmPackage[] {
+  const workspaceNames = workspacePackageNames(repoRoot);
+  const resolved = new Map<string, ResolvedNpmPackage>();
+  const queue: { readonly fromDir: string; readonly name: string }[] = [];
+
+  for (const dir of bundledNpmDirectories(sourceRoot)) {
+    const record = readNpmPackageRecord(dir, packageName);
+    resolved.set(`${record.name}@${record.version}`, record);
+  }
+  for (const name of directExternalDeps(manifest, workspaceNames)) {
+    queue.push({ fromDir: sourceRoot, name });
+  }
+  for (const item of queue) {
+    const dir = findNpmPackageDir(item.fromDir, sourceRoot, repoRoot, item.name);
+    assert.ok(
+      dir,
+      `${packageName}: missing npm dependency manifest for ${item.name} (cannot resolve in node_modules)`,
+    );
+    const record = readNpmPackageRecord(dir, packageName);
+    const key = `${record.name}@${record.version}`;
+    if (resolved.has(key)) continue;
+    resolved.set(key, record);
+    for (const child of directExternalDeps(record.manifest, workspaceNames)) {
+      queue.push({ fromDir: dir, name: child });
+    }
+  }
+  return Array.from(resolved.values()).sort((a, b) =>
+    `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.version}`),
+  );
 }
 
 function collectNpmDependencyComponents(
@@ -556,48 +836,55 @@ function collectNpmDependencyComponents(
   policy: LicensePolicy,
   noticeTexts: readonly LicenseTextRecord[],
 ): SpdxComponentRecord[] {
-  const deps = isRecord(options.manifest.dependencies) ? options.manifest.dependencies : {};
-  const externalNames = Object.keys(deps)
-    .filter((dep) => !dep.startsWith("@waffle-os/"))
-    .sort();
-  if (externalNames.length === 0) return [];
-  const components: SpdxComponentRecord[] = [];
-  for (const name of externalNames) {
-    const depManifest = findInstalledNpmManifest(options.sourceRoot, options.repoRoot, name);
-    if (!depManifest) continue;
-    const declared = depManifest.license;
+  const packages = resolveFamilyNpmPackages(
+    options.packageName,
+    options.sourceRoot,
+    options.repoRoot,
+    options.manifest,
+  );
+  if (packages.length === 0) return [];
+  const fallbackRefs = noticeTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
+  return packages.map((pkg) => {
+    const refs =
+      pkg.licenseFiles.length > 0
+        ? pkg.licenseFiles.map((filePath) => ({
+            path: `npm/${pkg.name}-${pkg.version}/${filePath.split("/").at(-1)}`,
+            sha256: sha256(readFileSync(filePath)),
+          }))
+        : fallbackRefs;
     assert.ok(
-      typeof declared === "string" && declared.trim().length > 0,
-      `${options.packageName}: npm dependency ${name} is missing SPDX license metadata`,
+      refs.length > 0,
+      `${options.packageName}: missing license text or notice for npm dependency ${pkg.name}@${pkg.version}`,
     );
-    const version =
-      typeof depManifest.version === "string" ? depManifest.version : String(deps[name]);
-    components.push(
-      buildComponent(
-        name,
-        version,
-        "npm-dependency",
-        declared,
-        policy,
-        noticeTexts.map((item) => ({ path: item.path, sha256: item.sha256 })),
-        `${options.packageName} npm dependency ${name}@${version}`,
-      ),
+    return buildComponent(
+      pkg.name,
+      pkg.version,
+      "npm-dependency",
+      pkg.declaredSpdx,
+      policy,
+      refs,
+      `${options.packageName} npm dependency ${pkg.name}@${pkg.version}`,
+      "npm",
     );
-  }
-  return components;
+  });
 }
 
-function findInstalledNpmManifest(
-  sourceRoot: string,
-  repoRoot: string,
-  depName: string,
-): Record<string, unknown> | undefined {
-  for (const base of [sourceRoot, repoRoot]) {
-    const candidate = resolve(base, "node_modules", depName, "package.json");
-    const manifest = readJsonIfExists(candidate);
-    if (manifest) return manifest;
+function wasiLibcLicenseRefs(
+  options: CollectSpdxOptions,
+  rootTexts: readonly LicenseTextRecord[],
+): { readonly path: string; readonly sha256: string }[] {
+  const awkWasiMit = resolve(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
+  if (existsSync(awkWasiMit)) {
+    const item = readLocalFile(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
+    return [{ path: item.path, sha256: item.sha256 }];
   }
-  return undefined;
+  const apachePath = resolve(options.repoRoot, "packages/waffle/LICENSES/Apache-2.0.txt");
+  if (existsSync(apachePath)) {
+    return [
+      { path: "packages/waffle/LICENSES/Apache-2.0.txt", sha256: sha256(readFileSync(apachePath)) },
+    ];
+  }
+  return rootTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
 }
 
 function collectWasiLibcComponent(
@@ -606,26 +893,13 @@ function collectWasiLibcComponent(
   rootTexts: readonly LicenseTextRecord[],
 ): SpdxComponentRecord | undefined {
   if (!options.artifacts.some((artifact) => artifact.path.endsWith(".wasm"))) return undefined;
-  const refs: { readonly path: string; readonly sha256: string }[] = [];
-  const awkWasiMit = resolve(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
-  if (existsSync(awkWasiMit)) {
-    const item = readLocalFile(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
-    refs.push({ path: item.path, sha256: item.sha256 });
-  } else if (existsSync(resolve(options.repoRoot, "packages/waffle/LICENSES/Apache-2.0.txt"))) {
-    const bytes = readFileSync(
-      resolve(options.repoRoot, "packages/waffle/LICENSES/Apache-2.0.txt"),
-    );
-    refs.push({ path: "packages/waffle/LICENSES/Apache-2.0.txt", sha256: sha256(bytes) });
-  } else {
-    for (const item of rootTexts) refs.push({ path: item.path, sha256: item.sha256 });
-  }
   return buildComponent(
     "wasi-libc",
     WASI_LIBC_REVISION,
     "wasi-libc",
     WASI_LIBC_SPDX,
     policy,
-    refs,
+    wasiLibcLicenseRefs(options, rootTexts),
     `${options.packageName} wasi-libc`,
   );
 }
@@ -802,8 +1076,9 @@ export function verifyPackedSpdxClosure(
       `${packageName}: license text hash differs: ${text.path}`,
     );
   }
-  if (category === "copyleft")
+  if (category === "copyleft") {
     assertCopyleftTextPacked(packedRoot, packageName, spdx.effectiveSpdx);
+  }
   const byPath = new Map(spdx.artifacts.map((item) => [item.path, item]));
   assert.equal(
     byPath.size,

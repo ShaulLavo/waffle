@@ -56,17 +56,24 @@ The command:
    runs in its own process group. SIGINT or SIGTERM, or a deadline, retires the whole group before
    staging is removed. A group that will not exit leaves its staging in place and is reported.
 6. Evaluates the artifact-level SPDX license closure for every family (`tools/program-spdx.ts` and
-   `tools/program-license-closure.ts`). `@waffle-os/base` and its entire transitive closure enforce
-   a strict permissive allowlist. Dual-licensed crates such as `Apache-2.0 OR GPL-2.0-only` select a
+   `tools/program-license-closure.ts`). Discovery covers root workspace Cargo crates, standalone
+   Cargo workspaces such as `packages/sed`, bundled npm inputs from `.build/*-inputs.json`, and
+   transitive `dependencies` in `node_modules`, failing closed when a lockfile or dependency
+   manifest is missing. `@waffle-os/base` and its entire transitive closure enforce a strict
+   permissive allowlist. Dual-licensed crates such as `Apache-2.0 OR GPL-2.0-only` select a
    permitted permissive branch deterministically. Copyleft families such as `diffutils` fail closed
    unless explicitly named with `--allow-copyleft`, and copyleft opt-in is always refused inside
    `@waffle-os/base`'s transitive closure. Every required license and notice text must exist inside
    the packed package.
 7. Builds a deterministic, content-addressed corresponding-source tarball
    (`<slug>-source-<sha256>.tar.gz`) for every package (`tools/program-source-archive.ts`) from
-   tracked sources at the exact commit, local patches, build and toolchain identities, locked
-   dependency files, upstream source receipts, linked license texts, and bound produced artifact
-   hashes. The command extracts and verifies every archive on readback before writing the manifest.
+   tracked sources at the exact commit, local patches, shared build and locale tools
+   (`tools/program-locales/**`, `tools/program-*.ts`, `build-wasi-libc.sh`), toolchain identities,
+   locked dependency files, vendored external Cargo crate and bundled/transitive npm source
+   tarballs, upstream source receipts, linked license texts, and bound produced artifact hashes.
+   Readback verification checks every file digest, archive completeness (refusing manifest-only
+   archives even with recomputed hashes), and tracked git-tree contents when a repo root is
+   available before writing the manifest.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

@@ -27,9 +27,21 @@ import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts
 import { collectPackageSpdxClosure } from "../tools/program-license-closure.ts";
 import {
   buildCorrespondingSourceArchive,
+  createDeterministicTarGz,
   formatSourceSums,
+  sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
+  type CorrespondingSourceManifest,
 } from "../tools/program-source-archive.ts";
+
+const requiredWasmTools = [
+  "tools/program-build-tools.ts",
+  "tools/program-optimize.ts",
+  "tools/program-derivation.ts",
+  "tools/program-symbols.ts",
+  "packages/waffle/scripts/build-wasi-libc.sh",
+  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
+];
 
 const mitFixtureLicense =
   "MIT License\n\nCopyright (c) 2026 Shaul Lavo\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n";
@@ -192,6 +204,11 @@ function createFixture(
     config.checker ??
       'import assert from "node:assert/strict";\nassert.notEqual(process.cwd(), import.meta.dirname + "/..");\n',
   );
+  for (const rel of requiredWasmTools) {
+    const dest = resolve(root, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(resolve(repository, rel), dest);
+  }
   const acceptanceRoot = mkdtempSync(resolve(scratch, "acceptance-"));
   mkdirSync(resolve(acceptanceRoot, "tools"));
   git(acceptanceRoot, ["init", "-q"]);
@@ -1125,6 +1142,60 @@ describe("program peer rebind", () => {
     writeFileSync(sourceFile, bytes);
     await expect(buildRebind(fixture.options)).rejects.toThrow(
       /corresponding source SHA-256 differs/,
+    );
+    expect(existsSync(resolve(fixture.out, "assets/program-release.json"))).toBe(false);
+  }, 60_000);
+
+  test("rejects manifest-only pre-gate --source-proof even with recomputed hashes", async () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    const fixture = createFixture({ schema: 2 });
+    const proofPath = resolve(fixture.sourceProofDir, "source-proof.json");
+    const proof = JSON.parse(readFileSync(proofPath, "utf8"));
+    const childEntry = proof.packages["waffle-child"];
+    const childReceipt = childEntry.correspondingSource;
+    const realManifest = verifyCorrespondingSourceArchive(
+      resolve(fixture.sourceProofDir, childReceipt.filename),
+      "waffle-child",
+      childReceipt,
+      childReceipt.artifacts,
+      childEntry.spdx,
+    );
+    const strippedManifest: CorrespondingSourceManifest = {
+      ...realManifest,
+      patches: [],
+      buildInputs: [],
+      licenseFiles: [],
+      dependencyArchives: [],
+      cargoVendorConfig: null,
+      transformerReceipt: null,
+      upstreamPayloads: [],
+    };
+    const strippedManifestBytes = Buffer.from(`${JSON.stringify(strippedManifest, null, 2)}\n`);
+    const fakeTar = createDeterministicTarGz([
+      { path: "source-manifest.json", bytes: strippedManifestBytes, mode: 0o644 },
+    ]);
+    const fakeSha = createHash("sha256").update(fakeTar).digest("hex");
+    const fakeFilename = sourceArchiveFilename("waffle-child", fakeSha);
+    writeFileSync(resolve(fixture.sourceProofDir, fakeFilename), fakeTar);
+    childEntry.correspondingSource = {
+      ...childReceipt,
+      filename: fakeFilename,
+      url: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}/${fakeFilename}`,
+      bytes: fakeTar.length,
+      sha256: fakeSha,
+      manifestSha256: createHash("sha256").update(strippedManifestBytes).digest("hex"),
+    };
+    writeFileSync(proofPath, `${JSON.stringify(proof, null, 2)}\n`);
+    const orderedSources = [
+      proof.packages["waffle-child"].correspondingSource,
+      proof.packages["@waffle-os/base"].correspondingSource,
+    ];
+    writeFileSync(
+      resolve(fixture.sourceProofDir, "SOURCE-SHA256SUMS"),
+      formatSourceSums(orderedSources),
+    );
+    await expect(buildRebind(fixture.options)).rejects.toThrow(
+      /corresponding source has no build inputs/,
     );
     expect(existsSync(resolve(fixture.out, "assets/program-release.json"))).toBe(false);
   }, 60_000);
