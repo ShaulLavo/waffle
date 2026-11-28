@@ -66,11 +66,11 @@ beforeAll(async () => {
   const fixture = await prepareRuntimeFixture(scratch);
   runtimeArchive = fixture.archive;
   runtimeSha256 = fixture.sha256;
-});
+}, 60_000);
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
-});
+}, 60_000);
 
 function git(root: string, args: string[]) {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();

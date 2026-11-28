@@ -51,7 +51,7 @@ const REQUIRED_LOCALE_FILES = [
   "tools/program-locales/build.ts",
 ] as const;
 
-const REQUIRED_WASM_BUILD_TOOLS = [
+export const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-build-tools.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",

@@ -10,6 +10,7 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   formatSourceSums,
+  REQUIRED_WASM_BUILD_TOOLS,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
@@ -18,14 +19,7 @@ import type { ReleasedPackage, ReleaseManifest } from "./program-release.ts";
 import { packNpmProgram, publishPrograms } from "./publish-programs-npm.ts";
 
 const repository = resolve(import.meta.dirname, "..");
-const requiredWasmTools = [
-  "tools/program-build-tools.ts",
-  "tools/program-optimize.ts",
-  "tools/program-derivation.ts",
-  "tools/program-symbols.ts",
-  "packages/waffle/scripts/build-wasi-libc.sh",
-  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
-];
+const requiredWasmTools = REQUIRED_WASM_BUILD_TOOLS;
 
 function identity(bytes: Uint8Array) {
   return { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };

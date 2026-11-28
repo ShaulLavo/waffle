@@ -29,19 +29,13 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   formatSourceSums,
+  REQUIRED_WASM_BUILD_TOOLS,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
 } from "../tools/program-source-archive.ts";
 
-const requiredWasmTools = [
-  "tools/program-build-tools.ts",
-  "tools/program-optimize.ts",
-  "tools/program-derivation.ts",
-  "tools/program-symbols.ts",
-  "packages/waffle/scripts/build-wasi-libc.sh",
-  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
-];
+const requiredWasmTools = REQUIRED_WASM_BUILD_TOOLS;
 
 const mitFixtureLicense =
   "MIT License\n\nCopyright (c) 2026 Shaul Lavo\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n";
