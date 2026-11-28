@@ -257,13 +257,13 @@ async function metadata(rig: AsyncNativeRig): Promise<void> {
       "WGSL feature enumeration differs",
     );
   const limits: WireObject = {};
-  for (const field of gpuStream.structs.limits.fields)
-    limits[field.name] =
-      field.name === "next_in_chain"
-        ? []
-        : field.type === "uint64"
-          ? 0xffffffffffffffffn
-          : 0xffffffff;
+  for (const field of gpuStream.structs.limits.fields) {
+    if (field.name === "next_in_chain") {
+      limits[field.name] = [];
+      continue;
+    }
+    limits[field.name] = field.type === "uint64" ? 0xffffffffffffffffn : 0xffffffff;
+  }
   const adapterToken = rig.token++;
   rig.call("instance.request_adapter", {
     result: h(30),

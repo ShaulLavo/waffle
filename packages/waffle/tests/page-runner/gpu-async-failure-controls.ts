@@ -5,6 +5,12 @@ import { swiftShaderArgs } from "../gpu-browser-qualification.js";
 import { gpuAsyncAdapter } from "./gpu-async-suite.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 
+const expectedFailures = {
+  "missing-wasm": "Missing verified C async fixture",
+  "wrong-wasm": "Truncated declaration section",
+  "cancel-after-open": "cancel-after-open",
+};
+
 export async function runGpuAsyncFailureControls(root: string, scratch: string, startedAt: number) {
   if (!isAbsolute(root) || !isAbsolute(scratch)) throw new Error("Control paths must be absolute");
   await mkdir(root, { recursive: true });
@@ -50,12 +56,7 @@ export async function runGpuAsyncFailureControls(root: string, scratch: string, 
       );
       const id = result.required[0],
         outcome = id && result.outcomes[id];
-      const expected =
-        mode === "missing-wasm"
-          ? "Missing verified C async fixture"
-          : mode === "wrong-wasm"
-            ? "Truncated declaration section"
-            : "cancel-after-open";
+      const expected = expectedFailures[mode];
       if (
         result.exit === 0 ||
         (mode !== "cancel-after-open" &&

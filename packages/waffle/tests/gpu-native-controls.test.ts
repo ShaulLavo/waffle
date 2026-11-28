@@ -104,13 +104,9 @@ for (const failingCall of [4, 54, 55, 56, 57])
         },
         (result) => reported.push(result),
       );
-      await expect(run).rejects.toThrow(
-        failure === "throw"
-          ? "native validation regression"
-          : failingCall > 53
-            ? "Async native control failed"
-            : "did not pass",
-      );
+      const unavailable = failingCall > 53 ? "Async native control failed" : "did not pass";
+      const message = failure === "throw" ? "native validation regression" : unavailable;
+      await expect(run).rejects.toThrow(message);
       expect(calls).toBe(failingCall);
       expect(reported).toHaveLength(failingCall - 1);
     });

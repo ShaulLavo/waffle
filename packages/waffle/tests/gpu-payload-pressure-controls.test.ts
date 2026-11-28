@@ -13,11 +13,18 @@ function audit() {
 function ring(reason: number, head = 100, tail = head) {
   return { capacity: 262144, head, tail, used: head - tail, writer: 0, terminal: reason };
 }
+function retirementSerial(id: number): number {
+  if (id === 11) return 2;
+  return id === 22 ? 20 : 11;
+}
+
 function native(id: number, serial: number) {
   const payload = id === 33;
-  const terminal = id === 11 ? serial >= 2 : id === 22 ? serial >= 20 : serial >= 11;
-  const reason = terminal ? (payload ? 3 : 1) : 0;
+  const terminal = serial >= retirementSerial(id);
+  const terminalReason = payload ? 3 : 1;
+  const reason = terminal ? terminalReason : 0;
   const unread = payload && serial >= 8 && serial < 14;
+  const head = payload && serial >= 11 ? 1024 : 1000;
   return {
     id,
     grant: id,
@@ -45,12 +52,8 @@ function native(id: number, serial: number) {
     presenterId: !payload && !terminal ? id : 0,
     presenterDevice: !payload && !terminal ? id : 0,
     frame: false,
-    commands: ring(reason, payload && serial >= 11 ? 1024 : 1000),
-    replies: ring(
-      reason,
-      payload && serial >= 11 ? 1024 : 1000,
-      unread ? 960 : payload && serial >= 11 ? 1024 : 1000,
-    ),
+    commands: ring(reason, head),
+    replies: ring(reason, head, unread ? 960 : head),
   };
 }
 function ledger(live: number, debt: number) {
@@ -69,8 +72,13 @@ function ledger(live: number, debt: number) {
     ),
   };
 }
+function compilationCount(serial: number): number {
+  if (serial >= 11) return 65;
+  return serial >= 8 ? 64 : 0;
+}
+
 function payloadEvents(serial: number) {
-  const count = serial >= 11 ? 65 : serial >= 8 ? 64 : 0;
+  const count = compilationCount(serial);
   const subject = (order: number, at: number) => ({
     order,
     owner: 33,
@@ -123,6 +131,11 @@ function payloadEvents(serial: number) {
     uncorrelatedCompilations: 0,
   };
 }
+function attemptStatus(owner: ReturnType<typeof native>): number {
+  if (owner.state === "ready") return 1;
+  return owner.id === 33 ? -48 : -64;
+}
+
 function snapshot(serial: number) {
   const owners = [native(11, serial)].concat(
     serial >= 4 ? [native(22, serial)] : [],
@@ -130,6 +143,7 @@ function snapshot(serial: number) {
   );
   const connections = owners.filter((owner) => owner.state === "ready").length;
   const peerCount = Math.max(0, Math.min(serial, 20) - 3);
+  const liveHeap = connections ? 66000 : 0;
   return {
     realm: "one-realm",
     serial,
@@ -140,9 +154,9 @@ function snapshot(serial: number) {
     armed: false,
     connections,
     devicesLive: connections,
-    presentCanvasesLive: serial >= 4 && serial < 20 ? 1 : serial === 1 ? 1 : 0,
+    presentCanvasesLive: serial === 1 || (serial >= 4 && serial < 20) ? 1 : 0,
     frameTexturesLive: 0,
-    heapBytes: serial >= 7 && serial < 11 ? 131500 : connections ? 66000 : 0,
+    heapBytes: serial >= 7 && serial < 11 ? 131500 : liveHeap,
     nativeRequests: owners.length,
     owners,
     attempts: owners.map((owner) => ({
@@ -150,7 +164,7 @@ function snapshot(serial: number) {
       grant: owner.grant,
       surface: owner.surface,
       connection: 1,
-      status: owner.state === "ready" ? 1 : owner.id === 33 ? -48 : -64,
+      status: attemptStatus(owner),
       reason: owner.terminalReason,
       arenaTerminal: owner.terminalReason,
       retiredAck: owner.retiredAck,
@@ -163,12 +177,7 @@ function snapshot(serial: number) {
       native: Object.fromEntries(
         owners.flatMap((owner) =>
           owner.id === 33
-            ? [
-                [
-                  "33:getCompilationInfo",
-                  { count: serial >= 11 ? 65 : serial >= 8 ? 64 : 0, totalMs: 1, maxMs: 1 },
-                ],
-              ]
+            ? [["33:getCompilationInfo", { count: compilationCount(serial), totalMs: 1, maxMs: 1 }]]
             : methods.map((method) => [
                 `${owner.id}:${method}`,
                 { count: 1, totalMs: 1, maxMs: 1 },

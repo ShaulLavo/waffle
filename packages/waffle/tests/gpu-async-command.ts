@@ -105,6 +105,11 @@ const negativeControls: readonly NegativeControl[] = [
   "--reuse-payload",
   "--malformed-map",
 ];
+function negativeStage(control: NegativeControl): string {
+  if (control === "--suppress-writes") return "exact-native-readback";
+  return control === "--reuse-payload" ? "payload-once" : "completion-correlation";
+}
+
 export function requireCompiledAsyncNegative(result: unknown, control: NegativeControl): void {
   const value = qualificationRecord(result),
     exit = qualificationRecord(value.exit);
@@ -117,12 +122,7 @@ export function requireCompiledAsyncNegative(result: unknown, control: NegativeC
     value.errors.length
   )
     throw new Error(`Invalid negative C result: ${control}`);
-  const stage =
-    control === "--suppress-writes"
-      ? "exact-native-readback"
-      : control === "--reuse-payload"
-        ? "payload-once"
-        : "completion-correlation";
+  const stage = negativeStage(control);
   const lines = value.text.split(/\r?\n/);
   const failures = lines.filter((line) => line.startsWith("GPU_ASYNC_FAIL"));
   if (failures.length !== 1 || failures[0] !== `GPU_ASYNC_FAIL stage=${stage}`)

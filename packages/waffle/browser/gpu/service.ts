@@ -467,12 +467,9 @@ function failOpen(open: GraphicsOpen, errno: number, reason: number): void {
   Atomics.store(new Int32Array(open.arena, gpuPayloadLayout.terminalOffset, 1), 0, selected);
   const control = new Int32Array(open.control);
   Atomics.store(control, 1, selected);
-  Atomics.compareExchange(
-    control,
-    0,
-    0,
-    selected === reason ? errno : selected === GPU_TERMINAL.resource ? -48 : -64,
-  );
+  let openErrno = errno;
+  if (selected !== reason) openErrno = selected === GPU_TERMINAL.resource ? -48 : -64;
+  Atomics.compareExchange(control, 0, 0, openErrno);
   Atomics.notify(control, 0);
 }
 

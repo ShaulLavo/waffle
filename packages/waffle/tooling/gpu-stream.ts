@@ -77,6 +77,21 @@ function result(value: unknown): Result {
   return { kind: "handle", object: text(entry.object), source };
 }
 
+function labelContext(name: string) {
+  if (name === "command_encoder.set_label") return "encoder";
+  return name === "render_pass_encoder.set_label" ? "pass" : "top";
+}
+
+function returnType(method: Record<string, unknown>): string {
+  if (method.callback) return "struct.future";
+  return method.returns ? text(record(method.returns).type) : "void";
+}
+
+function spanMember(entry: Record<string, unknown>) {
+  if (entry.kind === "set-immediates") return "setImmediates";
+  return entry.kind === "write-buffer" ? "writeBuffer" : "writeTexture";
+}
+
 function lowering(value: unknown): Lowering {
   const entry = record(value);
   switch (entry.kind) {
@@ -116,12 +131,7 @@ function lowering(value: unknown): Lowering {
     case "set-immediates": {
       const span = record(entry.span);
       const size = entry.kind === "write-texture" ? "data_size" : "size";
-      const member =
-        entry.kind === "set-immediates"
-          ? "setImmediates"
-          : entry.kind === "write-buffer"
-            ? "writeBuffer"
-            : "writeTexture";
+      const member = spanMember(entry);
       if (span.pointer !== "data" || span.size !== size || entry.member !== member) break;
       return { kind: entry.kind, member, span: { pointer: "data", size } };
     }
@@ -219,11 +229,7 @@ function compileCall(
   if (!method || !name.startsWith(`${receiver}.`)) throw new Error(`Missing YAML call ${name}`);
   const chosen = result(entry.result);
   checkResult(chosen, method, callbacks);
-  const cReturn = method.callback
-    ? "struct.future"
-    : method.returns
-      ? text(record(method.returns).type)
-      : "void";
+  const cReturn = returnType(method);
   if (entry.cReturn !== cReturn) throw new Error("Undeclared C return type");
   const callback = callbackLayout(entry.callback, method.callback);
   const token = entry.token === null ? null : text(entry.token);
@@ -321,12 +327,7 @@ function validateLabel(
   adapter: Extract<Lowering, { kind: "label" }>,
   args: Field[],
 ): void {
-  const expectedContext =
-    name === "command_encoder.set_label"
-      ? "encoder"
-      : name === "render_pass_encoder.set_label"
-        ? "pass"
-        : "top";
+  const expectedContext = labelContext(name);
   if (
     !name.endsWith(".set_label") ||
     context !== expectedContext ||
@@ -727,6 +728,11 @@ function fixedSize(type: string): number | null {
   return null;
 }
 
+function fieldAlignment(size: number | null, member: Field): number {
+  if (size === 2) return 2;
+  return size === 8 && !member.type.startsWith("object.") && member.type !== "handle" ? 8 : 4;
+}
+
 function cFields(name: string, members: readonly Field[], start = 0): string[] {
   let offset: number | null = start;
   const lines = [
@@ -735,12 +741,7 @@ function cFields(name: string, members: readonly Field[], start = 0): string[] {
   for (const [index, member] of members.entries()) {
     const prefix = `WAFFLE_GPU_${macro(name)}_${macro(member.name)}`;
     const size = fixedSize(member.type);
-    const align =
-      size === 2
-        ? 2
-        : size === 8 && !member.type.startsWith("object.") && member.type !== "handle"
-          ? 8
-          : 4;
+    const align = fieldAlignment(size, member);
     if (offset !== null) offset = Math.ceil(offset / align) * align;
     lines.push(
       `#define ${prefix}_INDEX ${index}u /* ${member.type}${member.optional ? "; optional" : ""} */`,

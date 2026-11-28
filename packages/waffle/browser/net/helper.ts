@@ -1322,7 +1322,9 @@ function decodedBody(response: FetchResponse): ReadableStream<Uint8Array<ArrayBu
 }
 
 function contentDecoder(encoding: string): DecompressionStream {
-  const format = encoding === "br" ? "brotli" : encoding === "x-gzip" ? "gzip" : encoding;
+  let format = encoding;
+  if (encoding === "br") format = "brotli";
+  else if (encoding === "x-gzip") format = "gzip";
   if (!["gzip", "deflate", "brotli", "zstd"].includes(format))
     throw new TypeError(`Unsupported content encoding: ${encoding}`);
   // Browser codec support varies. Construction rejects unsupported codecs before any body read.

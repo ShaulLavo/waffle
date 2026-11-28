@@ -328,6 +328,11 @@ async function validationControls(connection: GpuConnection, device: object, rep
     destroyedQuerySubmissionValidation: true,
   };
 }
+function bundlePixel(control: string): string {
+  if (control === "no-execute") return "0,0,255,255";
+  return control === "zero-immediates" ? "0,0,0,0" : "255,0,0,255";
+}
+
 /** Native wire replay only. Mapping is an explicit trusted-host observation, not guest G2 support. */
 export async function bundleQueryNativeControl(control: string) {
   const gpu = nativeObject(Reflect.get(navigator, "gpu"));
@@ -397,12 +402,7 @@ export async function bundleQueryNativeControl(control: string) {
         `Bundle/query native validation: ${Reflect.get(nativeObject(error), "message")}`,
       );
     noReplies(replies);
-    const expectedPixel =
-      control === "no-execute"
-        ? "0,0,255,255"
-        : control === "zero-immediates"
-          ? "0,0,0,0"
-          : "255,0,0,255";
+    const expectedPixel = bundlePixel(control);
     if (observation.pixel.join(",") !== expectedPixel)
       throw new Error(`Bundle pixel control ${control}: ${observation.pixel}`);
     const visible = !["no-execute", "no-query", "no-resolve"].includes(control);
