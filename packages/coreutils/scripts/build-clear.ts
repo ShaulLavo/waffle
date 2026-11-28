@@ -13,7 +13,6 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -302,7 +301,6 @@ export function publishDirectoryAtomically(
       "populated-dir",
       `Refusing to overwrite non-empty oracle destination: ${target}`,
     );
-    if (currentState === "empty-dir") rmdirSync(target);
     renameSync(siblingStage, target);
   } finally {
     rmSync(siblingStage, { recursive: true, force: true });
@@ -469,7 +467,7 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
       NM: resolve(config.sdk, "bin/llvm-nm"),
       CFLAGS: `${targetFlags} -I${compatDirectory} -Oz -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -ffile-prefix-map=${source}=ncurses-6.6`,
       CPPFLAGS: `-I${compatDirectory}`,
-      LDFLAGS: `${targetFlags} -Wl,--max-memory=268435456 -lwasi-emulated-signal -lwasi-emulated-getpid`,
+      LDFLAGS: `${targetFlags} --no-wasm-opt -Wl,--max-memory=268435456 -lwasi-emulated-signal -lwasi-emulated-getpid`,
       MAKEFLAGS: "",
       TMPDIR: work,
       ac_cv_header_termios_h: "yes",
