@@ -219,6 +219,7 @@ async function testCat(session: FamilyAcceptanceSession) {
   const continued = await execUtility(session, ["cat", "/does-not-exist", "/cat-b"]);
   expectFail(continued, 1, "cat missing continues");
   assert.equal(decoder.decode(continued.stdout), "line1\n\n\nline2\t!\n");
+  assert.match(decoder.decode(continued.stderr), /cat: \/does-not-exist:/);
 
   const version = await execUtility(session, ["cat", "--version"]);
   expectOk(version, version.stdout, "cat --version");
@@ -930,6 +931,26 @@ async function testBrokenStdoutPipe(session: FamilyAcceptanceSession) {
     expectBrokenPipe(
       await execUtility(session, ["cat", "/cat-b"], { stdout: brokenOut }),
       "cat EPIPE 141",
+    );
+    const missingThenPresent = await execUtility(session, ["cat", "/does-not-exist", "/cat-b"], {
+      stdout: brokenOut,
+    });
+    expectFail(missingThenPresent, 141, "cat /does-not-exist /cat-b EPIPE 141");
+    assert.equal(missingThenPresent.stdout.length, 0);
+    const missingThenPresentErr = decoder.decode(missingThenPresent.stderr);
+    assert.match(missingThenPresentErr, /cat: \/does-not-exist:/);
+    assert.doesNotMatch(missingThenPresentErr, /Broken pipe/i);
+
+    const missingThenEmpty = await execUtility(session, ["cat", "/does-not-exist", "/cat-empty"], {
+      stdout: brokenOut,
+    });
+    expectFail(missingThenEmpty, 1, "cat /does-not-exist /cat-empty broken pipe exits 1");
+    assert.equal(missingThenEmpty.stdout.length, 0);
+    assert.match(decoder.decode(missingThenEmpty.stderr), /cat: \/does-not-exist:/);
+
+    expectBrokenPipe(
+      await execUtility(session, ["cat", "/cat-b", "/does-not-exist"], { stdout: brokenOut }),
+      "cat /cat-b /does-not-exist EPIPE stops before later missing operand",
     );
     expectBrokenPipe(
       await execUtility(session, ["seq", "3"], { stdout: brokenOut }),

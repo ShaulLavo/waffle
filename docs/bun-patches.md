@@ -565,12 +565,13 @@ English locale catalog, and the patch digest. `uu_seq` and `uucore` stay unpatch
 `packages/coreutils/scripts/prepare-utilities-source.ts` exports that revision into
 `packages/coreutils/.sources/utilities`, applies
 `packages/coreutils/crates/utilities/patches/wasi-utilities.patch` (SHA-256
-`455dcea9a252c26a2f7d5bffabf90de3db98f3144014628aba56e2f6807f4466`), and seals the generated tree in
+`ea3d259e4be3323c87323639627e93d5b20567afa92a5e2013d3c93167aca052`), and seals the generated tree in
 `waffle-source.json`. The patch edits five upstream files only for WASI behavior:
 
 - `src/uu/cat/src/cat.rs`: opens non-stdin operands before stat on WASI so `/dev/null`,
-  `/dev/stdin`, and `/dev/fd/N` work, rejects directories via zero-right `fd_fdstat_get`, and
-  checks initial stdin state on `-`.
+  `/dev/stdin`, and `/dev/fd/N` work, rejects directories via zero-right `fd_fdstat_get`, checks
+  initial stdin state on `-`, and emits operand diagnostics immediately when observed so earlier
+  errors are reported before a later broken stdout pipe exits `141`.
 - `src/uu/head/src/head.rs`: enables seekable stdin continuation on WASI through
   `ManuallyDrop<File>` on fd 0 with an initial closed-stdin check, skips seek restoration when
   `FD_SEEK` is unavailable so `FD_READ | FD_TELL` descriptors stay usable, falls back to streaming

@@ -68,11 +68,11 @@
   ],
   "dependencyPatch": {
     "path": "crates/utilities/patches/wasi-utilities.patch",
-    "sha256": "455dcea9a252c26a2f7d5bffabf90de3db98f3144014628aba56e2f6807f4466",
+    "sha256": "ea3d259e4be3323c87323639627e93d5b20567afa92a5e2013d3c93167aca052",
     "preparation": "scripts/prepare-utilities-source.ts",
     "generatedSource": ".sources/utilities",
     "changes": [
-      "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories via zero-right fd_fdstat_get, and report initial closed stdin as EBADF.",
+      "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories via zero-right fd_fdstat_get, report initial closed stdin as EBADF, and emit operand diagnostics immediately when observed so earlier errors survive a later broken stdout pipe.",
       "mkdir: reject unsupported -m mode bits outside Waffle's 01777 directory mask with ENOTSUP before mutating the filesystem, apply explicit -m permissions on newly created leaf directories via Waffle runtime_fs.path_filestat_set_mode resolved through __wasilibc_find_relpath, and remove a newly created leaf if setting its mode fails so no bad 0700 directory remains.",
       "tail: route /dev/stdin through tail_stdin on WASI, skip the Windows pre-open metadata check so /dev/null and /dev/fd/N open cleanly, reject directory descriptors through open_wasi_file via zero-right fd_fdstat_get, fall back to unbounded_tail when fd_filestat_get is unavailable on readable pipe descriptors, and report initial closed stdin as EBADF.",
       "head: enable seekable-stdin continuation on WASI using ManuallyDrop<File> on fd 0 with initial closed-stdin reporting, skip seek restoration when FD_SEEK is unavailable (e.g. FD_READ|FD_TELL descriptors), fall back to non-seeking backward scans when metadata is unavailable, and fix backward negative-count scans to respect nonzero starting offsets."

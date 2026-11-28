@@ -72,7 +72,7 @@ function materialize(source: string, destination: string) {
   });
   assert.match(
     readFileSync(resolve(destination, "src/uu/cat/src/cat.rs"), "utf8"),
-    /cat_wasi_path/,
+    /cat_wasi_path[\s\S]*report_wasi_cat_error/,
   );
   assert.match(
     readFileSync(resolve(destination, "src/uu/mkdir/src/mkdir.rs"), "utf8"),

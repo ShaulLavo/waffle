@@ -1,5 +1,5 @@
 diff --git a/src/uu/cat/src/cat.rs b/src/uu/cat/src/cat.rs
-index 768cb16..819d07a 100644
+index 768cb16..9bf4e77 100644
 --- a/src/uu/cat/src/cat.rs
 +++ b/src/uu/cat/src/cat.rs
 @@ -369,7 +369,45 @@ fn cat_handle<R: FdReadable>(
@@ -57,6 +57,54 @@ index 768cb16..819d07a 100644
              let stdin = io::stdin();
              let is_interactive = stdin.is_terminal();
              if !is_safe_overwrite(&stdin, &io::stdout()) {
+@@ -406,6 +446,16 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
+     }
+ }
+ 
++#[cfg(target_os = "wasi")]
++fn report_wasi_cat_error(path: &OsString, err: &CatError) {
++    uucore::error::set_exit_code(1);
++    if matches!(err, CatError::Write(_)) {
++        uucore::show_error!("{err}");
++    } else {
++        uucore::show_error!("{}: {err}", path.maybe_quote());
++    }
++}
++
+ fn cat_files<'a, I>(files: I, options: &OutputOptions) -> UResult<()>
+ where
+     I: IntoIterator<Item = &'a OsString>,
+@@ -416,12 +466,27 @@ where
+         skipped_carriage_return: false,
+         one_blank_kept: false,
+     };
++    #[cfg_attr(target_os = "wasi", allow(unused_mut))]
+     let mut error_messages: Vec<String> = Vec::new();
+ 
+     for path in files {
+-        if let Err(err) = cat_path(path, options, &mut state) {
+-            if let CatError::Write(ref io_err) = err {
+-                handle_broken_pipe(io_err);
++        let Err(err) = cat_path(path, options, &mut state) else {
++            continue;
++        };
++        let is_write = matches!(err, CatError::Write(_));
++        if let CatError::Write(ref io_err) = err {
++            handle_broken_pipe(io_err);
++        }
++        #[cfg(target_os = "wasi")]
++        {
++            report_wasi_cat_error(path, &err);
++            if is_write {
++                break;
++            }
++        }
++        #[cfg(not(target_os = "wasi"))]
++        {
++            if is_write {
+                 error_messages.push(err.to_string());
+                 break;
+             }
 diff --git a/src/uu/head/src/head.rs b/src/uu/head/src/head.rs
 index 8164d28..0e7e258 100644
 --- a/src/uu/head/src/head.rs
