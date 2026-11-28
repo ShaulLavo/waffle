@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import * as native from "../../proc/intrinsics.ts";
 import { ProcessError } from "../../proc/types.js";
 import type * as Pipes from "../../proc/pipes.js";
 
-const entry = new URL("../../proc/pipes.ts", import.meta.url).pathname;
+const entry = fileURLToPath(new URL("../../proc/pipes.ts", import.meta.url));
 // Worker entries import this fixture dynamically so they can register onmessage
 // before Bun dispatches the first message during the asynchronous build.
 const bundle = await Bun.build({
