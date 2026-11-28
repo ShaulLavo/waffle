@@ -73,7 +73,9 @@ async function database<T>(name: string, action: (db: IDBDatabase) => Promise<T>
 }
 function referenceKeys(value: unknown): string[] {
   if (!value || typeof value !== "object") return [];
-  const nodes = "nodes" in value ? value.nodes : "upserts" in value ? value.upserts : [];
+  let nodes: unknown;
+  if ("nodes" in value) nodes = value.nodes;
+  else if ("upserts" in value) nodes = value.upserts;
   if (!Array.isArray(nodes)) return [];
   return nodes.flatMap((node: unknown) =>
     node && typeof node === "object" && "data" in node && typeof node.data === "string"

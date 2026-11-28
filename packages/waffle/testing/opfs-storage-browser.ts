@@ -284,14 +284,14 @@ function focusedCases(filesystemWorkerURL?: string | URL): OpfsCase[] {
               await reopened.load();
               assert(counts.active === 0, "opening metadata must not pre-open payload handles");
               const before = counts.opened;
-              for (let round = 0; round < 2; round++)
-                for (let index = 0; index < count; index++) {
-                  const value = await reopened.read(`file:${index + 2}`);
-                  assert(
-                    value.length === 1 && value[0] === (index & 255),
-                    "payload bytes survive cache churn",
-                  );
-                }
+              for (let read = 0; read < count * 2; read++) {
+                const index = read % count;
+                const value = await reopened.read(`file:${index + 2}`);
+                assert(
+                  value.length === 1 && value[0] === (index & 255),
+                  "payload bytes survive cache churn",
+                );
+              }
               assert(
                 counts.opened - before >= count * 2,
                 "all churn reads must acquire real sync handles, not silently fall back",

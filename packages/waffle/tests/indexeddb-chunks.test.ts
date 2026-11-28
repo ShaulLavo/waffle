@@ -60,7 +60,9 @@ for (const value of [
 test("preparePayloads runs digests concurrently within a bounded worker pool", async () => {
   const data = new Map<string, Uint8Array>();
   for (let i = 0; i < 64; i++) {
-    const size = i === 0 ? CHUNK_SIZE * 2 + 13 : i === 1 ? 0 : 128 + i;
+    let size = 128 + i;
+    if (i === 0) size = CHUNK_SIZE * 2 + 13;
+    if (i === 1) size = 0;
     const bytes = new Uint8Array(size);
     for (let j = 0; j < size; j++) bytes[j] = (i * 31 + j) & 0xff;
     data.set(`k:${i}`, bytes);

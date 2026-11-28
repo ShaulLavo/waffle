@@ -22,7 +22,10 @@ for (const state of [
       Atomics.store(new Int32Array(pair.client.revocations[0]!), 0, state === "unreaped" ? 1 : 2);
       if (state !== "unretired") retireRequestMemory(memory, state === "failed" ? 29 : 0);
       if (state === "in-section") Atomics.store(words, 7, tagged(1));
-      Atomics.store(words, 1, tagged(state === "messageerror" ? 1 : state === "protocol" ? 3 : 2));
+      let transportStatus = 2;
+      if (state === "messageerror") transportStatus = 1;
+      if (state === "protocol") transportStatus = 3;
+      Atomics.store(words, 1, tagged(transportStatus));
       expect(() => client.release(1)).toThrow(
         expect.objectContaining({
           code: "CLOSED",
