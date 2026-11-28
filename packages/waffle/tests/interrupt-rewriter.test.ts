@@ -280,11 +280,10 @@ test("remaps all element forms, ref.func initializers, and indirect/tail-indirec
       const ref = guest.exports.ref;
       if (!(ref instanceof WebAssembly.Global)) throw Error("Missing ref global");
       expect(ref.value()).toBe(42);
-      if (active) {
-        const table = guest.exports.table;
-        if (!(table instanceof WebAssembly.Table)) throw Error("Missing table");
-        expect(table.get(0)()).toBe(42);
-      }
+      if (!active) continue;
+      const table = guest.exports.table;
+      if (!(table instanceof WebAssembly.Table)) throw Error("Missing table");
+      expect(table.get(0)()).toBe(42);
     }
   }
 });

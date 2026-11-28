@@ -111,24 +111,17 @@ function servePacket(directory: string, port: number) {
     port,
     fetch(request) {
       const path = new URL(request.url).pathname.slice(1);
-      const body =
-        path === ""
-          ? "<!doctype html><title>Waffle Runtime Safari proof</title>"
-          : allowed.includes(path)
-            ? Bun.file(resolve(directory, path))
-            : undefined;
-      const contentType = path.endsWith(".js")
-        ? "text/javascript"
-        : path.endsWith(".wasm")
-          ? "application/wasm"
-          : "text/html";
+      let body: string | Bun.BunFile | undefined;
+      if (path === "") body = "<!doctype html><title>Waffle Runtime Safari proof</title>";
+      else if (allowed.includes(path)) body = Bun.file(resolve(directory, path));
+      const contentType = path.endsWith(".wasm") ? "application/wasm" : "text/html";
       return new Response(body ?? "Not found", {
         status: body === undefined ? 404 : 200,
         headers: {
           "Cross-Origin-Opener-Policy": "same-origin",
           "Cross-Origin-Embedder-Policy": "require-corp",
           "Cache-Control": "no-store",
-          "Content-Type": contentType,
+          "Content-Type": path.endsWith(".js") ? "text/javascript" : contentType,
         },
       });
     },

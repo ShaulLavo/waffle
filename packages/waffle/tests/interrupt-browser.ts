@@ -207,6 +207,15 @@ export async function cancellation(
   }
 }
 
+async function runCancellations(module: WebAssembly.Module, repetitions: number) {
+  const cancellations = [];
+  for (let repetition = 0; repetition < repetitions; repetition++)
+    for (const shape of interruptShapes)
+      for (const signal of [2, 15] as const)
+        cancellations.push(await cancellation(module, shape, signal, repetition));
+  return cancellations;
+}
+
 async function runInterruptBrowserTests(
   options: { repetitions?: number; benchmark?: boolean } = {},
 ) {
@@ -218,15 +227,11 @@ async function runInterruptBrowserTests(
   );
   const rewritten = rewriteInterrupts(original),
     module = await WebAssembly.compile(rewritten);
-  const cancellations = [],
-    rescues = [];
+  const rescues = [];
   try {
     const originalModule = await WebAssembly.compile(original);
     for (const shape of interruptShapes) rescues.push(await rescueOriginal(originalModule, shape));
-    for (let repetition = 0; repetition < (options.repetitions ?? 5); repetition++)
-      for (const shape of interruptShapes)
-        for (const signal of [2, 15] as const)
-          cancellations.push(await cancellation(module, shape, signal, repetition));
+    const cancellations = await runCancellations(module, options.repetitions ?? 5);
     const benchmark = options.benchmark ? await runInterruptBenchmarks() : undefined;
     return {
       ok: true,
