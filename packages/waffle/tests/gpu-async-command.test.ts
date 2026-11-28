@@ -86,12 +86,9 @@ function mechanics(fault = "none") {
         text = `GPU_ASYNC_PAUSED stage=${stage}\nGPU_ASYNC_REVOKED stage=${stage} errno=-64 repeated=2 append=-64 drained=1`;
       else if (flag) {
         code = 1;
-        text =
-          flag === "--suppress-writes"
-            ? "GPU_ASYNC_FAIL stage=exact-native-readback"
-            : flag === "--reuse-payload"
-              ? "GPU_ASYNC_FAIL stage=payload-once"
-              : "GPU_ASYNC_TERMINAL reason=2\nGPU_ASYNC_FAIL stage=completion-correlation";
+        if (flag === "--suppress-writes") text = "GPU_ASYNC_FAIL stage=exact-native-readback";
+        else if (flag === "--reuse-payload") text = "GPU_ASYNC_FAIL stage=payload-once";
+        else text = "GPU_ASYNC_TERMINAL reason=2\nGPU_ASYNC_FAIL stage=completion-correlation";
       }
       if (name === "drainAsync") {
         if (firstDrain) {
@@ -105,10 +102,11 @@ function mechanics(fault = "none") {
       }
       if (name !== "finishAsync") throw new Error("Unexpected command");
       slots.delete(slot);
+      const signal = fault === "kill" ? 15 : 9;
       return {
         exit: {
           kind: args[1] ? "signaled" : "exited",
-          code: args[1] ? (fault === "kill" ? 15 : 9) : code,
+          code: args[1] ? signal : code,
         },
         text,
         errors: [],

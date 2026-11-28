@@ -75,8 +75,8 @@ function readSummary(capture: Capture, offset: number, now: number): OperationSu
       failed === undefined
     )
       continue;
-    const phase: OperationPhase =
-      offset === PIPE_OFFSET ? "waiting" : accepted ? "accepted" : "submitted";
+    const resolvePhase = accepted ? "accepted" : "submitted";
+    const phase: OperationPhase = offset === PIPE_OFFSET ? "waiting" : resolvePhase;
     const latest = result(code);
     return {
       ...(active

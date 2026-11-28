@@ -465,8 +465,9 @@ async function corruptLegacy() {
       if (corrupt === "key") await edit(name, "data", 7, new Uint8Array(1));
       if (corrupt === "snapshot") await breakSnapshots(name);
       const storage = await open();
-      const expected =
-        corrupt === "metadata" ? "metadata layout" : corrupt === "snapshot" ? "corrupt" : "Invalid";
+      let expected = "Invalid";
+      if (corrupt === "metadata") expected = "metadata layout";
+      if (corrupt === "snapshot") expected = "corrupt";
       await rejected(storage.load(), expected);
       assert(
         (await value(name, "metadata", "format")) === "waffle-indexeddb-v1",

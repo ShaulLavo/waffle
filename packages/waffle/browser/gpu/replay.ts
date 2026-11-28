@@ -257,7 +257,8 @@ export class GpuReplay {
     const header = recordHeader(blob.bytes, blob.offset);
     const call = decodeCall(blob.bytes.subarray(blob.offset, blob.offset + header.length));
     const pass = blob.kind === "command_encoder" ? blob.pass : undefined;
-    const context = blob.kind === "render_bundle_encoder" ? "bundle" : pass ? "pass" : "encoder";
+    const encoderContext = pass ? "pass" : "encoder";
+    const context = blob.kind === "render_bundle_encoder" ? "bundle" : encoderContext;
     if (call.layout.context !== context || call.layout.receiver !== (pass?.kind ?? blob.kind))
       throw new GpuProtocolError("Invalid encoder/pass nesting");
     this.#execute(call, pass?.handle ?? blob.encoder);
@@ -321,12 +322,7 @@ export class GpuReplay {
   #exception(call: DecodedCall, result: Handle | undefined, error: unknown): void {
     this.#waiting = undefined;
     const message = errorMessage(error);
-    const requestKind =
-      call.layout.lowering.kind === "request-adapter"
-        ? "adapter"
-        : call.layout.lowering.kind === "request-device"
-          ? "device"
-          : undefined;
+    const requestKind = failedRequestKind(call.layout);
     if (requestKind && result) {
       const token = wireNumber(call.fields.token);
       this.completions.admit(token);
@@ -342,12 +338,7 @@ export class GpuReplay {
       const token = wireNumber(call.fields.token);
       this.completions.admit(token);
       const name = call.layout.token;
-      const status =
-        name === "map-result"
-          ? cValue("enum.map_async_status", "error")
-          : name === "compilation-result"
-            ? cValue("enum.compilation_info_request_status", "callback_cancelled")
-            : cValue("enum.queue_work_done_status", "error");
+      const status = asyncFailureStatus(name);
       if (name)
         this.completions.publish(
           name,
@@ -975,6 +966,19 @@ export class GpuReplay {
     }
     if (kind === "texture") this.target.surfaces?.textureDestroyed?.(value);
   }
+}
+
+function failedRequestKind(layout: DecodedCall["layout"]) {
+  if (layout.lowering.kind === "request-adapter") return "adapter";
+  if (layout.lowering.kind === "request-device") return "device";
+  return undefined;
+}
+
+function asyncFailureStatus(token: DecodedCall["layout"]["token"]): number {
+  if (token === "map-result") return cValue("enum.map_async_status", "error");
+  if (token === "compilation-result")
+    return cValue("enum.compilation_info_request_status", "callback_cancelled");
+  return cValue("enum.queue_work_done_status", "error");
 }
 
 function errorType(error: unknown): number {

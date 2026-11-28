@@ -1,17 +1,36 @@
-import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import * as native from "../../proc/intrinsics.ts";
 import { ProcessError } from "../../proc/types.js";
 import type * as Pipes from "../../proc/pipes.js";
 
-const source = new Bun.Transpiler({ loader: "ts" }).transformSync(
-  readFileSync(new URL("../../proc/pipes.ts", import.meta.url), "utf8")
-    .replace(/^import\b[^;]*;\n/gm, "")
-    .replace(/^export /gm, "")
-    .concat(
-      "\nglobalThis.pipeExports = { attachPipeController, attachPipeEndpoint, attachPipePublicationRegistry, PipeController, PipeEndpoint, PipeErrno, PipePublicationRegistry, pipeReservationBytes, pipeRingOffset };\n",
-    ),
-);
+const entry = fileURLToPath(new URL("../../proc/pipes.ts", import.meta.url));
+// Worker entries import this fixture dynamically so they can register onmessage
+// before Bun dispatches the first message during the asynchronous build.
+const bundle = await Bun.build({
+  entrypoints: [entry],
+  target: "node",
+  format: "cjs",
+  plugins: [
+    {
+      name: "test-owned-pipe-intrinsics",
+      setup(build) {
+        build.onLoad({ filter: /\/proc\/intrinsics\.ts$/ }, () => ({
+          loader: "ts",
+          contents: Object.keys(native)
+            .map((key) => `export const ${key} = pipeIntrinsics.${key};`)
+            .join("\n"),
+        }));
+        build.onLoad({ filter: /\/proc\/types\.ts$/ }, () => ({
+          loader: "ts",
+          contents: "export const ProcessError = pipeProcessError;",
+        }));
+      },
+    },
+  ],
+});
+if (!bundle.success) throw new AggregateError(bundle.logs, "Isolated pipe bundle failed");
+const source = await bundle.outputs[0]!.text();
 
 /**
  * Evaluate the actual pipes implementation with test-owned forwarding imports.
@@ -55,21 +74,23 @@ export function isolatedPipes() {
     end: number,
   ) => hooks.typedArrayCopy(target, offset, source, begin, end);
   captured.pipePause = (point: string) => hooks.pipePause(point);
-  const context = {
-    ...captured,
-    ProcessError,
-    Error,
-    RangeError,
-    TypeError,
-    crypto,
-    console,
-    queueMicrotask,
-    setTimeout,
-    clearTimeout,
-    pipeExports: undefined as unknown as typeof Pipes,
-  };
-  runInNewContext(source, context, {
-    filename: new URL("../../proc/pipes.ts", import.meta.url).pathname,
-  });
-  return { pipes: context.pipeExports, atomics, hooks };
+  const module = { exports: {} as typeof Pipes };
+  runInNewContext(
+    source,
+    {
+      module,
+      pipeIntrinsics: captured,
+      pipeProcessError: ProcessError,
+      Error,
+      RangeError,
+      TypeError,
+      crypto,
+      console,
+      queueMicrotask,
+      setTimeout,
+      clearTimeout,
+    },
+    { filename: entry },
+  );
+  return { pipes: module.exports, atomics, hooks };
 }

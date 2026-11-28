@@ -149,18 +149,19 @@ for (const operation of ["direct-iovec", "writeFile", "resize"] as const) {
       const identity = value.backend.identity(value.handle);
       const cut = value.backend.shared.publication!.cut();
       const used = value.backend.shared.resources().usedBytes;
-      const writing = () =>
-        operation === "direct-iovec"
-          ? Promise.resolve().then(() =>
-              value.client.tryWrite(
-                value.handle,
-                [new Uint8Array([90]), new Uint8Array([91])],
-                PAGE - 1,
-              ),
-            )
-          : operation === "writeFile"
-            ? value.client.asyncCall("writeFile", ["/file"], new Uint8Array([90, 91]))
-            : value.client.asyncCall("resize", [value.handle, 1, true]);
+      const writing = () => {
+        if (operation === "direct-iovec")
+          return Promise.resolve().then(() =>
+            value.client.tryWrite(
+              value.handle,
+              [new Uint8Array([90]), new Uint8Array([91])],
+              PAGE - 1,
+            ),
+          );
+        if (operation === "writeFile")
+          return value.client.asyncCall("writeFile", ["/file"], new Uint8Array([90, 91]));
+        return value.client.asyncCall("resize", [value.handle, 1, true]);
+      };
       if (operation === "direct-iovec") expect(await writing()).toBe(-6);
       else {
         const error = await writing().then(
@@ -468,7 +469,29 @@ test("close before delayed open cannot create a ticket, and repeated closes rema
   }
 });
 
-for (const writer of ["write", "append", "writeFile", "resize", "remove", "move"]) {
+const writers = ["write", "append", "writeFile", "resize", "remove", "move"] as const;
+function writeDuringRead(
+  client: FilesystemClient,
+  handle: number,
+  writer: (typeof writers)[number],
+): Promise<unknown> {
+  switch (writer) {
+    case "writeFile":
+      return client.asyncCall("writeFile", ["/file"], new Uint8Array([90]));
+    case "remove":
+      return client.asyncCall("remove", ["/file"]);
+    case "move":
+      return client.asyncCall("move", ["/file", "/renamed"]);
+    case "resize":
+      return client.asyncCall("resize", [handle, 1, true]);
+    case "write":
+      return client.asyncCall("write", [handle, 0], new Uint8Array([90]));
+    case "append":
+      return client.asyncCall("append", [handle], new Uint8Array([90]));
+  }
+}
+
+for (const writer of writers) {
   test(`held native public range does not block actual ${writer}`, async () => {
     const physical = new RangeFixture();
     let value: ReturnType<typeof publicReadFixture> | undefined;
@@ -484,20 +507,7 @@ for (const writer of ["write", "append", "writeFile", "resize", "remove", "move"
       const root = await value.client.asyncCall("preopen", ["/"]);
       const handle = (await value.client.asyncCall("resolve", [root, "file"])).node;
       value.client.retain(handle);
-      const writing =
-        writer === "writeFile"
-          ? value.client.asyncCall("writeFile", ["/file"], new Uint8Array([90]))
-          : writer === "remove"
-            ? value.client.asyncCall("remove", ["/file"])
-            : writer === "move"
-              ? value.client.asyncCall("move", ["/file", "/renamed"])
-              : writer === "resize"
-                ? value.client.asyncCall("resize", [handle, 1, true])
-                : value.client.asyncCall(
-                    writer,
-                    writer === "write" ? [handle, 0] : [handle],
-                    new Uint8Array([90]),
-                  );
+      const writing = writeDuringRead(value.client, handle, writer);
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
         writing.then(() => "written"),
