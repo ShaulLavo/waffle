@@ -285,10 +285,10 @@ test("a physically running worker paused at its owner store loses to collection 
   registry.registerProcess(1);
   const gate = new Int32Array(new SharedArrayBuffer(4));
   const module = new URL("./fixtures/pipes-intrinsics.ts", import.meta.url).href;
-  const source = `import {isolatedPipes} from ${JSON.stringify(module)};
-    const isolated = isolatedPipes(), Atomics = isolated.atomics;
-    const {attachPipePublicationRegistry} = isolated.pipes;
-    self.onmessage = ({data}) => {
+  const source = `const fixture = import(${JSON.stringify(module)}).then(({isolatedPipes}) => isolatedPipes());
+    self.onmessage = async ({data}) => {
+      const isolated = await fixture, Atomics = isolated.atomics;
+      const {attachPipePublicationRegistry} = isolated.pipes;
       const registry = attachPipePublicationRegistry(data.registry), gate = data.gate;
       const store = Atomics.store;
       let paused = false;

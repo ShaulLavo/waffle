@@ -1,14 +1,14 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
-import { isolatedPipes } from "./pipes-intrinsics.ts";
 
-const { pipes, atomics: A } = isolatedPipes();
-const { attachPipeEndpoint, PipeErrno } = pipes;
+const isolated = import("./pipes-intrinsics.ts").then(({ isolatedPipes }) => isolatedPipes());
 
 /** Read once, then stop for good right after the consuming CAS commits, before the reader
  * returns the pages it passed. The test terminates this Worker inside that window. */
-self.onmessage = ({
+self.onmessage = async ({
   data,
 }: MessageEvent<{ handle: PipeEndpointHandle; gate: Int32Array; consumed: number }>) => {
+  const { pipes, atomics: A } = await isolated;
+  const { attachPipeEndpoint, PipeErrno } = pipes;
   const endpoint = attachPipeEndpoint(data.handle);
   const cas = A.compareExchange;
   A.compareExchange = ((array: BigInt64Array, index: number, old: bigint, next: bigint) => {
