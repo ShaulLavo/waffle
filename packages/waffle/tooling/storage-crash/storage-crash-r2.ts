@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
+import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { mutants, verifyMatrix, type Mutation } from "./storage-crash-r2-mutations.js";
 
 export async function crashMatrixBundle(mutant?: Mutation): Promise<Blob> {
@@ -23,7 +23,7 @@ export async function crashMatrixBundle(mutant?: Mutation): Promise<Blob> {
       ]
     : [];
   const build = await Bun.build({
-    entrypoints: [new URL("../tests/storage-crash-r2-browser.ts", import.meta.url).pathname],
+    entrypoints: [new URL("../../tests/storage-crash-r2-browser.ts", import.meta.url).pathname],
     target: "browser",
     plugins,
   });
@@ -35,7 +35,7 @@ export async function crashMatrixBundle(mutant?: Mutation): Promise<Blob> {
   return output;
 }
 async function runBrowserMatrix(id: string) {
-  const suite: typeof import("../tests/storage-crash-r2-browser.js") = await import(`/${id}.js`);
+  const suite: typeof import("../../tests/storage-crash-r2-browser.js") = await import(`/${id}.js`);
   return suite.crashMatrix();
 }
 async function main() {

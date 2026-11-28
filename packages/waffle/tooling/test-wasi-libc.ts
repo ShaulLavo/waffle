@@ -3,18 +3,18 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageProgram, verifyWasiGuest } from "../../../../tools/program-build-tools.ts";
-import { optimizeProgram } from "../../../../tools/program-optimize.ts";
+import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
-} from "../../../../tools/wasi-command-startup-inventory.ts";
-import { MemFS } from "../../fs/memory.ts";
-import { addStartSection } from "../../tests/fixtures/wasm-start-section.ts";
-import { GuestIO, guestFixture } from "../vfs-guest.ts";
-import { CommandCleanupError, runOwned } from "../../scripts/owned-command.ts";
+} from "../../../tools/wasi-command-startup-inventory.ts";
+import { MemFS } from "../fs/memory.ts";
+import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
+import { GuestIO, guestFixture } from "./vfs-guest.ts";
+import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
 
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const monorepoRoot = resolve(repo, "../..");
 const sdk = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
 const defaultWasmOpt = resolve(monorepoRoot, ".build/binaryen-version_133/bin/wasm-opt");

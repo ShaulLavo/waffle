@@ -195,7 +195,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "tools/program-optimize.ts")).toBe(true);
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
-  expect(selected("libc", "packages/waffle/tooling/fixtures/test-wasi-libc.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
     true,
