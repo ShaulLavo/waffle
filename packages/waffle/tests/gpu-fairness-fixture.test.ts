@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { verifiedGpuFixture } from "../scripts/build-gpu-fixture.js";
+import { verifiedGpuFixture } from "../tooling/build-gpu-fixture.js";
 import { FixtureProtocolHost } from "./gpu-fixture-host.js";
 import { decodeCall, wireObject } from "../browser/gpu/codec.js";
 import { GpuScheduler } from "../browser/gpu/scheduler.js";

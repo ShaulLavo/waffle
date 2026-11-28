@@ -268,6 +268,7 @@ export function stripWasmNames(bytes: Uint8Array): Uint8Array {
 }
 
 export interface StageProgramOptions {
+  readonly optimizerExecutable?: string;
   /** Also publish `<name>-symbols.json` and its `<name>-symbols.ts` reference module. */
   readonly emitSymbols?: boolean;
 }
@@ -309,12 +310,17 @@ export function stageProgram(
   const scratch = mkdtempSync(resolve(dirname(first), ".program-stage-"));
   try {
     const candidate = resolve(scratch, "named.wasm");
-    const optimization = optimizeProgram({
-      source,
-      destination: candidate,
-      producerReceipt,
-      verify: (path) => verifyWasiGuest(path, verification),
-    });
+    const verify = (path: string) => verifyWasiGuest(path, verification);
+    const optimization = optimizeProgram(
+      {
+        source,
+        destination: candidate,
+        producerReceipt,
+        ...(verification.commandCwd === "shared" ? { verifyInput: verify } : {}),
+        verify,
+      },
+      { executable: options.optimizerExecutable },
+    );
     const named = readFileSync(candidate);
     const bytes = stripWasmNames(named);
     const output = programBytesIdentity(bytes);
@@ -500,11 +506,9 @@ function verifyCappedMemory(path: string, bytes: Uint8Array) {
 }
 
 function disassembleSymbol(path: string, sdk: string, symbol: string): string {
-  return execFileSync(
-    resolve(sdk, "bin/llvm-objdump"),
-    [`--disassemble-symbols=${symbol}`, path],
-    { encoding: "utf8" },
-  );
+  return execFileSync(resolve(sdk, "bin/llvm-objdump"), [`--disassemble-symbols=${symbol}`, path], {
+    encoding: "utf8",
+  });
 }
 
 function firstCallOffset(disassembly: string, functionIndex: number): number {
@@ -574,7 +578,6 @@ function verifySharedCommandCwd(
     `${path}: _start does not call __waffle_init_command_cwd; shared startup was not linked`,
   );
   verifyOrderInStart(path, names, startDisassembly, hookOffset, "__wasm_call_ctors");
-  verifyOrderInStart(path, names, startDisassembly, hookOffset, "__main_void");
   const hookDisassembly = disassembleSymbol(path, sdk, "__waffle_init_command_cwd");
   const cwdCallOffset = firstCallOffset(hookDisassembly, cwdImportIndex);
   assert.notEqual(
@@ -591,6 +594,18 @@ function verifySharedCommandCwd(
   assert.ok(
     cwdCallOffset < setterCallOffset,
     `${path}: __waffle_init_command_cwd must read runtime_proc.cwd before calling __wasilibc_set_initial_cwd`,
+  );
+  let mainOffset = Infinity;
+  for (const symbol of ["__main_void", "__original_main"]) {
+    const index = names.get(symbol);
+    if (index === undefined) continue;
+    const offset = firstCallOffset(startDisassembly, index);
+    if (offset >= 0) mainOffset = Math.min(mainOffset, offset);
+  }
+  assert.ok(Number.isFinite(mainOffset), `${path}: shared command dispatch was not preserved`);
+  assert.ok(
+    hookOffset < mainOffset,
+    `${path}: __waffle_init_command_cwd must run before __main_void or __original_main`,
   );
 }
 
@@ -637,10 +652,7 @@ export interface StandaloneWasiVerification {
  * Waffle's patched libc scanner and 256 MiB program memory cap (for example the VFS
  * benchmark guest, stock SDK preopen control, or low-level ABI probe).
  */
-export function verifyStandaloneWasiModule(
-  path: string,
-  options: StandaloneWasiVerification = {},
-) {
+export function verifyStandaloneWasiModule(path: string, options: StandaloneWasiVerification = {}) {
   const bytes = readFileSync(path);
   const module = new WebAssembly.Module(bytes);
   const cwdImportIndex = findRuntimeProcCwdImport(module);

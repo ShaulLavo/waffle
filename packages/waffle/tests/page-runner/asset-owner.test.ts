@@ -279,12 +279,9 @@ for (const referer of [undefined, "http://wrong/", "origin", "missing-token"]) {
         calls++;
         await request.continue();
       });
-      const value =
-        referer === "origin"
-          ? `${f.origin}/`
-          : referer === "missing-token"
-            ? `${f.origin}/?token=unknown`
-            : referer;
+      let value = referer;
+      if (referer === "origin") value = `${f.origin}/`;
+      else if (referer === "missing-token") value = `${f.origin}/?token=unknown`;
       expect(
         (await f.get(undefined, "", { headers: value ? { Referer: value } : {} })).status,
       ).toBe(410);

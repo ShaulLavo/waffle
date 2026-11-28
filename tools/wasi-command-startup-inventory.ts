@@ -178,7 +178,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "c-fixture",
     commands: ["triangle", "scene", "async"],
-    buildRoute: "packages/waffle/scripts/build-gpu-fixture.ts",
+    buildRoute: "packages/waffle/tooling/build-gpu-fixture.ts",
     status: "standalone-stock-wasi",
     admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "Standalone compiled GPU stream fixtures link against stock SDK without runtime_proc.",
@@ -529,10 +529,29 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     cutoverNote: "Cut over du crate to waffle-command-cwd.o and remove cwd::initialize call.",
   },
   {
+    id: "coreutils-clear-ncurses-c",
+    packageName: "coreutils",
+    producer: "c-command",
+    commands: ["clear"],
+    buildRoute: "packages/coreutils/scripts/build-clear.ts",
+    status: "pending-cutover",
+    legacyAdapter: "missing-cwd-startup",
+    legacyEvidence: [
+      {
+        file: "packages/coreutils/scripts/build-clear.ts",
+        pattern: /const config = buildConfig\(familyRecipe\);/,
+        description:
+          "Upstream ncurses clear currently builds against the patched sysroot without commandCwd opt-in yet",
+      },
+    ],
+    cutoverNote:
+      'Cut over packages/coreutils/scripts/build-clear.ts to link waffle-command-cwd.o ({ commandCwd: true }) and verify { commandCwd: "shared" }.',
+  },
+  {
     id: "coreutils-stateless-crates-rust",
     packageName: "coreutils",
     producer: "rust-command",
-    commands: ["clear", "df", "echo", "sleep", "tr"],
+    commands: ["df", "echo", "sleep", "tr"],
     buildRoute: "packages/coreutils/scripts/build-family.ts",
     status: "pending-cutover",
     legacyAdapter: "missing-cwd-startup",
@@ -543,8 +562,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
         description: "Separate coreutils crates do not opt into commandCwd yet",
       },
     ],
-    cutoverNote:
-      "Cut over separate crates (df, echo, sleep, tr) to waffle-command-cwd.o. Upstream port worker owns clear replacement and will adopt the shared final-link profile.",
+    cutoverNote: "Cut over separate crates (df, echo, sleep, tr) to waffle-command-cwd.o.",
   },
   {
     id: "findutils-find-rust",

@@ -417,7 +417,7 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/scripts/browser-supervisor.ts",
     "packages/waffle/scripts/owned-command.ts",
     "packages/waffle/scripts/build-memory-group-fixture.ts",
-    "packages/waffle/scripts/build-gpu-fixture.ts",
+    "packages/waffle/tooling/build-gpu-fixture.ts",
     "packages/waffle/tests/gpu-browser-runner.ts",
     "packages/waffle/tests/gpu-native-browser-runner.ts",
     "packages/waffle/tests/gpu-async-browser-runner.ts",

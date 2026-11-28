@@ -142,6 +142,22 @@ test(
   18000,
 );
 
+function controlSessionValue(path: string) {
+  if (path === "/session") {
+    return {
+      sessionId: "owned",
+      capabilities: {
+        browserName: "Safari",
+        browserVersion: "control",
+        platformName: "iOS",
+        "safari:useSimulator": true,
+        "safari:deviceUDID": "not-launched",
+      },
+    };
+  }
+  return path.endsWith("/window") ? "owned-window" : null;
+}
+
 async function startupWatchdog(root: string, occupied: boolean): Promise<void> {
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
@@ -154,21 +170,7 @@ async function startupWatchdog(root: string, occupied: boolean): Promise<void> {
       const path = new URL(request.url).pathname;
       await request.text();
       if (request.method === "DELETE") deletes++;
-      const value =
-        path === "/session"
-          ? {
-              sessionId: "owned",
-              capabilities: {
-                browserName: "Safari",
-                browserVersion: "control",
-                platformName: "iOS",
-                "safari:useSimulator": true,
-                "safari:deviceUDID": "not-launched",
-              },
-            }
-          : path.endsWith("/window")
-            ? "owned-window"
-            : null;
+      const value = controlSessionValue(path);
       return Response.json({ value });
     },
   });
@@ -252,21 +254,7 @@ async function deletionDependentClose(root: string): Promise<void> {
       deletes++;
       deleted.resolve();
     }
-    const value =
-      path === "/session"
-        ? {
-            sessionId: "owned",
-            capabilities: {
-              browserName: "Safari",
-              browserVersion: "control",
-              platformName: "iOS",
-              "safari:useSimulator": true,
-              "safari:deviceUDID": "not-launched",
-            },
-          }
-        : path.endsWith("/window")
-          ? "owned-window"
-          : null;
+    const value = controlSessionValue(path);
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify({ value }));
   });

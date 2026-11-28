@@ -40,6 +40,7 @@ Waffle owns the reusable browser runtime extracted from bun-wasm. This ledger re
 | `packages/coreutils/src/bin/nl.rs`, `packages/coreutils/src/bin/nl_bre/`                                                                                 | Original adapter      | Calls unchanged uutils/coreutils `src/uu/nl` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Initializes WASI cwd and translates bounded common BRE styles into upstream's byte regex grammar; no command algorithm copied. See [External nl entry](#external-nl-entry).                                                                                                                                                                                                                                            |
 | `packages/coreutils/crates/checksums/`                                                                                                                   | Original adapter      | Calls uutils/coreutils checksum packages, `checksum_common` and `uucore` at `07763857f6b9a547742a994b58aef0ccd036198b` through an owned, receipt-sealed dependency patch for selected WASI I/O and escaped checksum records. Isolated workspace, pinned lockfile and runtime-cwd entry; no hashing algorithm copied. See [Checksum entries](#checksum-entries).                                                                                                                                                                     |
 | `packages/coreutils/crates/utilities/`                                                                                                                   | Adaptation            | Builds `cat`, `head`, `mkdir`, `seq`, and `tail` from uutils/coreutils 0.13.0 at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. `patches/wasi-utilities.patch` adapts `uu_cat`, `uu_head`, `uu_mkdir`, and `uu_tail` for WASI descriptors, seekable stdin, and pre-checked directory modes while keeping `uu_seq` and `uucore` unchanged. Thin entries, `stdio.rs`, build scripts, and tests are original Waffle adapters using shared `waffle-command-cwd.o`. See [Upstream coreutils utilities](#upstream-coreutils-utilities). |
+| `packages/coreutils/clear/{compat/termios.h,patches/clear-wasi.patch,LICENSE.ncurses}`                                                                   | Adaptation            | ncurses 6.6 (`20251230`, `MIT-open-group`), archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`. Compiles unmodified `libtinfo` and `progs/tty_settings.c` with a WASI non-tty `<termios.h>` shim, adds the `xterm-ghostty` alias in `misc/terminfo.src`, and flushes stdout in `progs/clear.c` before evaluating `clear_cmd` return status. See [Upstream ncurses clear](#upstream-ncurses-clear).                                                                                                  |
 | `packages/jq/patches/jaq-wasi.patch`, `packages/jq/scripts/`                                                                                             | Adaptation            | jaq 3.1.2 at `f7fea9219d8d5364c91c6a0278765eaa0e6fa95e`; target-gate rustyline and the interactive `repl` off WASI. Original Waffle recipe preserves the upstream evaluator and noninteractive CLI, disables mimalloc, and adds packaging, notices, native jq oracle and runtime tests.                                                                                                                                                                                                                                             |
 | `tools/program-build-tools.ts`                                                                                                                           | Original adapter      | WASI build/verifier helper extracted from bash-web `9ef027d7` scripts `wasi-build.ts` and `verify-wasi-guests.ts`. Waffle adds verified optimization and bounded final-program name stripping with original optimizer/derivation adapters; no external Wasm parser is copied.                                                                                                                                                                                                                                                       |
 | `packages/awk/patches/wasi-unsupported-ops.patch`, `packages/awk/scripts/`                                                                               | Adaptation            | The One True Awk 20260426 at `5739fd79bcfc75ba7526773d0cf634521f8aca3c`. Preserves the evaluator and real setjmp exit behavior. WASI-only startup and capability guards reject unavailable system commands and command pipes.                                                                                                                                                                                                                                                                                                       |
@@ -881,6 +882,44 @@ worker reply. Its final page reply freezes the observed stream synchronously. Th
 does not drain independent worker channels. The console controls qualify routing
 and short worker lifetimes separately; protocol source alone does not establish
 native Safari support or desktop parity. Guest code is not instrumented.
+
+## Upstream ncurses clear
+
+`packages/coreutils/clear/` builds `clear` from pinned upstream `ncurses 6.6`
+(`20251230`, `https://invisible-mirror.net/archives/ncurses/ncurses-6.6.tar.gz`,
+archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`)
+under the `MIT-open-group` license. The upstream paths are `progs/clear.c`,
+`progs/clear_cmd.c`, `progs/tty_settings.c`, `ncurses/tinfo/`, `misc/terminfo.src`,
+and `COPYING` (SHA-256 `708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226`).
+`packages/coreutils/provenance/clear.source.json` pins the archive, license, patch,
+and shim digests, and `packages/coreutils/clear/LICENSE.ncurses` retains the exact
+upstream `COPYING` text for `dist/THIRD_PARTY_NOTICES.txt`.
+
+Local changes are limited to two files:
+
+- `packages/coreutils/clear/compat/termios.h` supplies minimal WASI-only non-tty
+  POSIX `<termios.h>` stubs (`ENOTTY` for `tcgetattr`/`tcsetattr`, `B0` for
+  `cfgetospeed`). `wasi-libc` omits `<termios.h>`, while `ncurses` `configure` and
+  `progs/clear_cmd.c` require `TERMIOS`. Keeping this shim in a private include
+  directory lets `libtinfo` and `progs/tty_settings.c` compile unmodified.
+- `packages/coreutils/clear/patches/clear-wasi.patch` edits two upstream files:
+  it adds the `xterm-ghostty` alias to the `ghostty` entry in `misc/terminfo.src`
+  before `MKfallback.sh` generates `fallback.c` so `TERM=xterm-ghostty` resolves
+  without VFS terminfo files, and it adds `check_stdout()` in `progs/clear.c`
+  after `-V` and after `clear_cmd(opt_x)` (before evaluating `clear_cmd`'s `ERR`
+  return) so closed stdout (`EBADF`) and write errors exit 1 with a `write failed:`
+  diagnostic, including when `clear_cmd` emits `E3` without a `clear` capability.
+
+`clear` builds against Waffle's common patched `wasi-libc` profile
+(`tools/program-build-tools.ts`) without a private `cwd` or `PWD` hook.
+
+Original adapters: `packages/coreutils/scripts/build-clear.ts` (source verification,
+unmodified native `ncurses 6.6` oracle and `tic`/`infocmp` builder, safe same-filesystem
+cache publication, and WASI cross-compilation),
+`packages/coreutils/scripts/clear-source.test.ts`,
+`packages/coreutils/scripts/test-clear.ts`,
+`packages/coreutils/tests/clear-wasi.test.ts`, and
+`packages/coreutils/provenance/clear.source.json`. No other upstream code is copied.
 
 ## WASI Preview 1 command cwd startup
 

@@ -118,9 +118,12 @@ test("policy covers every program family and leaves non-Wasm packages explicit",
     "__waffle_init_command_cwd",
     "__wasilibc_set_initial_cwd",
     "__wasm_call_ctors",
+    "__main_void",
+    "__original_main",
   ]) {
+    const flag = flags.indexOf(`--no-inline=${symbol}`);
     assert.ok(
-      flags.indexOf(`--no-inline=${symbol}`) < flags.indexOf("-Oz"),
+      flag >= 0 && flag < flags.indexOf("-Oz"),
       `Expected --no-inline=${symbol} before -Oz`,
     );
   }

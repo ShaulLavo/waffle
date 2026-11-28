@@ -172,11 +172,9 @@ test("peer WebDriver operations use the exact session paths and returned new-tab
         path,
         body: request.body ? await request.json() : null,
       });
-      const value = path.endsWith("/window/new")
-        ? { handle: "actual-tab", type: "tab" }
-        : request.method === "DELETE"
-          ? ["root"]
-          : null;
+      let value: unknown = null;
+      if (path.endsWith("/window/new")) value = { handle: "actual-tab", type: "tab" };
+      else if (request.method === "DELETE") value = ["root"];
       return Response.json({ value });
     },
   });

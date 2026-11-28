@@ -21,6 +21,9 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
+  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
+  assert.ok(!byId.get("coreutils-stateless-crates-rust")?.commands.includes("clear"));
 });
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {

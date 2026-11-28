@@ -407,14 +407,13 @@ export class BrowserObservation implements DriverObservation {
   stop(): Promise<void> {
     if (this.stopState) return this.stopState.promise;
     const missing = this.closing && this.live.size > 0 && this.retirementRecord?.intent !== "close";
-    const outcome: StopOutcome =
-      this.lifetime.kind === "lost"
-        ? { kind: "error", error: this.lifetime.error }
-        : missing
-          ? { kind: "error", error: new Error("Missing final browser Worker close") }
-          : this.retirementRecord?.intent === "close"
-            ? { kind: "retired", source: this.retirementRecord.source }
-            : { kind: "error", error: new Error("Worker observation retired") };
+    let outcome: StopOutcome;
+    if (this.lifetime.kind === "lost") outcome = { kind: "error", error: this.lifetime.error };
+    else if (missing)
+      outcome = { kind: "error", error: new Error("Missing final browser Worker close") };
+    else if (this.retirementRecord?.intent === "close") {
+      outcome = { kind: "retired", source: this.retirementRecord.source };
+    } else outcome = { kind: "error", error: new Error("Worker observation retired") };
     const stopped = Promise.withResolvers<void>();
     void stopped.promise.catch(() => {});
     this.stopState = { promise: stopped.promise, outcome };
