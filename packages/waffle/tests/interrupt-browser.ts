@@ -209,10 +209,12 @@ export async function cancellation(
 
 async function runCancellations(module: WebAssembly.Module, repetitions: number) {
   const cancellations = [];
-  for (let repetition = 0; repetition < repetitions; repetition++)
-    for (const shape of interruptShapes)
-      for (const signal of [2, 15] as const)
-        cancellations.push(await cancellation(module, shape, signal, repetition));
+  for (let repetition = 0; repetition < repetitions; repetition++) {
+    for (const shape of interruptShapes) {
+      cancellations.push(await cancellation(module, shape, 2, repetition));
+      cancellations.push(await cancellation(module, shape, 15, repetition));
+    }
+  }
   return cancellations;
 }
 

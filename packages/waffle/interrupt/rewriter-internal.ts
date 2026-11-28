@@ -1,5 +1,5 @@
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 10;
+export const INTERRUPT_REWRITER_REVISION = 11;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -741,6 +741,18 @@ function rewriteImportSection(
 
 type Sections = Map<number, Uint8Array>;
 
+function checkCustomSection(data: Uint8Array): void {
+  const name = new Reader(data).name();
+  if (
+    name === "linking" ||
+    name === "dylink" ||
+    name.startsWith("dylink.") ||
+    name.startsWith("reloc.")
+  ) {
+    fail(`linker metadata ${name} is unsupported`);
+  }
+}
+
 function readSections(bytes: Uint8Array): Sections {
   const reader = new Reader(bytes);
   const header = reader.take(8);
@@ -751,15 +763,7 @@ function readSections(bytes: Uint8Array): Sections {
     const id = reader.byte();
     const data = reader.take(reader.u32());
     if (id === 0) {
-      const name = new Reader(data).name();
-      if (
-        name === "linking" ||
-        name === "dylink" ||
-        name.startsWith("dylink.") ||
-        name.startsWith("reloc.")
-      ) {
-        fail(`linker metadata ${name} is unsupported`);
-      }
+      checkCustomSection(data);
       continue;
     }
     const order = SECTION_ORDER.indexOf(id);
@@ -871,33 +875,41 @@ function rewriteStartSection(sections: Sections, context: InstructionContext): v
   sections.set(8, writer.finish());
 }
 
+function rewriteElementSegment(
+  elementReader: Reader,
+  elementWriter: Writer,
+  context: InstructionContext,
+): void {
+  const flags = elementReader.u32();
+  if (flags > 7) fail("unsupported element segment flags");
+  elementWriter.u32(flags);
+  if (flags === 2 || flags === 6) elementWriter.u32(elementReader.u32());
+  if (flags === 0 || flags === 2 || flags === 4 || flags === 6)
+    instructions(elementReader, elementWriter, context, true);
+  if (flags === 1 || flags === 2 || flags === 3) {
+    if (elementReader.byte() !== 0) fail("unsupported element kind");
+    elementWriter.byte(0);
+  }
+  if (flags === 5 || flags === 6 || flags === 7) {
+    const start = elementReader.position;
+    referenceType(elementReader);
+    elementWriter.bytes(elementReader.bytes.subarray(start, elementReader.position));
+  }
+  const count = elementReader.u32();
+  elementWriter.u32(count);
+  for (let j = 0; j < count; j++) {
+    if (flags < 4) elementWriter.u32(shifted(elementReader.u32(), context));
+    else instructions(elementReader, elementWriter, context, true);
+  }
+}
+
 function rewriteElementSection(sections: Sections, context: InstructionContext): void {
   const elementReader = sectionReader(sections, 9);
   const elementWriter = new Writer();
   const elementCount = elementReader.u32();
   elementWriter.u32(elementCount);
   for (let i = 0; i < elementCount; i++) {
-    const flags = elementReader.u32();
-    if (flags > 7) fail("unsupported element segment flags");
-    elementWriter.u32(flags);
-    if (flags === 2 || flags === 6) elementWriter.u32(elementReader.u32());
-    if (flags === 0 || flags === 2 || flags === 4 || flags === 6)
-      instructions(elementReader, elementWriter, context, true);
-    if (flags === 1 || flags === 2 || flags === 3) {
-      if (elementReader.byte() !== 0) fail("unsupported element kind");
-      elementWriter.byte(0);
-    }
-    if (flags === 5 || flags === 6 || flags === 7) {
-      const start = elementReader.position;
-      referenceType(elementReader);
-      elementWriter.bytes(elementReader.bytes.subarray(start, elementReader.position));
-    }
-    const count = elementReader.u32();
-    elementWriter.u32(count);
-    for (let j = 0; j < count; j++) {
-      if (flags < 4) elementWriter.u32(shifted(elementReader.u32(), context));
-      else instructions(elementReader, elementWriter, context, true);
-    }
+    rewriteElementSegment(elementReader, elementWriter, context);
   }
   elementReader.done();
   if (sections.has(9)) sections.set(9, elementWriter.finish());
