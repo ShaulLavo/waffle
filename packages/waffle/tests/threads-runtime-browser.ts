@@ -102,7 +102,8 @@ function checkExit(
   errors: readonly string[],
 ): void {
   const signaled = ["kill-start", "cpu", "wait32", "wait64"].includes(selected);
-  const code = signaled ? 9 : selected === "fatal-exit" ? 23 : 0;
+  const exitedCode = selected === "fatal-exit" ? 23 : 0;
+  const code = signaled ? 9 : exitedCode;
   check(
     exit.kind === (signaled ? "signaled" : "exited") && exit.code === code,
     `Runtime ${selected} outcome ${JSON.stringify(exit)}, output ${output}, errors ${errors}`,
@@ -126,6 +127,11 @@ function threadServiceUrl(
   return local
     ? new URL("../thread/service-worker.ts", import.meta.url).href
     : "/thread-service.js";
+}
+
+function threadGuestUrl(local: boolean, selected: BrowserRuntimeThreadCase): string {
+  if (selected === "growth") return "/thread-growth.js";
+  return local ? new URL("../thread/guest-bootstrap.ts", import.meta.url).href : "/thread-guest.js";
 }
 
 export async function runThreadsRuntime(
@@ -369,12 +375,7 @@ export async function runThreadsRuntime(
           : "/preview1-worker.js",
         threaded: {
           serviceWorkerUrl: threadServiceUrl(local, needsFence, descriptor),
-          guestWorkerUrl:
-            selected === "growth"
-              ? "/thread-growth.js"
-              : local
-                ? new URL("../thread/guest-bootstrap.ts", import.meta.url).href
-                : "/thread-guest.js",
+          guestWorkerUrl: threadGuestUrl(local, selected),
         },
         request: {
           module: context.module,

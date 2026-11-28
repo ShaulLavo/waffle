@@ -96,10 +96,14 @@ test("the supervised profile cannot bind memory created after its compiler start
 
 test("terminal checkpoints preserve every selected result and leave ordinary signals unchanged", () => {
   expect(terminalInterrupt(null)).toBe(0);
-  for (const kind of ["exited", "signaled", "start-failed"] as const) {
+  for (const [kind, code] of [
+    ["exited", 0],
+    ["signaled", 9],
+    ["start-failed", 8],
+  ] as const) {
     const word = outcomeWord();
     expect(terminalInterrupt(word)).toBe(0);
-    claimOutcome(word, { kind, code: kind === "exited" ? 0 : kind === "signaled" ? 9 : 8 });
+    claimOutcome(word, { kind, code });
     expect(terminalInterrupt(word)).toBe(1);
     expect(fatalInterrupt(word)).toBe(kind === "signaled" ? 9 : 0);
   }

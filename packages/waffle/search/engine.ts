@@ -306,7 +306,8 @@ class MatchSink {
     this.reader = new FileReader(cells, SEARCH_LIMITS.fileBytes);
   }
   get status(): number {
-    return this.failed ? 2 : this.matched ? 0 : 1;
+    if (this.failed) return 2;
+    return this.matched ? 0 : 1;
   }
   deliver(file: Candidate, result: FileResult): void {
     this.context.checkActive();

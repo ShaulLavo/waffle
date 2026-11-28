@@ -46,18 +46,6 @@
   ],
   "overrides": [
     {
-      "files": ["interrupt/rewriter-internal.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 72,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["browser/worker.ts"],
       "rules": {
         "complexity": [
@@ -192,15 +180,12 @@
         "fs/persistent.ts",
         "fs/service.ts",
         "fs/shared.ts",
-        "interrupt/rewriter-internal.ts",
         "proc/worker-client.ts",
         "scripts/test-wasi-libc.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/process-cell-clone.ts",
         "tests/fixtures/wasm-start-section.ts",
         "tests/fixtures/worker-pipe-transfer-guest.ts",
-        "tests/interrupt-browser.ts",
-        "tests/interrupt-rewriter.test.ts",
         "tests/process-core.test.ts",
         "tests/process-pipe-recycling.test.ts",
         "tests/process-recycling-browser.ts",
@@ -257,9 +242,6 @@
         "fs/watch-service.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
-        "group/member.ts",
-        "interrupt/wait.ts",
-        "memory/declarations.ts",
         "proc/abi.ts",
         "proc/access.ts",
         "proc/command-stdio.ts",
@@ -275,10 +257,8 @@
         "proc/wait-status.ts",
         "proc/worker-broker.ts",
         "proc/worker-pipes.ts",
-        "search/engine.ts",
         "tests/browser-matrix.test.ts",
         "tests/browser-worker.test.ts",
-        "tests/c-threads-safari-runner.ts",
         "tests/fixtures/default-allocation-capture.ts",
         "tests/fixtures/descendant-real-worker.ts",
         "tests/fixtures/gpu/async-host.ts",
@@ -291,9 +271,7 @@
         "tests/fixtures/gpu/ownership-service-worker.ts",
         "tests/fixtures/gpu/ring-worker.ts",
         "tests/fixtures/gpu/scene-native.ts",
-        "tests/fixtures/interrupt-symbols-worker.ts",
         "tests/fixtures/nested-wasi.ts",
-        "tests/fixtures/search-count-worker.ts",
         "tests/fixtures/shared-caller-exec.ts",
         "tests/gpu-admission-browser.ts",
         "tests/gpu-admission-controls.test.ts",
@@ -320,7 +298,6 @@
         "tests/gpu-service-failure-controls.test.ts",
         "tests/installer-symlinks-borrow.test.ts",
         "tests/installer-symlinks-readlink.test.ts",
-        "tests/interrupt-wait-profile.test.ts",
         "tests/link-program.test.ts",
         "tests/memory-budget.test.ts",
         "tests/network-address.test.ts",
@@ -341,14 +318,6 @@
         "tests/process-worker-ownership.test.ts",
         "tests/sender-admission.test.ts",
         "tests/start-failure-quiet-browser.ts",
-        "tests/threads-fdstat.test.ts",
-        "tests/threads-lifecycle-module.ts",
-        "tests/threads-runtime-browser.ts",
-        "tests/threads-runtime-modules.ts",
-        "tests/threads-runtime-safari-runner.ts",
-        "tests/threads-safari-runner.ts",
-        "thread/guest-imports.ts",
-        "thread/service.ts",
         "tooling/gpu-measure.ts",
         "tooling/gpu-stream.ts",
         "tooling/private-authority.ts",
