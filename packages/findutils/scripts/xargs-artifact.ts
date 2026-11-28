@@ -5,9 +5,14 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readProgramLocaleProof } from "../../../tools/program-locales/prepare.ts";
-import { verifyWasiGuest, wasiBuildConfiguration } from "../../../tools/program-build-tools.ts";
+import {
+  verifyWasiGuest,
+  wasiBuildConfiguration,
+  wasiLibcBuildInputs,
+} from "../../../tools/program-build-tools.ts";
 
 export const workspaceRoot = resolve(import.meta.dirname, "../../..");
+export const waffleLibcInputPaths = wasiLibcBuildInputs.map((path) => `packages/waffle/${path}`);
 const inputs = [
   "Cargo.toml",
   "Cargo.lock",
@@ -22,9 +27,7 @@ const inputs = [
   "packages/process-consumer",
   "tools/program-build-tools.ts",
   "tools/program-locales",
-  "packages/waffle/scripts/build-wasi-libc.sh",
-  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
-];
+].concat(waffleLibcInputPaths);
 
 export function sha256(bytes: Uint8Array | string) {
   return createHash("sha256").update(bytes).digest("hex");
