@@ -1,9 +1,21 @@
 import { permissionsFor } from "../core/filesystem.js";
 import { parseStoredIdentity, type StoredIdentity } from "./file-identity.js";
+import {
+  decodeBase64Url,
+  decodePathBytes,
+  encodePathBase64Url,
+  isCanonicalPath,
+  pathByteLength,
+  pathLogicalUnits,
+  projectLegacyPath,
+  wtf8ByteLength,
+} from "./path-bytes.js";
 import type { NamespaceEntry } from "./workspace-types.js";
 
-const MAGIC = new TextEncoder().encode("WAFLAR02");
-const FORMAT = "waffle-workspace-archive-v2";
+const MAGIC = new TextEncoder().encode("WAFLAR03");
+const LEGACY_MAGIC = new TextEncoder().encode("WAFLAR02");
+const FORMAT = "waffle-workspace-archive-v3";
+const LEGACY_FORMAT = "waffle-workspace-archive-v2";
 const HEADER = 1,
   ENTRY = 2,
   DATA = 3,
@@ -11,15 +23,19 @@ const HEADER = 1,
   END = 5;
 const DIGEST_BYTES = 32;
 export const WORKSPACE_ARCHIVE_LIMITS = Object.freeze({
-  headerBytes: 16 * 1024,
+  headerBytes: 48 * 1024,
+  legacyHeaderBytes: 16 * 1024,
+  pathBytes: 12 * 1024,
+  targetBytes: 16 * 1024,
   chunkBytes: 64 * 1024,
   transportBytes: 64 * 1024 + 37,
   emptyChunks: 128,
   pathUnits: 4096,
   depth: 128,
 });
+type ArchiveFormat = typeof FORMAT | typeof LEGACY_FORMAT;
 export interface ArchiveManifest {
-  readonly format: typeof FORMAT;
+  readonly format: ArchiveFormat;
   readonly sourceFormat: string | null;
   readonly sourceWorkspace: string | null;
 }
@@ -113,10 +129,11 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): voi
   if (Object.keys(value).length !== keys.length || keys.some((key) => !(key in value)))
     fail("INVALID", "Unexpected metadata fields");
 }
-function manifestFor(value: unknown): ArchiveManifest {
+function manifestFor(value: unknown, legacy = false): ArchiveManifest {
   const data = record(value);
   exactKeys(data, ["format", "sourceFormat", "sourceWorkspace"]);
-  if (data.format !== FORMAT) fail("INVALID", "Unsupported archive format");
+  const expectedFormat: ArchiveFormat = legacy ? LEGACY_FORMAT : FORMAT;
+  if (data.format !== expectedFormat) fail("INVALID", "Unsupported archive format");
   if (
     data.sourceFormat !== null &&
     (typeof data.sourceFormat !== "string" || !/^[a-z0-9-]{1,128}$/.test(data.sourceFormat))
@@ -129,55 +146,137 @@ function manifestFor(value: unknown): ArchiveManifest {
   )
     fail("INVALID", "Invalid source workspace");
   return Object.freeze({
-    format: FORMAT,
+    format: expectedFormat,
     sourceFormat: data.sourceFormat,
     sourceWorkspace: data.sourceWorkspace,
   });
 }
-function entryFor(value: unknown, manifest: ArchiveManifest): ArchiveEntry {
-  const data = record(value);
-  if (data.kind !== "file" && data.kind !== "directory" && data.kind !== "symlink")
+function validateEntryCommon(
+  data: Record<string, unknown>,
+  manifest: ArchiveManifest,
+): {
+  kind: "file" | "directory" | "symlink";
+  size: number;
+  mtime: number;
+  mode: number;
+  sourceIdentity: StoredIdentity | null;
+} {
+  const kind = data.kind;
+  if (kind !== "file" && kind !== "directory" && kind !== "symlink")
     fail("INVALID", "Unsupported entry kind");
   const keys = ["path", "kind", "size", "mtime", "mode", "sourceIdentity"];
-  exactKeys(data, data.kind === "symlink" ? keys.concat(["target"]) : keys);
-  if (typeof data.path !== "string" || /[\uD800-\uDFFF]/u.test(data.path))
-    fail("INVALID", "Invalid path string");
+  exactKeys(data, kind === "symlink" ? keys.concat(["target"]) : keys);
   const size = data.size;
-  if (!integer(size) || (data.kind === "directory" && size !== 0))
-    fail("INVALID", "Invalid entry size");
+  if (!integer(size) || (kind === "directory" && size !== 0)) fail("INVALID", "Invalid entry size");
   if (typeof data.mtime !== "number" || !Number.isFinite(data.mtime))
     fail("INVALID", "Invalid mtime");
-  const mask = permissionsFor(data.kind, 0).modeSupported;
+  const mask = permissionsFor(kind, 0).modeSupported;
   if (!integer(data.mode) || data.mode > mask || (data.mode & ~mask) !== 0)
     fail("INVALID", "Unsupported mode bits");
   const sourceIdentity = sourceIdentityFor(data.sourceIdentity, manifest.sourceWorkspace);
+  return { kind, size, mtime: data.mtime, mode: data.mode, sourceIdentity };
+}
+function decodeArchiveBase64Url(value: unknown, label: string): Uint8Array {
+  if (typeof value !== "string") fail("INVALID", `Invalid ${label}`);
+  const decoded = decodeBase64Url(value);
+  if (!decoded) fail("INVALID", `Invalid base64url ${label}`);
+  return decoded;
+}
+function entryForSource(value: unknown, manifest: ArchiveManifest): ArchiveEntry {
+  const data = record(value);
+  const common = validateEntryCommon(data, manifest);
+  if (typeof data.path !== "string" || data.path.includes("\0") || !isCanonicalPath(data.path))
+    fail("INVALID", "Invalid path string");
+  if (pathByteLength(data.path) > WORKSPACE_ARCHIVE_LIMITS.pathBytes)
+    fail("LIMIT", "Path too large");
   const fields = {
     path: data.path,
-    size,
-    mtime: data.mtime,
-    mode: data.mode,
-    sourceIdentity,
+    size: common.size,
+    mtime: common.mtime,
+    mode: common.mode,
+    sourceIdentity: common.sourceIdentity,
   };
-  if (data.kind !== "symlink") return Object.freeze({ ...fields, kind: data.kind });
+  if (common.kind !== "symlink")
+    return Object.freeze<ArchiveEntry>({ ...fields, kind: common.kind });
   const target = data.target;
   if (typeof target !== "string") fail("INVALID", "Invalid link target");
-  archiveTargetCharge(target, size, 3 * WORKSPACE_ARCHIVE_LIMITS.headerBytes);
+  archiveTargetCharge(target, common.size, 3 * WORKSPACE_ARCHIVE_LIMITS.targetBytes);
   return Object.freeze({ ...fields, kind: "symlink", target });
+}
+function entryForV3Wire(value: unknown, manifest: ArchiveManifest): ArchiveEntry {
+  const data = record(value);
+  const common = validateEntryCommon(data, manifest);
+  const rawPath = decodeArchiveBase64Url(data.path, "path");
+  if (rawPath.length > WORKSPACE_ARCHIVE_LIMITS.pathBytes) fail("LIMIT", "Path too large");
+  if (rawPath.includes(0)) fail("INVALID", "Invalid path string");
+  const path = decodePathBytes(rawPath);
+  const fields = {
+    path,
+    size: common.size,
+    mtime: common.mtime,
+    mode: common.mode,
+    sourceIdentity: common.sourceIdentity,
+  };
+  if (common.kind !== "symlink")
+    return Object.freeze<ArchiveEntry>({ ...fields, kind: common.kind });
+  const rawTarget = decodeArchiveBase64Url(data.target, "link target");
+  if (rawTarget.length > WORKSPACE_ARCHIVE_LIMITS.targetBytes)
+    fail("LIMIT", "Link target too large");
+  if (rawTarget.length === 0 || rawTarget.includes(0)) fail("INVALID", "Invalid link target");
+  const target = decodePathBytes(rawTarget);
+  archiveTargetCharge(target, common.size, 3 * WORKSPACE_ARCHIVE_LIMITS.targetBytes);
+  return Object.freeze({ ...fields, kind: "symlink", target });
+}
+function legacyTargetCharge(target: unknown, size: number, maximum: number): number {
+  if (typeof target !== "string" || !target || target.includes("\0"))
+    fail("INVALID", "Invalid link target");
+  const retained = add(0, 2 * target.length, maximum);
+  const bytes = wtf8ByteLength(target);
+  add(retained, bytes, maximum);
+  if (size !== bytes) fail("INVALID", "Link target size mismatch");
+  return retained + bytes;
+}
+function entryForV2Wire(value: unknown, manifest: ArchiveManifest): ArchiveEntry {
+  const data = record(value);
+  const common = validateEntryCommon(data, manifest);
+  if (typeof data.path !== "string" || /[\uD800-\uDFFF]/u.test(data.path))
+    fail("INVALID", "Invalid path string");
+  const fields = {
+    path: data.path,
+    size: common.size,
+    mtime: common.mtime,
+    mode: common.mode,
+    sourceIdentity: common.sourceIdentity,
+  };
+  if (common.kind !== "symlink")
+    return Object.freeze<ArchiveEntry>({ ...fields, kind: common.kind });
+  const rawTarget = data.target;
+  if (typeof rawTarget !== "string") fail("INVALID", "Invalid link target");
+  // Validate original v2 target charge and byte size BEFORE projecting lone surrogates.
+  legacyTargetCharge(rawTarget, common.size, 3 * WORKSPACE_ARCHIVE_LIMITS.legacyHeaderBytes);
+  return Object.freeze({ ...fields, kind: "symlink", target: projectLegacyPath(rawTarget) });
+}
+function encodeEntryWire(entry: ArchiveEntry): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    path: encodePathBase64Url(entry.path),
+    kind: entry.kind,
+    size: entry.size,
+    mtime: entry.mtime,
+    mode: entry.mode,
+    sourceIdentity: entry.sourceIdentity,
+  };
+  if (entry.kind === "symlink") base.target = encodePathBase64Url(entry.target);
+  return base;
 }
 
 /** Internal exporter admission. No encoded target allocation is needed to measure it. */
 export function archiveTargetCharge(target: unknown, size: number, maximum: number): number {
-  if (typeof target !== "string" || !target) fail("INVALID", "Invalid link target");
+  if (typeof target !== "string" || !target || target.includes("\0") || !isCanonicalPath(target))
+    fail("INVALID", "Invalid link target");
+  const bytes = pathByteLength(target);
+  if (bytes > WORKSPACE_ARCHIVE_LIMITS.targetBytes) fail("LIMIT", "Link target too large");
   const retained = add(0, 2 * target.length, maximum);
-  let bytes = 0;
-  for (let index = 0; index < target.length; index++) {
-    const unit = target.charCodeAt(index);
-    if (unit === 0) fail("INVALID", "Invalid link target");
-    const pair = isSurrogatePair(target, index);
-    const length = unit < 0x80 ? 1 : unit < 0x800 ? 2 : pair ? 4 : 3;
-    bytes = add(bytes, length, maximum - retained);
-    if (pair) index++;
-  }
+  add(retained, bytes, maximum);
   if (size !== bytes) fail("INVALID", "Link target size mismatch");
   return retained + bytes;
 }
@@ -201,17 +300,22 @@ function sourceIdentityFor(value: unknown, workspace: string | null): StoredIden
 }
 class NamespaceOrder {
   private readonly directories: { path: string; lastChild: string }[] = [];
+  constructor(private readonly legacy = false) {}
   accept(entry: ArchiveEntry): void {
     const path = entry.path;
-    if (path.length > WORKSPACE_ARCHIVE_LIMITS.pathUnits) fail("LIMIT", "Path too long");
+    const units = this.legacy ? path.length : pathLogicalUnits(path);
+    if (units > WORKSPACE_ARCHIVE_LIMITS.pathUnits) fail("LIMIT", "Path too long");
+    if (!this.legacy && pathByteLength(path) > WORKSPACE_ARCHIVE_LIMITS.pathBytes)
+      fail("LIMIT", "Path too large");
     if (this.directories.length === 0) {
       if (path !== "/" || entry.kind !== "directory")
         fail("INVALID", "Root directory must be first");
       this.directories.push({ path, lastChild: "" });
       return;
     }
-    if (!path.startsWith("/") || path === "/" || /[\0\\]/.test(path))
+    if (!path.startsWith("/") || path === "/" || path.includes("\0"))
       fail("INVALID", "Invalid absolute path");
+    if (this.legacy && path.includes("\\")) fail("INVALID", "Invalid absolute path");
     const parts = path.slice(1).split("/");
     if (parts.length > WORKSPACE_ARCHIVE_LIMITS.depth) fail("LIMIT", "Path too deep");
     if (parts.some((part) => !part || part === "." || part === ".."))
@@ -258,7 +362,7 @@ function jsonSize(value: unknown, maximum: number): number {
   }
   return size;
 }
-function json(value: ArchiveManifest | ArchiveEntry): Uint8Array {
+function json(value: ArchiveManifest | Record<string, unknown>): Uint8Array {
   jsonSize(value, WORKSPACE_ARCHIVE_LIMITS.headerBytes);
   return new TextEncoder().encode(JSON.stringify(value));
 }
@@ -309,12 +413,13 @@ function summaryBytes(summary: ArchiveSummary): Uint8Array {
 }
 class ArchiveState {
   readonly budget: ArchiveBudget;
-  readonly order = new NamespaceOrder();
+  readonly order: NamespaceOrder;
   entries = 0;
   fileBytes = 0;
   linkTargetBytes = 0;
-  constructor(options: ArchiveOptions) {
+  constructor(options: ArchiveOptions, legacy = false) {
     this.budget = budgetFor(options);
+    this.order = new NamespaceOrder(legacy);
   }
   accept(entry: ArchiveEntry): void {
     this.order.accept(entry);
@@ -344,9 +449,9 @@ async function* encodeEntry(
   state: ArchiveState,
   signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
-  const entry = entryFor(source.metadata, manifest);
+  const entry = entryForSource(source.metadata, manifest);
   state.accept(entry);
-  yield await frames.frame(ENTRY, json(entry));
+  yield await frames.frame(ENTRY, json(encodeEntryWire(entry)));
   if (source.metadata.kind === "file") {
     const bytes = source.bytes;
     if (!bytes) fail("INVALID", "Missing file payload iterator");
@@ -545,8 +650,12 @@ class StreamReader {
     await this.input.close(failure);
   }
 }
-function frameLimit(type: number): number {
-  if (type === HEADER || type === ENTRY) return WORKSPACE_ARCHIVE_LIMITS.headerBytes;
+function frameLimit(type: number, legacy: boolean): number {
+  if (type === HEADER || type === ENTRY) {
+    return legacy
+      ? WORKSPACE_ARCHIVE_LIMITS.legacyHeaderBytes
+      : WORKSPACE_ARCHIVE_LIMITS.headerBytes;
+  }
   if (type === DATA) return WORKSPACE_ARCHIVE_LIMITS.chunkBytes;
   if (type === END_ENTRY) return 0;
   if (type === END) return 24;
@@ -556,13 +665,14 @@ class FrameReader {
   private previous = new Uint8Array(DIGEST_BYTES);
   constructor(
     private readonly reader: StreamReader,
+    private readonly legacy: boolean,
     private readonly signal?: AbortSignal,
   ) {}
   async next(): Promise<{ type: number; payload: Uint8Array }> {
     const header = await this.reader.read(5),
       type = header[0]!,
       length = new DataView(header.buffer, header.byteOffset, 5).getUint32(1);
-    if (length > frameLimit(type)) fail("LIMIT", "Frame too large");
+    if (length > frameLimit(type, this.legacy)) fail("LIMIT", "Frame too large");
     const payload = await this.reader.read(length),
       expected = await this.reader.read(DIGEST_BYTES);
     const actual = await digest(this.previous, header, payload);
@@ -602,24 +712,27 @@ function validateSummary(payload: Uint8Array, summary: ArchiveSummary): void {
   )
     fail("INTEGRITY", "Archive totals mismatch");
 }
+function isMagic(bytes: Uint8Array, expected: Uint8Array): boolean {
+  return bytes.length === expected.length && bytes.every((byte, index) => byte === expected[index]);
+}
 export async function* parseWorkspaceArchive(
   source: AsyncIterable<Uint8Array>,
   options: ArchiveOptions = {},
 ): AsyncGenerator<ArchiveEvent> {
-  const state = new ArchiveState(options);
   checkSignal(options.signal);
-  const reader = new StreamReader(source, options.signal),
-    frames = new FrameReader(reader, options.signal);
+  const reader = new StreamReader(source, options.signal);
   let failure: Failure | undefined;
   try {
     const magic = await reader.read(MAGIC.length);
-    if (!magic.every((byte, index) => byte === MAGIC[index]))
-      fail("INVALID", "Unsupported archive magic");
+    const legacy = isMagic(magic, LEGACY_MAGIC);
+    if (!legacy && !isMagic(magic, MAGIC)) fail("INVALID", "Unsupported archive magic");
+    const state = new ArchiveState(options, legacy);
+    const frames = new FrameReader(reader, legacy, options.signal);
     const first = await frames.next();
     if (first.type !== HEADER) fail("INVALID", "Missing archive manifest");
-    const manifest = manifestFor(parseJson(first.payload));
+    const manifest = manifestFor(parseJson(first.payload), legacy);
     yield { kind: "manifest", manifest };
-    yield* parseEntries(reader, frames, manifest, state, options.signal);
+    yield* parseEntries(reader, frames, manifest, state, legacy, options.signal);
   } catch (error) {
     failure = { error };
     throw error;
@@ -632,6 +745,7 @@ async function* parseEntries(
   frames: FrameReader,
   manifest: ArchiveManifest,
   state: ArchiveState,
+  legacy: boolean,
   signal?: AbortSignal,
 ): AsyncGenerator<ArchiveEvent> {
   for (;;) {
@@ -646,7 +760,8 @@ async function* parseEntries(
       return;
     }
     if (frame.type !== ENTRY) fail("INVALID", "Expected entry");
-    const entry = entryFor(parseJson(frame.payload), manifest);
+    const parsed = parseJson(frame.payload);
+    const entry = legacy ? entryForV2Wire(parsed, manifest) : entryForV3Wire(parsed, manifest);
     state.accept(entry);
     yield* parseEntry(entry, frames, signal);
   }

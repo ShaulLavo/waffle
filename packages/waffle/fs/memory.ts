@@ -1,7 +1,7 @@
 import { validateMachineId } from "../core/devices.js";
 import { DirectoryPages, checkDirectoryPage } from "./directory-pages.js";
 import { LockTable } from "./locks.js";
-import { isCanonicalPath, pathByteLength } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
 import { utf8ByteLength } from "./utf8-size.js";
 import type { FileIdentity } from "./file-identity.js";
 import type { NodeMetadata } from "./workspace-types.js";
@@ -152,7 +152,7 @@ function treePathError(path: string, limit: number | undefined, bytes?: number):
   if (path.includes("\0") || !isCanonicalPath(path)) return 28;
   if (bytes !== undefined && /\p{Surrogate}/u.test(path)) return 28;
   if (bytes !== undefined && utf8ByteLength(path) > bytes) return 37;
-  return limit !== undefined && path.length > limit ? 37 : 0;
+  return limit !== undefined && pathLogicalUnits(path) > limit ? 37 : 0;
 }
 function expandTreeLink(
   child: Node,

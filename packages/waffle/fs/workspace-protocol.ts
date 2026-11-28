@@ -1,4 +1,4 @@
-import { pathByteLength } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
 import { BigIntConstructor } from "../proc/intrinsics.js";
 import { FilesystemError } from "../core/filesystem.js";
 import type { PublicationConfiguration, PublicationConnection } from "./publication-internal.js";
@@ -119,7 +119,8 @@ export function nodeMetadata(value: Record<string, unknown>): NodeMetadata {
     value.kind !== "symlink" ||
     typeof value.target !== "string" ||
     !value.target ||
-    value.target.includes("\0")
+    value.target.includes("\0") ||
+    !isCanonicalPath(value.target)
   )
     throw new FilesystemError(29);
   if (value.size !== pathByteLength(value.target)) throw new FilesystemError(29);
@@ -131,11 +132,14 @@ function entry(value: unknown): NamespaceRecord {
   const id = identity(data.id),
     version = identity(data.version);
   if (version < id) throw new FilesystemError(29);
+  const path = text(data.path),
+    name = text(data.name);
+  if (!isCanonicalPath(path) || !isCanonicalPath(name)) throw new FilesystemError(29);
   return {
     id: id as FileId,
     version: version as FileVersion,
-    path: text(data.path),
-    name: text(data.name),
+    path,
+    name,
     parent: data.parent === null ? null : (identity(data.parent) as FileId),
     selected: data.selected,
     ...nodeMetadata(data),
@@ -208,7 +212,8 @@ export function readTarget(value: unknown): import("./workspace-types.js").FileT
     typeof value === "string" &&
     value.startsWith("/") &&
     !value.includes("\0") &&
-    value.length <= WORKSPACE_LIMITS.pathUnits
+    isCanonicalPath(value) &&
+    pathLogicalUnits(value) <= WORKSPACE_LIMITS.pathUnits
   )
     return value;
   try {

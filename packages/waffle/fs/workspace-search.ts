@@ -1,3 +1,4 @@
+import { isCanonicalPath, pathLogicalUnits } from "./path-bytes.js";
 import type { PersistedIndex } from "./storage.js";
 import type { VfsDescriptor } from "./vfs.js";
 import {
@@ -145,7 +146,12 @@ function within(path: string, prefix: string): boolean {
   return prefix === "/" || path === prefix || path.startsWith(`${prefix}/`);
 }
 function canonical(path: string): boolean {
-  if (!path.startsWith("/") || path.includes("\0") || path.length > WORKSPACE_LIMITS.pathUnits)
+  if (
+    !path.startsWith("/") ||
+    path.includes("\0") ||
+    !isCanonicalPath(path) ||
+    pathLogicalUnits(path) > WORKSPACE_LIMITS.pathUnits
+  )
     return false;
   if (path === "/") return true;
   return path

@@ -1,6 +1,7 @@
 import { restoreTree } from "./persisted-tree.js";
 import { ColdReadCache } from "./cold-read-cache.js";
-import { utf8ByteLength } from "./utf8-size.js";
+import { pathByteLength } from "./path-bytes.js";
+import { LEGACY_NAMESPACE_METADATA_POLICY } from "./namespace-budget.js";
 import type { ReadBacking } from "./workspace-read.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import { DirtyCapacityError, type DirtyLimits } from "./dirty-admission.js";
@@ -109,7 +110,11 @@ export class PersistentBackend extends MemoryBackend {
     this.initialWorkspaceId = reservation.workspace;
     this.initialEra = reservation.era;
     this.loadedIndex = index !== undefined;
-    this.pressure = new CheckpointPressure(checkpointLimits);
+    const policy = storage.metadataPolicy ?? LEGACY_NAMESPACE_METADATA_POLICY;
+    this.pressure = new CheckpointPressure({
+      maxMetadataBytes: policy.checkpointMetadataBytes,
+      ...checkpointLimits,
+    });
     const visit = (node: Node) => {
       this.links.set(node.ino, (this.links.get(node.ino) ?? 0) + 1);
       if (this.nodes.has(node.ino)) return;
@@ -773,7 +778,7 @@ export class PersistentBackend extends MemoryBackend {
     return entryBytes;
   }
   private nodeMetadataBytes(node: Node): number {
-    if (node.kind === "symlink") return 256 + node.target.length * 2 + utf8ByteLength(node.target);
+    if (node.kind === "symlink") return 256 + node.target.length * 2 + pathByteLength(node.target);
     if (node.kind === "dir") return 256 + this.cachedDirEntryBytes(node);
     return 256;
   }
@@ -961,7 +966,7 @@ export class PersistentBackend extends MemoryBackend {
       return {
         ...metadata,
         kind: "symlink",
-        size: utf8ByteLength(node.target),
+        size: pathByteLength(node.target),
         target: node.target,
       };
     return {

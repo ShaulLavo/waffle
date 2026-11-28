@@ -77,7 +77,8 @@ export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
     (typeof format === "string" && format.startsWith("waffle-indexeddb-"))
   )
     return true;
-  if (database.version !== 1 || database.objectStoreNames.length !== 3) return false;
+  if ((database.version !== 1 && database.version !== 2) || database.objectStoreNames.length !== 3)
+    return false;
   if (!["journal", "data"].every((name) => database.objectStoreNames.contains(name))) return false;
   return (
     typeof epoch === "number" &&

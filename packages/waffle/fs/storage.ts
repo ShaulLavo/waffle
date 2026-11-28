@@ -10,6 +10,19 @@ import {
   type IdentityReservation,
 } from "./file-identity.js";
 import { MAX_FILE_TIME, permissionsFor, type FileTime } from "../core/filesystem.js";
+import type { NamespaceMetadataPolicy } from "./namespace-budget.js";
+import {
+  decodePathBase64Url,
+  encodePathBase64Url,
+  hasLoneSurrogate,
+  isCanonicalPath,
+  pathByteLength,
+  projectLegacyPath,
+  wtf8ByteLength,
+} from "./path-bytes.js";
+
+/** Explicit checksummed encoding discriminator for raw-byte persisted snapshots and journals. */
+export const PERSISTED_RAW_ENCODING = "raw-bytes-v1";
 /** A file time as the decimal count of nanoseconds since 1970. JSON numbers cannot carry
  * nanoseconds exactly. */
 export type StoredTime = string;
@@ -202,6 +215,7 @@ export function snapshotBatch(batch: PersistenceBatch): PersistenceBatch {
 }
 
 export interface StorageBackend {
+  readonly metadataPolicy?: NamespaceMetadataPolicy;
   reserveIdentity(workspace?: string): Promise<IdentityReservation>;
   load(): Promise<PersistedIndex | undefined>;
   read(key: string): Promise<Uint8Array>;
@@ -250,9 +264,10 @@ function validateSymlink(node: PersistedNode): void {
     typeof node.target !== "string" ||
     !node.target ||
     node.target.includes("\0") ||
+    !isCanonicalPath(node.target) ||
     node.children !== undefined ||
     node.data !== undefined ||
-    node.size !== new TextEncoder().encode(node.target).length
+    node.size !== pathByteLength(node.target)
   )
     invalid();
 }
@@ -305,6 +320,7 @@ export function validatePersistedNode(value: unknown): asserts value is Persiste
         name === "." ||
         name === ".." ||
         /[/\0]/.test(name) ||
+        !isCanonicalPath(name) ||
         !validInteger(ino) ||
         names.has(name)
       )
@@ -388,22 +404,116 @@ export async function decodeRecord(value: unknown): Promise<unknown> {
   }
 }
 
-type PublicationWire = Omit<CheckpointPublication, "changes"> & {
-  changes: number[][];
-};
-type PersistedIndexWire = Omit<PersistedIndex, "publication"> & {
-  publication?: PublicationWire;
-};
+export type WirePath = string | { readonly b64: string };
 
-function encodeSnapshotWire(index: PersistedIndex): PersistedIndexWire {
-  const { publication, ...snapshot } = index;
-  if (!publication) return snapshot;
+export function encodeWirePath(value: string): WirePath {
+  if (!isCanonicalPath(value)) invalid();
+  if (!hasLoneSurrogate(value)) return value;
+  return { b64: encodePathBase64Url(value) };
+}
+
+export function decodeWirePath(value: unknown): string {
+  if (typeof value === "string") {
+    if (hasLoneSurrogate(value)) invalid();
+    return value;
+  }
+  if (!isPlainObject(value)) invalid();
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || typeof value.b64 !== "string") invalid();
+  const decoded = decodePathBase64Url(value.b64);
+  if (decoded === undefined || !hasLoneSurrogate(decoded)) invalid();
+  return decoded;
+}
+
+export function encodePersistedNodeWire(node: PersistedNode): Record<string, unknown> {
+  if (node.kind === "dir") {
+    return {
+      ...node,
+      children: (node.children ?? []).map(([name, ino]) => [encodeWirePath(name), ino]),
+    };
+  }
+  if (node.kind === "symlink") {
+    return { ...node, target: encodeWirePath(node.target) };
+  }
+  return { ...node };
+}
+
+function decodeDirChildrenWire(value: unknown, legacy: boolean): [string, number][] {
+  if (!Array.isArray(value)) invalid();
+  return value.map((entry: unknown) => {
+    if (!Array.isArray(entry) || entry.length !== 2) invalid();
+    const rawName = entry[0];
+    const ino = entry[1];
+    if (!validInteger(ino)) invalid();
+    if (legacy) {
+      if (typeof rawName !== "string") invalid();
+      return [projectLegacyPath(rawName), ino];
+    }
+    return [decodeWirePath(rawName), ino];
+  });
+}
+
+export function decodePersistedNodeWire(value: unknown, legacy: boolean): PersistedNode {
+  if (!isPlainObject(value)) invalid();
+  if (value.kind === "dir") {
+    return {
+      ...value,
+      kind: "dir",
+      children: decodeDirChildrenWire(value.children, legacy),
+    } as unknown as PersistedNode;
+  }
+  if (value.kind === "symlink") {
+    if (legacy) {
+      if (typeof value.target !== "string" || !value.target || value.target.includes("\0")) {
+        invalid();
+      }
+      if (value.size !== wtf8ByteLength(value.target)) invalid();
+      return {
+        ...value,
+        kind: "symlink",
+        target: projectLegacyPath(value.target),
+      } as unknown as PersistedNode;
+    }
+    return {
+      ...value,
+      kind: "symlink",
+      target: decodeWirePath(value.target),
+    } as unknown as PersistedNode;
+  }
+  return value as unknown as PersistedNode;
+}
+
+function encodeReceiptWire(receipt: PublicationReceipt): unknown {
+  if (receipt.result.kind !== "socket-path-binding" || !hasLoneSurrogate(receipt.result.name)) {
+    return receipt;
+  }
   return {
-    ...snapshot,
-    publication: {
-      ...publication,
-      changes: publication.changes.map((change) => Array.from(change)),
+    ...receipt,
+    result: {
+      kind: "socket-path-binding",
+      binding: receipt.result.binding,
+      name: encodeWirePath(receipt.result.name),
     },
+  };
+}
+
+function decodeReceiptWire(value: unknown): unknown {
+  if (!isPlainObject(value) || !isPlainObject(value.result)) return value;
+  if (value.result.kind !== "socket-path-binding" || !("name" in value.result)) return value;
+  return {
+    ...value,
+    result: {
+      ...value.result,
+      name: decodeWirePath(value.result.name),
+    },
+  };
+}
+
+export function encodePublicationWire(publication: CheckpointPublication) {
+  return {
+    ...publication,
+    receipts: publication.receipts.map(encodeReceiptWire),
+    changes: publication.changes.map((change) => Array.from(change)),
   };
 }
 
@@ -417,23 +527,98 @@ function decodeChangeBytes(value: unknown, maxLength: number): Uint8Array {
   return Uint8Array.from(value);
 }
 
-function decodeSnapshotWire(value: unknown): unknown {
-  if (!value || typeof value !== "object" || !("publication" in value)) return value;
-  const publication = value.publication;
-  if (publication === undefined) return value;
-  if (!publication || typeof publication !== "object" || !("changes" in publication)) invalid();
-  if (!Array.isArray(publication.changes)) invalid();
-  const checkedPublication = snapshotPublicationCheckpoint({ ...publication, changes: [] });
-  if (publication.changes.length > checkedPublication.limits.logRecords) invalid();
-  return {
+export function decodePublicationWire(value: unknown): CheckpointPublication {
+  if (!isPlainObject(value) || !("changes" in value) || !Array.isArray(value.changes)) invalid();
+  const receipts = Array.isArray(value.receipts)
+    ? value.receipts.map(decodeReceiptWire)
+    : value.receipts;
+  const checkedPublication = snapshotPublicationCheckpoint({
     ...value,
-    publication: {
-      ...publication,
-      changes: publication.changes.map((change) =>
-        decodeChangeBytes(change, checkedPublication.limits.effectBytes),
-      ),
-    },
+    receipts,
+    changes: [],
+  });
+  if (value.changes.length > checkedPublication.limits.logRecords) invalid();
+  return snapshotPublicationCheckpoint({
+    ...checkedPublication,
+    changes: value.changes.map((change) =>
+      decodeChangeBytes(change, checkedPublication.limits.effectBytes),
+    ),
+  });
+}
+
+function validateLegacyChangeEntry(value: unknown, maxBytes: number): void {
+  if (!Array.isArray(value) || value.length > maxBytes) invalid();
+  for (let index = 0; index < value.length; index++) {
+    const byte: unknown = value[index];
+    if (typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255) invalid();
+  }
+}
+
+function validateLegacyPublicationShell(value: unknown): void {
+  if (value === undefined) return;
+  if (
+    !isPlainObject(value) ||
+    value.kind !== "settled-publication-v1" ||
+    !isPlainObject(value.limits) ||
+    !validInteger(value.limits.logRecords) ||
+    !validInteger(value.limits.effectBytes) ||
+    !Array.isArray(value.receipts) ||
+    !Array.isArray(value.changes) ||
+    value.changes.length > value.limits.logRecords ||
+    !Array.isArray(value.contentVersions)
+  ) {
+    invalid();
+  }
+  for (const change of value.changes) {
+    validateLegacyChangeEntry(change, value.limits.effectBytes);
+  }
+}
+
+export function encodeSnapshotWire(index: PersistedIndex): Record<string, unknown> {
+  const { publication, nodes, ...snapshot } = index;
+  const wireNodes = nodes.map(encodePersistedNodeWire);
+  if (!publication) return { ...snapshot, encoding: PERSISTED_RAW_ENCODING, nodes: wireNodes };
+  return {
+    ...snapshot,
+    encoding: PERSISTED_RAW_ENCODING,
+    nodes: wireNodes,
+    publication: encodePublicationWire(publication),
   };
+}
+
+export interface DecodedSnapshot {
+  readonly index: PersistedIndex;
+  readonly legacy: boolean;
+}
+
+export function decodePersistedIndexRecord(record: unknown): DecodedSnapshot {
+  if (!isPlainObject(record) || !Array.isArray(record.nodes)) invalid();
+  const encoding = record.encoding;
+  if (encoding !== undefined && encoding !== PERSISTED_RAW_ENCODING) invalid();
+  const legacy = encoding === undefined;
+  const nodes = record.nodes.map((node) => decodePersistedNodeWire(node, legacy));
+  if (legacy) {
+    validateLegacyPublicationShell(record.publication);
+    const index: PersistedIndex = {
+      version: record.version as 1,
+      generation: record.generation as number,
+      root: record.root as number,
+      nodes,
+    };
+    validatePersistedIndex(index);
+    return { index, legacy: true };
+  }
+  const publication =
+    record.publication === undefined ? undefined : decodePublicationWire(record.publication);
+  const index: PersistedIndex = {
+    version: record.version as 1,
+    generation: record.generation as number,
+    root: record.root as number,
+    nodes,
+    ...(publication !== undefined ? { publication } : {}),
+  };
+  validatePersistedIndex(index);
+  return { index, legacy: false };
 }
 
 export async function encodeSnapshot(index: PersistedIndex): Promise<ChecksummedRecord> {
@@ -441,15 +626,38 @@ export async function encodeSnapshot(index: PersistedIndex): Promise<Checksummed
   return encodeRecord(encodeSnapshotWire(index));
 }
 
-export async function decodeSnapshot(value: unknown): Promise<PersistedIndex | undefined> {
+export async function decodeSnapshotWithFormat(
+  value: unknown,
+): Promise<DecodedSnapshot | undefined> {
   const record = await decodeRecord(value);
   try {
-    const index = decodeSnapshotWire(record);
-    validatePersistedIndex(index);
-    return index;
+    return decodePersistedIndexRecord(record);
   } catch {
     return undefined;
   }
+}
+
+export async function decodeSnapshot(value: unknown): Promise<PersistedIndex | undefined> {
+  const decoded = await decodeSnapshotWithFormat(value);
+  return decoded?.index;
+}
+
+/** Measure serialized wire metadata bytes of a PersistedIndex without 6x lone-surrogate JSON bloat. */
+export function measurePersistedIndexWireBytes(index: PersistedIndex): number {
+  return JSON.stringify(encodeSnapshotWire(index)).length * 2;
+}
+
+/** Measure serialized wire metadata bytes of a PersistenceBatch without 6x lone-surrogate JSON bloat. */
+export function measurePersistedBatchWireBytes(batch: PersistenceBatch): number {
+  return (
+    JSON.stringify({
+      upserts: batch.upserts.map(encodePersistedNodeWire),
+      removes: batch.removes,
+      retainedData: batch.retainedData,
+      publication: batch.publication && encodePublicationWire(batch.publication),
+      keys: Array.from(batch.data.keys()),
+    }).length * 2
+  );
 }
 
 export interface ReaderMetadataBudget {

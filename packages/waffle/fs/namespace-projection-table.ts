@@ -1,6 +1,13 @@
 import type { FileId } from "./file-identity.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import { allocateNamespaceProjectionBacking } from "./namespace-projection-memory-budget.js";
+import {
+  decodePathBytes,
+  isCanonicalPath,
+  pathByteLength,
+  pathLogicalUnits,
+  writePathBytes,
+} from "./path-bytes.js";
 import type { PublicationEffect, PublicationFile } from "./publication.js";
 import type { NamespaceRecord } from "./workspace-protocol.js";
 import { WORKSPACE_LIMITS, type WorkspaceChange } from "./workspace-types.js";
@@ -72,55 +79,9 @@ function reserve(used: Counts, growth: Counts, capacity: Capacity): Counts {
   return result;
 }
 
-function codePoint(text: string, at: number): number {
-  const high = text.charCodeAt(at),
-    low = text.charCodeAt(at + 1);
-  if (high < 0xd800 || high > 0xdbff || low < 0xdc00 || low > 0xdfff || Number.isNaN(low))
-    return high;
-  return 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00;
-}
-
 function nameSize(text: string): number {
-  let bytes = 0;
-  for (let at = 0; at < text.length; at++) {
-    const point = codePoint(text, at);
-    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-    if (point >= 0x10000) at++;
-  }
-  return bytes;
-}
-
-function writePoint(bytes: Uint8Array, at: number, point: number): number {
-  if (point < 0x80) {
-    bytes[at] = point;
-    return at + 1;
-  }
-  const count = point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-  bytes[at] = (count === 2 ? 0xc0 : count === 3 ? 0xe0 : 0xf0) | (point >> ((count - 1) * 6));
-  for (let unit = 1; unit < count; unit++)
-    bytes[at + unit] = 0x80 | ((point >> ((count - 1 - unit) * 6)) & 63);
-  return at + count;
-}
-
-function encodeName(text: string, bytes: Uint8Array, at: number): void {
-  for (let unit = 0; unit < text.length; unit++) {
-    const point = codePoint(text, unit);
-    at = writePoint(bytes, at, point);
-    if (point >= 0x10000) unit++;
-  }
-}
-
-function decodeName(bytes: Uint8Array, offset: number, length: number): string {
-  let text = "";
-  const end = offset + length;
-  while (offset < end) {
-    const first = bytes[offset++]!;
-    const count = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    let point = first & (count === 1 ? 127 : count === 2 ? 31 : count === 3 ? 15 : 7);
-    for (let unit = 1; unit < count; unit++) point = (point << 6) | (bytes[offset++]! & 63);
-    text += String.fromCodePoint(point);
-  }
-  return text;
+  if (!isCanonicalPath(text)) throw new RangeError("invalid canonical path name");
+  return pathByteLength(text);
 }
 
 function hash(id: FileId): number {
@@ -297,7 +258,8 @@ export class NamespaceProjectionTable {
   }
 
   private name(ref: number): string {
-    return decodeName(this.names, this.offset(ref), this.length(ref));
+    const offset = this.offset(ref);
+    return decodePathBytes(this.names.subarray(offset, offset + this.length(ref)));
   }
 
   private offset(ref: number): number {
@@ -374,7 +336,7 @@ export class NamespaceProjectionTable {
     const size = nameSize(name);
     if (this.tail + size > this.capacity.nameBytes) this.compact();
     const offset = this.tail;
-    encodeName(name, this.names, offset);
+    writePathBytes(name, this.names.subarray(offset, offset + size));
     this.tail += size;
     this.nameBytes += size;
     this.edgeCount++;
@@ -524,7 +486,7 @@ export class NamespaceProjectionTable {
       if (++depth > WORKSPACE_LIMITS.depth) throw new NamespaceProjectionPressure("changes");
       if (at === NONE || this.offsets[at]! >= UNLINKED) return null;
       path = `/${this.name(at)}${path}`;
-      if (path.length > WORKSPACE_LIMITS.pathUnits)
+      if (pathLogicalUnits(path) > WORKSPACE_LIMITS.pathUnits)
         throw new NamespaceProjectionPressure("changes");
       at = this.parents[at]!;
     }
@@ -535,7 +497,8 @@ export class NamespaceProjectionTable {
     const directory = this.directoryPath(this.find(parent));
     if (directory === null) return null;
     const path = directory === "/" ? `/${name}` : `${directory}/${name}`;
-    if (path.length > WORKSPACE_LIMITS.pathUnits) throw new NamespaceProjectionPressure("changes");
+    if (pathLogicalUnits(path) > WORKSPACE_LIMITS.pathUnits)
+      throw new NamespaceProjectionPressure("changes");
     budget.take(path.length * 2 + 32);
     return path;
   }
@@ -561,7 +524,8 @@ export class NamespaceProjectionTable {
     const directory = this.directoryPath(parent);
     if (directory === null) return;
     const path = directory === "/" ? `/${this.name(ref)}` : `${directory}/${this.name(ref)}`;
-    if (path.length > WORKSPACE_LIMITS.pathUnits) throw new NamespaceProjectionPressure("changes");
+    if (pathLogicalUnits(path) > WORKSPACE_LIMITS.pathUnits)
+      throw new NamespaceProjectionPressure("changes");
     budget.take(path.length * 2 + 32);
     paths.push(path);
   }

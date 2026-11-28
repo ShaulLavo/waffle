@@ -1,4 +1,4 @@
-import { utf8ByteLength } from "./utf8-size.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { nodeMetadata, walkTree, type DirNode, type Node } from "./memory.js";
 import type { NamespacePage, NamespaceRecord } from "./workspace-protocol.js";
@@ -78,7 +78,7 @@ export class NamespaceCursor {
     this.state = { kind: "terminal", page: { kind: signal?.aborted ? "cancelled" : "stopped" } };
     if (signal?.aborted || !cut) return;
     const prefix = options.prefix ?? "/";
-    if (prefix.length > this.bounds.pathUnits) {
+    if (pathLogicalUnits(prefix) > this.bounds.pathUnits) {
       this.state = { kind: "terminal", page: { kind: "pressure", resource: "path" } };
       return;
     }
@@ -105,7 +105,7 @@ export class NamespaceCursor {
     return {
       frames: scan.frames.length,
       pending: Number(scan.pending !== undefined),
-      pathUnits: scan.path.length + (scan.prefix?.length ?? 0),
+      pathUnits: pathLogicalUnits(scan.path) + (scan.prefix ? pathLogicalUnits(scan.prefix) : 0),
     };
   }
   close(): void {
@@ -156,7 +156,8 @@ export class NamespaceCursor {
   private initialize(scan: Scan): void {
     const prefix = scan.prefix;
     if (prefix === null) return;
-    if (!prefix.startsWith("/") || prefix.includes("\0")) throw new FilesystemError(28);
+    if (!prefix.startsWith("/") || prefix.includes("\0") || !isCanonicalPath(prefix))
+      throw new FilesystemError(28);
     scan.prefix = this.resolvePrefix(scan, prefix);
     scan.initialized = true;
   }
@@ -196,7 +197,7 @@ export class NamespaceCursor {
         192 +
         2 * (path.length + position.name.length) +
         (position.node.kind === "symlink"
-          ? 2 * position.node.target.length + utf8ByteLength(position.node.target)
+          ? 2 * position.node.target.length + pathByteLength(position.node.target)
           : 0);
       if (charge > this.bounds.pageBytes) throw new CursorPressure("page");
       if (bytes + charge > this.bounds.pageBytes) {
@@ -239,9 +240,9 @@ export class NamespaceCursor {
     scan.path = scan.path.slice(0, frame.parentPathUnits);
   }
   private path(scan: Scan, name: string): string {
-    const length = name ? scan.path.length + 1 + name.length : 1;
-    if (length > this.bounds.pathUnits) throw new CursorPressure("path");
-    return name ? `${scan.path}/${name}` : "/";
+    const full = name ? `${scan.path}/${name}` : "/";
+    if (pathLogicalUnits(full) > this.bounds.pathUnits) throw new CursorPressure("path");
+    return full;
   }
   private descend(scan: Scan, node: DirNode, metadata: Metadata, path: string): void {
     requireAccess(metadata.mode, 5);

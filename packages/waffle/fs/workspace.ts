@@ -1,5 +1,6 @@
 import type { FilesystemClient } from "./client.js";
 import type { MemoryBudget } from "./memory-budget.js";
+import { isCanonicalPath } from "./path-bytes.js";
 import { FilesystemError, isRevoked } from "./protocol.js";
 import {
   namespacePage,
@@ -63,6 +64,7 @@ function options(value: SnapshotOptions = {}): Required<SnapshotOptions> {
     typeof prefix !== "string" ||
     !prefix.startsWith("/") ||
     prefix.includes("\0") ||
+    !isCanonicalPath(prefix) ||
     typeof includeDirs !== "boolean"
   )
     throw new FilesystemError(28, "invalid snapshot options");

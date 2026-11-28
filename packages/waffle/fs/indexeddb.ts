@@ -34,19 +34,42 @@ import {
   type ChunkManifest,
   type IndexedDBRange,
 } from "./indexeddb-chunks.js";
-import { snapshotPublicationCheckpoint } from "./publication.js";
-import { INDEXEDDB_FORMAT } from "./vfs-format.js";
-import { maintenanceLock, type StorageLockManager } from "./storage-maintenance.js";
+import {
+  INDEXEDDB_FORMAT,
+  LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+  LEGACY_INDEXEDDB_V1_FORMAT,
+  LEGACY_STAGED_FORMAT,
+} from "./vfs-format.js";
+import {
+  exclusiveMaintenanceLock,
+  holdLock,
+  maintenanceLock,
+  type StorageLockManager,
+} from "./storage-maintenance.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+  stagingWithinBudget,
+} from "./namespace-budget.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
 export type { StorageLockManager } from "./storage-maintenance.js";
 import { VfsError } from "./vfs.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 import {
+  PERSISTED_RAW_ENCODING,
   PayloadRetentions,
   PayloadCorruption,
   type PayloadRetention,
   type ReaderMetadataBudget,
+  decodePersistedIndexRecord,
+  decodePersistedNodeWire,
+  decodePublicationWire,
   decodeRecord,
+  encodePersistedNodeWire,
+  encodePublicationWire,
+  encodeSnapshotWire,
+  measurePersistedBatchWireBytes,
+  measurePersistedIndexWireBytes,
   snapshotBatch,
   encodeRecord,
   validatePersistedIndex,
@@ -59,6 +82,8 @@ import {
   type PersistedNode,
   type StorageBackend,
 } from "./storage.js";
+
+const INDEXEDDB_SCHEMA_VERSION = 2;
 
 export const OWNERSHIP_LOST_MESSAGE =
   "This workspace was opened in another tab. Reload to continue here.";
@@ -121,13 +146,31 @@ export interface IndexedDBStorageOptions {
    */
   createIfMissing?: boolean;
 }
-/** Retains physical native completion independently of caller-visible startup rejection. */
+function openFailureError(
+  error: DOMException | null,
+  fallback: string,
+  schemaError?: Error,
+): Error {
+  if (schemaError) return schemaError;
+  if (error?.name === "VersionError") {
+    return new VfsError(
+      "INVALID_VFS_FORMAT",
+      "indexeddb",
+      "Incompatible IndexedDB database version",
+    );
+  }
+  return error ?? new Error(fallback);
+}
+
+/** Existing-only unversioned opening. Never fires versionchange on live v1 or v2 connections. */
 class NativeDatabaseOpening {
-  private readonly outcome = Promise.withResolvers<IDBDatabase>();
+  private readonly outcome = Promise.withResolvers<IDBDatabase | undefined>();
   readonly ready = this.outcome.promise;
   private readonly completion = Promise.withResolvers<void>();
   private database: IDBDatabase | undefined;
   private closing: Promise<void> | undefined;
+  private settled = false;
+  private retired = false;
   private blocked = false;
   private missing = false;
   private readonly abort = () => this.outcome.reject(this.signal?.reason);
@@ -137,25 +180,21 @@ class NativeDatabaseOpening {
     name: string,
     private readonly signal: AbortSignal | undefined,
     private readonly versionChangeAbort: AbortController | undefined,
-    options: IndexedDBStorageOptions,
+    options: Pick<IndexedDBStorageOptions, "retainOpeningDebt" | "onStartupStage">,
   ) {
     void this.completion.promise.catch(() => {});
     options.retainOpeningDebt?.(this.completion.promise);
     reportRuntimeStartup(options.onStartupStage, "indexeddb-open-requested");
     if (signal?.aborted) {
+      this.settled = true;
       this.outcome.reject(signal.reason);
       this.completion.resolve();
       return;
     }
-    const createIfMissing = options.createIfMissing ?? true;
     try {
-      const request = factory.open(name, 1);
+      const request = factory.open(name);
       signal?.addEventListener("abort", this.abort, { once: true });
       request.onupgradeneeded = () => {
-        if (createIfMissing) {
-          createStores(request.result);
-          return;
-        }
         this.missing = true;
         request.transaction?.abort();
       };
@@ -164,6 +203,7 @@ class NativeDatabaseOpening {
       request.onblocked = () => this.blockedRequest();
       if (signal?.aborted) this.abort();
     } catch (error) {
+      this.settled = true;
       this.stopObserving();
       this.outcome.reject(error);
       this.completion.resolve();
@@ -173,15 +213,16 @@ class NativeDatabaseOpening {
     this.signal?.removeEventListener("abort", this.abort);
   }
   private delivered(database: IDBDatabase): void {
+    this.settled = true;
     this.stopObserving();
     this.database = database;
     if (this.missing) {
-      this.outcome.reject(new IndexedDBStorageMissingError());
-      void this.retire().catch(() => {});
+      this.outcome.resolve(undefined);
+      void this.closeAndComplete().catch(() => {});
       return;
     }
-    if (this.signal?.aborted || this.blocked) {
-      void this.retire().catch(() => {});
+    if (this.retired || this.signal?.aborted || this.blocked) {
+      void this.closeAndComplete().catch(() => {});
       return;
     }
     database.onversionchange = () => {
@@ -191,17 +232,14 @@ class NativeDatabaseOpening {
     this.outcome.resolve(database);
   }
   private failed(error: DOMException | null): void {
+    this.settled = true;
     this.stopObserving();
     if (this.missing) {
-      this.outcome.reject(new IndexedDBStorageMissingError());
+      this.outcome.resolve(undefined);
       this.completion.resolve();
       return;
     }
-    this.outcome.reject(
-      error?.name === "VersionError"
-        ? new VfsError("INVALID_VFS_FORMAT", "indexeddb", "Incompatible IndexedDB database version")
-        : (error ?? new Error("Cannot open filesystem storage")),
-    );
+    this.outcome.reject(openFailureError(error, "Cannot open filesystem storage"));
     this.completion.resolve();
   }
   private blockedRequest(): void {
@@ -210,18 +248,19 @@ class NativeDatabaseOpening {
     this.outcome.reject(new Error("Filesystem database upgrade is blocked"));
   }
   private close(): Promise<void> {
+    if (!this.database) return Promise.resolve();
     if (this.closing) return this.closing;
     const closing = Promise.withResolvers<void>();
     this.closing = closing.promise;
     try {
-      this.database?.close();
+      this.database.close();
       closing.resolve();
     } catch (error) {
       closing.reject(error);
     }
     return closing.promise;
   }
-  async retire(): Promise<void> {
+  private async closeAndComplete(): Promise<void> {
     try {
       await this.close();
       this.completion.resolve();
@@ -230,19 +269,174 @@ class NativeDatabaseOpening {
       throw error;
     }
   }
+  async retire(): Promise<void> {
+    this.retired = true;
+    if (!this.settled) return;
+    await this.closeAndComplete();
+  }
   transfer(): void {
     this.completion.resolve();
   }
 }
+
+/**
+ * Owned native version-2 upgrade attempt held under the exclusive maintenance lease.
+ * Returns a bounded refusal/cancellation if blocked or aborted, aborts any late upgradeneeded
+ * transaction, and retains its settlement promise as teardown debt until native completion.
+ */
+class NativeUpgradeOpening {
+  private readonly outcome = Promise.withResolvers<IDBDatabase | "retry">();
+  readonly ready = this.outcome.promise;
+  private readonly completion = Promise.withResolvers<void>();
+  readonly settled = this.completion.promise;
+  private database: IDBDatabase | undefined;
+  private settledNative = false;
+  private cancelled = false;
+  private retryExisting = false;
+  private schemaError: Error | undefined;
+  private readonly onAbort = () => {
+    this.cancelled = true;
+    this.outcome.reject(this.signal?.reason);
+  };
+
+  constructor(
+    factory: IDBFactory,
+    name: string,
+    committedMode: boolean,
+    private readonly creatingOnly: boolean,
+    private readonly signal: AbortSignal | undefined,
+    retainDebt?: (debt: Promise<void>) => void,
+  ) {
+    void this.completion.promise.catch(() => {});
+    retainDebt?.(this.completion.promise);
+    if (signal?.aborted) {
+      this.settledNative = true;
+      this.cancelled = true;
+      this.outcome.reject(signal.reason);
+      this.completion.resolve();
+      return;
+    }
+    try {
+      const request = factory.open(name, INDEXEDDB_SCHEMA_VERSION);
+      signal?.addEventListener("abort", this.onAbort, { once: true });
+      request.onupgradeneeded = (event) =>
+        this.handleUpgrade(request, event.oldVersion, committedMode);
+      request.onsuccess = () => this.handleSuccess(request.result);
+      request.onerror = () => this.handleError(request.error);
+      request.onblocked = () => this.handleBlocked();
+      if (signal?.aborted) this.onAbort();
+    } catch (error) {
+      this.settledNative = true;
+      this.stopObserving();
+      this.outcome.reject(error);
+      this.completion.resolve();
+    }
+  }
+
+  private stopObserving(): void {
+    this.signal?.removeEventListener("abort", this.onAbort);
+  }
+
+  private handleUpgrade(
+    request: IDBOpenDBRequest,
+    oldVersion: number,
+    committedMode: boolean,
+  ): void {
+    if (this.cancelled || this.signal?.aborted) {
+      this.cancelled = true;
+      try {
+        request.transaction?.abort();
+      } catch {}
+      return;
+    }
+    if (oldVersion === 0) {
+      createStores(request.result);
+      if (!committedMode) {
+        request.transaction?.objectStore("metadata").put(INDEXEDDB_FORMAT, "format");
+      }
+      return;
+    }
+    if (this.creatingOnly) {
+      this.retryExisting = true;
+      try {
+        request.transaction?.abort();
+      } catch {}
+      return;
+    }
+    if (!hasExpectedStores(request.result)) {
+      this.schemaError = new VfsError(
+        "INVALID_VFS_FORMAT",
+        "indexeddb",
+        "Incompatible IndexedDB database schema",
+      );
+      try {
+        request.transaction?.abort();
+      } catch {}
+    }
+  }
+
+  private handleSuccess(database: IDBDatabase): void {
+    this.settledNative = true;
+    this.stopObserving();
+    this.database = database;
+    if (this.cancelled || this.signal?.aborted) {
+      this.closeAndResolveDebt();
+      return;
+    }
+    this.outcome.resolve(database);
+  }
+
+  private handleError(error: DOMException | null): void {
+    this.settledNative = true;
+    this.stopObserving();
+    if (this.retryExisting) {
+      this.outcome.resolve("retry");
+      this.completion.resolve();
+      return;
+    }
+    if (!this.cancelled) {
+      this.outcome.reject(
+        openFailureError(error, "Cannot upgrade filesystem storage", this.schemaError),
+      );
+    }
+    this.completion.resolve();
+  }
+
+  private handleBlocked(): void {
+    this.stopObserving();
+    this.cancelled = true;
+    this.outcome.reject(new Error("Filesystem database upgrade is blocked"));
+  }
+
+  private closeAndResolveDebt(): void {
+    try {
+      this.database?.close();
+      this.completion.resolve();
+    } catch (error) {
+      this.completion.reject(error);
+    }
+  }
+
+  retire(): void {
+    this.cancelled = true;
+    if (this.settledNative) this.closeAndResolveDebt();
+  }
+}
+
 function createStores(database: IDBDatabase): void {
   for (const store of ["metadata", "journal", "data"]) database.createObjectStore(store);
 }
-function validateSchema(database: IDBDatabase): void {
-  if (
-    database.version !== 1 ||
-    database.objectStoreNames.length !== 3 ||
-    !["metadata", "journal", "data"].every((name) => database.objectStoreNames.contains(name))
-  )
+function hasExpectedStores(database: IDBDatabase): boolean {
+  return (
+    database.objectStoreNames.length === 3 &&
+    ["metadata", "journal", "data"].every((name) => database.objectStoreNames.contains(name))
+  );
+}
+function validateSchema(database: IDBDatabase, allowLegacy = false): void {
+  const validVersion = allowLegacy
+    ? database.version === 1 || database.version === INDEXEDDB_SCHEMA_VERSION
+    : database.version === INDEXEDDB_SCHEMA_VERSION;
+  if (!validVersion || !hasExpectedStores(database))
     throw new VfsError("INVALID_VFS_FORMAT", "indexeddb", "Incompatible IndexedDB database schema");
 }
 function requestStorageLock<T>(
@@ -328,7 +522,10 @@ function allocateEpoch(
   );
 }
 
-/** Bounded, cancellable readonly read of IndexedDB epoch and lastExclusiveEpoch metadata. */
+/**
+ * Bounded, cancellable existing-only unversioned readonly read of IndexedDB epoch metadata.
+ * Authorizes recovery only for databases at completed current schema version and format.
+ */
 export async function readIndexedDBEpochMetadata(
   name: string,
   options: { indexedDB?: IDBFactory; signal?: AbortSignal; timeoutMs?: number } = {},
@@ -359,9 +556,10 @@ export async function readIndexedDBEpochMetadata(
   };
   signal.addEventListener("abort", onAbort, { once: true });
   try {
-    db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const openReq = factory.open(name, 1);
+    db = await new Promise<IDBDatabase | undefined>((resolve, reject) => {
+      const openReq = factory.open(name);
       let settled = false;
+      let missing = false;
       const rejectAbort = () => {
         if (settled) return;
         settled = true;
@@ -369,6 +567,7 @@ export async function readIndexedDBEpochMetadata(
       };
       signal.addEventListener("abort", rejectAbort, { once: true });
       openReq.onupgradeneeded = () => {
+        missing = true;
         try {
           openReq.transaction?.abort();
         } catch {}
@@ -376,12 +575,21 @@ export async function readIndexedDBEpochMetadata(
       openReq.onsuccess = () => {
         signal.removeEventListener("abort", rejectAbort);
         const opened = openReq.result;
-        if (settled || signal.aborted) {
+        if (settled || signal.aborted || missing) {
           try {
             opened.close();
           } catch {}
+          if (!settled && missing) {
+            settled = true;
+            resolve(undefined);
+          }
           return;
         }
+        opened.onversionchange = () => {
+          try {
+            opened.close();
+          } catch {}
+        };
         settled = true;
         resolve(opened);
       };
@@ -389,6 +597,10 @@ export async function readIndexedDBEpochMetadata(
         signal.removeEventListener("abort", rejectAbort);
         if (settled) return;
         settled = true;
+        if (missing) {
+          resolve(undefined);
+          return;
+        }
         reject(openReq.error ?? new Error("Failed to open IndexedDB for epoch metadata"));
       };
       openReq.onblocked = () => {
@@ -399,32 +611,47 @@ export async function readIndexedDBEpochMetadata(
       };
     });
     if (signal.aborted) throw signal.reason;
-    if (!db.objectStoreNames.contains("metadata")) return undefined;
+    if (
+      !db ||
+      db.version !== INDEXEDDB_SCHEMA_VERSION ||
+      !db.objectStoreNames.contains("metadata")
+    ) {
+      return undefined;
+    }
     tx = db.transaction("metadata", "readonly");
     const store = tx.objectStore("metadata");
-    const result = await new Promise<{ epoch: number; lastExclusiveEpoch: number }>(
-      (resolve, reject) => {
-        let epochVal = 0;
-        let exclusiveVal = 0;
-        const g1 = store.get("epoch");
-        const g2 = store.get("lastExclusiveEpoch");
-        g1.onsuccess = () => {
-          if (typeof g1.result === "number" && validInteger(g1.result)) epochVal = g1.result;
-        };
-        g2.onsuccess = () => {
-          if (typeof g2.result === "number" && validInteger(g2.result)) exclusiveVal = g2.result;
-        };
-        tx!.oncomplete = () => resolve({ epoch: epochVal, lastExclusiveEpoch: exclusiveVal });
-        tx!.onerror = () => reject(tx!.error ?? new Error("Epoch metadata transaction failed"));
-        tx!.onabort = () =>
-          reject(
-            signal.aborted
-              ? signal.reason
-              : (tx!.error ?? new Error("Epoch metadata transaction aborted")),
-          );
-      },
-    );
-    return result;
+    const result = await new Promise<{
+      epoch: number;
+      lastExclusiveEpoch: number;
+      format: unknown;
+    }>((resolve, reject) => {
+      let epochVal = 0;
+      let exclusiveVal = 0;
+      let formatVal: unknown;
+      const g1 = store.get("epoch");
+      const g2 = store.get("lastExclusiveEpoch");
+      const g3 = store.get("format");
+      g1.onsuccess = () => {
+        if (typeof g1.result === "number" && validInteger(g1.result)) epochVal = g1.result;
+      };
+      g2.onsuccess = () => {
+        if (typeof g2.result === "number" && validInteger(g2.result)) exclusiveVal = g2.result;
+      };
+      g3.onsuccess = () => {
+        formatVal = g3.result;
+      };
+      tx!.oncomplete = () =>
+        resolve({ epoch: epochVal, lastExclusiveEpoch: exclusiveVal, format: formatVal });
+      tx!.onerror = () => reject(tx!.error ?? new Error("Epoch metadata transaction failed"));
+      tx!.onabort = () =>
+        reject(
+          signal.aborted
+            ? signal.reason
+            : (tx!.error ?? new Error("Epoch metadata transaction aborted")),
+        );
+    });
+    if (result.format !== INDEXEDDB_FORMAT) return undefined;
+    return { epoch: result.epoch, lastExclusiveEpoch: result.lastExclusiveEpoch };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
@@ -492,12 +719,28 @@ interface CommittedTransaction {
   expected: ChecksummedRecord;
   control: NativeCommitControl;
 }
+function isChunkedFormat(format: unknown): boolean {
+  return (
+    format === INDEXEDDB_FORMAT ||
+    format === STAGED_FORMAT ||
+    format === LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT ||
+    format === LEGACY_STAGED_FORMAT
+  );
+}
+function isLegacyOrdinaryFormat(format: unknown): boolean {
+  return (
+    format === undefined ||
+    format === LEGACY_INDEXEDDB_V1_FORMAT ||
+    format === LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT
+  );
+}
 function validateDatabaseLayout(
   committed: boolean,
   format: unknown,
   keys: IDBValidKey[],
   journalKeys: IDBValidKey[],
   dataKeys: IDBValidKey[],
+  allowLegacy = false,
 ): boolean {
   const empty =
     committed &&
@@ -505,13 +748,12 @@ function validateDatabaseLayout(
     keys.every((key) => key === "epoch" || key === "lastExclusiveEpoch") &&
     !journalKeys.length &&
     !dataKeys.length;
-  if (committed && !empty && format !== STAGED_FORMAT) invalidCommit();
-  if (
-    !committed &&
-    keys.includes("format") &&
-    format !== INDEXEDDB_FORMAT &&
-    format !== "waffle-indexeddb-v1"
-  )
+  const validCommittedFormat =
+    format === STAGED_FORMAT || (allowLegacy && format === LEGACY_STAGED_FORMAT);
+  if (committed && !empty && !validCommittedFormat) invalidCommit();
+  const validOrdinaryFormat =
+    format === INDEXEDDB_FORMAT || (allowLegacy && isLegacyOrdinaryFormat(format));
+  if (!committed && keys.includes("format") && !validOrdinaryFormat)
     throw new VfsError(
       "INVALID_VFS_FORMAT",
       "indexeddb",
@@ -622,7 +864,7 @@ function formatAndManifests(
     const format = metadata.get("format");
     format.onerror = requestFailed(format, reject);
     format.onsuccess = () => {
-      if (format.result !== INDEXEDDB_FORMAT && format.result !== STAGED_FORMAT) {
+      if (!isChunkedFormat(format.result)) {
         resolve({ format: format.result });
         return;
       }
@@ -847,52 +1089,77 @@ function referenceIndex(nodes: Iterable<PersistedNode>): Pick<State, "references
     }
   return { references, parents };
 }
-function decodeChangeBytes(value: unknown, bound: number): Uint8Array {
-  if (
-    !Array.isArray(value) ||
-    value.length > bound ||
-    !value.every((byte: unknown) => validInteger(byte) && byte <= 255)
-  )
-    metadataError();
-  return Uint8Array.from(value);
-}
 async function encodeSelection(selection: Journal | PersistedIndex): Promise<ChecksummedRecord> {
+  if ("nodes" in selection) return encodeRecord(encodeSnapshotWire(selection));
   const publication = selection.publication;
   return encodeRecord({
     ...selection,
-    publication: publication && {
-      ...publication,
-      changes: publication.changes.map((change) => Array.from(change)),
-    },
+    encoding: PERSISTED_RAW_ENCODING,
+    upserts: selection.upserts.map(encodePersistedNodeWire),
+    ...(publication ? { publication: encodePublicationWire(publication) } : {}),
   });
 }
-function decodePublication(value: unknown): CheckpointPublication {
-  if (!value || typeof value !== "object" || !("changes" in value)) metadataError();
-  const checkpoint = snapshotPublicationCheckpoint({ ...value, changes: [] });
-  if (!Array.isArray(value.changes) || value.changes.length > checkpoint.limits.logRecords)
-    metadataError();
-  return snapshotPublicationCheckpoint({
-    ...checkpoint,
-    changes: value.changes.map((change: unknown) =>
-      decodeChangeBytes(change, checkpoint.limits.effectBytes),
-    ),
-  });
-}
-async function decodeSelection(value: unknown): Promise<unknown> {
-  const selection = await decodeRecord(value);
-  if (!selection || typeof selection !== "object" || !("publication" in selection))
-    return selection;
+async function decodeIndex(
+  value: unknown,
+  allowLegacy: boolean,
+): Promise<PersistedIndex | undefined> {
+  const record = await decodeRecord(value);
   try {
-    return { ...selection, publication: decodePublication(selection.publication) };
+    const decoded = decodePersistedIndexRecord(record);
+    if (decoded.legacy && !allowLegacy) return undefined;
+    return decoded.index;
   } catch {
     return undefined;
   }
 }
-async function decodeIndex(value: unknown): Promise<PersistedIndex | undefined> {
-  const index = await decodeSelection(value);
+function validateLegacyPublicationShell(value: unknown): void {
+  if (value === undefined) return;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !("kind" in value) ||
+    value.kind !== "settled-publication-v1" ||
+    !("receipts" in value) ||
+    !Array.isArray(value.receipts) ||
+    !("changes" in value) ||
+    !Array.isArray(value.changes) ||
+    !("contentVersions" in value) ||
+    !Array.isArray(value.contentVersions)
+  ) {
+    metadataError();
+  }
+}
+async function decodeJournalRecord(
+  value: unknown,
+  allowLegacy: boolean,
+): Promise<Journal | undefined> {
+  const record = await decodeRecord(value);
+  if (!record || typeof record !== "object" || Array.isArray(record)) return undefined;
+  const raw = record as Record<string, unknown>;
+  const encoding = raw.encoding;
+  if (encoding !== undefined && encoding !== PERSISTED_RAW_ENCODING) return undefined;
+  const legacy = encoding === undefined;
+  if (legacy && !allowLegacy) return undefined;
+  if (!Array.isArray(raw.upserts)) return undefined;
   try {
-    validatePersistedIndex(index);
-    return index;
+    const upserts = raw.upserts.map((node) => decodePersistedNodeWire(node, legacy));
+    let publication: CheckpointPublication | undefined;
+    if (legacy) {
+      validateLegacyPublicationShell(raw.publication);
+    } else if (raw.publication !== undefined) {
+      publication = decodePublicationWire(raw.publication);
+    }
+    const candidate: Journal = {
+      version: raw.version as 1,
+      previous: raw.previous as number,
+      generation: raw.generation as number,
+      root: raw.root as number,
+      upserts,
+      removes: raw.removes as number[],
+      ...(publication !== undefined ? { publication } : {}),
+    };
+    return validateJournal(candidate) ? candidate : undefined;
   } catch {
     return undefined;
   }
@@ -1043,6 +1310,469 @@ function dropJournal(state: State, generation: number): void {
   state.payloadSizes.remove(journal.upserts);
 }
 
+function combineAbortSignals(
+  first: AbortSignal | undefined,
+  second: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (first && second) return AbortSignal.any([first, second]);
+  return first ?? second;
+}
+function storageLockOptions(
+  whenBusy: IndexedDBStorageOptions["whenBusy"],
+  signal: AbortSignal | undefined,
+): Parameters<StorageLockManager["request"]>[1] {
+  if (whenBusy === "wait") return { mode: "exclusive", signal };
+  if (whenBusy === "ifAvailable") return { mode: "exclusive", ifAvailable: true };
+  return { mode: "exclusive", steal: true };
+}
+function matchPayloadSizes(
+  nodes: readonly PersistedNode[],
+  manifests?: ReadonlyMap<string, ChunkManifest>,
+): boolean {
+  return (
+    !manifests ||
+    nodes.every((node) => node.data === undefined || manifests.get(node.data)?.size === node.size)
+  );
+}
+type ExistingDatabaseStatus = "ready" | "needs-migration" | "incompatible";
+async function classifyExistingDatabase(
+  db: IDBDatabase,
+  committedMode: boolean,
+  signal?: AbortSignal,
+): Promise<ExistingDatabaseStatus> {
+  signal?.throwIfAborted();
+  if (db.version > INDEXEDDB_SCHEMA_VERSION || !hasExpectedStores(db)) return "incompatible";
+  const { format, hasFormatKey } = await runMigrationTx(
+    db,
+    "metadata",
+    "readonly",
+    signal,
+    (tx) => {
+      const store = tx.objectStore("metadata");
+      const valueReq = request(store.get("format"));
+      const keyReq =
+        typeof store.getKey === "function"
+          ? request(store.getKey("format")).then((key) => key !== undefined)
+          : Promise.resolve(false);
+      return Promise.all([valueReq, keyReq]).then(([format, hasFormatKey]) => ({
+        format,
+        hasFormatKey,
+      }));
+    },
+  );
+  if (format === undefined && hasFormatKey) return "incompatible";
+  if (!committedMode) {
+    if (db.version === INDEXEDDB_SCHEMA_VERSION) {
+      if (format === INDEXEDDB_FORMAT) return "ready";
+      return isLegacyOrdinaryFormat(format) ? "needs-migration" : "incompatible";
+    }
+    if (db.version === 1) {
+      return isLegacyOrdinaryFormat(format) ? "needs-migration" : "incompatible";
+    }
+    return "incompatible";
+  }
+  if (db.version === INDEXEDDB_SCHEMA_VERSION && format === STAGED_FORMAT) return "ready";
+  if (format === LEGACY_STAGED_FORMAT) return "needs-migration";
+  if (format !== undefined) return "incompatible";
+  const [metadataKeys, journalKeys, dataKeys] = await runMigrationTx(
+    db,
+    ["metadata", "journal", "data"],
+    "readonly",
+    signal,
+    (tx) =>
+      Promise.all([
+        request(tx.objectStore("metadata").getAllKeys()),
+        request(tx.objectStore("journal").getAllKeys()),
+        request(tx.objectStore("data").getAllKeys()),
+      ]),
+  );
+  const emptyStaged =
+    !metadataKeys.includes("format") &&
+    metadataKeys.every((key) => key === "epoch" || key === "lastExclusiveEpoch") &&
+    journalKeys.length === 0 &&
+    dataKeys.length === 0;
+  if (!emptyStaged) return "incompatible";
+  return db.version === INDEXEDDB_SCHEMA_VERSION ? "ready" : "needs-migration";
+}
+async function readMigrationSnapshot(db: IDBDatabase, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const tx = db.transaction(["metadata", "journal", "data"], "readonly");
+  const abort = () => {
+    try {
+      tx.abort();
+    } catch {}
+  };
+  const settled = completed(tx);
+  void settled.catch(() => {});
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const metadata = tx.objectStore("metadata");
+    const journal = tx.objectStore("journal");
+    const data = tx.objectStore("data");
+    const result = await Promise.all([
+      request(metadata.get(0)),
+      request(metadata.get(1)),
+      request(metadata.getAllKeys()),
+      request(journal.getAll()),
+      request(journal.getAllKeys()),
+      request(data.getAllKeys()),
+      formatAndManifests(metadata, data),
+      request(metadata.get("commit")),
+      request(metadata.get("active")),
+      request(metadata.get("epoch")),
+      settled,
+    ]);
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    abort();
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    await settled.catch(() => {});
+    signal?.removeEventListener("abort", abort);
+  }
+}
+async function runMigrationTx<T>(
+  db: IDBDatabase,
+  stores: string | string[],
+  mode: IDBTransactionMode,
+  signal: AbortSignal | undefined,
+  work: (tx: IDBTransaction) => Promise<T> | T,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const tx =
+    mode === "readwrite"
+      ? db.transaction(stores, mode, { durability: "strict" })
+      : db.transaction(stores, mode);
+  const abort = () => {
+    try {
+      tx.abort();
+    } catch {}
+  };
+  const settled = completed(tx);
+  void settled.catch(() => {});
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const result = await work(tx);
+    await settled;
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    abort();
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    await settled.catch(() => {});
+    signal?.removeEventListener("abort", abort);
+  }
+}
+async function prepareLegacyChunks(
+  db: IDBDatabase,
+  keys: readonly IDBValidKey[],
+  signal?: AbortSignal,
+): Promise<Map<string, ChunkManifest>> {
+  const strings = new Set(keys.filter((key): key is string => typeof key === "string"));
+  for (const key of keys) {
+    if (typeof key === "string") continue;
+    if (
+      !Array.isArray(key) ||
+      key.length !== 2 ||
+      typeof key[0] !== "string" ||
+      !strings.has(key[0]) ||
+      !validInteger(key[1])
+    )
+      chunkError(String(key));
+  }
+  const manifests = new Map<string, ChunkManifest>();
+  for (const key of strings) {
+    const value = await runMigrationTx(db, "data", "readonly", signal, (tx) =>
+      request(tx.objectStore("data").get(key)),
+    );
+    if (!(value instanceof Uint8Array)) chunkError(key);
+    const prepared = await preparePayload(value, signal);
+    signal?.throwIfAborted();
+    await runMigrationTx(db, "data", "readwrite", signal, (tx) => {
+      copyLegacyChunks(tx.objectStore("data"), key, prepared);
+    });
+    manifests.set(key, prepared.manifest);
+  }
+  return manifests;
+}
+async function decodeBasesAndJournals(
+  first: unknown,
+  second: unknown,
+  journalValues: readonly unknown[],
+  journalKeys: readonly IDBValidKey[],
+  available: ReadonlySet<string>,
+  physical: Map<string, ChunkManifest> | undefined,
+  allowLegacy: boolean,
+  signal?: AbortSignal,
+  strictSizeMatch = false,
+): Promise<{ bases: State["bases"]; journals: Map<number, Journal> }> {
+  const decoded = await Promise.all([
+    decodeIndex(first, allowLegacy),
+    decodeIndex(second, allowLegacy),
+  ]);
+  signal?.throwIfAborted();
+  const bases: State["bases"] = [decoded[0], decoded[1]];
+  for (const slot of [0, 1] as const) {
+    if (!bases[slot]) continue;
+    const hasAll = hasPayloads(bases[slot]!.nodes, available);
+    const sizeMatches = matchPayloadSizes(bases[slot]!.nodes, physical);
+    if (strictSizeMatch && hasAll && !sizeMatches) {
+      throw new VfsError(
+        "INVALID_VFS_FORMAT",
+        "indexeddb",
+        "Existing filesystem storage is corrupt; payload size mismatch",
+      );
+    }
+    if (!hasAll || !sizeMatches) bases[slot] = undefined;
+  }
+  const journals = new Map<number, Journal>();
+  await Promise.all(
+    journalValues.map(async (value, i) => {
+      const entry = await decodeJournalRecord(value, allowLegacy);
+      if (!entry || entry.generation !== journalKeys[i]) return;
+      const hasAll = hasPayloads(entry.upserts, available);
+      const sizeMatches = matchPayloadSizes(entry.upserts, physical);
+      if (strictSizeMatch && hasAll && !sizeMatches) {
+        throw new VfsError(
+          "INVALID_VFS_FORMAT",
+          "indexeddb",
+          "Existing filesystem storage is corrupt; payload size mismatch",
+        );
+      }
+      if (hasAll && sizeMatches) journals.set(entry.generation, entry);
+    }),
+  );
+  signal?.throwIfAborted();
+  return { bases, journals };
+}
+async function validateLegacyCommittedHead(
+  storedCommit: unknown,
+  active: unknown,
+  epoch: unknown,
+  newest: PersistedIndex | undefined,
+  physical: Map<string, ChunkManifest> | undefined,
+  journalKeys: readonly IDBValidKey[],
+  dataKeys: readonly IDBValidKey[],
+): Promise<CommitEnvelope> {
+  const envelope = await decodeCommit(storedCommit, LEGACY_NAMESPACE_METADATA_POLICY);
+  const currentEpoch = validInteger(epoch) ? epoch : 0;
+  if (
+    envelope.head.epoch < 1 ||
+    (currentEpoch > 0 && envelope.head.epoch > currentEpoch) ||
+    (envelope.head.sequence === 0n ? active !== undefined : active !== envelope.head.generation)
+  )
+    invalidCommit();
+  if (
+    envelope.head.sequence === 0n
+      ? !!newest || journalKeys.length > 0 || dataKeys.length > 0
+      : !newest ||
+        newest.generation !== envelope.head.generation ||
+        newest.root !== envelope.head.root
+  )
+    invalidCommit();
+  for (const [key, size] of commitRoots(envelope)) {
+    if (physical?.get(key)?.size !== size) invalidCommit();
+  }
+  return envelope;
+}
+async function migrateLegacyDatabase(
+  db: IDBDatabase,
+  committedMode: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const [
+    first,
+    second,
+    metadataKeys,
+    journalValues,
+    journalKeys,
+    dataKeys,
+    { format, manifests },
+    storedCommit,
+    active,
+    epoch,
+  ] = await readMigrationSnapshot(db, signal);
+  if (!committedMode && format === INDEXEDDB_FORMAT) return;
+  if (committedMode && format === STAGED_FORMAT) return;
+  const stagedEmpty = validateDatabaseLayout(
+    committedMode,
+    format,
+    metadataKeys,
+    journalKeys,
+    dataKeys,
+    true,
+  );
+  if (stagedEmpty) return;
+  if (
+    !committedMode &&
+    !metadataKeys.includes(0) &&
+    !metadataKeys.includes(1) &&
+    journalKeys.length === 0 &&
+    dataKeys.length === 0
+  ) {
+    await runMigrationTx(db, "metadata", "readwrite", signal, (tx) => {
+      tx.objectStore("metadata").put(INDEXEDDB_FORMAT, "format");
+    });
+    return;
+  }
+  const preparedManifests = isChunkedFormat(format)
+    ? undefined
+    : await prepareLegacyChunks(db, dataKeys, signal);
+  const physical = preparedManifests ?? (manifests && validateChunks(dataKeys, manifests));
+  const available = physical ? new Set(physical.keys()) : new Set<string>();
+  const { bases, journals } = await decodeBasesAndJournals(
+    first,
+    second,
+    journalValues,
+    journalKeys,
+    available,
+    physical,
+    true,
+    signal,
+    preparedManifests !== undefined,
+  );
+  const newest = recoverIndex(bases, journals, available);
+  let encodedCommit: ChecksummedRecord | undefined;
+  if (committedMode) {
+    const envelope = await validateLegacyCommittedHead(
+      storedCommit,
+      active,
+      epoch,
+      newest,
+      physical,
+      journalKeys,
+      dataKeys,
+    );
+    encodedCommit = await encodeCommit(envelope, RAW_BYTES_NAMESPACE_METADATA_POLICY);
+  } else if (!newest) {
+    throw new VfsError(
+      "INVALID_VFS_FORMAT",
+      "indexeddb",
+      "Existing filesystem storage is corrupt; no valid snapshot can be recovered",
+    );
+  }
+  const encodedBases = await Promise.all([
+    bases[0] ? encodeSelection(bases[0]) : undefined,
+    bases[1] ? encodeSelection(bases[1]) : undefined,
+  ]);
+  const encodedJournals = new Map<number, ChecksummedRecord>();
+  await Promise.all(
+    Array.from(journals.entries()).map(async ([generation, entry]) => {
+      encodedJournals.set(generation, await encodeSelection(entry));
+    }),
+  );
+  await runMigrationTx(db, ["metadata", "journal", "data"], "readwrite", signal, (tx) => {
+    const metadataStore = tx.objectStore("metadata");
+    const journalStore = tx.objectStore("journal");
+    const dataStore = tx.objectStore("data");
+    if (preparedManifests) {
+      for (const [key, manifest] of preparedManifests) dataStore.put(manifest, key);
+    }
+    for (const slot of [0, 1] as const) {
+      if (encodedBases[slot]) metadataStore.put(encodedBases[slot], slot);
+      else if (metadataKeys.includes(slot)) metadataStore.delete(slot);
+    }
+    for (const key of journalKeys) {
+      if (typeof key !== "number" || !encodedJournals.has(key)) journalStore.delete(key);
+    }
+    for (const [generation, encoded] of encodedJournals) journalStore.put(encoded, generation);
+    if (encodedCommit) metadataStore.put(encodedCommit, "commit");
+    metadataStore.put(committedMode ? STAGED_FORMAT : INDEXEDDB_FORMAT, "format");
+  });
+}
+async function ensureUpgradedAndMigrated(
+  factory: IDBFactory,
+  locks: StorageLockManager,
+  name: string,
+  options: IndexedDBStorageOptions,
+  committedMode: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const wait = options.whenBusy !== "ifAvailable";
+  const maintenance = await exclusiveMaintenanceLock(locks, name, wait, signal, options.onWaiting);
+  if (maintenance === "busy") throw new IndexedDBStorageBusyError();
+  let writer: Awaited<ReturnType<typeof holdLock>>;
+  try {
+    const writerLockOptions = wait
+      ? { mode: "exclusive" as const, signal }
+      : { mode: "exclusive" as const, ifAvailable: true as const };
+    writer = await holdLock(
+      locks,
+      `bun-wasm:filesystem:indexeddb:${name}`,
+      writerLockOptions,
+      signal,
+    );
+  } catch (error) {
+    await maintenance.release().catch(() => {});
+    throw error;
+  }
+  if (writer === "busy") {
+    await maintenance.release().catch(() => {});
+    throw new IndexedDBStorageBusyError();
+  }
+  const ownedWriter = writer;
+  const releaseAll = async () => {
+    await ownedWriter.release().catch(() => {});
+    await maintenance.release().catch(() => {});
+  };
+  if (options.createIfMissing === false) {
+    const check = new NativeDatabaseOpening(factory, name, signal, undefined, {
+      retainOpeningDebt: options.retainOpeningDebt,
+    });
+    let existing: IDBDatabase | undefined;
+    try {
+      existing = await check.ready;
+    } catch (error) {
+      await check.retire().catch(() => {});
+      await releaseAll();
+      throw error;
+    }
+    await check.retire().catch(() => {});
+    if (!existing) {
+      await releaseAll();
+      throw new IndexedDBStorageMissingError();
+    }
+  }
+  const upgrade = new NativeUpgradeOpening(
+    factory,
+    name,
+    committedMode,
+    false,
+    signal,
+    options.retainOpeningDebt,
+  );
+  let db: IDBDatabase | "retry";
+  try {
+    db = await upgrade.ready;
+  } catch (error) {
+    const retirement = upgrade.settled.then(releaseAll, releaseAll);
+    options.retainOpeningDebt?.(retirement);
+    void retirement.catch(() => {});
+    throw error;
+  }
+  if (db === "retry") {
+    await upgrade.settled.catch(() => {});
+    await releaseAll();
+    return;
+  }
+  db.onversionchange = () => {
+    try {
+      db.close();
+    } catch {}
+  };
+  try {
+    await migrateLegacyDatabase(db, committedMode, signal);
+  } finally {
+    upgrade.retire();
+    await upgrade.settled.catch(() => {});
+    await releaseAll();
+  }
+}
+
 /** Recover newest-first, copying the full tree only for a candidate with a complete chain. */
 export function recoverIndex(
   bases: readonly (PersistedIndex | undefined)[],
@@ -1096,6 +1826,7 @@ export function recoverIndex(
 
 /** One lock-owning connection. Writes are strict atomic transactions, never in-place payload edits. */
 export class IndexedDBStorage implements StorageBackend {
+  readonly metadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY;
   private tail: Promise<void> = Promise.resolve();
   private readonly readers = new PayloadRetentions();
   private readonly readerWork = new Set<Promise<unknown>>();
@@ -1216,7 +1947,7 @@ export class IndexedDBStorage implements StorageBackend {
     database: IDBDatabase,
     unlock: () => Promise<void>,
   ): { storage: IndexedDBStorage; revoke: () => void; assertOwned: () => void } {
-    validateSchema(database);
+    validateSchema(database, true);
     const storage = new IndexedDBStorage(database, unlock, 128, 0, undefined, false, true);
     return {
       storage,
@@ -1246,76 +1977,125 @@ export class IndexedDBStorage implements StorageBackend {
     options: IndexedDBStorageOptions,
     committedMode: boolean,
   ): Promise<IndexedDBStorage> {
+    const factory = options.indexedDB ?? globalThis.indexedDB;
     const locks = options.locks ?? globalThis.navigator?.locks;
-    if (!locks) throw new Error("IndexedDB storage requires IndexedDB and Web Locks");
-    const preSignal =
-      options.preStealSignal && options.signal
-        ? AbortSignal.any([options.preStealSignal, options.signal])
-        : (options.preStealSignal ?? options.signal);
-    const maintenance = await maintenanceLock(locks, name, "shared", preSignal, options.onWaiting);
-    if (maintenance === "busy") throw new Error("Unexpected shared maintenance lock refusal");
-    const debts: Promise<void>[] = [];
-    try {
-      return await IndexedDBStorage.openOwned(
+    const compactEvery = options.compactEvery ?? 128;
+    if (!factory || !locks) throw new Error("IndexedDB storage requires IndexedDB and Web Locks");
+    if (!Number.isSafeInteger(compactEvery) || compactEvery < 1)
+      throw new Error("Invalid compaction interval");
+    const preSignal = combineAbortSignals(options.preStealSignal, options.signal);
+    reportRuntimeStartup(options.onStartupStage, "indexeddb-open-requested");
+    for (let attempt = 0; attempt < 4; attempt++) {
+      preSignal?.throwIfAborted();
+      const maintenance = await maintenanceLock(
+        locks,
         name,
-        {
-          ...options,
-          retainOpeningDebt(debt) {
-            debts.push(debt);
-            options.retainOpeningDebt?.(debt);
-          },
-        },
-        committedMode,
-        () => maintenance.release(),
+        "shared",
+        preSignal,
+        options.onWaiting,
+        options.whenBusy !== "ifAvailable",
       );
-    } catch (error) {
-      const cleanup = Promise.all(debts)
-        .then(() => maintenance.release())
-        .catch(() => {});
-      if (error instanceof IndexedDBStorageMissingError) await cleanup;
-      else void cleanup;
-      throw error;
+      if (maintenance === "busy") throw new IndexedDBStorageBusyError();
+      const debts: Promise<void>[] = [];
+      const versionChangeAbort = options.whenBusy === "wait" ? new AbortController() : undefined;
+      const postStealSignal = combineAbortSignals(options.signal, versionChangeAbort?.signal);
+      const openSignal = combineAbortSignals(options.preStealSignal, postStealSignal);
+      const trackDebt = (debt: Promise<void>) => {
+        debts.push(debt);
+        options.retainOpeningDebt?.(debt);
+      };
+      const releaseShared = async (awaitDebt: boolean): Promise<void> => {
+        const cleanup = Promise.all(debts)
+          .then(() => maintenance.release())
+          .catch(() => {});
+        if (awaitDebt) await cleanup;
+        else void cleanup;
+      };
+      let opening: NativeDatabaseOpening | undefined;
+      try {
+        opening = new NativeDatabaseOpening(factory, name, openSignal, versionChangeAbort, {
+          ...options,
+          onStartupStage: undefined,
+          retainOpeningDebt: trackDebt,
+        });
+        const db = await opening.ready;
+        if (openSignal?.aborted) {
+          await opening.retire();
+          throw openSignal.reason;
+        }
+        if (!db) {
+          await opening.retire();
+          if (options.createIfMissing === false) {
+            await releaseShared(true);
+            throw new IndexedDBStorageMissingError();
+          }
+          const created = new NativeUpgradeOpening(
+            factory,
+            name,
+            committedMode,
+            true,
+            openSignal,
+            trackDebt,
+          );
+          try {
+            await created.ready;
+          } finally {
+            created.retire();
+          }
+          await created.settled.catch(() => {});
+          await releaseShared(true);
+          continue;
+        }
+        const status = await classifyExistingDatabase(db, committedMode, openSignal);
+        if (status === "needs-migration") {
+          await opening.retire();
+          await releaseShared(true);
+          await ensureUpgradedAndMigrated(factory, locks, name, options, committedMode, preSignal);
+          continue;
+        }
+        if (status === "incompatible") {
+          await opening.retire();
+          await releaseShared(true);
+          if (committedMode) invalidCommit();
+          throw new VfsError(
+            "INVALID_VFS_FORMAT",
+            "indexeddb",
+            "Incompatible IndexedDB database schema or format",
+          );
+        }
+        reportRuntimeStartup(options.onStartupStage, "indexeddb-open-resolved");
+        return await IndexedDBStorage.openOwned(
+          name,
+          { ...options, compactEvery, retainOpeningDebt: trackDebt },
+          committedMode,
+          () => maintenance.release(),
+          opening,
+          db,
+          postStealSignal,
+          openSignal,
+        );
+      } catch (error) {
+        await opening?.retire().catch(() => {});
+        await releaseShared(error instanceof IndexedDBStorageMissingError);
+        throw error;
+      }
     }
+    throw new Error("IndexedDB storage state changed repeatedly while opening");
   }
   private static async openOwned(
     name: string,
     options: IndexedDBStorageOptions,
     committedMode: boolean,
     retireMaintenance: () => Promise<void>,
+    opening: NativeDatabaseOpening,
+    db: IDBDatabase,
+    postStealSignal: AbortSignal | undefined,
+    preSignal: AbortSignal | undefined,
   ): Promise<IndexedDBStorage> {
-    const factory = options.indexedDB ?? globalThis.indexedDB;
-    const locks: StorageLockManager | undefined = options.locks ?? globalThis.navigator?.locks;
+    const locks: StorageLockManager = options.locks ?? globalThis.navigator!.locks;
     const compactEvery = options.compactEvery ?? 128;
-    if (!factory || !locks) throw new Error("IndexedDB storage requires IndexedDB and Web Locks");
-    if (!Number.isSafeInteger(compactEvery) || compactEvery < 1)
-      throw new Error("Invalid compaction interval");
-    // Open before requesting the lock so its callback starts epoch allocation without
-    // awaiting another task. Losing a grant aborts allocation as well as later commits.
-    const versionChangeAbort = options.whenBusy === "wait" ? new AbortController() : undefined;
-    const postStealSignal = versionChangeAbort
-      ? options.signal
-        ? AbortSignal.any([options.signal, versionChangeAbort.signal])
-        : versionChangeAbort.signal
-      : options.signal;
-    const preSignal =
-      options.preStealSignal && postStealSignal
-        ? AbortSignal.any([options.preStealSignal, postStealSignal])
-        : (options.preStealSignal ?? postStealSignal);
-    const opening = new NativeDatabaseOpening(
-      factory,
-      name,
-      preSignal,
-      versionChangeAbort,
-      options,
-    );
-    const db = await opening.ready;
-    reportRuntimeStartup(options.onStartupStage, "indexeddb-open-resolved");
-    if (preSignal?.aborted) {
-      await opening.retire();
-      throw preSignal.reason;
-    }
     try {
-      validateSchema(db);
+      validateSchema(db, false);
     } catch (error) {
       await opening.retire();
       throw error;
@@ -1337,8 +2117,6 @@ export class IndexedDBStorage implements StorageBackend {
     const grantedPromise = new Promise<void>((resolve) => {
       grantedResolve = resolve;
     });
-    // Once granted, Web Locks no longer observes abort. Retire an in-flight epoch
-    // transaction through its normal completion/abort event before closing ownership.
     const abortAllocation = () => {
       try {
         allocation?.abort();
@@ -1349,12 +2127,7 @@ export class IndexedDBStorage implements StorageBackend {
     postStealSignal?.addEventListener("abort", abortAllocation, { once: true });
     const storageLockName = `bun-wasm:filesystem:indexeddb:${name}`;
     const arbLockName = `${INDEXEDDB_ARB_LOCK_PREFIX}${name}`;
-    const lockOptions =
-      options.whenBusy === "wait"
-        ? { mode: "exclusive" as const, signal: postStealSignal }
-        : options.whenBusy === "ifAvailable"
-          ? { mode: "exclusive" as const, ifAvailable: true as const }
-          : { mode: "exclusive" as const, steal: true as const };
+    const lockOptions = storageLockOptions(options.whenBusy, postStealSignal);
     const startStorageRequest = () => {
       const lifetimePromise = requestStorageLock(
         locks,
@@ -1426,8 +2199,6 @@ export class IndexedDBStorage implements StorageBackend {
     let lifetime: Promise<void> | undefined;
     try {
       if (options.verifyStealTarget) {
-        // Attach recovery: acquire exclusive arbitration lock, verify exact target under broker
-        // snapshot, and synchronously submit steal:true before releasing arbLock.
         await requestStorageLock(
           locks,
           arbLockName,
@@ -1439,15 +2210,11 @@ export class IndexedDBStorage implements StorageBackend {
             if (!snapshot || !options.verifyStealTarget!(snapshot)) {
               throw new StealTargetMismatchError();
             }
-            // Synchronous steal submission boundary: from here on preStealSignal is disconnected;
-            // only postStealSignal (dispose) can abort allocateEpoch.
             lifetime = startStorageRequest();
             await grantedPromise;
           },
         );
       } else {
-        // Normal legacy writers & attach non-queuing startup: submit storageLock under shared
-        // arbitration lock and confirm broker visibility before releasing arbLock.
         await requestStorageLock(
           locks,
           arbLockName,
@@ -1788,19 +2555,19 @@ export class IndexedDBStorage implements StorageBackend {
         (sum, bytes) => sum + bytes.byteLength,
         0,
       );
-      const metadata =
-        JSON.stringify({
-          upserts: group.batch.upserts,
-          removes: group.batch.removes,
-          retainedData: group.batch.retainedData,
-          publication: group.batch.publication,
-          keys: Array.from(group.batch.data.keys()),
-        }).length * 2;
-      const base = this.state ? JSON.stringify(this.index(this.state)).length * 2 : 0;
+      const metadata = measurePersistedBatchWireBytes(group.batch);
+      const base = this.state ? measurePersistedIndexWireBytes(this.index(this.state)) : 0;
+      const envelopeBytes = group.envelope.json.length * 2;
       if (
-        metadata + base > STAGING_LIMITS.metadataBytes ||
-        group.envelope.json.length * 2 > STAGING_LIMITS.metadataBytes ||
-        bytes * 6 + (metadata + base + group.envelope.json.length * 2) * 16 > STAGING_LIMITS.bytes
+        metadata + base > this.metadataPolicy.stagingMetadataBytes ||
+        envelopeBytes > this.metadataPolicy.stagingMetadataBytes ||
+        !stagingWithinBudget(
+          bytes * 6,
+          metadata + base,
+          envelopeBytes,
+          this.metadataPolicy,
+          STAGING_LIMITS.bytes,
+        )
       )
         throw new StagingCapacity();
       copy = {
@@ -1820,11 +2587,15 @@ export class IndexedDBStorage implements StorageBackend {
       control.checkAbort();
       await this.initialize();
       if (!this.committedEnvelope || !this.committedRecord) invalidCommit();
-      const envelope = await validateGroup(copy, {
-        index: this.state && this.index(this.state),
-        envelope: this.committedEnvelope,
-        epoch: this.epoch,
-      });
+      const envelope = await validateGroup(
+        copy,
+        {
+          index: this.state && this.index(this.state),
+          envelope: this.committedEnvelope,
+          epoch: this.epoch,
+        },
+        this.metadataPolicy,
+      );
       await this.commit(copy.batch, {
         group: copy,
         envelope,
@@ -1957,12 +2728,14 @@ export class IndexedDBStorage implements StorageBackend {
       storedCommit,
       active,
     ] = await this.indexRecords(signal);
+    const allowLegacy = this.readOnly;
     const stagedEmpty = validateDatabaseLayout(
       this.committedMode,
       format,
       metadataKeys,
       journalKeys,
       dataKeys,
+      allowLegacy,
     );
     const payloadKeys = new Set<string>();
     for (const key of dataKeys) {
@@ -1971,33 +2744,32 @@ export class IndexedDBStorage implements StorageBackend {
     }
     const physical = manifests && validateChunks(dataKeys, manifests);
     const available = physical ? new Set(physical.keys()) : payloadKeys;
-    const decoded = await Promise.all([decodeIndex(first), decodeIndex(second)]);
-    signal?.throwIfAborted();
-    const bases: State["bases"] = [decoded[0], decoded[1]];
-    for (const slot of [0, 1] as const)
-      if (
-        bases[slot] &&
-        (!hasPayloads(bases[slot]!.nodes, available) ||
-          !this.matchSizes(bases[slot]!.nodes, physical))
-      )
-        bases[slot] = undefined;
-    const journals = new Map<number, Journal>();
-    await Promise.all(
-      journalValues.map(async (value, i) => {
-        const entry = await decodeSelection(value);
-        if (
-          validateJournal(entry) &&
-          entry.generation === journalKeys[i] &&
-          hasPayloads(entry.upserts, available) &&
-          this.matchSizes(entry.upserts, physical)
-        )
-          journals.set(entry.generation, entry);
-      }),
+    const { bases, journals } = await decodeBasesAndJournals(
+      first,
+      second,
+      journalValues,
+      journalKeys,
+      available,
+      physical,
+      allowLegacy,
+      signal,
     );
-    signal?.throwIfAborted();
     const newest = recoverIndex(bases, journals, available);
-    if (this.committedMode && !stagedEmpty)
-      await this.recoverRequiredHead(storedCommit, active, newest, physical, journalKeys, dataKeys);
+    if (this.committedMode && !stagedEmpty) {
+      const commitPolicy =
+        this.readOnly && format === LEGACY_STAGED_FORMAT
+          ? LEGACY_NAMESPACE_METADATA_POLICY
+          : this.metadataPolicy;
+      await this.recoverRequiredHead(
+        storedCommit,
+        active,
+        newest,
+        physical,
+        journalKeys,
+        dataKeys,
+        commitPolicy,
+      );
+    }
     if (
       !newest &&
       (metadataKeys.filter(
@@ -2043,7 +2815,7 @@ export class IndexedDBStorage implements StorageBackend {
     }
     if (stagedEmpty) {
       const envelope = initialEnvelope(this.epoch),
-        encoded = await encodeCommit(envelope);
+        encoded = await encodeCommit(envelope, this.metadataPolicy);
       await this.fencedWrite((_data, metadata) => {
         metadata.put(STAGED_FORMAT, "format");
         metadata.put(encoded, "commit");
@@ -2051,9 +2823,7 @@ export class IndexedDBStorage implements StorageBackend {
       this.committedEnvelope = envelope;
       this.committedRecord = encoded;
     }
-    this.readOnlyLegacy = this.readOnly && format !== INDEXEDDB_FORMAT;
-    if (!this.readOnly && !this.committedMode && format !== INDEXEDDB_FORMAT)
-      await this.migrateLegacy(dataKeys, signal);
+    this.readOnlyLegacy = this.readOnly && !isChunkedFormat(format);
     if (this.state)
       this.recordRecovery(
         this.state,
@@ -2069,8 +2839,9 @@ export class IndexedDBStorage implements StorageBackend {
     physical: Map<string, ChunkManifest> | undefined,
     journalKeys: IDBValidKey[],
     dataKeys: IDBValidKey[],
+    policy: typeof this.metadataPolicy | typeof LEGACY_NAMESPACE_METADATA_POLICY,
   ): Promise<void> {
-    const envelope = await decodeCommit(storedCommit);
+    const envelope = await decodeCommit(storedCommit, policy);
     if (
       envelope.head.epoch < 1 ||
       envelope.head.epoch > this.epoch ||
@@ -2088,7 +2859,7 @@ export class IndexedDBStorage implements StorageBackend {
     for (const [key, size] of commitRoots(envelope))
       if (physical?.get(key)?.size !== size) invalidCommit();
     this.committedEnvelope = envelope;
-    this.committedRecord = await encodeCommit(envelope);
+    this.committedRecord = await encodeCommit(envelope, policy);
   }
 
   private recordRecovery(state: State, extra?: readonly string[]): void {
@@ -2100,16 +2871,6 @@ export class IndexedDBStorage implements StorageBackend {
     this.readers.recovery({
       has: (key) => extraRoots.has(key) || state.payloadSizes.has(key),
     });
-  }
-
-  private matchSizes(
-    nodes: readonly PersistedNode[],
-    manifests?: ReadonlyMap<string, ChunkManifest>,
-  ): boolean {
-    return (
-      !manifests ||
-      nodes.every((node) => node.data === undefined || manifests.get(node.data)?.size === node.size)
-    );
   }
 
   private async fencedWrite(
@@ -2151,42 +2912,6 @@ export class IndexedDBStorage implements StorageBackend {
       signal?.removeEventListener("abort", abort);
       this.transactions.delete(tx);
     }
-  }
-
-  private async migrateLegacy(keys: IDBValidKey[], signal?: AbortSignal): Promise<void> {
-    const strings = new Set(keys.filter((key): key is string => typeof key === "string"));
-    for (const key of keys) {
-      if (typeof key === "string") continue;
-      if (
-        !Array.isArray(key) ||
-        key.length !== 2 ||
-        typeof key[0] !== "string" ||
-        !strings.has(key[0]) ||
-        !validInteger(key[1])
-      )
-        chunkError(String(key));
-    }
-    const manifests = new Map<string, ChunkManifest>();
-    for (const key of strings) {
-      const value = await this.readRecord(key, signal);
-      if (!(value instanceof Uint8Array)) chunkError(key);
-      const prepared = await preparePayload(value, signal);
-      signal?.throwIfAborted();
-      await this.fencedWrite((data) => copyLegacyChunks(data, key, prepared), signal);
-      manifests.set(key, prepared.manifest);
-    }
-    if (this.state) {
-      const nodes = Array.from(this.state.nodes.values());
-      if (!this.matchSizes(nodes, manifests)) chunkError("legacy root");
-      for (const base of this.state.bases)
-        if (base && !this.matchSizes(base.nodes, manifests)) chunkError("legacy recovery base");
-      for (const journal of this.state.journals.values())
-        if (!this.matchSizes(journal.upserts, manifests)) chunkError("legacy journal");
-    }
-    await this.fencedWrite((data, metadata) => {
-      for (const [key, manifest] of manifests) data.put(manifest, key);
-      metadata.put(INDEXEDDB_FORMAT, "format");
-    }, signal);
   }
 
   private async commit(batch: PersistenceBatch, committed?: CommittedTransaction): Promise<void> {
