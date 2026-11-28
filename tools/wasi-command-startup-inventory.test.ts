@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import {
+  WASI_COMMAND_STARTUP_INVENTORY,
+  verifyWasiCommandStartupInventory,
+  type WasiCommandStartupRoute,
+} from "./wasi-command-startup-inventory.ts";
+
+const repoRoot = resolve(import.meta.dirname, "..");
+
+test("startup inventory covers every workspace package and matches live sources", () => {
+  verifyWasiCommandStartupInventory(repoRoot);
+  const byId = new Map(WASI_COMMAND_STARTUP_INVENTORY.map((route) => [route.id, route]));
+  assert.equal(byId.get("git-js-interpreter")?.status, "non-wasi-runtime");
+  assert.equal(byId.get("waffle-vfs-benchmark-guest")?.status, "standalone-stock-wasi");
+  assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi");
+  assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
+  assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
+});
+
+test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {
+  const parent = resolve(repoRoot, ".build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-inventory-test-"));
+  try {
+    mkdirSync(resolve(root, "packages/sample"), { recursive: true });
+    writeFileSync(resolve(root, "packages/sample/build.ts"), "export {};\n");
+    writeFileSync(
+      resolve(root, "packages/sample/main.c"),
+      '__attribute__((import_module("runtime_proc"), import_name("cwd"))) extern int cwd(char *, unsigned);\n',
+    );
+    const routes: readonly WasiCommandStartupRoute[] = [
+      {
+        id: "sample-c",
+        packageName: "sample",
+        producer: "c-command",
+        commands: ["sample"],
+        buildRoute: "packages/sample/build.ts",
+        status: "shared-crt",
+        linkedAdmission: "waffle-command-cwd.o",
+        sourceFiles: ["packages/sample/main.c"],
+        note: "negative control",
+      },
+    ];
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, routes),
+      /redundant per-program C runtime_proc\.cwd import/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("inventory rejects stale pending-cutover evidence and uninventoried packages", () => {
+  const parent = resolve(repoRoot, ".build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-inventory-stale-"));
+  try {
+    mkdirSync(resolve(root, "packages/alpha"), { recursive: true });
+    mkdirSync(resolve(root, "packages/beta"), { recursive: true });
+    writeFileSync(resolve(root, "packages/alpha/main.rs"), "fn main() {}\n");
+    const stale: readonly WasiCommandStartupRoute[] = [
+      {
+        id: "alpha",
+        packageName: "alpha",
+        producer: "rust-command",
+        commands: ["alpha"],
+        buildRoute: "packages/alpha/main.rs",
+        status: "pending-cutover",
+        legacyAdapter: "legacy-pwd-adapter",
+        legacyEvidence: [
+          {
+            file: "packages/alpha/main.rs",
+            pattern: /std::env::var\("PWD"\)/,
+            description: "PWD read",
+          },
+        ],
+        cutoverNote: "negative control",
+      },
+    ];
+    assert.throws(() => verifyWasiCommandStartupInventory(root, stale), /stale inventory entry/);
+
+    const missingPackage: readonly WasiCommandStartupRoute[] = [
+      {
+        id: "alpha",
+        packageName: "alpha",
+        producer: "host-command",
+        commands: ["alpha"],
+        buildRoute: "packages/alpha/main.rs",
+        status: "non-wasi-runtime",
+        reason: "fixture",
+      },
+    ];
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, missingPackage),
+      /packages\/beta is missing/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -141,3 +141,93 @@ test("direct Rust adapter imports prove scanner omission without hiding libc", (
     );
   });
 });
+
+function commandCwdModuleBytes(includeRuntimeCwd: boolean, exportStart = true) {
+  const imports = includeRuntimeCwd
+    ? [1].concat(text("runtime_proc").concat(text("cwd"), [0, 0]))
+    : [0];
+  const base = includeRuntimeCwd ? 1 : 0;
+  // Defined functions: _start (base), __waffle_init_command_cwd (base+1),
+  // __wasm_call_ctors (base+2), __wasilibc_set_initial_cwd (base+3).
+  const names = [4].concat(
+    integer(base),
+    text("_start"),
+    integer(base + 1),
+    text("__waffle_init_command_cwd"),
+    integer(base + 2),
+    text("__wasm_call_ctors"),
+    integer(base + 3),
+    text("__wasilibc_set_initial_cwd"),
+  );
+  const exportsSection = exportStart
+    ? section(7, [1].concat(text("_start"), [0], integer(base)))
+    : [];
+  const emptyBody = [2, 0, 0x0b];
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, [1, 0x60, 0, 0]),
+      section(2, imports),
+      section(3, [4, 0, 0, 0, 0]),
+      section(5, [1, 1, 1].concat(integer(4096))),
+      exportsSection,
+      section(10, [4].concat(emptyBody, emptyBody, emptyBody, emptyBody)),
+      section(0, text("name").concat(section(1, names))),
+    ),
+  );
+}
+
+test("verifier enforces shared command-cwd startup ordering and rejects stock/legacy patterns", () => {
+  fixture((path, sdk) => {
+    const tool = resolve(sdk, "bin/llvm-objdump");
+    const setBySymbol = (map: Record<string, string>) => {
+      const cases = Object.entries(map)
+        .map(([symbol, body]) => `  --disassemble-symbols=${symbol}) printf '%s\\n' '${body}' ;;`)
+        .join("\n");
+      writeFileSync(tool, `#!/bin/bash\ncase "$1" in\n${cases}\nesac\n`);
+      chmodSync(tool, 0o755);
+    };
+
+    // Stock binary with no runtime_proc.cwd import passes "none" and fails "shared".
+    writeFileSync(path, commandCwdModuleBytes(false));
+    verifyWasiGuest(path, { sdk, commandCwd: "none" });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /missing runtime_proc\.cwd import/,
+    );
+
+    // Binary with runtime_proc.cwd fails "none".
+    writeFileSync(path, commandCwdModuleBytes(true));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "none" }),
+      /must not import runtime_proc\.cwd/,
+    );
+
+    // Valid shared startup: _start calls __waffle_init_command_cwd (2) before __wasm_call_ctors (3),
+    // and __waffle_init_command_cwd calls runtime_proc.cwd (0) and __wasilibc_set_initial_cwd (4).
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    verifyWasiGuest(path, { sdk, commandCwd: "shared" });
+
+    // Reversed order (constructors before cwd init) is rejected.
+    setBySymbol({
+      _start: "  call 3\n  call 2",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /must run before __wasm_call_ctors/,
+    );
+
+    // Weak no-op hook (does not call runtime_proc.cwd) is rejected even if runtime_proc.cwd is imported elsewhere.
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  nop",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /does not call runtime_proc\.cwd/,
+    );
+  });
+});

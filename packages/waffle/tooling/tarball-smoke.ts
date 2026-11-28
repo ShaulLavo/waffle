@@ -93,10 +93,11 @@ async function run(): Promise<void> {
   )
     throw new Error("archive has the wrong upstream license notice");
   assertWasiLibcBuildInputs(packedRoot);
-  const sourcePatch = await readFile(join(packageRoot, wasiLibcBuildInputs[1]));
-  const packedPatch = await readFile(join(packedRoot, wasiLibcBuildInputs[1]));
-  if (!sourcePatch.equals(packedPatch))
-    throw new Error(`archive changed ${wasiLibcBuildInputs[1]} bytes`);
+  for (const patch of wasiLibcBuildInputs.slice(1)) {
+    const sourcePatch = await readFile(join(packageRoot, patch));
+    const packedPatch = await readFile(join(packedRoot, patch));
+    if (!sourcePatch.equals(packedPatch)) throw new Error(`archive changed ${patch} bytes`);
+  }
   await writeFile(
     join(consumerDirectory, "package.json"),
     JSON.stringify({

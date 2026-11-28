@@ -189,9 +189,16 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   }
 });
 
-test("the native WASI command harness and its guest select libc qualification", () => {
+test("the native WASI command harness and shared command-cwd startup inputs select libc qualification", () => {
   expect(selected("libc", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("libc", "tools/program-build-tools.ts")).toBe(true);
+  expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
+    true,
+  );
   expect(selected("libc", "packages/waffle/tests/fixtures/wasi-command-guest.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
 });
 
 for (const name of ["browser", "libc"]) {

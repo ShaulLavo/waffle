@@ -47,17 +47,35 @@ export interface WasiBuildRecipe {
   readonly env?: Environment;
 }
 
+export interface WasiBuildOptions {
+  /** Link Waffle's shared Preview 1 command-cwd startup object (`waffle-command-cwd.o`). */
+  readonly commandCwd?: boolean;
+}
+
+export type CommandCwdVerification = "shared" | "none";
+
 export interface WasiGuestVerification {
   readonly sdk?: string;
   /** Rust module prefix, for example `waffle_program_support::runtime::wasi`. */
   readonly filesystemAdapter?: string;
+  /**
+   * Verify Waffle's shared Preview 1 command-cwd startup in the final linked binary:
+   * - `"shared"`: `_start` must run shared `runtime_proc.cwd` startup before constructors.
+   * - `"none"`: the binary must not import `runtime_proc.cwd`.
+   */
+  readonly commandCwd?: CommandCwdVerification;
 }
+
+const wasiLibcPatchPaths = [
+  "patches/wasi-libc/preopen-scan.patch",
+  "patches/wasi-libc/command-cwd-startup.patch",
+] as const;
 
 function recipeEnvironment(recipe: WasiBuildRecipe): Environment {
   return recipe.env ?? process.env;
 }
 
-export function wasiBuildConfiguration(recipe: WasiBuildRecipe) {
+export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBuildOptions = {}) {
   const root = resolve(recipe.root);
   const waffle = resolve(recipe.waffle);
   const env = recipeEnvironment(recipe);
@@ -67,16 +85,14 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe) {
     throw new Error("WASI_SDK_PATH must name wasi-sdk 34.0 with wasi-libc 2e6fb9d8ee0c");
   }
   const builder = resolve(waffle, "scripts/build-wasi-libc.sh");
-  const patch = resolve(waffle, "patches/wasi-libc/preopen-scan.patch");
-  const identity = createHash("sha256")
-    .update(sdk)
-    .update(version)
-    .update(readFileSync(builder))
-    .update(readFileSync(patch))
-    .digest("hex");
+  const hash = createHash("sha256").update(sdk).update(version).update(readFileSync(builder));
+  for (const patchPath of wasiLibcPatchPaths) hash.update(readFileSync(resolve(waffle, patchPath)));
+  const identity = hash.digest("hex");
   const directory = resolve(root, ".build/wasi-libc", identity);
   const sysroot = resolve(directory, "sysroot");
   const linker = resolve(sdk, "bin/clang");
+  const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
+  const cLinkFlags = options.commandCwd ? [commandCwdObject] : [];
   const rustflags = [
     "-C",
     "link-self-contained=no",
@@ -90,8 +106,25 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe) {
     `link-arg=--sysroot=${sysroot}`,
     "-C",
     "link-arg=-Wl,--max-memory=268435456",
-  ];
-  return { sdk, builder, directory, sysroot, linker, rustflags, identity };
+  ].concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : []);
+  return {
+    sdk,
+    builder,
+    directory,
+    sysroot,
+    linker,
+    commandCwdObject,
+    cLinkFlags,
+    rustflags,
+    identity,
+  };
+}
+
+function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
+  return (
+    existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a")) &&
+    existsSync(config.commandCwdObject)
+  );
 }
 
 function prepareSysroot(recipe: WasiBuildRecipe) {
@@ -100,10 +133,7 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   const config = wasiBuildConfiguration(recipe);
   const receipt = resolve(config.directory, "recipe.sha256");
   if (existsSync(receipt)) {
-    if (
-      readFileSync(receipt, "utf8") !== config.identity ||
-      !existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a"))
-    ) {
+    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config)) {
       throw new Error(`Incomplete patched libc cache: ${config.directory}`);
     }
     return;
@@ -117,8 +147,8 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
     env: { ...env, WASI_SDK_PATH: config.sdk },
     stdio: "inherit",
   });
-  if (!existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a"))) {
-    throw new Error(`Waffle did not produce a WASI libc archive: ${config.sysroot}`);
+  if (!hasSysrootOutputs(config)) {
+    throw new Error(`Waffle did not produce patched WASI libc outputs: ${config.sysroot}`);
   }
   writeFileSync(receipt, config.identity);
 }
@@ -145,6 +175,7 @@ export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] 
 export function wasiBuildEnvironment(
   recipe: WasiBuildRecipe,
   targetDirectory: string,
+  options: WasiBuildOptions = {},
 ): Environment {
   const [command, args] = wasiSysrootCommand(recipe);
   execFileSync(command, args, {
@@ -152,7 +183,7 @@ export function wasiBuildEnvironment(
     env: recipeEnvironment(recipe),
     stdio: "inherit",
   });
-  return wasiCargoEnvironment(recipe, targetDirectory);
+  return wasiCargoEnvironment(recipe, targetDirectory, options);
 }
 
 // Split from preparation so an async process-group supervisor owns the libc build
@@ -160,9 +191,10 @@ export function wasiBuildEnvironment(
 export function wasiCargoEnvironment(
   recipe: WasiBuildRecipe,
   targetDirectory: string,
+  options: WasiBuildOptions = {},
 ): Environment {
   const env = recipeEnvironment(recipe);
-  const config = wasiBuildConfiguration(recipe);
+  const config = wasiBuildConfiguration(recipe, options);
   const result: Environment = {
     ...env,
     WASI_SDK_PATH: config.sdk,
@@ -464,6 +496,136 @@ function verifyCappedMemory(path: string, bytes: Uint8Array) {
   assert.ok(cappedMemory, `${path}: no capped guest memory found`);
 }
 
+function disassembleSymbol(path: string, sdk: string, symbol: string): string {
+  return execFileSync(
+    resolve(sdk, "bin/llvm-objdump"),
+    [`--disassemble-symbols=${symbol}`, path],
+    { encoding: "utf8" },
+  );
+}
+
+function firstCallOffset(disassembly: string, functionIndex: number): number {
+  const match = new RegExp(`\\bcall\\s+${functionIndex}(?:\\s|$)`).exec(disassembly);
+  return match ? match.index : -1;
+}
+
+function commandCwdSummary(mode?: CommandCwdVerification): string {
+  if (mode === "shared") return ", shared command-cwd startup";
+  if (mode === "none") return ", no runtime_proc.cwd import";
+  return "";
+}
+
+function verifyNamedCommandCwdHook(
+  path: string,
+  sdk: string,
+  names: Map<string, number>,
+  startDisassembly: string,
+  hookIndex: number,
+  ctorsOffset: number,
+  cwdImportIndex: number,
+) {
+  const hookOffset = firstCallOffset(startDisassembly, hookIndex);
+  assert.notEqual(
+    hookOffset,
+    -1,
+    `${path}: _start does not call __waffle_init_command_cwd; shared startup was not linked`,
+  );
+  if (ctorsOffset !== -1) {
+    assert.ok(
+      hookOffset < ctorsOffset,
+      `${path}: __waffle_init_command_cwd must run before __wasm_call_ctors`,
+    );
+  }
+  const hookDisassembly = disassembleSymbol(path, sdk, "__waffle_init_command_cwd");
+  assert.notEqual(
+    firstCallOffset(hookDisassembly, cwdImportIndex),
+    -1,
+    `${path}: __waffle_init_command_cwd does not call runtime_proc.cwd; weak default may have been linked`,
+  );
+  const setterIndex = names.get("__wasilibc_set_initial_cwd");
+  if (setterIndex === undefined) return;
+  assert.notEqual(
+    firstCallOffset(hookDisassembly, setterIndex),
+    -1,
+    `${path}: __waffle_init_command_cwd does not call __wasilibc_set_initial_cwd`,
+  );
+}
+
+function verifySharedCommandCwd(
+  path: string,
+  sdk: string,
+  module: WebAssembly.Module,
+  names: Map<string, number>,
+  cwdImportIndex: number,
+) {
+  assert.notEqual(
+    cwdImportIndex,
+    -1,
+    `${path}: missing runtime_proc.cwd import for shared command-cwd startup`,
+  );
+  assert.ok(
+    WebAssembly.Module.exports(module).some(
+      (entry) => entry.kind === "function" && entry.name === "_start",
+    ),
+    `${path}: shared command-cwd startup requires a _start command export`,
+  );
+  assert.ok(names.has("_start"), `${path}: missing _start function name for startup verification`);
+  const startDisassembly = disassembleSymbol(path, sdk, "_start");
+  const ctorsIndex = names.get("__wasm_call_ctors");
+  const ctorsOffset =
+    ctorsIndex === undefined ? -1 : firstCallOffset(startDisassembly, ctorsIndex);
+  const hookIndex = names.get("__waffle_init_command_cwd");
+  if (hookIndex !== undefined) {
+    verifyNamedCommandCwdHook(
+      path,
+      sdk,
+      names,
+      startDisassembly,
+      hookIndex,
+      ctorsOffset,
+      cwdImportIndex,
+    );
+    return;
+  }
+  const inlineCwdOffset = firstCallOffset(startDisassembly, cwdImportIndex);
+  assert.notEqual(
+    inlineCwdOffset,
+    -1,
+    `${path}: _start neither calls __waffle_init_command_cwd nor invokes runtime_proc.cwd directly`,
+  );
+  if (ctorsOffset !== -1) {
+    assert.ok(
+      inlineCwdOffset < ctorsOffset,
+      `${path}: inlined runtime_proc.cwd startup must run before __wasm_call_ctors`,
+    );
+  }
+}
+
+function verifyCommandCwd(
+  path: string,
+  sdk: string,
+  module: WebAssembly.Module,
+  names: Map<string, number>,
+  mode?: CommandCwdVerification,
+) {
+  if (mode === undefined) return;
+  const functionImports = WebAssembly.Module.imports(module).filter(
+    (entry) => entry.kind === "function",
+  );
+  const cwdImportIndex = functionImports.findIndex(
+    (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
+  );
+  if (mode === "none") {
+    assert.equal(
+      cwdImportIndex,
+      -1,
+      `${path}: standalone stock-WASI or reactor guest must not import runtime_proc.cwd`,
+    );
+    return;
+  }
+  verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
+}
+
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {
   const sdk = options.sdk ?? process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
   const bytes = readFileSync(path);
@@ -479,9 +641,11 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const hasScanner = names.has("__wasilibc_populate_preopens");
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
+  verifyCommandCwd(path, sdk, module, names, options.commandCwd);
   verifyCappedMemory(path, bytes);
+  const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(
-    `Verified ${hasScanner ? "patched preopen scanner" : "no retained libc filesystem code"} and 256 MiB cap: ${path}\n`,
+    `Verified ${hasScanner ? "patched preopen scanner" : "no retained libc filesystem code"}${cwdSummary} and 256 MiB cap: ${path}\n`,
   );
 }
 

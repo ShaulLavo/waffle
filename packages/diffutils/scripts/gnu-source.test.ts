@@ -56,6 +56,8 @@ test("build recipe compiles only optimized diff and cmp guests", async () => {
       directory: "/cache",
       sysroot: "/sysroot",
       linker: "/clang",
+      commandCwdObject: "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o",
+      cLinkFlags: [],
       rustflags: [],
       identity: "test",
     }),
