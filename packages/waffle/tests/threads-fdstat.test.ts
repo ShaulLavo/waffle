@@ -37,16 +37,17 @@ function stream(kind: Stream["kind"], fdflags = 4): Stream {
   return { kind, fdflags, read: unexpected, write: unexpected, readiness: unexpected };
 }
 
+function testResource(kind: Resource["kind"], handle: number): Resource {
+  if (kind === "file") return { kind, handle, offset: 91, append: true, fdflags: 30 };
+  if (kind === "directory") return { kind, handle };
+  return stream(kind);
+}
+
 for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"] as const) {
   test(`canonical fdstat reports ${kind} without rights or I/O`, async () => {
     const fixture = await guestFixture();
     try {
-      const resource: Resource =
-        kind === "file"
-          ? { kind, handle: fixture.resource.handle, offset: 91, append: true, fdflags: 30 }
-          : kind === "directory"
-            ? { kind, handle: fixture.resource.handle }
-            : stream(kind);
+      const resource = testResource(kind, fixture.resource.handle);
       const fd = fixture.descriptors.open(resource, 0n, 0n);
       const entry = fixture.descriptors.get(fd)!;
       const references = entry.description.references;
@@ -54,7 +55,7 @@ for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"]
         kind: "ok",
         value: {
           filetype: { file: 4, directory: 3, pipe: 0, terminal: 2, device: 2, socket: 6 }[kind],
-          flags: kind === "file" ? 31 : kind === "directory" ? 0 : 4,
+          flags: { file: 31, directory: 0, pipe: 4, terminal: 4, device: 4, socket: 4 }[kind],
           rightsBase: 0n,
           rightsInheriting: 0n,
         },
