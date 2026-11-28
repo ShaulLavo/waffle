@@ -97,7 +97,8 @@ export function createSupervisedWaitImports(
       typeof expected === "bigint"
         ? atomicsWait(new BigInt64ArrayConstructor(buffer), address / 8, expected, milliseconds)
         : atomicsWait(new Int32ArrayConstructor(buffer), address / 4, expected, milliseconds);
-    return result === "ok" ? 0 : result === "not-equal" ? 1 : 2;
+    if (result === "ok") return 0;
+    return result === "not-equal" ? 1 : 2;
   }
 
   return {

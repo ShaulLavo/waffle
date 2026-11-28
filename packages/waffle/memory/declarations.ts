@@ -257,12 +257,13 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
   const typesReader = new Reader(sections.get(1) ?? new Uint8Array([0]));
   const types = Array.from({ length: typesReader.u32() }, () => signature(typesReader));
   for (const value of functions) {
-    const parameters =
-      value.module === "wasi" && value.name === "thread-spawn"
-        ? [0x7f]
-        : value.module === "wasi_snapshot_preview1" && Object.hasOwn(threadSignatures, value.name)
-          ? threadSignatures[value.name]
-          : undefined;
+    let parameters: readonly number[] | undefined;
+    if (value.module === "wasi" && value.name === "thread-spawn") parameters = [0x7f];
+    else if (
+      value.module === "wasi_snapshot_preview1" &&
+      Object.hasOwn(threadSignatures, value.name)
+    )
+      parameters = threadSignatures[value.name];
     const results = value.name === "proc_exit" ? [] : [0x7f];
     if (!parameters || !matchesSignature(types[value.type], parameters, results)) fail();
   }

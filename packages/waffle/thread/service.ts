@@ -42,17 +42,18 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   socket: 6,
 };
 const FDFLAG_APPEND = 1;
+function descriptorFlags(resource: Resource): number {
+  if (resource.kind === "directory") return 0;
+  const flags = resource.fdflags ?? 0;
+  if (resource.kind !== "file") return flags;
+  return (flags & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+}
+
 function descriptorStat(entry: Descriptor): ThreadDescriptorStat {
   const resource = entry.resource;
-  const flags =
-    resource.kind === "file"
-      ? ((resource.fdflags ?? 0) & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0)
-      : resource.kind === "directory"
-        ? 0
-        : (resource.fdflags ?? 0);
   return {
     filetype: filetypes[resource.kind],
-    flags,
+    flags: descriptorFlags(resource),
     rightsBase: entry.rightsBase,
     rightsInheriting: entry.rightsInheriting,
   };
@@ -70,6 +71,14 @@ interface Operation {
   readonly fdflags: number;
   readonly completions: Set<FilesystemCompletion>;
   retained: boolean;
+}
+
+function operationRight(kind: ThreadOperation["kind"]): bigint {
+  if (kind === "read") return RIGHT_FD_READ;
+  if (kind === "write") return RIGHT_FD_WRITE;
+  if (kind === "tell") return RIGHT_FD_TELL;
+  if (kind === "seek") return RIGHT_FD_SEEK;
+  return RIGHT_FD_FILESTAT_GET;
 }
 
 /** Internal embedding only. Its owner must drain before the filesystem reap fence. */
@@ -318,12 +327,10 @@ export class ThreadService {
     const request = operation.request;
     if (request.kind === "tell") return { kind: "ok", value: position };
     if (request.kind === "seek") {
-      const base =
-        request.whence === "end"
-          ? (await this.request(operation, "stat", [resource.handle])).size
-          : request.whence === "current"
-            ? position
-            : 0;
+      let base = 0;
+      if (request.whence === "end")
+        base = (await this.request(operation, "stat", [resource.handle])).size;
+      else if (request.whence === "current") base = position;
       const next = base + request.offset;
       this.position(next);
       this.live();
@@ -508,16 +515,7 @@ export class ThreadService {
   }
 
   private rights({ pin, request }: Operation): void {
-    const right =
-      request.kind === "read"
-        ? RIGHT_FD_READ
-        : request.kind === "write"
-          ? RIGHT_FD_WRITE
-          : request.kind === "tell"
-            ? RIGHT_FD_TELL
-            : request.kind === "seek"
-              ? RIGHT_FD_SEEK
-              : RIGHT_FD_FILESTAT_GET;
+    const right = operationRight(request.kind);
     if ((pin.rightsBase & right) !== right) throw new FilesystemError(76);
     if (
       "position" in request &&

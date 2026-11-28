@@ -54,7 +54,23 @@ test("bootstrap URL and parsed identity diagnostics disclose classes only", () =
     expect(bootstrapIdentityClasses(input, binding)).toBe("url=unavailable marker=absent");
 });
 
-for (const mismatch of ["handle", "url", "identity"] as const) {
+for (const { mismatch, message, expectedCalls } of [
+  {
+    mismatch: "handle",
+    message: "SafariDriver bootstrap ownership changed: check=handle url=not-read",
+    expectedCalls: ["handle"],
+  },
+  {
+    mismatch: "url",
+    message: "SafariDriver bootstrap ownership changed: check=url url=about:blank",
+    expectedCalls: ["handle", "url"],
+  },
+  {
+    mismatch: "identity",
+    message: "SafariDriver bootstrap document changed: url=bootstrap marker=different",
+    expectedCalls: ["handle", "url", "identity"],
+  },
+]) {
   test(`actual Safari observation ${mismatch} refusal keeps short-circuit command order`, async () => {
     const calls: string[] = [];
     const driver = new SafariDriver("cpu-device", "unused", undefined, "unused-receipt");
@@ -71,20 +87,8 @@ for (const mismatch of ["handle", "url", "identity"] as const) {
       calls.push("identity");
       return JSON.stringify({ url: binding.bootstrapURL, marker: "foreign-private-marker" });
     };
-    const expected =
-      mismatch === "handle"
-        ? "SafariDriver bootstrap ownership changed: check=handle url=not-read"
-        : mismatch === "url"
-          ? "SafariDriver bootstrap ownership changed: check=url url=about:blank"
-          : "SafariDriver bootstrap document changed: url=bootstrap marker=different";
-    await expect(driver.observe(binding)).rejects.toThrow(expected);
-    expect(calls).toEqual(
-      mismatch === "handle"
-        ? ["handle"]
-        : mismatch === "url"
-          ? ["handle", "url"]
-          : ["handle", "url", "identity"],
-    );
+    await expect(driver.observe(binding)).rejects.toThrow(message);
+    expect(calls).toEqual(expectedCalls);
   });
 }
 

@@ -16,13 +16,12 @@ test("changed or unknown upstream build sources fail closed", () => {
 
 test("grouped coreutils invocations become explicit single-program Cargo calls", () => {
   const builds = singleProgramBuilds(
-    ["-p", "waffle-cut", "-p", "waffle-tr", "-p", "waffle-clear", "--bins"],
-    ["cut", "tr", "clear"],
+    ["-p", "waffle-cut", "-p", "waffle-tr", "--bins"],
+    ["cut", "tr"],
   );
   assert.deepEqual(builds, [
     { program: "cut", args: ["-p", "waffle-cut", "--bin", "cut"] },
     { program: "tr", args: ["-p", "waffle-tr", "--bin", "tr"] },
-    { program: "clear", args: ["-p", "waffle-clear", "--bin", "clear"] },
   ]);
   assert.deepEqual(
     singleProgramBuilds(

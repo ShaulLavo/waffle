@@ -120,13 +120,8 @@ export function generatedRuntimeThreadModule(
       initial: i32(0).concat(call(0), [0x1a], wait64(0)),
       secondary: i32(0).concat(call(1)),
     });
-  return guestModule({
-    imports: [spawnImport],
-    initial:
-      selected === "cpu"
-        ? [0x03, 0x40, 0x0c, 0, 0x0b]
-        : selected === "wait32"
-          ? wait32(0)
-          : wait64(0),
-  });
+  let initial: number[];
+  if (selected === "cpu") initial = [0x03, 0x40, 0x0c, 0, 0x0b];
+  else initial = selected === "wait32" ? wait32(0) : wait64(0);
+  return guestModule({ imports: [spawnImport], initial });
 }

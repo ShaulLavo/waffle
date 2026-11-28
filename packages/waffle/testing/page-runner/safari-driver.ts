@@ -75,6 +75,15 @@ function failureName(error: unknown): string | null {
   if (descriptor) return typeof name === "string" && errorNames.has(name) ? name : null;
   return errorPrototypes.get(Object.getPrototypeOf(error)) ?? null;
 }
+function requestAbort(
+  request: AbortSignal,
+  caller: AbortSignal,
+  deadline: AbortSignal,
+): CommandFailure["abort"] {
+  if (caller.aborted && request.reason === caller.reason) return "caller";
+  if (deadline.aborted && request.reason === deadline.reason) return "deadline";
+  return request.aborted ? "unknown" : null;
+}
 const w3cErrors = new Set([
   "element click intercepted",
   "element not interactable",
@@ -566,14 +575,7 @@ export class SafariDriver implements Driver {
             settledAt: performance.now(),
             stage,
             status,
-            abort:
-              signal.aborted && requestSignal.reason === signal.reason
-                ? "caller"
-                : deadline.aborted && requestSignal.reason === deadline.reason
-                  ? "deadline"
-                  : requestSignal.aborted
-                    ? "unknown"
-                    : null,
+            abort: requestAbort(requestSignal, signal, deadline),
           },
           error,
           errorCode,

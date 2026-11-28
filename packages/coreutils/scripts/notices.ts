@@ -6,6 +6,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { generateRustNotices } from "../../../tools/program-notices.ts";
 import { prepareChecksumSource } from "./prepare-checksum-source.ts";
 import fileOperations from "../provenance/file-operations.source.json" with { type: "json" };
+import clearSource from "../provenance/clear.source.json" with { type: "json" };
 import envSource from "../provenance/env.source.json" with { type: "json" };
 import envProvenance from "../vendor/uutils-env/provenance.json" with { type: "json" };
 
@@ -92,6 +93,16 @@ for (const [path, digest] of Object.entries(envProvenance.files)) {
   );
 }
 output += `## uutils env source\n\n${envSource.repository} at ${envSource.revision}. Local WASI changes are recorded in vendor/uutils-env/wasi.patch.\n\n`;
+const clearLicense = await readFile(resolve(root, clearSource.license.localPath));
+assert.equal(
+  createHash("sha256").update(clearLicense).digest("hex"),
+  clearSource.license.sha256,
+  "Pinned ncurses license digest",
+);
+output += `## ${clearSource.upstream.name} ${clearSource.upstream.version} / ${clearSource.license.upstreamPath}\n\nSource archive: ${clearSource.upstream.archive} (SHA-256 ${clearSource.upstream.archiveSha256}).\nLocal WASI adaptations are recorded in ${clearSource.localFiles.patch.path} and ${clearSource.localFiles.termiosShim.path}.\n\n${clearLicense
+  .toString("utf8")
+  .replaceAll("\r\n", "\n")
+  .replace(/[ \t]+$/gm, "")}\n\n`;
 await include(`uutils coreutils ${fileOperations.revision}`, upstreamRoot);
 // The isolated checksum workspace resolves its patched dependency from the owned source.
 prepareChecksumSource();
@@ -102,7 +113,6 @@ generateRustNotices({
     "waffle-cut",
     "waffle-tr",
     "waffle-wc",
-    "waffle-clear",
     "waffle-echo",
     "waffle-date",
   ],

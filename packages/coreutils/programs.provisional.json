@@ -22,7 +22,7 @@
     "uniq": { "path": "/usr/bin/uniq", "aliases": ["/bin/uniq"], "execution": "wasi" },
     "wc": { "path": "/usr/bin/wc", "aliases": ["/bin/wc"], "execution": "wasi-scalar", "crate": "crates/wc" },
     "which": { "path": "/usr/bin/which", "aliases": ["/bin/which"], "execution": "wasi" },
-    "clear": { "path": "/usr/bin/clear", "aliases": ["/bin/clear"], "execution": "wasi", "crate": "crates/clear" },
+    "clear": { "path": "/usr/bin/clear", "aliases": ["/bin/clear"], "execution": "wasi", "source": "ncurses-6.6" },
     "b2sum": { "path": "/usr/bin/b2sum", "aliases": ["/bin/b2sum"], "execution": "wasi", "crate": "crates/checksums" },
     "cksum": { "path": "/usr/bin/cksum", "aliases": ["/bin/cksum"], "execution": "wasi", "crate": "crates/checksums" },
     "md5sum": { "path": "/usr/bin/md5sum", "aliases": ["/bin/md5sum"], "execution": "wasi", "crate": "crates/checksums" },

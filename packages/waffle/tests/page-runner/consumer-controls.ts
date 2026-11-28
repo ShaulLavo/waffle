@@ -303,11 +303,9 @@ function checkControl(
   produced: number,
   verified: boolean,
 ): void {
-  const expected = ["pass", "slow-seed"].includes(mode)
-    ? 0
-    : ["late-error", "wrong-allocation"].includes(mode)
-      ? 2
-      : 1;
+  let expected = 1;
+  if (["pass", "slow-seed"].includes(mode)) expected = 0;
+  else if (["late-error", "wrong-allocation"].includes(mode)) expected = 2;
   if (
     result.exit !== expected ||
     produced !== 1 ||

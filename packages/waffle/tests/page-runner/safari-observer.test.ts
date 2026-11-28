@@ -412,13 +412,16 @@ for (const control of ["frame", "loader", "target", "document", "lifetime"]) {
     const ledger = await f.observer.attach();
     f.navigate();
     ledger.navigationComplete();
+    let loaderId = "original";
+    if (control === "loader") loaderId = "";
+    else if (control === "lifetime") loaderId = "replacement";
     f.inner(
       {
         method: "Network.requestWillBeSent",
         params: {
           requestId: "payload",
           frameId: control === "frame" ? "" : "main",
-          loaderId: control === "loader" ? "" : control === "lifetime" ? "replacement" : "original",
+          loaderId,
           documentURL:
             control === "document" ? "https://owned.test/other" : "https://owned.test/case",
           request: { url: "https://owned.test/payload.wasm" },
