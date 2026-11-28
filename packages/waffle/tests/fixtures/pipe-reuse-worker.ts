@@ -1,9 +1,7 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
-import { isolatedPipes } from "./pipes-intrinsics.ts";
 
-const { pipes, atomics: A, hooks } = isolatedPipes();
-const { attachPipeEndpoint } = pipes;
-self.onmessage = ({
+const isolated = import("./pipes-intrinsics.ts").then(({ isolatedPipes }) => isolatedPipes());
+self.onmessage = async ({
   data,
 }: MessageEvent<{
   handle: PipeEndpointHandle;
@@ -12,7 +10,8 @@ self.onmessage = ({
   /** For "hold": the pause point to stop at, holding whatever the operation holds there. */
   point?: string;
 }>) => {
-  const endpoint = attachPipeEndpoint(data.handle);
+  const { pipes, atomics: A, hooks } = await isolated;
+  const endpoint = pipes.attachPipeEndpoint(data.handle);
   if (data.operation === "hold") {
     let paused = false;
     hooks.pipePause = (point) => {

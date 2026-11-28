@@ -130,7 +130,7 @@
       }
     },
     {
-      "files": ["proc/abi.ts", "proc/pipes.ts"],
+      "files": ["proc/abi.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -159,7 +159,6 @@
         "fs/client.ts",
         "proc/abi.ts",
         "proc/directory.ts",
-        "proc/pipes.ts",
         "proc/supervisor.ts",
         "proc/worker-broker.ts",
         "tests/process-recycling-browser-runner.ts"
