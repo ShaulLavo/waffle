@@ -27,6 +27,9 @@ function resultFor(
 ) {
   const killed = ["kill-start", "cpu", "wait32", "wait64"].includes(selected);
   const stock = stockThreadCase(selected);
+  let output = "";
+  if (stock) output = `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`;
+  else if (selected === "join") output = "c";
   return {
     selected,
     fixtureSha256,
@@ -37,11 +40,7 @@ function resultFor(
     workers: 6,
     stopped: 6,
     fenceBlocked: killed,
-    output: stock
-      ? `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`
-      : selected === "join"
-        ? "c"
-        : "",
+    output,
     backingObservation: { samples: 3, peakAliases: 3 },
     sharedGuests: [
       {

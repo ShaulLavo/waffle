@@ -217,12 +217,10 @@ export class FrameworkTraceOwner {
       return true;
     }
     this.slots.add(key);
-    const authorization = slot === "authorize";
-    const group = authorization
-      ? this.authorizationConsumers
-      : slot === "body"
-        ? this.liveConsumers
-        : this.evidence;
+    let group: Set<Promise<void>>;
+    if (slot === "authorize") group = this.authorizationConsumers;
+    else if (slot === "body") group = this.liveConsumers;
+    else group = this.evidence;
     const joined = this.own(outgoing, group, () =>
       this.receive(incoming, outgoing, url, role, slot),
     );
@@ -347,12 +345,9 @@ export class FrameworkTraceOwner {
   private commandJoined(): void {
     const completion = this.completing;
     this.completing = undefined;
-    const joined =
-      completion?.kind === "checkpoint"
-        ? this.checkpointJoin
-        : completion?.kind === "release"
-          ? this.releaseJoin
-          : undefined;
+    let joined: Operation<void> | undefined;
+    if (completion?.kind === "checkpoint") joined = this.checkpointJoin;
+    else if (completion?.kind === "release") joined = this.releaseJoin;
     if (joined) {
       this.liveConsumers.delete(joined.promise);
       joined.resolve();
@@ -467,11 +462,9 @@ export class FrameworkTraceOwner {
   }
   result(): TraceSettlement {
     if (this.sealed) return this.sealed;
-    const retained = this.artifact
-      ? { kind: "terminal-unconfirmed" as const, text: this.artifact.text }
-      : this.prefix === undefined
-        ? null
-        : { kind: "prefix" as const, text: this.prefix };
+    let retained: Extract<TraceSettlement, { status: "incomplete" }>["retained"] = null;
+    if (this.artifact) retained = { kind: "terminal-unconfirmed", text: this.artifact.text };
+    else if (this.prefix !== undefined) retained = { kind: "prefix", text: this.prefix };
     return (this.sealed = {
       status: "incomplete",
       reason: this.failure ?? "missing-cleanup-response",
