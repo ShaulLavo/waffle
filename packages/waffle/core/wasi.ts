@@ -240,17 +240,30 @@ function guestPathname(bytes: Uint8Array, ptr: number, len: number): string {
 /** `runtime_fs.path_probe` kinds: 1 a regular file, 2 a directory. */
 const PROBE_KINDS: readonly (ProbeKind | undefined)[] = [undefined, "file", "directory"];
 
-/** A path_probe list contains one to PROBE_PATH_LIMIT NUL-terminated byte paths. */
+function probePathEnds(input: Uint8Array): number[] | undefined {
+  if (input[input.length - 1] !== 0) return undefined;
+  const ends: number[] = [];
+  for (let at = 0; at < input.length; at++) {
+    if (input[at] !== 0) continue;
+    if (ends.length === PROBE_PATH_LIMIT) return undefined;
+    ends.push(at);
+  }
+  return ends.at(-1) === input.length - 1 ? ends : undefined;
+}
+
+/** Frame the list before copying guest memory. Recheck framing in each private snapshot. */
 function probePathnames(input: Uint8Array): string[] | undefined {
-  const bytes = snapshotPathBytes(input);
-  if (bytes[bytes.length - 1] !== 0) return undefined;
+  const ends = probePathEnds(input);
+  if (!ends) return undefined;
   const paths: string[] = [];
   let start = 0;
-  for (let at = 0; at < bytes.length; at++) {
-    if (bytes[at] !== 0) continue;
-    if (paths.length === PROBE_PATH_LIMIT) return undefined;
-    paths.push(decodePathBytes(bytes.subarray(start, at)));
-    start = at + 1;
+  for (const end of ends) {
+    const frame = snapshotPathBytes(input.subarray(start, end + 1));
+    if (frame[frame.length - 1] !== 0) return undefined;
+    const path = decodePathBytes(frame.subarray(0, frame.length - 1));
+    if (path.includes("\0")) return undefined;
+    paths.push(path);
+    start = end + 1;
   }
   return paths;
 }
@@ -1089,10 +1102,10 @@ export class Wasi {
     found >>>= 0;
     const bytes = this.bytes();
     if (ptr + len > bytes.length || found + 4 > bytes.length) return EFAULT;
-    const paths = probePathnames(bytes.subarray(ptr, ptr + len));
-    if (paths === undefined) return EINVAL;
     const wanted = PROBE_KINDS[kind >>> 0];
     if (wanted === undefined) return EINVAL;
+    const paths = probePathnames(bytes.subarray(ptr, ptr + len));
+    if (paths === undefined) return EINVAL;
     const entry = this.descriptors.get(fd >>> 0);
     if (!entry) return EBADF;
     if (entry.resource.kind !== "directory") return ENOTDIR;
