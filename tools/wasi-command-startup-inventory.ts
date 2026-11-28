@@ -225,29 +225,21 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     reason: "Portable wasm32-unknown-unknown virtual network module has no WASI CRT.",
   },
 
-  // Maintained C Preview 1 command producers (subsequent cutover PRs dependent on this foundation)
+  // Maintained C Preview 1 command producers
   {
     id: "grep-freebsd-c",
     packageName: "grep",
     producer: "c-command",
     commands: ["grep"],
     buildRoute: "packages/grep/scripts/build-grep.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/grep/patches/freebsd-grep-wasi.patch",
-        pattern: /import_module\("runtime_proc"\),\s*import_name\("cwd"\)/,
-        description: "FreeBSD grep patch still declares a per-program runtime_proc.cwd import",
-      },
-      {
-        file: "packages/grep/patches/freebsd-grep-wasi.patch",
-        pattern: /if \(chdir\(buf\) != 0\)/,
-        description: "FreeBSD grep patch still calls chdir() manually at startup",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/grep/patches/freebsd-grep-wasi.patch",
+      "packages/grep/scripts/build-grep.ts",
+      "packages/grep/src/index.ts",
     ],
-    cutoverNote:
-      "Cut over to waffle-command-cwd.o and delete the per-program runtime_proc.cwd/chdir block from freebsd-grep-wasi.patch.",
+    note: "FreeBSD grep links shared waffle-command-cwd.o; per-program runtime_proc.cwd/chdir startup was removed from freebsd-grep-wasi.patch.",
   },
   {
     id: "awk-onetrueawk-c",
@@ -255,17 +247,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["awk"],
     buildRoute: "packages/awk/scripts/build-awk.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/awk/patches/wasi-unsupported-ops.patch",
-        pattern: /getenv\("PWD"\)/,
-        description: "Awk patch still initializes cwd from PWD",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/awk/patches/wasi-unsupported-ops.patch",
+      "packages/awk/scripts/build-awk.ts",
+      "packages/awk/src/index.ts",
     ],
-    cutoverNote:
-      'Cut over to waffle-command-cwd.o, remove getenv("PWD")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.',
+    note: "One True Awk links shared waffle-command-cwd.o; PWD chdir startup was removed from wasi-unsupported-ops.patch and native WASI checks run through tools/program-wasi-command.ts.",
   },
   {
     id: "diffutils-gnu-c",
@@ -273,16 +262,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["diff", "cmp"],
     buildRoute: "packages/diffutils/scripts/build-diffutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/diffutils/scripts/build-diffutils.ts",
-        pattern: /wasiBuildConfiguration/,
-        description: "diffutils builds against patched sysroot without commandCwd opt-in yet",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/diffutils/patches/gnu-wasi.patch",
+      "packages/diffutils/scripts/build-diffutils.ts",
+      "packages/diffutils/src/index.ts",
     ],
-    cutoverNote: "Cut over build-diffutils.ts to link waffle-command-cwd.o for diff and cmp.",
+    note: "GNU diff and cmp link shared waffle-command-cwd.o through build-diffutils.ts and run native WASI checks through tools/program-wasi-command.ts.",
   },
   {
     id: "python-cpython-c",

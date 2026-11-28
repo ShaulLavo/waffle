@@ -2,13 +2,13 @@
 
 This package runs the pinned 20260426 release of The One True Awk. It is not a handwritten evaluator or a translation into TypeScript. The bounded fixture corpus covers the common agent workflows of field selection, `FS` and `OFS`, patterns and actions, `BEGIN` and `END`, `NR` and `NF`, stdin and file arguments, `-F` and `-v`, arithmetic, formatting, associative arrays, substitutions, regular expressions, multi-file iteration, exit statuses, and diagnostics.
 
-The native oracle is compiled from this same source archive and patch, with the WASI-only guards inactive. It does not invoke system `awk`, `gawk`, `mawk`, or another host implementation. Oracle observations are committed as fixture data and are compared with the actual Wasm guest under Wasmtime. The enabled Waffle acceptance suite also checks the generated guest through the real runtime. The normal `programs:awk` command runs native, Wasmtime and merged-source runtime checks before package archive readback.
+The native oracle is compiled from this same source archive and patch, with the WASI-only guards inactive. It does not invoke system `awk`, `gawk`, `mawk`, or another host implementation. Oracle observations are committed as fixture data and are compared with the actual Wasm guest through Waffle's Node WASI command harness (`tools/program-wasi-command.ts`). The enabled Waffle acceptance suite also checks the generated guest through the real runtime. The normal `programs:awk` command runs native, Node command-harness, and merged-source runtime checks before package archive readback.
 
-## Guest behavior checked with Wasmtime
+## Guest behavior checked with the command harness
 
 - Standard onetrue-awk program evaluation, including records, fields, variables, arrays, functions, arithmetic, formatting, regular expressions, `sub` and `gsub`, stdin, and named files.
 - `-F`, `-v`, `-f`, and `--version` as provided by the upstream CLI. Upstream also supports `--`; the fixture corpus does not explicitly cover it.
-- Preview 1 stdin and file descriptors.
+- Preview 1 stdin, file descriptors, and shared `waffle-command-cwd.o` startup from `runtime_proc.cwd` with `PWD` absent or forged.
 
 The Waffle suite checks `/usr/bin/awk` and `/bin/awk` as aliases of one lazy program payload. It checks zero-fetch registration, one payload fetch across all fixtures, caller-owned filesystem and process-service reuse, replacement-file preservation and runtime ownership. Removal waits for physical guest stop. The nonterminating guest returns `{ kind: "signaled", code: 2, status: 130 }` after SIGINT.
 

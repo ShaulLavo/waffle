@@ -1,18 +1,16 @@
 --- a/main.c
 +++ b/main.c
-@@ -30,7 +30,11 @@
+@@ -30,7 +30,9 @@
  #include <locale.h>
  #include <stdlib.h>
  #include <string.h>
 +#ifndef __wasi__
  #include <signal.h>
-+#else
-+#include <unistd.h>
 +#endif
  #include "awk.h"
  
  extern	char	**environ;
-@@ -55,6 +59,7 @@
+@@ -55,6 +57,7 @@
  
  size_t	awk_mb_cur_max = 1;
  
@@ -20,7 +18,7 @@
  static noreturn void fpecatch(int n
  #ifdef SA_SIGINFO
  	, siginfo_t *si, void *uc
-@@ -101,6 +106,8 @@
+@@ -101,6 +104,8 @@
  #endif
  	    );
  }
@@ -29,18 +27,7 @@
  
  /* Can this work with recursive calls?  I don't think so.
  void segvcatch(int n)
-@@ -140,12 +147,18 @@
- 	setlocale(LC_NUMERIC, "C"); /* for parsing cmdline & prog */
- 	awk_mb_cur_max = MB_CUR_MAX;
- 	cmdname = argv[0];
-+#ifdef __wasi__
-+	const char *pwd = getenv("PWD");
-+	if (pwd != NULL && chdir(pwd) != 0)
-+		FATAL("cannot change directory to %s", pwd);
-+#endif
- 	if (argc == 1) {
- 		fprintf(stderr,
- 		  "usage: %s [-F fs | --csv] [-v var=value] [-f progfile | 'prog'] [file ...]\n",
+@@ -146,6 +151,7 @@
  		  cmdname);
  		exit(1);
  	}
@@ -48,7 +35,7 @@
  #ifdef SA_SIGINFO
  	{
  		struct sigaction sa;
-@@ -156,6 +169,7 @@
+@@ -156,6 +162,7 @@
  	}
  #else
  	(void)signal(SIGFPE, fpecatch);

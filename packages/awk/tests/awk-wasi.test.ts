@@ -100,6 +100,84 @@ async function proveUnsupported(session: FamilyAcceptanceSession): Promise<void>
   }
 }
 
+async function proveCommandCwd(session: FamilyAcceptanceSession): Promise<void> {
+  await session.filesystem.writeFile("/prog.awk", '{ print "WRONG-ROOT-SCRIPT" }\n');
+  await session.filesystem.writeFile("/input.txt", "wrong-root-data\n");
+  const scenarios: readonly {
+    readonly label: string;
+    readonly cwd: string;
+    readonly env: Record<string, string>;
+    readonly expectedPwd: string;
+  }[] = [
+    {
+      label: "non-root relative awk with PWD absent",
+      cwd: "/awk-cwd/nested",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C.UTF-8" },
+      expectedPwd: "",
+    },
+    {
+      label: "non-root relative awk with forged PWD=/",
+      cwd: "/awk-cwd/nested",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C.UTF-8", PWD: "/" },
+      expectedPwd: "/",
+    },
+    {
+      label: "UTF-8 non-root relative awk with forged PWD=/absent",
+      cwd: "/awk-cwd/café",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C.UTF-8", PWD: "/absent" },
+      expectedPwd: "/absent",
+    },
+  ];
+  for (const scenario of scenarios) {
+    await session.filesystem.mkdirp(scenario.cwd);
+    await session.filesystem.writeFile(
+      `${scenario.cwd}/prog.awk`,
+      '{ print $0 "|" ENVIRON["PWD"]; print $0 > "out.txt" }\n',
+    );
+    await session.filesystem.writeFile(`${scenario.cwd}/input.txt`, "nested-data\n");
+    const stdinFd = session.filledPipe("");
+    try {
+      const result = await bounded(
+        scenario.label,
+        session.exec({
+          executable: "/usr/bin/awk",
+          argv: ["awk", "-f", "prog.awk", "input.txt"],
+          cwd: scenario.cwd,
+          env: scenario.env,
+          fds: [
+            { child: 0, parent: stdinFd },
+            { child: 1, parent: 1 },
+            { child: 2, parent: 2 },
+          ],
+        }),
+      );
+      assert.deepEqual(
+        result.exit,
+        { kind: "exited", code: 0, status: 0 },
+        `${scenario.label}: ${decoder.decode(result.stderr)}`,
+      );
+      assert.equal(decoder.decode(result.stderr), "", scenario.label);
+      assert.equal(
+        decoder.decode(result.stdout),
+        `nested-data|${scenario.expectedPwd}\n`,
+        scenario.label,
+      );
+      assert.equal(
+        decoder.decode(await session.filesystem.readFile(`${scenario.cwd}/out.txt`)),
+        "nested-data\n",
+        scenario.label,
+      );
+      assert.equal(
+        await session.filesystem.lookup("/out.txt"),
+        undefined,
+        `${scenario.label}: must not write into /`,
+      );
+    } finally {
+      session.descriptors.close(stdinFd);
+    }
+  }
+}
+
 async function proveStopFence(session: FamilyAcceptanceSession): Promise<void> {
   const fixture = {
     name: "nonterminating awk",
@@ -222,6 +300,7 @@ test("real optional awk shares one lazy payload, borrows its runtime, and retire
       },
       cases: [
         { name: "native oracle through onDemand", family: "coreutils", run: proveAwk },
+        { name: "shared command-cwd ignores absent or forged PWD", family: "coreutils", run: proveCommandCwd },
         { name: "unsupported host operations fail", family: "coreutils", run: proveUnsupported },
         {
           name: "nontermination and physical disposal fence",
