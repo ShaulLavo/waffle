@@ -904,9 +904,7 @@ jobs:
         if: steps.select.outputs.jq == 'true'
         id: jq-cache
         with:
-          path: |
-            packages/jq/.build
-            packages/jq/.sources
+          path: packages/jq/.sources
           key: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-${{ hashFiles('bun.lock', 'packages/jq/sources.lock.json', 'packages/jq/LICENSE.jq', 'packages/jq/licenses/**', 'packages/jq/scripts/**', 'packages/jq/src/**', 'packages/jq/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/program-wasi-command.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-
       - uses: actions/cache@v4

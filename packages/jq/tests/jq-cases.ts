@@ -109,7 +109,7 @@ export const jqCases: readonly JqCase[] = [
   },
   {
     name: "oniguruma unicode scan and splits",
-    args: ["-c", '{words: [scan("\\p{L}+")], parts: [splits("\\s*,\\s*")]}'],
+    args: ["-c", '{words: [scan("\\\\p{L}+")], parts: [splits("\\\\s*,\\\\s*")]}'],
     stdin: '"שלום, café, 42"',
   },
   {

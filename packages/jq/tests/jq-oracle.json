@@ -148,9 +148,9 @@
       "stderr": ""
     },
     "oniguruma unicode scan and splits": {
-      "exit": 3,
-      "stdout": "",
-      "stderr": "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\p\"') at <top-level>, line 1, column 16:\n    {words: [scan(\"\\p{L}+\")], parts: [splits(\"\\s*,\\s*\")]}\n                   ^^\njq: error: Invalid escape at line 1, column 4 (while parsing '\"\\s\"') at <top-level>, line 1, column 43:\n    {words: [scan(\"\\p{L}+\")], parts: [splits(\"\\s*,\\s*\")]}\n                                              ^^\njq: error: Invalid escape at line 1, column 4 (while parsing '\"\\s\"') at <top-level>, line 1, column 47:\n    {words: [scan(\"\\p{L}+\")], parts: [splits(\"\\s*,\\s*\")]}\n                                                  ^^\njq: 3 compile errors\n"
+      "exit": 0,
+      "stdout": "{\"words\":[\"שלום\",\"café\"],\"parts\":[\"שלום\",\"café\",\"42\"]}\n",
+      "stderr": ""
     },
     "decNumber literal preservation": {
       "exit": 0,

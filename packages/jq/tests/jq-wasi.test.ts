@@ -323,8 +323,9 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
   const root = scratchRoot();
   mkdirSync(root, { recursive: true });
   const consumer = mkdtempSync(resolve(root, "waffle-jq-packed-"));
-  const jqArchive = packProgramPackage(packageRoot);
+  let jqArchive: string | undefined;
   try {
+    jqArchive = packProgramPackage(packageRoot);
     const runtimeArchive = resolve(consumer, "waffle-runtime-local.tgz");
     execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", runtimeArchive], {
       cwd: resolve(workspaceRoot, "packages/waffle"),
@@ -473,6 +474,6 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
     });
   } finally {
     rmSync(consumer, { recursive: true, force: true });
-    rmSync(jqArchive, { force: true });
+    if (jqArchive) rmSync(jqArchive, { force: true });
   }
 }, 120_000);
