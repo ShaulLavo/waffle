@@ -19,18 +19,14 @@ export function startFailure(error: unknown): Extract<ProcessExit, { kind: "star
     errorInstance(error, ProcessError) || errorInstance(error, FilesystemError)
       ? error.errno
       : undefined;
-  const known = (objectKeys(failures) as StartFailure[]).find(
+  let failure = (objectKeys(failures) as StartFailure[]).find(
     (name) => failures[name].wasi === wasi,
   );
-  const failure: StartFailure =
-    errorInstance(error, RangeErrorConstructor) || wasi === 48
-      ? "ENOMEM"
-      : wasi === 6 || wasi === 33 || wasi === 41 || wasi === 51
-        ? "EAGAIN"
-        : (known ??
-          (typeof name === "string" && objectHasOwn(failures, name)
-            ? (name as StartFailure)
-            : "EIO"));
+  if (errorInstance(error, RangeErrorConstructor) || wasi === 48) failure = "ENOMEM";
+  else if (wasi === 6 || wasi === 33 || wasi === 41 || wasi === 51) failure = "EAGAIN";
+  else if (failure === undefined && typeof name === "string" && objectHasOwn(failures, name))
+    failure = name as StartFailure;
+  failure ??= "EIO";
   return { kind: "start-failed", code: failures[failure].code, error: failure, status: null };
 }
 
@@ -38,12 +34,12 @@ export function startFailure(error: unknown): Extract<ProcessExit, { kind: "star
 export function spawnError(error: unknown): ProcessError {
   if (errorInstance(error, ExecutionUnwind)) throw error;
   if (errorInstance(error, ProcessError) && error.errno !== 41) return error;
-  const errno = errorInstance(error, RangeErrorConstructor)
-    ? 48
-    : errorInstance(error, ProcessError) || errorInstance(error, FilesystemError)
-      ? error.errno === 33 || error.errno === 41 || error.errno === 51
-        ? 6
-        : error.errno
-      : 29;
+  const errno = spawnFailureErrno(error);
   return new ProcessError(errno, startErrorMessage(error), { cause: error });
+}
+
+function spawnFailureErrno(error: unknown): number {
+  if (errorInstance(error, RangeErrorConstructor)) return 48;
+  if (!errorInstance(error, ProcessError) && !errorInstance(error, FilesystemError)) return 29;
+  return error.errno === 33 || error.errno === 41 || error.errno === 51 ? 6 : error.errno;
 }

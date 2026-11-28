@@ -62,15 +62,15 @@ export function beginDirectoryAdmission(directory: SharedArrayBuffer): () => voi
     const before = atomicsLoad(word, 0);
     if (before < 0n || before > 0x7ffffffe00000000n || (before & 0xffffffffn) === 0xffffffffn)
       throw new ProcessError(ProcessErrno.NOTSUP, "process admission identity exhausted");
-    if (atomicsCompareExchange(word, 0, before, before + INTENT_STEP + 1n) !== before) continue;
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      atomicsAdd(word, 0, -1n);
-      wakeDirectory(directory);
-    };
+    if (atomicsCompareExchange(word, 0, before, before + INTENT_STEP + 1n) === before) break;
   }
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    atomicsAdd(word, 0, -1n);
+    wakeDirectory(directory);
+  };
 }
 
 /** A pending stamp is not a cancellable reservation or permission to wait for a child. */
@@ -149,6 +149,14 @@ function identity(raw: BigInt64Array): number {
 function valid(raw: BigInt64Array, id: number): boolean {
   return atomicsLoad(raw, 0) === packedControl(id, 1);
 }
+function helpProcessCollection(
+  directory: SharedArrayBuffer,
+  slot: number,
+  raw: BigInt64Array,
+): void {
+  const current = atomicsLoad(raw, 0);
+  if ((current & 0xffffffffn) === 3n) finishCollection(directory, slot, Number(current >> 32n));
+}
 function allocate(
   directory: SharedArrayBuffer,
   id: number,
@@ -157,10 +165,7 @@ function allocate(
   helpDirectoryJobs(directory);
   for (let slot = 0; slot < directoryCapacity(directory); slot++) {
     const raw = row(directory, slot, job);
-    if (!job) {
-      const current = atomicsLoad(raw, 0);
-      if ((current & 0xffffffffn) === 3n) finishCollection(directory, slot, Number(current >> 32n));
-    }
+    if (!job) helpProcessCollection(directory, slot, raw);
     if (atomicsCompareExchange(raw, 0, 0n, packedControl(id, 2)) === 0n) return { slot, raw };
   }
   throw new ProcessError(
@@ -203,6 +208,11 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
   if (!valid(raw, id)) throw new ProcessError(ProcessErrno.CHILD, "job has been collected");
   return state;
 }
+function directoryProcessKind(kind: number): ProcessKind {
+  if (kind === 1) return "thread";
+  if (kind === 0) return "process";
+  return checkedProcessKind(kind);
+}
 export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
   const raw = row(handle.directory, slot),
     pid = slot === handle.slot ? handle.pid : identity(raw);
@@ -224,12 +234,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     pid,
     parentPid: data.load(1),
     processIdentity,
-    processKind:
-      kind === 1
-        ? ("thread" as const)
-        : kind === 0
-          ? ("process" as const)
-          : checkedProcessKind(kind),
+    processKind: directoryProcessKind(kind),
     // Spawn/exec alone need this view; ordinary lookup keeps its existing construction bound.
     get imageAdmission() {
       return liveCells(raw, pid, IMAGE_ADMISSION);
@@ -299,7 +304,7 @@ export function findDirectoryProcess(handle: DirectoryHandle, pid: number) {
     try {
       return directoryState({ directory: handle.directory, slot, pid });
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
   return undefined;
@@ -311,6 +316,9 @@ export function isCollectedProcess(error: unknown): error is ProcessError {
     (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
   );
 }
+function rethrowUnlessCollected(error: unknown): void {
+  if (!isCollectedProcess(error)) throw error;
+}
 export function* directoryProcesses(
   directory: SharedArrayBuffer,
 ): Generator<ReturnType<typeof directoryState>> {
@@ -320,7 +328,7 @@ export function* directoryProcesses(
     try {
       yield directoryState({ directory, slot, pid });
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
 }
@@ -328,21 +336,12 @@ export function* directoryGroups(
   directory: SharedArrayBuffer,
 ): Generator<ReturnType<typeof directoryJob>> {
   for (let slot = 0; slot < directoryCapacity(directory); slot++) {
-    const raw = row(directory, slot, true),
-      token = atomicsLoad(raw, 0),
-      id = Number(token >> 32n);
-    if (!id) continue;
+    const group = readDirectoryGroup(directory, slot);
+    if (group === undefined) continue;
     try {
-      if (
-        (token & 0xffffffffn) === 3n ||
-        ((token & 0xffffffffn) === 1n && controlLoad(cells(raw, id, 4)) < 0)
-      ) {
-        finishDirectoryJob(directory, slot, id);
-        continue;
-      }
-      if ((token & 0xffffffffn) === 1n) yield directoryJob(directory, slot, id);
+      yield group;
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
 }
@@ -356,12 +355,8 @@ export function peekDirectoryProcess(
   for (let slot = 0; slot < capacity; slot++) {
     const token = atomicsLoad(processes, slot * PROCESS_WORDS);
     if ((token & 0xffffffffn) !== 1n || Number(token >> 32n) !== pid) continue;
-    try {
-      const state = directoryState({ directory, slot, pid });
-      if (controlLoad(state.jobPending, 0) >= 0) return state;
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    const state = readUnsealedDirectoryProcess({ directory, slot, pid });
+    if (state) return state;
   }
   return undefined;
 }
@@ -383,14 +378,21 @@ export function peekDirectoryProcessesByLogicalPid(
     const pid = Number(token >> 32n);
     if (callerSlot !== undefined && slot === callerSlot && pid !== callerPid) continue;
     if (atomicsLoad(processes, base + PROCESS_ID) !== packedControl(pid, processId)) continue;
-    try {
-      const state = directoryState({ directory, slot, pid });
-      if (controlLoad(state.jobPending, 0) >= 0) arrayAppend(matches, state);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    const state = readUnsealedDirectoryProcess({ directory, slot, pid });
+    if (state) arrayAppend(matches, state);
   }
   return matches;
+}
+function readUnsealedDirectoryProcess(
+  process: DirectoryHandle,
+): ReturnType<typeof directoryState> | undefined {
+  try {
+    const state = directoryState(process);
+    if (controlLoad(state.jobPending, 0) >= 0) return state;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+  return undefined;
 }
 /** Read-only execution-handle probe against an authoritative shared directory. */
 export function probeDirectoryProcess(
@@ -425,24 +427,31 @@ export function probeDirectoryLogicalPid(
   const matches = peekDirectoryProcessesByLogicalPid(directory, processId, callerSlot, callerPid);
   let found = false;
   for (let index = 0; index < matches.length; index++) {
-    const target = matches[index]!;
-    try {
-      const controlled = directoryControls(
-        directory,
-        () => {
-          controlLoad(target.controlParent);
-          return target.pid;
-        },
-        callerPid,
-      );
-      found = true;
-      if (controlled) return true;
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    const controlled = probeDirectoryMember(directory, matches[index]!, callerPid);
+    if (controlled) return true;
+    if (controlled === false) found = true;
   }
   if (!found) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${processId}`);
   return false;
+}
+function probeDirectoryMember(
+  directory: SharedArrayBuffer,
+  target: ReturnType<typeof directoryState>,
+  callerPid: number,
+): boolean | undefined {
+  try {
+    return directoryControls(
+      directory,
+      () => {
+        controlLoad(target.controlParent);
+        return target.pid;
+      },
+      callerPid,
+    );
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
 }
 /** Read-only job probe against an authoritative shared directory. */
 export function probeDirectoryJob(
@@ -469,10 +478,9 @@ export function peekDirectoryJob(
     const token = atomicsLoad(raw, 0);
     if ((token & 0xffffffffn) !== 1n || Number(token >> 32n) !== id) continue;
     try {
-      if (controlLoad(cells(raw, id, 4)) < 0) return undefined;
-      return directoryJob(directory, slot, id);
+      return controlLoad(cells(raw, id, 4)) < 0 ? undefined : directoryJob(directory, slot, id);
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
   return undefined;
@@ -481,24 +489,29 @@ export function findDirectoryJob(
   directory: SharedArrayBuffer,
   id: number,
 ): ReturnType<typeof directoryJob> | undefined {
+  const expected = { id };
   for (let slot = 0; slot < directoryCapacity(directory); slot++) {
-    const raw = row(directory, slot, true),
-      token = atomicsLoad(raw, 0),
-      current = Number(token >> 32n);
-    if (!current) continue;
-    try {
-      if (
-        (token & 0xffffffffn) === 3n ||
-        ((token & 0xffffffffn) === 1n && controlLoad(cells(raw, current, 4)) < 0)
-      ) {
-        finishDirectoryJob(directory, slot, current);
-        continue;
-      }
-      if ((token & 0xffffffffn) === 1n && current === id)
-        return directoryJob(directory, slot, current);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    const group = readDirectoryGroup(directory, slot, expected);
+    if (group !== undefined) return group;
+  }
+  return undefined;
+}
+function readDirectoryGroup(
+  directory: SharedArrayBuffer,
+  slot: number,
+  expected?: { id: number },
+): ReturnType<typeof directoryJob> | undefined {
+  const raw = row(directory, slot, true);
+  const token = atomicsLoad(raw, 0);
+  const id = Number(token >> 32n);
+  if (!id) return undefined;
+  const phase = token & 0xffffffffn;
+  try {
+    if (helpSealedJob(directory, slot, raw, id, phase)) return undefined;
+    if (phase === 1n && (expected === undefined || id === expected.id))
+      return directoryJob(directory, slot, id);
+  } catch (error) {
+    rethrowUnlessCollected(error);
   }
   return undefined;
 }
@@ -519,10 +532,10 @@ function directoryParent(
     if (retiringOnly && (token & 0xffffffffn) === 1n) return 0;
     try {
       const edge = controlLoad(cells(raw, pid, 73));
-      if (atomicsLoad(raw, 0) !== token) return undefined;
-      return edge < 0 ? -edge - 1 : edge;
+      const parent = edge < 0 ? -edge - 1 : edge;
+      return atomicsLoad(raw, 0) === token ? parent : undefined;
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
   return undefined;
@@ -536,22 +549,59 @@ export function directoryControls(
   // A vanished intermediate row implies forwarding progress. Restart from a live source
   // rather than treating that transient gap as failed authorization.
   for (let attempt = 0; attempt <= directoryCapacity(directory); attempt++) {
-    let pid = first();
-    const seen = new SetConstructor<number>();
-    let missing = false;
-    while (pid !== 0 && !setHas(seen, pid)) {
-      if (pid === caller) return true;
-      setAdd(seen, pid);
-      const parent = directoryParent(directory, pid, retiringOnly);
-      if (parent === undefined) {
-        missing = true;
-        break;
-      }
-      pid = parent;
-    }
-    if (!missing) return false;
+    const controlled = directoryControlAttempt(directory, first(), caller, retiringOnly);
+    if (controlled !== undefined) return controlled;
   }
   return false;
+}
+function directoryControlAttempt(
+  directory: SharedArrayBuffer,
+  pid: number,
+  caller: number,
+  retiringOnly: boolean,
+): boolean | undefined {
+  const seen = new SetConstructor<number>();
+  while (pid !== 0 && !setHas(seen, pid)) {
+    if (pid === caller) return true;
+    setAdd(seen, pid);
+    const parent = directoryParent(directory, pid, retiringOnly);
+    if (parent === undefined) return undefined;
+    pid = parent;
+  }
+  return false;
+}
+function initializeDirectoryJob(
+  raw: BigInt64Array,
+  job: number,
+  ownerPid: number,
+  leaderPid: number,
+  rootPid: number,
+  foreground: boolean,
+  jobLifetime: JobLifetime,
+): void {
+  for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(job, 0));
+  atomicsStore(raw, 1, packedControl(job, ownerPid));
+  atomicsStore(raw, 2, packedControl(job, leaderPid));
+  atomicsStore(raw, 3, BigInt(leaderPid) << 3n);
+  atomicsStore(raw, 4, packedControl(job, 1));
+  atomicsStore(raw, 5, packedControl(job, Number(foreground)));
+  atomicsStore(raw, 6, packedControl(job, ownerPid));
+  atomicsStore(raw, 7, packedControl(job, rootPid));
+  atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
+}
+function joinDirectoryJob(
+  directory: SharedArrayBuffer,
+  slot: number,
+  job: number,
+): ReturnType<typeof directoryJob> {
+  const existing = directoryJob(directory, slot, job);
+  checkDirectoryJobAdmission(directory, existing);
+  for (;;) {
+    const count = controlLoad(existing.pending);
+    if (count <= 0)
+      throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
+    if (controlCas(existing.pending, 0, count, count + 1) === count) return existing;
+  }
 }
 export function reserveDirectoryProcess(
   handle: DirectoryHandle,
@@ -620,26 +670,10 @@ function reserveDirectoryProcessIntent(
     if (jobSlot === undefined) {
       const rootPid = parentPid === 0 ? pid : directoryState(handle).rootPid;
       created = allocate(handle.directory, job, true);
-      const raw = created.raw;
-      for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(job, 0));
-      atomicsStore(raw, 1, packedControl(job, ownerPid));
-      atomicsStore(raw, 2, packedControl(job, pid));
-      atomicsStore(raw, 3, BigInt(pid) << 3n);
-      atomicsStore(raw, 4, packedControl(job, 1));
-      atomicsStore(raw, 5, packedControl(job, Number(foreground)));
-      atomicsStore(raw, 6, packedControl(job, ownerPid));
-      atomicsStore(raw, 7, packedControl(job, rootPid));
-      atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
+      initializeDirectoryJob(created.raw, job, ownerPid, pid, rootPid, foreground, jobLifetime);
       group = { slot: created.slot, rootPid };
     } else {
-      const existing = directoryJob(handle.directory, jobSlot, job);
-      checkDirectoryJobAdmission(handle.directory, existing);
-      for (;;) {
-        const count = controlLoad(existing.pending);
-        if (count <= 0)
-          throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
-        if (controlCas(existing.pending, 0, count, count + 1) === count) break;
-      }
+      const existing = joinDirectoryJob(handle.directory, jobSlot, job);
       joined = existing.pending;
       group = existing;
     }
@@ -761,66 +795,101 @@ function finishCollectionStep(
     retiring = packedControl(pid, 3);
   if (atomicsLoad(raw, 0) !== retiring) return;
   const forwarding = cells(raw, pid, 73);
-  let frozen: number;
-  try {
-    for (;;) {
-      if (atomicsLoad(raw, 0) !== retiring) return;
-      const previous = controlLoad(forwarding);
-      if (previous < 0) {
-        frozen = previous;
-        break;
-      }
-      const next = -(previous + 1);
-      if (controlCas(forwarding, 0, previous, next) === previous) {
-        frozen = next;
-        break;
-      }
-    }
-  } catch (error) {
-    if (error instanceof ProcessError && error.errno === ProcessErrno.SRCH) return;
-    throw error;
-  }
-  const parent = -frozen - 1;
+  const parent = collectionParent(raw, pid, forwarding);
+  if (parent === undefined) return;
   for (;;) {
     if (atomicsLoad(raw, 0) !== retiring) return;
-    let changed = false;
-    for (let childSlot = 0; childSlot < directoryCapacity(directory); childSlot++) {
-      const child = row(directory, childSlot),
-        token = atomicsLoad(child, 0);
-      if (token === 0n || childSlot === slot) continue;
-      const childPid = Number(token >> 32n),
-        phase = Number(token & 0xffffffffn);
-      if (phase !== 1 && phase !== 3) continue;
-      const edge = cells(child, childPid, 73);
-      try {
-        const current = controlLoad(edge);
-        if (current === pid) {
-          controlCas(edge, 0, pid, parent);
-          changed = true;
-        } else if (current === -(pid + 1) && phase === 3) {
-          // Help the descendant whose frozen forwarding edge pins this process row.
-          return { slot: childSlot, pid: childPid };
-        }
-      } catch (error) {
-        if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
-      }
-    }
-    for (let jobSlot = 0; jobSlot < directoryCapacity(directory); jobSlot++) {
-      const jobRaw = row(directory, jobSlot, true),
-        id = identity(jobRaw);
-      if (!id) continue;
-      try {
-        controlCas(cells(jobRaw, id, 6), 0, pid, parent);
-      } catch (error) {
-        if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
-      }
-    }
-    if (changed) continue;
+    const forwarded = forwardProcessChildren(directory, slot, pid, parent);
+    if (typeof forwarded !== "boolean") return forwarded;
+    forwardProcessJobs(directory, pid, parent);
+    if (forwarded) continue;
     // No positive link or frozen forwarding dependency can now introduce a new link to pid.
     atomicsCompareExchange(raw, 0, retiring, packedControl(pid, 4));
     freeReturnedProcess(raw, pid);
     wakeDirectory(directory);
     return;
+  }
+}
+
+function freezeCollectionParent(
+  raw: BigInt64Array,
+  pid: number,
+  forwarding: TaggedCells,
+): number | undefined {
+  const retiring = packedControl(pid, 3);
+  for (;;) {
+    if (atomicsLoad(raw, 0) !== retiring) return undefined;
+    const previous = controlLoad(forwarding);
+    if (previous < 0) return -previous - 1;
+    if (controlCas(forwarding, 0, previous, -(previous + 1)) === previous) return previous;
+  }
+}
+function collectionParent(
+  raw: BigInt64Array,
+  pid: number,
+  forwarding: TaggedCells,
+): number | undefined {
+  try {
+    return freezeCollectionParent(raw, pid, forwarding);
+  } catch (error) {
+    rethrowUnlessMissingProcess(error);
+    return undefined;
+  }
+}
+function rethrowUnlessMissingProcess(error: unknown): void {
+  if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
+}
+function forwardProcessChildren(
+  directory: SharedArrayBuffer,
+  slot: number,
+  pid: number,
+  parent: number,
+): boolean | { slot: number; pid: number } {
+  let changed = false;
+  for (let childSlot = 0; childSlot < directoryCapacity(directory); childSlot++) {
+    const child = row(directory, childSlot);
+    const token = atomicsLoad(child, 0);
+    if (token === 0n || childSlot === slot) continue;
+    const forwarded = forwardProcessChild(child, token, childSlot, pid, parent);
+    if (typeof forwarded !== "boolean") return forwarded;
+    changed = forwarded || changed;
+  }
+  return changed;
+}
+function forwardProcessChild(
+  raw: BigInt64Array,
+  token: bigint,
+  slot: number,
+  pid: number,
+  parent: number,
+): boolean | { slot: number; pid: number } {
+  const child = Number(token >> 32n);
+  const phase = Number(token & 0xffffffffn);
+  if (phase !== 1 && phase !== 3) return false;
+  const edge = cells(raw, child, 73);
+  try {
+    const current = controlLoad(edge);
+    if (current === pid) {
+      controlCas(edge, 0, pid, parent);
+      return true;
+    }
+    // Help the descendant whose frozen forwarding edge pins this process row.
+    if (current === -(pid + 1) && phase === 3) return { slot, pid: child };
+  } catch (error) {
+    rethrowUnlessMissingProcess(error);
+  }
+  return false;
+}
+function forwardProcessJobs(directory: SharedArrayBuffer, pid: number, parent: number): void {
+  for (let slot = 0; slot < directoryCapacity(directory); slot++) {
+    const raw = row(directory, slot, true);
+    const id = identity(raw);
+    if (!id) continue;
+    try {
+      controlCas(cells(raw, id, 6), 0, pid, parent);
+    } catch (error) {
+      rethrowUnlessMissingProcess(error);
+    }
   }
 }
 
@@ -853,12 +922,22 @@ export function helpDirectoryJobs(directory: SharedArrayBuffer): void {
     if (!token || (phase !== 1n && phase !== 3n)) continue;
     const id = Number(token >> 32n);
     try {
-      if (phase === 3n || controlLoad(cells(raw, id, 4)) < 0)
-        finishDirectoryJob(directory, slot, id);
+      helpSealedJob(directory, slot, raw, id, phase);
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      rethrowUnlessCollected(error);
     }
   }
+}
+function helpSealedJob(
+  directory: SharedArrayBuffer,
+  slot: number,
+  raw: BigInt64Array,
+  id: number,
+  phase: bigint,
+): boolean {
+  if (phase !== 3n && (phase !== 1n || controlLoad(cells(raw, id, 4)) >= 0)) return false;
+  finishDirectoryJob(directory, slot, id);
+  return true;
 }
 /** The negative pending count is the durable consuming claim. Every subsequent step is
  * helpable without the original worker or its final notification to the host. */
@@ -874,105 +953,23 @@ function finishDirectoryJob(directory: SharedArrayBuffer, slot: number, job: num
     token = atomicsLoad(group, 0);
   }
   if (token !== retiring) return;
-  const members = new MapConstructor<number, { slot: number; parent: number }>();
-  for (let processSlot = 0; processSlot < directoryCapacity(directory); processSlot++) {
-    const raw = row(directory, processSlot),
-      identity = atomicsLoad(raw, 0),
-      pid = Number(identity >> 32n),
-      phase = identity & 0xffffffffn;
-    if (!pid || (phase !== 1n && phase !== 3n)) continue;
-    try {
-      if (controlLoad(cells(raw, pid, 2)) !== job) continue;
-      if (
-        phase === 1n &&
-        atomicsCompareExchange(raw, 0, identity, packedControl(pid, 3)) !== identity
-      )
-        continue;
-      const forwarding = cells(raw, pid, 73);
-      for (;;) {
-        if (atomicsLoad(raw, 0) !== packedControl(pid, 3)) break;
-        const parent = controlLoad(forwarding);
-        if (parent < 0 || controlCas(forwarding, 0, parent, -(parent + 1)) === parent) {
-          mapSet(members, pid, { slot: processSlot, parent: parent < 0 ? -parent - 1 : parent });
-          break;
-        }
-      }
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
-  }
+  const members = new MapConstructor<number, RetiringJobMember>();
+  for (let processSlot = 0; processSlot < directoryCapacity(directory); processSlot++)
+    freezeRetiringJobMember(directory, processSlot, job, members);
   const forwarded = new MapConstructor<number, number>();
-  function destination(pid: number): number {
-    const trail: number[] = [];
-    while (mapHas(members, pid) && !mapHas(forwarded, pid)) {
-      arrayAppend(trail, pid);
-      pid = mapGet(members, pid)!.parent;
-    }
-    const parent = mapGet(forwarded, pid) ?? pid;
-    for (let index = 0; index < trail.length; index++) mapSet(forwarded, trail[index]!, parent);
-    return parent;
-  }
+  const destination = (pid: number) => jobMemberDestination(members, forwarded, pid);
   // One pass forwards a whole retired job, rather than one full-directory scan per member.
   // Outside collectors whose frozen edges pin a member are helped before freeing that row.
   for (;;) {
     if (atomicsLoad(group, 0) !== retiring) return;
-    let changed = false;
-    for (let processSlot = 0; processSlot < directoryCapacity(directory); processSlot++) {
-      const raw = row(directory, processSlot),
-        identity = atomicsLoad(raw, 0),
-        pid = Number(identity >> 32n),
-        phase = identity & 0xffffffffn;
-      if (!pid || mapHas(members, pid) || (phase !== 1n && phase !== 3n)) continue;
-      try {
-        const edge = cells(raw, pid, 73),
-          parent = controlLoad(edge);
-        if (mapHas(members, parent)) {
-          controlCas(edge, 0, parent, destination(parent));
-          changed = true;
-        } else if (parent < 0 && mapHas(members, -parent - 1) && phase === 3n) {
-          finishCollection(directory, processSlot, pid);
-          changed = true;
-        }
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
-    for (let jobSlot = 0; jobSlot < directoryCapacity(directory); jobSlot++) {
-      const raw = row(directory, jobSlot, true),
-        token = atomicsLoad(raw, 0),
-        id = Number(token >> 32n),
-        phase = token & 0xffffffffn;
-      if (!id || (phase !== 1n && phase !== 3n)) continue;
-      try {
-        const edge = cells(raw, id, 6),
-          parent = controlLoad(edge);
-        if (mapHas(members, parent)) {
-          controlCas(edge, 0, parent, destination(parent));
-          changed = true;
-        }
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
-    if (!changed) break;
+    if (!forwardRetiringJobEdges(directory, members, destination)) break;
   }
   // Once no outside incoming edge can recreate a member link, collapse the frozen
   // internal edges too. A helper resuming after partial freeing can then reconstruct
   // the same outside destination without any history of already-freed members.
-  mapForEach(members, (member, pid) => {
-    const parent = destination(pid);
-    if (parent === member.parent) return;
-    try {
-      controlCas(
-        cells(row(directory, member.slot), pid, 73),
-        0,
-        -(member.parent + 1),
-        -(parent + 1),
-      );
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
-  });
+  mapForEach(members, (member, pid) =>
+    collapseJobMemberEdge(directory, member, pid, destination(pid)),
+  );
   mapForEach(members, (member, pid) => {
     const raw = row(directory, member.slot);
     atomicsCompareExchange(raw, 0, packedControl(pid, 3), packedControl(pid, 4));
@@ -980,6 +977,117 @@ function finishDirectoryJob(directory: SharedArrayBuffer, slot: number, job: num
   });
   atomicsCompareExchange(group, 0, retiring, 0n);
   wakeDirectory(directory);
+}
+type RetiringJobMember = { slot: number; parent: number };
+
+function freezeRetiringJobMember(
+  directory: SharedArrayBuffer,
+  slot: number,
+  job: number,
+  members: Map<number, RetiringJobMember>,
+): void {
+  const raw = row(directory, slot);
+  const token = atomicsLoad(raw, 0);
+  const pid = Number(token >> 32n);
+  const phase = token & 0xffffffffn;
+  if (!pid || (phase !== 1n && phase !== 3n)) return;
+  try {
+    if (controlLoad(cells(raw, pid, 2)) !== job) return;
+    if (phase === 1n && atomicsCompareExchange(raw, 0, token, packedControl(pid, 3)) !== token)
+      return;
+    const parent = freezeCollectionParent(raw, pid, cells(raw, pid, 73));
+    if (parent !== undefined) mapSet(members, pid, { slot, parent });
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
+}
+function jobMemberDestination(
+  members: ReadonlyMap<number, RetiringJobMember>,
+  forwarded: Map<number, number>,
+  pid: number,
+): number {
+  const trail: number[] = [];
+  while (mapHas(members, pid) && !mapHas(forwarded, pid)) {
+    arrayAppend(trail, pid);
+    pid = mapGet(members, pid)!.parent;
+  }
+  const parent = mapGet(forwarded, pid) ?? pid;
+  for (let index = 0; index < trail.length; index++) mapSet(forwarded, trail[index]!, parent);
+  return parent;
+}
+function forwardRetiringJobEdges(
+  directory: SharedArrayBuffer,
+  members: ReadonlyMap<number, RetiringJobMember>,
+  destination: (pid: number) => number,
+): boolean {
+  let changed = false;
+  for (let slot = 0; slot < directoryCapacity(directory); slot++)
+    changed = forwardOutsideProcess(directory, slot, members, destination) || changed;
+  for (let slot = 0; slot < directoryCapacity(directory); slot++)
+    changed = forwardOutsideJob(directory, slot, members, destination) || changed;
+  return changed;
+}
+function forwardOutsideProcess(
+  directory: SharedArrayBuffer,
+  slot: number,
+  members: ReadonlyMap<number, RetiringJobMember>,
+  destination: (pid: number) => number,
+): boolean {
+  const raw = row(directory, slot);
+  const token = atomicsLoad(raw, 0);
+  const pid = Number(token >> 32n);
+  const phase = token & 0xffffffffn;
+  if (!pid || mapHas(members, pid) || (phase !== 1n && phase !== 3n)) return false;
+  try {
+    const edge = cells(raw, pid, 73);
+    const parent = controlLoad(edge);
+    if (mapHas(members, parent)) {
+      controlCas(edge, 0, parent, destination(parent));
+      return true;
+    }
+    if (parent < 0 && mapHas(members, -parent - 1) && phase === 3n) {
+      finishCollection(directory, slot, pid);
+      return true;
+    }
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
+  return false;
+}
+function forwardOutsideJob(
+  directory: SharedArrayBuffer,
+  slot: number,
+  members: ReadonlyMap<number, RetiringJobMember>,
+  destination: (pid: number) => number,
+): boolean {
+  const raw = row(directory, slot, true);
+  const token = atomicsLoad(raw, 0);
+  const id = Number(token >> 32n);
+  const phase = token & 0xffffffffn;
+  if (!id || (phase !== 1n && phase !== 3n)) return false;
+  try {
+    const edge = cells(raw, id, 6);
+    const parent = controlLoad(edge);
+    if (!mapHas(members, parent)) return false;
+    controlCas(edge, 0, parent, destination(parent));
+    return true;
+  } catch (error) {
+    rethrowUnlessCollected(error);
+    return false;
+  }
+}
+function collapseJobMemberEdge(
+  directory: SharedArrayBuffer,
+  member: RetiringJobMember,
+  pid: number,
+  parent: number,
+): void {
+  if (parent === member.parent) return;
+  try {
+    controlCas(cells(row(directory, member.slot), pid, 73), 0, -(member.parent + 1), -(parent + 1));
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
 }
 export function collectDirectoryJob(
   directory: SharedArrayBuffer,
@@ -1019,23 +1127,27 @@ function retireOrphans(handle: DirectoryHandle): void {
   for (let slot = 0; slot < directoryCapacity(handle.directory); slot++) {
     const pid = identity(row(handle.directory, slot));
     if (!pid) continue;
-    try {
-      const state = directoryState({ directory: handle.directory, slot, pid });
-      if (!controlLoad(state.confirmed) || !controlLoad(state.jobConfirmed)) continue;
-      const parentHandle = find(handle.directory, state.parentPid);
-      let parentLive = false;
-      if (parentHandle) {
-        try {
-          parentLive = !readOutcome(directoryState(parentHandle).signals.outcome);
-        } catch (error) {
-          if (!isCollectedProcess(error)) throw error;
-        }
-      }
-      if (!parentLive && state.parentPid !== 0)
-        collectDirectoryProcess({ directory: handle.directory, slot: state.slot, pid: state.pid });
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    retireOrphan({ directory: handle.directory, slot, pid });
+  }
+}
+function retireOrphan(process: DirectoryHandle): void {
+  try {
+    const state = directoryState(process);
+    if (!controlLoad(state.confirmed) || !controlLoad(state.jobConfirmed)) return;
+    if (!directoryParentLive(process.directory, state.parentPid) && state.parentPid !== 0)
+      collectDirectoryProcess({ directory: process.directory, slot: state.slot, pid: state.pid });
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
+}
+function directoryParentLive(directory: SharedArrayBuffer, pid: number): boolean {
+  const parent = find(directory, pid);
+  if (!parent) return false;
+  try {
+    return !readOutcome(directoryState(parent).signals.outcome);
+  } catch (error) {
+    rethrowUnlessCollected(error);
+    return false;
   }
 }
 

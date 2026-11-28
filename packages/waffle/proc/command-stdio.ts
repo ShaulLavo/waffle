@@ -37,18 +37,18 @@ export class CommandStdio {
   }
 
   private output(fd: number): CommandOutput {
-    return Object.freeze({
-      write: (bytes: Uint8Array) => {
-        try {
-          this.check();
-          if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected bytes");
-          const owned = new Uint8Array(bytes);
-          return this.admit(fd, () => this.write(fd, owned));
-        } catch (error) {
-          return rejected<void>(error);
-        }
-      },
-    });
+    return Object.freeze({ write: (bytes: Uint8Array) => this.admitWrite(fd, bytes) });
+  }
+
+  private admitWrite(fd: number, bytes: Uint8Array): Promise<void> {
+    try {
+      this.check();
+      if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected bytes");
+      const owned = new Uint8Array(bytes);
+      return this.admit(fd, () => this.write(fd, owned));
+    } catch (error) {
+      return rejected<void>(error);
+    }
   }
 
   private admit<T>(fd: number, operation: () => Promise<T>): Promise<T> {
@@ -106,12 +106,7 @@ export class CommandStdio {
       }
       const words = this.notifications(resource);
       const observed = words.map((word) => Atomics.load(word, 0));
-      const count =
-        resource.kind === "file"
-          ? this.file(resource, bytes, writing)
-          : writing
-            ? resource.tryWrite?.([bytes])
-            : resource.tryRead?.([bytes]);
+      const count = this.tryTransfer(resource, bytes, writing);
       this.check();
       if (count === undefined) throw new CommandStdioError("EIO", "Nonblocking I/O is unavailable");
       if (count >= 0) return count;
@@ -119,6 +114,15 @@ export class CommandStdio {
       if (!words.length) throw new CommandStdioError("EIO", "I/O has no readiness notification");
       await this.wait(words, observed);
     }
+  }
+
+  private tryTransfer(
+    resource: Exclude<Resource, { kind: "directory" }>,
+    bytes: Uint8Array,
+    writing: boolean,
+  ): number | undefined {
+    if (resource.kind === "file") return this.file(resource, bytes, writing);
+    return writing ? resource.tryWrite?.([bytes]) : resource.tryRead?.([bytes]);
   }
 
   private commitAsyncWrite(
@@ -140,17 +144,19 @@ export class CommandStdio {
     completion: FilesystemCompletion,
     lease: AsyncFileOffsetLease,
   ): void {
-    filesystem.trackDeferredWrite(completion, () => {
-      try {
-        const settled = completion.tryConsumeCommitted();
-        if (settled !== undefined) this.commitAsyncWrite(lease, settled);
-      } catch {
-        // Aborted or failed write: leave offset unchanged before releasing the lease.
-      } finally {
-        completion.release();
-        lease.release();
-      }
-    });
+    filesystem.trackDeferredWrite(completion, () => this.settleDeferredWrite(completion, lease));
+  }
+
+  private settleDeferredWrite(completion: FilesystemCompletion, lease: AsyncFileOffsetLease): void {
+    try {
+      const settled = completion.tryConsumeCommitted();
+      if (settled !== undefined) this.commitAsyncWrite(lease, settled);
+    } catch {
+      // Aborted or failed write: leave offset unchanged before releasing the lease.
+    } finally {
+      completion.release();
+      lease.release();
+    }
   }
 
   private async writeAsyncFileLease(
@@ -240,12 +246,8 @@ export class CommandStdio {
   }
 
   private notifications(resource: Resource): Int32Array[] {
-    if (resource.kind !== "file")
-      return resource.kind === "directory"
-        ? []
-        : resource.notification
-          ? [resource.notification]
-          : [];
+    if (resource.kind === "directory") return [];
+    if (resource.kind !== "file") return resource.notification ? [resource.notification] : [];
     const filesystem = this.filesystem;
     if (!filesystem)
       throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection");

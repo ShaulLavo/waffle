@@ -27,9 +27,8 @@ export const SIGNAL_PENDING = 4;
 const DISPOSITION_MASK = 3;
 
 export function createSignalState(source?: ControlCells | SharedArrayBuffer): ControlCells {
-  const state = isInstance(source, TaggedCells)
-    ? source
-    : isInt32Array(source)
+  const state =
+    isInstance(source, TaggedCells) || isInt32Array(source)
       ? source
       : new Int32ArrayConstructor(source ?? allocateSharedControl(65 * 4));
   if (
@@ -76,19 +75,18 @@ export function setSignalDisposition(
     const previous = controlLoad(state, signal);
     const next =
       disposition | (disposition === SignalDisposition.HANDLE ? previous & SIGNAL_PENDING : 0);
-    if (controlCas(state, signal, previous, next) === previous) {
-      if (interrupt && disposition !== SignalDisposition.HANDLE) {
-        // Remove only this discarded delivery's hint, never a racing signal or KILL.
-        // A publisher racing the clear retains either its pending bit or its wake.
-        controlCas(interrupt, 0, signal, 0);
-        rearmPendingSignal(state, interrupt);
-      }
-      return (
-        disposition === SignalDisposition.DEFAULT &&
-        (previous & SIGNAL_PENDING) !== 0 &&
-        defaultSignalTerminates(signal)
-      );
+    if (controlCas(state, signal, previous, next) !== previous) continue;
+    if (interrupt && disposition !== SignalDisposition.HANDLE) {
+      // Remove only this discarded delivery's hint, never a racing signal or KILL.
+      // A publisher racing the clear retains either its pending bit or its wake.
+      controlCas(interrupt, 0, signal, 0);
+      rearmPendingSignal(state, interrupt);
     }
+    return (
+      disposition === SignalDisposition.DEFAULT &&
+      (previous & SIGNAL_PENDING) !== 0 &&
+      defaultSignalTerminates(signal)
+    );
   }
 }
 
@@ -146,11 +144,12 @@ const TAGGED_HANDLED_PENDING = BigInt(HANDLED_PENDING);
  * full-width atomics like every writer's CAS. Validity is checked again after the pass, so a
  * collection during it fails as the checked read would instead of reading as "none". */
 function mayHoldPendingSignal(state: ControlCells): boolean {
-  if (!isInstance(state, TaggedCells)) {
-    for (let signal = 1; signal <= 64; signal++)
-      if ((atomicsLoad(state, signal) & PENDING_BITS) === HANDLED_PENDING) return true;
-    return false;
-  }
+  if (isInstance(state, TaggedCells)) return mayHoldTaggedPendingSignal(state);
+  for (let signal = 1; signal <= 64; signal++)
+    if ((atomicsLoad(state, signal) & PENDING_BITS) === HANDLED_PENDING) return true;
+  return false;
+}
+function mayHoldTaggedPendingSignal(state: TaggedCells): boolean {
   state.check();
   for (let signal = 1; signal <= 64; signal++)
     if ((state.peek(signal) & TAGGED_PENDING_BITS) === TAGGED_HANDLED_PENDING) return true;
@@ -171,18 +170,16 @@ function rearmPendingSignal(state: ControlCells, interrupt: ControlCells): void 
 function takePendingSignal(state: ControlCells): number {
   for (let signal = 1; signal <= 64; signal++) {
     if (signal === Signal.SIGKILL) continue;
-    for (;;) {
-      const previous = controlLoad(state, signal);
-      if (
-        (previous & (DISPOSITION_MASK | SIGNAL_PENDING)) !==
-        (SignalDisposition.HANDLE | SIGNAL_PENDING)
-      )
-        break;
-      if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous)
-        return signal;
-    }
+    if (clearPendingSignal(state, signal)) return signal;
   }
   return 0;
+}
+function clearPendingSignal(state: ControlCells, signal: number): boolean {
+  for (;;) {
+    const previous = controlLoad(state, signal);
+    if ((previous & PENDING_BITS) !== HANDLED_PENDING) return false;
+    if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous) return true;
+  }
 }
 
 export interface SignalTransport {
@@ -215,6 +212,16 @@ function publishWake(transport: SignalTransport, signal: number): void {
   }
   controlNotify(transport.interrupt, 0);
 }
+function reconcileHandledWake(transport: SignalTransport, signal: number): void {
+  const cell = controlLoad(transport.signalState, signal);
+  if ((cell & PENDING_BITS) === HANDLED_PENDING) return;
+  // Registration can discard the pending bit before this publisher reaches its wake.
+  // Clear only our hint, then preserve re-registration and any terminal publication.
+  controlCas(transport.interrupt, 0, signal, 0);
+  rearmPendingSignal(transport.signalState, transport.interrupt);
+  const winner = readOutcome(transport.outcome);
+  if (winner?.kind === "signaled") publishWake(transport, winner.code);
+}
 /** One authoritative delivery, usable before supervisor activation. No callbacks or teardown.
  * Publish all job members before observing outcomes to avoid reentrant sibling exits/spawns.
  */
@@ -235,20 +242,7 @@ export function requestSignal(transport: SignalTransport, signal: number): Signa
       return { action: "settled", outcome };
   }
   publishWake(transport, signal);
-  if (action === "handled") {
-    const cell = controlLoad(transport.signalState, signal);
-    if (
-      (cell & (DISPOSITION_MASK | SIGNAL_PENDING)) !==
-      (SignalDisposition.HANDLE | SIGNAL_PENDING)
-    ) {
-      // Registration can discard the pending bit before this publisher reaches its wake.
-      // Clear only our hint, then preserve re-registration and any terminal publication.
-      controlCas(transport.interrupt, 0, signal, 0);
-      rearmPendingSignal(transport.signalState, transport.interrupt);
-      const winner = readOutcome(transport.outcome);
-      if (winner?.kind === "signaled") publishWake(transport, winner.code);
-    }
-  }
+  if (action === "handled") reconcileHandledWake(transport, signal);
   return { action, outcome: readOutcome(transport.outcome) };
 }
 
