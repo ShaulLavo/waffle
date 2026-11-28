@@ -2894,7 +2894,12 @@ for (const ordering of ["before-claim", "after-claim", "helper-header"] as const
     });
   }
 
-for (const snapshot of ["authorization", "readiness", "outcome", "collection-readiness"] as const) {
+for (const [snapshot, field, selectedRead] of [
+  ["authorization", "controlParent", 1],
+  ["readiness", "pending", 2],
+  ["outcome", "outcome", 1],
+  ["collection-readiness", "pending", 3],
+] as const) {
   test(`a competing collector during the ${snapshot} snapshot reports ECHILD`, async () => {
     const f = fixture({ capacity: 2 });
     const pid = f.root.spawn(1, request());
@@ -2902,13 +2907,7 @@ for (const snapshot of ["authorization", "readiness", "outcome", "collection-rea
     const state = workerProcessState(f.broker.get(pid)!);
     const group = directoryJob(f.transport.directory, state.jobSlot, state.job);
     f.supervisor.exit(pid, 23);
-    const offset =
-      snapshot === "authorization"
-        ? group.controlParent.byteOffset
-        : snapshot === "outcome"
-          ? group.outcome.byteOffset
-          : group.pending.byteOffset;
-    const selectedRead = snapshot === "readiness" ? 2 : snapshot === "collection-readiness" ? 3 : 1;
+    const offset = group[field].byteOffset;
     const original = Atomics.load;
     let reads = 0,
       raced = false;

@@ -149,9 +149,12 @@ function controlTermination(helperUrl: string, fail: boolean) {
     }
     terminate(): Promise<void> {
       this.observed.terminations++;
+      let worker: (typeof order)[number]["worker"] = "unused";
+      if (this.observed.helper) worker = "helper";
+      else if (this.observed.requests) worker = "guest";
       order.push({
         id: this.observed.id,
-        worker: this.observed.helper ? "helper" : this.observed.requests ? "guest" : "unused",
+        worker,
         requests: this.observed.requests,
         fenced: !!fence && Atomics.load(fence, 1) === 1,
       });
