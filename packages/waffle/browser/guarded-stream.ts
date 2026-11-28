@@ -25,6 +25,28 @@ function guardsAdmission(key: PropertyKey): boolean {
   );
 }
 
+function wrapStreamMethod(
+  stream: Stream,
+  key: PropertyKey,
+  value: Function,
+  checkActive: () => void,
+  owned: ((stream: Stream) => void) | undefined,
+) {
+  if (key === "forProcess") {
+    return (pid: number) => {
+      checkActive();
+      return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned);
+    };
+  }
+  if (guardsAdmission(key)) {
+    return (...args: unknown[]) => {
+      checkActive();
+      return reflectApply(value, stream, args);
+    };
+  }
+  return (...args: unknown[]) => reflectApply(value, stream, args);
+}
+
 /** Preserve endpoint prototypes, private receivers and optional immediate I/O while guarding
  * every admission operation. Cleanup remains available after logical death. */
 export function guardedStream(
@@ -47,20 +69,7 @@ export function guardedStream(
       const value = reflectGet(stream, key, stream);
       if (typeof value !== "function") return value;
       if (mapHas(methods, key)) return mapGet(methods, key);
-      let method;
-      if (key === "forProcess") {
-        method = (pid: number) => {
-          checkActive();
-          return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned);
-        };
-      } else if (guardsAdmission(key)) {
-        method = (...args: unknown[]) => {
-          checkActive();
-          return reflectApply(value, stream, args);
-        };
-      } else {
-        method = (...args: unknown[]) => reflectApply(value, stream, args);
-      }
+      const method = wrapStreamMethod(stream, key, value, checkActive, owned);
       mapSet(methods, key, method);
       return method;
     },
