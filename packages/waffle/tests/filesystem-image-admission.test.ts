@@ -12,6 +12,7 @@ import { declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reser
 import {
   DEFAULT_EXECUTABLE_LIMITS,
   EXECUTABLE_CHUNK_BYTES,
+  MAX_REVISION_RETRIES,
   MAX_SHEBANG_HEADER_BYTES,
 } from "../proc/executable-admission.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -1123,5 +1124,173 @@ describe("K1 ordinary filesystem image admission", () => {
     const raced = await racing;
     expect(raced.exit).toMatchObject({ kind: "exited", code: 9 });
     expect(raced.output).toBe("peer-v2\n");
+
+    // Conditional setMode with a stale version refuses with EAGAIN (6) across multitab peer.
+    const root = (await fixture.client.asyncCall("preopen", ["/"])) as number;
+    const resolved = (await fixture.client.asyncCall("resolve", [
+      root,
+      "bin/peer-wasm",
+      false,
+    ])) as { node: number };
+    const before = (await fixture.client.asyncCall("fileIdentity", [resolved.node])) as {
+      id: bigint;
+      version: bigint;
+    };
+    await writeExecutableOnClient(fixture.hostClient!, "/bin/peer-wasm", v1, 0o600);
+    const staleErrno = (await fixture.client.asyncCall("setModeIfVersion", [
+      resolved.node,
+      0o755,
+      before.version,
+    ])) as number;
+    expect(staleErrno).toBe(6);
+    const afterStat = (await fixture.client.asyncCall("stat", [resolved.node])) as {
+      mode?: number;
+    };
+    expect(afterStat.mode).toBe(0o600);
+  });
+
+  test("executes execute-only replacement over stale host-command marker without readFile EACCES", async () => {
+    const owner = createTestRuntime();
+    const replacementWasm = await makeWriterWasm("exec-only-replaced-cmd\n", 0);
+    let hostCommandCalls = 0;
+
+    await owner.programs.onDemand({
+      name: "stale-host-cmd",
+      programs: [
+        {
+          path: "/usr/bin/fixture",
+          command: {
+            load: async () => async () => {
+              hostCommandCalls++;
+              return 0;
+            },
+          },
+        },
+      ],
+    });
+
+    const shell = await createProgramShell(owner, tables);
+
+    // 1. Original marker still executes the registered host command.
+    const originalMarker = (await owner.filesystem.readFile("/usr/bin/fixture"))!;
+    expect(originalMarker.byteLength).toBeGreaterThan(0);
+    expect(await shell.access("/usr/bin/fixture")).toBe(0);
+    expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
+      kind: "exited",
+      code: 0,
+    });
+    expect(hostCommandCalls).toBe(1);
+
+    // 2. Replace marker with an execute-only (0100) Wasm binary (different size than marker).
+    await writeExecutable(owner, "/usr/bin/fixture", replacementWasm, 0o100);
+    expect(await rejects(owner.filesystem.readFile("/usr/bin/fixture"))).toMatchObject({
+      errno: 2,
+    });
+    expect(await shell.access("/usr/bin/fixture")).toBe(0);
+    shell.output.length = 0;
+    expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
+      kind: "exited",
+      code: 0,
+    });
+    expect(shell.output.join("")).toBe("exec-only-replaced-cmd\n");
+    expect(hostCommandCalls).toBe(1);
+
+    // 3. Same-length execute-only (0100) non-marker file checks marker via readChunk, not readFile,
+    //    passes metadata-only X_OK, and fails execution with ENOEXEC rather than EACCES.
+    await owner.filesystem.remove("/usr/bin/fixture");
+    const sameLengthBad = new Uint8Array(originalMarker.byteLength);
+    sameLengthBad.fill(0x58);
+    await writeExecutable(owner, "/usr/bin/fixture", sameLengthBad, 0o100);
+    expect(await rejects(owner.filesystem.readFile("/usr/bin/fixture"))).toMatchObject({
+      errno: 2,
+    });
+    expect(await shell.access("/usr/bin/fixture")).toBe(0);
+    expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
+      kind: "start-failed",
+      error: "ENOEXEC",
+    });
+    expect(hostCommandCalls).toBe(1);
+
+    // 4. Unreadable non-executable (0000) same-length replacement fails both X_OK and spawn with EACCES.
+    await setModeOnRuntime(owner, "/usr/bin/fixture", 0o000);
+    expect(await shell.access("/usr/bin/fixture")).toBe(-2);
+    expect(await shell.exec("/usr/bin/fixture", ["fixture"])).toMatchObject({
+      kind: "start-failed",
+      error: "EACCES",
+    });
+    expect(hostCommandCalls).toBe(1);
+  });
+
+  test("bounds revision retries at a stale host-command path to MAX_REVISION_RETRIES without recursion", async () => {
+    const marker = encoder.encode("host-marker\n");
+    const wasmBytes = padWasmWithCustomSection(
+      await makeWriterWasm("churn\n", 0),
+      EXECUTABLE_CHUNK_BYTES + 1024,
+    );
+
+    // Case A: replacement size differs from marker; snapshot body read fails revision on every attempt.
+    let resolveCountA = 0;
+    const registryA = new ExecutableRegistry(
+      async (path) => (path === "/usr/bin/stale" ? { path, kind: "file" } : undefined),
+      async () => {
+        throw new FilesystemError(2, "readFile should not be needed");
+      },
+      {
+        limits: DEFAULT_EXECUTABLE_LIMITS,
+        resolve: async (path) => {
+          resolveCountA++;
+          if (path !== "/usr/bin/stale") return undefined;
+          return {
+            path,
+            kind: "file",
+            id: 50n,
+            version: BigInt(resolveCountA),
+            size: wasmBytes.byteLength,
+            mode: 0o100,
+          };
+        },
+        readChunk: async (_path, _id, _version, offset, length) =>
+          offset === 0 ? wasmBytes.slice(0, length) : undefined,
+        compileWasm: async (source) => new WebAssembly.Module(source),
+        defaultExecution: { kind: "guest", launch: () => ({ terminate() {} }) },
+      },
+    );
+    registryA.register("/usr/bin/stale", {
+      command: { marker, load: async () => async () => 0 },
+    });
+    expect(await rejects(registryA.resolve("/usr/bin/stale", "/"))).toMatchObject({ errno: 6 });
+    expect(resolveCountA).toBe(MAX_REVISION_RETRIES);
+
+    // Case B: replacement has same size as marker and marker chunk read changes on every attempt.
+    let resolveCountB = 0;
+    const registryB = new ExecutableRegistry(
+      async (path) => (path === "/usr/bin/stale-same" ? { path, kind: "file" } : undefined),
+      undefined,
+      {
+        limits: DEFAULT_EXECUTABLE_LIMITS,
+        resolve: async (path) => {
+          resolveCountB++;
+          if (path !== "/usr/bin/stale-same") return undefined;
+          return {
+            path,
+            kind: "file",
+            id: 51n,
+            version: BigInt(resolveCountB),
+            size: marker.byteLength,
+            mode: 0o100,
+          };
+        },
+        readChunk: async () => undefined,
+        compileWasm: async (source) => new WebAssembly.Module(source),
+        defaultExecution: { kind: "guest", launch: () => ({ terminate() {} }) },
+      },
+    );
+    registryB.register("/usr/bin/stale-same", {
+      command: { marker, load: async () => async () => 0 },
+    });
+    expect(await rejects(registryB.resolve("/usr/bin/stale-same", "/"))).toMatchObject({
+      errno: 6,
+    });
+    expect(resolveCountB).toBe(MAX_REVISION_RETRIES);
   });
 });

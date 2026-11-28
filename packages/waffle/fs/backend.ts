@@ -188,6 +188,7 @@ type LocalMutationAction =
       readonly handle: FileHandle;
       readonly mode: number;
       readonly time: FileTime;
+      readonly expectedVersion?: bigint;
     }
   | {
       readonly kind: "setTimes";
@@ -540,6 +541,11 @@ export class MemoryBackend implements FilesystemBackend {
       case "stat":
         this.check(a);
         return this.shared.stat(a)!;
+      case "fileIdentity": {
+        this.check(a);
+        const identity = this.identity(a);
+        return { id: identity.id, version: identity.version };
+      }
       case "permissions":
         this.check(a);
         return this.fs.permissions(a);
@@ -1191,6 +1197,10 @@ export class MemoryBackend implements FilesystemBackend {
   }
   private planPublicationMode(intent: Extract<MutationIntent, { kind: "setMode" }>): MutationPlan {
     this.check(intent.handle);
+    const expectedVersion =
+      intent.expectedVersion === undefined ? undefined : BigInt(intent.expectedVersion);
+    if (expectedVersion !== undefined && this.identity(intent.handle).version !== expectedVersion)
+      return { action: { kind: "none" }, result: { kind: "number", value: 6 }, changes: [] };
     const supported = this.fs.permissions(intent.handle).modeSupported;
     if (intent.mode > 0xffffffff)
       return { action: { kind: "none" }, result: { kind: "number", value: 28 }, changes: [] };
@@ -1209,7 +1219,13 @@ export class MemoryBackend implements FilesystemBackend {
             },
           ];
     return {
-      action: { kind: "setMode", handle: intent.handle, mode: intent.mode, time: fileTimeNow() },
+      action: {
+        kind: "setMode",
+        handle: intent.handle,
+        mode: intent.mode,
+        time: fileTimeNow(),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      },
       result: { kind: "number", value: 0 },
       changes,
     };
@@ -1282,10 +1298,17 @@ export class MemoryBackend implements FilesystemBackend {
         if (action.truncate) this.shared.setTimes(action.handle, null, action.time, action.time);
         if (action.truncate) this.shared.reclaimLocked(action.handle);
         return;
-      case "setMode":
+      case "setMode": {
+        const errno = this.shared.setMode(
+          action.handle,
+          action.mode,
+          action.time,
+          action.expectedVersion,
+        );
+        if (errno) throw new FilesystemError(errno);
         this.fs.setMode(action.handle, action.mode, action.time);
-        this.shared.setMode(action.handle, action.mode, action.time);
         return;
+      }
       case "setTimes":
         this.fs.setTimes(action.handle, action.atime, action.mtime, action.ctime);
         this.shared.setTimes(action.handle, action.atime, action.mtime, action.ctime);

@@ -7,6 +7,7 @@ import {
 import { createRuntime, type Runtime, type GuestLauncher } from "../index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FilesystemClient } from "../fs/client.js";
+import { FilesystemClient as PackageFilesystemClient } from "@waffle-os/runtime/fs/client";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 
@@ -242,4 +243,131 @@ test("installGitProgram publishes executable mode on fresh install and upgrades 
     ),
   ).toBeInstanceOf(GitProgramConflictError);
   expect(await statMode(owner, "/usr/bin/git-conflict")).toBe(0o600);
+  // No leftover staging files in /usr/bin.
+  const remaining = await owner.filesystem.listFiles("/usr/bin");
+  expect(remaining.filter((file) => file.includes(".git-install-"))).toEqual([]);
+});
+
+test("installGitProgram never chmods or owns a concurrent replacement and conditions adoption on verified revision", async () => {
+  const { owner } = await create();
+  const source = "console.log('git-cli');\n";
+  const expected = `#!/bin/interpreter\n${source}`;
+  const decoder = new TextDecoder();
+  const originalAsyncCall = PackageFilesystemClient.prototype.asyncCall;
+
+  // Case 1: Concurrent writer replaces /usr/bin/git right after atomic link publishes the staged file.
+  // Because mode 0755 and owned ino come from the private staged handle before link (never re-resolved),
+  // the replacement keeps mode 0600 and survives dispose().
+  let interceptedLink = false;
+  PackageFilesystemClient.prototype.asyncCall = async function (
+    this: PackageFilesystemClient,
+    operation: string,
+    args?: unknown[],
+    data?: Uint8Array,
+  ) {
+    const result = await originalAsyncCall.call(this, operation, args, data);
+    if (!interceptedLink && operation === "link") {
+      interceptedLink = true;
+      await owner.filesystem.remove("/usr/bin/git");
+      await owner.filesystem.writeFile("/usr/bin/git", "caller replacement\n");
+    }
+    return result;
+  };
+  let fresh: Awaited<ReturnType<typeof installGitProgram>> | undefined;
+  try {
+    fresh = await installGitProgram(owner, {
+      source,
+      interpreter: "/bin/interpreter",
+      path: "/usr/bin/git",
+    });
+  } finally {
+    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
+  }
+  expect(interceptedLink).toBe(true);
+  expect(await statMode(owner, "/usr/bin/git")).toBe(0o600);
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git"))!)).toBe(
+    "caller replacement\n",
+  );
+  await fresh!.dispose();
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git"))!)).toBe(
+    "caller replacement\n",
+  );
+  expect(
+    (await owner.filesystem.listFiles("/usr/bin")).filter((f) => f.includes(".git-install-")),
+  ).toEqual([]);
+
+  // Case 2: Concurrent writer creates /usr/bin/git-race with different bytes before atomic link runs.
+  // link sees EEXIST, falls back to adoption, rejects with GitProgramConflictError, keeps mode 0600,
+  // and cleans up the staging file.
+  let interceptedPreLink = false;
+  PackageFilesystemClient.prototype.asyncCall = async function (
+    this: PackageFilesystemClient,
+    operation: string,
+    args?: unknown[],
+    data?: Uint8Array,
+  ) {
+    if (!interceptedPreLink && operation === "link") {
+      interceptedPreLink = true;
+      await owner.filesystem.writeFile("/usr/bin/git-race", "raced creator\n");
+    }
+    return originalAsyncCall.call(this, operation, args, data);
+  };
+  try {
+    expect(
+      await rejects(
+        installGitProgram(owner, {
+          source,
+          interpreter: "/bin/interpreter",
+          path: "/usr/bin/git-race",
+        }),
+      ),
+    ).toBeInstanceOf(GitProgramConflictError);
+  } finally {
+    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
+  }
+  expect(interceptedPreLink).toBe(true);
+  expect(await statMode(owner, "/usr/bin/git-race")).toBe(0o600);
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-race"))!)).toBe(
+    "raced creator\n",
+  );
+  expect(
+    (await owner.filesystem.listFiles("/usr/bin")).filter((f) => f.includes(".git-install-")),
+  ).toEqual([]);
+
+  // Case 3: Pre-K1 identical 0600 script is mutated in-place AFTER read verification and BEFORE
+  // conditional setModeIfVersion runs. setModeIfVersion rejects with EAGAIN without chmodding,
+  // retry sees the mutated bytes, rejects with GitProgramConflictError, and leaves mode 0600 intact.
+  await owner.filesystem.writeFile("/usr/bin/git-adopt-race", expected);
+  expect(await statMode(owner, "/usr/bin/git-adopt-race")).toBe(0o600);
+  let interceptedAdoptSetMode = false;
+  PackageFilesystemClient.prototype.asyncCall = async function (
+    this: PackageFilesystemClient,
+    operation: string,
+    args?: unknown[],
+    data?: Uint8Array,
+  ) {
+    if (!interceptedAdoptSetMode && operation === "setModeIfVersion") {
+      interceptedAdoptSetMode = true;
+      await owner.filesystem.writeFile("/usr/bin/git-adopt-race", "mutated payload\n");
+    }
+    return originalAsyncCall.call(this, operation, args, data);
+  };
+  try {
+    expect(
+      await rejects(
+        installGitProgram(owner, {
+          source,
+          interpreter: "/bin/interpreter",
+          path: "/usr/bin/git-adopt-race",
+        }),
+      ),
+    ).toBeInstanceOf(GitProgramConflictError);
+  } finally {
+    PackageFilesystemClient.prototype.asyncCall = originalAsyncCall;
+  }
+  expect(interceptedAdoptSetMode).toBe(true);
+  expect(await statMode(owner, "/usr/bin/git-adopt-race")).toBe(0o600);
+  expect(decoder.decode((await owner.filesystem.readFile("/usr/bin/git-adopt-race"))!)).toBe(
+    "mutated payload\n",
+  );
 });

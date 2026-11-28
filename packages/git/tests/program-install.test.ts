@@ -162,6 +162,31 @@ try {
     (error) => error instanceof GitProgramConflictError,
   );
   assert.equal(await statMode(runtime, "/usr/bin/git-other"), 0o600);
+
+  // 4. Adoption upgrade is conditional on verified revision: mutating before conditional setMode
+  //    refuses to chmod the mutated file and throws GitProgramConflictError.
+  await runtime.filesystem.writeFile("/usr/bin/git-race", expected);
+  const origCall = FilesystemClient.prototype.asyncCall;
+  let raced = false;
+  FilesystemClient.prototype.asyncCall = async function (operation, args, data) {
+    if (!raced && operation === "setModeIfVersion") {
+      raced = true;
+      await runtime.filesystem.writeFile("/usr/bin/git-race", "mutated packed payload\\n");
+    }
+    return origCall.call(this, operation, args, data);
+  };
+  try {
+    await assert.rejects(
+      installGitProgram(runtime, { source, interpreter: "/bin/bun", path: "/usr/bin/git-race" }),
+      (error) => error instanceof GitProgramConflictError,
+    );
+  } finally {
+    FilesystemClient.prototype.asyncCall = origCall;
+  }
+  assert.equal(raced, true);
+  assert.equal(await statMode(runtime, "/usr/bin/git-race"), 0o600);
+  const listed = await runtime.filesystem.listFiles("/usr/bin");
+  assert.deepEqual(listed.filter((entry) => entry.includes(".git-install-")), []);
 } finally {
   await runtime.dispose();
   for (const table of tables) table.dispose();

@@ -4,6 +4,7 @@ import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import { ProcessErrno, ProcessError, type ProcessContext, type ProcessHandle } from "./types.js";
 import {
+  EXECUTABLE_CHUNK_BYTES,
   ExecutableStagingBudget,
   MAX_REVISION_RETRIES,
   MAX_SHEBANG_DEPTH,
@@ -360,13 +361,9 @@ export class ExecutableRegistry {
     if (!name) throw new ExecutableNotFound(name);
     const absolute = name.startsWith("/") ? name : `${cwd}/${name}`;
     const activeLookup = this.fileAdmission?.resolve ?? this.lookup;
-    // Predict the key only to snapshot its exact registration before yielding. The
-    // filesystem must still walk the original path; lexical cancellation is not admission.
-    const predicted = activeLookup ? normalize(absolute) : name;
-    const registered = this.entries.get(predicted);
     if (!activeLookup)
       return this.admitEntry(
-        registered,
+        this.entries.get(name),
         name,
         cwd,
         assertActive,
@@ -377,32 +374,9 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
       );
-    const file = await this.lookupFile(activeLookup, absolute, assertActive);
-    assertActive();
-    if (!file) throw new ExecutableNotFound(absolute);
-    rejectNonExecutableNode(file);
-    const target = symlinkTarget(file);
-    if (target) {
-      if (symlinkExpansionBlocked(file.path, seen, symlinks))
-        throw new ExecutableNotRunnable(file.path, false, "ELOOP");
-      seen.add(file.path);
-      return this.admitScript(
-        target.startsWith("/") ? target : `${dirname(file.path)}/${target}`,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        depth,
-        seen,
-        symlinks + 1,
-        scriptName,
-      );
-    }
-    const resolved = file.path === predicted ? registered : this.entries.get(file.path);
-    return this.admitResolvedFile(
+    return this.admitPath(
+      activeLookup,
       absolute,
-      file,
-      resolved,
       cwd,
       assertActive,
       argv,
@@ -414,10 +388,11 @@ export class ExecutableRegistry {
     );
   }
 
-  private async admitResolvedFile(
+  /** Admit one canonical pathname with a single bounded retry budget across stale markers and
+   * concurrent file revisions, so retries at one path never restart recursively. */
+  private async admitPath(
+    activeLookup: ExecutableLookup,
     absolute: string,
-    file: ExecutableMetadata,
-    resolved: RegisteredExecutable | ScriptExecutable | undefined,
     cwd: string,
     assertActive: () => void,
     argv: readonly string[] | undefined,
@@ -427,30 +402,49 @@ export class ExecutableRegistry {
     symlinks: number,
     scriptName: string,
   ): Promise<AdmittedExecutable> {
-    if (resolved && file.kind === "file") {
-      if (mode === "byte-backed" || mode === "guest")
-        return this.admitGuest(resolved, file.path, argv, mode);
-      const markerMatches =
-        !("command" in resolved) ||
-        !resolved.command.marker ||
-        (await this.matchesMarker(absolute, resolved.command.marker));
+    const predicted = normalize(absolute);
+    for (let attempt = 0; attempt < MAX_REVISION_RETRIES; attempt++) {
+      // Predict the key only to snapshot its exact registration before yielding. The
+      // filesystem must still walk the original path; lexical cancellation is not admission.
+      const registered = this.entries.get(predicted);
+      const file = await this.lookupFile(activeLookup, absolute, assertActive);
       assertActive();
-      if (markerMatches)
-        return this.admitEntry(
-          resolved,
-          file.path,
+      if (!file) throw new ExecutableNotFound(absolute);
+      rejectNonExecutableNode(file);
+      const target = symlinkTarget(file);
+      if (target) {
+        if (symlinkExpansionBlocked(file.path, seen, symlinks))
+          throw new ExecutableNotRunnable(file.path, false, "ELOOP");
+        seen.add(file.path);
+        return this.admitScript(
+          target.startsWith("/") ? target : `${dirname(file.path)}/${target}`,
           cwd,
           assertActive,
           argv,
           mode,
           depth,
           seen,
-          symlinks,
+          symlinks + 1,
           scriptName,
         );
-    }
-    if (this.fileAdmission)
-      return this.admitOrdinaryFile(
+      }
+      const resolved = file.path === predicted ? registered : this.entries.get(file.path);
+      const registeredOutcome = await this.tryAdmitRegistered(
+        absolute,
+        file,
+        resolved,
+        cwd,
+        assertActive,
+        argv,
+        mode,
+        depth,
+        seen,
+        symlinks,
+        scriptName,
+      );
+      if (registeredOutcome.kind === "admitted") return registeredOutcome.value;
+      if (registeredOutcome.kind === "retry") continue;
+      const ordinary = await this.tryAdmitOrdinary(
         absolute,
         file,
         cwd,
@@ -462,6 +456,142 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
       );
+      if (ordinary.kind === "admitted") return ordinary.value;
+    }
+    throw new ProcessError(ProcessErrno.AGAIN, `executable changed during admission: ${absolute}`);
+  }
+
+  private async tryAdmitRegistered(
+    absolute: string,
+    file: ExecutableMetadata,
+    resolved: RegisteredExecutable | ScriptExecutable | undefined,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<
+    | { readonly kind: "admitted"; readonly value: AdmittedExecutable }
+    | { readonly kind: "fallthrough" }
+    | { readonly kind: "retry" }
+  > {
+    if (!resolved || file.kind !== "file") return { kind: "fallthrough" };
+    if ("command" in resolved && resolved.command.marker) {
+      const markerState = await this.matchMarker(
+        absolute,
+        file,
+        resolved.command.marker,
+        assertActive,
+      );
+      assertActive();
+      if (markerState === "changed") return { kind: "retry" };
+      if (markerState === "mismatch") return { kind: "fallthrough" };
+    }
+    if (mode === "byte-backed" || mode === "guest")
+      return { kind: "admitted", value: this.admitGuest(resolved, file.path, argv, mode) };
+    return {
+      kind: "admitted",
+      value: await this.admitEntry(
+        resolved,
+        file.path,
+        cwd,
+        assertActive,
+        argv,
+        mode,
+        depth,
+        seen,
+        symlinks,
+        scriptName,
+      ),
+    };
+  }
+
+  private async tryAdmitOrdinary(
+    absolute: string,
+    file: ExecutableMetadata,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<
+    { readonly kind: "admitted"; readonly value: AdmittedExecutable } | { readonly kind: "retry" }
+  > {
+    if (!this.fileAdmission) {
+      return {
+        kind: "admitted",
+        value: await this.admitLegacyShebang(
+          absolute,
+          file,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        ),
+      };
+    }
+    if (!isCanonicalFile(file) || (file.mode & 0o100) === 0)
+      throw new ExecutableNotRunnable(file.path, false);
+    // X_OK checks canonical metadata and execute permission only, never reading file bytes.
+    if (mode === "access")
+      return { kind: "admitted", value: { entry: this.defaultMetadataEntry! } };
+    const snapshot = await readExecutableSnapshot(
+      file,
+      this.fileAdmission.readChunk,
+      this.staging!,
+      assertActive,
+    );
+    if (snapshot.kind === "changed") return { kind: "retry" };
+    if (snapshot.kind === "invalid")
+      throw new ExecutableFormatError(`invalid executable: ${file.path}`);
+    if (snapshot.kind === "shebang") {
+      // Guest-only / startCommand admission allows ordinary VFS Wasm, not shebang scripts.
+      if (mode === "byte-backed" || mode === "guest")
+        throw new ExecutableNotRunnable(file.path, false);
+      return {
+        kind: "admitted",
+        value: await this.admitShebang(
+          file.path,
+          snapshot.shebang,
+          cwd,
+          assertActive,
+          argv,
+          mode,
+          depth,
+          seen,
+          symlinks,
+          scriptName,
+        ),
+      };
+    }
+    return {
+      kind: "admitted",
+      value: await this.compileOrdinaryWasm(snapshot.bytes, snapshot.release, argv, assertActive),
+    };
+  }
+
+  private async admitLegacyShebang(
+    absolute: string,
+    file: ExecutableMetadata,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+  ): Promise<AdmittedExecutable> {
     if (mode === "byte-backed" || mode === "guest")
       throw new ExecutableNotRunnable(file.path, false);
     if (file.mode !== undefined && (file.mode & 0o100) === 0)
@@ -485,110 +615,6 @@ export class ExecutableRegistry {
       seen,
       symlinks,
     );
-  }
-
-  private async admitOrdinaryFile(
-    absolute: string,
-    initial: ExecutableMetadata,
-    cwd: string,
-    assertActive: () => void,
-    argv: readonly string[] | undefined,
-    mode: AdmissionMode,
-    depth: number,
-    seen: Set<string>,
-    symlinks: number,
-    scriptName: string,
-  ): Promise<AdmittedExecutable> {
-    const admission = this.fileAdmission!;
-    let file = initial;
-    for (let attempt = 0; attempt < MAX_REVISION_RETRIES; attempt++) {
-      if (attempt > 0) {
-        const refreshed = await this.refreshOrdinaryFile(
-          absolute,
-          cwd,
-          assertActive,
-          argv,
-          mode,
-          depth,
-          seen,
-          symlinks,
-          scriptName,
-        );
-        if ("admitted" in refreshed) return refreshed.admitted;
-        file = refreshed.file;
-      }
-      if (!isCanonicalFile(file) || (file.mode & 0o100) === 0)
-        throw new ExecutableNotRunnable(file.path, false);
-      // X_OK checks canonical metadata and execute permission only, never reading file bytes.
-      if (mode === "access") return { entry: this.defaultMetadataEntry! };
-      const snapshot = await readExecutableSnapshot(
-        file,
-        admission.readChunk,
-        this.staging!,
-        assertActive,
-      );
-      if (snapshot.kind === "changed") continue;
-      if (snapshot.kind === "invalid")
-        throw new ExecutableFormatError(`invalid executable: ${file.path}`);
-      if (snapshot.kind === "shebang") {
-        // Guest-only / startCommand admission allows ordinary VFS Wasm, not shebang scripts.
-        if (mode === "byte-backed" || mode === "guest")
-          throw new ExecutableNotRunnable(file.path, false);
-        return this.admitShebang(
-          file.path,
-          snapshot.shebang,
-          cwd,
-          assertActive,
-          argv,
-          mode,
-          depth,
-          seen,
-          symlinks,
-          scriptName,
-        );
-      }
-      return this.compileOrdinaryWasm(snapshot.bytes, snapshot.release, argv, assertActive);
-    }
-    throw new ProcessError(ProcessErrno.AGAIN, `executable changed during admission: ${absolute}`);
-  }
-
-  private async refreshOrdinaryFile(
-    absolute: string,
-    cwd: string,
-    assertActive: () => void,
-    argv: readonly string[] | undefined,
-    mode: AdmissionMode,
-    depth: number,
-    seen: Set<string>,
-    symlinks: number,
-    scriptName: string,
-  ): Promise<{ readonly file: ExecutableMetadata } | { readonly admitted: AdmittedExecutable }> {
-    const admission = this.fileAdmission!;
-    const predicted = normalize(absolute);
-    const registered = this.entries.get(predicted);
-    const file = await this.lookupFile(admission.resolve, absolute, assertActive);
-    assertActive();
-    if (!file) throw new ExecutableNotFound(absolute);
-    rejectNonExecutableNode(file);
-    const resolved = file.path === predicted ? registered : this.entries.get(file.path);
-    if (resolved && file.kind === "file") {
-      return {
-        admitted: await this.admitResolvedFile(
-          absolute,
-          file,
-          resolved,
-          cwd,
-          assertActive,
-          argv,
-          mode,
-          depth,
-          seen,
-          symlinks,
-          scriptName,
-        ),
-      };
-    }
-    return { file };
   }
 
   private admitShebang(
@@ -758,9 +784,52 @@ export class ExecutableRegistry {
     }
   }
 
-  private async matchesMarker(path: string, marker: Uint8Array): Promise<boolean> {
-    const bytes = await this.read?.(path);
-    return bytes?.length === marker.length && bytes.every((byte, index) => byte === marker[index]);
+  private async matchMarker(
+    path: string,
+    file: ExecutableMetadata,
+    marker: Uint8Array,
+    assertActive: () => void,
+  ): Promise<"match" | "mismatch" | "changed"> {
+    if (file.size !== undefined && file.size !== marker.length) return "mismatch";
+    if (this.fileAdmission && isCanonicalFile(file) && (file.mode & 0o100) !== 0) {
+      return this.matchExecutableMarker(file, marker, assertActive);
+    }
+    if (!this.read) return "mismatch";
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = await this.read(path);
+    } catch (error) {
+      assertActive();
+      const errno =
+        error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
+      // An unreadable replacement (for example execute-only 0100 or 0000) is not the marker.
+      if (errno === 2) return "mismatch";
+      if (errno === 44) throw new ExecutableNotFound(path);
+      throw error;
+    }
+    assertActive();
+    if (bytes?.length === marker.length && bytes.every((byte, index) => byte === marker[index]))
+      return "match";
+    return "mismatch";
+  }
+
+  private async matchExecutableMarker(
+    file: CanonicalExecutableFile,
+    marker: Uint8Array,
+    assertActive: () => void,
+  ): Promise<"match" | "mismatch" | "changed"> {
+    const readChunk = this.fileAdmission!.readChunk;
+    for (let offset = 0; offset < marker.length; offset += EXECUTABLE_CHUNK_BYTES) {
+      assertActive();
+      const length = Math.min(EXECUTABLE_CHUNK_BYTES, marker.length - offset);
+      const chunk = await readChunk(file.path, file.id, file.version, offset, length);
+      assertActive();
+      if (!chunk || chunk.byteLength !== length) return "changed";
+      for (let i = 0; i < length; i++) {
+        if (chunk[i] !== marker[offset + i]) return "mismatch";
+      }
+    }
+    return "match";
   }
 
   private notRunnable(path: string, mode: AdmissionMode, invalid = false): Error {

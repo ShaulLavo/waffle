@@ -75,7 +75,12 @@ export type MutationIntent =
       readonly size: number;
       readonly truncate: boolean;
     }
-  | { readonly kind: "setMode"; readonly handle: number; readonly mode: number }
+  | {
+      readonly kind: "setMode";
+      readonly handle: number;
+      readonly mode: number;
+      readonly expectedVersion?: string;
+    }
   /** Each time is resolved before admission; null leaves it alone. */
   | {
       readonly kind: "setTimes";
@@ -1710,6 +1715,14 @@ export function mutationIntent(
       return { kind: "resize", handle: integer(a), size: integer(b), truncate: c === true };
     case "setMode":
       return { kind: "setMode", handle: integer(a), mode: integer(b) };
+    case "setModeIfVersion":
+      if (typeof c !== "bigint" || c < 0n) throw new FilesystemError(28);
+      return {
+        kind: "setMode",
+        handle: integer(a),
+        mode: integer(b),
+        expectedVersion: c.toString(),
+      };
     case "setTimes":
       return { kind: "setTimes", handle: integer(a), atime: fileTime(b), mtime: fileTime(c) };
     case "preopen":
