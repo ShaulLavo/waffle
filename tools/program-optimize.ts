@@ -45,6 +45,7 @@ export const programOptimizationFlags = [
   "--no-inline=__wasilibc_set_initial_cwd",
   "--no-inline=__wasm_call_ctors",
   "--no-inline=__main_void",
+  "--no-inline=__original_main",
   "--strip-dwarf",
   "-Oz",
   "-g",

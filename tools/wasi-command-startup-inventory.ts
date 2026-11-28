@@ -178,7 +178,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "c-fixture",
     commands: ["triangle", "scene", "async"],
-    buildRoute: "packages/waffle/scripts/build-gpu-fixture.ts",
+    buildRoute: "packages/waffle/tooling/build-gpu-fixture.ts",
     status: "standalone-stock-wasi",
     admissionProfile: "stock-wasi-no-runtime-proc",
     reason: "Standalone compiled GPU stream fixtures link against stock SDK without runtime_proc.",
@@ -265,7 +265,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote:
-      "Cut over to waffle-command-cwd.o, remove getenv(\"PWD\")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.",
+      'Cut over to waffle-command-cwd.o, remove getenv("PWD")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.',
   },
   {
     id: "diffutils-gnu-c",
@@ -560,7 +560,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
         description: "find.rs still reads PWD and calls set_current_dir",
       },
     ],
-    cutoverNote: "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
+    cutoverNote:
+      "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
   },
   {
     id: "findutils-xargs-rust",
@@ -627,7 +628,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       {
         file: "packages/tar/patches/wasi.patch",
         pattern: /std::env::set_current_dir\(path\)/,
-        description: "tar patch still installs a per-program runtime_proc.cwd + set_current_dir hook",
+        description:
+          "tar patch still installs a per-program runtime_proc.cwd + set_current_dir hook",
       },
     ],
     cutoverNote:
@@ -715,7 +717,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: [],
     buildRoute: "packages/program-support/Cargo.toml",
     status: "non-wasi-runtime",
-    reason: "Shared Rust library crate linked into cooperative WASI guests, not a standalone command binary.",
+    reason:
+      "Shared Rust library crate linked into cooperative WASI guests, not a standalone command binary.",
   },
   {
     id: "process-consumer-crate",
@@ -724,7 +727,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: [],
     buildRoute: "packages/process-consumer/Cargo.toml",
     status: "non-wasi-runtime",
-    reason: "Shared Rust process-ABI library crate linked into WASI guests, not a standalone command binary.",
+    reason:
+      "Shared Rust process-ABI library crate linked into WASI guests, not a standalone command binary.",
   },
   {
     id: "external-third-party-engines",
@@ -738,25 +742,27 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
   },
 ];
 
-const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly { readonly pattern: RegExp; readonly label: string }[] =
-  [
-    {
-      pattern: /import_module\("runtime_proc"\)\s*,\s*import_name\("cwd"\)/,
-      label: "per-program C runtime_proc.cwd import",
-    },
-    {
-      pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
-      label: "per-program Rust runtime_proc import",
-    },
-    {
-      pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
-      label: "per-program C PWD chdir adapter",
-    },
-    {
-      pattern: /set_current_dir\s*\([^)]*PWD/,
-      label: "per-program Rust PWD set_current_dir adapter",
-    },
-  ];
+const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
+  readonly pattern: RegExp;
+  readonly label: string;
+}[] = [
+  {
+    pattern: /import_module\("runtime_proc"\)\s*,\s*import_name\("cwd"\)/,
+    label: "per-program C runtime_proc.cwd import",
+  },
+  {
+    pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
+    label: "per-program Rust runtime_proc import",
+  },
+  {
+    pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
+    label: "per-program C PWD chdir adapter",
+  },
+  {
+    pattern: /set_current_dir\s*\([^)]*PWD/,
+    label: "per-program Rust PWD set_current_dir adapter",
+  },
+];
 
 function verifySharedCrtRoute(root: string, route: SharedCrtRoute): void {
   assert.ok(route.sourceFiles.length > 0, `${route.id}: shared-crt route must list sourceFiles`);

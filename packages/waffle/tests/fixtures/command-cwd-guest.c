@@ -39,6 +39,14 @@ __attribute__((constructor)) static void record_startup_cwd(void) {
   ctor_rel_ok = read_relative_file(ctor_rel, sizeof(ctor_rel), &ctor_rel_errno);
 }
 
+#ifdef WAFFLE_TEST_PLAIN_MAIN
+int main(void) {
+  char cwd[256];
+  if (getcwd(cwd, sizeof(cwd)) == NULL) return 21;
+  puts(cwd);
+  return 0;
+}
+#else
 int main(int argc, char **argv) {
   if (!ctor_cwd_ok) {
     return 20;
@@ -86,6 +94,8 @@ int main(int argc, char **argv) {
          ctor_cwd, ctor_rel, main_cwd, main_rel, pwd_text);
   return 0;
 }
+
+#endif
 
 #ifdef WAFFLE_TEST_EARLY_MAIN
 extern int __main_void(void);

@@ -126,7 +126,7 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
-  await proveEarlyMainCannotStage(sysroot, commandCwdObject);
+  await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -151,28 +151,40 @@ async function buildFixtures(): Promise<void> {
   }
 }
 
-async function proveEarlyMainCannotStage(sysroot: string, commandCwdObject: string) {
-  const linked = join(root, "command-cwd-early-main.wasm");
-  const staged = join(root, "command-cwd-early-main-staged.wasm");
-  await run([
+async function proveCommandStaging(sysroot: string, commandCwdObject: string) {
+  const common = [
     join(sdk, "bin/clang"),
     "--target=wasm32-wasip1",
     `--sysroot=${sysroot}`,
     "--no-wasm-opt",
-    "-nostartfiles",
     "-O2",
-    "-DWAFFLE_TEST_EARLY_MAIN",
     "-Wl,--max-memory=268435456",
     join(repo, "tests/fixtures/command-cwd-guest.c"),
     commandCwdObject,
-    "-o",
-    linked,
-  ]);
+  ];
+  const verification = { sdk, commandCwd: "shared" } as const;
+  const options = { optimizerExecutable: wasmOptExecutable };
+  const early = join(root, "command-cwd-early-main.wasm");
+  const invalid = join(root, "command-cwd-early-main-staged.wasm");
+  await run(common.concat(["-nostartfiles", "-DWAFFLE_TEST_EARLY_MAIN", "-o", early]));
   assert.throws(
-    () => stageProgram(linked, staged, { sdk, commandCwd: "shared" }),
+    () => stageProgram(early, invalid, verification, undefined, options),
     /must run before __main_void/,
   );
-  assert.ok(!existsSync(staged), "invalid command startup was published");
+  assert.ok(!existsSync(invalid), "invalid command startup was published");
+
+  const plain = join(root, "command-cwd-plain-main.wasm");
+  const staged = join(root, "command-cwd-plain-main-staged.wasm");
+  await run(common.concat(["-DWAFFLE_TEST_PLAIN_MAIN", "-o", plain]));
+  stageProgram(plain, staged, verification, undefined, options);
+  const runner = resolve(monorepoRoot, "tools/program-wasi-command.ts");
+  const result = spawnSync("node", [runner, "--cwd", "/next", "--", staged], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "/next\n");
 }
 
 async function runVfsStockRouteProof(vfsWasmPath: string): Promise<void> {

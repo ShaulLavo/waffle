@@ -268,6 +268,7 @@ export function stripWasmNames(bytes: Uint8Array): Uint8Array {
 }
 
 export interface StageProgramOptions {
+  readonly optimizerExecutable?: string;
   /** Also publish `<name>-symbols.json` and its `<name>-symbols.ts` reference module. */
   readonly emitSymbols?: boolean;
 }
@@ -310,13 +311,16 @@ export function stageProgram(
   try {
     const candidate = resolve(scratch, "named.wasm");
     const verify = (path: string) => verifyWasiGuest(path, verification);
-    const optimization = optimizeProgram({
-      source,
-      destination: candidate,
-      producerReceipt,
-      ...(verification.commandCwd === "shared" ? { verifyInput: verify } : {}),
-      verify,
-    });
+    const optimization = optimizeProgram(
+      {
+        source,
+        destination: candidate,
+        producerReceipt,
+        ...(verification.commandCwd === "shared" ? { verifyInput: verify } : {}),
+        verify,
+      },
+      { executable: options.optimizerExecutable },
+    );
     const named = readFileSync(candidate);
     const bytes = stripWasmNames(named);
     const output = programBytesIdentity(bytes);
@@ -591,13 +595,17 @@ function verifySharedCommandCwd(
     cwdCallOffset < setterCallOffset,
     `${path}: __waffle_init_command_cwd must read runtime_proc.cwd before calling __wasilibc_set_initial_cwd`,
   );
-  const mainIndex = names.get("__main_void");
-  assert.notEqual(mainIndex, undefined, `${path}: shared command dispatch was not preserved`);
-  const mainOffset = firstCallOffset(startDisassembly, mainIndex!);
-  assert.notEqual(mainOffset, -1, `${path}: _start does not directly call __main_void`);
+  let mainOffset = Infinity;
+  for (const symbol of ["__main_void", "__original_main"]) {
+    const index = names.get(symbol);
+    if (index === undefined) continue;
+    const offset = firstCallOffset(startDisassembly, index);
+    if (offset >= 0) mainOffset = Math.min(mainOffset, offset);
+  }
+  assert.ok(Number.isFinite(mainOffset), `${path}: shared command dispatch was not preserved`);
   assert.ok(
     hookOffset < mainOffset,
-    `${path}: __waffle_init_command_cwd must run before __main_void`,
+    `${path}: __waffle_init_command_cwd must run before __main_void or __original_main`,
   );
 }
 
