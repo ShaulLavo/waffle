@@ -378,6 +378,9 @@ class Authority implements TerminalAuthority {
     finish: (result: TerminalResult<T>, receipt: TerminalControlReceipt) => TerminalResult<U>,
     check?: () => TerminalFailure | undefined,
   ): Promise<TerminalResult<U>> {
+    const onReceipt = (receipt: TerminalControlReceipt) => {
+      request.receipt = receipt;
+    };
     for (;;) {
       const seen = atomicsLoad(this.session.commonWake, 0);
       if (request.done) return error("CANCELED");
@@ -391,9 +394,7 @@ class Authority implements TerminalAuthority {
           signal,
           check,
           this.#captureReceipt,
-          (receipt) => {
-            request.receipt = receipt;
-          },
+          onReceipt,
         );
       } finally {
         request.executing = false;
@@ -409,6 +410,9 @@ class Authority implements TerminalAuthority {
     request: ControlRequest,
   ): Promise<TerminalResult<void>> {
     if (!binding) return error("INVALID");
+    const onReceipt = (receipt: TerminalControlReceipt) => {
+      request.receipt = receipt;
+    };
     for (;;) {
       const seen = atomicsLoad(this.session.commonWake, 0);
       const observed = binding.observe(); // before acquisition: a foreign unlock wakes it
@@ -417,15 +421,7 @@ class Authority implements TerminalAuthority {
       request.executing = true;
       let attempt: FlushAttempt;
       try {
-        attempt = this.session.flush(
-          this.state,
-          binding,
-          signal,
-          this.#captureReceipt,
-          (receipt) => {
-            request.receipt = receipt;
-          },
-        );
+        attempt = this.session.flush(this.state, binding, signal, this.#captureReceipt, onReceipt);
       } finally {
         request.executing = false;
       }
