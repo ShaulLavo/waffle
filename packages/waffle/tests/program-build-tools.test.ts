@@ -30,8 +30,9 @@ mkdirSync(resolve(waffle, "patches/wasi-libc"), { recursive: true });
 mkdirSync(sdk, { recursive: true });
 writeFileSync(resolve(sdk, "VERSION"), "34.0\\nwasi-libc: 2e6fb9d8ee0c\\n");
 writeFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch"), "selected patch");
+writeFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch"), "selected cwd patch");
 writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"),
-  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\n');
+  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\n');
 const recipe: WasiBuildRecipe = {
   root, waffle, env: { ...process.env, WASI_SDK_PATH: sdk, RUSTFLAGS: "discard" },
 };
@@ -42,6 +43,7 @@ assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(resolve(sdk, "VERSION")))
   .update(readFileSync(config.builder))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch")))
+  .update(readFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch")))
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -152,7 +154,11 @@ test("packed build tools work without the repository in Node, Bun and a typed co
       assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original);
       assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original);
     }
-    for (const file of ["scripts/build-wasi-libc.sh", "patches/wasi-libc/preopen-scan.patch"])
+    for (const file of [
+      "scripts/build-wasi-libc.sh",
+      "patches/wasi-libc/preopen-scan.patch",
+      "patches/wasi-libc/command-cwd-startup.patch",
+    ])
       assert.deepEqual(readFileSync(join(installed, file)), readFileSync(join(packageRoot, file)));
     execFileSync(process.execPath, [join(installed, "prepare.ts")], {
       cwd: installed,

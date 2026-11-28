@@ -222,11 +222,9 @@ for (const operation of ["prepare", "flush", "sync"] as const)
         return held.run();
       };
       owned.backend.onFlush = () => held.run();
+      const args = { prepare: ["/"], flush: [], sync: [directory] };
       const request = outcome(
-        client.asyncCall(
-          operation === "prepare" ? "listFiles" : operation,
-          operation === "prepare" ? ["/"] : operation === "sync" ? [directory] : [],
-        ),
+        client.asyncCall(operation === "prepare" ? "listFiles" : operation, args[operation]),
       );
       owned.joins.push(request);
       await held.started;

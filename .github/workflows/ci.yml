@@ -404,16 +404,21 @@ jobs:
               - "packages/waffle/testing/**"
             libc:
               - ".github/actions/setup-wasmtime/**"
+              - ".github/actions/program-optimizer/action.yml"
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
+              - "tools/program-build-tools.ts"
+              - "tools/program-optimize.ts"
               - "tools/program-wasi-command.ts"
+              - "tools/wasi-command-startup-inventory.ts"
               - "packages/waffle/patches/**"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/scripts/test-wasi-libc.ts"
               - "packages/waffle/scripts/owned-command.ts"
+              - "packages/waffle/tooling/vfs-guest.ts"
               - "packages/waffle/core/**"
               - "packages/waffle/fs/**"
               - "packages/waffle/proc/**"
@@ -692,7 +697,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build/wasi-libc
-          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/preopen-scan.patch') }}
+          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
 
       # Programs checks (each gated by its exact path filter).
       - name: Fetch locked Cargo sources for selected program checks
@@ -982,8 +987,8 @@ jobs:
             .build/findutils
             .build/coreutils
             .build/program-locales
-          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/preopen-scan.patch') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/crates/echo/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/preopen-scan.patch') }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/crates/echo/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-
       - name: Build and qualify findutils xargs
         if: steps.select.outputs.xargs_or_echo == 'true'
         env:
@@ -1208,16 +1213,21 @@ jobs:
               - "packages/waffle/testing/**"
             libc:
               - ".github/actions/setup-wasmtime/**"
+              - ".github/actions/program-optimizer/action.yml"
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
+              - "tools/program-build-tools.ts"
+              - "tools/program-optimize.ts"
               - "tools/program-wasi-command.ts"
+              - "tools/wasi-command-startup-inventory.ts"
               - "packages/waffle/patches/**"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/scripts/test-wasi-libc.ts"
               - "packages/waffle/scripts/owned-command.ts"
+              - "packages/waffle/tooling/vfs-guest.ts"
               - "packages/waffle/core/**"
               - "packages/waffle/fs/**"
               - "packages/waffle/proc/**"
@@ -1375,6 +1385,13 @@ jobs:
           toolchain: "1.98.1"
           targets: wasm32-wasip1-threads
           components: rustfmt
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.select.outputs.libc == 'true'
+        with:
+          toolchain: "1.98.1"
+          targets: wasm32-wasip1
+      - uses: ./.github/actions/program-optimizer
+        if: steps.select.outputs.libc == 'true'
       # Libc, memory-group, GPU and Rust threads fixtures (used directly by browser steps below).
       - uses: actions/cache@v4
         id: group-fixture
@@ -1393,7 +1410,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:

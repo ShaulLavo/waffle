@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { verifyWasiGuest } from "./program-build-tools.ts";
+import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-tools.ts";
 
 const integer = (value: number): number[] => {
   const bytes: number[] = [];
@@ -138,6 +138,222 @@ test("direct Rust adapter imports prove scanner omission without hiding libc", (
           filesystemAdapter: "another_program::runtime::wasi",
         }),
       /filesystem imports remain but libc scanner is missing/,
+    );
+  });
+});
+
+function commandCwdModuleBytes(options: {
+  readonly includeRuntimeCwd: boolean;
+  readonly exportStart?: boolean;
+  readonly definedNames?: readonly string[];
+  readonly uncappedMemory?: boolean;
+}) {
+  const {
+    includeRuntimeCwd,
+    exportStart = true,
+    definedNames = [
+      "_start",
+      "__waffle_init_command_cwd",
+      "__wasm_call_ctors",
+      "__wasilibc_set_initial_cwd",
+      "__main_void",
+    ],
+    uncappedMemory = false,
+  } = options;
+  const imports = includeRuntimeCwd
+    ? [1].concat(text("runtime_proc").concat(text("cwd"), [0, 0]))
+    : [0];
+  const base = includeRuntimeCwd ? 1 : 0;
+  const nameEntries = definedNames.flatMap((name, index) => integer(base + index).concat(text(name)));
+  const names = integer(definedNames.length).concat(nameEntries);
+  const exportsSection = exportStart
+    ? section(7, [1].concat(text("_start"), [0], integer(base)))
+    : [];
+  const emptyBody = [2, 0, 0x0b];
+  const memorySection = uncappedMemory
+    ? section(5, [1, 0, 2])
+    : section(5, [1, 1, 1].concat(integer(4096)));
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, [1, 0x60, 0, 0]),
+      section(2, imports),
+      section(3, integer(definedNames.length).concat(definedNames.map(() => 0))),
+      memorySection,
+      exportsSection,
+      section(10, integer(definedNames.length).concat(definedNames.flatMap(() => emptyBody))),
+      definedNames.length > 0 ? section(0, text("name").concat(section(1, names))) : [],
+    ),
+  );
+}
+
+test("verifier enforces shared command-cwd startup ordering and rejects stock/legacy/discard patterns", () => {
+  fixture((path, sdk) => {
+    const tool = resolve(sdk, "bin/llvm-objdump");
+    const setBySymbol = (map: Record<string, string>) => {
+      const cases = Object.entries(map)
+        .map(([symbol, body]) => `  --disassemble-symbols=${symbol}) printf '%s\\n' '${body}' ;;`)
+        .join("\n");
+      writeFileSync(tool, `#!/bin/bash\ncase "$1" in\n${cases}\nesac\n`);
+      chmodSync(tool, 0o755);
+    };
+
+    // Stock binary with no runtime_proc.cwd import and no shared setter passes "none" and fails "shared".
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: false,
+        definedNames: ["_start", "__wasm_call_ctors", "__main_void"],
+      }),
+    );
+    verifyWasiGuest(path, { sdk, commandCwd: "none" });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /missing runtime_proc\.cwd import/,
+    );
+
+    // Binary with runtime_proc.cwd fails "none".
+    writeFileSync(path, commandCwdModuleBytes({ includeRuntimeCwd: true }));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "none" }),
+      /must not import runtime_proc\.cwd/,
+    );
+
+    // Valid shared startup: _start (1) calls __waffle_init_command_cwd (2) before
+    // __wasm_call_ctors (3) and __main_void (5), and __waffle_init_command_cwd calls
+    // runtime_proc.cwd (0) before __wasilibc_set_initial_cwd (4).
+    setBySymbol({
+      _start: "  call 2\n  call 3\n  call 5",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    verifyWasiGuest(path, { sdk, commandCwd: "shared" });
+
+    // Reversed order (constructors before cwd init) is rejected.
+    setBySymbol({
+      _start: "  call 3\n  call 2\n  call 5",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /must run before __wasm_call_ctors/,
+    );
+
+    // Reversed order (__main_void before cwd init) is rejected.
+    setBySymbol({
+      _start: "  call 5\n  call 2",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /must run before __main_void/,
+    );
+
+    // Weak no-op hook (does not call runtime_proc.cwd) is rejected.
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  nop",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /does not call runtime_proc\.cwd/,
+    );
+
+    // Hook calling runtime_proc.cwd and discarding it without calling __wasilibc_set_initial_cwd is rejected.
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  call 0\n  drop",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /does not call __wasilibc_set_initial_cwd/,
+    );
+
+    // Hook calling __wasilibc_set_initial_cwd before runtime_proc.cwd is rejected.
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  call 4\n  call 0",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /must read runtime_proc\.cwd before calling __wasilibc_set_initial_cwd/,
+    );
+
+    // Hook calling runtime_proc.cwd with no __wasilibc_set_initial_cwd linked at all is rejected.
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: true,
+        definedNames: ["_start", "__waffle_init_command_cwd", "__wasm_call_ctors"],
+      }),
+    );
+    setBySymbol({
+      _start: "  call 2\n  call 3",
+      __waffle_init_command_cwd: "  call 0\n  drop",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /missing __wasilibc_set_initial_cwd/,
+    );
+
+    // Direct _start call to runtime_proc.cwd without __waffle_init_command_cwd is rejected (no inlined-discard bypass).
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: true,
+        definedNames: ["_start", "__wasm_call_ctors"],
+      }),
+    );
+    setBySymbol({
+      _start: "  call 0\n  drop\n  call 2",
+    });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /missing __waffle_init_command_cwd/,
+    );
+  });
+});
+
+test("standalone stock-WASI verifier accepts uncapped raw Wasm without runtime_proc.cwd and rejects probes", () => {
+  fixture((path) => {
+    // Raw stock-WASI artifact with uncapped memory and no name section passes stock route.
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: false,
+        exportStart: false,
+        definedNames: [],
+        uncappedMemory: true,
+      }),
+    );
+    verifyStandaloneWasiModule(path);
+    assert.throws(
+      () => verifyStandaloneWasiModule(path, { allowDirectAbiProbe: true }),
+      /missing expected runtime_proc\.cwd import/,
+    );
+
+    // Raw artifact importing runtime_proc.cwd is rejected on stock route but accepted as direct ABI probe.
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: true,
+        definedNames: ["_start"],
+        uncappedMemory: true,
+      }),
+    );
+    assert.throws(() => verifyStandaloneWasiModule(path), /must not import runtime_proc\.cwd/);
+    verifyStandaloneWasiModule(path, { allowDirectAbiProbe: true });
+
+    // Any standalone artifact linking __wasilibc_set_initial_cwd is rejected.
+    writeFileSync(
+      path,
+      commandCwdModuleBytes({
+        includeRuntimeCwd: true,
+        definedNames: ["_start", "__wasilibc_set_initial_cwd"],
+        uncappedMemory: true,
+      }),
+    );
+    assert.throws(
+      () => verifyStandaloneWasiModule(path, { allowDirectAbiProbe: true }),
+      /must not link shared __wasilibc_set_initial_cwd/,
     );
   });
 });

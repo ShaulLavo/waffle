@@ -94,6 +94,14 @@ async function rejectsCode(action: Promise<unknown>, code: string): Promise<void
   throw new Error(`Expected rejection with code ${code}`);
 }
 
+async function assertChurnReads(storage: Pick<OpfsStorage, "read">, count: number) {
+  for (let read = 0; read < count * 2; read++) {
+    const index = read % count;
+    const value = await storage.read(`file:${index + 2}`);
+    assert(value.length === 1 && value[0] === (index & 255), "payload bytes survive cache churn");
+  }
+}
+
 function manyFiles(count: number): PersistenceBatch {
   const children: [string, number][] = [];
   const upserts: PersistedNode[] = [{ ino: 1, kind: "dir", ...storedTimes(1), size: 0, children }];
@@ -284,14 +292,7 @@ function focusedCases(filesystemWorkerURL?: string | URL): OpfsCase[] {
               await reopened.load();
               assert(counts.active === 0, "opening metadata must not pre-open payload handles");
               const before = counts.opened;
-              for (let round = 0; round < 2; round++)
-                for (let index = 0; index < count; index++) {
-                  const value = await reopened.read(`file:${index + 2}`);
-                  assert(
-                    value.length === 1 && value[0] === (index & 255),
-                    "payload bytes survive cache churn",
-                  );
-                }
+              await assertChurnReads(reopened, count);
               assert(
                 counts.opened - before >= count * 2,
                 "all churn reads must acquire real sync handles, not silently fall back",
