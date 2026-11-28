@@ -529,13 +529,10 @@ export class PersistentBackend extends MemoryBackend {
       return Promise.resolve(undefined);
     if (offset > meta.size || length > meta.size - offset) return Promise.resolve(undefined);
     if (!length) return Promise.resolve(new Uint8Array(0));
-    let key: string;
-    try {
-      key = this.coldKey(node, handle, cancelled);
-    } catch (error) {
-      if (error instanceof FilesystemError && error.errno === 6) return Promise.resolve(undefined);
-      throw error;
-    }
+    // Metadata can advance on a cold inode without changing its retained payload.
+    // The service rechecks the admitted identity and version after the range read.
+    const key = this.detachedKeys.get(node.ino) ?? this.committedKeys.get(node.ino);
+    if (!key) return Promise.resolve(undefined);
     const backing = this.coldBacking(node, key, undefined, cancelled);
     const drained = Promise.withResolvers<void>();
     this.ownWork(drained.promise);

@@ -1005,6 +1005,7 @@ describe("K1 ordinary filesystem image admission", () => {
     const fixture = await openColdVfsFixture("persistent", async (client) => {
       await writeExecutableOnClient(client, "/bin/cold-wasm", v1, 0o755);
       await writeExecutableOnClient(client, "/bin/cold-exec-only", execOnly, 0o100);
+      await writeExecutableOnClient(client, "/bin/cold-mode-change", execOnly, 0o600);
       await writeExecutableOnClient(client, "/bin/cat", cat, 0o755);
       await writeExecutableOnClient(
         client,
@@ -1042,6 +1043,16 @@ describe("K1 ordinary filesystem image admission", () => {
     const execOnlyRun = await run("/bin/cold-exec-only");
     expect(execOnlyRun.exit).toMatchObject({ kind: "exited", code: 0 });
     expect(execOnlyRun.output).toBe("cold-exec-only\n");
+    expect(fixture.counters().wholeReads).toBe(0);
+
+    fixture.resetCounters();
+    await expect(registry.check("/bin/cold-mode-change", "/")).rejects.toMatchObject({
+      code: "EACCES",
+    });
+    await setModeOnClient(fixture.client, "/bin/cold-mode-change", 0o100);
+    const modeChanged = await run("/bin/cold-mode-change");
+    expect(modeChanged.exit).toMatchObject({ kind: "exited", code: 0 });
+    expect(modeChanged.output).toBe("cold-exec-only\n");
     expect(fixture.counters().wholeReads).toBe(0);
 
     // Cold shebang script binds interpreter via bounded header inspection without hydrating the script.
