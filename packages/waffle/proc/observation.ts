@@ -36,6 +36,7 @@ import {
   objectFreeze,
 } from "./intrinsics.ts";
 
+/** @public The process observation exposed by the adapter contract. */
 export type ProcessObservation =
   | { readonly kind: "pending" }
   | { readonly kind: "selected"; readonly result: ProcessExit }

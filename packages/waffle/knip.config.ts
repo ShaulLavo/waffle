@@ -146,7 +146,6 @@ export default {
         "tests/storage-lock-recovery-worker.ts",
         "testing/storage-open-worker.ts",
         // The published storage runner is a command line entry; it bundles the page by path.
-        "testing/storage-browser-runner.ts",
         "testing/page-runner/storage-page.ts",
         "tests/memory-group-browser{,-runner}.ts",
         "tests/multitab-browser{,-runner}.ts",

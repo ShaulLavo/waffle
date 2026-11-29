@@ -73,7 +73,7 @@ export interface PeerAddr {
 }
 
 /** Pathname socket address. `null` is an unnamed endpoint (the client side of a connection). */
-export interface UnixAddr {
+interface UnixAddr {
   family: "Unix";
   path: string | null;
 }

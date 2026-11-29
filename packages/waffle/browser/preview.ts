@@ -8,8 +8,6 @@ import type { PreviewRequest } from "./net/http1.js";
 import type { PreviewMessage, PreviewReply } from "./preview-protocol.js";
 import type { PreviewHostOptions, PreviewHostRelay } from "./preview-host.js";
 
-export type { PreviewRequestOptions };
-
 /** A server transport, independent of the guest engine or worker owning it. */
 export interface PreviewServer {
   /** Aborting `options.signal` ends this request on the server's side as well as the sink's. */

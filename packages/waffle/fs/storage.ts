@@ -447,15 +447,15 @@ export function decodeRecord(value: unknown): Promise<unknown> {
   return decodeRecordWithBounds(value);
 }
 
-export type WirePath = string | { readonly b64: string };
+type WirePath = string | { readonly b64: string };
 
-export function encodeWirePath(value: string): WirePath {
+function encodeWirePath(value: string): WirePath {
   if (!isCanonicalPath(value)) invalid();
   if (!hasLoneSurrogate(value)) return value;
   return { b64: encodePathBase64Url(value) };
 }
 
-export function decodeWirePath(value: unknown): string {
+function decodeWirePath(value: unknown): string {
   if (typeof value === "string") {
     if (hasLoneSurrogate(value)) invalid();
     return value;

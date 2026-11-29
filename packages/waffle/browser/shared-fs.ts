@@ -60,12 +60,8 @@ import {
 } from "../fs/durable-write.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
-export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
-export {
-  DurableWriteError,
-  type DurableWriteErrorCode,
-  type DurableWriteReceipt,
-} from "../fs/durable-write.js";
+export type { WriteFileMode } from "../fs/client.js";
+export { type DurableWriteReceipt } from "../fs/durable-write.js";
 
 import { vfsImplementation } from "../fs/vfs-internal.js";
 import {
@@ -76,8 +72,8 @@ import {
   type VfsSelection,
   type VfsWhenBusy,
 } from "../fs/vfs.js";
-export { getVfsDescriptor, VfsError } from "../fs/vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "../fs/vfs.js";
+export { VfsError } from "../fs/vfs.js";
+export type { VfsDescriptor } from "../fs/vfs.js";
 
 export interface DirectoryHandleLease {
   readonly handle: import("../core/filesystem.js").FileHandle;
@@ -130,8 +126,10 @@ export interface RemoveCondition {
 }
 export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
+/** @public Message shown when another tab takes ownership of a workspace. */
 export const WORKSPACE_TAKEN_OVER =
   "This workspace was opened in another tab. Reload to continue here.";
+/** @public Message shown when a workspace takeover loses uncommitted changes. */
 export const UNSAVED_CHANGES_LOST =
   "Unsaved changes in this tab weren't kept. Copy them before reloading.";
 /** Keep concurrent host requests well below the transport outstanding quota so overflow `take`

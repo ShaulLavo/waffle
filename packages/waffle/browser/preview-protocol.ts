@@ -18,5 +18,5 @@ export type PreviewReply =
   | { type: "end" }
   | { type: "error"; message: string };
 
-export type PreviewSocketAsk = { type: "preview-socket-probe" | "preview-socket"; port: number };
+type PreviewSocketAsk = { type: "preview-socket-probe" | "preview-socket"; port: number };
 export type PreviewMessage = PreviewAsk | PreviewSocketAsk;

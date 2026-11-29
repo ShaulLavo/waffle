@@ -1,5 +1,6 @@
 export { createRuntime } from "./runtime.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
+export { UNSAVED_CHANGES_LOST, WORKSPACE_TAKEN_OVER } from "./browser/shared-fs.js";
 export type {
   RuntimeNetworkListener,
   RuntimeNetworkListenerHandle,
