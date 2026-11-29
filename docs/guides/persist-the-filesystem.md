@@ -94,7 +94,7 @@ Import `@waffle-os/runtime/workspaces` on landing pages or storage managers. It 
 ```ts
 import {
   deleteUnreadableWorkspace,
-  deleteWorkspace,
+  exportWorkspaceRecovery,
   listWorkspaceNames,
   openIdleWorkspace,
 } from "@waffle-os/runtime/workspaces";
@@ -108,18 +108,35 @@ const idle = await openIdleWorkspace(
   { writable: true, create: "new" },
 );
 if (idle !== "busy" && idle !== "missing" && idle !== "exists" && idle.status === "open") {
+  let flushed = false;
   try {
     await idle.writeFile("/README.md", "# New workspace\n");
     await idle.flush();
-    await idle.close();
+    flushed = true;
   } catch (error) {
-    await idle.delete();
+    try {
+      const rollback = await idle.delete();
+      if (typeof rollback === "object") await rollback.settled;
+    } catch {
+      // Preserve the original write/flush failure below.
+    }
     throw error;
   }
+  if (flushed) await idle.close();
 }
 
-// Recover from an incompatible/corrupt database after user confirmation
-const outcome = await deleteUnreadableWorkspace({ mode: "fast", name: "old-ws" });
+// Export raw records before asking the user to delete an unreadable workspace
+if (confirm("Export recovery data and reset old-ws?")) {
+  const backup: unknown[] = [];
+  await exportWorkspaceRecovery({ mode: "fast", name: "old-ws" }, {
+    write: (record) => {
+      backup.push(record);
+    },
+  });
+  const outcome = await deleteUnreadableWorkspace({ mode: "fast", name: "old-ws" }, { scope: "all" });
+  const finalOutcome = typeof outcome === "object" ? await outcome.settled : outcome;
+  console.log("reset result:", finalOutcome, "exported records:", backup.length);
+}
 ```
 
 See [Storage ownership and lifecycle](../storage.md) for lock ordering, queued deletions, and disposal guarantees.

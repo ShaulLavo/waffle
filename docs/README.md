@@ -29,7 +29,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Run a WASI program](guides/run-a-wasi-program.md): compile a custom WAT/WASI module, register it on a runtime, bind launch sockets, and run it.
 - [Keep program session state](guides/keep-program-session-state.md): bind workspace reopen, program loading, and startup observers to one page session.
 
-## Deep reference
+## Reference
 
 - [Host ABI](host-abi.md): guest WASI and `runtime_*` imports, wait results, startup errors, locks, watches, and permission queries.
 - [Preview URL contract](preview.md): `@waffle-os/runtime/preview` and `@waffle-os/runtime/preview/sw` routing to in-tab guest HTTP servers.
@@ -46,7 +46,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Browser TCP addresses](browser-network-addresses.md), [Loopback fetch](loopback-fetch.md), [Network lookup](network-lookup.md), and [Network module ABI](network-module.md).
 - [Guest libc](wasi-libc.md): patched `wasi-libc` preopen scanning and `runtime_proc.cwd` startup.
 
-## Internals and decisions
+## Decisions
 
 - [Development](development.md): repository layout, toolchains, verification commands, and browser suites.
 - [Quality gates](quality.md): lint, structural checks (`unknot`), formatting, type checks, and bundle budgets.

@@ -18,7 +18,7 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/preview/sw` | App Service Worker | `createPreviewServiceWorker`, `PreviewClient` (DOM-free) |
 | `@waffle-os/runtime/search` | App | `createWorkspaceSearch`, parallel workspace matcher, glob compiler, and search worker orchestration |
 | `@waffle-os/runtime/network` | Standalone net | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types |
-| `@waffle-os/runtime/adapter/host` | Runtime adapters (page) | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `TerminalAuthority`, `prepareLinkPlan`, `createPreview1Network`, shared-memory and filesystem host contracts |
+| `@waffle-os/runtime/adapter/host` | Runtime adapters (page) | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `claimTerminalAuthority` (returning `TerminalAuthority`), `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
 | `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `MemFS`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs |
 | `@waffle-os/runtime/adapter/net` | Network adapters & relay | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol |
 | `@waffle-os/runtime/adapter/node` | Node/Bun CLIs & tests | Node WASI descriptor bridge, `Wasi`, `MemFS`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes) |
@@ -272,7 +272,7 @@ failed mutations; each mutation promise owns its own rejection.
 
 ## Guest executor extensions
 
-`bootstrap(request, executor, host?)` from `waffle/browser/worker` creates a worker-local
+`bootstrap(request, executor, host?)` from `@waffle-os/runtime/adapter/worker` creates a worker-local
 `Wasi`; it never creates another page runtime. `WorkerExecutor` keeps guest-specific policy
 outside Waffle. Its optional hooks run in this order:
 
@@ -319,7 +319,7 @@ default, just as when no resolver is provided: stdin remains EOF and output uses
 host callbacks. A stdin-only resolver can return `target === 0 ? attachment.resolve(0) : undefined`
 to keep host output without routing it back through `WorkerSetupContext.post`. The same resolver
 option is available directly on
-`createRuntimeTerminalCodec` from `waffle/browser/runtime-terminals`.
+`createRuntimeTerminalCodec` from `@waffle-os/runtime/adapter/worker`.
 
 Terminal-session endpoints for targets 0, 1 and 2 share the policy's input cursor and foreground
 readiness. WASI descriptor rights determine whether each bound fd may read; the endpoint's
@@ -541,7 +541,7 @@ reports only transport admission; its host owns adapter launch and startup-failu
 
 ## Guest process ABI
 
-`ProcessABI` is exported from `waffle/proc`. Install its `imports` as the
+`ProcessABI` is exported from `@waffle-os/runtime/adapter/worker`. Install its `imports` as the
 `runtime_proc` namespace alongside preview1, using the same `wasi.descriptors` table and memory.
 The browser loads this adapter lazily for modules importing the extended process interface;
 `adapter: "preview1"` runs a generic WASI executable without Bun's slot adapter. Existing Bun
@@ -782,10 +782,7 @@ Imported memories must be supplied as `WebAssembly.Memory` values in their decla
 the host uses that memory even when the guest does not re-export it. Bun's socket slot adapter
 configures `hostCallFd` and `hostCall` in the consumer; no Bun networking code is pulled into core.
 
-Plain Node consumers that only need the JavaScript memory helper use
-`waffle/core/memory-views`, without loading the TypeScript WASI adapter. The repository's
-unbundled headless hosts import that JavaScript source relatively, so native CLI tests do not require
-installing playground dependencies.
+Worker adapters can import `memoryViews` from `@waffle-os/runtime/adapter/worker`.
 
 ## Lazy network implementation
 

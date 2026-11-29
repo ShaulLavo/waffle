@@ -19,10 +19,15 @@ const { exit, stdout, stderr } = await runtime.run("/usr/bin/wc", ["-l"], {
 });
 
 // Or keep a handle for streaming output and signals
+await runtime.filesystem.mkdirp("/workspace");
+await runtime.filesystem.writeFile("/workspace/notes.txt", "TODO: add tests\n");
+
 const cmd = runtime.spawn("/usr/bin/rg", ["TODO", "/workspace"], {
   stdout: {
     limitBytes: 0,
-    onChunk: (chunk) => console.log(new TextDecoder().decode(chunk)),
+    onChunk(chunk) {
+      console.log(new TextDecoder().decode(chunk));
+    },
   },
 });
 await cmd.signal(2); // SIGINT
@@ -33,7 +38,7 @@ See [Run an installed Wasm command](guides/run-an-installed-command.md) for stdi
 
 ## Supervisor, PIDs, and jobs
 
-The supervisor tracks up to 1,024 simultaneously enrolled processes by default:
+The process directory holds up to 1,024 simultaneously enrolled entries by default (configurable up to 65,536):
 
 - **Reservation before launch.** A parent process reserves a child PID, snapshots `argv`, `env`, `cwd`, and inherited file descriptors synchronously, then lets the page-side broker launch the child worker asynchronously.
 - **Jobs and process groups.** Processes belong to a job. Shells (such as Bash Web) use jobs to deliver foreground interrupts (`SIGINT`) and wait on entire pipelines cleanly.
@@ -64,8 +69,8 @@ Page-owned terminal mutations run through `TerminalAuthority.control(work, { sig
 
 - **WASI threads:** Waffle implements a bounded `wasi_threads` host (thread spawn, join, TLS, shared progress, and aggregate stop over one declared backing). All nine thread conformance cases pass on Chromium, Firefox, WebKit, desktop Safari 26.4, and iPhone Simulator Safari 26.5.
 - **Shared-memory groups:** Multiple position-independent (PIE) guest processes can share one `shared: true` `WebAssembly.Memory`, keeping independent stacks, statics, heaps, and descriptors while communicating via native `memory.atomic.wait32` / `notify`. See [Memory groups](memory-groups.md).
-- **Dynamic linking:** Optional `prepareLinkPlan` and `linkedWorkerHooks` (from `@waffle-os/runtime/adapter/host` and `@waffle-os/runtime/adapter/worker`) link a shared core with explicit PIC libraries on demand. See [Dynamic linking](linking.md).
+- **Dynamic linking:** Optional `prepareLinkPlan` and `linkedWorkerHooks` (from `@waffle-os/runtime/adapter/host`) link a shared core with explicit PIC libraries on demand. See [Dynamic linking](linking.md).
 
 ## Planned: POSIX `fork()` via Wafflify
 
-Waffle today uses spawn-based process creation (`runtime.spawn`, `runtime_proc.spawn`). For unmodified C programs that depend on `fork()` (such as GNU Bash 5.2/5.3, upstream C Git, and CPython `os.fork()`), the planned **Wafflify** compiler pass adds cloneable WebAssembly continuations on top of stock Clang and standard Wasm Exception Handling, paired with a zero-overhead `posix_spawn()` fast path. See [Status and roadmap](status.md#planned-and-upcoming).
+Waffle today uses spawn-based process creation (`runtime.spawn`, `runtime_proc.spawn`). For unmodified C programs that depend on `fork()` (such as GNU Bash 5.2/5.3, upstream C Git, and CPython `os.fork()`), the planned **Wafflify** compiler pass adds cloneable WebAssembly continuations on top of stock Clang and standard Wasm Exception Handling, paired with a `posix_spawn()` fast path that avoids copying guest linear memory. See [Status and roadmap](status.md#planned-and-upcoming).

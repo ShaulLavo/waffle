@@ -25,10 +25,11 @@ if (!support.worker || !support.sharedArrayBuffer) {
 
 ## Quick start with Vite (recommended)
 
-Install the runtime and the permissive base utility bundle:
+Install the runtime, the permissive base utility bundle, and Vite:
 
 ```sh
 bun add @waffle-os/runtime @waffle-os/base
+bun add -d vite
 ```
 
 Add Waffle's Vite plugin in `vite.config.ts`. It configures three things automatically:
@@ -45,6 +46,19 @@ import { waffle } from "@waffle-os/runtime/vite";
 export default defineConfig({
   plugins: [waffle()],
 });
+```
+
+Create `index.html`:
+
+```html
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Waffle example</title>
+  <body>
+    <script type="module" src="/app.ts"></script>
+  </body>
+</html>
 ```
 
 Create `app.ts`. Zero manual `?worker&url` imports are needed:
@@ -70,20 +84,17 @@ try {
 }
 ```
 
-Start Vite (`bunx vite`) and open the page. The page renders `HELLO FROM WAFFLE`, and the console prints `{ kind: "exited", code: 0, status: 0 }`.
+Start Vite (`bun run vite`) and open the printed URL. The page renders `HELLO FROM WAFFLE`, and the console prints `{ kind: "exited", code: 0, status: 0 }`.
 
 The runtime starts with an in-memory filesystem (`mode: "memory"`). Nothing in `@waffle-os/base` downloads or compiles until `/usr/bin/tr` runs. For persistent IndexedDB storage across reloads, pass `filesystem: { mode: "fast", name: "my-workspace" }` as shown in [Persist the filesystem](guides/persist-the-filesystem.md).
 
 ## Non-Vite bundlers (`Bun.build`, `esbuild`, custom hosts)
 
-If your bundler does not automatically bundle `new Worker(new URL(..., import.meta.url))` from inside `node_modules`, build Waffle's explicit worker entry points (`@waffle-os/runtime/workers/fs`, `@waffle-os/runtime/workers/preview1`, `@waffle-os/runtime/workers/notification`) and pass their URLs through `workers`:
+If your bundler does not automatically bundle `new Worker(new URL(..., import.meta.url))` from inside `node_modules`, build Waffle's explicit worker entry points (`@waffle-os/runtime/workers/fs`, plus `@waffle-os/runtime/workers/preview1` when you run WASI commands and `@waffle-os/runtime/workers/notification` for multi-tab notifications) and pass their URLs through `workers`:
 
 ```ts
 // fs-worker.ts
 import "@waffle-os/runtime/workers/fs";
-
-// preview1-worker.ts
-import "@waffle-os/runtime/workers/preview1";
 ```
 
 ```ts
@@ -91,25 +102,37 @@ import "@waffle-os/runtime/workers/preview1";
 import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
-  workers: {
-    fs: "/fs-worker.js",
-    preview1: "/preview1-worker.js",
-  },
+  workers: { fs: "/fs-worker.js" },
 });
 
 try {
   await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
-  console.log(await runtime.filesystem.readText("/hello.txt"));
+  document.body.textContent = (await runtime.filesystem.readText("/hello.txt")) ?? "";
 } finally {
   await runtime.dispose();
 }
 ```
 
-Bundle the entries with Bun:
+Create `public/index.html`:
+
+```html
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Waffle example</title>
+  <body>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
+```
+
+Bundle the entries into `public/` with Bun:
 
 ```sh
-bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts --outdir ./public --target browser --splitting
+bun build ./app.ts ./fs-worker.ts --outdir ./public --target browser --splitting
 ```
+
+To also run WASI commands with `runtime.run()` or `runtime.spawn()` in a non-Vite bundle, add `preview1-worker.ts` (`import "@waffle-os/runtime/workers/preview1";`), include it in `bun build`, and pass `preview1: "/preview1-worker.js"` in `workers`.
 
 Serve `public/` with the isolation headers:
 

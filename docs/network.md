@@ -115,7 +115,7 @@ Worker termination alone cannot invoke page-side cleanup; the launcher owns that
 exit hook. Host disposal also stops its ring watcher.
 
 Low-level standalone users first await `NetNamespace.create()`, exported by
-`waffle/browser/net/helper`, then pass that initialized namespace as the required
+`@waffle-os/runtime/adapter/net`, then pass that initialized namespace as the required
 fourth argument to `new NetHelper(ring, fetch, hooks, namespace)`. They dispose their
 helpers before disposing the namespace. Compilation is shared and starts only at
 this explicit async boundary; each namespace owns a separate module instance.

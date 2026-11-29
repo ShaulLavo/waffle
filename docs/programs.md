@@ -34,19 +34,21 @@ You can also pick individual utilities from any family package (`coreutils.pick(
 
 ### Opt-in packages
 
-Heavyweight runtimes, copyleft tools, and network-capable CLIs are opt-in packages so applications keep full control over bundle size, license policy, and network capabilities.
+Heavyweight runtimes, copyleft tools, and network-capable CLIs are opt-in packages so applications keep full control over bundle size, license policy, and network capabilities. Packages marked "In-repo" are built and staged through the [program release workflow](program-release.md) and are not yet published on npm.
 
-| Package | Commands | Upstream source | License |
-| --- | --- | --- | --- |
-| `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive |
-| `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / BSD-2-Clause |
-| `@waffle-os/tar` | `tar` | libarchive 3.8.11 `bsdtar` + zlib 1.4 | BSD-2-Clause / BSD-3-Clause |
-| `@waffle-os/diffutils` | `diff`, `cmp` | GNU diffutils 3.12 | GPL-3.0-or-later |
-| `@waffle-os/python` | `python` | CPython 3.15.2 + standard library | PSF-2.0 |
-| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT |
-| `@waffle-os/gh` | `gh` | Waffle GitHub CLI adapter | MIT |
-| `@waffle-os/curl` | `curl` | Fetch-backed HTTP CLI | MIT |
-| `@waffle-os/procps` | `ps`, `pgrep`, `pkill` | Waffle process-table host commands | MIT |
+| Package | Commands | Upstream source | License | Distribution |
+| --- | --- | --- | --- | --- |
+| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT | npm |
+| `@waffle-os/python` | `python` | CPython 3.15.2 + standard library | PSF-2.0 | npm |
+| `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive | In-repo |
+| `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / ICU / BSD-3-Clause / BSD-2-Clause | In-repo |
+| `@waffle-os/tar` | `tar` | libarchive 3.8.11 `bsdtar` + zlib 1.4 | BSD-2-Clause / BSD-3-Clause / CC0-1.0 / Zlib | In-repo |
+| `@waffle-os/diffutils` | `diff`, `cmp` | GNU diffutils 3.12 | GPL-3.0-or-later | In-repo |
+| `@waffle-os/gh` | `gh` | Waffle GitHub CLI adapter (page-thread host command) | MIT | In-repo |
+| `@waffle-os/curl` | `curl` | Fetch-backed HTTP CLI (page-thread host command) | MIT | In-repo |
+| `@waffle-os/procps` | `ps`, `pgrep`, `pkill` | Waffle process-table host commands (page-thread) | MIT | In-repo |
+
+Exact SPDX closures and third-party license texts live in each package's `sources.lock.json` under `packages/`.
 
 ## Automated SPDX and source provenance gate
 
@@ -54,7 +56,7 @@ Every program package in this monorepo declares its exact pinned upstream archiv
 
 - **SPDX license closure:** `@waffle-os/base` accepts only permissive licenses; copyleft packages such as `@waffle-os/diffutils` (GPL-3.0-or-later) stay strictly opt-in and emit verified notice and corresponding-source metadata.
 - **Shared command-cwd startup:** C and Rust WASI binaries link Waffle's patched `wasi-libc` startup object (`__waffle_init_command_cwd`) so `_start` initializes `cwd` from `runtime_proc.cwd` before constructors and `main`. See [Guest libc](wasi-libc.md).
-- **WASI guest verification:** `verifyWasiGuest` from `@waffle-os/runtime/tooling` verifies imports, memory bounds, and stripped name sections before packaging.
+- **WASI guest verification and stripping:** `verifyWasiGuest` from `@waffle-os/runtime/tooling` verifies imports, memory bounds, and function names, and `stripWasmNames` performs the separate name-section stripping step before packaging.
 
 ## Packaging your own WASI program
 

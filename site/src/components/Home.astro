@@ -56,17 +56,21 @@ const watcher = runtime.filesystem.watch("/", {
 
 const processesSnippet = `import { createRuntime } from "@waffle-os/runtime";
 import { base } from "@waffle-os/base";
-import { jq } from "@waffle-os/jq";
 
 const runtime = createRuntime({
-  programs: { onDemand: [base, jq] },
+  programs: { onDemand: [base] },
 });
+
+await runtime.filesystem.mkdirp("/src");
+await runtime.filesystem.writeFile("/src/todo.txt", "TODO: ship release\\n");
 
 // Stream output and send POSIX signals to a live process
 const proc = runtime.spawn("/usr/bin/rg", ["TODO", "/src"], {
   stdout: {
     limitBytes: 0,
-    onChunk: (bytes) => console.log(new TextDecoder().decode(bytes)),
+    onChunk(bytes) {
+      console.log(new TextDecoder().decode(bytes));
+    },
   },
   deadlineMs: 5_000,
 });
@@ -142,7 +146,7 @@ const comparisonRows = [
     approach: "Waffle",
     kernel: "Native browser OS kernel",
     userland: "Native Wasm / WASI userland",
-    download: "18.7 KB core gzip",
+    download: "18.7 KB core (+151 KB VFS)",
     speed: "Native browser Wasm speed, zero CPU emulation",
     highlight: true,
   },
@@ -161,14 +165,14 @@ const details = [
     topic: "filesystem",
     meta: "sab · multi-tab · locks",
     title: "Shared-memory VFS and multi-tab storage",
-    text: "Lazy 16 MiB shared segments backed by memory, IndexedDB, or internal OPFS, with multi-tab leader failover, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks.",
+    text: "Lazy 16 MiB shared segments backed by memory, IndexedDB, or internal OPFS, with multi-tab leader failover, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks on exclusive backends.",
   },
   {
     id: "detail-c",
     topic: "ipc",
     meta: "64 kib rings · af_unix",
     title: "Synchronous pipes and Unix sockets",
-    text: "64 KiB shared-memory pipe rings plus pathname and abstract AF_UNIX sockets. Guest workers block on Atomics.wait so unmodified Preview 1 programs run without JSPI.",
+    text: "64 KiB shared-memory pipe rings plus pathname and abstract AF_UNIX sockets. Guest workers block on Atomics.wait so unmodified Preview 1 programs using supported imports run without JSPI.",
   },
   {
     id: "detail-d",
@@ -231,7 +235,7 @@ const userland = [
   },
   {
     name: "@waffle-os/awk",
-    note: "The One True Awk (20260426) on WASI",
+    note: "The One True Awk (20260426) on WASI (in-repo)",
     license: "Lucent",
     group: "optin",
     kind: "Opt-in",
@@ -239,24 +243,24 @@ const userland = [
   },
   {
     name: "@waffle-os/jq",
-    note: "Upstream jq 1.8.2 with bundled Oniguruma 6.9.10",
-    license: "MIT / BSD",
+    note: "Upstream jq 1.8.2 with bundled Oniguruma 6.9.10 (in-repo)",
+    license: "MIT / ICU / BSD",
     group: "optin",
     kind: "Opt-in",
     href: `${PACKAGES}/jq`,
   },
   {
     name: "@waffle-os/tar",
-    note: "libarchive 3.8.11 bsdtar with built-in zlib 1.4 gzip",
-    license: "BSD",
+    note: "libarchive 3.8.11 bsdtar with built-in zlib 1.4 gzip (in-repo)",
+    license: "BSD / Zlib / CC0",
     group: "optin",
     kind: "Opt-in",
     href: `${PACKAGES}/tar`,
   },
   {
     name: "@waffle-os/diffutils",
-    note: "GNU diff and cmp 3.12 with automated source provenance",
-    license: "GPL-3.0",
+    note: "GNU diff and cmp 3.12 with automated source provenance (in-repo)",
+    license: "GPL-3.0-or-later",
     group: "optin",
     kind: "Opt-in",
     href: `${PACKAGES}/diffutils`,
@@ -279,7 +283,7 @@ const userland = [
   },
   {
     name: "@waffle-os/gh",
-    note: "Noninteractive GitHub CLI workflows for browser agents and shells",
+    note: "Noninteractive GitHub CLI host command for browser agents and shells (in-repo)",
     license: "MIT",
     group: "optin",
     kind: "Opt-in",
@@ -287,7 +291,7 @@ const userland = [
   },
   {
     name: "@waffle-os/curl",
-    note: "HTTP CLI over caller-owned Fetch and guest streams",
+    note: "Fetch-backed HTTP host command over guest streams (in-repo)",
     license: "MIT",
     group: "optin",
     kind: "Opt-in",
@@ -295,7 +299,7 @@ const userland = [
   },
   {
     name: "@waffle-os/procps",
-    note: "ps, pgrep, and pkill inspecting the runtime process table",
+    note: "ps, pgrep, and pkill host commands inspecting the runtime process table (in-repo)",
     license: "MIT",
     group: "optin",
     kind: "Opt-in",
@@ -510,7 +514,12 @@ const plannedItems = [
         </p>
       </div>
 
-      <div class="compare-wrap">
+      <div
+        class="compare-wrap"
+        tabindex="0"
+        role="region"
+        aria-label="Architecture comparison table"
+      >
         <table class="compare">
           <thead>
             <tr>
@@ -629,7 +638,9 @@ const plannedItems = [
               >
                 <span class="copy-btn__idle">Copy</span>
                 <span class="copy-btn__done">Copied</span>
+                <span class="copy-btn__fail">Select code</span>
               </button>
+              <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
             </div>
             {codeTabs.map((tab, index) => (
               <div
@@ -665,9 +676,10 @@ const plannedItems = [
         </div>
       </dl>
       <p class="stats__note">
-        Measured 2026-11-29 on Bun 1.4.4 (Linux x64). Preview service worker is 1.4 KB gzip;
-        process supervisor (103.4 KB gzip), Rust network module (&le; 28 KB gzip), and GPU bridge
-        (4.8 KB display gzip) load lazily on first use.
+        Measured 2026-11-29 on Bun 1.4.4 (Linux x64); timings are in-process Bun microbenchmarks.
+        Shared VFS worker is 151.5 KB gzip and preview service worker is 1.4 KB gzip; process
+        supervisor (103.4 KB gzip), Rust network module (&le; 28 KB gzip), and GPU bridge (4.8 KB
+        display gzip) load lazily on first use.
       </p>
     </div>
   </section>
@@ -795,7 +807,7 @@ const plannedItems = [
         <a href={START}>Getting started</a>
         <a href={`${DOCS}/architecture.md`}>Architecture</a>
         <a href={`${DOCS}/host-abi.md`}>Host ABI</a>
-        <a href={`${DOCS}/README.md#deep-reference`}>Reference</a>
+        <a href={`${DOCS}/README.md#reference`}>Reference</a>
         <a href={STATUS}>Status</a>
         <a href={GITHUB}>GitHub</a>
         <a href={BASH_WEB}>Bash Web</a>

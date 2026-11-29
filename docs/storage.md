@@ -133,17 +133,29 @@ To create a workspace under an exclusive claim, pass `{ writable: true, create: 
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
-import { deleteUnreadableWorkspace } from "@waffle-os/runtime/workspaces";
+import { deleteUnreadableWorkspace, exportWorkspaceRecovery } from "@waffle-os/runtime/workspaces";
 
 let runtime = createRuntime({ filesystem: { mode: "fast", name } });
 const failure = await runtime.filesystem.ready().then(
   () => undefined,
   (error) => error,
 );
-if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Start fresh?")) {
-  await runtime.dispose().catch(() => {});
-  const deleted = await deleteUnreadableWorkspace({ mode: "fast", name }, { scope: "all" });
-  if (deleted === "deleted") runtime = createRuntime({ filesystem: { mode: "fast", name } });
+if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Export recovery data and start fresh?")) {
+  await runtime.dispose();
+  const records: unknown[] = [];
+  await exportWorkspaceRecovery({ mode: "fast", name }, {
+    write: (record) => {
+      records.push(record);
+    },
+  });
+  const result = await deleteUnreadableWorkspace({ mode: "fast", name }, { scope: "all" });
+  const finalResult = typeof result === "object" ? await result.settled : result;
+  if (finalResult === "deleted" || finalResult === "missing") {
+    runtime = createRuntime({ filesystem: { mode: "fast", name } });
+  } else {
+    // "busy" (another tab claimed it) or "readable" (recovered before reset)
+    console.warn("Workspace was not deleted:", finalResult);
+  }
 }
 ```
 

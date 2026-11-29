@@ -63,7 +63,7 @@ With the `@waffle-os/runtime/vite` plugin, no manual worker entry files are need
 
 ## Register a custom adapter or precompiled module
 
-When you need custom launch behavior (such as binding sockets before start or launching a language runtime with `cooperative: true`), register an adapter and program directly on the runtime:
+When you need custom launch behavior (such as binding sockets before start or launching a language runtime with `cooperative: true`), register an adapter and program directly on the runtime. Custom launchers pass an explicit worker URL built from `@waffle-os/runtime/workers/preview1` (or your own worker module) and forward `context.interruptible`:
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
@@ -73,7 +73,13 @@ const bytes = new Uint8Array(await (await fetch("/hello.wasm")).arrayBuffer());
 
 runtime.registerAdapter("custom-preview1", (context, service) =>
   service.launchWorker(context, {
-    request: { module: context.module, args: context.request.argv, env: context.request.env },
+    worker: "/preview1-worker.js",
+    request: {
+      module: context.module,
+      args: context.request.argv,
+      env: context.request.env,
+      interruptible: context.interruptible,
+    },
   }),
 );
 
@@ -88,13 +94,14 @@ Passing `source` bytes runs Waffle's interrupt rewriter so `SIGINT` and `SIGKILL
 
 ## Bind a socket before launch
 
-A WASI Preview 1 guest has no `connect` import. To give a guest a pre-connected or listening socket on fd 3 (moving the root preopen to fd 4), attach `createPreview1Network` from `@waffle-os/runtime/adapter/host` in your adapter:
+A WASI Preview 1 guest has no `connect` import. To give a guest a pre-connected or listening socket on fd 3 (moving the root preopen to fd 4), attach `createPreview1Network` from `@waffle-os/runtime/adapter/host` in a custom adapter built around `@waffle-os/runtime/workers/preview1`. When using a custom executor, do not bind its reserved `hostCallFd`; bootstrap rejects that collision before socket installation.
 
 ```ts
-import type { NetConnect } from "@waffle-os/runtime/network";
+import type { NetConnect } from "@waffle-os/runtime/adapter/net";
 import { createPreview1Network } from "@waffle-os/runtime/adapter/host";
 
-const connect: NetConnect = appConnect; // Host-owned connector, never cloned into the guest
+// Supply the application's trusted connector on the page, never in guest env or worker data.
+const connect: NetConnect = appConnect;
 
 runtime.registerAdapter("preview1-net", async (context, service) => {
   const network = await createPreview1Network(runtime, {
@@ -102,13 +109,25 @@ runtime.registerAdapter("preview1-net", async (context, service) => {
     sockets: [{ fd: 3, socket: { connect: { host: "echo.example", port: 4321 } } }],
   });
   return service.launchWorker(context, {
+    worker: "/preview1-worker.js",
     network,
-    request: { module: context.module, args: context.request.argv, env: context.request.env },
+    request: {
+      module: context.module,
+      args: context.request.argv,
+      env: context.request.env,
+      interruptible: context.interruptible,
+    },
   });
 });
+
+await runtime.filesystem.writeFile("/bin/echo-client", "registered executable\n");
+runtime.registerProgram("/bin/echo-client", { adapter: "preview1-net", source: clientBytes });
+const { stdout } = await runtime.run("/bin/echo-client");
 ```
 
-To accept connections from peers inside the same runtime over virtual loopback, pass a listener binding instead:
+The helper runs on the page, so the guest worker can block without preventing the connector from making progress. `launchWorker` owns network cleanup after handoff, including failed setup, revocation, and normal exit. Empty `sockets` creates no helper. Without `connect`, virtual loopback still works and a non-loopback socket reports `ENOTSUP` when the guest uses it. To hand a bound socket to a manual worker instead of `launchWorker`, follow the manual handoff rules in [Host ABI](../host-abi.md#preview-1-launch-sockets).
+
+To accept connections from peers inside the same runtime over virtual loopback, replace the binding with:
 
 ```ts
 const network = await createPreview1Network(runtime, {
@@ -116,4 +135,4 @@ const network = await createPreview1Network(runtime, {
 });
 ```
 
-The guest calls `sock_accept(3, flags, out_fd)` and uses the returned descriptor with `sock_recv`, `sock_send`, `sock_shutdown`, `FDFLAG_NONBLOCK`, and `poll_oneoff`. `launchWorker` owns network cleanup after handoff. Never pass `NetConnect`, credentials, or helpers into guest worker data. See [Host ABI](../host-abi.md#preview-1-launch-sockets) and [Guest libc](../wasi-libc.md) for moved preopen discovery.
+The guest calls `sock_accept(3, flags, out_fd)` and uses the returned descriptor with `sock_recv`, `sock_send`, `sock_shutdown`, `FDFLAG_NONBLOCK`, and `poll_oneoff`. Never pass `NetConnect`, credentials, or helpers into guest worker data. See [Host ABI](../host-abi.md#preview-1-launch-sockets) and [Guest libc](../wasi-libc.md) for moved preopen discovery.

@@ -20,9 +20,9 @@
 
 Waffle is a browser kernel written directly for WebAssembly programs. A page creates one runtime with `createRuntime()`. Every guest process borrows its shared filesystem, process table, pipes, sockets, terminal control, and loopback network instead of bringing its own isolated sandbox.
 
-Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: a ~19 KB gzipped WASI core with zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
+Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: an 18.7 KB gzipped WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
 
-Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.shaulavo.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), full browser IDEs ([Sprockt](https://sprockt.dev/)), and WASI ports of C/Rust applications all run as ordinary processes on the same Waffle kernel.
+Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.shaulavo.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/waffle-overview.dark.svg">
@@ -36,9 +36,9 @@ Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3
 | Whole-machine emulators (v86, QEMU) | Linux, emulated | Unmodified x86/ARM, emulated | 10+ MB | Emulated kernel and user CPU | Slow syscalls and compute |
 | Linux-in-Wasm + CPU emulator (unkernel) | Linux, native Wasm | Unmodified ARM64, emulated + JIT | ~10 MB (kernel + Alpine) | Fast syscalls, emulated user code | CPU-heavy userland lags native |
 | Per-tool WASI shims | None | Rebuilt for Wasm | Per-tool shim only | Native Wasm | No shared PIDs, pipes, signals, or VFS |
-| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **18.7 KB core gzip** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
+| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **18.7 KB core (+151 KB VFS, +103 KB lazy proc)** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
 
-Waffle skips hardware emulation completely. Guest code executes directly on V8, SpiderMonkey, or JavaScriptCore. Blocking POSIX and WASI calls stay synchronous inside guest workers via `Atomics.wait` on shared memory, so unmodified WASI Preview 1 binaries run without Asyncify or JSPI today.
+Waffle skips hardware emulation completely. Guest code executes directly on V8, SpiderMonkey, or JavaScriptCore. Blocking POSIX and WASI calls stay synchronous inside guest workers via `Atomics.wait` on shared memory, so unmodified WASI Preview 1 binaries using supported imports run without Asyncify or JSPI today.
 
 ## Performance and footprint
 
@@ -126,7 +126,7 @@ Read [Filesystem modes](docs/vfs.md) and [Storage ownership](docs/storage.md).
 
 Each process runs in its own worker with a real PID, job ID, inherited file descriptors, and signal state.
 
-- **Supervisor and signals:** Tracks up to 1,024 simultaneous processes by default, Linux signal numbers 1 to 31 and 34 to 64, job-wide signaling, and two-step kills that fence filesystem critical sections before terminating workers.
+- **Supervisor and signals:** Real PIDs, process jobs, Linux signal numbers 1 to 31 and 34 to 64, job-wide signaling, and two-step kills that fence filesystem critical sections before terminating workers.
 - **Cooperative interruption:** WebAssembly loops cannot be preempted by the host. Waffle's binary rewriter inserts signal checkpoints (including across Wasm SIMD instructions) into source bytes so `SIGINT` and `SIGKILL` stop CPU-bound guests cleanly.
 - **Pipes and Unix sockets:** 64 KiB shared-memory pipe rings with per-producer ordering, plus pathname (`/tmp/app.sock`) and Linux abstract (`\0worker.sock`) `AF_UNIX` stream sockets.
 - **PTY and terminal control:** Guest master/slave PTY pairs with shared-memory geometry (`cols`, `rows`, resize sequence) and non-blocking page-side `TerminalAuthority` turns.
@@ -147,23 +147,25 @@ Read [Networking](docs/network.md) and [Preview URL contract](docs/preview.md).
 
 Waffle builds real upstream Unix tools to `wasm32-wasip1` and verifies every package with an automated SPDX license allowlist and source-first provenance gate (`tools/program-package.ts`). `@waffle-os/base` contains strictly permissive (MIT/BSD) utilities; copyleft and heavyweight runtimes stay opt-in.
 
-| Package | Commands | Upstream source | License |
-| --- | --- | --- | --- |
-| `@waffle-os/base` | 35 everyday commands | Bundle of `coreutils`, `findutils`, `grep`, `ripgrep`, `sed` | Permissive (MIT / BSD) |
-| `@waffle-os/coreutils` | `cat`, `cp`, `cut`, `date`, `echo`, `env`, `head`, `ls`, `mkdir`, `mv`, `nl`, `rm`, `seq`, `sort`, `tail`, `touch`, `tr`, `uniq`, `wc`, `which`, `clear`, 9 checksum tools | uutils coreutils 0.13.0, ncurses 6.6 `clear`, Waffle `which` | MIT |
-| `@waffle-os/findutils` | `find`, `xargs` | uutils findutils (WASI build) | MIT |
-| `@waffle-os/grep` | `grep` | FreeBSD `grep` 2.6.0-FreeBSD | BSD-2-Clause |
-| `@waffle-os/ripgrep` | `rg` | ripgrep 15.2.0 | MIT / Unlicense |
-| `@waffle-os/sed` | `sed` | uutils sed | MIT |
-| `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive |
-| `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / BSD-2-Clause |
-| `@waffle-os/tar` | `tar` | libarchive 3.8.11 `bsdtar` + zlib 1.4 | BSD-2-Clause / BSD-3-Clause |
-| `@waffle-os/diffutils` | `diff`, `cmp` | GNU diffutils 3.12 (opt-in) | GPL-3.0-or-later |
-| `@waffle-os/python` | `python` | CPython 3.15.2 + standard library (opt-in) | PSF-2.0 |
-| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT |
-| `@waffle-os/gh` | `gh` | Waffle GitHub CLI adapter (opt-in) | MIT |
-| `@waffle-os/curl` | `curl` | Fetch-backed HTTP CLI (opt-in) | MIT |
-| `@waffle-os/procps` | `ps`, `pgrep`, `pkill` | Waffle process-table commands | MIT |
+| Package | Commands | Upstream source | License | Distribution |
+| --- | --- | --- | --- | --- |
+| `@waffle-os/base` | 35 everyday commands | Bundle of `coreutils`, `findutils`, `grep`, `ripgrep`, `sed` | Permissive (MIT / BSD) | npm |
+| `@waffle-os/coreutils` | `cat`, `cp`, `cut`, `date`, `echo`, `env`, `head`, `ls`, `mkdir`, `mv`, `nl`, `rm`, `seq`, `sort`, `tail`, `touch`, `tr`, `uniq`, `wc`, `which`, `clear`, 9 checksum tools | uutils coreutils 0.13.0, ncurses 6.6 `clear`, Waffle `which` | MIT | npm |
+| `@waffle-os/findutils` | `find`, `xargs` | uutils findutils (WASI build) | MIT | npm |
+| `@waffle-os/grep` | `grep` | FreeBSD `grep` 2.6.0-FreeBSD | BSD-2-Clause | npm |
+| `@waffle-os/ripgrep` | `rg` | ripgrep 15.2.0 | MIT / Unlicense | npm |
+| `@waffle-os/sed` | `sed` | uutils sed | MIT | npm |
+| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT | npm |
+| `@waffle-os/python` | `python` | CPython 3.15.2 + standard library (opt-in) | PSF-2.0 | npm |
+| `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive | In-repo |
+| `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / ICU / BSD | In-repo |
+| `@waffle-os/tar` | `tar` | libarchive 3.8.11 `bsdtar` + zlib 1.4 | BSD / Zlib / CC0 | In-repo |
+| `@waffle-os/diffutils` | `diff`, `cmp` | GNU diffutils 3.12 (opt-in) | GPL-3.0-or-later | In-repo |
+| `@waffle-os/gh` | `gh` | Waffle GitHub CLI adapter (opt-in, host command) | MIT | In-repo |
+| `@waffle-os/curl` | `curl` | Fetch-backed HTTP CLI (opt-in, host command) | MIT | In-repo |
+| `@waffle-os/procps` | `ps`, `pgrep`, `pkill` | Waffle process-table host commands | MIT | In-repo |
+
+Exact SPDX closures for each package live in its `sources.lock.json` under `packages/`. Trusted host commands (`gh`, `curl`, `procps`) run on the page thread through `defineProgramPackage`.
 
 Built on top of Waffle in separate repositories:
 

@@ -13,7 +13,12 @@
 //
 //   SITE_URL=http://127.0.0.1:4323/ ENGINES=chromium,firefox,webkit bun scripts/smoke.ts
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { chromium, firefox, webkit, type Browser, type BrowserType, type Page } from "playwright";
+
+const repoRoot = resolve(import.meta.dir, "../..");
+const blobPrefix = "https://github.com/ShaulLavo/waffle/blob/main/";
 
 const url = process.env.SITE_URL ?? "http://127.0.0.1:4323/";
 const origin = new URL(url).origin;
@@ -225,6 +230,116 @@ function inspectFocus() {
   return { name, problem: "" };
 }
 
+function headingSlugs(markdown: string): Set<string> {
+  const counts = new Map<string, number>();
+  const slugs = new Set<string>();
+  for (const line of markdown.split("\n")) {
+    const match = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const base = (match[1] ?? "")
+      .replace(/`([^`]*)`/g, "$1")
+      .toLowerCase()
+      .replace(/[^\w\s-]/g, "")
+      .trim()
+      .replace(/\s+/g, "-");
+    if (!base) continue;
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    slugs.add(seen === 0 ? base : `${base}-${seen}`);
+  }
+  return slugs;
+}
+
+function brokenRepoDocLinks(links: readonly string[]): string[] {
+  const broken: string[] = [];
+  for (const href of links) {
+    if (!href.startsWith(blobPrefix)) continue;
+    const [relPath, fragment] = href.slice(blobPrefix.length).split("#");
+    if (!relPath) continue;
+    const fullPath = resolve(repoRoot, relPath);
+    if (!existsSync(fullPath)) {
+      broken.push(`missing file: ${href}`);
+      continue;
+    }
+    if (!fragment || !relPath.endsWith(".md")) continue;
+    const slugs = headingSlugs(readFileSync(fullPath, "utf8"));
+    if (!slugs.has(fragment)) broken.push(`missing fragment #${fragment} in ${relPath}`);
+  }
+  return broken;
+}
+
+async function checkInteractiveControls(page: Page, label: string) {
+  await page.locator("#tab-vite").click();
+  assert.equal(
+    await page.locator("[data-code-file]").textContent(),
+    "vite.config.ts",
+    `${label}: clicking Vite tab did not switch filename`,
+  );
+  assert.ok(
+    await page.locator("#panel-vite").isVisible(),
+    `${label}: Vite code panel did not become visible`,
+  );
+  assert.ok(
+    await page.locator("#panel-quickstart").isHidden(),
+    `${label}: Quickstart panel stayed visible after switching tabs`,
+  );
+  await page.locator("#tab-vite").focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(
+    await page.locator("[data-code-file]").textContent(),
+    "workspace.ts",
+    `${label}: ArrowRight from Vite tab did not select Storage & watch`,
+  );
+  assert.ok(
+    await page.locator("#panel-storage").isVisible(),
+    `${label}: Storage & watch panel did not become visible on ArrowRight`,
+  );
+  await page.locator("#tab-quickstart").click();
+
+  // Verify clipboard rejection surfaces visible and screen-reader feedback.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error("denied")) },
+    });
+  });
+  await page.locator("[data-copy-code]").click();
+  await page.waitForFunction(
+    () => document.querySelector<HTMLElement>("[data-copy-code]")?.dataset.copied === "failed",
+    undefined,
+    { timeout: 3000 },
+  );
+  const copyStatus = await page.locator("[data-copy-status]").textContent();
+  assert.ok(
+    copyStatus && copyStatus.includes("Select the code"),
+    `${label}: clipboard failure did not announce manual-select guidance`,
+  );
+
+  await page.locator('button[data-filter="base"]').click();
+  const baseVisible = await page.evaluate(
+    () => document.querySelectorAll("#bom li:not([hidden])").length,
+  );
+  assert.equal(baseVisible, 6, `${label}: base filter expected 6 rows, got ${baseVisible}`);
+  await page.locator('button[data-filter="all"]').click();
+}
+
+async function checkCompareReachable(page: Page, label: string) {
+  const report = await page.evaluate(() => {
+    const wrap = document.querySelector<HTMLElement>(".compare-wrap");
+    if (!wrap) return { missing: true, overflow: false, focusable: false };
+    return {
+      missing: false,
+      overflow: wrap.scrollWidth > wrap.clientWidth + 1,
+      focusable: wrap.tabIndex >= 0,
+    };
+  });
+  assert.ok(!report.missing, `${label}: missing .compare-wrap`);
+  assert.ok(
+    !report.overflow || report.focusable,
+    `${label}: .compare-wrap clips horizontally without keyboard focusability`,
+  );
+}
+
 async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
   const label = `${engine} ${viewport.name} /`;
   const { context, page, watch } = await open(browser, viewport);
@@ -239,12 +354,13 @@ async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
     assert.deepEqual(await overflowingText(page), [], `${label}: text spills past the right edge`);
     assert.deepEqual(await brokenLinks(page), [], `${label}: links without a target`);
     const links = await hrefs(page);
+    assert.deepEqual(brokenRepoDocLinks(links), [], `${label}: broken repository doc links`);
     for (const doc of [
       "docs/getting-started.md",
       "docs/architecture.md",
       "docs/host-abi.md",
       "docs/status.md",
-      "docs/README.md#deep-reference",
+      "docs/README.md#reference",
     ]) {
       assert.ok(
         links.some((href) => href.endsWith(doc)),
@@ -252,20 +368,13 @@ async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
       );
     }
     assert.ok(!links.some((href) => href.includes("/old")), `${label}: links to the old page`);
-    // Interactive API tabs and userland filters switch state cleanly.
-    await page.locator("#tab-vite").click();
-    assert.equal(
-      await page.locator("[data-code-file]").textContent(),
-      "vite.config.ts",
-      `${label}: clicking Vite tab did not switch filename`,
-    );
-    await page.locator("#tab-quickstart").click();
-    await page.locator('button[data-filter="base"]').click();
-    const baseVisible = await page.evaluate(
-      () => document.querySelectorAll("#bom li:not([hidden])").length,
-    );
-    assert.equal(baseVisible, 6, `${label}: base filter expected 6 rows, got ${baseVisible}`);
-    await page.locator('button[data-filter="all"]').click();
+    await checkCompareReachable(page, label);
+    if (!viewport.touch) {
+      await page.setViewportSize({ width: 640, height: 900 });
+      await checkCompareReachable(page, `${label} (640px)`);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    }
+    await checkInteractiveControls(page, label);
     // The session is scripted, and the page has to say so at every width.
     const note = page.locator(".term__note");
     assert.equal(await note.textContent(), "demo session", `${label}: the session is not labelled`);
@@ -373,6 +482,7 @@ async function checkOld(browser: Browser, engine: string, viewport: Viewport) {
     assert.deepEqual(await overflowingText(page), [], `${label}: text spills past the right edge`);
     assert.deepEqual(await brokenLinks(page), [], `${label}: links without a target`);
     const oldLinks = await hrefs(page);
+    assert.deepEqual(brokenRepoDocLinks(oldLinks), [], `${label}: broken repository doc links`);
     for (const doc of requiredDocs) {
       assert.ok(
         oldLinks.some((href) => href.endsWith(doc)),

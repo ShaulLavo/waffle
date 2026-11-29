@@ -18,6 +18,7 @@ export function startTabs(): void {
   const panels = Array.from(document.querySelectorAll<HTMLElement>("[data-code-panel]"));
   const fileLabel = document.querySelector<HTMLElement>("[data-code-file]");
   const copyButton = document.querySelector<HTMLButtonElement>("[data-copy-code]");
+  const copyStatus = document.querySelector<HTMLElement>("[data-copy-status]");
 
   const select = (target: HTMLButtonElement, immediate = false) => {
     const id = target.dataset.tab ?? "";
@@ -68,21 +69,31 @@ export function startTabs(): void {
 
   if (copyButton) {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const setStatus = (state: "true" | "failed", label: string, announcement: string, ms: number) => {
+      copyButton.dataset.copied = state;
+      copyButton.setAttribute("aria-label", label);
+      if (copyStatus) copyStatus.textContent = announcement;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        delete copyButton.dataset.copied;
+        copyButton.setAttribute("aria-label", "Copy code");
+        if (copyStatus) copyStatus.textContent = "";
+      }, ms);
+    };
     copyButton.addEventListener("click", async () => {
       const visible = panels.find((panel) => !panel.hidden);
       const text = visible?.querySelector("pre")?.textContent ?? "";
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
-        copyButton.dataset.copied = "true";
-        copyButton.setAttribute("aria-label", "Copied code");
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-          delete copyButton.dataset.copied;
-          copyButton.setAttribute("aria-label", "Copy code");
-        }, 1800);
+        setStatus("true", "Copied code", "Code copied to clipboard.", 1800);
       } catch {
-        // Clipboard API may be unavailable on non-secure previews.
+        setStatus(
+          "failed",
+          "Clipboard unavailable; select the code manually",
+          "Clipboard unavailable. Select the code block to copy manually.",
+          3000,
+        );
       }
     });
   }
