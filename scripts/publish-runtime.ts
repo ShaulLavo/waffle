@@ -210,12 +210,34 @@ function needsTag(tag: string, sourceCommit: string): boolean {
   return false;
 }
 
+export async function githubReleaseMissing(
+  tag: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  request: (url: string, options: RequestInit) => Promise<Response> = fetch,
+): Promise<boolean> {
+  const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_TOKEN } = environment;
+  assert.ok(GITHUB_API_URL && GITHUB_REPOSITORY && GITHUB_TOKEN, "Missing GitHub release context");
+  const response = await request(
+    `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${encodeURIComponent(tag)}`,
+    {
+      headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${GITHUB_TOKEN}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+  await response.body?.cancel();
+  if (response.status === 404) return true;
+  assert.equal(response.status, 200, `Could not inspect release ${tag}: HTTP ${response.status}`);
+  return false;
+}
+
 async function publish(directory: string): Promise<void> {
   const { packages, sourceCommit, version } = verify(directory);
   assert.ok(isVersionCommit(version), "Publication requires the versioned source commit");
-  const tags = packages
-    .map((pkg) => `${pkg.name}@${pkg.version}`)
-    .filter((tag) => needsTag(tag, sourceCommit));
+  const tags = packages.map(({ name, version }) => {
+    const tag = `${name}@${version}`;
+    return { tag, packageName: name, create: needsTag(tag, sourceCommit) };
+  });
   const alreadyPublished = await Promise.all(packages.map((pkg) => npmReadback(pkg, sourceCommit)));
   for (const [index, pkg] of packages.entries()) {
     if (alreadyPublished[index]) continue;
@@ -227,11 +249,11 @@ async function publish(directory: string): Promise<void> {
       `${pkg.name}: npm archive is missing after publication`,
     );
   }
-  for (const tag of tags) {
-    git(["tag", "-a", tag, "-m", tag, sourceCommit]);
-    const output = process.env.CHANGESETS_OUTPUT;
+  const output = process.env.CHANGESETS_OUTPUT;
+  for (const { tag, packageName, create } of tags) {
+    if (create) git(["tag", "-a", tag, "-m", tag, sourceCommit]);
     if (!output) continue;
-    const packageName = tag.slice(0, tag.lastIndexOf("@"));
+    if (!create && !(await githubReleaseMissing(tag))) continue;
     appendFileSync(output, `${JSON.stringify({ type: "git-tag", tag, packageName })}\n`);
   }
 }
