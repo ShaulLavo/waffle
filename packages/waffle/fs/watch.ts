@@ -3,6 +3,7 @@ import type { FilesystemClient } from "./client.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { atomicsLoad } from "../proc/intrinsics/core.js";
 import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
+import type { FilesystemIdentity } from "./protocol.js";
 
 export interface WatchOptions {
   readonly recursive?: boolean;
@@ -10,19 +11,28 @@ export interface WatchOptions {
 }
 export type { WatchBatch, WatchEvent } from "../core/filesystem.js";
 
+interface WatchClient {
+  readonly connection: FilesystemIdentity;
+  readonly shared: { readonly watch: { readonly cells: Int32Array; wake(): void } };
+  asyncCall(operation: "watchRead", args: [number]): Promise<WatchBatch>;
+  asyncCall(operation: "watchClose", args: [number]): Promise<void>;
+}
+
 /** Readiness is advisory. read() owns delivery; next() waits without polling or holding an RPC. */
 export class FilesystemWatch {
+  private readonly client: WatchClient;
   private closed = false;
   private waiting = false;
   private readonly abort = () => {
     void this.close().catch(() => {});
   };
   constructor(
-    private readonly client: FilesystemClient,
+    client: FilesystemClient,
     private readonly id: number,
     private readonly signal?: AbortSignal,
     private readonly onClose: (watcher: FilesystemWatch) => void = () => {},
   ) {
+    this.client = client;
     signal?.addEventListener("abort", this.abort, { once: true });
     if (signal?.aborted) this.abort();
   }

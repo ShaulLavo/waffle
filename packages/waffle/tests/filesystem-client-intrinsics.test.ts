@@ -1,10 +1,10 @@
 import * as requests from "../fs/request-memory.js";
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import type { FilesystemClient, FilesystemCompletion } from "../fs/client.ts";
+import { isolatedFilesystemClient } from "./fixtures/filesystem-client-internals.js";
+import type { FilesystemCompletion } from "../fs/client.ts";
 import * as protocol from "../fs/protocol.ts";
 import * as native from "../proc/intrinsics.ts";
-import { EpochCache } from "../fs/epoch-cache.ts";
+import { EpochCache } from "../fs/client/epoch-cache.ts";
 import { localPublication } from "../fs/publication-internal.ts";
 import { mutationIntent } from "../fs/publication.ts";
 import { takeResolveObservation } from "../fs/resolve-observation.ts";
@@ -16,13 +16,6 @@ import {
 } from "../fs/shared.ts";
 import { SHARED_ROOT_BYTES } from "../fs/storage-geometry.ts";
 import { poisonProcessIntrinsics, type IntrinsicsReport } from "./fixtures/process-intrinsics.ts";
-
-const clientSource = new Bun.Transpiler({ loader: "ts" }).transformSync(
-  readFileSync(new URL("../fs/client.ts", import.meta.url), "utf8")
-    .replace(/^import\b[^;]*;\n/gm, "")
-    .replace(/^export /gm, "")
-    .concat("\nreturn { FilesystemClient, FilesystemCompletion };\n"),
-);
 
 /** Exercise the actual client with explicit protocol/shared boundaries. Those modules have
  * their own shared-state responsibilities; their implementations are not under test here.
@@ -128,13 +121,8 @@ function fixture(overrides: Partial<typeof native> = {}) {
     },
     fixedWriteSources: (chunks: readonly Uint8Array[]) => chunks,
   };
-  const names = Object.keys(bindings);
-  const evaluate = new Function(...names.concat([clientSource]));
-  const exports = evaluate(...names.map((name) => bindings[name as keyof typeof bindings])) as {
-    FilesystemClient: new (connection: protocol.FilesystemConnection) => FilesystemClient;
-    FilesystemCompletion: typeof FilesystemCompletion;
-  };
-  const client = new exports.FilesystemClient(source);
+  const Client = isolatedFilesystemClient(bindings);
+  const client = new Client(source);
   const buffers = allocations.concat([
     source.requests.data,
     source.requests.control,
@@ -237,6 +225,49 @@ test("a failed private copy rolls back without posting", () => {
     },
     { message: "simulated copy fault" },
   );
+});
+
+test("direct-disabled reads cross the file I/O owner through captured byte copies", () => {
+  const destination = new native.Uint8ArrayConstructor(2);
+  const payload = new native.Uint8ArrayConstructor([65, 66]);
+  let copies = 0;
+  const { client, buffers } = fixture({
+    typedArraySet: ((target: Uint8Array, source: Uint8Array, offset?: number) => {
+      if (target === destination) copies++;
+      native.typedArraySet(target, source, offset);
+    }) as typeof native.typedArraySet,
+  });
+  const submit = client.submit.bind(client);
+  let reply: FilesystemCompletion | undefined;
+  client.submit = (...args) => {
+    reply = submit(...args);
+    reply.cells[0] = protocol.State.Complete;
+    reply.cells[2] = payload.length;
+    reply.cells[4] = 1;
+    native.typedArraySet(requests.requestBytes(reply.buffer), payload);
+    return reply;
+  };
+  const control = {
+    checkFatal() {},
+    pending: () => false,
+    wait() {
+      throw new Error("ready reply unexpectedly waited");
+    },
+  };
+  const observer = poisonProcessIntrinsics(buffers);
+  let result: unknown;
+  let report: IntrinsicsReport;
+  try {
+    result = client.directDisabledIO("read", 7, destination, 0, control);
+  } finally {
+    report = observer.restore();
+    if (reply) requests.releaseRequestBuffer(reply.buffer, requests.REQUEST_SERVICE);
+    client.dispose();
+  }
+  expect(report.leaks).toEqual([]);
+  expect(result).toBe(2);
+  expect(copies).toBe(1);
+  expect(destination).toEqual(payload);
 });
 
 test("filesystem client keeps completion, capability, and revocation views out of guest intrinsics", async () => {
