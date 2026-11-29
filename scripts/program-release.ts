@@ -1559,7 +1559,10 @@ function cliOptions(argv: string[]): ReleaseOptions {
       : values.acceptance,
     acceptanceBrowser,
     namedProgramsDirectory: values["named-programs-dir"],
-    allowCopyleftFamilies: values["allow-copyleft"].split(",").filter(Boolean),
+    allowCopyleftFamilies: values["allow-copyleft"]
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
     requireTag: values["require-tag"],
     commandTimeoutMs: values["timeout-ms"] ? Number(values["timeout-ms"]) : undefined,
   };

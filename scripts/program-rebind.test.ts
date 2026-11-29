@@ -177,6 +177,7 @@ function createFixture(
     sourceHostInterface?: number;
     targetHostInterface?: number;
     omitSourceProof?: boolean;
+    subsetChildOnly?: boolean;
   } = {},
 ) {
   const schema = config.schema ?? 1;
@@ -268,7 +269,8 @@ function createFixture(
   };
   const proofPackages: Record<string, { spdx: unknown; correspondingSource: unknown }> = {};
   const orderedSources: { filename: string; sha256: string }[] = [];
-  const packages = [child, base].map((item) => {
+  const selectedPackages = config.subsetChildOnly ? [child] : [child, base];
+  const packages = selectedPackages.map((item) => {
     const archive = resolve(archiveRoot, item.filename);
     cpSync(archive, resolve(assets, item.filename));
     const dir = item.sourceDirectory.replace(/^packages\//, "");
@@ -1211,6 +1213,16 @@ describe("program peer rebind", () => {
       /one physical waffle runtime/,
     );
   });
+
+  test("schema-3 rebind succeeds for a single-family subset release of a @waffle-os/base member", async () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    const fixture = createFixture({ schema: 3, subsetChildOnly: true });
+    const rebound = await buildRebind(fixture.options);
+    expect(rebound.schema).toBe("waffle-program-release/3");
+    expect(rebound.packages).toHaveLength(1);
+    expect(rebound.packages[0]?.name).toBe("waffle-child");
+    expect(rebound.packages[0]?.spdx.inBaseClosure).toBe(true);
+  }, 60_000);
 });
 
 function readdirNames(path: string) {

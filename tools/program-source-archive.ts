@@ -335,10 +335,7 @@ function padTarBlock(bytes: Uint8Array): Buffer {
 }
 
 function encodeTarEntry(entry: TarEntry): Buffer[] {
-  assert.ok(
-    entry.path.length > 0 && !entry.path.startsWith("/") && !entry.path.includes(".."),
-    `Unsafe tar entry path: ${entry.path}`,
-  );
+  assertSafeArchiveEntryPath(entry.path, "Tar entry");
   const chunks: Buffer[] = [];
   const paxChunks: Buffer[] = [];
   const pathBytes = Buffer.from(entry.path, "utf8");
@@ -413,17 +410,22 @@ interface PaxFields {
 }
 
 function parsePaxHeaders(payload: Buffer): PaxFields {
-  const text = payload.toString("utf8");
-  let index = 0;
+  let offset = 0;
   let path: string | undefined;
   let linkpath: string | undefined;
-  while (index < text.length) {
-    const space = text.indexOf(" ", index);
-    if (space < 0) break;
-    const length = Number.parseInt(text.slice(index, space), 10);
-    assert.ok(Number.isFinite(length) && length > 0, "Invalid PAX header record length");
-    const recordText = text.slice(space + 1, index + length - 1);
-    index += length;
+  while (offset < payload.length) {
+    const space = payload.indexOf(0x20, offset);
+    assert.ok(space > offset, "Invalid PAX header record length");
+    const lengthText = payload.subarray(offset, space).toString("ascii");
+    assert.match(lengthText, /^\d+$/, "Invalid PAX header record length");
+    const length = Number.parseInt(lengthText, 10);
+    assert.ok(
+      Number.isFinite(length) && length > space - offset + 1 && offset + length <= payload.length,
+      "Invalid PAX header record length",
+    );
+    assert.equal(payload[offset + length - 1], 0x0a, "Invalid PAX header record terminator");
+    const recordText = payload.subarray(space + 1, offset + length - 1).toString("utf8");
+    offset += length;
     if (recordText.startsWith("path=")) path = recordText.slice(5);
     if (recordText.startsWith("linkpath=")) linkpath = recordText.slice(9);
   }
@@ -1002,7 +1004,17 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
   const commandCwdPatchBytes = fileBytes.get(
     "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
   );
-  const transformer = transformationSourceIdentity();
+  const fallbackTransformer = transformationSourceIdentity();
+  const buildToolsBytes = fileBytes.get("tools/program-build-tools.ts");
+  const optimizerBytes = fileBytes.get("tools/program-optimize.ts");
+  const transformer = {
+    buildToolsSha256: buildToolsBytes
+      ? sha256(buildToolsBytes)
+      : fallbackTransformer.buildToolsSha256,
+    optimizerSourceSha256: optimizerBytes
+      ? sha256(optimizerBytes)
+      : fallbackTransformer.optimizerSourceSha256,
+  };
   return {
     ...(rustBytes
       ? {
@@ -1257,6 +1269,23 @@ function vendorCargoManifest(
   }
 }
 
+function mergeVendoredRecords(
+  recordsByPath: Map<string, DependencyArchiveRecord>,
+  records: readonly DependencyArchiveRecord[],
+): void {
+  for (const record of records) {
+    const existing = recordsByPath.get(record.path);
+    if (existing) {
+      assert.equal(
+        existing.sha256,
+        record.sha256,
+        `Conflicting vendored Cargo crate archive at ${record.path}`,
+      );
+    }
+    recordsByPath.set(record.path, record);
+  }
+}
+
 function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions): {
   readonly manifests: ResolvedCargoManifest[];
   readonly records: DependencyArchiveRecord[];
@@ -1283,7 +1312,7 @@ function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions
       manifest.manifestPath,
       manifest.lockPath,
     );
-    for (const record of vendored.records) recordsByPath.set(record.path, record);
+    mergeVendoredRecords(recordsByPath, vendored.records);
     for (const entry of vendored.entries) entriesByPath.set(entry.path, entry);
     gitStanzas.push(...vendored.gitStanzas);
   }
@@ -1885,7 +1914,10 @@ function verifySealedOwnedLocaleSource(
   }
   const parsed: unknown = JSON.parse(receiptBytes.toString("utf8"));
   assert.ok(
-    isRecord(parsed) && typeof parsed.revision === "string" && isRecord(parsed.files),
+    isRecord(parsed) &&
+      typeof parsed.revision === "string" &&
+      Array.isArray(parsed.inputs) &&
+      isRecord(parsed.files),
     `${packageName}: invalid waffle-source.json in prepared ${dirName}`,
   );
   const pinnedRevisions = new Set(
@@ -1899,15 +1931,13 @@ function verifySealedOwnedLocaleSource(
       `${packageName}: prepared ${dirName} revision ${parsed.revision} is not pinned in upstreamSources`,
     );
   }
-  if (Array.isArray(parsed.inputs)) {
-    verifySealedPreparedInputs(
-      entries,
-      parsed.inputs,
-      dirName,
-      manifest.sourceDirectory,
-      packageName,
-    );
-  }
+  verifySealedPreparedInputs(
+    entries,
+    parsed.inputs,
+    dirName,
+    manifest.sourceDirectory,
+    packageName,
+  );
   const actual: Record<string, string> = {};
   const prefix = `${dirName}/`;
   for (const [path, fileBytes] of nested.files) {

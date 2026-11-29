@@ -1047,6 +1047,64 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(/prepared checksums is missing required waffle-source\.json seal/);
 
+    // Negative gate: deleting `inputs` from waffle-source.json cannot bypass sealed input checks.
+    const noInputsEntries = readDeterministicTarGz(readFileSync(archivePath));
+    const nestedNoInputs = readDeterministicTarGzEntries(
+      noInputsEntries.get(preparedChecksumsPath)!,
+      preparedChecksumsPath,
+      true,
+    );
+    const parsedSeal = JSON.parse(
+      nestedNoInputs.files.get("checksums/waffle-source.json")!.toString("utf8"),
+    ) as Record<string, unknown>;
+    delete parsedSeal.inputs;
+    nestedNoInputs.files.set(
+      "checksums/waffle-source.json",
+      Buffer.from(`${JSON.stringify(parsedSeal, null, 2)}\n`),
+    );
+    const noInputsTar = createDeterministicTarGz(
+      Array.from(nestedNoInputs.files, ([path, bytes]) => ({ path, bytes, mode: 0o644 })).concat(
+        Array.from(nestedNoInputs.symlinks, ([path, linkname]) => ({
+          path,
+          bytes: Buffer.alloc(0),
+          mode: 0o777,
+          linkname,
+        })),
+      ),
+    );
+    noInputsEntries.set(preparedChecksumsPath, noInputsTar);
+    const noInputsManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      preparedArchives: manifest.preparedArchives?.map((item) =>
+        item.path === preparedChecksumsPath
+          ? { path: item.path, bytes: noInputsTar.length, sha256: sha256(noInputsTar) }
+          : item,
+      ),
+    };
+    const noInputsManifestBytes = Buffer.from(`${JSON.stringify(noInputsManifest, null, 2)}\n`);
+    noInputsEntries.set("source-manifest.json", noInputsManifestBytes);
+    const noInputsOuter = createDeterministicTarGz(
+      Array.from(noInputsEntries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const noInputsSha = sha256(noInputsOuter);
+    const noInputsReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/coreutils", noInputsSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", noInputsSha)}`,
+      bytes: noInputsOuter.length,
+      sha256: noInputsSha,
+      manifestSha256: sha256(noInputsManifestBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        noInputsOuter,
+        "@waffle-os/coreutils",
+        noInputsReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/invalid waffle-source\.json in prepared checksums/);
+
     // Offline verification with empty CARGO_HOME: sealed checksum source + cargo metadata + locale prep.
     const emptyCargoHome = resolve(scratch, "coreutils-checksums-empty-cargo");
     mkdirSync(emptyCargoHome, { recursive: true });
@@ -1349,4 +1407,91 @@ describe("content-addressed corresponding source archive", () => {
       ).toContain("# Ripgrep third-party notices");
     }
   }, 300_000);
+
+  test("PAX tar round-trip preserves >100-byte multi-byte UTF-8 paths, symlinks, and consecutive dots", () => {
+    const longUtf8File = `root/${"é".repeat(40)}/${"a".repeat(60)}/foo..bar.txt`;
+    const longUtf8Symlink = `root/${"ü".repeat(40)}/${"b".repeat(60)}/link`;
+    const longUtf8Target = `../${"é".repeat(40)}/${"a".repeat(60)}/foo..bar.txt`;
+    const payload = Buffer.from("utf8-pax-body\n", "utf8");
+    const archive = createDeterministicTarGz([
+      { path: longUtf8File, bytes: payload, mode: 0o644 },
+      { path: longUtf8Symlink, bytes: Buffer.alloc(0), mode: 0o777, linkname: longUtf8Target },
+    ]);
+    const parsed = readDeterministicTarGzEntries(archive, "utf8-pax", true);
+    expect(parsed.files.get(longUtf8File)).toEqual(payload);
+    expect(parsed.symlinks.get(longUtf8Symlink)).toBe(longUtf8Target);
+  });
+
+  test("archiving a historical commit hashes transformer files from sourceCommit, not working tree", () => {
+    const repo = resolve(scratch, "historical-transformer-repo");
+    mkdirSync(resolve(repo, "packages/sample"), { recursive: true });
+    mkdirSync(resolve(repo, "tools"), { recursive: true });
+    writeFileSync(
+      resolve(repo, "packages/sample/package.json"),
+      `${JSON.stringify({ name: "@waffle-os/sample", version: "0.0.0", license: "MIT" }, null, 2)}\n`,
+    );
+    writeFileSync(resolve(repo, "packages/sample/LICENSE"), "MIT\n");
+    writeFileSync(resolve(repo, "tools/program-derivation.ts"), "// derivation\n");
+    writeFileSync(resolve(repo, "tools/program-build-tools.ts"), "// historical build-tools v1\n");
+    writeFileSync(resolve(repo, "tools/program-optimize.ts"), "// historical optimize v1\n");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Waffle Test"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@waffle.invalid"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "historical commit"], { cwd: repo });
+    const historicalCommit = git(repo, ["rev-parse", "HEAD"]);
+    const historicalTree = git(repo, ["rev-parse", "HEAD:packages/sample"]);
+
+    // Advance HEAD and working tree so transformer files differ from historicalCommit.
+    writeFileSync(resolve(repo, "tools/program-build-tools.ts"), "// newer build-tools v2\n");
+    writeFileSync(resolve(repo, "tools/program-optimize.ts"), "// newer optimize v2\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "newer commit"], { cwd: repo });
+
+    const packed = resolve(scratch, "historical-sample-packed");
+    mkdirSync(packed, { recursive: true });
+    writeFileSync(resolve(packed, "LICENSE"), "MIT\n");
+    const pkgManifest = JSON.parse(
+      readFileSync(resolve(repo, "packages/sample/package.json"), "utf8"),
+    );
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: repo,
+      packageName: "@waffle-os/sample",
+      packageDirectory: "sample",
+      sourceRoot: resolve(repo, "packages/sample"),
+      packedRoot: packed,
+      manifest: pkgManifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const outDir = resolve(scratch, "historical-transformer-out");
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: repo,
+      packageName: "@waffle-os/sample",
+      sourceDirectory: "packages/sample",
+      sourceCommit: historicalCommit,
+      sourceTree: historicalTree,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      spdx,
+      artifacts: [],
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const verified = verifyCorrespondingSourceArchive(
+      resolve(outDir, receipt.filename),
+      "@waffle-os/sample",
+      receipt,
+      [],
+      spdx,
+      { repoRoot: repo, sourceDirectory: "packages/sample" },
+    );
+    expect(verified.toolchain.transformer.buildToolsSha256).toBe(
+      sha256("// historical build-tools v1\n"),
+    );
+    expect(verified.toolchain.transformer.optimizerSourceSha256).toBe(
+      sha256("// historical optimize v1\n"),
+    );
+  });
 });

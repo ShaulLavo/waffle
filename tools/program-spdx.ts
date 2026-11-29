@@ -18,6 +18,7 @@ const PERMISSIVE_ORDER = [
   "Zlib",
   "BSL-1.0",
   "Unicode-3.0",
+  "ICU",
   "PSF-2.0",
   "LicenseRef-Lucent-One-True-Awk",
 ] as const;

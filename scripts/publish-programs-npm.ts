@@ -29,6 +29,16 @@ function assertArchive(path: string, receipt: { bytes: number; sha256: string })
   assert.equal(sha256(bytes), receipt.sha256, `${path}: archive hash differs`);
 }
 
+function enqueuePresentDeps(
+  queue: string[],
+  byName: ReadonlyMap<string, ReleasedPackage>,
+  deps: readonly string[],
+): void {
+  for (const dep of deps) {
+    if (byName.has(dep)) queue.push(dep);
+  }
+}
+
 function baseClosureFromPackages(packages: readonly ReleasedPackage[]): Set<string> {
   const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
   if (!byName.has("@waffle-os/base")) return new Set();
@@ -40,9 +50,7 @@ function baseClosureFromPackages(packages: readonly ReleasedPackage[]): Set<stri
     closure.add(current);
     const pkg = byName.get(current);
     if (!pkg) continue;
-    for (const dep of Object.keys(pkg.closureDependencies)) {
-      if (byName.has(dep)) queue.push(dep);
-    }
+    enqueuePresentDeps(queue, byName, Object.keys(pkg.closureDependencies));
   }
   return closure;
 }
@@ -83,6 +91,13 @@ export function assertPublishableManifest(manifest: ReleaseManifest, assets: str
       `${manifest.assetBase}/${pkg.correspondingSource.filename}`,
       `${pkg.name}: corresponding source URL must point to the tag release assetBase`,
     );
+    if (baseClosure.has(pkg.name)) {
+      assert.equal(
+        pkg.spdx.inBaseClosure,
+        true,
+        `${pkg.name}: member of @waffle-os/base closure must record inBaseClosure=true`,
+      );
+    }
     const inBase = baseClosure.has(pkg.name) || pkg.spdx.inBaseClosure;
     if (inBase) {
       assert.equal(
@@ -301,6 +316,35 @@ export interface PublishProgramsOptions {
   };
 }
 
+function publishOneArchive(
+  archive: string,
+  pkgReceipt: ReleasedPackage,
+  scratch: string,
+  publishArchive?: (archive: string, receipt: ReleasedPackage) => void,
+): void {
+  if (publishArchive) {
+    publishArchive(archive, pkgReceipt);
+    return;
+  }
+  execFileSync("npm", ["publish", archive, "--provenance", "--access", "public"], {
+    cwd: scratch,
+    stdio: "inherit",
+    timeout: commandTimeout,
+  });
+}
+
+async function filterPendingPackages(
+  staged: readonly { readonly archive: string; readonly receipt: ReleasedPackage }[],
+  fetcher: typeof fetch,
+  registryBase: string,
+): Promise<{ readonly archive: string; readonly receipt: ReleasedPackage }[]> {
+  const pending: { readonly archive: string; readonly receipt: ReleasedPackage }[] = [];
+  for (const item of staged) {
+    if (!(await alreadyPublished(item.receipt, fetcher, registryBase))) pending.push(item);
+  }
+  return pending;
+}
+
 export async function publishPrograms(
   assets: string,
   output: string,
@@ -347,20 +391,9 @@ export async function publishPrograms(
     if (dryRun) return receipt;
     const fetcher = options.testHooks?.fetchImpl ?? fetch;
     const registryBase = options.testHooks?.registryBase ?? registry;
-    const pending: typeof staged = [];
-    for (const item of staged) {
-      if (!(await alreadyPublished(item.receipt, fetcher, registryBase))) pending.push(item);
-    }
+    const pending = await filterPendingPackages(staged, fetcher, registryBase);
     for (const { archive, receipt: pkgReceipt } of pending) {
-      if (options.testHooks?.publishArchive) {
-        options.testHooks.publishArchive(archive, pkgReceipt);
-        continue;
-      }
-      execFileSync("npm", ["publish", archive, "--provenance", "--access", "public"], {
-        cwd: scratch,
-        stdio: "inherit",
-        timeout: commandTimeout,
-      });
+      publishOneArchive(archive, pkgReceipt, scratch, options.testHooks?.publishArchive);
     }
     writeFileSync(output, contents);
     return receipt;

@@ -325,4 +325,66 @@ describe("artifact-level SPDX license closure", () => {
       }),
     ).toThrow(/missing npm dependency manifest for nonexistent-waffle-dep-xyz/);
   });
+
+  test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {
+    const jqDir = resolve(repository, "packages/jq");
+    const packed = resolve(scratch, "jq-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(jqDir, "LICENSE"), resolve(packed, "LICENSE"));
+    cpSync(resolve(jqDir, "LICENSE.jq"), resolve(packed, "LICENSE.jq"));
+    cpSync(resolve(jqDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/jq.wasm"), wasmBytes);
+    const artifacts = [{ path: "dist/jq.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
+    const manifest = JSON.parse(readFileSync(resolve(jqDir, "package.json"), "utf8"));
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/jq",
+      packageDirectory: "jq",
+      sourceRoot: jqDir,
+      packedRoot: packed,
+      manifest,
+      artifacts,
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(closure.category).toBe("permissive");
+    expect(closure.selectedBranches).toContain("ICU");
+    expect(closure.selectedBranches).toContain("MIT");
+    expect(closure.selectedBranches).toContain("BSD-2-Clause");
+    expect(closure.selectedBranches).toContain("BSD-3-Clause");
+    const jqComponent = closure.components.find((c) => c.role === "upstream" && c.name === "jq");
+    expect(jqComponent?.licenseTexts).toEqual([
+      {
+        path: "LICENSE.jq",
+        sha256: "ad2b4a266b2268939c1446979759706077421cf906a203aa188c6f396e8cfd74",
+      },
+    ]);
+    const onigComponent = closure.components.find(
+      (c) => c.role === "upstream" && c.name === "oniguruma",
+    );
+    expect(onigComponent?.licenseTexts).toEqual([
+      {
+        path: "licenses/oniguruma-COPYING.txt",
+        sha256: "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f",
+      },
+    ]);
+    verifyPackedSpdxClosure(packed, "@waffle-os/jq", closure, artifacts, false, new Set(), "jq");
+
+    // Removing LICENSE.jq breaks the exact licenseSha256 match and must fail closed.
+    rmSync(resolve(packed, "LICENSE.jq"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: repository,
+        packageName: "@waffle-os/jq",
+        packageDirectory: "jq",
+        sourceRoot: jqDir,
+        packedRoot: packed,
+        manifest,
+        artifacts,
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/Missing required license text: COPYING/);
+  });
 });

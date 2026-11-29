@@ -22,6 +22,8 @@ import {
   assertTwin,
   assetFilename,
   auditPackedImports,
+  loadWorkspace,
+  releaseOrder,
   versionFromTag,
   type Control,
   type ReleasedPackage,
@@ -426,6 +428,16 @@ async function loadSourceBundle(
   };
 }
 
+function enqueuePresentDeps(
+  queue: string[],
+  byName: ReadonlyMap<string, SourcePackage>,
+  deps: readonly string[],
+): void {
+  for (const dep of deps) {
+    if (byName.has(dep)) queue.push(dep);
+  }
+}
+
 function baseClosureFromSourcePackages(packages: readonly SourcePackage[]): Set<string> {
   const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
   if (!byName.has("@waffle-os/base")) return new Set();
@@ -437,10 +449,19 @@ function baseClosureFromSourcePackages(packages: readonly SourcePackage[]): Set<
     closure.add(current);
     const pkg = byName.get(current);
     if (!pkg) continue;
-    for (const dep of Object.keys(pkg.closureDependencies)) {
-      if (byName.has(dep)) queue.push(dep);
-    }
+    enqueuePresentDeps(queue, byName, Object.keys(pkg.closureDependencies));
   }
+  return closure;
+}
+
+function baseClosureForRebind(
+  historicalRoot: string,
+  packages: readonly SourcePackage[],
+): Set<string> {
+  const closure = baseClosureFromSourcePackages(packages);
+  const workspace = loadWorkspace(historicalRoot);
+  if (!workspace.has("@waffle-os/base")) return closure;
+  for (const entry of releaseOrder(workspace, ["base"])) closure.add(entry.name);
   return closure;
 }
 
@@ -1279,11 +1300,11 @@ async function buildRebind(options: RebindOptions): Promise<ReleaseManifest> {
       assert.ok(options.acceptance, "Schema-1 migration requires source-bound --acceptance");
     }
     const sourceProof = await loadVerifiedSourceProof(source, options, control);
-    const baseClosure = baseClosureFromSourcePackages(source.packages);
     const sourceCommit = stringValue(source.manifest.sourceCommit, "Source manifest sourceCommit");
     const programVersion = versionFromTag(options.tag);
     assert.notEqual(options.tag, options.fromTag, "Rebind must have a new program tag");
     assertSourceTree(resolve(options.historicalRoot), source);
+    const baseClosure = baseClosureForRebind(resolve(options.historicalRoot), source.packages);
     assertHistoricalScript(
       options.historicalRoot,
       resolve(options.historicalRoot, "tools/program-package.ts"),

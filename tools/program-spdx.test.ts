@@ -95,4 +95,15 @@ describe("SPDX expression parser and branch selector", () => {
       "BSD-2-Clause AND MIT AND Unicode-3.0",
     );
   });
+
+  test("permits ICU in strict permissive policy for jq decNumber", () => {
+    const evaluated = evaluateSpdxExpression(
+      "MIT AND ICU AND BSD-3-Clause AND BSD-2-Clause",
+      "permissive",
+      "@waffle-os/jq",
+    );
+    expect(evaluated.selectedBranches).toEqual(["BSD-2-Clause", "BSD-3-Clause", "ICU", "MIT"]);
+    expect(evaluated.effectiveSpdx).toBe("BSD-2-Clause AND BSD-3-Clause AND ICU AND MIT");
+    expect(evaluated.category).toBe("permissive");
+  });
 });

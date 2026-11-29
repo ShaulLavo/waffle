@@ -238,17 +238,30 @@ function assertExpectedLicenseFile(
   licensePath: unknown,
   licenseSha256: unknown,
   context: string,
+  packedTexts: readonly LicenseTextRecord[] = [],
 ): LicenseTextRecord | undefined {
   if (typeof licensePath !== "string" || !licensePath.length) return undefined;
-  const record = readLocalFile(packedRoot, licensePath);
-  if (typeof licenseSha256 === "string" && licenseSha256.length > 0) {
-    assert.equal(
-      record.sha256,
-      licenseSha256,
-      `${context}: license file SHA-256 mismatch for ${licensePath}`,
-    );
+  const resolvedRoot = resolve(packedRoot);
+  const full = resolve(resolvedRoot, licensePath);
+  assert.ok(full.startsWith(resolvedRoot + sep), `License path escapes root: ${licensePath}`);
+  if (existsSync(full)) {
+    const record = readLocalFile(packedRoot, licensePath);
+    if (typeof licenseSha256 === "string" && licenseSha256.length > 0) {
+      assert.equal(
+        record.sha256,
+        licenseSha256,
+        `${context}: license file SHA-256 mismatch for ${licensePath}`,
+      );
+    }
+    return record;
   }
-  return record;
+  if (typeof licenseSha256 === "string" && licenseSha256.length > 0) {
+    const matched = packedTexts.find((item) => item.sha256 === licenseSha256);
+    if (matched) return matched;
+  }
+  throw new Error(
+    `${context}: Missing required license text: ${licensePath}${typeof licenseSha256 === "string" && licenseSha256.length > 0 ? ` (no packed license text matched SHA-256 ${licenseSha256})` : ""}`,
+  );
 }
 
 function upstreamVersion(upstream: Record<string, unknown>): string {
@@ -257,22 +270,23 @@ function upstreamVersion(upstream: Record<string, unknown>): string {
   return "pinned";
 }
 
-function collectSourcesLockComponent(
+function collectSourcesLockEntry(
+  entry: Record<string, unknown>,
+  defaultName: string,
   options: CollectSpdxOptions,
   policy: LicensePolicy,
   rootTexts: readonly LicenseTextRecord[],
+  packedTexts: readonly LicenseTextRecord[],
 ): { readonly component?: SpdxComponentRecord; readonly extraTexts: LicenseTextRecord[] } {
-  const lock = readJsonIfExists(resolve(options.sourceRoot, "sources.lock.json"));
-  if (!lock || !isRecord(lock.upstream)) return { extraTexts: [] };
-  const upstream = lock.upstream;
-  if (typeof upstream.license !== "string") return { extraTexts: [] };
-  const name = typeof upstream.name === "string" ? upstream.name : options.packageDirectory;
-  const version = upstreamVersion(upstream);
+  if (typeof entry.license !== "string") return { extraTexts: [] };
+  const name = typeof entry.name === "string" ? entry.name : defaultName;
+  const version = upstreamVersion(entry);
   const pinnedText = assertExpectedLicenseFile(
     options.packedRoot,
-    upstream.licensePath,
-    upstream.licenseSha256,
-    `${options.packageName} sources.lock.json`,
+    entry.licensePath,
+    entry.licenseSha256,
+    `${options.packageName} sources.lock.json (${name})`,
+    packedTexts,
   );
   const refs = pinnedText
     ? [{ path: pinnedText.path, sha256: pinnedText.sha256 }]
@@ -281,7 +295,7 @@ function collectSourcesLockComponent(
     name,
     version,
     "upstream",
-    upstream.license,
+    entry.license,
     policy,
     refs,
     `${options.packageName} upstream ${name}`,
@@ -292,6 +306,37 @@ function collectSourcesLockComponent(
   return { component, extraTexts: pinnedText ? [pinnedText] : [] };
 }
 
+function collectSourcesLockComponents(
+  options: CollectSpdxOptions,
+  policy: LicensePolicy,
+  rootTexts: readonly LicenseTextRecord[],
+  packedTexts: readonly LicenseTextRecord[],
+): { readonly components: SpdxComponentRecord[]; readonly extraTexts: LicenseTextRecord[] } {
+  const lock = readJsonIfExists(resolve(options.sourceRoot, "sources.lock.json"));
+  if (!lock || !isRecord(lock.upstream)) return { components: [], extraTexts: [] };
+  const components: SpdxComponentRecord[] = [];
+  const extraTexts: LicenseTextRecord[] = [];
+  const primary = collectSourcesLockEntry(
+    lock.upstream,
+    options.packageDirectory,
+    options,
+    policy,
+    rootTexts,
+    packedTexts,
+  );
+  if (primary.component) components.push(primary.component);
+  extraTexts.push(...primary.extraTexts);
+  if (!isRecord(lock.upstream.bundled)) return { components, extraTexts };
+  for (const key of Object.keys(lock.upstream.bundled).toSorted()) {
+    const entry = lock.upstream.bundled[key];
+    if (!isRecord(entry)) continue;
+    const bundled = collectSourcesLockEntry(entry, key, options, policy, rootTexts, packedTexts);
+    if (bundled.component) components.push(bundled.component);
+    extraTexts.push(...bundled.extraTexts);
+  }
+  return { components, extraTexts };
+}
+
 function assertCopyleftTextPacked(
   packedRoot: string,
   packageName: string,
@@ -299,13 +344,14 @@ function assertCopyleftTextPacked(
 ): void {
   const names = readdirSync(packedRoot).filter((file) => /^(LICEN[CS]E|COPYING)/i.test(file));
   const texts = names.map((file) => readFileSync(resolve(packedRoot, file), "utf8"));
-  if (effectiveSpdx.includes("GPL-3.0")) {
+  const tokens = effectiveSpdx.split(/\s+AND\s+/);
+  if (tokens.some((token) => token.startsWith("GPL-3.0"))) {
     const hasGpl3 = texts.some(
       (content) => content.includes("GNU GENERAL PUBLIC LICENSE") && content.includes("Version 3"),
     );
     assert.ok(hasGpl3, `${packageName}: missing packed GPL-3.0 license text`);
   }
-  if (effectiveSpdx.includes("GPL-2.0")) {
+  if (tokens.some((token) => token.startsWith("GPL-2.0"))) {
     const hasGpl2 = texts.some(
       (content) => content.includes("GNU GENERAL PUBLIC LICENSE") && content.includes("Version 2"),
     );
@@ -1293,14 +1339,15 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
   ];
 
   const extraTexts: LicenseTextRecord[] = [];
-  const upstreamLock = collectSourcesLockComponent(options, policy, rootTexts);
-  if (upstreamLock.component) components.push(upstreamLock.component);
+  const packedTexts = rootTexts.concat(nestedTexts);
+  const upstreamLock = collectSourcesLockComponents(options, policy, rootTexts, packedTexts);
+  components.push(...upstreamLock.components);
   extraTexts.push(...upstreamLock.extraTexts);
 
   const recipeUpstream = collectBuildRecipeComponent(
     options,
     policy,
-    upstreamLock.component !== undefined,
+    upstreamLock.components.length > 0,
     rootTexts,
   );
   if (recipeUpstream) components.push(recipeUpstream);
@@ -1400,6 +1447,11 @@ export function verifyPackedSpdxClosure(
       check.category,
       `${packageName}: category differs for ${component.name}`,
     );
+    assert.equal(
+      component.effectiveSpdx,
+      check.effectiveSpdx,
+      `${packageName}: effective SPDX differs for ${component.name}`,
+    );
     for (const branch of check.selectedBranches) selected.add(branch);
     if (check.category === "copyleft") category = "copyleft";
   }
@@ -1441,6 +1493,11 @@ export function verifyPackedSpdxClosure(
   }
   const byPath = new Map(spdx.artifacts.map((item) => [item.path, item]));
   assert.equal(
+    spdx.artifacts.length,
+    byPath.size,
+    `${packageName}: duplicate artifact SPDX bindings`,
+  );
+  assert.equal(
     byPath.size,
     expectedArtifacts.length,
     `${packageName}: artifact SPDX binding count differs`,
@@ -1462,6 +1519,16 @@ export function verifyPackedSpdxClosure(
       binding.effectiveSpdx,
       spdx.effectiveSpdx,
       `${packageName}: artifact effective SPDX differs: ${artifact.path}`,
+    );
+    assert.equal(
+      binding.category,
+      spdx.category,
+      `${packageName}: artifact category differs: ${artifact.path}`,
+    );
+    assert.deepEqual(
+      binding.selectedBranches,
+      spdx.selectedBranches,
+      `${packageName}: artifact selected branches differ: ${artifact.path}`,
     );
   }
 }
