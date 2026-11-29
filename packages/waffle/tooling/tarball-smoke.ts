@@ -191,7 +191,7 @@ async function run(): Promise<void> {
       'import { createRuntime } from "@waffle-os/runtime";',
       'import { defineProgramPackage } from "@waffle-os/runtime/programs";',
       'const program = defineProgramPackage({ name: "smoke", programs: [{ path: "/bin/test", source: async () => new Uint8Array() }] });',
-      'const runtime = createRuntime({ programs: { onDemand: [program] } });',
+      "const runtime = createRuntime({ programs: { onDemand: [program] } });",
       'try { await runtime.filesystem.writeFile("/hello", "world"); } finally { await runtime.dispose(); }',
     ].join("\n"),
   );
