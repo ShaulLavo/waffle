@@ -1041,8 +1041,9 @@ not to ordinary guest I/O or application-selected blocking pipe semantics.
 
 The browser broker shares a notification Worker among guests that use the same worker source.
 The helper starts on the first connection and stops when the last connection closes.
-The runtime supplies a default helper. To override it, set `workers.notification` on the runtime
-or `notificationWorker` on `BrowserProcessBroker.launchWorker()`. Both Workers require shared memory. The guest
+The runtime supplies a default helper for its built-in Preview 1 launcher. A custom launcher
+can attach a helper through `workers.notification` on the runtime or `notificationWorker` on
+`BrowserProcessBroker.launchWorker()`. Both Workers require shared memory. The guest
 Worker's lifetime observer also needs `Atomics.waitAsync`; the helper uses only blocking
 waits in its own child Workers. The guest remains free to block synchronously.
 

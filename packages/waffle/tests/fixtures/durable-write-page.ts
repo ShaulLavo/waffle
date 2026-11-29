@@ -2,6 +2,7 @@ import {
   createRuntime,
   DurableWriteError,
   type DurableWriteReceipt,
+  type FilesystemVersion,
   type Runtime,
 } from "../../index.js";
 import { FilesystemError } from "../../core/filesystem.js";
@@ -14,6 +15,19 @@ let pending: boolean;
 let chunkHeld = false;
 const decoder = new TextDecoder();
 
+async function save(write: () => Promise<DurableWriteReceipt>): Promise<SaveResult> {
+  pending = true;
+  try {
+    return await write();
+  } catch (error) {
+    if (error instanceof DurableWriteError) return { code: error.code, typed: true };
+    if (error instanceof FilesystemError) return { errno: error.errno };
+    throw error;
+  } finally {
+    pending = false;
+  }
+}
+
 const api = {
   async open(name: string, key?: string, workspace = false) {
     control = key === undefined ? undefined : new BroadcastChannel(`durable-write:${key}`);
@@ -23,8 +37,8 @@ const api = {
         whenBusy: workspace ? "wait" : "attach",
         workspace,
         name,
-        workerURL: key === undefined ? "/fs-worker.js" : `/durable-write-worker.js?key=${key}`,
       },
+      workers: { fs: key === undefined ? "/fs-worker.js" : `/durable-write-worker.js?key=${key}` },
     });
     await runtime.filesystem.stat("/");
   },
@@ -52,17 +66,19 @@ const api = {
   chunkHeld: () => chunkHeld,
   pending: () => pending,
   release: () => control!.postMessage("release"),
-  async save(path: string, text: string, exclusive = false): Promise<SaveResult> {
-    pending = true;
-    try {
-      return await runtime.filesystem.writeFileDurable(path, text, { exclusive });
-    } catch (error) {
-      if (error instanceof DurableWriteError) return { code: error.code, typed: true };
-      if (error instanceof FilesystemError) return { errno: error.errno };
-      throw error;
-    } finally {
-      pending = false;
-    }
+  save(path: string, text: string, exclusive = false) {
+    return save(() => runtime.filesystem.writeFileDurable(path, text, { exclusive }));
+  },
+  saveRooted(path: string, text: string, version: FilesystemVersion) {
+    return save(async () => {
+      const root = await runtime.filesystem.bindRoot("/root");
+      return root.writeFileDurable(path, text, { ifVersion: version });
+    });
+  },
+  async rootedVersion(path: string) {
+    const entry = await (await runtime.filesystem.bindRoot("/root")).stat(path);
+    if (!entry) throw new Error(`Missing test file ${path}`);
+    return entry.version;
   },
   async read(path: string) {
     const bytes = await runtime.filesystem.readFile(path);

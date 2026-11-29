@@ -27,23 +27,33 @@ async function captured(owner: Page): Promise<number> {
 }
 
 async function exactCut(owner: Page, peer: Page, baseline: DurableWriteReceipt): Promise<void> {
+  await owner.evaluate(() => window.durableWriteTest.write("/root/exact", "before"));
+  const version = await peer.evaluate(() => window.durableWriteTest.rootedVersion("exact"));
   await owner.evaluate(() => window.durableWriteTest.arm("hold", "captured value"));
-  const writing = peer.evaluate(() => window.durableWriteTest.save("/exact", "captured value"));
+  const writing = peer.evaluate(
+    (version) => window.durableWriteTest.saveRooted("exact", "captured value", version),
+    version,
+  );
   void writing.catch(() => {});
   const generation = await captured(owner);
   assert.equal(
-    await owner.evaluate(() => window.durableWriteTest.read("/exact")),
+    await owner.evaluate(() => window.durableWriteTest.read("/root/exact")),
     "captured value",
   );
   assert.equal(await peer.evaluate(() => window.durableWriteTest.pending()), true);
-  await owner.evaluate(() => window.durableWriteTest.write("/exact", "superseding value"));
+  await owner.evaluate(() => window.durableWriteTest.write("/root/exact", "superseding value"));
   await owner.evaluate(() => window.durableWriteTest.release());
   const committed = receipt(await writing);
   assert.equal(committed.generation, generation);
   assert.equal(committed.ownerId, baseline.ownerId);
   assert.ok(committed.operation > baseline.operation);
+  assert.ok(committed.version && committed.version !== version);
+  assert.notEqual(
+    committed.version,
+    await peer.evaluate(() => window.durableWriteTest.rootedVersion("exact")),
+  );
   assert.equal(
-    await peer.evaluate(() => window.durableWriteTest.read("/exact")),
+    await peer.evaluate(() => window.durableWriteTest.read("/root/exact")),
     "superseding value",
   );
 }

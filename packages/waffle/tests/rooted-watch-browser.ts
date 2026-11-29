@@ -64,7 +64,7 @@ async function seed(runtime: Runtime): Promise<void> {
 }
 
 async function rootedDelivery(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   const fs = runtime.filesystem;
   const guest = guestWorker(runtime);
   const events = deferredLog<FilesystemWatchEvent>();
@@ -179,7 +179,7 @@ async function rootedDelivery(): Promise<void> {
 }
 
 async function overflowRecovery(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   const fs = runtime.filesystem;
   const guest = guestWorker(runtime);
   const freeze = Promise.withResolvers<void>();
@@ -232,7 +232,7 @@ async function overflowRecovery(): Promise<void> {
 }
 
 async function terminalFailure(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fatal-fs.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fatal-fs.js" } });
   const terminal = Promise.withResolvers<Error>();
   const failures: Error[] = [];
   const retries: unknown[] = [];
@@ -264,7 +264,7 @@ async function terminalFailure(): Promise<void> {
 }
 
 async function runtimeDisposal(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   const errors: Error[] = [];
   const abort = new AbortController();
   const pending = runtime.filesystem.watch("/", {
@@ -297,7 +297,7 @@ async function runtimeDisposal(): Promise<void> {
 }
 
 async function reentrantBarriers(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   const fs = runtime.filesystem;
   const asyncCall = FilesystemClient.prototype.asyncCall;
   const errors: unknown[] = [];
@@ -354,7 +354,7 @@ async function reentrantBarriers(): Promise<void> {
 }
 
 async function closedTransport(): Promise<void> {
-  const fs = new SharedFilesystem({ mode: "memory", workerURL: "/fs-worker.js" });
+  const fs = new SharedFilesystem({ mode: "memory", worker: "/fs-worker.js" });
   try {
     const watcher = fs.watch("/");
     await watcher.ready;
@@ -373,7 +373,8 @@ const sharedReasons = deferredLog<WatchResyncReason>();
 
 async function openAttached(name: string, owner: boolean): Promise<void> {
   const runtime = createRuntime({
-    filesystem: { mode: "fast", whenBusy: "attach", name, workerURL: "/fs-worker.js" },
+    filesystem: { mode: "fast", whenBusy: "attach", name },
+    workers: { fs: "/fs-worker.js" },
   });
   attached = runtime;
   if (owner) await seed(runtime);

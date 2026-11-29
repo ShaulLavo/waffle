@@ -21,6 +21,7 @@ import {
   durableWriteOwnerLost,
   type DurableWriteOutcome,
 } from "./durable-write.js";
+import { isFilesystemVersion } from "./rooted.js";
 import type { FileHandle, FileStat } from "../core/index.js";
 import { MemoryBackend, type LocalMutationPlan, type MemoryBackendSharedRoot } from "./backend.js";
 import {
@@ -653,15 +654,15 @@ export class PersistentBackend extends MemoryBackend {
     if (operation === WRITE_FILE_DURABLE) {
       if (this.shared.publication) throw new FilesystemError(58);
       return this.shared.mutate(undefined, cancelled, () => {
-        super.execute("writeFile", args, data);
-        return this.captureDurableMutation();
+        const writeResult = super.execute("writeFile", args, data);
+        return this.captureDurableMutation(writeResult);
       });
     }
     return super.execute(operation, args, data);
   }
   /** Called under the same mutation lock that applied the write. A failed cut must never
    * send the already-applied mutation through admission again. */
-  captureDurableMutation(): Promise<DurableWriteOutcome> {
+  captureDurableMutation(writeResult: unknown): Promise<DurableWriteOutcome> {
     const operation = ++this.durableOperation;
     let cut: Promise<number>;
     try {
@@ -674,7 +675,12 @@ export class PersistentBackend extends MemoryBackend {
     this.tail = Promise.allSettled([this.tail, cut]).then(() => {});
     return this.ownWork(
       cut.then<DurableWriteOutcome, DurableWriteOutcome>(
-        (generation) => ({ ownerId: this.nonce, operation, generation }),
+        (generation) => ({
+          ownerId: this.nonce,
+          operation,
+          generation,
+          ...(isFilesystemVersion(writeResult) ? { version: writeResult } : {}),
+        }),
         (error) => this.durableWriteFailure(error),
       ),
     );
