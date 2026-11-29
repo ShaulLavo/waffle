@@ -2073,7 +2073,8 @@ function indexedDBCases(
       onWaiting: () => waiting.resolve(),
     });
     await waiting.promise;
-    await idle.evict();
+    const evicted = await idle.evict();
+    if (typeof evicted === "object") await evicted.settled;
     let queuedError: unknown;
     try {
       const storage = await queuedOpen;
@@ -2087,7 +2088,7 @@ function indexedDBCases(
     );
     const afterIdleDelete = await existingDatabase(name);
     afterIdleDelete?.close();
-    assert(afterIdleDelete === undefined, "idle.delete() race must not recreate database");
+    assert(afterIdleDelete === undefined, "idle.evict() race must not recreate database");
 
     for (let round = 0; round < 10; round++) {
       const target = `${name}-race-${round}`;
@@ -2100,7 +2101,11 @@ function indexedDBCases(
         IndexedDBStorage.open(target, { createIfMissing: false }),
       ]);
       assert(deleteOutcome.status === "fulfilled", `round ${round}: deleteWorkspace must fulfill`);
-      if (deleteOutcome.value === "deleted") {
+      const deletion =
+        typeof deleteOutcome.value === "object"
+          ? await deleteOutcome.value.settled
+          : deleteOutcome.value;
+      if (deletion === "deleted") {
         assert(
           openOutcome.status === "rejected" &&
             openOutcome.reason instanceof IndexedDBStorageMissingError,
@@ -2111,7 +2116,7 @@ function indexedDBCases(
         assert(probe === undefined, `round ${round}: deleted database must never be recreated`);
         continue;
       }
-      assert(deleteOutcome.value === "busy", `round ${round}: unexpected delete outcome`);
+      assert(deletion === "busy", `round ${round}: unexpected delete outcome ${deletion}`);
       assert(openOutcome.status === "fulfilled", `round ${round}: winning open must fulfill`);
       try {
         assert(
@@ -2121,10 +2126,9 @@ function indexedDBCases(
       } finally {
         await openOutcome.value.close();
       }
-      assert(
-        (await deleteWorkspace({ mode: "fast", name: target })) === "deleted",
-        `round ${round}: cleanup delete`,
-      );
+      const cleanup = await deleteWorkspace({ mode: "fast", name: target });
+      const cleaned = typeof cleanup === "object" ? await cleanup.settled : cleanup;
+      assert(cleaned === "deleted", `round ${round}: cleanup delete returned ${cleaned}`);
     }
   });
 
