@@ -1,0 +1,625 @@
+import { controlLoad } from "./control.js";
+import { directoryHasProcessSibling } from "./directory.js";
+import { atomicsAdd, atomicsNotify, objectFreeze } from "./intrinsics.ts";
+import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
+import type { CommandPrograms } from "./registry.js";
+import { requestSignal } from "./signals.js";
+import { describeStartError } from "./start-diagnostic.ts";
+import type { ProcessJob, ProcessRecord, ProcessTable } from "./table.js";
+import {
+  ProcessErrno,
+  ProcessError,
+  Signal,
+  type ChildExitEvent,
+  type ProcessExit,
+} from "./types.js";
+
+export interface ProcessRetirementOptions {
+  /** Defined for a page-owned command root: the programs its tree may run. Such a root also
+   * joins its descendants' cleanup, so a descriptor disposal failure fails its fence. */
+  commandPrograms?(rootPid: number | undefined): CommandPrograms | undefined;
+  /** Emit while inherited output is owned; an asynchronous sink must stop when active is false.
+   * Disposal cancels this ownership even if a custom sink never settles its promise. */
+  startFailed?(pid: number, error: unknown, active: () => boolean): void | Promise<void>;
+  /** Message-bearing hosts defer exits and startup failures until ordered output/error messages drain.
+   * Signals, host-selected executor failures and explicit disposal never wait for this acknowledgement.
+   */
+  canConfirmExit?(pid: number): boolean;
+  /** Fence admitted filesystem and adapter work after revocation. Every exit confirmation
+   * waits for this hook, but never for physical worker termination.
+   */
+  quiesce?(pid: number): void | Promise<void>;
+  /** Join physical adapter ownership not represented by a successfully returned launch handle. */
+  retire?(pid: number): void | Promise<void>;
+}
+
+interface RetirementHost {
+  disposed(): boolean;
+  recordKill(record: ProcessRecord): void;
+  releaseImage(record: ProcessRecord, onError: (error: unknown) => void): void;
+  jobIsEmpty(job: ProcessJob): boolean;
+  killJob(job: number): void;
+  reapJob(owner: number, job: number): void;
+  safely(operation: () => void): void;
+  report(error: unknown): void;
+}
+
+function addWakeListener(
+  registry: Map<number, Set<() => void>>,
+  id: number,
+  wake: Int32Array,
+): () => void {
+  let listeners = registry.get(id);
+  if (!listeners) registry.set(id, (listeners = new Set()));
+  const listener = () => {
+    atomicsAdd(wake, 0, 1);
+    atomicsNotify(wake, 0);
+  };
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) registry.delete(id);
+  };
+}
+
+/** Owns exit confirmation and consumer retirement through the last physical stop. */
+export class ProcessRetirement {
+  private readonly listeners = new Set<(event: ChildExitEvent) => void>();
+  private readonly quiescentListeners = new Set<(event: ChildExitEvent) => void>();
+  private readonly jobListeners = new Map<number, Set<() => void>>();
+  private readonly cleanupListeners = new Map<number, Set<() => void>>();
+  /** Retain revoked records and late handles if their safety fence rejects, even after disposal. */
+  private readonly finishing = new Map<number, ProcessRecord>();
+  private readonly startFailures = new WeakSet<ProcessRecord>();
+  private readonly startupDrains = new Map<ProcessRecord, () => void>();
+  private readonly consumers = new Map<number, Set<ProcessRecord>>();
+  private readonly retireListeners = new Set<(job: number) => void>();
+  private readonly ownedClosures = new WeakMap<ProcessJob, Promise<void>>();
+  /** Caller-fatal jobs a legacy wait collected while their owner was undecided and a member's
+   * physical stop was still pending. Their captured debt stays in the owner's fatal barrier. */
+  private readonly collectedOwned = new Map<number, ProcessJob>();
+  private readonly ownedCleanup = new Set<
+    (pid: number, result: ProcessExit) => void | Promise<void>
+  >();
+  private readonly startListeners = new Map<number, Set<() => void>>();
+
+  constructor(
+    private readonly table: ProcessTable,
+    private readonly options: ProcessRetirementOptions,
+    private readonly host: RetirementHost,
+  ) {}
+
+  registerOwnedJobCleanup(
+    cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,
+  ): () => void {
+    this.ownedCleanup.add(cleanup);
+    return () => {
+      this.ownedCleanup.delete(cleanup);
+    };
+  }
+  onJobRetirement(listener: (job: number) => void): () => void {
+    this.retireListeners.add(listener);
+    return () => {
+      this.retireListeners.delete(listener);
+    };
+  }
+  retireFencedProcesses(): Promise<void> {
+    const handles: Promise<void>[] = [];
+    for (const records of this.consumers.values()) this.addFencedHandles(records, handles);
+    return Promise.all(handles).then(() => {});
+  }
+  private addFencedHandles(records: ReadonlySet<ProcessRecord>, handles: Promise<void>[]): void {
+    for (const record of records) if (record.revoked) handles.push(this.stopHandle(record).handle);
+  }
+  jobRetired(jobId: number): boolean {
+    const consumers = this.consumers.get(jobId);
+    if (!consumers) return true;
+    let complete = true;
+    for (const record of consumers) {
+      if (record.image.request === null)
+        throw new ProcessError(
+          ProcessErrno.NOTSUP,
+          "external root has no supervised physical-stop handle",
+        );
+      if (record.retirement?.kind === "failed")
+        throw new ProcessError(29, "process physical retirement failed");
+      if (!record.retirement) complete = false;
+    }
+    return complete;
+  }
+  /** A guest wait can consume its job while its physical stops remain in this owner. */
+  rootConsumersRetired(rootPid: number): boolean {
+    let complete = true;
+    for (const records of this.consumers.values()) {
+      for (const record of records) {
+        if (record.rootPid !== rootPid || record.pid === rootPid) continue;
+        if (record.retirement?.kind === "failed") throw record.retirement.error;
+        if (!record.retirement) complete = false;
+      }
+    }
+    return complete;
+  }
+
+  /** Existing consumer records survive logical collection until full physical retirement. */
+  hasProcessSibling(pid: number): boolean {
+    const source = this.table.require(pid);
+    if (
+      source.observation.kind === "directory" &&
+      directoryHasProcessSibling(source.observation, source.processIdentity.pid)
+    )
+      return true;
+    for (const records of this.consumers.values()) {
+      for (const record of records) {
+        if (
+          record.pid !== pid &&
+          record.processIdentity.pid === source.processIdentity.pid &&
+          record.retirement?.kind !== "complete"
+        )
+          return true;
+      }
+    }
+    return false;
+  }
+  trackConsumer(record: ProcessRecord): void {
+    let consumers = this.consumers.get(record.job);
+    if (!consumers) this.consumers.set(record.job, (consumers = new Set()));
+    consumers.add(record);
+  }
+  onChildExit(listener: (event: ChildExitEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
+    this.quiescentListeners.add(listener);
+    return () => {
+      this.quiescentListeners.delete(listener);
+    };
+  }
+  registerJobWake(jobId: number, wake: Int32Array): () => void {
+    return addWakeListener(this.jobListeners, jobId, wake);
+  }
+  registerCleanupWake(jobId: number, wake: Int32Array): () => void {
+    return addWakeListener(this.cleanupListeners, jobId, wake);
+  }
+  registerStartWake(pid: number, wake: Int32Array): () => void {
+    return addWakeListener(this.startListeners, pid, wake);
+  }
+  cancelStartupDrains(): void {
+    for (const cancel of Array.from(this.startupDrains.values())) cancel();
+  }
+  clearLogicalListeners(): void {
+    this.listeners.clear();
+    this.quiescentListeners.clear();
+    this.jobListeners.clear();
+    this.startListeners.clear();
+  }
+  notifyStart(pid: number): void {
+    const listeners = this.startListeners.get(pid);
+    if (listeners) for (const listener of Array.from(listeners)) this.host.safely(listener);
+  }
+  collectJob(jobId: number, job: ProcessJob | undefined): void {
+    this.jobListeners.delete(jobId);
+    if (this.retirementSettled(jobId)) this.consumers.delete(jobId);
+    else if (job?.lifetimeState === "attached") this.collectedOwned.set(jobId, job);
+  }
+  private publishKill(record: ProcessRecord): void {
+    record.signal = Signal.SIGKILL;
+    requestSignal(record, Signal.SIGKILL);
+  }
+  finish(
+    pid: number,
+    result: Omit<ProcessExit, "status">,
+    startError?: unknown,
+    failedExecutor = false,
+  ): void {
+    const record = this.table.get(pid);
+    if (!record || record.result || this.finishing.has(pid)) return;
+    this.finishing.set(pid, record);
+    // A synchronous guest-side kill publishes its word before the asynchronous broker message.
+    if (controlLoad(record.requestedSignal, 0) === Signal.SIGKILL) this.host.recordKill(record);
+    if (record.signal === Signal.SIGKILL) result = { kind: "signaled", code: Signal.SIGKILL };
+    // Parent kill, worker completion and page failure all choose the same immutable outcome.
+    // A signal published after our last read still competes at this atomic decision, rather
+    // than overriding one observer's already-final result after the fact.
+    let winner: ProcessExit,
+      claimed = false;
+    const ownClaim = () => {
+      claimed = true;
+    };
+    try {
+      winner = claimOutcome(
+        record.outcome,
+        result,
+        ownClaim,
+        result.kind === "start-failed" ? describeStartError(startError) : undefined,
+      );
+    } catch (error) {
+      // Entry and a host-side setup error can race. Entry's CAS changes this into an
+      // execution failure, never START_FAILED after observers saw successful entry.
+      if (
+        result.kind !== "start-failed" ||
+        !(error instanceof ProcessError) ||
+        error.errno !== ProcessErrno.INVAL ||
+        startStatus(record.outcome) !== 0
+      ) {
+        this.finishing.delete(pid);
+        throw error;
+      }
+      winner = claimOutcome(record.outcome, { kind: "exited", code: 126 }, ownClaim);
+      failedExecutor = claimed;
+    }
+    this.notifyStart(pid);
+    // Only a host-owned terminal claim can abandon an executor that cannot acknowledge.
+    // If a worker exit wins instead, its queued output must still drain first.
+    if (winner.kind !== "signaled" && !(failedExecutor && claimed) && !this.host.disposed()) {
+      let canConfirm: boolean;
+      try {
+        canConfirm = this.options.canConfirmExit?.(pid) !== false;
+      } catch (error) {
+        this.finishing.delete(pid);
+        throw error;
+      }
+      if (!canConfirm) {
+        this.finishing.delete(pid);
+        return;
+      }
+    }
+    if (winner.kind === "start-failed" && !this.startFailures.has(record)) {
+      // Any producer can win the terminal CAS. Ordered acknowledgement supplies the error;
+      // this supervisor alone owns its diagnostic, before revocation or descriptor release.
+      this.startFailures.add(record);
+      let active = true;
+      const complete = () => {
+        if (!active) return;
+        active = false;
+        this.startupDrains.delete(record);
+        this.complete(record, winner);
+      };
+      const cancel = () => {
+        if (!active) return;
+        this.host.report(
+          new ProcessError(
+            ProcessErrno.CANCELED,
+            "startup diagnostic delivery cancelled by supervisor disposal",
+          ),
+        );
+        complete();
+      };
+      this.startupDrains.set(record, cancel);
+      if (this.host.disposed()) {
+        cancel();
+        return;
+      }
+      let pending: void | Promise<void> = undefined;
+      try {
+        pending = this.options.startFailed?.(
+          pid,
+          startError ?? winner.error,
+          () => active && !this.host.disposed(),
+        );
+      } catch (error) {
+        if (active) this.host.report(error);
+      }
+      if (pending) {
+        void pending.then(complete, (error) => {
+          if (!active) return;
+          this.host.report(error);
+          complete();
+        });
+      } else complete();
+      return;
+    }
+    this.complete(record, winner);
+  }
+  private complete(record: ProcessRecord, winner: ProcessExit): void {
+    const pid = record.pid;
+    if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);
+    record.revoked = true;
+    if (record.replacement) {
+      record.replacementCleanup = record.replacement.cancel();
+      void record.replacementCleanup.catch((error) => this.host.report(error));
+    }
+    let owned: Promise<void> | undefined;
+    let fenceFailed = false;
+    try {
+      owned = this.closeOwnedJobs(record, winner);
+    } catch (error) {
+      fenceFailed = true;
+      this.failRetirementFence(record, error);
+    }
+    const hooks = Array.from(record.revocations);
+    record.revocations.clear();
+    for (const hook of hooks) this.host.safely(hook);
+    this.host.releaseImage(record, (error) => {
+      if (!this.options.commandPrograms?.(record.rootPid)) {
+        this.host.report(error);
+        return;
+      }
+      fenceFailed = true;
+      this.failRetirementFence(record, error);
+    });
+    // Invoke the fence while broker child/identity records are still present. Every observer
+    // must wait for admitted filesystem and adapter work (for example a terminal section),
+    // independently of the physical worker's potentially delayed termination.
+    let quiescence: void | Promise<void> = undefined;
+    try {
+      quiescence = this.options.quiesce?.(pid);
+      if (owned)
+        quiescence = Promise.all([quiescence, owned]).then(() =>
+          this.closeOwnedJobs(record, winner),
+        );
+    } catch (error) {
+      fenceFailed = true;
+      this.failRetirementFence(record, error);
+    }
+    const publish = () => {
+      const event = objectFreeze({
+        pid,
+        parentPid: record.parentPid,
+        job: record.job,
+        result: winner,
+      });
+      // Publish shared collectibility before host waits or public exit observers can
+      // consume the result and synchronously reserve replacement capacity.
+      for (const listener of Array.from(this.quiescentListeners))
+        this.host.safely(() => listener(event));
+      record.result = winner;
+      record.state = "exited";
+      this.table.recordOutcome(record);
+      this.finishing.delete(pid);
+      this.table.markJobSafe(record);
+      this.notifyCleanup(record.job);
+      for (const resolve of record.waiters) resolve(winner);
+      record.waiters.clear();
+      for (const listener of Array.from(this.listeners)) this.host.safely(() => listener(event));
+      const job = this.table.job(record.job);
+      if (job && this.host.jobIsEmpty(job)) {
+        const listeners = this.jobListeners.get(record.job);
+        if (listeners) for (const listener of Array.from(listeners)) this.host.safely(listener);
+      }
+      this.stopHandle(record);
+      // A dead parent cannot collect children. Retain only running descendants and compress
+      // their control ancestry; late orphan completion collects after its own safety fence.
+      for (const child of Array.from(this.table.values())) {
+        if (child.parentPid === pid && child.result) this.table.remove(child.pid);
+        else if (child.controlParent === pid) child.controlParent = record.controlParent ?? 0;
+      }
+      for (const group of Array.from(this.table.values(), (member) => this.table.job(member.job))) {
+        if (group?.controlParent === pid) group.controlParent = record.controlParent ?? 0;
+      }
+      if (
+        record.parentPid !== 0 &&
+        (!this.table.get(record.parentPid) || this.table.get(record.parentPid)?.result)
+      )
+        this.table.remove(pid);
+    };
+    const safe = () => {
+      try {
+        const late = this.closeOwnedJobs(record, winner);
+        if (late) void late.then(publish, (error) => this.failRetirementFence(record, error));
+        else publish();
+      } catch (error) {
+        this.failRetirementFence(record, error);
+      }
+    };
+    if (!fenceFailed) {
+      if (quiescence)
+        void quiescence.then(safe, (error) => this.failRetirementFence(record, error));
+      else safe();
+    }
+  }
+  private failRetirementFence(record: ProcessRecord, error: unknown): void {
+    record.retirement = { kind: "failed", error };
+    // Page shutdown can complete the physical stop before a late fence rejects. Keep the
+    // failure visible to job waits exactly as if the completed record had never been dropped.
+    if (this.table.job(record.job) || this.consumers.has(record.job)) this.trackConsumer(record);
+    this.host.report(error);
+    this.notifyRetirement(record.job);
+  }
+  stopHandle(record: ProcessRecord): NonNullable<ProcessRecord["stopping"]> {
+    if (record.stopping) return record.stopping;
+    let complete!: () => void, failed!: (error: unknown) => void;
+    const retired = new Promise<void>((resolve, reject) => {
+      complete = resolve;
+      failed = reject;
+    });
+    let handleDone!: () => void, handleFailed!: (error: unknown) => void;
+    const handleStop = new Promise<void>((resolve, reject) => {
+      handleDone = resolve;
+      handleFailed = reject;
+    });
+    void handleStop.catch(() => {});
+    record.stopping = { handle: handleStop, complete: retired };
+    const stop = () =>
+      this.invokePhysicalStop(record, { handleDone, handleFailed, complete, failed });
+    if (record.image.acquiring) void record.image.acquiring.then(stop, failed);
+    else stop();
+    void retired.then(
+      () => {
+        record.stopping!.consumer = undefined;
+        record.retirement =
+          record.image.request === null ? { kind: "external" } : { kind: "complete" };
+        this.releaseRetiredConsumer(record);
+        this.notifyRetirement(record.job);
+      },
+      (error) => {
+        record.retirement = { kind: "failed", error };
+        this.host.report(error);
+        this.notifyRetirement(record.job);
+      },
+    );
+    return record.stopping;
+  }
+  private invokePhysicalStop(
+    record: ProcessRecord,
+    completion: {
+      handleDone(): void;
+      handleFailed(error: unknown): void;
+      complete(): void;
+      failed(error: unknown): void;
+    },
+  ): void {
+    const consumer = record.image.handle;
+    const completeNative = () => {
+      if (!consumer && record.image.nativeAcquisition.kind === "failed" && !this.options.retire)
+        throw record.image.nativeAcquisition.error;
+      if (
+        consumer ||
+        (record.image.nativeAcquisition.kind === "not-invoked" &&
+          record.observation.kind === "directory")
+      )
+        record.nativeReturn?.();
+      completion.complete();
+    };
+    const afterHandle = () => {
+      completion.handleDone();
+      if (record.replacementCleanup)
+        return record.replacementCleanup.then(() => {
+          const retiring = this.options.retire?.(record.pid);
+          return retiring ? retiring.then(completeNative) : completeNative();
+        });
+      const retiring = this.options.retire?.(record.pid);
+      if (retiring) return retiring.then(completeNative);
+      completeNative();
+    };
+    const handleFailed = (error: unknown): never => {
+      completion.handleFailed(error);
+      throw error;
+    };
+    try {
+      record.stopping!.consumer = consumer;
+      record.image.handle = undefined;
+      const pending = record.image.stopping ?? consumer?.terminate();
+      if (pending) {
+        void pending.then(afterHandle, handleFailed).catch(completion.failed);
+      } else {
+        const retiring = afterHandle();
+        if (retiring) void retiring.catch(completion.failed);
+      }
+    } catch (error) {
+      completion.handleFailed(error);
+      completion.failed(error);
+    }
+  }
+  /** Every reader of a job's consumer set skips completely retired records: job waits and
+   * retirement checks count only unsettled or failed stops, sibling checks only incomplete
+   * ones, and page shutdown only stops still pending. Dropping the record here lets a
+   * long-lived job's finished members (and their transferred pipe buffers) be collected at
+   * reap instead of when the whole job ends. External roots and failed stops stay tracked. */
+  private releaseRetiredConsumer(record: ProcessRecord): void {
+    if (record.retirement?.kind !== "complete") return;
+    const consumers = this.consumers.get(record.job);
+    if (!consumers?.delete(record) || consumers.size !== 0) return;
+    this.consumers.delete(record.job);
+  }
+  private notifyRetirement(job: number): void {
+    for (const listener of this.retireListeners) this.host.safely(() => listener(job));
+    this.notifyCleanup(job);
+    if (this.table.job(job) || !this.retirementSettled(job)) return;
+    this.consumers.delete(job);
+    this.collectedOwned.delete(job);
+  }
+  private notifyCleanup(job: number): void {
+    const listeners = this.cleanupListeners.get(job);
+    if (listeners) for (const listener of Array.from(listeners)) this.host.safely(listener);
+  }
+  private retirementSettled(job: number): boolean {
+    for (const record of this.consumers.get(job) ?? [])
+      if (!record.retirement || record.retirement.kind === "failed") return false;
+    return true;
+  }
+  private closeOwnedJobs(owner: ProcessRecord, result: ProcessExit): Promise<void> | undefined {
+    this.settleOwnedJobs();
+    const pending: Promise<void>[] = [];
+    for (const job of this.table.jobValues()) {
+      if (
+        job.ownerPid !== owner.pid ||
+        job.shared ||
+        job.lifetimeState === "independent" ||
+        job.lifetimeState === "disarmed"
+      )
+        continue;
+      job.lifetimeState = result.kind === "signaled" ? "closing" : "disarmed";
+      if (job.lifetimeState === "closing") pending.push(this.ownedClosure(owner.pid, job));
+    }
+    for (const job of this.collectedOwned.values()) {
+      if (job.ownerPid !== owner.pid) continue;
+      if (result.kind !== "signaled") {
+        this.collectedOwned.delete(job.id);
+        continue;
+      }
+      job.lifetimeState = "closing";
+      pending.push(this.ownedClosure(owner.pid, job));
+    }
+    for (const cleanup of this.ownedCleanup) {
+      const work = cleanup(owner.pid, result);
+      if (work) pending.push(work);
+    }
+    this.settleOwnedJobs();
+    return pending.length ? Promise.all(pending).then(() => {}) : undefined;
+  }
+  private settleOwnedJobs(): void {
+    let changed: boolean;
+    do {
+      changed = false;
+      for (const job of this.table.jobValues()) changed = this.settleOwnedJob(job) || changed;
+    } while (changed);
+  }
+  private settleOwnedJob(job: ProcessJob): boolean {
+    if (job.shared || job.lifetimeState !== "attached") return false;
+    const owner = this.table.get(job.ownerPid) ?? this.finishing.get(job.ownerPid);
+    if (!owner) throw new ProcessError(ProcessErrno.SRCH, "owned job lost its owner");
+    const result = readOutcome(owner.outcome);
+    if (!result) return false;
+    job.lifetimeState = result.kind === "signaled" ? "closing" : "disarmed";
+    if (job.lifetimeState !== "closing") return true;
+    for (const pid of job.members) this.host.recordKill(this.table.require(pid));
+    return true;
+  }
+  /** Completion rescans for late-adopted jobs; each captured job keeps one closure barrier. */
+  private ownedClosure(owner: number, job: ProcessJob): Promise<void> {
+    let closure = this.ownedClosures.get(job);
+    if (!closure) this.ownedClosures.set(job, (closure = this.closeOwnedJob(owner, job)));
+    return closure;
+  }
+  private async closeOwnedJob(owner: number, job: ProcessJob): Promise<void> {
+    // Seal the complete owner batch before member callbacks run; avoid recursive
+    // JS stacks when each dying member owns another independent job.
+    await Promise.resolve();
+    if (this.table.job(job.id) === job) this.host.killJob(job.id);
+    let complete!: () => void, failed!: (error: unknown) => void;
+    const done = new Promise<void>((resolve, reject) => {
+      complete = resolve;
+      failed = reject;
+    });
+    const ready = () => {
+      let retired: boolean;
+      try {
+        retired = job.pendingMembers === 0 && this.jobRetired(job.id);
+      } catch (error) {
+        failed(error);
+        return;
+      }
+      if (retired) complete();
+    };
+    let listeners = this.jobListeners.get(job.id);
+    if (!listeners) this.jobListeners.set(job.id, (listeners = new Set()));
+    listeners.add(ready);
+    const retired = (id: number) => {
+      if (id === job.id) ready();
+    };
+    this.retireListeners.add(retired);
+    ready();
+    try {
+      await done;
+    } finally {
+      listeners.delete(ready);
+      this.retireListeners.delete(retired);
+    }
+    // The captured job cannot be reopened or reused. An authorized consuming wait may
+    // already have retired it while its separately captured physical stop was pending.
+    if (this.table.job(job.id) === job) this.host.reapJob(owner, job.id);
+  }
+}
