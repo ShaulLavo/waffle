@@ -52,7 +52,7 @@ export class FilesystemWatch {
   async read(): Promise<WatchBatch> {
     if (this.closed) return { kind: "closed", events: [] };
     if (isRevoked(this.client.connection)) {
-      await this.close();
+      this.stopReads();
       throw new FilesystemError(11);
     }
     try {
@@ -60,7 +60,7 @@ export class FilesystemWatch {
       return this.closed ? { kind: "closed", events: [] } : batch;
     } catch (error) {
       if (isRevoked(this.client.connection) && !this.closed) {
-        await this.close();
+        this.stopReads();
         throw error;
       }
       if (this.closed) return { kind: "closed", events: [] };
@@ -103,6 +103,6 @@ export class FilesystemWatch {
   }
   private async closeSubscription(): Promise<void> {
     this.stopReads();
-    if (!isRevoked(this.client.connection)) await this.client.asyncCall("watchClose", [this.id]);
+    await this.client.asyncCall("watchClose", [this.id]);
   }
 }

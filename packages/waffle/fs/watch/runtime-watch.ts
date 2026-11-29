@@ -132,10 +132,9 @@ export class RuntimeFilesystemWatches {
     this.terminal ??= error;
     const watches = Array.from(this.watchers);
     for (const watch of watches) watch.stop(this.terminal);
-    const outcomes = await Promise.allSettled(watches.map((watch) => watch.settled));
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") throw outcome.reason;
-    }
+    // The runtime joins the loops here and retires the service afterward. The watch
+    // handle keeps its own close result, including a missing acknowledgement.
+    await Promise.allSettled(watches.map((watch) => watch.settled));
   }
 }
 
@@ -331,16 +330,19 @@ class RootedWatch {
         await subscription.close();
         return;
       } catch (error) {
-        if (this.ownerStopped) return;
-        if (!transientClose(error)) throw error;
+        if (this.ownerStopped || !transientClose(error)) throw error;
         this.notify(() => this.options.onError?.(error));
+        if (this.ownerStopped) throw error;
+        await this.pauseCloseRetry();
+        if (this.ownerStopped) throw error;
       }
-      const waiting = (this.closeWait = new AbortController());
-      if (this.ownerStopped) return;
-      await pause(this.nextDelay(), waiting.signal);
-      this.closeWait = undefined;
-      if (this.ownerStopped) return;
     }
+  }
+
+  private async pauseCloseRetry(): Promise<void> {
+    const waiting = (this.closeWait = new AbortController());
+    await pause(this.nextDelay(), waiting.signal);
+    this.closeWait = undefined;
   }
 
   private async listen(

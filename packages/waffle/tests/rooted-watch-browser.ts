@@ -7,6 +7,7 @@ import {
 } from "../index.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { FilesystemClient } from "../fs/client.js";
+import type { FilesystemConnection } from "../fs/protocol.js";
 import {
   closeRequestMemory,
   FilesystemTransportError,
@@ -255,7 +256,8 @@ async function terminalFailure(): Promise<void> {
     channel.postMessage("fail");
     const error = await terminal.promise;
     check(error.message.includes("rooted watch worker failure"), "unexpected terminal error");
-    await handle.dispose();
+    const disposal = await handle.dispose().catch((reason: unknown) => reason);
+    check(disposal === error, "failed filesystem returned a watch closure acknowledgement");
     const rejected = await handle.rebind().catch((reason: unknown) => reason);
     check(rejected === error, "rebind did not preserve the terminal outcome");
     check(failures.length === 1 && retries.length === 0, "fatal worker failure was retried");
@@ -374,6 +376,33 @@ async function closedTransport(): Promise<void> {
   }
 }
 
+async function concurrentShutdown(): Promise<void> {
+  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const asyncCall = FilesystemClient.prototype.asyncCall;
+  let connection: FilesystemConnection | undefined;
+  FilesystemClient.prototype.asyncCall = function (operation, ...args) {
+    if (operation === "watchOpen") connection = this.connection;
+    return asyncCall.call(this, operation, ...args);
+  };
+  try {
+    const watcher = runtime.filesystem.watch("/");
+    await watcher.ready;
+    check(connection, "watch did not open a service request transport");
+    closeRequestMemory(connection.requests);
+    const watchDisposal = watcher.dispose().catch((error: unknown) => error);
+    const runtimeDisposal = runtime.dispose();
+    void runtimeDisposal.catch(() => {});
+    check(
+      (await watchDisposal) instanceof FilesystemTransportError,
+      "runtime disposal masked an unacknowledged watch close",
+    );
+    await runtimeDisposal;
+  } finally {
+    FilesystemClient.prototype.asyncCall = asyncCall;
+    await runtime.dispose();
+  }
+}
+
 let attached: Runtime | undefined;
 let attachment: FilesystemWatchHandle | undefined;
 const sharedEvents = deferredLog<FilesystemWatchEvent>();
@@ -433,6 +462,7 @@ export const rootedWatchCases = {
   runtimeDisposal,
   reentrantBarriers,
   closedTransport,
+  concurrentShutdown,
   openAttached,
   writeAttached,
   rebindAttached,
