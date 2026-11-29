@@ -53,10 +53,17 @@ export interface DiffutilsBuildOptions {
   readonly prepare?: () => Promise<void>;
 }
 
-async function downloadSource(): Promise<Uint8Array> {
+async function fetchUpstreamBytes(): Promise<Uint8Array> {
   const response = await fetch(sourceLock.upstream.archive);
   assert.ok(response.ok, `GNU diffutils source download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function downloadSource(): Promise<Uint8Array> {
+  const localArchive = process.env.WAFFLE_UPSTREAM_ARCHIVE;
+  const bytes = localArchive
+    ? new Uint8Array(readFileSync(localArchive))
+    : await fetchUpstreamBytes();
   const actual = createHash("sha256").update(bytes).digest("hex");
   assert.equal(actual, sourceLock.upstream.archiveSha256, "GNU diffutils archive checksum");
   return bytes;

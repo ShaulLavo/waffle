@@ -103,8 +103,6 @@ function sealed(): OwnedLocaleSource {
 
 /** Exports, patches and seals the utilities dependency tree; locale selection binds its receipt hash. */
 export function prepareUtilitiesSource(): OwnedLocaleSource {
-  const source = upstreamSource();
-  assert.equal(git(source, ["rev-parse", "HEAD"]).trim(), utilitiesRevision);
   const expectedInputs = inputs();
   if (existsSync(utilitiesSource)) {
     const receipt: unknown = JSON.parse(
@@ -121,6 +119,8 @@ export function prepareUtilitiesSource(): OwnedLocaleSource {
     );
     return sealed();
   }
+  const source = upstreamSource();
+  assert.equal(git(source, ["rev-parse", "HEAD"]).trim(), utilitiesRevision);
   mkdirSync(dirname(utilitiesSource), { recursive: true });
   const temporary = mkdtempSync(resolve(dirname(utilitiesSource), ".utilities-"));
   try {

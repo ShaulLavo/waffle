@@ -82,17 +82,50 @@ test("the program publish job retries from the qualified artifact without buildi
   );
 });
 
-test("program qualification fetches the full locked Cargo graph before offline notices", () => {
+test("program qualification fetches the full locked Cargo graph and prepares JS inputs before gate tests", () => {
   const build = steps(record(programReleaseJobs().release).steps);
   const fetch = build.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for offline notices",
   );
+  const preflight = build.findIndex(
+    (step) => step.name === "Preflight JS program preparation before release-gate tests",
+  );
+  const gateTests = build.findIndex((step) => step.name === "Verify release gate tests");
   const prepare = build.findIndex(
     (step) => step.name === "Prepare every family in the closure with its own route",
   );
   expect(fetch).toBeGreaterThanOrEqual(0);
-  expect(prepare).toBeGreaterThan(fetch);
-  expect(build[fetch]?.run).toBe("cargo fetch --locked");
+  expect(preflight).toBeGreaterThan(fetch);
+  expect(gateTests).toBeGreaterThan(preflight);
+  expect(prepare).toBeGreaterThan(gateTests);
+  const fetchScript = String(build[fetch]?.run);
+  const preTestPrepareChecksums = fetchScript.indexOf(
+    "node packages/coreutils/scripts/prepare-checksum-source.ts",
+  );
+  const preTestFetchChecksums = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
+  );
+  const preTestPrepareUtilities = fetchScript.indexOf(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  const preTestFetchUtilities = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
+  const preTestPrepareRipgrep = fetchScript.indexOf(
+    "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
+  );
+  const preTestFetchRipgrep = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
+  expect(fetchScript).toContain("cargo fetch --locked");
+  expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml");
+  expect(preTestPrepareChecksums).toBeGreaterThanOrEqual(0);
+  expect(preTestFetchChecksums).toBeGreaterThan(preTestPrepareChecksums);
+  expect(preTestPrepareUtilities).toBeGreaterThan(preTestFetchChecksums);
+  expect(preTestFetchUtilities).toBeGreaterThan(preTestPrepareUtilities);
+  expect(preTestPrepareRipgrep).toBeGreaterThanOrEqual(0);
+  expect(preTestFetchRipgrep).toBeGreaterThan(preTestPrepareRipgrep);
+  expect(String(build[preflight]?.run)).toContain("bun run programs:prepare");
   const script = String(build[prepare]?.run);
   const prepareChecksums = script.indexOf(
     "node packages/coreutils/scripts/prepare-checksum-source.ts",
@@ -106,11 +139,83 @@ test("program qualification fetches the full locked Cargo graph before offline n
   const fetchUtilities = script.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
   );
+  const prepareRipgrep = script.indexOf("node packages/ripgrep/scripts/build-rg.ts --prepare-only");
+  const fetchRipgrep = script.indexOf(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
   expect(prepareUtilities).toBeGreaterThan(fetchChecksums);
   expect(fetchUtilities).toBeGreaterThan(prepareUtilities);
+  expect(prepareRipgrep).toBeGreaterThanOrEqual(0);
+  expect(fetchRipgrep).toBeGreaterThan(prepareRipgrep);
   expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchUtilities);
+  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchRipgrep);
+
+  const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
+  const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
+  const ciFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for selected program checks",
+  );
+  const ciReleaseGateFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for release-gate program checks",
+  );
+  const ciUtilitiesFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for coreutils utilities",
+  );
+  const ciChecksumCacheIndex = coreSteps.findIndex((step) => step.id === "checksum-cache");
+  const ciChecksumDiscardIndex = coreSteps.findIndex(
+    (step) => step.name === "Discard a generated source restored from a different checksum recipe",
+  );
+  const ciChecksumFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
+  );
+  const ciSharedChecksIndex = coreSteps.findIndex(
+    (step) => step.name === "Run shared program checks",
+  );
+  expect(ciFetchIndex).toBeGreaterThanOrEqual(0);
+  expect(ciReleaseGateFetchIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciUtilitiesFetchIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciChecksumCacheIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciChecksumDiscardIndex).toBeGreaterThan(ciChecksumCacheIndex);
+  expect(ciChecksumFetchIndex).toBeGreaterThan(ciChecksumDiscardIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciReleaseGateFetchIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciUtilitiesFetchIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciChecksumFetchIndex);
+  expect(coreSteps[ciFetchIndex]?.if).toBe(
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'",
+  );
+  expect(String(coreSteps[ciFetchIndex]?.run)).toContain("cargo fetch --locked");
+  expect(coreSteps[ciReleaseGateFetchIndex]?.if).toBe("steps.select.outputs.programs == 'true'");
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
+  );
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+    "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
+  );
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
+  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
+  expect(coreSteps[ciChecksumFetchIndex]?.if).toBe(
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  );
+  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+    "node packages/coreutils/scripts/prepare-checksum-source.ts",
+  );
+  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
+  );
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
+    ),
+  ).toHaveLength(1);
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {
@@ -128,29 +233,63 @@ test("program qualification requires and uploads the named Wasm evidence", () =>
   expect(record(build[upload]?.with)["if-no-files-found"]).toBe("error");
 });
 
-test("program release preflight downloads a matching draft receipt across release pages", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "waffle-draft-receipt-"));
+test("program release publishes source assets first and resumes safely across release pages", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-source-first-release-"));
   try {
-    mkdirSync(join(cwd, ".build/program-release"), { recursive: true });
+    const assetsDir = join(cwd, ".build/program-release/assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const sourceFile = `waffle-os-base-source-${"a".repeat(64)}.tar.gz`;
+    writeFileSync(join(assetsDir, sourceFile), "source-archive-bytes\n");
+    const sourceHash = execFileSync("sha256sum", [join(assetsDir, sourceFile)], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    writeFileSync(join(assetsDir, "SOURCE-SHA256SUMS"), `${sourceHash}  ${sourceFile}\n`);
+    writeFileSync(
+      join(assetsDir, "program-release.json"),
+      JSON.stringify({
+        schema: "waffle-program-release/3",
+        licenseGate: { schema: "waffle-license-gate/1", verified: true },
+        sourceCommit: "b".repeat(40),
+        tag: "programs-v0.0.24",
+        tagState: "tagged",
+        dirty: false,
+        packages: [{ correspondingSource: { filename: sourceFile, sha256: "a".repeat(64) } }],
+      }),
+    );
+
     const ghFixture = `
 gh() {
   if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
-    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":true,"assets":[{"id":125,"name":"program-release.json","state":"uploaded"}]}]]'
+    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":false,"body":"<!-- waffle-source-release-sha256=deadbeef -->","assets":[{"id":120,"name":"${sourceFile}","state":"uploaded","size":21},{"id":121,"name":"SOURCE-SHA256SUMS","state":"uploaded","size":80},{"id":125,"name":"program-release.json","state":"uploaded","size":20}]}]]'
     return
   fi
-  [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ] || return 1
-  printf '%s\\n' '{"receipt":"draft"}'
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/120' ]; then
+    cat "${join(assetsDir, sourceFile)}"
+    return
+  fi
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/121' ]; then
+    cat "${join(assetsDir, "SOURCE-SHA256SUMS")}"
+    return
+  fi
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ]; then
+    printf '%s\\n' '{"receipt":"existing"}'
+    return
+  fi
+  return 1
 }`;
     const result = Bun.spawnSync(
       [
         "bash",
         "-c",
-        ghFixture + "\n" + programReleaseStep("Read the receipt for an existing release"),
+        ghFixture + "\n" + programReleaseStep("Publish corresponding-source assets first"),
       ],
       {
         cwd,
         env: {
           ...process.env,
+          SOURCE_COMMIT: "b".repeat(40),
           RELEASE_TAG: "programs-v0.0.24",
           GITHUB_REPOSITORY: "ShaulLavo/waffle",
           GITHUB_OUTPUT: join(cwd, "outputs"),
@@ -159,100 +298,159 @@ gh() {
     );
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(readFileSync(join(cwd, ".build/program-release/existing-receipt.json"), "utf8")).toBe(
-      '{"receipt":"draft"}\n',
+      '{"receipt":"existing"}\n',
     );
-    expect(readFileSync(join(cwd, "outputs"), "utf8")).toBe("draft_id=24\n");
+    expect(readFileSync(join(cwd, "outputs"), "utf8")).toContain("release_id=24\n");
+
+    // Verify tampered uploaded source asset fails closed before npm publish.
+    const tamperedGh = ghFixture.replace(
+      `cat "${join(assetsDir, sourceFile)}"`,
+      `printf 'tampered-bytes\\n'`,
+    );
+    const tampered = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        tamperedGh + "\n" + programReleaseStep("Publish corresponding-source assets first"),
+      ],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          SOURCE_COMMIT: "b".repeat(40),
+          RELEASE_TAG: "programs-v0.0.24",
+          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          GITHUB_OUTPUT: join(cwd, "outputs-tampered"),
+        },
+      },
+    );
+    expect(tampered.exitCode).not.toBe(0);
+    expect(tampered.stderr.toString()).toContain("Existing uploaded source asset differs");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-test("an incomplete draft can resume only with the workflow's receipt digest", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "waffle-empty-release-draft-"));
+test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
   try {
-    mkdirSync(join(cwd, ".build/program-release"), { recursive: true });
-    const digest = "a".repeat(64);
+    const assetsDir = join(cwd, ".build/program-release/assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const sourceFile = `waffle-os-base-source-${"c".repeat(64)}.tar.gz`;
+    writeFileSync(join(assetsDir, sourceFile), "source-archive\n");
+    const sourceHash = execFileSync("sha256sum", [join(assetsDir, sourceFile)], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    writeFileSync(join(assetsDir, "SOURCE-SHA256SUMS"), `${sourceHash}  ${sourceFile}\n`);
+    writeFileSync(
+      join(assetsDir, "program-release.json"),
+      JSON.stringify({
+        schema: "waffle-program-release/3",
+        licenseGate: { schema: "waffle-license-gate/1", verified: true },
+        sourceCommit: "d".repeat(40),
+        tag: "programs-v0.0.24",
+        tagState: "tagged",
+        dirty: false,
+        packages: [{ correspondingSource: { filename: sourceFile, sha256: "c".repeat(64) } }],
+      }),
+    );
+
     const output = join(cwd, "outputs");
+    const digest = "a".repeat(64);
     const env = {
       ...process.env,
+      SOURCE_COMMIT: "d".repeat(40),
       RELEASE_TAG: "programs-v0.0.24",
       GITHUB_REPOSITORY: "ShaulLavo/waffle",
       GITHUB_OUTPUT: output,
     };
-    const body = `<!-- waffle-npm-receipt-sha256=${digest} -->\n\nGenerated notes`;
-    const starter = { id: 125, name: "program-release.json", state: "starter", size: 0 };
-    const draft = { tag_name: env.RELEASE_TAG, id: 24, draft: true, body };
-    const preflight = (notes: string, assets: object[]) =>
-      Bun.spawnSync(
-        [
-          "bash",
-          "-c",
-          'gh() { printf "%s\\n" "$RELEASES"; }\n' +
-            programReleaseStep("Read the receipt for an existing release"),
-        ],
-        {
-          cwd,
-          env: {
-            ...env,
-            RELEASES: JSON.stringify([[{ ...draft, assets, body: notes }]]),
-          },
-        },
-      );
-    const unmarked = preflight("Unrelated release notes", []);
-    expect(unmarked.exitCode).not.toBe(0);
-    expect(unmarked.stderr.toString()).toContain("draft with a receipt digest");
-    expect(preflight(body, [{ ...starter, size: 1 }]).exitCode).not.toBe(0);
-    const marked = preflight(body, []);
-    expect(marked.exitCode, marked.stderr.toString()).toBe(0);
-    expect(readFileSync(output, "utf8")).toBe(
-      `receipt_sha256=${digest}\nstarter_id=\ndraft_id=24\n`,
-    );
-    writeFileSync(output, "");
-    expect(preflight(body, [starter]).exitCode).toBe(0);
-    expect(readFileSync(output, "utf8")).toBe(
-      `receipt_sha256=${digest}\nstarter_id=125\ndraft_id=24\n`,
-    );
+    const starterReceipt = { id: 125, name: "program-release.json", state: "starter", size: 0 };
+    const starterSource = { id: 120, name: sourceFile, state: "starter", size: 0 };
+    const releaseObj = {
+      tag_name: env.RELEASE_TAG,
+      id: 24,
+      draft: true,
+      body: `<!-- waffle-npm-receipt-sha256=${digest} -->\n`,
+      assets: [starterSource, starterReceipt],
+    };
 
-    const receipt = ".build/program-release/program-release.json";
-    writeFileSync(join(cwd, receipt), '{"receipt":"verified"}\n');
-    const publish = (state: string) =>
-      Bun.spawnSync(
-        [
-          "bash",
-          "-c",
-          `gh() {
+    const resume = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `gh() {
   printf '%s\\n' "$*" >&2
-  if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then printf '%s\\n' "$CURRENT_DRAFT"; fi
+  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
+    printf '%s\\n' "$RELEASES"
+  fi
+}\n` + programReleaseStep("Publish corresponding-source assets first"),
+      ],
+      { cwd, env: { ...env, RELEASES: JSON.stringify([[releaseObj]]) } },
+    );
+    expect(resume.exitCode, resume.stderr.toString()).toBe(0);
+    const calls = resume.stderr.toString().split("\n").filter(Boolean);
+    expect(calls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/120");
+    expect(calls).toContain(
+      `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
+    );
+    expect(calls).toContain("api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false");
+    expect(readFileSync(output, "utf8")).toContain(`starter_id=125\n`);
+    expect(readFileSync(output, "utf8")).toContain(`receipt_sha256=${digest}\n`);
+
+    // Attaching the npm closure receipt removes only the verified starter receipt and keeps source assets intact.
+    const receiptPath = ".build/program-release/program-release.json";
+    writeFileSync(join(cwd, receiptPath), '{"receipt":"verified"}\n');
+    const sourceSumsSha = execFileSync("sha256sum", [join(assetsDir, "SOURCE-SHA256SUMS")], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\s+/)[0]!;
+    const attach = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `gh() {
+  printf '%s\\n' "$*" >&2
+  if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then
+    printf '%s\\n' "$CURRENT_RELEASE"
+  fi
 }\n` + programReleaseStep("Publish the npm closure receipt"),
-        ],
-        {
-          cwd,
-          env: {
-            ...env,
-            DRAFT_ID: "24",
-            STARTER_ID: "125",
-            EXISTING_RECEIPT_SHA256: digest,
-            CURRENT_DRAFT: JSON.stringify({ ...draft, assets: [{ ...starter, state }] }),
-          },
+      ],
+      {
+        cwd,
+        env: {
+          ...env,
+          RELEASE_ID: "24",
+          STARTER_ID: "125",
+          SOURCE_SUMS_SHA256: sourceSumsSha,
+          CURRENT_RELEASE: JSON.stringify({
+            ...releaseObj,
+            draft: false,
+            body: `<!-- waffle-source-release-sha256=${sourceSumsSha} -->`,
+            assets: [
+              { id: 200, name: sourceFile, state: "uploaded", size: 15 },
+              { id: 201, name: "SOURCE-SHA256SUMS", state: "uploaded", size: 80 },
+              starterReceipt,
+            ],
+          }),
         },
-      );
-    const changed = publish("uploaded");
-    expect(changed.exitCode).not.toBe(0);
-    expect(changed.stderr.toString().trim()).toBe("api repos/ShaulLavo/waffle/releases/24");
-    const result = publish("starter");
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr.toString().split("\n").filter(Boolean)).toEqual([
-      "api repos/ShaulLavo/waffle/releases/24",
-      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/125",
-      `release upload ${env.RELEASE_TAG} ${receipt}`,
-      "api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false",
-    ]);
+      },
+    );
+    expect(attach.exitCode, attach.stderr.toString()).toBe(0);
+    const attachCalls = attach.stderr.toString().split("\n").filter(Boolean);
+    expect(attachCalls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125");
+    expect(attachCalls).not.toContain(
+      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
+    );
+    expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${receiptPath}`);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-test("program release rejects a source tag with a different publisher before publishing", () => {
+test("program release rejects a source tag with a different publisher or release gate before publishing", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-publisher-version-"));
   try {
     const git = (...args: string[]) =>
@@ -263,10 +461,16 @@ test("program release rejects a source tag with a different publisher before pub
       }).trim();
     git("init", "-q");
     mkdirSync(join(cwd, "scripts"));
-    const publisher = join(cwd, "scripts/publish-programs-npm.ts");
+    mkdirSync(join(cwd, "tools"));
+    const trackedFiles = [
+      "scripts/publish-programs-npm.ts",
+      "tools/program-spdx.ts",
+      "tools/program-license-closure.ts",
+      "tools/program-source-archive.ts",
+    ];
     const commit = (label: string) => {
-      writeFileSync(publisher, label + "\n");
-      git("add", publisher);
+      for (const rel of trackedFiles) writeFileSync(join(cwd, rel), label + "\n");
+      git("add", ...trackedFiles);
       git("-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", label);
       return git("rev-parse", "HEAD");
     };
@@ -284,7 +488,7 @@ test("program release rejects a source tag with a different publisher before pub
     git("checkout", "--detach", old);
     const result = run();
     expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("same npm publisher as the workflow revision");
+    expect(result.stderr.toString()).toContain("same npm publisher and release gate");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

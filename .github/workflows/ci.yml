@@ -708,7 +708,7 @@ jobs:
             ~/.rustup/update-hashes
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/sed/Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/ripgrep/build-recipe.json', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
@@ -731,11 +731,35 @@ jobs:
       - name: Fetch locked Cargo sources for selected program checks
         if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'
         run: cargo fetch --locked
+      - name: Fetch locked Cargo sources for release-gate program checks
+        if: steps.select.outputs.programs == 'true'
+        run: |
+          cargo fetch --locked --manifest-path packages/sed/Cargo.toml
+          node packages/ripgrep/scripts/build-rg.ts --prepare-only
+          cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - name: Fetch locked Cargo sources for coreutils utilities
         if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true'
         run: |
           node packages/coreutils/scripts/prepare-utilities-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
+      - uses: actions/cache@v4
+        if: steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        id: checksum-cache
+        with:
+          path: |
+            .build/coreutils-checksums
+            .build/program-locales
+            packages/coreutils/.sources/checksums
+          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
+      - name: Discard a generated source restored from a different checksum recipe
+        if: (steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true') && steps.checksum-cache.outputs.cache-hit != 'true'
+        run: rm -rf packages/coreutils/.sources/checksums
+      - name: Fetch locked Cargo sources for coreutils checksums
+        if: steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        run: |
+          node packages/coreutils/scripts/prepare-checksum-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
       - name: Cache programs Cargo target
         if: steps.select.outputs.programs == 'true'
         uses: actions/cache@v4
@@ -1154,24 +1178,6 @@ jobs:
           bun run --cwd packages/coreutils build:clear
 
       # coreutils-checksums
-      - uses: actions/cache@v4
-        if: steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
-        id: checksum-cache
-        with:
-          path: |
-            .build/coreutils-checksums
-            .build/program-locales
-            packages/coreutils/.sources/checksums
-          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
-      - name: Discard a generated source restored from a different checksum recipe
-        if: (steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true') && steps.checksum-cache.outputs.cache-hit != 'true'
-        run: rm -rf packages/coreutils/.sources/checksums
-      - name: Fetch locked Cargo sources for coreutils checksums
-        if: steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
-        run: |
-          node packages/coreutils/scripts/prepare-checksum-source.ts
-          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
       - name: Identify the pinned GNU checksum source and native toolchain
         if: steps.select.outputs.checksums == 'true'
         id: checksum-oracle-identity

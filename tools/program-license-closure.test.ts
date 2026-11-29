@@ -1,0 +1,390 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  collectPackageSpdxClosure,
+  resolvePackageLicensePolicy,
+  verifyPackedSpdxClosure,
+} from "./program-license-closure.ts";
+
+const repository = resolve(import.meta.dirname, "..");
+let scratch = "";
+
+beforeAll(() => {
+  mkdirSync(resolve(repository, ".build"), { recursive: true });
+  scratch = mkdtempSync(resolve(repository, ".build/license-closure-"));
+});
+
+afterAll(() => {
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+});
+
+function sha256(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+describe("artifact-level SPDX license closure", () => {
+  test("real coreutils Cargo metadata resolves dual Apache-2.0 OR GPL-2.0-only to strict permissive branch", () => {
+    const coreutilsDir = resolve(repository, "packages/coreutils");
+    const packed = resolve(scratch, "coreutils-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    for (const rel of [
+      "LICENSE",
+      "clear/LICENSE.ncurses",
+      "crates/du/LICENSE",
+      "crates/echo/LICENSE",
+      "provenance/LICENSE.uutils",
+    ]) {
+      mkdirSync(resolve(packed, rel, ".."), { recursive: true });
+      cpSync(resolve(coreutilsDir, rel), resolve(packed, rel));
+    }
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/ls.wasm"), wasm);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# notices\nMIT\n");
+    const artifacts = [
+      { path: "dist/ls.wasm", bytes: wasm.length, sha256: sha256(wasm) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt")).length,
+        sha256: sha256(readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"))),
+      },
+    ];
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/coreutils",
+      packageDirectory: "coreutils",
+      sourceRoot: coreutilsDir,
+      packedRoot: packed,
+      manifest: JSON.parse(readFileSync(resolve(coreutilsDir, "package.json"), "utf8")),
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(closure.policy).toBe("permissive");
+    expect(closure.category).toBe("permissive");
+    expect(closure.inBaseClosure).toBe(true);
+    expect(closure.components.some((c) => c.role === "cargo-dependency")).toBe(true);
+    expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
+    expect(closure.selectedBranches).toContain("MIT");
+    expect(closure.selectedBranches).toContain("MIT-open-group");
+    expect(closure.licenseTexts.map((item) => item.path)).toContain("clear/LICENSE.ncurses");
+    expect(closure.artifacts).toHaveLength(2);
+    expect(closure.artifacts[0]?.effectiveSpdx).toBe(closure.effectiveSpdx);
+
+    verifyPackedSpdxClosure(
+      packed,
+      "@waffle-os/coreutils",
+      closure,
+      artifacts,
+      true,
+      new Set(),
+      "coreutils",
+    );
+  });
+
+  test("diffutils GPL-3.0-or-later fails closed by default and succeeds only with explicit opt-in", () => {
+    const diffutilsDir = resolve(repository, "packages/diffutils");
+    const packed = resolve(scratch, "diffutils-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(diffutilsDir, "LICENSE"), resolve(packed, "LICENSE"));
+    cpSync(resolve(diffutilsDir, "LICENSE.gnu"), resolve(packed, "LICENSE.gnu"));
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/diff.wasm"), wasm);
+    const artifacts = [{ path: "dist/diff.wasm", bytes: wasm.length, sha256: sha256(wasm) }];
+    const manifest = JSON.parse(readFileSync(resolve(diffutilsDir, "package.json"), "utf8"));
+
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: repository,
+        packageName: "@waffle-os/diffutils",
+        packageDirectory: "diffutils",
+        sourceRoot: diffutilsDir,
+        packedRoot: packed,
+        manifest,
+        artifacts,
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/no permitted SPDX branch.*permissive.*GPL-3\.0-or-later/);
+
+    const optedIn = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/diffutils",
+      packageDirectory: "diffutils",
+      sourceRoot: diffutilsDir,
+      packedRoot: packed,
+      manifest,
+      artifacts,
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(["diffutils"]),
+    });
+    expect(optedIn.policy).toBe("copyleft-opt-in");
+    expect(optedIn.category).toBe("copyleft");
+    expect(optedIn.selectedBranches).toContain("GPL-3.0-or-later");
+    expect(optedIn.licenseTexts.map((t) => t.path)).toContain("LICENSE.gnu");
+
+    // Removing LICENSE.gnu fails packed verification
+    rmSync(resolve(packed, "LICENSE.gnu"));
+    expect(() =>
+      verifyPackedSpdxClosure(
+        packed,
+        "@waffle-os/diffutils",
+        optedIn,
+        artifacts,
+        false,
+        new Set(["diffutils"]),
+        "diffutils",
+      ),
+    ).toThrow(/Missing required license text: LICENSE\.gnu/);
+  });
+
+  test("base closure forbids copyleft opt-in and rejects tampered license text", () => {
+    expect(() =>
+      resolvePackageLicensePolicy("@waffle-os/grep", "grep", true, new Set(["grep"])),
+    ).toThrow(/Copyleft opt-in is forbidden.*@waffle-os\/base/);
+
+    const grepDir = resolve(repository, "packages/grep");
+    const packed = resolve(scratch, "grep-packed");
+    mkdirSync(resolve(packed, "licenses"), { recursive: true });
+    cpSync(resolve(grepDir, "LICENSE"), resolve(packed, "LICENSE"));
+    cpSync(
+      resolve(grepDir, "licenses/LICENSE.freebsd-grep"),
+      resolve(packed, "licenses/LICENSE.freebsd-grep"),
+    );
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/grep",
+      packageDirectory: "grep",
+      sourceRoot: grepDir,
+      packedRoot: packed,
+      manifest: JSON.parse(readFileSync(resolve(grepDir, "package.json"), "utf8")),
+      artifacts: [],
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(closure.selectedBranches).toEqual(["BSD-2-Clause", "MIT"]);
+    writeFileSync(resolve(packed, "licenses/LICENSE.freebsd-grep"), "tampered\n");
+    expect(() =>
+      verifyPackedSpdxClosure(packed, "@waffle-os/grep", closure, [], true, new Set(), "grep"),
+    ).toThrow(/license text (size|hash) differs/);
+  });
+
+  test("real sed standalone Cargo workspace resolves all locked crates and fails closed without Cargo.lock", () => {
+    const sedDir = resolve(repository, "packages/sed");
+    const packed = resolve(scratch, "sed-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(packed, "LICENSE"));
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/sed.wasm"), wasm);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# sed notices\nMIT\n");
+    const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
+    const artifacts = [
+      { path: "dist/sed.wasm", bytes: wasm.length, sha256: sha256(wasm) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: packed,
+      manifest: JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8")),
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const cargoComponents = closure.components.filter((c) => c.role === "cargo-dependency");
+    expect(cargoComponents.length).toBeGreaterThanOrEqual(60);
+    expect(cargoComponents.some((c) => c.name === "uucore")).toBe(true);
+    expect(closure.category).toBe("permissive");
+    expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
+    verifyPackedSpdxClosure(packed, "@waffle-os/sed", closure, artifacts, true, new Set(), "sed");
+
+    // Standalone Cargo manifest missing Cargo.lock must fail closed, never silently skip.
+    const noLockRepo = resolve(scratch, "sed-no-lock");
+    const noLockPkg = resolve(noLockRepo, "packages/sed");
+    mkdirSync(noLockPkg, { recursive: true });
+    cpSync(resolve(sedDir, "Cargo.toml"), resolve(noLockPkg, "Cargo.toml"));
+    cpSync(resolve(sedDir, "package.json"), resolve(noLockPkg, "package.json"));
+    cpSync(resolve(sedDir, "LICENSE"), resolve(noLockPkg, "LICENSE"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: noLockRepo,
+        packageName: "@waffle-os/sed",
+        packageDirectory: "sed",
+        sourceRoot: noLockPkg,
+        packedRoot: packed,
+        manifest: JSON.parse(readFileSync(resolve(noLockPkg, "package.json"), "utf8")),
+        artifacts,
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/Standalone Cargo manifest.*missing its Cargo\.lock/);
+  });
+
+  test("real git package resolves full bundled and transitive npm closure and expands overlapping direct children", () => {
+    const gitDir = resolve(repository, "packages/git");
+    const packed = resolve(scratch, "git-packed");
+    mkdirSync(packed, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(packed, "LICENSE"));
+    const manifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      packageDirectory: "git",
+      sourceRoot: gitDir,
+      packedRoot: packed,
+      manifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
+    expect(npmDeps.length).toBe(56);
+    expect(npmDeps.some((c) => c.name === "pako" && c.effectiveSpdx === "MIT AND Zlib")).toBe(true);
+    expect(
+      npmDeps.some((c) => c.name === "sha.js" && c.effectiveSpdx === "BSD-3-Clause AND MIT"),
+    ).toBe(true);
+    expect(npmDeps.some((c) => c.name === "simple-get")).toBe(true);
+    expect(npmDeps.some((c) => c.name === "readable-stream")).toBe(true);
+    expect(closure.category).toBe("permissive");
+    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(), "git");
+
+    // Pre-seeded bundled entries must still expand overlapping direct dependencies.
+    const overlapRoot = resolve(scratch, "overlap-npm-pkg");
+    mkdirSync(resolve(overlapRoot, ".build"), { recursive: true });
+    mkdirSync(resolve(overlapRoot, "node_modules/pkg-a"), { recursive: true });
+    mkdirSync(resolve(overlapRoot, "node_modules/pkg-b"), { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "LICENSE"));
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "node_modules/pkg-a/LICENSE"));
+    cpSync(resolve(gitDir, "LICENSE"), resolve(overlapRoot, "node_modules/pkg-b/LICENSE"));
+    writeFileSync(
+      resolve(overlapRoot, "node_modules/pkg-a/package.json"),
+      JSON.stringify({
+        name: "pkg-a",
+        version: "1.0.0",
+        license: "MIT",
+        dependencies: { "pkg-b": "1.0.0" },
+      }),
+    );
+    writeFileSync(
+      resolve(overlapRoot, "node_modules/pkg-b/package.json"),
+      JSON.stringify({ name: "pkg-b", version: "1.0.0", license: "ISC" }),
+    );
+    writeFileSync(
+      resolve(overlapRoot, ".build/test-inputs.json"),
+      JSON.stringify(["node_modules/pkg-a/index.js"]),
+    );
+    const overlapClosure = collectPackageSpdxClosure({
+      repoRoot: overlapRoot,
+      packageName: "@waffle-os/overlap-npm",
+      packageDirectory: "overlap-npm",
+      sourceRoot: overlapRoot,
+      packedRoot: overlapRoot,
+      manifest: {
+        name: "@waffle-os/overlap-npm",
+        version: "0.0.0",
+        license: "MIT",
+        dependencies: { "pkg-a": "1.0.0" },
+      },
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const overlapDeps = overlapClosure.components
+      .filter((c) => c.role === "npm-dependency")
+      .map((c) => c.name);
+    expect(overlapDeps).toEqual(["pkg-a", "pkg-b"]);
+    expect(overlapClosure.selectedBranches).toEqual(["ISC", "MIT"]);
+
+    // Missing npm dependency manifest must fail closed, never silently skip.
+    const brokenDir = resolve(scratch, "broken-npm-pkg");
+    mkdirSync(brokenDir, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(brokenDir, "LICENSE"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: brokenDir,
+        packageName: "@waffle-os/broken-npm",
+        packageDirectory: "broken-npm",
+        sourceRoot: brokenDir,
+        packedRoot: brokenDir,
+        manifest: {
+          name: "@waffle-os/broken-npm",
+          version: "0.0.0",
+          license: "MIT",
+          dependencies: { "nonexistent-waffle-dep-xyz": "1.0.0" },
+        },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/missing npm dependency manifest for nonexistent-waffle-dep-xyz/);
+  });
+
+  test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {
+    const jqDir = resolve(repository, "packages/jq");
+    const packed = resolve(scratch, "jq-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(jqDir, "LICENSE"), resolve(packed, "LICENSE"));
+    cpSync(resolve(jqDir, "LICENSE.jq"), resolve(packed, "LICENSE.jq"));
+    cpSync(resolve(jqDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/jq.wasm"), wasmBytes);
+    const artifacts = [{ path: "dist/jq.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
+    const manifest = JSON.parse(readFileSync(resolve(jqDir, "package.json"), "utf8"));
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/jq",
+      packageDirectory: "jq",
+      sourceRoot: jqDir,
+      packedRoot: packed,
+      manifest,
+      artifacts,
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(closure.category).toBe("permissive");
+    expect(closure.selectedBranches).toContain("ICU");
+    expect(closure.selectedBranches).toContain("MIT");
+    expect(closure.selectedBranches).toContain("BSD-2-Clause");
+    expect(closure.selectedBranches).toContain("BSD-3-Clause");
+    const jqComponent = closure.components.find((c) => c.role === "upstream" && c.name === "jq");
+    expect(jqComponent?.licenseTexts).toEqual([
+      {
+        path: "LICENSE.jq",
+        sha256: "ad2b4a266b2268939c1446979759706077421cf906a203aa188c6f396e8cfd74",
+      },
+    ]);
+    const onigComponent = closure.components.find(
+      (c) => c.role === "upstream" && c.name === "oniguruma",
+    );
+    expect(onigComponent?.licenseTexts).toEqual([
+      {
+        path: "licenses/oniguruma-COPYING.txt",
+        sha256: "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f",
+      },
+    ]);
+    verifyPackedSpdxClosure(packed, "@waffle-os/jq", closure, artifacts, false, new Set(), "jq");
+
+    // Removing LICENSE.jq breaks the exact licenseSha256 match and must fail closed.
+    rmSync(resolve(packed, "LICENSE.jq"));
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: repository,
+        packageName: "@waffle-os/jq",
+        packageDirectory: "jq",
+        sourceRoot: jqDir,
+        packedRoot: packed,
+        manifest,
+        artifacts,
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/Missing required license text: COPYING/);
+  });
+});

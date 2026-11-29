@@ -22,6 +22,8 @@ import {
   assertTwin,
   assetFilename,
   auditPackedImports,
+  loadWorkspace,
+  releaseOrder,
   versionFromTag,
   type Control,
   type ReleasedPackage,
@@ -39,6 +41,7 @@ import {
   type RebindMetadata,
   type RuntimeAsset,
   type HistoricalRuntimeManifestAsset,
+  type LicenseGateReceipt,
 } from "./program-release.ts";
 import {
   assertExactHostInterface,
@@ -47,6 +50,17 @@ import {
   readHostInterface,
   type HostInterface,
 } from "../packages/waffle/tooling/host-interface.ts";
+import {
+  verifyPackedSpdxClosure,
+  type PackageSpdxClosure,
+} from "../tools/program-license-closure.ts";
+import {
+  assertContentAddressedSourceFilename,
+  formatSourceSums,
+  verifyCorrespondingSourceArchive,
+  verifyCorrespondingSourceBytes,
+  type CorrespondingSourceReceipt,
+} from "../tools/program-source-archive.ts";
 
 const defaultRepository = "ShaulLavo/waffle";
 const defaultCommandTimeoutMs = 600_000;
@@ -55,8 +69,13 @@ const dependencyFields = ["dependencies", "peerDependencies", "optionalDependenc
 
 type Json = Record<string, unknown>;
 
-type SourcePackage = Omit<ReleasedPackage, "waffleHostInterface"> & {
+type SourcePackage = Omit<
+  ReleasedPackage,
+  "waffleHostInterface" | "spdx" | "correspondingSource"
+> & {
   readonly waffleHostInterface?: HostInterface;
+  readonly spdx?: PackageSpdxClosure;
+  readonly correspondingSource?: CorrespondingSourceReceipt;
 };
 type DependencyField = (typeof dependencyFields)[number];
 type SourceArtifact = SourcePackage["artifacts"][number];
@@ -77,16 +96,35 @@ type RebindOptions = {
   readonly out: string;
   readonly requireTag: boolean;
   readonly fromAssets?: string;
+  /** Equivalent verified source proof bundle directory, required for pre-gate (schema 1/2) history. */
+  readonly sourceProof?: string;
   readonly commandTimeoutMs: number;
   readonly signal?: AbortSignal;
 };
 
 type SourceBundle = {
-  readonly schema: "waffle-program-release/1" | "waffle-program-release/2";
+  readonly schema:
+    | "waffle-program-release/1"
+    | "waffle-program-release/2"
+    | "waffle-program-release/3";
   readonly manifestPath: string;
   readonly manifest: Json;
+  readonly licenseGate?: LicenseGateReceipt;
   readonly packages: SourcePackage[];
 };
+
+interface VerifiedSourceProofEntry {
+  readonly spdx: PackageSpdxClosure;
+  readonly correspondingSource: CorrespondingSourceReceipt;
+  readonly archiveBytes: Uint8Array;
+}
+
+interface VerifiedSourceProofSet {
+  readonly kind: "release-manifest" | "verified-source-proof";
+  readonly proofManifestSha256?: string;
+  readonly licenseGate: LicenseGateReceipt;
+  readonly byPackage: Map<string, VerifiedSourceProofEntry>;
+}
 
 type ReboundPackage = ReleaseManifest["packages"][number] & {
   readonly original: {
@@ -243,13 +281,37 @@ function parsePackage(value: unknown, index: number): SourcePackage {
     ),
     artifacts: parseArtifacts(item.artifacts, `packages[${index}].artifacts`),
     guests: parseGuests(item.guests, `packages[${index}].guests`),
+    ...(isRecord(item.spdx) ? { spdx: item.spdx as unknown as PackageSpdxClosure } : {}),
+    ...(isRecord(item.correspondingSource)
+      ? { correspondingSource: item.correspondingSource as unknown as CorrespondingSourceReceipt }
+      : {}),
+  };
+}
+
+function parseLicenseGate(value: unknown, label: string): LicenseGateReceipt {
+  const gate = record(value, label);
+  assert.equal(gate.schema, "waffle-license-gate/1", `${label}.schema differs`);
+  if (typeof gate.baseStrictPermissive !== "boolean") {
+    throw new Error(`${label}.baseStrictPermissive must be a boolean`);
+  }
+  assert.equal(gate.verified, true, `${label}.verified must be true`);
+  return {
+    schema: "waffle-license-gate/1",
+    baseStrictPermissive: gate.baseStrictPermissive,
+    allowCopyleftFamilies: stringArray(
+      gate.allowCopyleftFamilies,
+      `${label}.allowCopyleftFamilies`,
+    ),
+    verified: true,
   };
 }
 
 function parseSourceManifest(value: Json, fromTag: string, repository: string): SourceBundle {
   const schema = value.schema;
   assert.ok(
-    schema === "waffle-program-release/1" || schema === "waffle-program-release/2",
+    schema === "waffle-program-release/1" ||
+      schema === "waffle-program-release/2" ||
+      schema === "waffle-program-release/3",
     "Source manifest schema differs",
   );
   assert.equal(value.tag, fromTag, `Source manifest tag is not ${fromTag}`);
@@ -260,6 +322,10 @@ function parseSourceManifest(value: Json, fromTag: string, repository: string): 
   assert.match(stringValue(value.sourceCommit, "sourceCommit"), /^[a-f0-9]{40}$/);
   const assetBase = releaseAssetBase(repository, fromTag);
   assert.equal(value.assetBase, assetBase, "Source manifest asset base differs");
+  const licenseGate =
+    schema === "waffle-program-release/3"
+      ? parseLicenseGate(value.licenseGate, "source manifest licenseGate")
+      : undefined;
   const packageValues = value.packages;
   assert.ok(Array.isArray(packageValues), "Source manifest packages must be an array");
   const valueRuntime = value.runtime;
@@ -270,6 +336,13 @@ function parseSourceManifest(value: Json, fromTag: string, repository: string): 
     const required = readHostInterface(metadata, item.name);
     const provided = readHostInterface(record(valueRuntime, "source runtime"), "source runtime");
     assertExactHostInterface(required, provided, item.name);
+    if (schema === "waffle-program-release/3") {
+      assert.ok(item.spdx, `${item.name}: schema-3 source manifest missing spdx closure`);
+      assert.ok(
+        item.correspondingSource,
+        `${item.name}: schema-3 source manifest missing correspondingSource`,
+      );
+    }
     return { ...item, waffleHostInterface: required };
   });
   const order = stringArray(value.order, "Source manifest order");
@@ -292,6 +365,7 @@ function parseSourceManifest(value: Json, fromTag: string, repository: string): 
     schema,
     manifestPath,
     manifest: value,
+    licenseGate,
     packages,
   };
 }
@@ -351,6 +425,187 @@ async function loadSourceBundle(
     ...source,
     manifestPath: `${sourceBase}/program-release.json`,
     packages,
+  };
+}
+
+function enqueuePresentDeps(
+  queue: string[],
+  byName: ReadonlyMap<string, SourcePackage>,
+  deps: readonly string[],
+): void {
+  for (const dep of deps) {
+    if (byName.has(dep)) queue.push(dep);
+  }
+}
+
+function baseClosureFromSourcePackages(packages: readonly SourcePackage[]): Set<string> {
+  const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+  if (!byName.has("@waffle-os/base")) return new Set();
+  const closure = new Set<string>();
+  const queue = ["@waffle-os/base"];
+  while (queue.length > 0) {
+    const current = queue.pop()!;
+    if (closure.has(current)) continue;
+    closure.add(current);
+    const pkg = byName.get(current);
+    if (!pkg) continue;
+    enqueuePresentDeps(queue, byName, Object.keys(pkg.closureDependencies));
+  }
+  return closure;
+}
+
+function baseClosureForRebind(
+  historicalRoot: string,
+  packages: readonly SourcePackage[],
+): Set<string> {
+  const closure = baseClosureFromSourcePackages(packages);
+  const workspace = loadWorkspace(historicalRoot);
+  if (!workspace.has("@waffle-os/base")) return closure;
+  for (const entry of releaseOrder(workspace, ["base"])) closure.add(entry.name);
+  return closure;
+}
+
+async function loadVerifiedSourceProof(
+  source: SourceBundle,
+  options: RebindOptions,
+  control: Control,
+): Promise<VerifiedSourceProofSet> {
+  const sourceCommit = stringValue(source.manifest.sourceCommit, "Source manifest sourceCommit");
+  if (source.schema === "waffle-program-release/3") {
+    assert.ok(source.licenseGate, "Schema-3 source manifest missing licenseGate");
+    const sourceBase = releaseAssetBase(options.repository, options.fromTag);
+    const sumsAsset = await readSourceAsset(
+      options.fromAssets,
+      "SOURCE-SHA256SUMS",
+      `${sourceBase}/SOURCE-SHA256SUMS`,
+      control,
+    );
+    const expectedSumsText = formatSourceSums(
+      source.packages.map((item) => {
+        assert.ok(item.correspondingSource, `${item.name}: missing correspondingSource`);
+        return item.correspondingSource;
+      }),
+    );
+    assert.equal(
+      new TextDecoder().decode(sumsAsset.bytes),
+      expectedSumsText,
+      "Original SOURCE-SHA256SUMS differs from manifest",
+    );
+    const byPackage = new Map<string, VerifiedSourceProofEntry>();
+    for (const item of source.packages) {
+      assert.ok(item.spdx, `${item.name}: missing SPDX closure`);
+      assert.ok(item.correspondingSource, `${item.name}: missing correspondingSource`);
+      assertContentAddressedSourceFilename(
+        item.name,
+        item.correspondingSource.filename,
+        item.correspondingSource.sha256,
+      );
+      assert.equal(item.correspondingSource.sourceCommit, sourceCommit);
+      assert.equal(item.correspondingSource.sourceTree, item.sourceTree);
+      const asset = await readSourceAsset(
+        options.fromAssets,
+        item.correspondingSource.filename,
+        item.correspondingSource.url,
+        control,
+      );
+      verifyCorrespondingSourceBytes(
+        asset.bytes,
+        item.name,
+        item.correspondingSource,
+        item.artifacts,
+        item.spdx,
+        { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
+      );
+      byPackage.set(item.name, {
+        spdx: item.spdx,
+        correspondingSource: item.correspondingSource,
+        archiveBytes: asset.bytes,
+      });
+    }
+    return {
+      kind: "release-manifest",
+      licenseGate: source.licenseGate,
+      byPackage,
+    };
+  }
+
+  // Pre-gate history (schema 1/2): reject unless equivalent verified source proof is supplied.
+  assert.ok(
+    options.sourceProof,
+    `Pre-gate source release (${source.schema}, ${options.fromTag}) lacks verified corresponding source proof; pass --source-proof <dir> with equivalent verified source proof`,
+  );
+  const proofRoot = resolve(options.sourceProof);
+  const proofPath = resolve(proofRoot, "source-proof.json");
+  assert.ok(existsSync(proofPath), `Missing source proof manifest: ${proofPath}`);
+  const proofBytes = readFileSync(proofPath);
+  const proof = record(JSON.parse(proofBytes.toString("utf8")), "source proof manifest");
+  assert.equal(proof.schema, "waffle-rebind-source-proof/1", "Invalid source proof schema");
+  assert.equal(proof.fromTag, options.fromTag, "Source proof fromTag differs");
+  assert.equal(
+    proof.fromManifestSha256,
+    options.fromManifestSha256,
+    "Source proof fromManifestSha256 differs",
+  );
+  assert.equal(proof.sourceCommit, sourceCommit, "Source proof sourceCommit differs");
+  const licenseGate = parseLicenseGate(proof.licenseGate, "source proof licenseGate");
+  const proofPackages = record(proof.packages, "source proof packages");
+  assert.deepEqual(
+    Object.keys(proofPackages).sort(),
+    source.packages.map((item) => item.name).sort(),
+    "Source proof package set differs from original release",
+  );
+  const sumsPath = resolve(proofRoot, "SOURCE-SHA256SUMS");
+  assert.ok(existsSync(sumsPath), `Missing source proof SOURCE-SHA256SUMS: ${sumsPath}`);
+  const byPackage = new Map<string, VerifiedSourceProofEntry>();
+  const orderedSources: CorrespondingSourceReceipt[] = [];
+  for (const item of source.packages) {
+    const entry = record(proofPackages[item.name], `source proof packages.${item.name}`);
+    const spdx = entry.spdx as unknown as PackageSpdxClosure;
+    const correspondingSource = entry.correspondingSource as unknown as CorrespondingSourceReceipt;
+    assert.ok(isRecord(spdx), `${item.name}: source proof missing spdx`);
+    assert.ok(
+      isRecord(correspondingSource),
+      `${item.name}: source proof missing correspondingSource`,
+    );
+    assertContentAddressedSourceFilename(
+      item.name,
+      correspondingSource.filename,
+      correspondingSource.sha256,
+    );
+    assert.equal(
+      correspondingSource.sourceCommit,
+      sourceCommit,
+      `${item.name}: proof commit differs`,
+    );
+    assert.equal(
+      correspondingSource.sourceTree,
+      item.sourceTree,
+      `${item.name}: proof tree differs`,
+    );
+    const archivePath = resolve(proofRoot, correspondingSource.filename);
+    assert.ok(existsSync(archivePath), `${item.name}: missing source proof archive ${archivePath}`);
+    const archiveBytes = readFileSync(archivePath);
+    verifyCorrespondingSourceBytes(
+      archiveBytes,
+      item.name,
+      correspondingSource,
+      item.artifacts,
+      spdx,
+      { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
+    );
+    byPackage.set(item.name, { spdx, correspondingSource, archiveBytes });
+    orderedSources.push(correspondingSource);
+  }
+  assert.equal(
+    readFileSync(sumsPath, "utf8"),
+    formatSourceSums(orderedSources),
+    "Source proof SOURCE-SHA256SUMS differs",
+  );
+  return {
+    kind: "verified-source-proof",
+    proofManifestSha256: sha256(proofBytes),
+    licenseGate,
+    byPackage,
   };
 }
 
@@ -539,7 +794,10 @@ function rewritePublishedManifest(
 ): Json {
   assert.equal(source.name, item.name, "Original package name differs");
   assert.equal(source.version, item.version, "Original package version differs");
-  if (bundle.schema === "waffle-program-release/2") {
+  if (
+    bundle.schema === "waffle-program-release/2" ||
+    bundle.schema === "waffle-program-release/3"
+  ) {
     const required = assertWaffleFamilyManifest(source, item.name);
     assert.equal(required, item.waffleHostInterface, `${item.name} source metadata differs`);
   }
@@ -715,6 +973,7 @@ function toolState() {
 
 function outputManifest(
   source: SourceBundle,
+  sourceProof: VerifiedSourceProofSet,
   options: RebindOptions,
   version: string,
   targetTagState: "tagged" | "untagged-candidate",
@@ -749,6 +1008,12 @@ function outputManifest(
       command: "bun tools/program-package.ts check",
     },
     acceptance: installCheck.acceptance?.source,
+    sourceProof: {
+      kind: sourceProof.kind,
+      ...(sourceProof.proofManifestSha256
+        ? { manifestSha256: sourceProof.proofManifestSha256 }
+        : {}),
+    },
     runtimeInput: {
       kind: options.runtime.tarball ? "local-artifact" : "published-download",
       provisional: Boolean(options.runtime.tarball) && !options.runtimePublished,
@@ -756,7 +1021,7 @@ function outputManifest(
     },
   };
   const manifest: ReleaseManifest = {
-    schema: "waffle-program-release/2",
+    schema: "waffle-program-release/3",
     operation: "peer-rebind",
     tag: options.tag,
     version,
@@ -773,6 +1038,7 @@ function outputManifest(
       bytes: runtime.bytes,
       sha256: options.runtime.sha256,
     },
+    licenseGate: sourceProof.licenseGate,
     rebind,
     order: rebound.map((item) => item.name),
     packages: rebound,
@@ -785,6 +1051,8 @@ function writeOutput(assets: string, manifest: ReleaseManifest) {
   writeFileSync(resolve(assets, "program-release.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   const sums = manifest.packages.map((item) => `${item.sha256}  ${item.filename}\n`).join("");
   writeFileSync(resolve(assets, "SHA256SUMS"), sums);
+  const sourceSums = formatSourceSums(manifest.packages.map((item) => item.correspondingSource));
+  writeFileSync(resolve(assets, "SOURCE-SHA256SUMS"), sourceSums);
 }
 
 function assertOutputDirectory(out: string) {
@@ -798,6 +1066,9 @@ function assertOutputDirectory(out: string) {
 interface RebindContext {
   readonly options: RebindOptions;
   readonly source: SourceBundle;
+  readonly sourceProof: VerifiedSourceProofSet;
+  readonly baseClosure: ReadonlySet<string>;
+  readonly assetBase: string;
   readonly sourceCommit: string;
   readonly programVersion: string;
   readonly runtimeHostInterface: HostInterface;
@@ -814,6 +1085,9 @@ async function stageReboundPackage(
   const {
     options,
     source,
+    sourceProof,
+    baseClosure,
+    assetBase,
     sourceCommit,
     programVersion,
     runtimeHostInterface,
@@ -824,6 +1098,20 @@ async function stageReboundPackage(
   } = context;
   const original = resolve(work, "original", item.sourceDirectory);
   const accounting = assertFileAccounting(options.historicalRoot, sourceCommit, item, original);
+  const proofEntry = sourceProof.byPackage.get(item.name);
+  assert.ok(proofEntry, `${item.name}: missing verified corresponding source proof`);
+  const allowCopyleft = new Set(sourceProof.licenseGate.allowCopyleftFamilies);
+  const inBase = baseClosure.has(item.name);
+  const packageDirectory = item.sourceDirectory.replace(/^packages\//, "");
+  verifyPackedSpdxClosure(
+    original,
+    item.name,
+    proofEntry.spdx,
+    item.artifacts,
+    inBase,
+    allowCopyleft,
+    packageDirectory,
+  );
   await historicalAdmission(options.historicalRoot, original, control);
   await identityRepack(original, item, work, control);
   const originalText = readFileSync(resolve(original, "package.json"), "utf8");
@@ -864,6 +1152,30 @@ async function stageReboundPackage(
   );
   const reboundRoot = extract(archive, resolve(work, "rebound", item.sourceDirectory));
   assertOnlyPackageManifestChanged(original, reboundRoot, item, rewritten);
+  verifyPackedSpdxClosure(
+    reboundRoot,
+    item.name,
+    proofEntry.spdx,
+    item.artifacts,
+    inBase,
+    allowCopyleft,
+    packageDirectory,
+  );
+  const copiedSourcePath = resolve(assets, proofEntry.correspondingSource.filename);
+  writeFileSync(copiedSourcePath, proofEntry.archiveBytes);
+  const correspondingSource: CorrespondingSourceReceipt = {
+    ...proofEntry.correspondingSource,
+    url: `${assetBase}/${proofEntry.correspondingSource.filename}`,
+    originalUrl: proofEntry.correspondingSource.originalUrl ?? proofEntry.correspondingSource.url,
+  };
+  verifyCorrespondingSourceArchive(
+    copiedSourcePath,
+    item.name,
+    correspondingSource,
+    item.artifacts,
+    proofEntry.spdx,
+    { repoRoot: resolve(options.historicalRoot), sourceDirectory: item.sourceDirectory },
+  );
   const bytes = readFileSync(archive);
   const reboundPackage: ReboundPackage = {
     name: item.name,
@@ -890,6 +1202,8 @@ async function stageReboundPackage(
     typeOnlyUndeclared: item.typeOnlyUndeclared,
     artifacts: item.artifacts,
     guests: item.guests,
+    spdx: proofEntry.spdx,
+    correspondingSource,
     original: {
       version: item.version,
       filename: item.filename,
@@ -985,10 +1299,12 @@ async function buildRebind(options: RebindOptions): Promise<ReleaseManifest> {
     if (source.schema === "waffle-program-release/1") {
       assert.ok(options.acceptance, "Schema-1 migration requires source-bound --acceptance");
     }
+    const sourceProof = await loadVerifiedSourceProof(source, options, control);
     const sourceCommit = stringValue(source.manifest.sourceCommit, "Source manifest sourceCommit");
     const programVersion = versionFromTag(options.tag);
     assert.notEqual(options.tag, options.fromTag, "Rebind must have a new program tag");
     assertSourceTree(resolve(options.historicalRoot), source);
+    const baseClosure = baseClosureForRebind(resolve(options.historicalRoot), source.packages);
     assertHistoricalScript(
       options.historicalRoot,
       resolve(options.historicalRoot, "tools/program-package.ts"),
@@ -1027,6 +1343,9 @@ async function buildRebind(options: RebindOptions): Promise<ReleaseManifest> {
     const context = {
       options,
       source,
+      sourceProof,
+      baseClosure,
+      assetBase,
       sourceCommit,
       programVersion,
       runtimeHostInterface: runtime.hostInterface,
@@ -1040,6 +1359,7 @@ async function buildRebind(options: RebindOptions): Promise<ReleaseManifest> {
     const historicalToolsTree = git(options.historicalRoot, ["rev-parse", `HEAD:tools`]);
     const manifest = outputManifest(
       source,
+      sourceProof,
       options,
       programVersion,
       tagState,
@@ -1102,6 +1422,7 @@ function cliOptions(argv: string[]): RebindOptions {
       registry: { type: "string" },
       out: { type: "string" },
       "from-assets": { type: "string" },
+      "source-proof": { type: "string" },
       "require-tag": { type: "boolean", default: false },
       "timeout-ms": { type: "string" },
     },
@@ -1138,6 +1459,7 @@ function cliOptions(argv: string[]): RebindOptions {
     out,
     requireTag: values["require-tag"],
     fromAssets: values["from-assets"],
+    sourceProof: values["source-proof"],
     commandTimeoutMs: values["timeout-ms"] ? Number(values["timeout-ms"]) : defaultCommandTimeoutMs,
   };
 }
@@ -1145,7 +1467,7 @@ function cliOptions(argv: string[]): RebindOptions {
 const usage = `Usage: bun scripts/program-rebind.ts --from-tag programs-vX.Y.Z \\
   --from-manifest-sha256 HEX --tag programs-vX.Y.Z --out DIR \\
   --runtime-url URL --runtime-sha256 HEX --runtime-tarball FILE \\
-  --historical-root DIR [--from-assets DIR] [--registry URL] \\
+  --historical-root DIR [--from-assets DIR] [--source-proof DIR] [--registry URL] \\
   [--acceptance FILE_FROM_ROOT] [--require-tag] [--timeout-ms MS]`;
 
 async function main(argv: string[]) {

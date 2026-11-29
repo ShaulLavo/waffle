@@ -734,7 +734,10 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     (step) => step.uses === "./.github/actions/program-optimizer",
   );
   const sdk = coreSteps.findIndex((step) => step.id === "sdk");
-  const fetchCargo = coreSteps.findIndex((step) => step.run === "cargo fetch --locked");
+  const fetchCargo = coreSteps.findIndex(
+    (step) =>
+      typeof step.run === "string" && step.run.split(/\r?\n/).includes("cargo fetch --locked"),
+  );
   expect(optimizer).toBeGreaterThanOrEqual(0);
   expect(sdk).toBeGreaterThanOrEqual(0);
   expect(fetchCargo).toBeGreaterThan(optimizer);
@@ -974,13 +977,24 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   expect(checksumCache?.if).toBe(
     "steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
   );
+  const checksumDiscard = coreSteps.findIndex(
+    (step) => step.name === "Discard a generated source restored from a different checksum recipe",
+  );
   const checksumFetch = coreSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
   );
-  expect(checksumFetch).toBeGreaterThan(coreSteps.indexOf(checksumCache!));
+  const sharedChecks = coreSteps.findIndex((step) => step.name === "Run shared program checks");
+  expect(checksumDiscard).toBeGreaterThan(coreSteps.indexOf(checksumCache!));
+  expect(checksumFetch).toBeGreaterThan(checksumDiscard);
+  expect(sharedChecks).toBeGreaterThan(checksumFetch);
   expect(coreSteps[checksumFetch]?.if).toBe(
-    "steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
   );
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
+    ),
+  ).toHaveLength(1);
 
   const echoIndex = coreSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
