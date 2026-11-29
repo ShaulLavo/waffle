@@ -1,9 +1,11 @@
 import {
   NetHelper,
   NetNamespace,
+  type ConnectionSink,
   type NetConnect,
   type NetFetch,
   type NetHelperHooks,
+  type PreviewConnection,
 } from "./helper.js";
 import { CAPACITY } from "./ring.js";
 import type { FileHandle } from "../../core/filesystem.js";
@@ -22,11 +24,21 @@ import {
   type RuntimeNetworkLookupOptions,
   type RuntimeNetworkLookupResult,
 } from "./address.js";
+import type {
+  RuntimeNetworkListener,
+  RuntimeNetworkListenerHandle,
+  RuntimeNetworkListenerOwner,
+  RuntimeNetworkListenerRoute,
+  RuntimeNetworkProcessOwner,
+} from "./listeners.js";
 
 export type RuntimeNetworkHelper = Pick<
   NetHelper,
-  "handle" | "dispose" | "listenerFor" | "request" | "connect" | "notifyFileChanged" | "changeFile"
->;
+  "handle" | "dispose" | "listenerFor" | "notifyFileChanged" | "changeFile"
+> & {
+  request(port: number, ...args: Parameters<RuntimeNetworkListenerRoute["request"]>): boolean;
+  connect(port: number, sink: ConnectionSink, host?: string): PreviewConnection | null;
+};
 /** A guest's filesystem identity and a directory its own capability table holds. Pathname
  * sockets resolve inside that directory. Authenticated on the helper's first path request. */
 export interface RuntimeNetworkPathScope {
@@ -34,12 +46,18 @@ export interface RuntimeNetworkPathScope {
   readonly directory: FileHandle;
 }
 export interface RuntimeNetwork {
+  readonly runtimeId: string;
   lookup(hostname: string, options?: RuntimeNetworkLookupOptions): RuntimeNetworkLookupResult[];
+  getListenerSnapshot(): readonly RuntimeNetworkListener[];
+  subscribeListeners(callback: () => void): () => void;
+  resolveListener(handle: RuntimeNetworkListenerHandle): RuntimeNetworkListenerRoute | undefined;
   createHelper(options: {
     readonly ring: SharedArrayBuffer;
     readonly fetch: NetFetch;
     readonly connect?: NetConnect;
     readonly hooks?: NetHelperHooks;
+    /** The admitted process image that owns this helper. Omit for manually managed helpers. */
+    readonly owner?: RuntimeNetworkProcessOwner;
     /** Without a scope, every pathname socket call fails with ENOTCAPABLE. */
     readonly pathScope?: RuntimeNetworkPathScope;
   }): RuntimeNetworkHelper;
@@ -72,6 +90,20 @@ function snapshot(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
     connect,
     hooks: { listening, stopped },
     pathScope: snapshotScope(options.pathScope),
+    owner: snapshotOwner(options.owner),
+  };
+}
+
+function snapshotOwner(owner: RuntimeNetworkProcessOwner | undefined) {
+  if (owner === undefined) return undefined;
+  const { pid, job, registerRevocation } = owner;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(job) || job <= 0)
+    throw new TypeError("Network process owner requires a positive pid and job");
+  if (typeof registerRevocation !== "function")
+    throw new TypeError("Network process owner requires an image revocation hook");
+  return {
+    identity: Object.freeze({ kind: "process", pid, job } satisfies RuntimeNetworkListenerOwner),
+    register: registerRevocation.bind(owner),
   };
 }
 
@@ -136,8 +168,11 @@ function project(
     dispose() {
       if (closed) return;
       closed = true;
-      release();
-      helper.dispose();
+      try {
+        helper.dispose();
+      } finally {
+        release();
+      }
     },
     listenerFor(port) {
       live();
@@ -162,9 +197,17 @@ function project(
   } satisfies RuntimeNetworkHelper);
 }
 
-function releaseHelpers(helpers: Map<NetHelper, RuntimeNetworkHelper>): void {
+interface OwnedHelper {
+  readonly identity: RuntimeNetworkListenerOwner;
+  readonly capability: RuntimeNetworkHelper;
+}
+
+const manual = Object.freeze({ kind: "manual" } satisfies RuntimeNetworkListenerOwner);
+const empty: readonly RuntimeNetworkListener[] = Object.freeze([]);
+
+function releaseHelpers(helpers: ReadonlyMap<object, OwnedHelper>): void {
   const failures: unknown[] = [];
-  for (const capability of Array.from(helpers.values())) {
+  for (const { capability } of Array.from(helpers.values())) {
     try {
       capability.dispose();
     } catch (error) {
@@ -178,8 +221,12 @@ function releaseHelpers(helpers: Map<NetHelper, RuntimeNetworkHelper>): void {
 export async function createRuntimeNetwork(assertLive: () => void, attach?: AttachSocketScope) {
   const namespace = await NetNamespace.create(assertLive);
   const cleanup = new PathCleanup();
-  const helpers = new Map<NetHelper, RuntimeNetworkHelper>();
+  const helpers = new Map<object, OwnedHelper>();
+  const runtimeId = crypto.randomUUID();
+  let revision = -1;
+  let listeners = empty;
   const network: RuntimeNetwork = Object.freeze({
+    runtimeId,
     createHelper(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
       assertLive();
       const captured = snapshot(options);
@@ -194,8 +241,26 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
         helperPaths(cleanup, captured.pathScope, attach),
         captured.connect,
       );
-      const capability = project(helper, assertLive, () => helpers.delete(helper));
-      helpers.set(helper, capability);
+      let unregister: (() => void) | undefined;
+      const capability = project(helper, assertLive, () => {
+        helpers.delete(helper);
+        const release = unregister;
+        unregister = undefined;
+        release?.();
+      });
+      const owner = captured.owner;
+      helpers.set(helper, { identity: owner?.identity ?? manual, capability });
+      try {
+        unregister = owner?.register(capability.dispose);
+        if (!helpers.has(helper)) {
+          unregister?.();
+          throw new Error("Network process owner is revoked");
+        }
+        assertLive();
+      } catch (error) {
+        capability.dispose();
+        throw error;
+      }
       return capability;
     },
     lookup(hostname: string, options?: RuntimeNetworkLookupOptions) {
@@ -204,14 +269,58 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
       assertLive();
       return results;
     },
+    getListenerSnapshot() {
+      if (revision === namespace.revision) return listeners;
+      const active: RuntimeNetworkListener[] = [];
+      for (const { owner, local, generation } of namespace.activeListeners()) {
+        const registration = helpers.get(owner);
+        if (!registration) continue;
+        active.push(
+          Object.freeze({
+            route: Object.freeze({ runtimeId, port: local.port, generation }),
+            owner: registration.identity,
+            address: local.address,
+            family: local.family,
+          }),
+        );
+      }
+      revision = namespace.revision;
+      listeners = active.length ? Object.freeze(active) : empty;
+      return listeners;
+    },
+    subscribeListeners(callback: () => void) {
+      assertLive();
+      return namespace.subscribeListeners(callback);
+    },
+    resolveListener(handle: RuntimeNetworkListenerHandle) {
+      const { runtimeId: id, port, generation } = handle;
+      if (id !== runtimeId) return undefined;
+      const listener = namespace.activeListener(port);
+      if (!listener || listener.generation !== generation) return undefined;
+      const { owner, local } = listener;
+      if (!(owner instanceof NetHelper)) return undefined;
+      const route: RuntimeNetworkListenerRoute = {
+        request(req, sink, options) {
+          if (namespace.activeListener(port)?.local !== local) return false;
+          return owner.request(port, req, sink, options, local);
+        },
+        connect(sink) {
+          if (namespace.activeListener(port)?.local !== local) return null;
+          return owner.connect(port, sink, undefined, local);
+        },
+      };
+      return Object.freeze(route);
+    },
   });
   return {
     network,
+    fenceListeners: () => namespace.stopListenerObservation(),
     /** Socket cleanup still needs the filesystem after a failed dispose. */
     retained: () => cleanup.retained(),
     /** Rejects while socket cleanup is unsettled; the caller must keep the filesystem alive.
      * Retained cleanup is retried by the next call. */
     async dispose(): Promise<void> {
+      namespace.stopListenerObservation();
       const failures: unknown[] = [];
       try {
         releaseHelpers(helpers);

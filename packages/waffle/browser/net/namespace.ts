@@ -26,6 +26,7 @@ type Listener = {
   local: PeerAddr;
   accept(peer: PeerAddr, local: PeerAddr, socket: LoopbackSocket): void;
 };
+type ListenerBinding = Listener & { generation?: number };
 /** Backend node identity of a socket, scoped by the root of the path scope that reached it. */
 export interface SocketKey {
   readonly rootIno: number;
@@ -215,7 +216,7 @@ export class NetNamespace {
   private retire(failure: NetworkOwnerFailure): void {
     if (this.failure) return;
     this.failure = failure;
-    this.listeners.clear();
+    this.clearListeners();
     this.bindings.clear();
     this.abstract.clear();
     const sinks = Array.from(this.sockets, (socket) => socket.fail());
@@ -228,7 +229,12 @@ export class NetNamespace {
       this.failure?.callbackErrors.push(error);
     }
   };
-  private listeners = new Map<number, Listener>();
+  private listeners = new Map<number, ListenerBinding>();
+  private nextListenerGeneration = 0;
+  private listenerRevision = 0;
+  private listenerObservationStopped = false;
+  private listenerEvents: EventTarget | undefined;
+  private listenerUpdateQueued = false;
   private sockets = new Set<LoopbackSocket>();
   private bindings = new Map<string, PathListener>();
   /** Abstract names, keyed by the exact string with its leading NUL. */
@@ -340,21 +346,75 @@ export class NetNamespace {
       ERROR,
     );
     if (bound < 0) return bound;
-    this.listeners.set(bound, { ...listener, local: { ...listener.local, port: bound } });
+    const local = Object.freeze({ ...listener.local, port: bound });
+    this.listeners.set(bound, { ...listener, local });
     return bound;
+  }
+  commitListener(local: PeerAddr): boolean {
+    const listener = this.listeners.get(local.port);
+    if (listener?.local !== local) return false;
+    if (listener.generation !== undefined) return true;
+    listener.generation = ++this.nextListenerGeneration;
+    this.listenersChanged();
+    return true;
+  }
+  activeListener(port: number) {
+    if (this.listenerObservationStopped) return;
+    const listener = this.listeners.get(port);
+    return listener?.generation === undefined ? undefined : listener;
+  }
+  *activeListeners() {
+    if (this.listenerObservationStopped) return;
+    for (const { owner, local, generation } of this.listeners.values())
+      if (generation !== undefined) yield { owner, local, generation };
+  }
+  get revision(): number {
+    return this.listenerRevision;
+  }
+  subscribeListeners(callback: () => void): () => void {
+    const events = (this.listenerEvents ??= new EventTarget());
+    const listener = () => callback();
+    events.addEventListener("change", listener);
+    return () => events.removeEventListener("change", listener);
+  }
+  private listenersChanged(): void {
+    if (!this.listenerObservationStopped) this.publishListenerChange();
+  }
+  stopListenerObservation(): void {
+    if (this.listenerObservationStopped) return;
+    const published = !this.activeListeners().next().done;
+    this.listenerObservationStopped = true;
+    if (published) this.publishListenerChange();
+  }
+  private publishListenerChange(): void {
+    this.listenerRevision++;
+    const events = this.listenerEvents;
+    if (!events || this.listenerUpdateQueued) return;
+    this.listenerUpdateQueued = true;
+    queueMicrotask(() => {
+      this.listenerUpdateQueued = false;
+      events.dispatchEvent(new Event("change"));
+    });
+  }
+  private removeListener(port: number, listener: ListenerBinding): void {
+    this.guard(() => this.module.call("net_unlisten", port), 0);
+    if (this.listeners.delete(port) && listener.generation !== undefined) this.listenersChanged();
+  }
+  private clearListeners(): void {
+    const hasActive = !this.activeListeners().next().done;
+    this.listeners.clear();
+    if (hasActive) this.listenersChanged();
   }
   unlisten(owner: object, handle: number): void {
     for (const [port, listener] of this.listeners) {
       if (listener.owner !== owner || listener.handle !== handle) continue;
-      this.guard(() => this.module.call("net_unlisten", port), 0);
-      this.listeners.delete(port);
+      this.removeListener(port, listener);
     }
   }
   release(owner: object): void {
     for (const [port, listener] of this.listeners) {
       if (listener.owner !== owner) continue;
-      this.guard(() => this.module.call("net_unlisten", port), 0);
-      this.listeners.delete(port);
+      this.removeListener(port, listener);
     }
     for (const [name, listener] of this.bindings)
       if (listener.owner === owner) this.bindings.delete(name);
@@ -399,7 +459,8 @@ export class NetNamespace {
       for (const socket of this.sockets) socket.close();
     } finally {
       this.sockets.clear();
-      this.listeners.clear();
+      this.clearListeners();
+      this.listenerEvents = undefined;
       this.bindings.clear();
       this.abstract.clear();
       this.module.dispose();
