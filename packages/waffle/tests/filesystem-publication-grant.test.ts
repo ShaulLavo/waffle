@@ -47,6 +47,7 @@ async function rootFixture(configuration = limits) {
     service,
     root,
     connection,
+    directory,
     handle: path.node,
     stop() {
       root.dispose();
@@ -68,6 +69,37 @@ test("the production service issues a private retained resident descriptor", asy
     await rejectsErrno(publicationObserver(f.root).cut(), 6);
     f.service.residentPublication!.activate();
     expect(await publicationObserver(f.root).cut()).toEqual(before);
+  } finally {
+    f.stop();
+  }
+});
+
+test("failed first workspace retain keeps its authority and host without excluding direct access", async () => {
+  const f = await rootFixture();
+  try {
+    const observer = f.connection.client.publication!.observer;
+    const request = (handle: number, workspace: string) =>
+      f.root.asyncCall("publicationWorkspace", [observer, handle, workspace]);
+    await rejectsErrno(request(f.handle, "original"), 8);
+    const authority = f.service.residentPublication;
+    if (!authority) throw new Error("missing authority after failed retain");
+    const host = authority.workspaceHost;
+    expect(host?.root).toBe(f.connection.server);
+    const bytes = new Uint8Array(3);
+    expect(f.root.tryRead(f.handle, [bytes], 0)).toBe(3);
+    expect(bytes).toEqual(new Uint8Array([1, 2, 3]));
+
+    await rejectsErrno(request(f.directory, "foreign"), 28);
+    expect(f.root.tryRead(f.handle, [bytes], 0)).toBe(3);
+    expect(await request(f.directory, "original")).toMatchObject({
+      kind: "workspace",
+      workspace: "original",
+      instance: authority.instance,
+      handle: f.directory,
+    });
+    expect(f.service.residentPublication).toBe(authority);
+    expect(authority.workspaceHost).toBe(host);
+    expect(f.root.tryRead(f.handle, [bytes], 0)).toBe(-6);
   } finally {
     f.stop();
   }
@@ -167,6 +199,36 @@ test("remote ACK excludes local direct and service operations until exact one-ti
     const historical = await f.observer.changes(before, limits.logBytes);
     if (historical.kind !== "changes") throw new Error("missing historical group");
     expect(historical.publications[0]).toEqual(original);
+  } finally {
+    f.stop();
+  }
+});
+
+test("resident import stops publication and releases its mutation lock if watch delivery throws", async () => {
+  const f = await residentFixture();
+  try {
+    const shared = f.backend.shared;
+    const epoch = f.authority.epoch;
+    const before = Atomics.load(epoch, 0);
+    const cell = new ResidentGrantCell(
+      f.authority.prepare(f.session, { kind: "write", offset: 0, maxBytes: 1 }),
+    );
+    expect(cell.tryWrite(f.handle, [new Uint8Array([4])], 0)).toBe(1);
+    const beforeImport = Atomics.load(epoch, 0);
+    expect(beforeImport).toBe(before + 2);
+    const failure = new Error("resident watch delivery failed");
+    f.backend.installWatchObserver({
+      beforeMutation() {},
+      committed() {
+        expect(Atomics.load(epoch, 0)).toBe(beforeImport + 1);
+        throw failure;
+      },
+    });
+    expect(() => f.authority.settle(f.session, cell.snapshot())).toThrow(failure);
+    expect(shared.publication!.stopped).toBe(true);
+    expect(Atomics.load(epoch, 0)).toBe(beforeImport + 2);
+    expect(Atomics.load(shared.cells, 1)).toBe(0);
+    expect(shared.ownsServiceMutation).toBe(false);
   } finally {
     f.stop();
   }

@@ -292,13 +292,9 @@ export class FilesystemService {
     if (connection.publication && !(this.backend instanceof MemoryBackend))
       throw new FilesystemError(58, "publication requires a synchronous memory backend");
     if (this.backend instanceof MemoryBackend) {
-      this.backend.attachShared(
-        connection.shared,
-        connection.maxBytes,
-        connection.segments,
-        connection.publication?.buffers,
+      this.backend.attachServiceRoot(connection, connection.publication?.buffers, () =>
+        this.sweep(),
       );
-      this.backend.shared.onContention = () => this.sweep();
     } else {
       this.backend.attachShared?.(connection.shared);
     }
@@ -2300,14 +2296,14 @@ export class FilesystemService {
           this.backend,
           session.epoch,
           workspace,
+          {
+            root: session.connection,
+            connect: (connection) => this.connect(connection),
+            adopt: (connection, reservation) => this.adoptWorkspace(connection, reservation),
+            close: (connection) => this.closeWorkspace(connection),
+          },
         );
         if (this.residentPublication.workspace !== workspace) throw new FilesystemError(28);
-        this.residentPublication.workspaceHost ??= {
-          root: session.connection,
-          connect: (connection) => this.connect(connection),
-          adopt: (connection, reservation) => this.adoptWorkspace(connection, reservation),
-          close: (connection) => this.closeWorkspace(connection),
-        };
         const descriptor = this.residentPublication.retain(
           handle,
           operation === "publicationWorkspace" ? "workspace" : "file",

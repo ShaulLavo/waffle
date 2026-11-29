@@ -226,7 +226,7 @@ export class SharedFilesystemState {
   readonly buffer: SharedArrayBuffer;
   readonly dirtyAdmission: DirtyAdmission;
   readonly identities: IdentityAllocator;
-  identityGroup = false;
+  private identityGroup = false;
   readonly cells: Int32Array;
   readonly owners: Int32Array;
   readonly slots: Int32Array;
@@ -1162,6 +1162,14 @@ export class SharedFilesystemState {
   updateIdentity(handle: FileHandle, identity: FileIdentity): void {
     const slot = this.findSlot(handle);
     if (slot) this.installIdentity(slot, identity);
+  }
+  applyPlannedIdentities(apply: () => void): void {
+    this.identityGroup = true;
+    try {
+      apply();
+    } finally {
+      this.identityGroup = false;
+    }
   }
   private installIdentity(slot: number, identity: FileIdentity): void {
     writeIdentityWords(this.slots, this.at(slot, FILE_ID), identity.id);

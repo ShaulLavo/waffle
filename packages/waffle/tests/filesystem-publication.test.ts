@@ -4,6 +4,7 @@ import { IdentityAllocator, nextReservation } from "../fs/file-identity";
 import { expect, test } from "bun:test";
 import {
   FilesystemClient,
+  FilesystemError,
   FilesystemService,
   MemoryBackend,
   createFilesystemConnection,
@@ -502,6 +503,31 @@ async function localPublicationFixture(
     stop,
   };
 }
+
+test("service publication stops and releases its mutation lock if watch delivery throws", async () => {
+  const f = await localPublicationFixture();
+  try {
+    const shared = f.backend.shared;
+    const epoch = new Int32Array(f.server.epoch);
+    const before = Atomics.load(epoch, 0);
+    let during: number | undefined;
+    f.backend.installWatchObserver({
+      beforeMutation() {},
+      committed() {
+        during = Atomics.load(epoch, 0);
+        throw new FilesystemError(29, "service watch delivery failed");
+      },
+    });
+    await expectErrno(f.root.asyncCall("write", [f.handle, 0], new Uint8Array([4])), 11);
+    expect(during).toBe(before + 1);
+    expect(shared.publication!.stopped).toBe(true);
+    expect(Atomics.load(epoch, 0)).toBe(before + 2);
+    expect(Atomics.load(shared.cells, 1)).toBe(0);
+    expect(shared.ownsServiceMutation).toBe(false);
+  } finally {
+    f.stop();
+  }
+});
 
 test("production publication content paths publish before direct and service success without a nudge", async () => {
   const fixture = await localPublicationFixture();
