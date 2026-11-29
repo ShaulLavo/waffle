@@ -326,6 +326,14 @@ export class MemoryBackend implements FilesystemBackend {
     this.shared.continueUnlinks(previous);
     this.sharedPhase = "attached";
   }
+  attachServiceRoot(
+    root: MemoryBackendSharedRoot,
+    publication: PublicationBuffers | undefined,
+    sweep: () => void,
+  ): void {
+    this.attachShared(root.shared, root.maxBytes, root.segments, publication);
+    this.shared.onContention = sweep;
+  }
   /** revoked ends a wait for another owner's shared lock when the caller's request is cancelled. */
   readMetadata(node: Node, revoked?: () => boolean) {
     const handle = this.fs.handleForNode(node);
@@ -1128,8 +1136,7 @@ export class MemoryBackend implements FilesystemBackend {
   /** Only this synchronous typed switch applies a publication-aware service mutation. */
   applyPublication(plan: LocalMutationPlan): void {
     this.watchOwner.observer?.beforeMutation();
-    this.shared.identityGroup = true;
-    try {
+    this.shared.applyPlannedIdentities(() => {
       plan.backing?.commit();
       this.shared.identities.copyFrom(plan.allocation);
       this.applyMutation(plan);
@@ -1140,9 +1147,7 @@ export class MemoryBackend implements FilesystemBackend {
       }
       if (this.watchOwner.observer) this.watchOwner.observer.committed(plan);
       else this.shared.watch.effects(plan.changes);
-    } finally {
-      this.shared.identityGroup = false;
-    }
+    });
   }
   private applyMutation(plan: LocalMutationPlan): void {
     const action = plan.action;
