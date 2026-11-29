@@ -297,10 +297,29 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
 
   // Maintained Rust Preview 1 command producers (subsequent cutover PRs dependent on this foundation)
   {
+    id: "coreutils-utilities-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["cat", "head", "mkdir", "seq", "tail"],
+    buildRoute: "packages/coreutils/scripts/build-utilities.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/crates/utilities/src/stdio.rs",
+      "packages/coreutils/crates/utilities/src/bin/cat.rs",
+      "packages/coreutils/crates/utilities/src/bin/head.rs",
+      "packages/coreutils/crates/utilities/src/bin/mkdir.rs",
+      "packages/coreutils/crates/utilities/src/bin/seq.rs",
+      "packages/coreutils/crates/utilities/src/bin/tail.rs",
+      "packages/coreutils/crates/utilities/patches/wasi-utilities.patch",
+    ],
+    note: "Upstream uutils 0.13.0 cat, head, mkdir, seq and tail link waffle-command-cwd.o with no local cwd startup hook.",
+  },
+  {
     id: "coreutils-file-ops-rust",
     packageName: "coreutils",
     producer: "rust-command",
-    commands: ["cp", "head", "mv", "nl", "rm", "touch"],
+    commands: ["cp", "mv", "nl", "rm", "touch"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
     status: "pending-cutover",
     legacyAdapter: "legacy-pwd-adapter",
@@ -312,7 +331,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote:
-      "Cut over to waffle-command-cwd.o and delete packages/coreutils/src/bin/file_operations/mod.rs. Upstream port worker owns head replacement and will adopt the shared final-link profile.",
+      "Cut over to waffle-command-cwd.o and delete packages/coreutils/src/bin/file_operations/mod.rs.",
   },
   {
     id: "coreutils-ls-rust",
@@ -382,24 +401,6 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       },
     ],
     cutoverNote: "Cut over coreutils workspace build to waffle-command-cwd.o.",
-  },
-  {
-    id: "coreutils-cooperative-rust",
-    packageName: "coreutils",
-    producer: "rust-command",
-    commands: ["cat", "mkdir", "seq", "tail"],
-    buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter-cooperative",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/lib.rs",
-        pattern: /cwd:\s*std::env::var\("PWD"\)/,
-        description: "Bespoke cooperative guest_main still reads PWD",
-      },
-    ],
-    cutoverNote:
-      "Upstream port worker owns replacing bespoke cat/mkdir/seq/tail with upstream MIT/BSD WASI builds adopting waffle-command-cwd.o.",
   },
   {
     id: "coreutils-checksums-crate-rust",

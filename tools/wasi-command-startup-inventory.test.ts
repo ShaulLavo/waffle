@@ -20,6 +20,7 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi");
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
   assert.equal(byId.get("jq-upstream-c")?.producer, "c-command");

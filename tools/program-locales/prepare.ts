@@ -107,17 +107,16 @@ export interface OwnedLocaleSource {
   readonly receiptSha256: string;
 }
 
+const sealedCoreutilsSources = new Set(["checksums", "utilities"]);
+
 export function verifyOwnedLocaleSource(root: string, owned: OwnedLocaleSource): void {
-  const expected = resolve(realpathSync(root), "packages/coreutils/.sources/checksums");
-  assert.equal(
-    resolve(owned.directory),
-    expected,
-    "Owned locales require the sealed checksum directory",
-  );
-  assert.equal(
-    realpathSync(owned.directory),
-    expected,
-    "Owned locales require the sealed checksum directory",
+  const leaf = basename(owned.directory);
+  const expected = resolve(realpathSync(root), "packages/coreutils/.sources", leaf);
+  assert.ok(
+    sealedCoreutilsSources.has(leaf) &&
+      resolve(owned.directory) === expected &&
+      realpathSync(owned.directory) === expected,
+    "Owned locales require an approved sealed coreutils source directory",
   );
   const bytes = readFileSync(resolve(expected, "waffle-source.json"));
   assert.equal(sha256(bytes), owned.receiptSha256, "Owned locale receipt digest changed");
