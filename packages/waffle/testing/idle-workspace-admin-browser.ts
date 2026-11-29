@@ -8,7 +8,7 @@ import {
   type WorkspaceRecoveryRecord,
   type WritableIdleWorkspace,
 } from "@waffle-os/runtime/workspaces";
-import { assert, batch, rejects, type StorageContractCase } from "./storage-browser-helpers.js";
+import { assert, rejects, type StorageContractCase } from "./storage-browser-helpers.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
 import { idle, request, seed } from "./idle-workspace-fixtures.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
