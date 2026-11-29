@@ -798,11 +798,6 @@ impl EnvAppData {
             &signal_apply_all,
         )?;
 
-        #[cfg(target_os = "wasi")]
-        if !opts.program.is_empty() {
-            wasi_support::initialize_cwd()?;
-        }
-
         // NOTE: we manually set and unset the env vars below rather than using Command::env() to more
         //       easily handle the case where no command is given
 

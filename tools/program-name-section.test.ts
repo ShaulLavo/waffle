@@ -318,15 +318,21 @@ function programFixture(
 
 test("coreutils staging finalizes ls and echo after retaining their compiler proof", async (context) => {
   const fixture = sourceFixture(context);
+  const sdk = createDisassemblerStub(context);
   const { stageFamilyPrograms } = await import(
     fixture("packages/coreutils/scripts/build-family.ts")
   );
   const config = await import(fixture("packages/coreutils/scripts/build-config.ts"));
   const names = ["ls", "echo"];
-  const check = programFixture(context, config.releaseDirectory, config.packageRoot, names, [
-    "echo",
-  ]);
-  stageFamilyPrograms(names);
+  const check = programFixture(
+    context,
+    config.releaseDirectory,
+    config.packageRoot,
+    names,
+    ["echo"],
+    sharedCommandCwdGuest(),
+  );
+  stageFamilyPrograms(names, { sdk });
   check();
 });
 

@@ -15,12 +15,13 @@ import {
 } from "../../findutils/scripts/xargs-artifact.ts";
 import { readProgramLocaleProof } from "../../../tools/program-locales/prepare.ts";
 import { verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import { verificationOptions } from "./programs.ts";
 
 const input = process.env.ECHO_XARGS_ARTIFACT;
 assert.ok(input, "same-run qualified xargs artifact required");
 const xargs = verifyXargsArtifact(input);
 const guest = resolve(workspaceRoot, ".build/coreutils/wasm32-wasip1/release/echo.wasm");
-verifyWasiGuest(guest);
+verifyWasiGuest(guest, verificationOptions("echo"));
 const bytes = readFileSync(guest);
 const finalized = readFileSync(resolve(workspaceRoot, "packages/coreutils/dist/echo.wasm"));
 const derivation: unknown = JSON.parse(

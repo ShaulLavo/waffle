@@ -12,7 +12,7 @@ date -u -r source.txt +%s
 
 The bounded GNU comparison covers `-u` and `--utc`, `-I` and `--iso-8601` at date, hour, minute, second, and nanosecond precision. It also covers `-d` and `--date`, custom `+FORMAT` output, negative and fractional epoch timestamps, calendar dates, explicit numeric timezone offsets, POSIX `TZ`, and leap-day arithmetic from an explicit date.
 
-`-r` and `--reference` use actual file modification times. Relative file operands use the caller's `PWD`, initialized through the existing family WASI cwd helper. The caller must keep `PWD` aligned with its requested working directory. `-f` reads explicit dates from a file or standard input. Invalid dates, missing files, malformed options, extra operands, and conflicting sources return nonzero status.
+`-r` and `--reference` use actual file modification times. Relative file operands use the process launch cwd initialized by Waffle's shared `waffle-command-cwd.o` startup object (`runtime_proc.cwd` before constructors and `main`), leaving caller `PWD` preserved as ordinary environment even when absent or pointing elsewhere. `-f` reads explicit dates from a file or standard input. Invalid dates, missing files, malformed options, extra operands, and conflicting sources return nonzero status.
 
 Without `-d`, `-r`, or `-f`, date reads the runtime's real wall clock. The runtime test checks that its epoch result falls between the real timestamps immediately before and after execution. No production clock or file metadata is substituted.
 

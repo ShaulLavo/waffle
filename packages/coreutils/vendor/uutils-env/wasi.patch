@@ -1,15 +1,15 @@
 --- a/src/env.rs
 +++ b/src/env.rs
-@@ -11,6 +11,9 @@
- pub mod string_expander;
+@@ -12,6 +12,9 @@
  pub mod string_parser;
  pub mod variable_parser;
-+
+ 
 +#[cfg(target_os = "wasi")]
 +mod wasi_support;
- 
++
  use clap::builder::ValueParser;
  use clap::{Arg, ArgAction, Command};
+ use native_int_str::{
 @@ -33,7 +36,7 @@
  #[cfg(unix)]
  use std::ffi::CString;
@@ -38,19 +38,7 @@
      fn make_error_no_such_file_or_dir(&self, prog: &OsStr) -> Box<dyn UError> {
          uucore::show_error!(
              "{}",
-@@ -792,6 +798,11 @@
-             &signal_apply_all,
-         )?;
- 
-+        #[cfg(target_os = "wasi")]
-+        if !opts.program.is_empty() {
-+            wasi_support::initialize_cwd()?;
-+        }
-+
-         // NOTE: we manually set and unset the env vars below rather than using Command::env() to more
-         //       easily handle the case where no command is given
- 
-@@ -843,7 +854,7 @@
+@@ -843,7 +849,7 @@
  
          let arg0 = match opts.argv0 {
              None => prog.clone(),
@@ -59,17 +47,17 @@
                  let arg0 = Cow::Borrowed(argv0);
                  if do_debug_printing {
                      let _ = writeln!(stderr(), "argv0:     {}", arg0.quote());
-@@ -869,6 +880,9 @@
-                 let _ = writeln!(error, "{arg_prefix}[{}]= {}", i + 1, arg.quote());
+@@ -870,6 +876,9 @@
              }
          }
-+
+ 
 +        #[cfg(target_os = "wasi")]
 +        return wasi_support::run_program(&prog, &arg0, args);
- 
++
          #[cfg(unix)]
          {
-@@ -913,7 +927,7 @@
+             // Use execvp() directly to preserve signal handlers set by apply_signal_action().
+@@ -913,7 +922,7 @@
              }
          }
  
@@ -78,7 +66,7 @@
          {
              // Fallback to Command::status for non-Unix systems
              let mut cmd = std::process::Command::new(&*prog);
-@@ -955,6 +969,9 @@
+@@ -955,6 +964,9 @@
      matches: &'a clap::ArgMatches,
      #[cfg(all(unix, not(target_os = "fuchsia")))] signal_apply_all: &BTreeSet<&'static str>,
  ) -> UResult<Options<'a>> {
@@ -90,7 +78,7 @@
      let running_directory = matches
 --- /dev/null
 +++ b/src/wasi_support.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,76 @@
 +// Local WASI execution and restrictions for upstream env. See ../wasi.patch and provenance.json.
 +use uucore::error::{UResult, USimpleError};
 +
@@ -107,27 +95,6 @@
 +    Ok(())
 +}
 +
-+#[link(wasm_import_module = "runtime_proc")]
-+unsafe extern "C" {
-+    fn cwd(output: *mut u8, capacity: usize) -> i32;
-+}
-+
-+pub fn initialize_cwd() -> UResult<()> {
-+    let mut bytes = vec![0; waffle_process_consumer::MAX_REQUEST_BYTES];
-+    let length = waffle_process_consumer::decode_host_result("cwd", unsafe {
-+        cwd(bytes.as_mut_ptr(), bytes.len())
-+    })
-+    .map_err(process_error)?;
-+    let path = bytes
-+        .get(..length as usize)
-+        .ok_or_else(|| USimpleError::new(125, "invalid process cwd length"))?;
-+    let path = std::str::from_utf8(path)
-+        .map_err(|_| USimpleError::new(125, "non-UTF-8 process cwd is unsupported"))?;
-+    std::env::set_current_dir(path)
-+        .map_err(|error| USimpleError::new(125, format!("cannot initialize cwd: {error}")))?;
-+    Ok(())
-+}
-+
 +fn text(value: &std::ffi::OsStr) -> UResult<String> {
 +    value
 +        .to_str()
@@ -140,7 +107,7 @@
 +    argv0: &std::ffi::OsStr,
 +    args: &[&std::ffi::OsStr],
 +) -> UResult<()> {
-+    use waffle_process_consumer::{Request, inherited_shell_descriptors, resolve_executable, run};
++    use waffle_process_consumer::{Request, inherited_descriptors, resolve_executable, run};
 +    let program = text(program)?;
 +    if program.is_empty() {
 +        return Err(USimpleError::new(127, "'': No such file or directory"));
@@ -162,7 +129,7 @@
 +        argv,
 +        env,
 +        cwd,
-+        fds: inherited_shell_descriptors().map_err(process_error)?,
++        fds: inherited_descriptors().map_err(process_error)?,
 +    };
 +    let outcome = run(&request).map_err(process_error)?;
 +    let status = outcome.shell_status();

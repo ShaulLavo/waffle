@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WASI } from "node:wasi";
+import { runWasiCommand } from "../../../tools/program-wasi-command.ts";
 import { sleepCases, type SleepCase } from "../fixtures/sleep-cases.ts";
 import source from "../provenance/sleep.source.json" with { type: "json" };
 
@@ -56,17 +56,16 @@ function compare(
 }
 
 async function runGuest(path: string, args: string[]) {
-  const wasi = new WASI({
-    version: "preview1",
-    args: ["sleep"].concat(args),
-    env: environment,
-    returnOnExit: true,
-  });
+  const env = Object.fromEntries(
+    Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
   const module = await WebAssembly.compile(readFileSync(path));
-  const instance = await WebAssembly.instantiate(module, {
-    wasi_snapshot_preview1: wasi.wasiImport,
+  process.exitCode = runWasiCommand(module, {
+    cwd: "/",
+    args: ["sleep"].concat(args),
+    env,
+    preopens: {},
   });
-  process.exitCode = wasi.start(instance);
 }
 
 async function cancellation(command: string, args: string[]) {

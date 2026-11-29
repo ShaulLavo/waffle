@@ -15,7 +15,7 @@ nl -b 'p^[[:digit:]]' -w4 -nrz -s ': ' source.txt
 
 No operands reads standard input. A `-` operand also reads standard input. `--` ends option parsing. Missing files report an error and do not prevent later files from being read. Invalid options and failed reads or writes return nonzero status.
 
-Input bytes, CRLF, NUL, and invalid UTF-8 are retained. As in GNU `nl`, an unterminated final line gains a newline. The WASI entry sets libc's working directory from `PWD`, so the caller must keep `PWD` aligned with its requested cwd.
+Input bytes, CRLF, NUL, and invalid UTF-8 are retained. As in GNU `nl`, an unterminated final line gains a newline. Working directory setup comes from Waffle's shared `waffle-command-cwd.o` startup object (`runtime_proc.cwd` before constructors and `main`), so relative file operands follow the process launch cwd and caller `PWD` stays preserved as ordinary environment.
 
 ## Regular expressions and differences
 

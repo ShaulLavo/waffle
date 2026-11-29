@@ -1,12 +1,7 @@
 extern crate uu_tee as upstream_tee;
 
-#[path = "../../../src/bin/file_operations/mod.rs"]
-mod file_operations;
-
 mod uu_tee {
     pub fn uumain(args: impl uucore::Args) -> i32 {
-        #[cfg(target_os = "wasi")]
-        super::file_operations::initialize_cwd("tee");
         #[cfg(target_os = "wasi")]
         let _stdout_reservation = match reserve_closed_stdout() {
             Ok(reservation) => reservation,
