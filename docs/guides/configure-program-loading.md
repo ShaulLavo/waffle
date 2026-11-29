@@ -4,10 +4,10 @@ Choose the programs your page installs. Unlisted programs are absent. Waffle nev
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
-import { coreutils } from "waffle-coreutils";
-import { ripgrep } from "waffle-ripgrep";
-import { sed } from "waffle-sed";
-import { findutils } from "waffle-findutils";
+import { coreutils } from "@waffle-os/coreutils";
+import { ripgrep } from "@waffle-os/ripgrep";
+import { sed } from "@waffle-os/sed";
+import { findutils } from "@waffle-os/findutils";
 
 const runtime = createRuntime({
   programs: { preload: [coreutils.pick("ls", "cat", "echo")], onDemand: [ripgrep, sed, findutils] },
@@ -27,7 +27,7 @@ To schedule work during idle time, call `preload` from your own idle callback an
 ## Add programs after startup
 
 ```ts
-import { base } from "waffle-base";
+import { base } from "@waffle-os/base";
 
 await runtime.programs.onDemand(coreutils.pick("wc"));
 await runtime.programs.preload(sed);
@@ -97,18 +97,18 @@ await runtime.programs.onDemand(python);
 Git is a script package. Register your interpreter and its regular executable file explicitly before using Git.
 
 ```ts
-import { createGitPackage } from "waffle-git/program";
+import { createGitPackage } from "@waffle-os/git/program";
 const git = createGitPackage({ interpreter: "/bin/bun" });
 await runtime.programs.onDemand(git);
 ```
 
-Git lookup checks the declared interpreter's live registration without fetching Git's script, preparing a payload, or loading the interpreter. Git preload and execution prepare the script and resolve that existing interpreter. Its registered adapter launches the process. No hidden Bun or Python instance is created. A missing interpreter produces normal missing-executable admission.
+Git lookup checks the declared interpreter's live registration without fetching Git's script, preparing a payload, or loading the interpreter. Git preload and execution prepare the script and resolve that existing interpreter. Its registered adapter launches the process. No hidden interpreter instance is created. A missing interpreter produces normal missing-executable admission.
 
 The lower-level `registerProgram` and `installPrograms` APIs remain available for caller-driven registration and installation. They do not implicitly install base. The collection does not own registrations created outside it. Live filesystem admission still governs all execution, including symlinks, user-written shebang scripts, deleted markers, and non-runnable files.
 
 ## Publish family metadata
 
-Family packages create their catalog with `defineProgramPackage` from `@waffle-os/runtime/programs`. The entry can describe a family without starting a runtime. Bun can read its source before preparing Node exports. Node consumers use the prepared catalog module. Picks preserve the same package identity across source and prepared entrypoints.
+Family packages create their catalog with `defineProgramPackage` from `@waffle-os/runtime/programs`. Picks preserve the same package identity across source and prepared entrypoints.
 
 ## Install trusted host commands
 

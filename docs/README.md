@@ -1,56 +1,61 @@
-# Waffle docs
+# Waffle documentation
 
-Start with [Getting started](getting-started.md). It builds a page that runs a runtime in about a screen of code. Each section below holds one kind of page.
+Waffle is a POSIX and WASI operating-system kernel built natively for WebAssembly in the browser. A page creates one runtime with `createRuntime()`, and guest processes borrow its shared filesystem, process table, pipes, sockets, terminals, and loopback network.
+
+Start with [Getting started](getting-started.md) to run your first WASI program in a browser tab.
 
 ## Start here
 
-- [Getting started](getting-started.md): tutorial. Build and serve a page that writes and reads a file.
-- [Historical status snapshot](status.md) preserves November 2026 notes around `0.0.110`.
-- [Troubleshooting](troubleshooting.md): the messages you can hit and their fixes.
+- [Getting started](getting-started.md): install `@waffle-os/runtime`, enable the Vite plugin or manual workers, write files, and run a WASI command.
+- [How Waffle works](concepts.md): why Waffle targets native WebAssembly instead of CPU emulation, ownership rules, spawn lifecycle, and two-step process kills.
+- [Status and roadmap](status.md): what ships today, measured footprint and latency numbers, browser test matrix, known limits, and planned work (Wafflify `fork()`, JSPI, SAFE storage).
+- [Troubleshooting](troubleshooting.md): exact error messages and their fixes.
+
+## Core subsystems
+
+- [Architecture and package map](architecture.md): redesigned `@waffle-os/runtime` entry points, capability projections, WASI adapter, and subsystem boundaries.
+- [Filesystem modes](vfs.md): `"memory"` and `"fast"` guarantees, IndexedDB and OPFS formats, POSIX modes, lossless byte filenames, advisory/OFD locks, and `VfsError` codes.
+- [Storage ownership and lifecycle](storage.md): multi-tab `whenBusy` policies (`"takeover"`, `"wait"`, `"attach"` failover), `flush()`, `writeFileDurable()` receipts, and `@waffle-os/runtime/workspaces`.
+- [Processes and IPC](processes.md): PIDs, supervisor, jobs, POSIX signals, cooperative interrupt rewriting, shared-memory pipes, `AF_UNIX` sockets, guest PTYs, WASI threads, memory groups, and dynamic linking.
+- [Networking](network.md): lazy Rust `wasm32` TCP/IP stack, runtime-scoped `127.0.0.1` loopback listeners, listener snapshots, and host-injected outbound relays (`@waffle-os/relay`).
+- [Programs and userland](programs.md): `@waffle-os/base` (35 MIT/BSD commands), opt-in upstream packages (`awk`, `jq`, `bsdtar`, `diffutils`, `python`, `git`, `gh`, `curl`, `procps`), and the automated SPDX and source-first release gate.
 
 ## Guides
 
-- [Run a WASI program](guides/run-a-wasi-program.md): register a compiled program, spawn it, read its output and exit status.
-- [Persist the filesystem](guides/persist-the-filesystem.md): keep files between page loads and handle a second tab.
-- [Install program packages](guides/install-program-packages.md): put a package's programs on `PATH` and load each one on first run.
-
-## Concepts
-
-- [How Waffle works](concepts.md): ownership, the services, the life of a spawn, and why kills take two steps.
+- [Run an installed Wasm command](guides/run-an-installed-command.md): use `runtime.run()` and `runtime.spawn()` with streams, deadlines, signals, and compiled modules.
+- [Persist the filesystem](guides/persist-the-filesystem.md): keep files across reloads with `mode: "fast"`, durable write receipts, multi-tab `"attach"` failover, and idle workspace administration.
+- [Install program packages](guides/install-program-packages.md): declare and install WASI program packages onto a runtime with zero eager downloads.
+- [Configure program loading](guides/configure-program-loading.md): mix `preload` and `onDemand`, bound URL downloads, inspect handles, and install trusted host commands.
+- [Run a WASI program](guides/run-a-wasi-program.md): compile a custom WAT/WASI module, register it on a runtime, bind launch sockets, and run it.
+- [Keep program session state](guides/keep-program-session-state.md): bind workspace reopen, program loading, and startup observers to one page session.
 
 ## Reference
 
-Dry and exact. Each page mirrors the code it describes.
-
-- [Host ABI](host-abi.md): guest imports, wait results, startup errors and the permission query.
-- [Architecture and API notes](architecture.md): package entries, WASI adapter, processes, signals, pipes and the shared filesystem service.
-- [Filesystem modes](vfs.md): `fast`, `safe` and `memory`, descriptors, persisted formats and typed errors.
-- [Storage ownership and lifecycle](storage.md): `whenBusy`, waiting, takeover, cancellation and disposal.
-- [WorkspaceVfs](workspace-vfs.md): read-only snapshots, version leases and change feeds.
-- [Workspace search](workspace-search.md): pull-driven live search over a `WorkspaceVfs`.
-- [Permissions](permissions.md): mode bits and effective access.
-- [Process identity](process-context.md): `hostIdentity` and process metadata.
-- [Runtime startup](runtime-startup.md): `onStartupStage` stages and timestamps.
-- [Memory groups](memory-groups.md): shared Wasm memory across member processes, limits and lifetime.
-- [Networking](network.md): runtime-scoped loopback sockets, helpers and previews.
-- [Browser TCP addresses](browser-network-addresses.md): bind rules and address reporting.
-- [Guest libc](wasi-libc.md): descriptor placement and the patched preopen scan.
-
-## Internals
-
-For people who change Waffle. These pages describe code that is internal to the package.
-
-- [Development](development.md): setup, checks, repository layout.
-- [Quality gates](quality.md): lint, format, type, unused-code and duplicate checks.
-- [Source provenance](bun-patches.md): copied and adapted code, with upstream revisions.
-- [Private process authority](private-authority.md): why authority never passes through guest-mutable builtins.
-- [IndexedDB immutable chunks](indexeddb-chunks.md): on-disk chunk format and range reads.
-- [OPFS payload ranges](opfs-ranges.md): range reads on the internal OPFS backend.
-- [OPFS close ownership](opfs-close.md): failed-close handling on the internal OPFS backend.
+- [Host ABI](host-abi.md): guest WASI and `runtime_*` imports, wait results, startup errors, locks, watches, and permission queries.
+- [Preview URL contract](preview.md): `@waffle-os/runtime/preview` and `@waffle-os/runtime/preview/sw` routing to in-tab guest HTTP servers.
+- [Committed filesystem watches](filesystem-watch.md): recursive `runtime.filesystem.watch()` and low-level watch semantics.
+- [WorkspaceVfs](workspace-vfs.md): read-only snapshots, version leases, and change feeds.
+- [Workspace search](workspace-search.md): pull-driven parallel search over a `WorkspaceVfs` via `@waffle-os/runtime/search`.
+- [Permissions](permissions.md): POSIX mode bits (`0777` files, `01777` directories), umask, and effective access checks.
+- [Unix-domain stream sockets](unix-sockets.md): pathname and Linux abstract `AF_UNIX` sockets inside a runtime.
+- [Waiting terminal control](terminal-control.md) and [Terminal lifetime](terminal-lifetime.md): guest PTY sessions and page-side `TerminalAuthority`.
+- [Memory groups](memory-groups.md) and [Dynamic linking](linking.md): shared `WebAssembly.Memory` groups and position-independent shared libraries.
+- [Shared-memory reservations](shared-memory.md): page-wide ledger and Safari address-space sizing rules.
+- [Process identity](process-context.md) and [Process observation](process-observation.md): `hostIdentity`, start-state diagnostics, and operation observation.
+- [Runtime startup](runtime-startup.md): `onStartupStage` milestones and timestamps.
+- [Browser TCP addresses](browser-network-addresses.md), [Loopback fetch](loopback-fetch.md), [Network lookup](network-lookup.md), and [Network module ABI](network-module.md).
+- [Guest libc](wasi-libc.md): patched `wasi-libc` preopen scanning and `runtime_proc.cwd` startup.
 
 ## Decisions
 
-- [001. Install as an exact-commit Git dependency](adr/001-install-as-an-exact-commit-git-dependency.md)
-- [002. The page owns one runtime and guests borrow capabilities](adr/002-page-owns-one-runtime.md)
-- [003. Select filesystem guarantees, not storage backends](adr/003-select-filesystem-guarantees-not-backends.md)
-- [004. Load the process service on first spawn](adr/004-load-the-process-service-on-first-spawn.md)
+- [Development](development.md): repository layout, toolchains, verification commands, and browser suites.
+- [Quality gates](quality.md): lint, structural checks (`unknot`), formatting, type checks, and bundle budgets.
+- [Private process authority](private-authority.md): keeping runtime capabilities away from guest-mutable JavaScript builtins.
+- [Source provenance](bun-patches.md): upstream sources, revisions, patches, and license notices.
+- [Architecture Decision Records (ADRs)](adr/):
+  - [001. Exact-commit Git pins and package distribution](adr/001-install-as-an-exact-commit-git-dependency.md)
+  - [002. The page owns one runtime and guests borrow capabilities](adr/002-page-owns-one-runtime.md)
+  - [003. Select filesystem guarantees, not storage backends](adr/003-select-filesystem-guarantees-not-backends.md)
+  - [004. Load the process service on first spawn](adr/004-load-the-process-service-on-first-spawn.md)
+  - [005. Lazy Rust WebAssembly network module](adr/005-lazy-rust-wasm-network.md)
+  - [006. Outbound TCP through an injected connector](adr/006-outbound-tcp-through-an-injected-connector.md)

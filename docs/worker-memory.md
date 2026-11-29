@@ -7,7 +7,8 @@
 Use the existing page-owned `Runtime` and your bundled generic worker URL:
 
 ```ts
-import type { GuestLauncher, Runtime } from "@waffle-os/runtime";
+import type { Runtime } from "@waffle-os/runtime";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
 
 function genericLauncher(workerUrl: string): GuestLauncher {
   return (context, service) =>

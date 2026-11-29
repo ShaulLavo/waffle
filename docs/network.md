@@ -147,7 +147,7 @@ validation, and lifetime rules.
 The page can supply `connect?: NetConnect` alongside its fetch policy:
 
 ```ts
-import type { NetConnect } from "@waffle-os/runtime/adapter/net";
+import type { NetConnect } from "@waffle-os/runtime/network";
 
 const connect: NetConnect = appConnect;
 const helper = network.createHelper({ ring, fetch: fetchPolicy, connect });

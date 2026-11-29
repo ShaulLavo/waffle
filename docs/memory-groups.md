@@ -2,11 +2,11 @@
 
 A memory group is one `shared: true` `WebAssembly.Memory` that several processes run in. Each member process instantiates its own position-independent (PIE) image into the group at its own base. It keeps its own statics, stack, function table, heap, descriptors and filesystem identity. Shared regions are carved from the same memory, so every member addresses a region's bytes at the same address, and `memory.atomic.wait32`/`notify` work across members natively.
 
-Groups are optional and pay-for-use. Nothing is created until a launch asks for one. The member implementation loads only in workers that join a group.
+Groups are optional and pay-for-use. Nothing is created until a launch asks for one. The worker-side member support loads only in members.
 
 ## Launch members
 
-A trusted adapter asks for membership in `launchWorker`. Members load through [the link plan](linking.md): the request carries a link plan, and the worker composes `linkedWorkerHooks()`.
+A trusted adapter asks for membership in `launchWorker`. Members load through [dynamic linking](linking.md): the request carries a link plan, and the worker composes `linkedWorkerHooks()`.
 
 ```ts
 const plan = await prepareLinkPlan({ core, libraries, reserve });

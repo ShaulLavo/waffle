@@ -92,21 +92,28 @@ before its final durable save and native storage close. A failed drain or final 
 does not initiate native close. A failed native close remains the original failure.
 These ordinary paths do not finalize private publication owners.
 
-## Inspect and delete an idle workspace
+## Inspect, seed, and delete idle workspaces
 
-Import idle workspace administration from `@waffle-os/runtime/workspaces`.
-`listWorkspaceNames("fast")` returns discovery candidates, including names whose native
-connection is busy. Use `openIdleWorkspace()` to check each name. A handle with
-`status: "open"` holds an exclusive claim until it closes. The result can also be
-`"busy"`, `"missing"`, `"exists"` for a create collision, or `{ status: "unreadable", error }`.
+Import idle workspace administration from `@waffle-os/runtime/workspaces` on landing pages and recovery UIs. It is verified in CI never to import `runtime.ts`, `process-broker`, or `shared-fs` (99.3 KB gzip standalone).
+
+- `listWorkspaceNames("fast")` returns discovery candidates, including names whose native connection is busy or unreadable, so a UI can show live-tab badges or recovery actions.
+- `storedWorkspaces("fast")` validates FAST storage and returns only currently readable, idle workspace names.
+- `openIdleWorkspace(selection, options)` opens a read-only handle (`IdleWorkspace`, `status: "open"`) or, with `{ writable: true }` / `{ writable: true, create: "new" }`, a lock-held `WritableIdleWorkspace` under both IndexedDB and OPFS exclusive claims. The result can also be `"busy"`, `"missing"`, `"exists"` (for a create collision), or `{ status: "unreadable", error }`.
+- `exportWorkspaceRecovery()` streams raw IndexedDB records from a verified unreadable workspace and leaves the stored workspace intact.
+- `deleteUnreadableWorkspace(selection, { scope })` takes a fresh claim and checks that the workspace is still unreadable (`INVALID_VFS_FORMAT`) before removing it. It defaults to IndexedDB only; pass `scope: "all"` to include named OPFS storage.
+- `deleteWorkspace(selection, { beforeDelete, signal, openTimeoutMs })` claims both stores before running `beforeDelete`, removes OPFS first and then IndexedDB, and returns `{ status: "queued", settled }` if an external raw connection blocks native deletion while claims stay held.
 
 ```ts
 import { listWorkspaceNames, openIdleWorkspace } from "@waffle-os/runtime/workspaces";
 
 for (const name of await listWorkspaceNames("fast")) {
   const workspace = await openIdleWorkspace({ mode: "fast", name });
-  if (typeof workspace === "string" || workspace.status !== "open") continue;
-  const cursor = workspace.walk("/");
+  if (typeof workspace === "string") continue;
+  if (workspace.status === "unreadable") {
+    console.warn(name, "is unreadable:", workspace.error.code);
+    continue;
+  }
+  const cursor = workspace.walk("/", { ignoreRoots: ["/app/node_modules"] });
   try {
     for (;;) {
       const page = await cursor.next();
@@ -120,17 +127,62 @@ for (const name of await listWorkspaceNames("fast")) {
 }
 ```
 
-Read-only handles do not create, upgrade, or repair storage. To create a workspace
-under an exclusive claim, pass `{ writable: true, create: "new" }`. The returned handle
-can populate and flush it before releasing the claim, or call `delete()` to roll back.
+Read-only handles do not create, upgrade, or repair storage. Opening and reading use only readonly transactions, allocate no epoch or file identity, and perform no migration, garbage collection, or recovery commit. A legacy or recovered tree is inspected in place, including when the origin refuses new writes. Payload corruption is reported when its bytes are read.
 
-`exportWorkspaceRecovery()` streams raw IndexedDB records from a verified unreadable
-workspace and leaves the stored workspace intact. `deleteUnreadableWorkspace()` takes
-a fresh claim and checks that the workspace is still unreadable before removing it.
-It defaults to IndexedDB only. Pass `scope: "all"` to include named OPFS storage.
-`deleteWorkspace()` claims both stores before it runs `beforeDelete` and removes OPFS
-first. A result with `status: "queued"` carries a `settled` promise for native deletion
-and claim release.
+To create a workspace under an exclusive claim, pass `{ writable: true, create: "new" }`. The returned `WritableIdleWorkspace` can populate and flush it before releasing the claim, or call `delete()` to roll back under both claims.
+
+```ts
+import { createRuntime } from "@waffle-os/runtime";
+import {
+  deleteUnreadableWorkspace,
+  exportWorkspaceRecovery,
+  type WorkspaceRecoveryRecord,
+} from "@waffle-os/runtime/workspaces";
+
+// Application-provided: resolves only after a confirmed, lossless save (for example writing
+// to a user-selected File System Access handle or confirmed remote upload, not merely
+// triggering a browser download that may still fail or be cancelled).
+declare function saveRecoveryBackup(
+  name: string,
+  records: readonly WorkspaceRecoveryRecord[],
+): Promise<void>;
+
+let runtime = createRuntime({ filesystem: { mode: "fast", name } });
+const failure = await runtime.filesystem.ready().then(
+  () => undefined,
+  (error) => error,
+);
+if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Export recovery data and start fresh?")) {
+  // Disposing a failed runtime rethrows its startup error; rethrow only unexpected failures.
+  await runtime.dispose().catch((disposeError) => {
+    if (disposeError !== failure) throw disposeError;
+  });
+  const records: WorkspaceRecoveryRecord[] = [];
+  const exported = await exportWorkspaceRecovery(
+    { mode: "fast", name },
+    {
+      write: (record) => {
+        records.push(record);
+      },
+    },
+  );
+  if (exported !== "exported") {
+    console.warn("Skipped delete; recovery export returned:", exported);
+  } else {
+    // Wait for your confirmed, lossless save before deleting IndexedDB.
+    await saveRecoveryBackup(name, records);
+    // Default scope removes IndexedDB only, matching what exportWorkspaceRecovery saved.
+    const result = await deleteUnreadableWorkspace({ mode: "fast", name });
+    const finalResult = typeof result === "object" ? await result.settled : result;
+    if (finalResult === "deleted" || finalResult === "missing") {
+      runtime = createRuntime({ filesystem: { mode: "fast", name } });
+    } else {
+      // "busy" (another tab claimed it) or "readable" (recovered before reset)
+      console.warn("Workspace was not deleted:", finalResult);
+    }
+  }
+}
+```
 
 Every ordinary IndexedDB connection acquires shared maintenance ownership before opening the
 database or requesting its writer lock. Ordinary runtimes can still take over from each other.

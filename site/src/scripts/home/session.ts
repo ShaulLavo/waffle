@@ -1,6 +1,6 @@
 // The hero: a scripted demo session in the terminal, mirrored on the process-table drawing. Every
 // command lights a block per process it starts, a bridge per pipe, and file marks for what it
-// writes. `plans/site-live-shell.md` replaces the script with bash-web running on Waffle.
+// writes.
 import { cubeOf, fly, setBlock, setPipe, setTicks, tap } from "./board";
 import { Gate, gateOnView } from "./gate";
 import {
@@ -41,56 +41,63 @@ const PLAY_ICON = "M3 2l9 5-9 5z";
 const STEPS: readonly Step[] = [
   {
     cwd: "~",
-    cmd: 'echo "hi from a tab" | tr a-z A-Z',
+    cmd: 'echo "native wasm" | tr a-z A-Z',
     procs: [
       ["echo", [1, 2]],
       ["tr", [2, 2]],
     ],
     pipes: [[1, 2]],
-    out: ["HI FROM A TAB"],
+    out: ["NATIVE WASM"],
   },
   {
     cwd: "~",
-    cmd: "git init -q notes && cd notes",
-    next: "~/notes",
+    cmd: "git init -q repo && cd repo",
+    next: "~/repo",
     procs: [["git", [2, 1]]],
     pipes: [],
     out: [],
     files: 14,
   },
   {
-    cwd: "~/notes",
-    cmd: 'echo "print(6 * 7)" > answer.py',
+    cwd: "~/repo",
+    cmd: 'echo "print(6 * 7)" > calc.py',
     procs: [],
     pipes: [],
     out: [],
     files: 15,
   },
-  { cwd: "~/notes", cmd: "python answer.py", procs: [["python", [3, 2]]], pipes: [], out: ["42"] },
+  { cwd: "~/repo", cmd: "python calc.py", procs: [["python", [3, 2]]], pipes: [], out: ["42"] },
   {
-    cwd: "~/notes",
-    cmd: "ls | grep py | wc -l",
+    cwd: "~/repo",
+    cmd: "rg -l print | xargs wc -l",
     procs: [
-      ["ls", [0, 3]],
-      ["grep", [1, 3]],
+      ["rg", [0, 3]],
+      ["xargs", [1, 3]],
       ["wc", [2, 3]],
     ],
     pipes: [
       [0, 3],
       [1, 3],
     ],
-    out: ["1"],
+    out: ["1 calc.py"],
   },
   {
-    cwd: "~/notes",
-    cmd: 'git add . && git commit -qm "first"',
-    procs: [["git", [2, 1]]],
+    cwd: "~/repo",
+    cmd: "tar -czf out.tgz calc.py",
+    procs: [["tar", [2, 1]]],
     pipes: [],
     out: [],
-    files: 21,
+    files: 16,
   },
-  { cwd: "~/notes", cmd: "cd", next: "~", procs: [], pipes: [], out: [] },
-  { cwd: "~", cmd: "rm -rf notes", procs: [["rm", [3, 1]]], pipes: [], out: [], files: 0 },
+  {
+    cwd: "~/repo",
+    cmd: "ls out.tgz",
+    procs: [["ls", [3, 1]]],
+    pipes: [],
+    out: ["out.tgz"],
+  },
+  { cwd: "~/repo", cmd: "cd", next: "~", procs: [], pipes: [], out: [] },
+  { cwd: "~", cmd: "rm -rf repo", procs: [["rm", [3, 1]]], pipes: [], out: [], files: 0 },
 ];
 
 /** The gauges in the reduced-motion frame, matching the pipeline it shows. */
@@ -156,7 +163,6 @@ class Session {
     const [x, y] = this.hero.pt(SHELL[0] + 0.5, SHELL[1] + 0.5, CUBE);
     const stem = 34 * this.hero.tagScale;
     shellTag?.setAttribute("transform", `translate(${x.toFixed(1)},${(y - stem).toFixed(1)})`);
-    // The stem stops at the back corner of the top face.
     const stemEnd = stem - (1 - 2 * INSET) * 0.5 * this.hero.unit;
     shellTag?.querySelector("line")?.setAttribute("y2", String(stemEnd));
   }
@@ -216,7 +222,6 @@ class Session {
     await this.sleep(280);
   }
 
-  /** The answer travels back from the last process in the line to the shell. */
   async answer(step: Step): Promise<void> {
     const last = step.procs.at(-1);
     if (!step.out.length || !last) return;
@@ -247,7 +252,6 @@ class Session {
   }
 
   async loop(): Promise<void> {
-    // Start as if the session had already run once, so the terminal is full.
     this.lines = transcript(STEPS.slice(2));
     this.pid = 9;
     this.gauge("spawned", this.pid);
@@ -288,13 +292,11 @@ export function startSession(reduced: boolean): void {
   const session = new Session(plate);
   const pause = element("pause", HTMLButtonElement);
   if (reduced) {
-    // Nothing runs with reduced motion, so there is nothing to pause.
     pause.hidden = true;
     session.still();
     return;
   }
   bindPause(pause, session.gate);
-  // CSS loops (the caret and the pipe dots) stop whenever the session does.
   session.gate.onChange((open) => stage.classList.toggle("paused", !open));
   gateOnView(session.gate, stage, 0);
   void session.loop();

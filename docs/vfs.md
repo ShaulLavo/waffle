@@ -1,20 +1,29 @@
 # Filesystem modes
 
-Choose a filesystem mode when you create the runtime.
+Choose guarantees, not a browser storage API.
 
 ```ts
-import { createRuntime, getVfsDescriptor } from "@waffle-os/runtime";
+import { createRuntime, getVfsDescriptor, VfsError } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
-  filesystem: { name: "workspace", mode: "fast", whenBusy: "wait" },
+  filesystem: { name: "workspace", mode: "fast", whenBusy: "attach" },
 });
 const selected = runtime.filesystem.vfs;
-const memoryContract = getVfsDescriptor("memory");
+const fastContract = getVfsDescriptor("fast"); // Inspect guarantees without opening storage
 ```
 
-The runtime defaults to `"memory"`. Set `mode: "fast"` to keep workspace data in IndexedDB.
-Memory mode accepts no `whenBusy` option. Custom page adapters can construct
-`SharedFilesystem` from `@waffle-os/runtime/adapter/host` with explicit filesystem options.
+`mode` is `"memory" | "fast" | "safe"`. In `createRuntime()`, omitting `mode` selects `"memory"` so demos and tests never touch IndexedDB accidentally; pass `mode: "fast"` explicitly for persistence. `getVfsDescriptor()` with no argument inspects `"fast"`. Memory is nonpersistent and accepts no `whenBusy`. Backend names are not accepted modes.
+
+## POSIX capabilities across implemented modes
+
+Implemented Waffle VFS modes (`"memory"` and `"fast"`; `"safe"` is reserved and throws `UNSUPPORTED_VFS`) share the same in-memory kernel tree and support:
+
+- **Rooted atomic operations:** Editor and guest edits bind to a root directory inside the filesystem owner, validating paths, versions, and rename destinations atomically.
+- **Recursive watches:** `runtime.filesystem.watch(path, options)` tracks committed edits from both page code and guest workers, with sequential async delivery and automatic reconnect/overflow resync barriers. See [Committed filesystem watches](filesystem-watch.md).
+- **POSIX modes, umask, and access:** Regular files support `0777`, directories support `01777`, and symlinks/sockets support `0600`. See [Permissions](permissions.md).
+- **Lossless raw-byte pathnames:** Filenames preserve raw bytes (including WTF-8 projection for legacy IndexedDB upgrades) across storage, archives, and WASI calls.
+- **Advisory and OFD file locks (exclusive-owner backends):** `"memory"` and `"fast"` under `"takeover"` or `"wait"` support both `flock` (`LOCK_SH`, `LOCK_EX`, `LOCK_NB`, `LOCK_UN`) and `fcntl` byte-range / open-file-description (OFD) locks with deadlock detection (`EDEADLK`) and process-close release. Multi-tab `"attach"` mode returns `ENOTSUP` for advisory and OFD locks (see [Host ABI](host-abi.md#advisory-file-locks)).
+- **Hard links and symlinks:** `path_link`, `path_symlink`, `path_readlink`, and `path_realpath` work across implemented backends.
 
 ## Guarantees and current availability
 

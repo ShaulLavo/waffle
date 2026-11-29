@@ -6,17 +6,16 @@ A late preparation result belongs to the session that started it.
 
 The executable [program-session example](../../packages/waffle/examples/program-session.ts)
 wraps Waffle's existing program collection. Copy it into your application and change
-its import from `../index.js` to `waffle`. It is application code, not an additional
+its import from `../index.js` to `@waffle-os/runtime`. It is application code, not an additional
 SDK entry point.
 
 ```ts
 import { ProgramSession } from "./program-session";
-import { ripgrep } from "waffle-ripgrep";
+import { ripgrep } from "@waffle-os/ripgrep";
 
 const session = new ProgramSession();
 await session.open({
   filesystem: { mode: "fast", name: "workspace", whenBusy: "wait" },
-  workers: { fs: "/fs-worker.js" },
   programs: { onDemand: [ripgrep] },
 });
 await session.preload("rg");

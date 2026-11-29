@@ -1,7 +1,8 @@
 ---
-// The landing page. Static HTML; the drawings and the demo session are drawn by the scripts in
-// src/scripts/home/. The code sample is the createRuntime example from docs/getting-started.md,
-// read and highlighted at build time, so it cannot drift from the tutorial.
+// The landing page for waffle.shaulavo.dev.
+// Static HTML; the isometric process-table, subsystem plates, API tabs, and userland filter are
+// driven by typed modules in src/scripts/home/. The primary code example is read directly from
+// docs/getting-started.md at build time so site and documentation never drift.
 import { Code } from "astro:components";
 import gettingStarted from "../../../docs/getting-started.md?raw";
 
@@ -9,58 +10,95 @@ const GITHUB = "https://github.com/ShaulLavo/waffle";
 const DOCS = `${GITHUB}/blob/main/docs`;
 const PACKAGES = `${GITHUB}/tree/main/packages`;
 const BASH_WEB = "https://github.com/ShaulLavo/bash-web";
-const BUN_DEMO = "https://bun.sprockt.dev/";
+const BUN_SITE = "https://bun.shaulavo.dev/";
+const SPROCKT_SITE = "https://sprockt.dev/";
 const START = `${DOCS}/getting-started.md`;
+const STATUS = `${DOCS}/status.md`;
 
-const snippet = Array.from(
+const quickstartSnippet = Array.from(
   gettingStarted.matchAll(/```ts\n([\s\S]*?)\n```/g),
   (match) => match[1] ?? "",
 ).find((code) => code.includes("createRuntime("));
-if (!snippet)
+if (!quickstartSnippet) {
   throw new Error("docs/getting-started.md has no TypeScript block calling createRuntime");
-const lineCount = snippet.split("\n").filter((line) => line.trim() !== "").length;
-const numberWords = [
-  "Zero",
-  "One",
-  "Two",
-  "Three",
-  "Four",
-  "Five",
-  "Six",
-  "Seven",
-  "Eight",
-  "Nine",
-  "Ten",
-  "Eleven",
-  "Twelve",
-  "Thirteen",
-  "Fourteen",
-  "Fifteen",
-  "Sixteen",
-  "Seventeen",
-  "Eighteen",
-  "Nineteen",
-  "Twenty",
-];
-const lineWord = numberWords[lineCount];
-if (!lineWord)
-  throw new Error(`The getting-started sample has ${lineCount} lines; add its number word`);
+}
 
-// Shiki theme in the page palette: keywords blue, strings mint, calls butter.
+const viteSnippet = `import { defineConfig } from "vite";
+import { waffle } from "@waffle-os/runtime/vite";
+
+// Adds COOP/COEP/CORP headers (including 304), excludes
+// Waffle packages from optimizeDeps, and emits single-file
+// workers for WebKit compatibility.
+export default defineConfig({
+  plugins: [waffle()],
+});`;
+
+const persistSnippet = `import { createRuntime } from "@waffle-os/runtime";
+import { listWorkspaceNames } from "@waffle-os/runtime/workspaces";
+
+// Zero runtime.ts bytes loaded on landing pages
+const saved = await listWorkspaceNames("fast");
+
+const runtime = createRuntime({
+  filesystem: {
+    mode: "fast",
+    name: saved[0] ?? "workspace",
+    whenBusy: "attach", // Multi-tab Host/Peer with automatic failover
+  },
+});
+
+const receipt = await runtime.filesystem.writeFileDurable("/note.txt", "saved\\n");
+const watcher = runtime.filesystem.watch("/", {
+  recursive: true,
+  onEvents: (events) => console.log(events),
+  onResync: (reason) => console.log("resync:", reason),
+});`;
+
+const processesSnippet = `import { createRuntime } from "@waffle-os/runtime";
+import { base } from "@waffle-os/base";
+
+const runtime = createRuntime({
+  programs: { onDemand: [base] },
+});
+
+await runtime.filesystem.mkdirp("/src");
+await runtime.filesystem.writeFile("/src/todo.txt", "TODO: ship release\\n");
+
+// Stream output and send POSIX signals to a live process
+const proc = runtime.spawn("/usr/bin/rg", ["TODO", "/src"], {
+  stdout: {
+    limitBytes: 0,
+    onChunk(bytes) {
+      console.log(new TextDecoder().decode(bytes));
+    },
+  },
+  deadlineMs: 5_000,
+});
+
+const { exit } = await proc.result;`;
+
+const codeTabs = [
+  { id: "quickstart", label: "Quickstart", file: "app.ts", code: quickstartSnippet },
+  { id: "vite", label: "Vite plugin", file: "vite.config.ts", code: viteSnippet },
+  { id: "storage", label: "Storage & watch", file: "workspace.ts", code: persistSnippet },
+  { id: "processes", label: "Spawn & signals", file: "search.ts", code: processesSnippet },
+];
+
+// Shiki theme in the page palette: keywords soft ice, strings mint, calls warm butter.
 const codeTheme = {
   name: "waffle-night",
   type: "dark" as const,
-  colors: { "editor.background": "#111319", "editor.foreground": "#DCDFEA" },
+  colors: { "editor.background": "#11131a", "editor.foreground": "#dcdfea" },
   settings: [
-    { settings: { foreground: "#DCDFEA", background: "#111319" } },
-    { scope: ["comment"], settings: { foreground: "#7C7F92" } },
+    { settings: { foreground: "#dcdfea", background: "#11131a" } },
+    { scope: ["comment"], settings: { foreground: "#83879c" } },
     {
       scope: ["keyword", "storage", "storage.type", "keyword.control", "keyword.operator.new"],
-      settings: { foreground: "#9DB4FF" },
+      settings: { foreground: "#9db4ff" },
     },
     {
       scope: ["string", "string.quoted", "string punctuation.definition.string"],
-      settings: { foreground: "#58E0A7" },
+      settings: { foreground: "#58e0a7" },
     },
     {
       scope: [
@@ -70,115 +108,297 @@ const codeTheme = {
         "entity.name.type",
         "support.class",
       ],
-      settings: { foreground: "#FFC53D" },
+      settings: { foreground: "#ffc53d" },
     },
     {
       scope: ["punctuation", "meta.brace", "keyword.operator", "variable", "support.variable"],
-      settings: { foreground: "#DCDFEA" },
+      settings: { foreground: "#dcdfea" },
     },
   ],
 };
 
-const parts = [
+const comparisonRows = [
   {
-    name: "bash-web",
-    note: "Our shell, with real pipes between programs",
-    kind: "Shell",
-    href: BASH_WEB,
+    approach: "Whole-machine emulators (v86, QEMU)",
+    kernel: "Linux, emulated",
+    userland: "Unmodified x86/ARM, emulated",
+    download: "10+ MB",
+    speed: "Emulated kernel and user CPU",
+    highlight: false,
   },
   {
-    name: "bun",
-    note: "Our browser build of Bun. Runs TypeScript in the tab",
-    kind: "Runtime",
-    href: BUN_DEMO,
+    approach: "Linux-in-Wasm + CPU emulator (unkernel)",
+    kernel: "Linux, native Wasm",
+    userland: "ARM64 binaries, emulated + JIT",
+    download: "~10 MB (kernel + Alpine)",
+    speed: "Fast syscalls, emulated user compute",
+    highlight: false,
   },
   {
-    name: "python",
-    note: "CPython 3.15 and its standard library",
-    kind: "Package",
-    href: `${PACKAGES}/python`,
+    approach: "Per-tool WASI shims",
+    kernel: "None",
+    userland: "Isolated WASI modules",
+    download: "Per-tool shim only",
+    speed: "Native Wasm, no shared OS state",
+    highlight: false,
   },
   {
-    name: "git",
-    note: "init, commit, diff, merge, stash",
-    kind: "Package",
-    href: `${PACKAGES}/git`,
+    approach: "Waffle",
+    kernel: "Native browser OS kernel",
+    userland: "Native Wasm / WASI userland",
+    download: "18.7 KB core (+151 KB VFS)",
+    speed: "Native browser Wasm speed, zero CPU emulation",
+    highlight: true,
   },
-  {
-    name: "coreutils",
-    note: "ls, cat, cp, sort, wc, tr and more",
-    kind: "Package",
-    href: `${PACKAGES}/coreutils`,
-  },
-  { name: "findutils", note: "find and xargs", kind: "Package", href: `${PACKAGES}/findutils` },
-  { name: "grep", note: "Search lines by pattern", kind: "Package", href: `${PACKAGES}/grep` },
-  {
-    name: "ripgrep",
-    note: "Recursive search, ripgrep 15.2",
-    kind: "Package",
-    href: `${PACKAGES}/ripgrep`,
-  },
-  { name: "sed", note: "Stream editor, from uutils", kind: "Package", href: `${PACKAGES}/sed` },
-  { name: "jq", note: "JSON queries, jq 1.8.2", kind: "Package", href: `${PACKAGES}/jq` },
 ];
 
 const details = [
   {
     id: "detail-a",
-    topic: "process",
-    caption: "spawn, run, exit 0",
-    title: "Real processes",
-    text: "Each program runs in its own worker with its own memory, a pid, an exit code and signals.",
+    topic: "processes",
+    meta: "pids · signals · pty",
+    title: "Real processes, signals, and PTYs",
+    text: "Every command runs in its own worker with a real PID, job ID, Linux signals, cooperative Wasm interrupt rewriting, guest PTYs, WASI threads, and shared-memory groups.",
   },
   {
     id: "detail-b",
     topic: "filesystem",
-    caption: "git writes, python reads",
-    title: "One shared filesystem",
-    text: "A filesystem worker owns the tree in shared memory. Every process reads and writes it directly.",
+    meta: "sab · multi-tab · locks",
+    title: "Shared-memory VFS and multi-tab storage",
+    text: "Lazy 16 MiB shared segments backed by memory, IndexedDB, or internal OPFS, with multi-tab leader failover, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks on exclusive backends.",
   },
   {
     id: "detail-c",
-    topic: "pipe",
-    caption: "buffer full, the writer waits",
-    title: "Pipes that block",
-    text: "Ring buffers in shared memory. A program waits while the page serves its call, so blocking WASI code runs unchanged.",
+    topic: "ipc",
+    meta: "64 kib rings · af_unix",
+    title: "Synchronous pipes and Unix sockets",
+    text: "64 KiB shared-memory pipe rings plus pathname and abstract AF_UNIX sockets. Guest workers block on Atomics.wait so unmodified Preview 1 programs using supported imports run without JSPI.",
   },
   {
     id: "detail-d",
     topic: "network",
-    caption: "request out, response back",
-    title: "Loopback TCP",
-    text: "A dev server in one process serves a preview in another, without leaving the tab.",
+    meta: "rust wasm · preview sw",
+    title: "Loopback TCP, previews, and relay",
+    text: "A lazy Rust wasm32 TCP stack serves 127.0.0.1 inside the tab, a Service Worker preview router connects browser frames to guest servers, and @waffle-os/relay adds opt-in outbound TCP.",
   },
 ];
 const detailLetters = ["A", "B", "C", "D"];
+
+const userland = [
+  {
+    name: "@waffle-os/base",
+    note: "35 everyday commands bundling coreutils, findutils, grep, ripgrep, and sed",
+    license: "MIT / BSD",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/base`,
+  },
+  {
+    name: "@waffle-os/coreutils",
+    note: "30 utilities from uutils 0.13.0, ncurses 6.6 clear, 9 checksums, and Waffle which",
+    license: "MIT",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/coreutils`,
+  },
+  {
+    name: "@waffle-os/findutils",
+    note: "find and xargs compiled to wasm32-wasip1",
+    license: "MIT",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/findutils`,
+  },
+  {
+    name: "@waffle-os/grep",
+    note: "FreeBSD grep 2.6.0-FreeBSD on WASI",
+    license: "BSD-2-Clause",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/grep`,
+  },
+  {
+    name: "@waffle-os/ripgrep",
+    note: "Recursive search from ripgrep 15.2.0",
+    license: "MIT / Unlicense",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/ripgrep`,
+  },
+  {
+    name: "@waffle-os/sed",
+    note: "Stream editor from uutils sed",
+    license: "MIT",
+    group: "base",
+    kind: "Base",
+    href: `${PACKAGES}/sed`,
+  },
+  {
+    name: "@waffle-os/awk",
+    note: "The One True Awk (20260426) on WASI (in-repo)",
+    license: "Lucent",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/awk`,
+  },
+  {
+    name: "@waffle-os/jq",
+    note: "Upstream jq 1.8.2 with bundled Oniguruma 6.9.10 (in-repo)",
+    license: "MIT / ICU / BSD",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/jq`,
+  },
+  {
+    name: "@waffle-os/tar",
+    note: "libarchive 3.8.11 bsdtar with built-in zlib 1.4 gzip (in-repo)",
+    license: "BSD / Zlib / CC0",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/tar`,
+  },
+  {
+    name: "@waffle-os/diffutils",
+    note: "GNU diff and cmp 3.12 with automated source provenance (in-repo)",
+    license: "GPL-3.0-or-later",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/diffutils`,
+  },
+  {
+    name: "@waffle-os/python",
+    note: "CPython 3.15.2 and its standard library, loaded on first run",
+    license: "PSF-2.0",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/python`,
+  },
+  {
+    name: "@waffle-os/git",
+    note: "Local Git CLI and API (init, commit, diff, merge, stash) on isomorphic-git 1.44.5",
+    license: "MIT",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/git`,
+  },
+  {
+    name: "@waffle-os/gh",
+    note: "Noninteractive GitHub CLI host command for browser agents and shells (in-repo)",
+    license: "MIT",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/gh`,
+  },
+  {
+    name: "@waffle-os/curl",
+    note: "Fetch-backed HTTP host command over guest streams (in-repo)",
+    license: "MIT",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/curl`,
+  },
+  {
+    name: "@waffle-os/procps",
+    note: "ps, pgrep, and pkill host commands inspecting the runtime process table (in-repo)",
+    license: "MIT",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/procps`,
+  },
+  {
+    name: "@waffle-os/relay",
+    note: "Optional authenticated HTTP and TCP outbound relay for Node, Bun, and Cloudflare Workers",
+    license: "MIT",
+    group: "optin",
+    kind: "Opt-in",
+    href: `${PACKAGES}/waffle-relay`,
+  },
+  {
+    name: "bash-web",
+    note: "Interactive POSIX and Bash shell with job control, pipelines, and terminal binding",
+    license: "MIT",
+    group: "ecosystem",
+    kind: "Ecosystem",
+    href: BASH_WEB,
+  },
+  {
+    name: "bun-wasm",
+    note: "Browser build of Bun running TypeScript, tests, and dev servers on Waffle",
+    license: "MIT",
+    group: "ecosystem",
+    kind: "Ecosystem",
+    href: BUN_SITE,
+  },
+  {
+    name: "Sprockt",
+    note: "Browser IDE combining Waffle multi-tab storage, Bash, Git, dev servers, and live previews",
+    license: "App",
+    group: "ecosystem",
+    kind: "Ecosystem",
+    href: SPROCKT_SITE,
+  },
+];
+
+const shippedItems = [
+  "Published on npm as @waffle-os/runtime with 19 public entry points and Vite plugin",
+  "Shared-memory VFS with memory, IndexedDB, internal OPFS, and multi-tab attach failover",
+  "Rooted atomic edits, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks",
+  "Processes, jobs, signals, Wasm interrupt rewriting, 64 KiB pipes, AF_UNIX sockets, and guest PTYs",
+  "Lazy Rust wasm32 loopback TCP, Service Worker previews, @waffle-os/relay, and WebGPU display bridge",
+  "Experimental WASI threads (9/9 passing on desktop Safari and iPhone Simulator Safari), memory groups, and dynamic linking",
+  "16 verified packages with automated SPDX license closure and source-first release gates",
+];
+
+const plannedItems = [
+  {
+    title: "Wafflify (POSIX fork() via cloneable Wasm continuations)",
+    detail:
+      "A standalone Rust Wasm pass on stock Clang and standard Wasm Exception Handling, paired with a zero-copy posix_spawn() fast path, to run unmodified GNU Bash 5.2/5.3, upstream C Git, and CPython os.fork().",
+  },
+  {
+    title: "JSPI suspension paths",
+    detail:
+      "Optional WebAssembly.Suspending support alongside the universal Atomics.wait worker path. probeRuntimeSupport() on @waffle-os/runtime already probes JSPI availability.",
+  },
+  {
+    title: "SAFE synchronous-durability VFS mode",
+    detail:
+      "Durable-ACK storage mode where every mutation commits before returning. mode: \"safe\" is reserved and throws UNSUPPORTED_VFS today.",
+  },
+];
 ---
 
 <a class="skip" href="#main">
   Skip to content
 </a>
+
 <header class="nav">
   <div class="wrap nav__bar">
     <a class="logo" href="#top" aria-label="Waffle, back to top">
       waffle
     </a>
     <nav class="nav__links" aria-label="Main">
-      <a class="nav__link nav__link--wide" href="#how">
-        How it works
+      <a class="nav__link nav__link--wide" href="#why">
+        Architecture
+      </a>
+      <a class="nav__link nav__link--wide" href="#kernel">
+        Kernel
       </a>
       <a class="nav__link nav__link--wide" href="#api">
-        The API
+        API
       </a>
-      <a class="nav__link nav__link--wide" href="#parts">
-        Parts list
+      <a class="nav__link nav__link--wide" href="#userland">
+        Userland
+      </a>
+      <a class="nav__link nav__link--wide" href="#roadmap">
+        Roadmap
       </a>
       <a class="nav__link" href={GITHUB}>
         GitHub
       </a>
     </nav>
     <a class="btn btn--small" href={START}>
-      Get started
+      Read getting started
     </a>
   </div>
 </header>
@@ -188,20 +408,23 @@ const detailLetters = ["A", "B", "C", "D"];
     <div class="wrap">
       <div class="hero__grid" id="stage">
         <div class="hero__copy">
-          <h1 class="rise">
-            <span>A kernel is running</span>
+          <p class="mono hero__eyebrow rise">
+            POSIX &amp; WASI browser kernel · <span class="nowrap">@waffle-os/runtime</span>
+          </p>
+          <h1 class="rise" style="--i:1">
+            <span>A POSIX kernel built</span>
             <span>
-              <em>in this tab.</em>
+              <em>natively for WebAssembly.</em>
             </span>
           </h1>
-          <p class="hero__lead rise" style="--i:1">
-            Waffle gives WebAssembly programs processes, pipes, a shared filesystem and a loopback
-            network, inside one page.{" "}
-            <strong>Every command a shell runs on it is a real process.</strong>
+          <p class="hero__lead rise" style="--i:2">
+            Waffle gives WebAssembly programs a shared filesystem, real processes, pipes, Unix
+            sockets, PTYs, and loopback TCP inside one browser tab.{" "}
+            <strong>18.7 KB gzipped core, zero CPU emulation.</strong>
           </p>
-          <div class="hero__actions rise" style="--i:2">
+          <div class="hero__actions rise" style="--i:3">
             <a class="btn" href={START}>
-              Get started
+              Read getting started
               <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
                 <path
                   d="M3 9h11M10 4l5 5-5 5"
@@ -213,13 +436,13 @@ const detailLetters = ["A", "B", "C", "D"];
                 ></path>
               </svg>
             </a>
-            <a class="btn btn--ghost" href={BUN_DEMO}>
-              Open the Bun sandbox
+            <a class="btn btn--ghost" href={GITHUB}>
+              Browse on GitHub
             </a>
           </div>
         </div>
 
-        <div class="term rise" style="--i:3">
+        <div class="term rise" style="--i:4">
           <div class="term__bar">
             <span class="live" aria-hidden="true"></span>
             <b>bash-web</b>
@@ -251,7 +474,7 @@ const detailLetters = ["A", "B", "C", "D"];
           <figure
             id="plate"
             role="img"
-            aria-label="Line drawing of a square board with sixteen slots. A block rises out of a slot for each running process, and a dotted bridge joins two blocks when a pipe connects them."
+            aria-label="Isometric line drawing of a 4 by 4 kernel process board. A yellow block rises for each active process, dotted bridges join piped commands, and ticks mark files written to shared memory."
           ></figure>
           <dl class="gauges">
             <div>
@@ -276,16 +499,64 @@ const detailLetters = ["A", "B", "C", "D"];
     </div>
   </section>
 
-  <section class="section" id="how">
+  <section class="section" id="why">
     <div class="wrap">
       <div class="head">
         <div>
-          <p class="mono label">How it works</p>
-          <h2 class="h2">One runtime per page. Programs borrow the rest.</h2>
+          <p class="mono label">Architecture</p>
+          <h2 class="h2">Native WebAssembly speed without a CPU emulator.</h2>
         </div>
         <p class="sub">
-          The page creates a single runtime. Programs use its filesystem, processes, pipes and
-          network instead of each bringing their own.
+          Compiling Linux to Wasm and emulating ARM64 on top takes a ~10 MB browser boot with Alpine
+          and runs user code behind an interpreter or JIT. Waffle builds the kernel directly for
+          WebAssembly so every tool executes on V8, SpiderMonkey, or JavaScriptCore at full engine
+          speed.
+        </p>
+      </div>
+
+      <div
+        class="compare-wrap"
+        tabindex="0"
+        role="region"
+        aria-label="Architecture comparison table"
+      >
+        <table class="compare">
+          <thead>
+            <tr>
+              <th scope="col">Approach</th>
+              <th scope="col">Kernel</th>
+              <th scope="col">User space</th>
+              <th scope="col">Download</th>
+              <th scope="col">Execution cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {comparisonRows.map((row) => (
+              <tr class={row.highlight ? "compare__waffle" : undefined}>
+                <th scope="row">{row.approach}</th>
+                <td data-label="Kernel">{row.kernel}</td>
+                <td data-label="User space">{row.userland}</td>
+                <td class="compare__num" data-label="Download">{row.download}</td>
+                <td data-label="Execution cost">{row.speed}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="kernel">
+    <div class="wrap">
+      <div class="head">
+        <div>
+          <p class="mono label">Kernel subsystems</p>
+          <h2 class="h2">One runtime per tab. Every service loads on first use.</h2>
+        </div>
+        <p class="sub">
+          The page owns one runtime instance. Shells, language runtimes, and Unix utilities borrow
+          its filesystem, process table, pipes, sockets, and network instead of shipping separate
+          sandboxes.
         </p>
       </div>
       <div class="details" id="details">
@@ -293,12 +564,11 @@ const detailLetters = ["A", "B", "C", "D"];
           <article class="detail">
             <p class="detail__top mono">
               <span>Detail {detailLetters[n]}</span>
-              <span>{item.topic}</span>
+              <span>{item.meta}</span>
             </p>
-            <figure>
-              <div class="detail__plate" id={item.id} />
-              <figcaption>{item.caption}</figcaption>
-            </figure>
+            <div class="detail__frame">
+              <div class="detail__plate" id={item.id} aria-hidden="true" />
+            </div>
             <h3>{item.title}</h3>
             <p>{item.text}</p>
           </article>
@@ -312,14 +582,18 @@ const detailLetters = ["A", "B", "C", "D"];
       <div class="two">
         <div>
           <p class="mono label">The API</p>
-          <h2 class="h2">{lineWord} lines to a running filesystem.</h2>
+          <h2 class="h2">Zero manual worker imports.</h2>
           <p class="sub">
-            Create the runtime once and hand its capabilities to every program. The process
-            supervisor only loads on the first spawn.
+            Enable the Vite plugin for automatic COOP/COEP headers and WebKit-safe single-file
+            workers, create one runtime, and run WASI commands with <code>runtime.run()</code>.
+            Non-Vite bundlers import explicit worker entries from <code>@waffle-os/runtime/workers/*</code>.
           </p>
+          <div class="api__install" aria-label="Install command">
+            <code>bun add @waffle-os/runtime @waffle-os/base</code>
+          </div>
           <p class="api__action">
             <a class="btn" href={START}>
-              Read Getting started
+              Read getting started
               <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
                 <path
                   d="M3 9h11M10 4l5 5-5 5"
@@ -333,59 +607,128 @@ const detailLetters = ["A", "B", "C", "D"];
             </a>
           </p>
         </div>
-        <figure class="code">
-          <figcaption class="code__bar mono">
-            <span>Detail E</span>
-            <span>app.ts</span>
-          </figcaption>
-          <Code code={snippet} lang="ts" theme={codeTheme} />
-        </figure>
+
+        <div class="code-shell">
+          <div class="code-tabs" role="tablist" aria-label="Code examples" data-code-tabs>
+            <span class="code-tabs__ind" aria-hidden="true" data-tab-indicator></span>
+            {codeTabs.map((tab, index) => (
+              <button
+                type="button"
+                role="tab"
+                class="code-tab"
+                id={`tab-${tab.id}`}
+                aria-selected={index === 0 ? "true" : "false"}
+                aria-controls={`panel-${tab.id}`}
+                tabindex={index === 0 ? 0 : -1}
+                data-tab={tab.id}
+                data-file={tab.file}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div class="code">
+            <div class="code__bar mono">
+              <span data-code-file>{codeTabs[0]!.file}</span>
+              <button
+                type="button"
+                class="copy-btn"
+                aria-label="Copy code"
+                data-copy-code
+              >
+                <span class="copy-btn__idle">Copy</span>
+                <span class="copy-btn__done">Copied</span>
+                <span class="copy-btn__fail">Select code</span>
+              </button>
+              <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+            </div>
+            {codeTabs.map((tab, index) => (
+              <div
+                role="tabpanel"
+                id={`panel-${tab.id}`}
+                aria-labelledby={`tab-${tab.id}`}
+                data-code-panel={tab.id}
+                hidden={index !== 0}
+              >
+                <Code code={tab.code} lang="ts" theme={codeTheme} />
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
-      <dl class="stats">
+
+      <dl class="stats" aria-label="Measured bundle sizes and operation latencies">
         <div class="stat">
-          <dt>core runtime, gzipped</dt>
-          <dd>~12 KB</dd>
+          <dt>WASI core gzipped (bun run size)</dt>
+          <dd>18.7 KB</dd>
         </div>
         <div class="stat">
-          <dt>processes at once, by default</dt>
-          <dd>1,024</dd>
+          <dt>64 B pipe roundtrip</dt>
+          <dd>1.6 &mu;s</dd>
         </div>
         <div class="stat">
-          <dt>resident file pool</dt>
-          <dd>1.5 GiB</dd>
+          <dt>VFS readFile / writeFile (20 B)</dt>
+          <dd>1.5 / 4.9 &mu;s</dd>
         </div>
         <div class="stat">
-          <dt>browser engines tested in CI</dt>
-          <dd>3</dd>
+          <dt>Minimal WASI _start lifecycle</dt>
+          <dd>199 &mu;s</dd>
         </div>
       </dl>
+      <p class="stats__note">
+        Measured 2026-11-29 on Bun 1.4.4 (Linux x64); timings are in-process Bun microbenchmarks.
+        Shared VFS worker is 151.5 KB gzip and preview service worker is 1.4 KB gzip; process
+        supervisor (103.4 KB gzip), Rust network module (&le; 28 KB gzip), and GPU bridge (4.8 KB
+        display gzip) load lazily on first use.
+      </p>
     </div>
   </section>
 
-  <section class="section" id="parts">
+  <section class="section" id="userland">
     <div class="wrap">
       <div class="head">
         <div>
-          <p class="mono label">Parts list</p>
-          <h2 class="h2">Ten programs, ready to run.</h2>
+          <p class="mono label">Upstream userland &amp; ecosystem</p>
+          <h2 class="h2">Real Unix programs compiled to WASI.</h2>
         </div>
         <p class="sub">
-          Our shell and our browser build of Bun run on Waffle. The rest are WASI builds of everyday
-          tools that you install into a runtime.
+          <code>@waffle-os/base</code> bundles 35 permissive MIT and BSD utilities. Heavyweight
+          runtimes and copyleft packages stay opt-in behind an automated SPDX and source-first
+          provenance gate.
         </p>
       </div>
+
+      <div class="bom__controls">
+        <div class="filters" role="group" aria-label="Filter packages by category" data-bom-filters>
+          <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">
+            All
+          </button>
+          <button type="button" class="filter-btn" data-filter="base" aria-pressed="false">
+            Base MIT/BSD
+          </button>
+          <button type="button" class="filter-btn" data-filter="optin" aria-pressed="false">
+            Opt-in packages
+          </button>
+          <button type="button" class="filter-btn" data-filter="ecosystem" aria-pressed="false">
+            Ecosystem
+          </button>
+        </div>
+        <span class="mono bom__count" data-bom-count>{userland.length} packages</span>
+      </div>
+
       <div class="bom" id="bom">
         <span class="bom__hl" aria-hidden="true"></span>
         <ul>
-          {parts.map((part, n) => (
-            <li>
+          {userland.map((part, n) => (
+            <li data-group={part.group}>
               <a href={part.href}>
                 <span class="n">{String(n + 1).padStart(2, "0")}</span>
                 <span class="p">{part.name}</span>
                 <span class="d">{part.note}</span>
+                <span class="l">{part.license}</span>
                 <span class="s">{part.kind}</span>
                 <span class="a" aria-hidden="true">
-                  →
+                  -&gt;
                 </span>
               </a>
             </li>
@@ -394,14 +737,59 @@ const detailLetters = ["A", "B", "C", "D"];
       </div>
     </div>
   </section>
+
+  <section class="section" id="roadmap">
+    <div class="wrap">
+      <div class="head">
+        <div>
+          <p class="mono label">Status &amp; roadmap</p>
+          <h2 class="h2">What ships today, and what comes next.</h2>
+        </div>
+        <p class="sub">
+          Waffle is pre-1.0 software published on npm. Every shipped capability below is backed by
+          automated unit, conformance, or 3-engine Playwright tests.
+        </p>
+      </div>
+
+      <div class="roadmap-grid">
+        <div class="roadmap-card">
+          <p class="mono roadmap-card__tag roadmap-card__tag--live">Shipped today</p>
+          <h3>Production-tested browser kernel</h3>
+          <ul class="roadmap-list">
+            {shippedItems.map((item) => (
+              <li>{item}</li>
+            ))}
+          </ul>
+        </div>
+
+        <div class="roadmap-card roadmap-card--next">
+          <p class="mono roadmap-card__tag">Planned and upcoming</p>
+          <h3>Next kernel milestones</h3>
+          <dl class="planned-list">
+            {plannedItems.map((item) => (
+              <div>
+                <dt>{item.title}</dt>
+                <dd>{item.detail}</dd>
+              </div>
+            ))}
+          </dl>
+          <p class="roadmap-link">
+            <a class="text-link" href={STATUS}>
+              Read full status and limits -&gt;
+            </a>
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <footer class="footer">
   <div class="wrap">
     <div class="footer__top">
-      <h2 class="h2 footer__line">Start with one runtime and one program.</h2>
+      <h2 class="h2 footer__line">Start with one runtime and one WASI program.</h2>
       <a class="btn" href={START}>
-        Get started
+        Read getting started
         <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
           <path
             d="M3 9h11M10 4l5 5-5 5"
@@ -416,14 +804,17 @@ const detailLetters = ["A", "B", "C", "D"];
     </div>
     <div class="footer__meta">
       <nav aria-label="Footer">
-        <a href={`${GITHUB}/tree/main/docs`}>Docs</a>
+        <a href={START}>Getting started</a>
+        <a href={`${DOCS}/architecture.md`}>Architecture</a>
+        <a href={`${DOCS}/host-abi.md`}>Host ABI</a>
+        <a href={`${DOCS}/README.md#reference`}>Reference</a>
+        <a href={STATUS}>Status</a>
         <a href={GITHUB}>GitHub</a>
         <a href={BASH_WEB}>Bash Web</a>
-        <a href={BUN_DEMO}>Bun sandbox</a>
-        <a href={`${DOCS}/README.md#reference`}>Reference</a>
+        <a href={SPROCKT_SITE}>Sprockt</a>
         <a href="/assets/FONTS-LICENSE.txt">Font licenses</a>
       </nav>
-      <span>pre-1.0 · MIT license</span>
+      <span>pre-1.0 · MIT license · @waffle-os/runtime</span>
     </div>
   </div>
 </footer>
@@ -432,9 +823,12 @@ const detailLetters = ["A", "B", "C", "D"];
   import { startDetails } from "../scripts/home/details";
   import { startPartsList } from "../scripts/home/parts";
   import { startSession } from "../scripts/home/session";
+  import { startTabs, startUserlandFilter } from "../scripts/home/tabs";
 
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   startSession(reduced);
   startDetails(reduced);
   startPartsList();
+  startTabs();
+  startUserlandFilter();
 </script>

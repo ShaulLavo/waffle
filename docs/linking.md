@@ -1,8 +1,6 @@
 # Link a shared-core program
 
-`@waffle-os/runtime/adapter/host` is optional. Ordinary runtime, core, process and preview1 worker
-imports do not load it. A linked process owns one command core and explicit PIC
-libraries. Waffle has no engine names or operation numbers.
+Dynamic linking (`prepareLinkPlan`, `adoptLinkPlan`, `linkedWorkerHooks` on `@waffle-os/runtime/adapter/host`) is optional. Ordinary runtime, core, process, and `preview1` worker imports do not load it. A linked process owns one command core and explicit PIC libraries. Waffle has no engine names or operation numbers.
 
 ## Prepare and execute
 

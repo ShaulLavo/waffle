@@ -200,7 +200,7 @@ function edgeNote(from: Point, to: Point, normal: Point, angle: number, text: st
 export function heroNotes(s: Sheet): string {
   return (
     ticks(s, 21, 0.32, 0.158) +
-    edgeNote(s.pt(4, 4, -THICK), s.pt(4, 0, -THICK), [SIN, COS], -30, "UP TO 1,024 PROCESSES") +
+    edgeNote(s.pt(4, 4, -THICK), s.pt(4, 0, -THICK), [SIN, COS], -30, "NATIVE WASM PROCESSES") +
     edgeNote(s.pt(0, 4, -THICK), s.pt(4, 4, -THICK), [-SIN, COS], 30, "ONE SHARED FILESYSTEM")
   );
 }
