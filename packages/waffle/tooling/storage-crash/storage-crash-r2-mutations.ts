@@ -1,4 +1,4 @@
-import type { crashMatrix } from "../tests/storage-crash-r2-browser.js";
+import type { crashMatrix } from "../../tests/storage-crash-r2-browser.js";
 
 const modes = [
   "journal-control",

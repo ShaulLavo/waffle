@@ -218,13 +218,8 @@ function evaluateCell(
   cells.push(cell);
   if (expectedState(browser, vfs) !== "supported") {
     const bad = allA.concat(allB).find((r) => r.state !== "unsupported as specified");
-    cell.state = bad
-      ? bad.state === "eligible"
-        ? "failed correctness"
-        : bad.state
-      : a.length >= 5 && b.length >= 5
-        ? "unsupported as specified"
-        : "deferred/not measured";
+    if (bad) cell.state = bad.state === "eligible" ? "failed correctness" : bad.state;
+    else if (a.length >= 5 && b.length >= 5) cell.state = "unsupported as specified";
     cell.reason =
       bad?.reason ??
       "Typed unsupported assertions in both inputs are required; absence is not success";

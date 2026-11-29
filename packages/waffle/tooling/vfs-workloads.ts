@@ -153,6 +153,19 @@ export function* w4Trace(): Generator<TraceOperation> {
     }
   }
 }
+function w5OperationKind(
+  index: number,
+  writer: boolean,
+  next: () => number,
+): TraceOperation["kind"] {
+  if (index === 0) return "pin";
+  if (index === SIZES.W5.operations - 4) return "unpin";
+  const kinds = writer
+    ? (["write", "append", "exclusive", "rename", "remove"] as const)
+    : (["read", "stat", "readdir"] as const);
+  return kinds[next() % kinds.length]!;
+}
+
 /** WAL fixture is fixed now, but executing concurrent/pinned views is deferred until
  * that product exists. Never emulate four tabs with four workspaces. */
 export function* w5Trace(writers: 1 | 2): Generator<TraceOperation> {
@@ -161,14 +174,7 @@ export function* w5Trace(writers: 1 | 2): Generator<TraceOperation> {
     const actor = i % 4,
       writer = actor >= 4 - writers,
       name = `/mixed/n${next() % 64}`;
-    const kind =
-      i === 0
-        ? "pin"
-        : i === SIZES.W5.operations - 4
-          ? "unpin"
-          : writer
-            ? (["write", "append", "exclusive", "rename", "remove"] as const)[next() % 5]!
-            : (["read", "stat", "readdir"] as const)[next() % 3]!;
+    const kind = w5OperationKind(i, writer, next);
     yield {
       kind,
       actor,

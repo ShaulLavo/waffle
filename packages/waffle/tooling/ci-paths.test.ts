@@ -154,6 +154,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(searchOnly.need_rust_wasip1).toBe("true");
   expect(searchOnly.need_optimizer).toBe("true");
 
+  const jqOnly = runSelect({ P_JQ: "true" });
+  expect(jqOnly.jq).toBe("true");
+  expect(jqOnly.need_wasi_sdk).toBe("true");
+  expect(jqOnly.need_wasi_libc).toBe("true");
+  expect(jqOnly.need_wasmtime).toBe("false");
+  expect(jqOnly.need_optimizer).toBe("true");
+  expect(jqOnly.need_rust_wasip1).toBe("false");
+
   const browserOnly = runSelect({ P_BROWSER: "true" });
   expect(browserOnly.browser).toBe("true");
   expect(browserOnly.libc).toBe("false");
@@ -195,6 +203,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "tools/program-optimize.ts")).toBe(true);
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
     true,
@@ -334,7 +343,7 @@ test("shared workflow inputs select the gates that consume them", () => {
     ])
       expect(selected(name, path), `${name}: ${path}`).toBe(true);
   }
-  for (const name of ["jq", "tar", "libc"])
+  for (const name of ["tar", "libc"])
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(true);
   for (const name of [
     "network",
@@ -344,6 +353,7 @@ test("shared workflow inputs select the gates that consume them", () => {
     "diffutils",
     "awk",
     "gh",
+    "jq",
     "curl",
     "procps",
     "browser",
@@ -857,7 +867,10 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("curl", "packages/curl/src/index.ts")).toBe(true);
   expect(selected("awk", "packages/awk/scripts/build-awk.ts")).toBe(true);
   expect(selected("awk", "packages/jq/src/index.ts")).toBe(false);
-  expect(selected("jq", "packages/jq/scripts/build-jaq.ts")).toBe(true);
+  expect(selected("jq", "packages/jq/scripts/build-jq.ts")).toBe(true);
+  expect(selected("jq", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("jq", "tools/wasi-command-startup-inventory.ts")).toBe(true);
+  expect(selected("jq", "rust-toolchain.toml")).toBe(false);
   expect(selected("jq", "packages/coreutils/src/lib.rs")).toBe(false);
   expect(selected("diffutils", "packages/diffutils/src/index.ts")).toBe(true);
   expect(selected("diffutils", "packages/grep/src/index.ts")).toBe(false);
@@ -865,6 +878,13 @@ test("leaf filters stay isolated from unrelated packages", () => {
     true,
   );
   expect(selected("checksums", "packages/coreutils/crates/date/src/main.rs")).toBe(false);
+  for (const path of [
+    "browser/worker.ts",
+    "browser/worker/memory.ts",
+    "browser/worker/stdio.ts",
+    "browser/worker/process-bindings.ts",
+  ])
+    expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true);
 });
 
 test("grep and ripgrep use one real-guest streaming check in PR CI", () => {

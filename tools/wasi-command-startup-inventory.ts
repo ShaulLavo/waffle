@@ -100,7 +100,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "c-command",
     commands: ["command-cwd-c"],
-    buildRoute: "packages/waffle/scripts/test-wasi-libc.ts",
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-guest.c"],
@@ -111,7 +111,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "rust-command",
     commands: ["command-cwd-rust"],
-    buildRoute: "packages/waffle/scripts/test-wasi-libc.ts",
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-rust.rs"],
@@ -641,22 +641,19 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "Upstream port worker owns tar create/extract replacement and will adopt waffle-command-cwd.o, removing the per-program cwd startup hook.",
   },
   {
-    id: "jq-jaq-rust",
+    id: "jq-upstream-c",
     packageName: "jq",
-    producer: "rust-command",
+    producer: "c-command",
     commands: ["jq"],
-    buildRoute: "packages/jq/scripts/build-jaq.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/jq/scripts/build-jaq.ts",
-        pattern: /wasiBuildEnvironment/,
-        description: "jq/jaq currently builds without commandCwd opt-in",
-      },
+    buildRoute: "packages/jq/scripts/build-jq.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/jq/scripts/build-jq.ts",
+      "packages/jq/scripts/build-config.ts",
+      "packages/jq/src/index.ts",
     ],
-    cutoverNote:
-      "Upstream port worker owns jq/jaq replacement and will adopt waffle-command-cwd.o.",
+    note: "Upstream jqlang/jq 1.8.2 C command linked against patched sysroot + waffle-command-cwd.o with zero C source patches or per-program cwd adapters.",
   },
 
   // Non-WASI / JS interpreter / host commands / support crates / external engines
