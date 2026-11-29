@@ -7,6 +7,7 @@ import {
   verifyWasiGuest,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import {
@@ -30,7 +31,11 @@ export type Execute = (
   args: readonly string[],
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
 ) => unknown;
-export type BuildEnvironment = (recipe: WasiBuildRecipe, target: string) => NodeJS.ProcessEnv;
+export type BuildEnvironment = (
+  recipe: WasiBuildRecipe,
+  target: string,
+  options?: WasiBuildOptions,
+) => NodeJS.ProcessEnv;
 
 export interface FindutilsBuildOptions {
   readonly programs?: readonly (typeof programNames)[number][];
@@ -50,7 +55,7 @@ export function buildFindutils(options: FindutilsBuildOptions = {}) {
     const env = (options.locales ?? prepareProgramLocales)({
       root: workspaceRoot,
       program: name,
-      env: environment(familyRecipe, targetDirectory),
+      env: environment(familyRecipe, targetDirectory, { commandCwd: true }),
     });
     const buildArgs = [
       "build",
@@ -74,7 +79,8 @@ export function buildFindutils(options: FindutilsBuildOptions = {}) {
     );
     execute(command, args, { cwd: workspaceRoot, env, stdio: "inherit" });
   }
-  for (const name of programs) verifier(resolve(releaseDirectory, `${name}.wasm`));
+  for (const name of programs)
+    verifier(resolve(releaseDirectory, `${name}.wasm`), { commandCwd: "shared" });
 }
 
 export function stageFindutils() {
@@ -83,7 +89,7 @@ export function stageFindutils() {
       resolve(packageRoot, directory, `${name}.wasm`),
     );
     for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations);
+    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations, { commandCwd: "shared" });
   }
 }
 

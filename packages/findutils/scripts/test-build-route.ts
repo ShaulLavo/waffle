@@ -33,11 +33,12 @@ test("find and xargs use separate catalog transactions with exact bins and verif
       CARGO_TARGET_DIR: resolve(workspaceRoot, targetDirectory),
       WAFFLE_PROGRAM_LOCALE_INPUTS: program,
     }),
-    environment(recipe, target) {
+    environment(recipe, target, options) {
       assert.deepEqual(recipe, familyRecipe);
       assert.equal(recipe.root, workspaceRoot);
       assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
       assert.equal(target, targetDirectory);
+      assert.deepEqual(options, { commandCwd: true });
       return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
     },
     verifier(path, options = {}) {
@@ -66,13 +67,16 @@ test("find and xargs use separate catalog transactions with exact bins and verif
   assert.equal(call.env.CARGO_ENCODED_RUSTFLAGS, "fixture-flags");
   assert.deepEqual(
     checks,
-    programNames.map((name) => ({ path: resolve(releaseDirectory, `${name}.wasm`), options: {} })),
+    programNames.map((name) => ({
+      path: resolve(releaseDirectory, `${name}.wasm`),
+      options: { commandCwd: "shared" },
+    })),
   );
 });
 
 test("xargs-only qualification does not rebuild the unchanged find guest", () => {
   const calls: (readonly string[])[] = [];
-  const checks: string[] = [];
+  const checks: { path: string; options: WasiGuestVerification }[] = [];
   buildFindutils({
     programs: ["xargs"],
     locales: ({ env, program }) => ({
@@ -83,13 +87,18 @@ test("xargs-only qualification does not rebuild the unchanged find guest", () =>
     execute(_command, args) {
       calls.push(args.slice());
     },
-    environment: () => ({}),
-    verifier: (path) => {
-      checks.push(path);
+    environment(_recipe, _target, options) {
+      assert.deepEqual(options, { commandCwd: true });
+      return {};
+    },
+    verifier(path, options = {}) {
+      checks.push({ path, options });
     },
   });
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0]?.slice(-2), ["--bin", "xargs"]);
   assert.equal(calls[0]?.includes("find"), false);
-  assert.deepEqual(checks, [resolve(releaseDirectory, "xargs.wasm")]);
+  assert.deepEqual(checks, [
+    { path: resolve(releaseDirectory, "xargs.wasm"), options: { commandCwd: "shared" } },
+  ]);
 });

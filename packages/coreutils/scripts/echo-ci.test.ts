@@ -112,7 +112,7 @@ test("consumer verifies the exact same-run artifact and never builds xargs or ne
     "GITHUB_RUN_ATTEMPT",
     "dirty producer inputs",
     "assert.deepEqual(actual, expected",
-    "verifyWasiGuest(path)",
+    'verifyWasiGuest(path, { commandCwd: "shared" })',
     "wasiLibcBuildInputs",
   ])
     assert.ok(source.includes(check), check);
