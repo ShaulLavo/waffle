@@ -71,12 +71,21 @@ test("the program publish job retries from the qualified artifact without buildi
   expect(publish.needs).toBe("release");
   const publishSteps = steps(publish.steps);
   const download = publishSteps.findIndex((step) => step.uses === "actions/download-artifact@v4");
-  const npm = publishSteps.findIndex((step) => step.name === "Publish program packages to npm");
+  const npm = publishSteps.findIndex(
+    (step) => step.name === "Publish retained program packages to npm",
+  );
   expect(download).toBeGreaterThanOrEqual(0);
   expect(npm).toBeGreaterThan(download);
   const inputs = record(publishSteps[download]?.with);
   expect(inputs["artifact-ids"]).toBe("${{ needs.release.outputs.staged_artifact }}");
   expect(inputs["run-id"]).toBe("${{ github.run_id }}");
+  const retained = publishSteps.findIndex(
+    (step) =>
+      record(step.with ?? {})["artifact-ids"] === "${{ needs.release.outputs.npm_artifact }}",
+  );
+  expect(retained).toBeGreaterThan(download);
+  expect(retained).toBeLessThan(npm);
+  expect(publishSteps[npm]?.run).toContain("--publish-dir .build/program-release/npm");
   expect(publishSteps.map((step) => step.run).join("\n")).not.toMatch(
     /build-python|prepare:package/,
   );
@@ -233,10 +242,26 @@ test("program qualification requires and uploads the named Wasm evidence", () =>
   expect(record(build[upload]?.with)["if-no-files-found"]).toBe("error");
 });
 
+function npmClosureFixture(cwd: string) {
+  const directory = ".build/program-release/npm";
+  const archive = "waffle-os-base-0.0.24.tgz";
+  const receipt = "program-release-manifest.json";
+  const receiptBytes = JSON.stringify({ packages: [{ filename: archive }] }) + "\n";
+  mkdirSync(join(cwd, directory), { recursive: true });
+  writeFileSync(join(cwd, directory, receipt), receiptBytes);
+  writeFileSync(join(cwd, directory, archive), "packed program");
+  writeFileSync(join(cwd, directory, "SHA256SUMS"), "archive checksum\n");
+  const digest = execFileSync("sha256sum", [join(cwd, directory, receipt)], {
+    encoding: "utf8",
+  }).split(" ")[0]!;
+  return { directory, archive, receipt, receiptBytes, digest };
+}
+
 test("program release publishes source assets first and resumes safely across release pages", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-first-release-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
+    const npm = npmClosureFixture(cwd);
     mkdirSync(assetsDir, { recursive: true });
     const sourceFile = `waffle-os-base-source-${"a".repeat(64)}.tar.gz`;
     writeFileSync(join(assetsDir, sourceFile), "source-archive-bytes\n");
@@ -262,7 +287,7 @@ test("program release publishes source assets first and resumes safely across re
     const ghFixture = `
 gh() {
   if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
-    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":false,"body":"<!-- waffle-source-release-sha256=deadbeef -->","assets":[{"id":120,"name":"${sourceFile}","state":"uploaded","size":21},{"id":121,"name":"SOURCE-SHA256SUMS","state":"uploaded","size":80},{"id":125,"name":"program-release.json","state":"uploaded","size":20}]}]]'
+    printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":false,"body":"<!-- waffle-npm-receipt-sha256=${npm.digest} -->","assets":[{"id":120,"name":"${sourceFile}","state":"uploaded","size":21},{"id":121,"name":"SOURCE-SHA256SUMS","state":"uploaded","size":80},{"id":125,"name":"${npm.receipt}","state":"uploaded","size":20}]}]]'
     return
   fi
   if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/120' ]; then
@@ -274,7 +299,10 @@ gh() {
     return
   fi
   if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ]; then
-    printf '%s\\n' '{"receipt":"existing"}'
+    cat "${npm.directory}/${npm.receipt}"
+    return
+  fi
+  if [ "$1 $2 $3" = 'api --method PATCH' ]; then
     return
   fi
   return 1
@@ -290,6 +318,7 @@ gh() {
         env: {
           ...process.env,
           SOURCE_COMMIT: "b".repeat(40),
+          STAGED_NPM_SHA256: npm.digest,
           RELEASE_TAG: "programs-v0.0.24",
           GITHUB_REPOSITORY: "ShaulLavo/waffle",
           GITHUB_OUTPUT: join(cwd, "outputs"),
@@ -298,7 +327,7 @@ gh() {
     );
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(readFileSync(join(cwd, ".build/program-release/existing-receipt.json"), "utf8")).toBe(
-      '{"receipt":"existing"}\n',
+      npm.receiptBytes,
     );
     expect(readFileSync(join(cwd, "outputs"), "utf8")).toContain("release_id=24\n");
 
@@ -318,6 +347,7 @@ gh() {
         env: {
           ...process.env,
           SOURCE_COMMIT: "b".repeat(40),
+          STAGED_NPM_SHA256: npm.digest,
           RELEASE_TAG: "programs-v0.0.24",
           GITHUB_REPOSITORY: "ShaulLavo/waffle",
           GITHUB_OUTPUT: join(cwd, "outputs-tampered"),
@@ -335,6 +365,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
+    const npm = npmClosureFixture(cwd);
     mkdirSync(assetsDir, { recursive: true });
     const sourceFile = `waffle-os-base-source-${"c".repeat(64)}.tar.gz`;
     writeFileSync(join(assetsDir, sourceFile), "source-archive\n");
@@ -358,21 +389,21 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     );
 
     const output = join(cwd, "outputs");
-    const digest = "a".repeat(64);
     const env = {
       ...process.env,
       SOURCE_COMMIT: "d".repeat(40),
+      STAGED_NPM_SHA256: npm.digest,
       RELEASE_TAG: "programs-v0.0.24",
       GITHUB_REPOSITORY: "ShaulLavo/waffle",
       GITHUB_OUTPUT: output,
     };
-    const starterReceipt = { id: 125, name: "program-release.json", state: "starter", size: 0 };
+    const starterReceipt = { id: 125, name: npm.receipt, state: "starter", size: 0 };
     const starterSource = { id: 120, name: sourceFile, state: "starter", size: 0 };
     const releaseObj = {
       tag_name: env.RELEASE_TAG,
       id: 24,
       draft: true,
-      body: `<!-- waffle-npm-receipt-sha256=${digest} -->\n`,
+      body: `<!-- waffle-npm-receipt-sha256=${npm.digest} -->\n`,
       assets: [starterSource, starterReceipt],
     };
 
@@ -396,12 +427,10 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
     );
     expect(calls).toContain("api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false");
-    expect(readFileSync(output, "utf8")).toContain(`starter_id=125\n`);
-    expect(readFileSync(output, "utf8")).toContain(`receipt_sha256=${digest}\n`);
+    expect(readFileSync(output, "utf8")).toContain("release_id=24\n");
+    expect(calls).not.toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125");
 
     // Attaching the npm closure receipt removes only the verified starter receipt and keeps source assets intact.
-    const receiptPath = ".build/program-release/program-release.json";
-    writeFileSync(join(cwd, receiptPath), '{"receipt":"verified"}\n');
     const sourceSumsSha = execFileSync("sha256sum", [join(assetsDir, "SOURCE-SHA256SUMS")], {
       encoding: "utf8",
     })
@@ -416,15 +445,16 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
   if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then
     printf '%s\\n' "$CURRENT_RELEASE"
   fi
-}\n` + programReleaseStep("Publish the npm closure receipt"),
+  if [ "$1 $2" = 'release download' ]; then
+    cp "${npm.directory}/$5" "$7/$5"
+  fi
+}\n` + programReleaseStep("Attach and verify the npm closure assets"),
       ],
       {
         cwd,
         env: {
           ...env,
           RELEASE_ID: "24",
-          STARTER_ID: "125",
-          SOURCE_SUMS_SHA256: sourceSumsSha,
           CURRENT_RELEASE: JSON.stringify({
             ...releaseObj,
             draft: false,
@@ -444,7 +474,8 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     expect(attachCalls).not.toContain(
       "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
     );
-    expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${receiptPath}`);
+    for (const file of [npm.archive, npm.receipt, "SHA256SUMS"])
+      expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${npm.directory}/${file}`);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

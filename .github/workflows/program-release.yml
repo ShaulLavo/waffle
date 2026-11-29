@@ -335,6 +335,23 @@ jobs:
               and all(.assets[]; (.name as $n | $allowed | index($n) != null))' \
             <<< "$release" > /dev/null
 
+          release_digest() {
+            jq -r --arg key "$1" '(.body // "") | split("\n")
+              | map(capture("^<!-- " + $key + "=(?<digest>[a-f0-9]{64}) -->$")? | .digest)
+              | unique | if length > 1 then error("Conflicting release digests") else .[0] // "" end' <<< "$release"
+          }
+          existing_source_digest=$(release_digest waffle-source-release-sha256)
+          existing_npm_digest=$(release_digest waffle-npm-receipt-sha256)
+          test -z "$existing_source_digest" || test "$existing_source_digest" = "$source_sums_digest"
+          test -z "$existing_npm_digest" || test "$existing_npm_digest" = "$STAGED_NPM_SHA256"
+          receipt_asset=$(jq -c '[.assets[] | select(.name == "program-release-manifest.json")] | .[0] // null' <<< "$release")
+          if [ "$receipt_asset" != null ] && [ "$(jq -r '.state' <<< "$receipt_asset")" = uploaded ]; then
+            receipt_asset_id=$(jq -r '.id' <<< "$receipt_asset")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$receipt_asset_id" \
+              > .build/program-release/existing-receipt.json
+            cmp "$npm_receipt" .build/program-release/existing-receipt.json
+          fi
+
           to_upload=()
           for name in "${expected_sources[@]}"; do
             asset=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)] | .[0] // null' <<< "$release")
@@ -371,15 +388,6 @@ jobs:
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
           fi
 
-          release_digest() {
-            jq -r --arg key "$1" '(.body // "") | split("\n")
-              | map(capture("^<!-- " + $key + "=(?<digest>[a-f0-9]{64}) -->$")? | .digest)
-              | unique | if length > 1 then error("Conflicting release digests") else .[0] // "" end' <<< "$release"
-          }
-          existing_source_digest=$(release_digest waffle-source-release-sha256)
-          existing_npm_digest=$(release_digest waffle-npm-receipt-sha256)
-          test -z "$existing_source_digest" || test "$existing_source_digest" = "$source_sums_digest"
-          test -z "$existing_npm_digest" || test "$existing_npm_digest" = "$STAGED_NPM_SHA256"
           original_body=$(jq -r '.body // ""' <<< "$release")
           current_body=$original_body
           if [ -z "$existing_npm_digest" ]; then current_body="$npm_marker"$'\n'"$current_body"; fi
@@ -389,13 +397,6 @@ jobs:
               -f body="$current_body" >/dev/null
           fi
 
-          receipt_asset=$(jq -c '[.assets[] | select(.name == "program-release-manifest.json")] | .[0] // null' <<< "$release")
-          if [ "$receipt_asset" != null ] && [ "$(jq -r '.state' <<< "$receipt_asset")" = uploaded ]; then
-            receipt_asset_id=$(jq -r '.id' <<< "$receipt_asset")
-            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$receipt_asset_id" \
-              > .build/program-release/existing-receipt.json
-            cmp "$npm_receipt" .build/program-release/existing-receipt.json
-          fi
       - name: Publish retained program packages to npm
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
