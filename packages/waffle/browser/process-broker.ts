@@ -1,9 +1,3 @@
-import {
-  commandExecTransfer,
-  commandTransferFailed,
-  initializeCommandExec,
-  readCommandTransferFailure,
-} from "../proc/command-transfer.js";
 import { WorkerStartError } from "../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../link/issuance.js";
 import type { SharedLinkPlan } from "../link/image.js";
@@ -38,6 +32,9 @@ import {
   reflectApply,
   isInstance,
 } from "../proc/intrinsics.js";
+import { SenderAdmission, senderRevoked } from "./process-broker/sender-admission.js";
+import { rootOutput, TerminalOutputs } from "./process-broker/terminal-outputs.js";
+import { CommandScopes, requestSignalIfPresent } from "./process-broker/command-scopes.js";
 import { WorkerImage } from "./process-broker/worker-image.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
 import { yieldTask } from "./yield-task.js";
@@ -59,13 +56,9 @@ import {
   type MemoryGroupSnapshot,
 } from "../group/state.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
-import { WorkerExecutableAccess, rejectWorkerAccess } from "../proc/worker-access.js";
+import { WorkerExecutableAccess } from "../proc/worker-access.js";
 import {
   directoryGroups,
-  type directoryJob,
-  directoryCapacity,
-  collectDirectoryJob,
-  idleDirectoryAdmission,
   directoryProcesses,
   directoryAdmissionVersion,
   commitDirectoryAdmission,
@@ -114,11 +107,7 @@ import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
 } from "../proc/terminal-lifetime.js";
-import {
-  reportProcessAdmission,
-  type ProcessAdmissionEvent,
-  type ProcessAdmissionObserver,
-} from "../proc/admission.js";
+import { type ProcessAdmissionEvent, type ProcessAdmissionObserver } from "../proc/admission.js";
 import {
   confirmWorkerProcessJob,
   installWorkerBindings,
@@ -137,13 +126,7 @@ import {
   PipePublicationRegistry,
 } from "../proc/pipes.js";
 import { createRuntimeTerminalCodec } from "./runtime-terminals.js";
-import {
-  createTerminalOutput,
-  deliveredTerminalOutput,
-  TerminalOutputBudget,
-  type TerminalOutputDelivery,
-  type TerminalOutputReader,
-} from "./terminal-output.js";
+import { deliveredTerminalOutput, type TerminalOutputReader } from "./terminal-output.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { SignalDelegation } from "../programs/index.js";
@@ -361,26 +344,6 @@ interface RuntimeChild {
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
 
-function senderRevoked(
-  result: ReturnType<typeof readOutcome>,
-  filesystemRevoked: boolean,
-): boolean {
-  return result?.kind === "signaled" || (!result && filesystemRevoked);
-}
-
-function senderRejection(
-  suspended: boolean,
-  sender: WorkerProcessTransport | undefined,
-  result: ProcessExit | null,
-  stopping: boolean,
-): ProcessAdmissionEvent["reason"] {
-  if (suspended) return "broker-disposed";
-  if (!sender) return "unknown-sender";
-  if (result?.kind === "signaled") return "sender-signaled";
-  if (stopping) return "external-rejection";
-  return "sender-revoked";
-}
-
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value;
   if (value instanceof Int32Array) return value;
@@ -392,14 +355,6 @@ function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   if (options.memoryGroup) return { kind: "declared", memories: options.memories ?? [] };
   if (memories) return { kind: "declared", memories: memories.concat(options.memories ?? []) };
   return { kind: "undeclared" };
-}
-
-interface CommandRootState {
-  readonly root: WorkerProcessTransport;
-  readonly programs: CommandPrograms;
-  readonly pending: Set<Promise<void>>;
-  readonly failures: Map<WorkerProcessTransport, unknown>;
-  stopped: boolean;
 }
 
 export class BrowserProcessBroker {
@@ -432,7 +387,7 @@ export class BrowserProcessBroker {
       }
   >();
   private readonly completedRoots = new Set<number>();
-  private commandRoots?: Map<number, CommandRootState>;
+  private readonly commands = new CommandScopes();
   private readonly rootLeases = new Map<number, number>();
   private readonly controllers = new Map<number, ProcessController>();
   private readonly signalPolicies = new Map<
@@ -446,9 +401,7 @@ export class BrowserProcessBroker {
   private pendingLaunches?: Map<number, PendingLaunch>;
   private readonly settledGroupAcquisitions = new Set<string>();
   private readonly groupAdmissionWatches = new Map<SharedArrayBuffer, Int32Array>();
-  private readonly outputs = new Map<number, TerminalOutputDelivery | undefined>();
-  /** Each root's terminal output: live writers and stopped writers' accepted bytes. */
-  private readonly terminalOutputs = new Map<number, TerminalOutputBudget>();
+  private readonly terminalOutputs: TerminalOutputs;
   private readonly registries = new Map<number, PipePublicationRegistry>();
   private readonly children = new Map<number, RuntimeChild>();
   #operations?: OperationOwner;
@@ -456,7 +409,7 @@ export class BrowserProcessBroker {
   private readonly launchStates = new WeakMap<object, RuntimeLaunch>();
   private readonly fences = new Map<number, Promise<void>>();
   private readonly startupDiagnostics = new Set<Promise<void>>();
-  private readonly rejectedTransfers = new Map<string, Promise<void>>();
+  private readonly admission: SenderAdmission;
   private cleanupCodec?: WorkerDescriptorCodec;
   private readonly acquiredProcesses = new Map<number, string>();
   private readonly retainedRootStops = new Map<number, ProcessController>();
@@ -486,6 +439,11 @@ export class BrowserProcessBroker {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: WorkerProcessBroker;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
+    this.terminalOutputs = new TerminalOutputs(
+      options,
+      () => this.suspended,
+      (error) => this.report(error),
+    );
     this.pipes = new WorkerPipeBroker({
       allocateShared: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
@@ -507,16 +465,30 @@ export class BrowserProcessBroker {
       nativeReturn: (transport) => this.processNativeReturn(transport),
       onAdmitted: (transport) => this.acquireProcess(transport),
       quiesce: (_pid, transport) => this.quiesceUnstarted(transport),
-      beforeAdmit: (transport) => this.checkCommandAdmission(transport),
-      transferCleanup: (transport, cleanup) => this.trackCommandTransfer(transport, cleanup),
+      beforeAdmit: (transport) => this.commands.checkAdmission(transport),
+      transferCleanup: (transport, cleanup) => this.commands.trackTransfer(transport, cleanup),
       retireRejected: (transport) => this.retireRejectedCommand(transport),
       canExec: (transport) => this.canExec(transport),
       discardExec: (transport) => {
         const filesystem = this.filesystem(transport);
         this.options.filesystem.revoke(filesystem);
-        if (this.commandScope(transport)) return this.options.filesystem.quiesce(filesystem);
+        if (this.commands.contains(transport)) return this.options.filesystem.quiesce(filesystem);
         this.options.filesystem.reap(filesystem);
       },
+    });
+    this.admission = new SenderAdmission(this.transport, this.commands, options, {
+      suspended: () => this.suspended,
+      filesystem: (sender) => this.filesystem(sender),
+      keepsDirectory: (directory) =>
+        Array.from(this.roots.values()).some(
+          (root) => workerProcessDirectoryId(root) === directory,
+        ),
+      accessFor: (pid) => this.children.get(pid)?.accesses ?? this.accesses,
+      revoke: (pid, directory) => this.revokeRuntimeProcess(pid, directory),
+      discardCodec: () => this.discardCodec(),
+      quiesceUnstarted: (transport) => this.quiesceUnstarted(transport),
+      retireRejectedCommand: (transport) => this.retireRejectedCommand(transport),
+      report: (error) => this.report(error),
     });
     this.stopTrackingConsumers = options.table.onRemove((record) => {
       this.releaseAcquiredProcess(record.pid);
@@ -529,8 +501,7 @@ export class BrowserProcessBroker {
       (proc) => {
         const supervisor = (this.supervisor = new proc.ProcessSupervisor({
           registry: this.options.registry,
-          commandPrograms: (rootPid) =>
-            rootPid === undefined ? undefined : this.commandRoots?.get(rootPid)?.programs,
+          commandPrograms: (rootPid) => this.commands.programsFor(rootPid),
           table: this.options.table,
           launch: (context) => this.launchPrepared(context),
           launchCommand: (context) => this.launchPrepared(context),
@@ -551,7 +522,7 @@ export class BrowserProcessBroker {
           replacementFailed: (pid, error) => this.reportReplacementFailure(pid, error),
           staleImage: (pid) => {
             const record = this.options.table.get(pid);
-            if (record) this.traceProcess(record, "dropped", "stale-image");
+            if (record) this.admission.traceProcess(record, "dropped", "stale-image");
           },
           startFailed: (pid, error, active) => this.writeStartupDiagnostic(pid, error, active),
           onError: (error) => this.report(error),
@@ -606,10 +577,10 @@ export class BrowserProcessBroker {
   ): ProcessHandle | Promise<ProcessHandle> {
     if (this.suspended) throw new Error("Process broker is disposed");
     const transport = this.transport.get(context.pid);
-    const command = transport && this.commandScope(transport);
+    const command = transport && this.commands.contains(transport);
     if (command) {
-      this.traceProcess(context, "launching");
-      this.checkCommandAdmission(transport);
+      this.admission.traceProcess(context, "launching");
+      this.commands.checkAdmission(transport);
     }
     this.acquireObservation(context.observation, true);
     const observation = this.observationOwners.get(context.pid);
@@ -642,7 +613,7 @@ export class BrowserProcessBroker {
       return this.options.launch(context);
     };
     if (nativeReturned) this.nativeLaunchReturns.set(context.pid, nativeReturned);
-    if (!command) this.traceProcess(context, "launching");
+    if (!command) this.admission.traceProcess(context, "launching");
     const launch = this.launchState(context);
     launch.active = true;
     (this.launches ??= new Set()).add(context.pid);
@@ -689,7 +660,7 @@ export class BrowserProcessBroker {
       this.settledGroupAcquisitions.add(observationKey(context.observation));
       // Worker acquisition already clears the previous image's stop. A late handle
       // must retain the stop started while its adapter acquisition was pending.
-      this.traceProcess(context, "launched");
+      this.admission.traceProcess(context, "launched");
       const terminal = this.terminalLifetimes.get(context.pid);
       if (this.children.has(context.pid) || !this.controllerFor(context.pid)) {
         const child = this.children.get(context.pid);
@@ -995,7 +966,7 @@ export class BrowserProcessBroker {
       if (root && !this.options.table.job(root.job)?.members.size)
         this.options.table.removeJob(root.job);
       this.completedRoots.delete(pid);
-      this.commandRoots?.delete(pid);
+      this.commands.delete(pid);
       this.reservedRoots.delete(pid);
       this.preparations.removeRoot(pid);
       this.signalPolicies.delete(pid);
@@ -1006,8 +977,7 @@ export class BrowserProcessBroker {
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
       this.roots.delete(pid);
-      this.outputs.delete(pid);
-      this.retireTerminalOutput(pid);
+      this.terminalOutputs.retire(pid);
       this.registries.delete(pid);
       this.fences.delete(pid);
       this.releaseAcquiredProcess(pid);
@@ -1081,7 +1051,7 @@ export class BrowserProcessBroker {
       !this.options.reservations.ownsBuffer("pipe-registry", data.pipeRegistry.buffer)
     )
       throw new TypeError("Root bootstrap requires a ledger-charged registry");
-    const guestControls = this.commandRoots?.get(state.pid)?.root !== transport;
+    const guestControls = this.commands.rootFor(state.pid) !== transport;
     const ticket = this.options.reservations.admit({
       pid: workerProcessState(transport).pid,
       executable: "adopted root",
@@ -1126,7 +1096,7 @@ export class BrowserProcessBroker {
       this.transport.adoptRoot(transport);
       this.roots.set(state.pid, transport);
       this.acquireController(state.pid);
-      this.outputs.set(state.pid, output);
+      this.terminalOutputs.register(state.pid, output);
       this.registries.set(state.pid, registry);
       if (descendant) this.preparations.registerRoot(state.pid, descendant);
       this.rootAdmissions.set(state.pid, ticket);
@@ -1150,77 +1120,13 @@ export class BrowserProcessBroker {
     programs: CommandPrograms,
   ): Promise<void> {
     if (this.suspended || !this.supervisor) throw new Error("Process broker is unavailable");
-    const processCapacity = directoryCapacity(transport.directory);
-    const registry = new PipePublicationRegistry({
-      processCapacity,
-      cellsPerProcess: 16,
-      maxCells: Math.min(processCapacity * 128, 1 << 16),
-      wake: workerProcessState(transport).wake,
-      allocate: (length, maximum) =>
-        this.options.reservations.buffer("pipe-registry", {
-          kind: "growable-buffer",
-          initial: length,
-          maximum: bytes(maximum),
-        }),
-    });
-    initializeCommandExec(transport);
-    transport.data = { filesystem: options.filesystem, pipeRegistry: registry.handle() };
-    (this.commandRoots ??= new Map()).set(transport.pid, {
-      root: transport,
-      programs,
-      pending: new Set(),
-      failures: new Map(),
-      stopped: false,
-    });
+    this.commands.register(transport, options, programs, this.options);
     try {
       await this.adoptRuntimeRoot(transport, options);
     } catch (error) {
-      if (!this.roots.has(transport.pid)) this.commandRoots?.delete(transport.pid);
+      if (!this.roots.has(transport.pid)) this.commands.delete(transport.pid);
       throw error;
     }
-  }
-  private commandScope(transport: WorkerProcessTransport): CommandRootState | undefined {
-    if (!this.commandRoots?.size) return;
-    let rootPid: number;
-    try {
-      rootPid = workerProcessState(transport).rootPid;
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-      return;
-    }
-    const scope = this.commandRoots.get(rootPid);
-    if (scope && workerProcessDirectoryId(scope.root) === workerProcessDirectoryId(transport))
-      return scope;
-  }
-  private checkCommandAdmission(transport: WorkerProcessTransport): void {
-    const scope = this.commandScope(transport);
-    if (scope && this.commandAdmissionClosed(scope))
-      throw new ProcessError(ProcessErrno.SRCH, "Command is stopping");
-  }
-  private commandAdmissionClosed(scope: CommandRootState): boolean {
-    return (
-      scope.stopped ||
-      scope.failures.size !== 0 ||
-      commandTransferFailed(scope.root.commandTransfer)
-    );
-  }
-  private trackCommandTransfer(
-    transport: WorkerProcessTransport,
-    cleanup: () => Promise<void>,
-  ): Promise<void> {
-    const scope = this.commandScope(transport);
-    if (!scope) return cleanup();
-    const pending = Promise.resolve().then(cleanup);
-    scope.pending.add(pending);
-    const settle = () => {
-      scope.pending.delete(pending);
-      wakeWorkerProcess(scope.root);
-    };
-    void pending.then(settle, (error) => {
-      scope.failures.set(transport, error);
-      settle();
-    });
-    return pending;
   }
   private async retireRejectedCommand(transport: WorkerProcessTransport): Promise<void> {
     const returned = this.processNativeReturn(transport);
@@ -1230,45 +1136,12 @@ export class BrowserProcessBroker {
     }
     returned();
   }
-  private commandCleanupFailure(scope: CommandRootState): Error | undefined {
-    if (scope.failures.size) {
-      const [cause] = scope.failures.values();
-      return new Error("Command transfer cleanup failed", { cause });
-    }
-    const buffer = scope.root.commandTransfer;
-    return buffer ? readCommandTransferFailure(buffer)?.error : undefined;
-  }
-  private async joinCommandExec(transport: WorkerProcessTransport): Promise<void> {
-    const scope = this.commandScope(transport);
-    const handoff = commandExecTransfer(transport);
-    if (!scope || !handoff) return;
-    const state = workerProcessState(transport);
-    for (;;) {
-      const expected = Atomics.load(state.wake, 0);
-      const buffer = scope.root.commandTransfer;
-      const local = buffer && readCommandTransferFailure(buffer);
-      if (
-        local?.kind === "exec" &&
-        local.pid === transport.pid &&
-        local.generation === transport.generation
-      )
-        throw local.error;
-      const staged = controlLoad(handoff);
-      if (staged === 0) return;
-      for (const [transfer, cause] of scope.failures) {
-        if (transfer.pid === transport.pid && transfer.generation === staged)
-          throw new Error("Exec transfer cleanup failed", { cause });
-      }
-      await atomicsWaitAsync(state.wake, 0, expected).value;
-    }
-  }
-
   commandPipeHost(
     transport: WorkerProcessTransport,
     postMessage: (message: WorkerProcessMessage) => void,
   ): WorkerPipeHost {
     const registry = this.registries.get(transport.pid);
-    if (!registry || !this.commandRoots?.has(transport.pid))
+    if (!registry || !this.commands.rootFor(transport.pid))
       throw new Error("Command root is not admitted");
     return new WorkerPipeHost({
       transport,
@@ -1282,70 +1155,20 @@ export class BrowserProcessBroker {
     });
   }
   stopCommandRoot(root: WorkerProcessTransport): void {
-    const scope = this.commandRoots?.get(root.pid);
-    if (!scope || scope.stopped) return;
-    scope.stopped = true;
-    this.stopCommandMembers(root);
-    wakeWorkerProcess(root);
-  }
-  private stopCommandMembers(root: WorkerProcessTransport): void {
-    const members = Array.from(directoryProcesses(root.directory)).filter((state) => {
-      try {
-        return state.pid !== root.pid && !readOutcome(state.signals.outcome);
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-        return false;
-      }
-    });
-    for (const state of members) this.requestSignalIfPresent(state.signals, 9);
-    for (const state of members) {
-      try {
-        this.revokeRuntimeProcess(state.pid, workerProcessDirectoryId(root));
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
+    this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));
   }
   checkCommandCleanup(root: WorkerProcessTransport, mayCollect: boolean): boolean {
-    const scope = this.commandRoots?.get(root.pid);
-    const supervisor = this.supervisor;
-    if (!scope || !supervisor) throw new Error("Command root is not admitted");
-    const version = idleDirectoryAdmission(root.directory);
-    if (scope.stopped) this.stopCommandMembers(root);
-    this.transport.pump();
-    this.serviceTerminalOutput(root.pid);
-    const failure = this.commandCleanupFailure(scope);
-    if (failure) throw failure;
-    const retired = supervisor.rootConsumersRetired(root.pid);
-    if (!mayCollect) return false;
-    const ownJob = workerProcessState(root).job;
-    for (const group of directoryGroups(root.directory)) {
-      if (group.id !== ownJob) this.collectCommandJob(root, supervisor, group);
-    }
-    return (
-      retired &&
-      scope.pending.size === 0 &&
-      !Array.from(directoryGroups(root.directory)).some((group) => group.id !== ownJob) &&
-      !this.terminalOutputs.get(root.pid)?.pending() &&
-      version !== undefined &&
-      idleDirectoryAdmission(root.directory) === version
+    return this.commands.checkCleanup(
+      root,
+      this.supervisor,
+      mayCollect,
+      (pid, directory) => this.revokeRuntimeProcess(pid, directory),
+      () => {
+        this.transport.pump();
+        this.terminalOutputs.service(root.pid);
+      },
+      () => this.terminalOutputs.pending(root.pid),
     );
-  }
-  private collectCommandJob(
-    root: WorkerProcessTransport,
-    supervisor: ProcessSupervisor,
-    group: ReturnType<typeof directoryJob>,
-  ): void {
-    try {
-      if (!supervisor.job(group.id)) {
-        if (controlLoad(group.pending) === 0)
-          collectDirectoryJob(root.directory, group.slot, group.id);
-        return;
-      }
-      if (supervisor.jobCleanupReady(root.pid, group.id)) supervisor.reapJob(root.pid, group.id);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
   }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);
@@ -1427,7 +1250,7 @@ export class BrowserProcessBroker {
           this.options.filesystem.sweep?.(),
         ),
         output: deliveredTerminalOutput((target, data) => {
-          const destination = this.outputFor(workerProcessState(transport).pid);
+          const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid);
           return destination ? destination(target, data) : data.length;
         }),
       }),
@@ -1602,38 +1425,7 @@ export class BrowserProcessBroker {
   }
   /** A bounded root destination reports room for its writers' buffered terminal output. */
   outputDrained(rootPid: number): void {
-    this.serviceTerminalOutput(rootPid);
-  }
-  private serviceTerminalOutput(rootPid: number): void {
-    const budget = this.terminalOutputs.get(rootPid);
-    if (!budget || this.suspended) return;
-    const destination = this.outputFor(rootPid);
-    try {
-      budget.service(destination ?? ((_target, data) => data.length));
-    } catch (error) {
-      this.report(error);
-    }
-    if (!budget.readers.size) this.terminalOutputs.delete(rootPid);
-  }
-  private retireTerminalOutput(rootPid: number): void {
-    const budget = this.terminalOutputs.get(rootPid);
-    this.terminalOutputs.delete(rootPid);
-    const pending = budget?.pending();
-    // The destination is gone. Say so instead of dropping accepted bytes silently.
-    if (pending)
-      this.report(
-        new Error(`root ${rootPid} retired with ${pending} terminal output bytes undelivered`),
-      );
-  }
-  private outputFor(pid: number): TerminalOutputDelivery | undefined {
-    const rootPid = this.options.table.get(pid)?.rootPid;
-    if (rootPid !== undefined && this.outputs.has(rootPid)) return this.outputs.get(rootPid);
-    for (;;) {
-      if (this.outputs.has(pid)) return this.outputs.get(pid);
-      const parent = this.options.table.parentOf(pid);
-      if (!parent) return undefined;
-      pid = parent;
-    }
+    this.terminalOutputs.service(rootPid);
   }
   revokeRuntimeProcess(pid: number, directoryId?: string): void {
     this.accesses.revoke(pid, directoryId);
@@ -1653,221 +1445,23 @@ export class BrowserProcessBroker {
     }
   }
   async runtimeMessage(message: WorkerProcessMessage, senderPid: number): Promise<void> {
-    this.traceSpawn(message, "received");
-    const sender = this.transport.getIdentity(senderPid);
-    const consumingReceipt =
-      message.operation === "reap-job" || message.operation === "reap-process";
-    let filesystemRevoked = false;
-    if (sender && !consumingReceipt) {
-      try {
-        // Ordinary exit claims its outcome before reap revokes the filesystem.
-        // Sample revocation first so a new reap cannot pair with an old running outcome.
-        filesystemRevoked = isRevoked(this.filesystem(sender));
-      } catch (error) {
-        // Sender validation owns rejection cleanup for incoming transferred resources.
-        this.rejectMessage(message, senderPid, "sender-revoked");
-        throw error;
-      }
-    }
-    let result: ReturnType<typeof readOutcome> = null;
-    try {
-      if (sender) result = readOutcome(workerProcessState(sender).signals.outcome);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
-    const retainedNotice = !sender && this.retainedSenderNotice(message, senderPid);
-    const revoked = !consumingReceipt && senderRevoked(result, filesystemRevoked);
-    const stopping = this.commandMessageStopped(message);
-    if ((!sender && !retainedNotice) || this.suspended || revoked || stopping) {
-      this.rejectMessage(
-        message,
-        senderPid,
-        senderRejection(this.suspended, sender, result, stopping),
-      );
-      return;
-    }
+    const sender = this.admission.authorize(message, senderPid);
+    if (!sender) return;
     if (message.operation === "access" || message.operation === "access-cancel") {
-      await this.accessMessage(message, senderPid, sender, result);
+      await this.admission.accessMessage(message, senderPid, sender.transport, sender.result);
       return;
     }
     await this.transport.handle(message, senderPid);
     this.retireRoots();
     if (message.operation !== "pipe") this.watch();
   }
-  private retainedSenderNotice(message: WorkerProcessMessage, senderPid: number): boolean {
-    // A notice can outlive its sender's row. The adopted directory and captured PID
-    // authenticate the notice even if another process now occupies the sender's old slot.
-    if (
-      message.operation !== "spawn" &&
-      message.operation !== "reap-job" &&
-      message.operation !== "reap-process"
-    )
-      return false;
-    const directory = workerProcessDirectoryId(message.transport);
-    const root = Array.from(this.roots.values()).find(
-      (root) => workerProcessDirectoryId(root) === directory,
-    );
-    if (!root) return false;
-    if (message.operation !== "spawn") return message.transport.pid === senderPid;
-    try {
-      return workerProcessState(message.transport).parentPid === senderPid;
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-      return false;
-    }
-  }
-  private commandMessageStopped(message: WorkerProcessMessage): boolean {
-    if (message.operation !== "spawn" && message.operation !== "exec") return false;
-    try {
-      const scope = this.commandScope(message.transport);
-      return scope !== undefined && this.commandAdmissionClosed(scope);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-      return false;
-    }
-  }
-  private async accessMessage(
-    message: Extract<WorkerProcessMessage, { operation: "access" | "access-cancel" }>,
-    senderPid: number,
-    sender: WorkerProcessTransport | undefined,
-    result: ProcessExit | null,
-  ): Promise<void> {
-    if (
-      !sender ||
-      result ||
-      workerProcessState(message.transport).pid !== senderPid ||
-      workerProcessDirectoryId(sender) !== workerProcessDirectoryId(message.transport)
-    ) {
-      this.rejectMessage(message, senderPid, "wrong-sender");
-      return;
-    }
-    await (this.children.get(senderPid)?.accesses ?? this.accesses).handle(message, sender);
-  }
   rejectRuntimeMessage(
     message: WorkerProcessMessage,
     senderPid?: number,
     reason: ProcessAdmissionEvent["reason"] = "external-rejection",
   ): void {
-    this.traceSpawn(message, "received");
-    this.rejectMessage(message, senderPid, reason);
+    this.admission.rejectRuntimeMessage(message, senderPid, reason);
   }
-  private traceProcess(
-    identity: Pick<ProcessAdmissionEvent, "pid" | "parentPid" | "job">,
-    stage: ProcessAdmissionEvent["stage"],
-    reason?: ProcessAdmissionEvent["reason"],
-  ): void {
-    if (!this.options.onProcessAdmission) return;
-    const transport = this.transport.getIdentity(identity.pid);
-    reportProcessAdmission(
-      this.options.onProcessAdmission,
-      identity,
-      stage,
-      reason,
-      transport ? workerProcessDirectoryId(transport) : undefined,
-    );
-  }
-  private traceSpawn(
-    message: WorkerProcessMessage,
-    stage: ProcessAdmissionEvent["stage"],
-    reason?: ProcessAdmissionEvent["reason"],
-  ): void {
-    if (message.operation !== "spawn" || !this.options.onProcessAdmission) return;
-    try {
-      reportProcessAdmission(
-        this.options.onProcessAdmission,
-        workerProcessState(message.transport),
-        stage,
-        reason,
-        workerProcessDirectoryId(message.transport),
-      );
-    } catch (error) {
-      if (
-        !(error instanceof ProcessError) ||
-        (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-      )
-        throw error;
-    }
-  }
-  private rejectMessage(
-    message: WorkerProcessMessage,
-    senderPid: number | undefined,
-    reason: ProcessAdmissionEvent["reason"],
-  ): void {
-    if (message.operation === "exec") {
-      void this.transport
-        .rejectExec(message, new ProcessError(ProcessErrno.SRCH, "exec sender is unavailable"))
-        .catch((error) => this.report(error));
-      return;
-    }
-    if (message.operation === "access" || message.operation === "access-cancel") {
-      rejectWorkerAccess(message);
-      return;
-    }
-    if (message.operation === "reap-job") {
-      if (!this.suspended && senderPid !== undefined)
-        void this.transport.handle(message, senderPid).catch((error) => this.report(error));
-      return;
-    }
-    if (message.operation !== "spawn") return;
-    const transport = message.transport;
-    let state: ReturnType<typeof workerProcessState>;
-    try {
-      state = workerProcessState(transport);
-    } catch (error) {
-      if (
-        error instanceof ProcessError &&
-        (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
-      )
-        return;
-      throw error;
-    }
-    const directory = workerProcessDirectoryId(transport);
-    const key = `${directory}:${state.pid}`;
-    if (this.transport.getIdentity(state.pid, directory) || this.rejectedTransfers.has(key)) {
-      this.traceSpawn(message, "dropped", "already-registered");
-      return;
-    }
-    this.traceSpawn(message, "rejected", reason);
-    requestSignal(state.signals, 9);
-    this.revokeRuntimeProcess(state.pid, workerProcessDirectoryId(transport));
-    let resolve!: () => void, reject!: (error: unknown) => void;
-    const pending = new Promise<void>((accept, fail) => {
-      resolve = accept;
-      reject = fail;
-    });
-    this.rejectedTransfers.set(key, pending);
-    void this.trackCommandTransfer(transport, () => this.releaseRejectedTransfer(transport)).then(
-      resolve,
-      reject,
-    );
-    void pending.then(
-      () => this.rejectedTransfers.delete(key),
-      (error) => this.report(error),
-    );
-  }
-  private async releaseRejectedTransfer(transport: WorkerProcessTransport): Promise<void> {
-    const errors: unknown[] = [];
-    const codec = this.discardCodec();
-    for (const token of transport.resources) {
-      try {
-        codec.discard(token);
-      } catch (error) {
-        errors.push(error);
-        this.report(error);
-      }
-    }
-    wakeWorkerProcess(transport);
-    await this.quiesceUnstarted(transport);
-    const scope = this.commandScope(transport);
-    if (errors.length) {
-      if (scope) throw new AggregateError(errors, "Rejected spawn descriptor cleanup failed");
-      return;
-    }
-    if (scope) await this.retireRejectedCommand(transport);
-    controlStore(workerProcessState(transport).confirmed, 0, 1);
-    confirmWorkerProcessJob(transport);
-  }
-
   transportFor(pid: number): WorkerProcessTransport | undefined {
     return this.transport.get(pid);
   }
@@ -2310,10 +1904,7 @@ export class BrowserProcessBroker {
     let output: TerminalOutputReader;
     try {
       this.bindPipeRegistry(transport);
-      output = child.output = createTerminalOutput();
-      let budget = this.terminalOutputs.get(state.rootPid);
-      if (!budget) this.terminalOutputs.set(state.rootPid, (budget = new TerminalOutputBudget()));
-      budget.readers.add(output);
+      output = child.output = this.terminalOutputs.open(state.rootPid);
       context.registerRevocation(() => output.close());
       const stderr = context.descriptors.get(2)?.resource;
       if (stderr instanceof PipeEndpoint) {
@@ -2464,7 +2055,7 @@ export class BrowserProcessBroker {
     const context = child.context;
     const filesystem = child.filesystem;
     if (!this.currentChild(child)) {
-      this.traceProcess(child.identity, "dropped", "stale-image");
+      this.admission.traceProcess(child.identity, "dropped", "stale-image");
       return;
     }
     if (data.type === "replaced") {
@@ -2481,7 +2072,7 @@ export class BrowserProcessBroker {
     }
     if (data.type === "terminal-output") {
       // Bytes the guest was told it wrote are delivered even after a signal won.
-      this.serviceTerminalOutput(child.identity.rootPid);
+      this.terminalOutputs.service(child.identity.rootPid);
       return;
     }
     const filesystemRevoked = data.type === "runtime-proc" && isRevoked(filesystem);
@@ -2598,7 +2189,7 @@ export class BrowserProcessBroker {
     const context = child.context;
     event.preventDefault();
     if (!this.currentChild(child)) {
-      this.traceProcess(child.identity, "dropped", "stale-image");
+      this.admission.traceProcess(child.identity, "dropped", "stale-image");
       return;
     }
     child.failed = true;
@@ -2726,7 +2317,8 @@ export class BrowserProcessBroker {
     active: () => boolean,
   ): void | Promise<void> {
     const record = this.options.table.get(pid);
-    if (record?.state === "starting") this.traceProcess(record, "rejected", "start-failed");
+    if (record?.state === "starting")
+      this.admission.traceProcess(record, "rejected", "start-failed");
     // Host spawns can also have a bookkeeping parent. Only an admitted runtime_proc child
     // has a parent consuming START_FAILED; keep its full diagnostic on the host, not fd 2.
     const runtimeChild =
@@ -2773,7 +2365,7 @@ export class BrowserProcessBroker {
       if (child.finalQuiet) return;
       const terminal = this.terminalLifetimes.get(pid)?.quiesce();
       return (child.finalFence ??= Promise.all([this.imageFence(child), terminal])
-        .then(() => this.joinCommandExec(child.transport))
+        .then(() => this.commands.joinExec(child.transport))
         .then(() => {
           this.collectRuntimeProcess(pid);
           child.finalQuiet = true;
@@ -2858,8 +2450,8 @@ export class BrowserProcessBroker {
       }
     }
     const transport = this.transport.get(pid);
-    if (transport && this.commandScope(transport))
-      return Promise.all(pending).then(() => this.joinCommandExec(transport));
+    if (transport && this.commands.contains(transport))
+      return Promise.all(pending).then(() => this.commands.joinExec(transport));
     if (pending.length) return Promise.all(pending).then(() => {});
   }
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
@@ -3163,7 +2755,7 @@ export class BrowserProcessBroker {
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
-      this.serviceTerminalOutput(child.identity.rootPid);
+      this.terminalOutputs.service(child.identity.rootPid);
       this.retireChildController(child.context.pid, child);
       child.adapter = undefined;
     };
@@ -3354,16 +2946,7 @@ export class BrowserProcessBroker {
       this.states().find((state) => state.pid === pid)?.signals ??
       this.options.table.get(pid) ??
       this.reservedRoots.get(pid);
-    if (target) this.requestSignalIfPresent(target, 9);
-  }
-  private requestSignalIfPresent(target: SignalTransport, signal: number): void {
-    try {
-      requestSignal(target, signal);
-    } catch (error) {
-      // Captured members can be collected after enumeration. Their vanished authority
-      // must not prevent signalling/fencing the remaining consumers of a job or runtime.
-      if (!isCollectedProcess(error)) throw error;
-    }
+    if (target) requestSignalIfPresent(target, 9);
   }
   async killJob(
     job: number,
@@ -3382,8 +2965,8 @@ export class BrowserProcessBroker {
     );
     // Generic reservations and admitted legacy processes select all terminal winners before
     // any callback can revoke capabilities. Observation never publishes the signal twice.
-    for (const state of states) this.requestSignalIfPresent(state.signals, sig);
-    for (const record of records) this.requestSignalIfPresent(record, sig);
+    for (const state of states) requestSignalIfPresent(state.signals, sig);
+    for (const record of records) requestSignalIfPresent(record, sig);
     const published = new Set(
       states.map((state) => state.pid).concat(records.map((record) => record.pid)),
     );
@@ -3395,7 +2978,7 @@ export class BrowserProcessBroker {
       .concat(reserved);
     for (const target of reservations)
       if (!published.has(target.pid)) {
-        this.requestSignalIfPresent(target.signals, sig);
+        requestSignalIfPresent(target.signals, sig);
         published.add(target.pid);
       }
     // Directory reservations can own pipe endpoints before a spawn message reaches the
@@ -3477,9 +3060,9 @@ export class BrowserProcessBroker {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     // Publish every outcome before running user revocation callbacks.
-    for (const state of this.states()) this.requestSignalIfPresent(state.signals, 9);
-    for (const root of this.reservedRoots.values()) this.requestSignalIfPresent(root, 9);
-    for (const record of this.options.table.values()) this.requestSignalIfPresent(record, 9);
+    for (const state of this.states()) requestSignalIfPresent(state.signals, 9);
+    for (const root of this.reservedRoots.values()) requestSignalIfPresent(root, 9);
+    for (const record of this.options.table.values()) requestSignalIfPresent(record, 9);
     for (const state of this.states()) {
       this.revokeRuntimeProcess(state.pid);
       const transport = this.transport.get(state.pid);
@@ -3512,10 +3095,10 @@ export class BrowserProcessBroker {
   }
   async quiesce(): Promise<void> {
     await this.transport.settled();
-    await Promise.all(this.rejectedTransfers.values());
-    for (const scope of this.commandRoots?.values() ?? []) {
-      await Promise.all(scope.pending);
-      const failure = this.commandCleanupFailure(scope);
+    await Promise.all(this.admission.rejections());
+    for (const fence of this.commands.cleanupFences()) {
+      await fence.pending;
+      const failure = fence.failure();
       if (failure) throw failure;
     }
     const pids = new Set(
@@ -3682,8 +3265,7 @@ export class BrowserProcessBroker {
     this.completedRoots.clear();
     this.rootLeases.clear();
     this.roots.clear();
-    this.commandRoots?.clear();
-    this.outputs.clear();
+    this.commands.clear();
     this.terminalOutputs.clear();
     this.registries.clear();
     this.controllers.clear();
@@ -3740,17 +3322,6 @@ function ownedAdapterHandle(handle: ProcessHandle): ProcessHandle {
       }
       return stopping;
     },
-  };
-}
-
-function rootOutput(options: RuntimeRootOptions): TerminalOutputDelivery | undefined {
-  const { output, tryOutput } = options;
-  if (output && tryOutput) throw new TypeError("root output and tryOutput are exclusive");
-  if (tryOutput) return (target, data) => tryOutput(target, data);
-  if (!output) return undefined;
-  return (target, data) => {
-    output(target, data);
-    return data.length;
   };
 }
 
