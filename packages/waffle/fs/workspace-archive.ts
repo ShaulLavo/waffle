@@ -332,12 +332,17 @@ class NamespaceOrder {
     if (entry.kind === "directory") this.directories.push({ path, lastChild: "" });
   }
 }
+function utf8UnitLength(unit: number): number {
+  if (unit < 0x80) return 1;
+  if (unit < 0x800) return 2;
+  return 3;
+}
 function jsonStringSize(text: string, maximum: number): number {
   let size = add(0, 2, maximum);
   for (let index = 0; index < text.length; index++) {
     const unit = text.charCodeAt(index);
     const pair = isSurrogatePair(text, index);
-    let length = unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+    let length = utf8UnitLength(unit);
     if (unit === 0x22 || unit === 0x5c || (unit >= 8 && unit <= 10) || unit === 12 || unit === 13)
       length = 2;
     else if (unit < 0x20 || (unit >= 0xd800 && unit <= 0xdfff && !pair)) length = 6;

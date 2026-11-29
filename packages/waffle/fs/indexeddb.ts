@@ -1246,6 +1246,65 @@ interface StagedChanges {
   parents: Map<number, number | undefined>;
 }
 
+function validateDirectoryAncestry(
+  ino: number,
+  root: number,
+  parents: ReadonlyMap<number, number | undefined>,
+  state: TreeState | undefined,
+): void {
+  const seen = new Set<number>();
+  let current: number | undefined = ino;
+  while (current !== root) {
+    if (current === undefined || seen.has(current)) metadataError();
+    seen.add(current);
+    current = parents.has(current) ? parents.get(current) : state?.parents.get(current);
+  }
+}
+
+function validateTouchedNode(
+  ino: number,
+  root: number,
+  node: PersistedNode | undefined,
+  count: number,
+  parents: ReadonlyMap<number, number | undefined>,
+  state: TreeState | undefined,
+): void {
+  if (!node) {
+    if (count !== 0) metadataError();
+    return;
+  }
+  if (ino === root) {
+    if (node.kind !== "dir" || count !== 0) metadataError();
+  } else if (count < 1 || (node.kind === "dir" && count !== 1)) {
+    metadataError();
+  }
+  if (node.kind === "dir") validateDirectoryAncestry(ino, root, parents, state);
+}
+
+function collectBatchEdgeDeltas(
+  state: TreeState | undefined,
+  upserts: ReadonlyMap<number, PersistedNode>,
+  removes: ReadonlySet<number>,
+): { references: Map<number, number>; parents: Map<number, number | undefined> } {
+  const references = new Map<number, number>(),
+    parents = new Map<number, number | undefined>();
+  const adjust = (ino: number, delta: number) =>
+    references.set(ino, (references.get(ino) ?? state?.references.get(ino) ?? 0) + delta);
+  for (const ino of Array.from(upserts.keys()).concat(Array.from(removes))) {
+    for (const [, child] of state?.nodes.get(ino)?.children ?? []) {
+      adjust(child, -1);
+      parents.set(child, undefined);
+    }
+  }
+  for (const node of upserts.values()) {
+    for (const [, child] of node.children ?? []) {
+      adjust(child, 1);
+      parents.set(child, node.ino);
+    }
+  }
+  return { references, parents };
+}
+
 /** Validate just the changed edges/inodes. Full-tree work is reserved for startup and compaction. */
 function stageChanges(
   state: TreeState | undefined,
@@ -1268,21 +1327,7 @@ function stageChanges(
   const nodeAt = (ino: number) =>
     removes.has(ino) ? undefined : (upserts.get(ino) ?? state?.nodes.get(ino));
   if (nodeAt(batch.root)?.kind !== "dir") metadataError();
-  const references = new Map<number, number>(),
-    parents = new Map<number, number | undefined>();
-  const adjust = (ino: number, delta: number) =>
-    references.set(ino, (references.get(ino) ?? state?.references.get(ino) ?? 0) + delta);
-  for (const ino of Array.from(upserts.keys()).concat(Array.from(removes))) {
-    for (const [, child] of state?.nodes.get(ino)?.children ?? []) {
-      adjust(child, -1);
-      parents.set(child, undefined);
-    }
-  }
-  for (const node of upserts.values())
-    for (const [, child] of node.children ?? []) {
-      adjust(child, 1);
-      parents.set(child, node.ino);
-    }
+  const { references, parents } = collectBatchEdgeDeltas(state, upserts, removes);
   const touched = new Set(
     Array.from(upserts.keys()).concat(Array.from(removes), Array.from(references.keys()), [
       batch.root,
@@ -1290,24 +1335,8 @@ function stageChanges(
   );
   if (state) touched.add(state.root);
   for (const ino of touched) {
-    const node = nodeAt(ino),
-      count = references.get(ino) ?? state?.references.get(ino) ?? 0;
-    if (!node) {
-      if (count !== 0) metadataError();
-      continue;
-    }
-    if (ino === batch.root) {
-      if (node.kind !== "dir" || count !== 0) metadataError();
-    } else if (count < 1 || (node.kind === "dir" && count !== 1)) metadataError();
-    if (node.kind === "dir") {
-      const seen = new Set<number>();
-      let current: number | undefined = ino;
-      while (current !== batch.root) {
-        if (current === undefined || seen.has(current)) metadataError();
-        seen.add(current);
-        current = parents.has(current) ? parents.get(current) : state?.parents.get(current);
-      }
-    }
+    const count = references.get(ino) ?? state?.references.get(ino) ?? 0;
+    validateTouchedNode(ino, batch.root, nodeAt(ino), count, parents, state);
   }
   return { upserts, removes, references, parents };
 }
@@ -1981,6 +2010,27 @@ async function ensureUpgradedAndMigrated(
   }
 }
 
+async function openOrFailMissingDatabase(
+  factory: IDBFactory,
+  locks: StorageLockManager,
+  name: string,
+  options: IndexedDBStorageOptions,
+  committedMode: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (options.createIfMissing === false) throw new IndexedDBStorageMissingError();
+  await createFreshDatabase(factory, locks, name, options, committedMode, signal);
+}
+
+function throwIncompatibleDatabase(committedMode: boolean): never {
+  if (committedMode) invalidCommit();
+  throw new VfsError(
+    "INVALID_VFS_FORMAT",
+    "indexeddb",
+    "Incompatible IndexedDB database schema or format",
+  );
+}
+
 async function createFreshDatabase(
   factory: IDBFactory,
   locks: StorageLockManager,
@@ -2433,10 +2483,7 @@ export class IndexedDBStorage implements StorageBackend {
         if (!db) {
           await opening.retire();
           await releaseShared(true);
-          if (options.createIfMissing === false) {
-            throw new IndexedDBStorageMissingError();
-          }
-          await createFreshDatabase(factory, locks, name, options, committedMode, preSignal);
+          await openOrFailMissingDatabase(factory, locks, name, options, committedMode, preSignal);
           continue;
         }
         const status = await classifyExistingDatabase(db, committedMode, openSignal);
@@ -2449,12 +2496,7 @@ export class IndexedDBStorage implements StorageBackend {
         if (status === "incompatible") {
           await opening.retire();
           await releaseShared(true);
-          if (committedMode) invalidCommit();
-          throw new VfsError(
-            "INVALID_VFS_FORMAT",
-            "indexeddb",
-            "Incompatible IndexedDB database schema or format",
-          );
+          throwIncompatibleDatabase(committedMode);
         }
         reportRuntimeStartup(options.onStartupStage, "indexeddb-open-resolved");
         return await IndexedDBStorage.openOwned(
@@ -3383,6 +3425,18 @@ export class IndexedDBStorage implements StorageBackend {
         committed?.control.aborted(cause);
         reject(cause);
       };
+      const compactOldEntries = () => {
+        for (const key of old?.journalKeys ?? []) {
+          if (typeof key === "number" && key <= cutoff) tx.objectStore("journal").delete(key);
+        }
+        const candidates = Array.from(old?.payloadKeys ?? []).concat(Array.from(batch.data.keys()));
+        for (const key of candidates) {
+          if (retained.has(key) || this.readers.has(key)) continue;
+          this.deletingPayloads.add(key);
+          deletedReaders.push(key);
+          deletePayload(data, key);
+        }
+      };
       const finish = () => {
         try {
           for (const key of discarded) tx.objectStore("journal").delete(key);
@@ -3392,18 +3446,7 @@ export class IndexedDBStorage implements StorageBackend {
           if (encodedSnapshot) tx.objectStore("metadata").put(encodedSnapshot, slot);
           tx.objectStore("metadata").put(batch.generation, "active");
           if (committed) tx.objectStore("metadata").put(committed.group.envelope, "commit");
-          if (compact) {
-            for (const key of old?.journalKeys ?? [])
-              if (typeof key === "number" && key <= cutoff) tx.objectStore("journal").delete(key);
-            for (const key of Array.from(old?.payloadKeys ?? []).concat(
-              Array.from(batch.data.keys()),
-            ))
-              if (!retained.has(key) && !this.readers.has(key)) {
-                this.deletingPayloads.add(key);
-                deletedReaders.push(key);
-                deletePayload(data, key);
-              }
-          }
+          if (compact) compactOldEntries();
         } catch (error) {
           abort(error);
         }

@@ -118,7 +118,7 @@ export { utf8ByteLength as wtf8ByteLength } from "./utf8-size.js";
 function surrogatePairCodePointAt(text: string, index: number, unit: number): number {
   if (unit < 0xd800 || unit > 0xdbff) return -1;
   const next = text.charCodeAt(index + 1);
-  if (next < 0xdc00 || next > 0xdfff) return -1;
+  if (!(next >= 0xdc00 && next <= 0xdfff)) return -1;
   return 0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00);
 }
 

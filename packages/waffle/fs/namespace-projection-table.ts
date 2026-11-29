@@ -166,9 +166,8 @@ export class NamespaceProjectionTable {
     if (exactBacking && budget) throw new TypeError("exact backing replaces budget admission");
     if (exactBacking && exactBacking.byteLength !== layout.backingBytes)
       throw new RangeError("invalid exact namespace projection backing");
-    const allocation = exactBacking
-      ? undefined
-      : budget
+    const allocation =
+      !exactBacking && budget
         ? allocateNamespaceProjectionBacking(budget, layout.backingBytes)
         : undefined;
     try {

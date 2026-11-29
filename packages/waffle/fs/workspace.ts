@@ -139,15 +139,16 @@ class WorkspaceOwner implements WorkspaceVfs {
   get stopped(): boolean {
     return this.closed || isRevoked(this.client.connection);
   }
+  private snapshotTerminal(signal?: AbortSignal): TerminalPage | undefined {
+    if (this.stopped) return { kind: "stopped" };
+    if (signal?.aborted) return { kind: "cancelled" };
+    if (this.cursors.size >= WORKSPACE_LIMITS.cursors)
+      return { kind: "pressure", resource: "cursor" };
+    return undefined;
+  }
   snapshot(value?: SnapshotOptions, signal?: AbortSignal): SnapshotCursor {
     const settings = options(value);
-    const terminal: TerminalPage | undefined = this.stopped
-      ? { kind: "stopped" }
-      : signal?.aborted
-        ? { kind: "cancelled" }
-        : this.cursors.size >= WORKSPACE_LIMITS.cursors
-          ? { kind: "pressure", resource: "cursor" }
-          : undefined;
+    const terminal = this.snapshotTerminal(signal);
     const cursor = new RemoteSnapshot(this, settings, signal, terminal);
     if (!terminal) this.cursors.add(cursor);
     return cursor;

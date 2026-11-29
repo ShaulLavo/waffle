@@ -46,69 +46,11 @@
   ],
   "overrides": [
     {
-      "files": ["core/wasi.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 45,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
-      "files": ["fs/indexeddb.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 40,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
-      "files": ["fs/opfs.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 38,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
-      "files": ["fs/indexeddb.ts", "fs/memory.ts", "fs/opfs.ts", "fs/persistent.ts"],
-      "rules": {
-        "max-depth": ["error", 4]
-      }
-    },
-    {
       "files": ["tooling/quality*.ts"],
       "rules": {
         "max-depth": ["error", 3],
         "complexity": ["error", 15],
         "typescript/no-explicit-any": "error"
-      }
-    },
-    {
-      "files": [
-        "core/wasi.ts",
-        "fs/multitab-backend.ts",
-        "fs/namespace-projection-table.ts",
-        "fs/opfs.ts",
-        "fs/persistent.ts",
-        "fs/workspace-archive.ts",
-        "fs/workspace.ts",
-        "tests/installer-symlinks-readlink.test.ts"
-      ],
-      "rules": {
-        // Legacy baseline (only shrinks; remove each file when edited): pre-existing nested ternaries.
-        "no-nested-ternary": "off"
       }
     }
   ]
