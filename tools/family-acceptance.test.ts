@@ -100,7 +100,8 @@ type TestController = import("@waffle-os/runtime/adapter/host").PipeController;
 async function rootLifecycleFixture() {
   const { spyOn } = await import("bun:test");
   const { createRuntime } = await import("@waffle-os/runtime");
-  const { PipePublicationRegistry, PipeController } = await import("@waffle-os/runtime/adapter/host");
+  const { PipePublicationRegistry, PipeController } =
+    await import("@waffle-os/runtime/adapter/host");
   const { WorkerPipeHost } = await import("@waffle-os/runtime/adapter/host");
   const { BrowserProcessBroker } = await import("../packages/waffle/browser/process-broker.ts");
   const { createProgramTestRoot } = await import("./program-test-root.ts");

@@ -1,5 +1,9 @@
 import type { Runtime } from "@waffle-os/runtime";
-import { createSharedControlAllocator, WorkerPipeHost, type SpawnRequest } from "@waffle-os/runtime/adapter/host";
+import {
+  createSharedControlAllocator,
+  WorkerPipeHost,
+  type SpawnRequest,
+} from "@waffle-os/runtime/adapter/host";
 import {
   DescriptorTable,
   createRuntimeTerminalCodec,

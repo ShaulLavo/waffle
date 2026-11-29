@@ -22,9 +22,7 @@ export {
   workerProcessPipeRegistry,
   type WorkerSpawnTransfer,
 } from "../proc/worker-client.js";
-export {
-  installFilesystemWorker,
-} from "../fs/service.js";
+export { installFilesystemWorker } from "../fs/service.js";
 export {
   createRuntimeTerminalCodec,
   hostPipeDestination,
@@ -34,15 +32,8 @@ export {
   terminalControls,
   type TerminalContext,
 } from "../browser/runtime-terminals.js";
-export {
-  Wasi,
-  WasiExit,
-  type WasiOptions,
-} from "../core/wasi.js";
-export {
-  MemFS,
-  normalize,
-} from "../fs/memory.js";
+export { Wasi, WasiExit, type WasiOptions } from "../core/wasi.js";
+export { MemFS, normalize } from "../fs/memory.js";
 export {
   type FileSystem,
   type FileHandle,
@@ -61,15 +52,8 @@ export {
   type Stream,
   type Readiness,
 } from "../core/descriptors.js";
-export {
-  type MemoryViews,
-  memoryViews,
-} from "../core/memory-views.js";
-export {
-  shareFileResource,
-  withFileOffset,
-  shareDirectoryOfd,
-} from "../core/open-file.js";
+export { type MemoryViews, memoryViews } from "../core/memory-views.js";
+export { shareFileResource, withFileOffset, shareDirectoryOfd } from "../core/open-file.js";
 export {
   FilesystemClient,
   type FilesystemClientOptions,
@@ -84,16 +68,9 @@ export {
   FilesystemSection,
   createFilesystemConnection,
 } from "../fs/protocol.js";
-export {
-  ProcessABI,
-  ProcessSignalExit,
-} from "../proc/abi.js";
-export {
-  createWorkerPipeCodec,
-} from "../proc/worker-pipes.js";
-export {
-  createFilesystemDescriptorCodec,
-} from "../proc/filesystem-codec.js";
+export { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
+export { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+export { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 export {
   attachPipePublicationRegistry,
   type PipePublicationRegistryHandle,
@@ -116,9 +93,7 @@ export {
   outcomeWord,
   startStatus,
 } from "../proc/outcome.js";
-export {
-  waitStatus,
-} from "../proc/wait-status.js";
+export { waitStatus } from "../proc/wait-status.js";
 export {
   checkedSignal,
   ProcessError,
@@ -126,15 +101,8 @@ export {
   type ProcessExit,
   type DescriptorBinding,
 } from "../proc/types.js";
-export {
-  SIGNAL_PENDING,
-  setSignalDisposition,
-  takeSignal,
-} from "../proc/signals.js";
-export {
-  captureProcessObserver,
-  captureNativeReturn,
-} from "../proc/observation.js";
+export { SIGNAL_PENDING, setSignalDisposition, takeSignal } from "../proc/signals.js";
+export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js";
 export {
   drainDiagnostic,
   drainAsyncFileDiagnostic,
