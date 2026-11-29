@@ -37,7 +37,7 @@ export interface BuildOptions {
 export function buildFamilyPackages(args: readonly string[], options: BuildOptions = {}) {
   const execute = options.execute ?? execFileSync;
   const environment = options.environment ?? wasiBuildEnvironment;
-  const env = environment(familyRecipe, targetDirectory);
+  const env = environment(familyRecipe, targetDirectory, { commandCwd: true });
   const flags = env.CARGO_ENCODED_RUSTFLAGS;
   if (!flags) throw new Error("The WASI build must supply encoded Rust flags");
   const encoded = [flags].concat(options.rustflags ?? []);

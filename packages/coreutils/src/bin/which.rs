@@ -3,10 +3,28 @@
 mod query;
 
 #[cfg(target_os = "wasi")]
+fn current_directory() -> String {
+    let path = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("which: cannot determine working directory: {error}");
+            std::process::exit(2);
+        }
+    };
+    match path.into_os_string().into_string() {
+        Ok(text) => text,
+        Err(_) => {
+            eprintln!("which: current working directory is not valid UTF-8");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(target_os = "wasi")]
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let path = std::env::var("PATH").ok();
-    let cwd = std::env::var("PWD").unwrap_or_else(|_| "/".into());
+    let cwd = current_directory();
     let lookup = waffle_coreutils::which::Lookup {
         cwd: &cwd,
         path: path.as_deref(),

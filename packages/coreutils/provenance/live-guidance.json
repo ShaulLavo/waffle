@@ -6,7 +6,7 @@
       "livePath": "packages/coreutils/scripts/notices.ts",
       "historicalPath": "packages/coreutils/provenance/history/scripts/notices.mjs.txt",
       "historicalSha256": "a132db20914f3369723eb159d21efda9584b66a541ce76047f44d5186553944f",
-      "liveSha256": "b2fb48501bf441d0c2d3f22bb6deccf1d52b953f78596a02488d30b097475a2d"
+      "liveSha256": "2776ed714bedf3dac092bf8538975cd76b52958d5b105091508b337ca46d2b67"
     },
     {
       "livePath": "packages/coreutils/docs/cut.md",

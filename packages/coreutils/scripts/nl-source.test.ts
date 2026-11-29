@@ -66,5 +66,5 @@ test("nl uses the pinned unmodified upstream source and retained MIT notice", ()
 
 test("nl is an ordinary independently verified WASI family member", () => {
   assert.ok(coreutilsNames.includes("nl"));
-  assert.deepEqual(verificationOptions("nl"), {});
+  assert.deepEqual(verificationOptions("nl"), { commandCwd: "shared" });
 });

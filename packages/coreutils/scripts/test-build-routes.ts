@@ -5,7 +5,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type { WasiBuildRecipe, WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import type {
+  WasiBuildOptions,
+  WasiBuildRecipe,
+  WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts";
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts";
 import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts";
 import { buildFamilyPrograms } from "./build-family.ts";
@@ -18,11 +22,12 @@ import {
   verificationOptions,
 } from "./programs.ts";
 
-function environment(recipe: WasiBuildRecipe, target: string) {
+function environment(recipe: WasiBuildRecipe, target: string, options?: WasiBuildOptions) {
   assert.deepEqual(recipe, familyRecipe);
   assert.equal(recipe.root, workspaceRoot);
   assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
   assert.equal(target, ".build/coreutils");
+  assert.deepEqual(options, { commandCwd: true });
   return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
 }
 
@@ -88,7 +93,7 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
   );
   for (const check of checks) {
     assert.equal(check.options.filesystemAdapter, undefined);
-    assert.equal(check.options.commandCwd, undefined);
+    assert.equal(check.options.commandCwd, "shared");
   }
   for (const name of utilityNames) {
     assert.deepEqual(verificationOptions(name), { commandCwd: "shared" });
