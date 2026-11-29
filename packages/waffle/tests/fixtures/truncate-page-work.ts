@@ -3,10 +3,12 @@ import { DATA_PAGE_BYTES as PAGE } from "../../fs/storage-geometry";
 
 export function measureTruncatePages(shared: SharedFilesystemState) {
   const counts = { reserved: 0, copied: 0 };
-  const reserve = Reflect.get(shared, "reserveVersionPage");
+  const backing: unknown = Reflect.get(shared, "backing");
+  if (typeof backing !== "object" || !backing) throw new Error("shared page backing missing");
+  const reserve = Reflect.get(backing, "reserveVersionPage");
   if (typeof reserve !== "function") throw new Error("version page reservation missing");
   const set = Uint8Array.prototype.set;
-  Reflect.set(shared, "reserveVersionPage", function (this: SharedFilesystemState, slot: number) {
+  Reflect.set(backing, "reserveVersionPage", function (this: object, slot: number) {
     const physical = Reflect.apply(reserve, this, [slot]);
     counts.reserved++;
     return physical;
@@ -25,7 +27,7 @@ export function measureTruncatePages(shared: SharedFilesystemState) {
   return {
     counts,
     restore() {
-      Reflect.set(shared, "reserveVersionPage", reserve);
+      Reflect.set(backing, "reserveVersionPage", reserve);
       Uint8Array.prototype.set = set;
     },
   };

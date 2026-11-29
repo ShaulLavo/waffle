@@ -30,13 +30,14 @@ const stat = (size: number, ino = 1) => ({
   ...statTimes(1),
 });
 
-interface StateInternals {
+interface BackingInternals {
   tableOwners: Int32Array;
   pageAt(slot: number, logical: number): number;
   reservePageTables(slot: number, from: number, needed: number): void;
   trimPageTables(slot: number, needed: number): void;
 }
-const internals = (state: SharedFilesystemState) => state as unknown as StateInternals;
+const internals = (state: SharedFilesystemState) =>
+  (state as unknown as { backing: BackingInternals }).backing;
 const usedBlocks = (state: SharedFilesystemState) =>
   internals(state).tableOwners.reduce((count, owner) => count + (owner !== 0 ? 1 : 0), 0);
 /** `state` is the owner: only it builds segments. `deliver` announces them to `peer`. */
@@ -324,7 +325,7 @@ test("replacing a cold file past the direct region skips pages it never backed",
   expect(state.resources().usedBytes).toBe(0);
 });
 
-test("the final physical page has a reader counter and stays pinned until release", () => {
+test("the final physical page stays pinned after retirement until release, even after publication stops", () => {
   const identity = createFilesystemIdentity(undefined, undefined, { workspace: true });
   const state = new SharedFilesystemState(
     identity.shared,
@@ -334,6 +335,10 @@ test("the final physical page has a reader counter and stays pinned until releas
     undefined,
     identity.publication!.buffers,
   );
+  state.mutate(undefined, undefined, () => {
+    state.publication!.excludeDirect();
+    state.activateResidentAuthority();
+  });
   expect(identity.publication!.buffers.pageReaders!.byteLength).toBe(1_572_864);
   state.register(1, stat(storagePage));
   const slot = state.fileSlot(1);
@@ -357,12 +362,20 @@ test("the final physical page has a reader counter and stays pinned until releas
     state.unlink(1);
     expect(version.read(storagePage - 1, 1)[0]).toBe(94);
     expect(state.resources().usedBytes).toBe(storagePage);
+    state.publication!.stop();
+    expect(() => state.publication!.assertAccess()).toThrow();
   } finally {
     version.release();
   }
   expect(state.resources().usedBytes).toBe(0);
   expect(state.readerPinBytes()).toBe(0);
+  expect(state.owners[physical]).toBe(0);
+  expect(new Int32Array(identity.publication!.buffers.pageReaders!)[physical]).toBe(0);
   expect(new Uint8Array(backing)[local + storagePage - 1]).toBe(0);
+  version.release();
+  expect(state.resources().usedBytes).toBe(0);
+  expect(state.readerPinBytes()).toBe(0);
+  expect(new Int32Array(identity.publication!.buffers.pageReaders!)[physical]).toBe(0);
 });
 
 test("a bounded size histogram allocates each nonempty file by storage pages", () => {
