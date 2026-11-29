@@ -3,14 +3,13 @@ import type {
   RuntimeNetworkListenerHandle,
   RuntimeNetworkProcessOwner,
 } from "../browser/net/listeners.js";
-import { PreviewRouter } from "../browser/preview.js";
+import { createRing } from "../browser/net/ring.js";
 import { createRuntime, type RuntimeNetwork } from "../index.js";
-import { networkGuest } from "./network-browser.js";
+import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js";
 
 const firstPort = 32140;
 const secondPort = 32141;
 const manualPort = 32142;
-const router = new PreviewRouter({ baseURL: location.origin, prefix: "/_net" });
 const runtime = createRuntime({ filesystem: { workerURL: "/network-fs.js", mode: "memory" } });
 const network = runtime.network();
 const guests = new Set<ReturnType<typeof networkGuest>>();
@@ -23,8 +22,48 @@ function check(value: unknown, message: string): asserts value {
   if (!value) throw Error(message);
 }
 
+function networkGuest(network: RuntimeNetwork, owner?: RuntimeNetworkProcessOwner) {
+  const ring = createRing();
+  const helper = network.createHelper({
+    ring,
+    owner,
+    fetch: () => Promise.reject(Error("No outbound fetch")),
+  });
+  const worker = new Worker("/network-worker.js", { type: "module" });
+  const ready = Promise.withResolvers<void>();
+  let pending: ReturnType<typeof Promise.withResolvers<unknown>> | undefined;
+  const reject = (error: Error) => {
+    ready.reject(error);
+    pending?.reject(error);
+    pending = undefined;
+  };
+  worker.onerror = (error) => reject(Error(error.message));
+  worker.onmessage = ({ data }: MessageEvent<NetworkWorkerMessage>) => {
+    if (data.kind === "ready") return ready.resolve();
+    if (data.kind === "net") return helper.handle(data.request);
+    const call = pending;
+    pending = undefined;
+    if (data.kind === "error") call?.reject(Error(data.message));
+    else call?.resolve(data.value);
+  };
+  worker.postMessage({ kind: "init", ring });
+  return {
+    ready: ready.promise,
+    call(command: NetworkCommand) {
+      check(!pending, "The fixture runs one command per worker at a time");
+      const call = (pending = Promise.withResolvers<unknown>());
+      worker.postMessage({ kind: "command", id: 1, command });
+      return call.promise;
+    },
+    retire() {
+      worker.terminate();
+      helper.dispose();
+    },
+  };
+}
+
 async function server(owner?: RuntimeNetworkProcessOwner) {
-  const guest = networkGuest(await network, router, { owner });
+  const guest = networkGuest(await network, owner);
   guests.add(guest);
   await guest.ready;
   return guest;

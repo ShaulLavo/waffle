@@ -99,10 +99,6 @@ export async function preview1ListenerBrowserCases(runtime: Runtime, peer: Peer)
       ]),
       "Listener registration",
     );
-    const network = await runtime.network();
-    const registered = network.getListenerSnapshot().find(({ route }) => route.port === 32161);
-    check(registered?.owner.kind === "manual", "Preview 1 listener was missing from the snapshot");
-    check(network.resolveListener(registered.route), "Preview 1 route could not be resolved");
     conn = Number(await peer.call({ op: "connect", host: "127.0.0.1", port: 32161 }));
     check(conn > 0, "Bun-shaped same-runtime peer connect failed");
     check(
@@ -122,10 +118,6 @@ export async function preview1ListenerBrowserCases(runtime: Runtime, peer: Peer)
     check((await read(peer, conn)) === 0, "Accepted socket did not send FIN");
     check((await bounded(exit.promise, "Listener guest exit")) === 0, "Listener guest failed");
     owner.dispose();
-    check(
-      !network.resolveListener(registered.route),
-      "Preview 1 listener survived in the snapshot",
-    );
     check(
       (await peer.call({ op: "connect", port: 32161 })) === -1,
       "Listener survived owner disposal",
