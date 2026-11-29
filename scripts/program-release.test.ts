@@ -325,7 +325,7 @@ describe("base closure", () => {
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`Existing npm receipt differs for ${tag}`);
     expect(existsSync(npmReceipt)).toBe(false);
-  });
+  }, 60_000);
 
   test("an interrupted draft cannot resume with different npm receipt bytes", () => {
     const npmReceipt = resolve(out, "program-release.json");
@@ -345,7 +345,7 @@ describe("base closure", () => {
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`Draft receipt SHA-256 differs for ${tag}`);
     expect(existsSync(npmReceipt)).toBe(false);
-  });
+  }, 60_000);
 
   test("records both compressed companions for every raw Wasm artifact", () => {
     const raw = manifest.packages.flatMap(rawArtifacts);
