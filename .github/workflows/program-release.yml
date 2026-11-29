@@ -145,6 +145,8 @@ jobs:
             if [ "$directory" = coreutils ]; then
               node packages/coreutils/scripts/prepare-checksum-source.ts
               cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+              node packages/coreutils/scripts/prepare-utilities-source.ts
+              cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
             fi
             WAFFLE_NAMED_PROGRAMS_DIR="$named_programs" \
               bun run --cwd "packages/$directory" --if-present prepare:package

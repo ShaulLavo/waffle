@@ -14,11 +14,6 @@
         "path": "locales/errors/en-US.ftl",
         "sha256": "aa9fd4d2da4c8cb12d4c22c66dab5372616c371604d4461e4fe4a2452d46f7a8"
       },
-      "head/en-US.ftl": {
-        "package": "uu_head",
-        "path": "locales/en-US.ftl",
-        "sha256": "5657b88b1a2597b4f663a1b02687dae8e5521646115cd14adc70d4fe293f0eb7"
-      },
       "sort/en-US.ftl": {
         "package": "uu_sort",
         "path": "locales/en-US.ftl",
@@ -155,6 +150,31 @@
         "package": "uu_checksum_common",
         "path": "locales/en-US.ftl",
         "sha256": "15f6b86555b047295388cefa99b48246a1bf6cbd47891911306c52d74004a923"
+      },
+      "cat/en-US.ftl": {
+        "package": "uu_cat",
+        "path": "locales/en-US.ftl",
+        "sha256": "40ee4c4fbd2be5c36af0eb7abc737fa2bafa3f734b1c2b42d1992403a110a9a5"
+      },
+      "mkdir/en-US.ftl": {
+        "package": "uu_mkdir",
+        "path": "locales/en-US.ftl",
+        "sha256": "ea6829839959e14d291b29bd79f7fd11e7e185edb63983471cb5f295b9514aac"
+      },
+      "seq/en-US.ftl": {
+        "package": "uu_seq",
+        "path": "locales/en-US.ftl",
+        "sha256": "870d0031fdf5d9f98d1ccf31ea7a796b657dad51ba8144b610b13274e2ca8c84"
+      },
+      "tail/en-US.ftl": {
+        "package": "uu_tail",
+        "path": "locales/en-US.ftl",
+        "sha256": "de81cc91be17e73adeb6915538ead3036592a6ea9c6546f0896a953fd09d8077"
+      },
+      "head/en-US.ftl": {
+        "package": "uu_head",
+        "path": "locales/en-US.ftl",
+        "sha256": "b14e8433f07f2f7705c7b21fc38abe961ed22208ec3a8bf5d0d09408a279a640"
       }
     }
   }

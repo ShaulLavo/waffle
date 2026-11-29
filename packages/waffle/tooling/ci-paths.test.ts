@@ -736,6 +736,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "bun run --cwd packages/findutils build:find",
     "bun run --cwd packages/findutils build:xargs",
     "bun run --cwd packages/coreutils build:echo",
+    "bun run --cwd packages/coreutils build:utilities",
     "bun run --cwd packages/coreutils build:checksums",
   ]) {
     const index = coreSteps.findIndex((step) => String(step.run ?? "").includes(command));
