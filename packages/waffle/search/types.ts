@@ -1,4 +1,4 @@
-import type { WalkPlan } from "../fs/walk.js";
+import type { WalkPlan } from "../fs/traversal/walk.js";
 
 export interface SearchPlan {
   readonly tool: "rg" | "grep";

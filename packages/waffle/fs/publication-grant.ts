@@ -333,7 +333,7 @@ export class ResidentGrantAuthority {
     readonly backend: MemoryBackend,
     readonly epoch: Int32Array,
     readonly workspace: string,
-    readonly workspaceHost: import("./publication-workspace.js").WorkspaceHost,
+    readonly workspaceHost: import("./publication/publication-workspace.js").WorkspaceHost,
   ) {
     if (!backend.shared.publication) throw new FilesystemError(58);
   }

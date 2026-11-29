@@ -22,6 +22,7 @@
     "check:dom-consumer": "bun run --cwd packages/waffle check:dom-consumer",
     "check:tooling": "bun run --cwd packages/waffle check:tooling",
     "lint": "bun run --cwd packages/waffle lint",
+    "lint:structure": "bun run --cwd packages/waffle lint:structure",
     "format:check": "bun run --cwd packages/waffle format:check",
     "unused": "bun run --cwd packages/waffle unused",
     "duplicates": "bun run --cwd packages/waffle duplicates",

@@ -1,6 +1,10 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { storedTimes } from "../testing/fixtures/file-times";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
 import { MemoryBackend } from "../fs/backend";

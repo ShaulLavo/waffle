@@ -15,7 +15,7 @@ import {
   requestMemorySections,
   retireRequestMemory,
 } from "../fs/request-memory";
-import { TOTAL_DATA_PAGES } from "../fs/storage-geometry";
+import { TOTAL_DATA_PAGES } from "../fs/storage/storage-geometry";
 import type { GuestMode } from "./fixtures/lazy-backing-guest.js";
 import {
   DATA_PAGE_BYTES as PAGE,

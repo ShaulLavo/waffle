@@ -1,5 +1,5 @@
 import { fixturePayloadHooks, coldPublicationRoot } from "./publication-storage";
-import { nextReservation } from "../../fs/file-identity";
+import { nextReservation } from "../../fs/storage/file-identity";
 import {
   FilesystemClient,
   FilesystemService,

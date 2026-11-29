@@ -1,9 +1,17 @@
 import type { MemoryBackend } from "../backend.js";
 import { fileTimeMs } from "../../core/filesystem.js";
 import { nodeSize, type DirNode, type Node } from "../memory.js";
-import { NamespaceCursor } from "../namespace-cursor.js";
-import { namespaceCut, type NamespacePage, type NamespaceRecord } from "../workspace-protocol.js";
-import { WORKSPACE_LIMITS, type NamespaceCut, type SnapshotOptions } from "../workspace-types.js";
+import { NamespaceCursor } from "../workspace/namespace-cursor.js";
+import {
+  namespaceCut,
+  type NamespacePage,
+  type NamespaceRecord,
+} from "../workspace/workspace-protocol.js";
+import {
+  WORKSPACE_LIMITS,
+  type NamespaceCut,
+  type SnapshotOptions,
+} from "../workspace/workspace-types.js";
 
 /** Authority-local iterators over the actual namespace. No lock survives a pull. */
 export class NamespaceAuthority {

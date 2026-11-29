@@ -13,7 +13,11 @@ import {
   State,
   type FilesystemConnection,
 } from "../fs/protocol";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import {
   snapshotBatch,
   type PersistedIndex,

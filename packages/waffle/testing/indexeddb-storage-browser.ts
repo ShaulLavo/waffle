@@ -38,7 +38,7 @@ import {
   PersistentBackend,
   createFilesystemConnection,
 } from "../fs/index.js";
-import { existingDatabase } from "../fs/idle-database.js";
+import { existingDatabase } from "../fs/storage/idle-database.js";
 import {
   INDEXEDDB_FORMAT,
   LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
@@ -47,14 +47,14 @@ import {
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
-} from "../fs/namespace-budget.js";
+} from "../fs/storage/namespace-budget.js";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
 import {
   StagedCommitDriver,
   encodeCommit,
   initialEnvelope,
   operationKey,
-} from "../fs/safe-staging.js";
+} from "../fs/storage/safe-staging.js";
 import { CHUNK_SIZE, preparePayload } from "../fs/storage/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
@@ -63,7 +63,7 @@ import {
   readIndexedDBEpochMetadata,
 } from "../fs/indexeddb.js";
 import { projectLegacyPath } from "../core/path-bytes.js";
-import { workspacePublication } from "../fs/workspace-protocol.js";
+import { workspacePublication } from "../fs/workspace/workspace-protocol.js";
 import { FilesystemError, PAGE } from "../fs/protocol.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
 import { assertRuntimeStartupTrace } from "./runtime-startup-proof.js";

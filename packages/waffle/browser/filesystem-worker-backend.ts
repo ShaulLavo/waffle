@@ -1,4 +1,4 @@
-import { attemptCleanup, throwCleanupFailures } from "../fs/cleanup.js";
+import { attemptCleanup, throwCleanupFailures } from "../fs/storage/cleanup.js";
 import type { StorageBackend } from "../fs/storage.js";
 import {
   openFilesystemBackend,

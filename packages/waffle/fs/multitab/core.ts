@@ -12,10 +12,10 @@ import {
   writeSharedMachineId,
 } from "../shared.js";
 import { validateMachineId } from "../../core/devices.js";
-import { HEADER_WORDS, WATCH_OFFSET } from "../storage-geometry.js";
-import { WatchRing } from "../watch-ring.js";
-import { WatchService } from "../watch-service.js";
-import type { HeldWatchBatch } from "../watch-subscriptions.js";
+import { HEADER_WORDS, WATCH_OFFSET } from "../storage/storage-geometry.js";
+import { WatchRing } from "../watch/watch-ring.js";
+import { WatchService } from "../watch/watch-service.js";
+import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import {
   DIR_EPOCH_MAX,
   MAX_HOST_FRAMES,
@@ -841,8 +841,8 @@ export abstract class MultiTabCore implements FilesystemBackend {
     owner: number,
     cancelled: () => boolean,
   ):
-    | import("../watch-service.js").HeldWatchDrain
-    | Promise<import("../watch-service.js").HeldWatchDrain> {
+    | import("../watch/watch-service.js").HeldWatchDrain
+    | Promise<import("../watch/watch-service.js").HeldWatchDrain> {
     if (this.role === "host") {
       const admittedTerm = this.hostTerm;
       if (!this.isLeaseValid()) {
@@ -856,7 +856,7 @@ export abstract class MultiTabCore implements FilesystemBackend {
   protected overflowOwnerWatches(
     owner: number,
     permanent: boolean,
-  ): import("../watch-service.js").HeldWatchDrain {
+  ): import("../watch/watch-service.js").HeldWatchDrain {
     const entries: import("../../core/filesystem.js").WatchDrainEntry[] = [];
     for (const watch of this.localWatches.values()) {
       if (watch.closed || watch.localOwner !== owner) continue;
@@ -870,7 +870,7 @@ export abstract class MultiTabCore implements FilesystemBackend {
     owner: number,
     admittedTerm: bigint,
     cancelled: () => boolean,
-  ): Promise<import("../watch-service.js").HeldWatchDrain> {
+  ): Promise<import("../watch/watch-service.js").HeldWatchDrain> {
     const budget: LeaseRenewalBudget = {};
     await this.renewWatchLeaseOnce(admittedTerm, cancelled);
     for (;;) {
@@ -889,7 +889,7 @@ export abstract class MultiTabCore implements FilesystemBackend {
     }
   }
 
-  protected drainHostWatches(owner: number): import("../watch-service.js").HeldWatchDrain {
+  protected drainHostWatches(owner: number): import("../watch/watch-service.js").HeldWatchDrain {
     if (this.terminalFailure || !this.watchService) {
       return this.overflowOwnerWatches(owner, true);
     }

@@ -9,15 +9,19 @@ import {
   revokeFilesystem,
   type FilesystemClient,
 } from "../fs";
-import { DirtyCapacityError } from "../fs/dirty-admission";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import { DirtyCapacityError } from "../fs/storage/dirty-admission";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import { FilesystemSection, State } from "../fs/protocol";
 import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage";
 import { CommandStdio } from "../proc/command-stdio";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { requestBudgetBytes, requestMemorySections } from "../fs/request-memory";
 import { SLOT_WORDS } from "../fs/shared";
-import { DATA_PAGES_PER_SEGMENT, MAX_FILES } from "../fs/storage-geometry";
+import { DATA_PAGES_PER_SEGMENT, MAX_FILES } from "../fs/storage/storage-geometry";
 import {
   DATA_PAGE_BYTES as PAGE,
   SHARED_SEGMENT_BYTES,

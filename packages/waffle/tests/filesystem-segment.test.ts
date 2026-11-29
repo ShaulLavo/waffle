@@ -13,7 +13,7 @@ import {
   DATA_PAGE_BYTES as PAGE,
   DATA_PAGES_PER_SEGMENT,
   TOTAL_DATA_PAGES,
-} from "../fs/storage-geometry";
+} from "../fs/storage/storage-geometry";
 import {
   createRig,
   fillFirstSegment,

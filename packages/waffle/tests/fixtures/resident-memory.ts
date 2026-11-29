@@ -1,4 +1,4 @@
-import { MemoryBudget } from "../../fs/memory-budget";
+import { MemoryBudget } from "../../fs/shared/memory-budget";
 
 export function residentMemory(): MemoryBudget {
   return new MemoryBudget({

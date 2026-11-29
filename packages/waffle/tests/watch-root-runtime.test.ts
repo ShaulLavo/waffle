@@ -2,8 +2,8 @@ import { serviceRequests } from "./fixtures/filesystem-service-internals.js";
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import { MemFS } from "../fs/memory.js";
-import { WatchService } from "../fs/watch-service.js";
-import { ORDINARY_WATCH_LIMITS } from "../fs/watch-account.js";
+import { WatchService } from "../fs/watch/watch-service.js";
+import { ORDINARY_WATCH_LIMITS } from "../fs/watch/watch-account.js";
 import { FilesystemService } from "../fs/service.js";
 import { FilesystemClient } from "../fs/client.js";
 import {

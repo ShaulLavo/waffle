@@ -22,7 +22,7 @@ import {
   createWorkspaceVfs,
 } from "../fs";
 import { ResidentAuthorityServer } from "../browser/publication-authority";
-import { WorkspacePeer } from "../fs/publication-workspace";
+import { WorkspacePeer } from "../fs/publication/publication-workspace";
 import {
   ResidentChannel,
   ResidentGrantClient,

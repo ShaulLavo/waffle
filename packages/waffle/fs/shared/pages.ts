@@ -11,11 +11,11 @@ import {
   TABLE_BLOCKS,
   TABLE_ENTRIES,
   TABLE_OWNER_OFFSET,
-} from "../storage-geometry.js";
+} from "../storage/storage-geometry.js";
 import { FilesystemError, createFilesystemSegment } from "../protocol.js";
-import { SHARED_SEGMENT_BYTES } from "../shared-capacity.js";
-import { ReaderPagePressure, SharedPageVersion } from "../shared-version-pages.js";
-import type { DirtyAdmission } from "../dirty-admission.js";
+import { SHARED_SEGMENT_BYTES } from "../storage/shared-capacity.js";
+import { ReaderPagePressure, SharedPageVersion } from "./shared-version-pages.js";
+import type { DirtyAdmission } from "../storage/dirty-admission.js";
 import { CAPACITY, FILE_SIZE, SERVICE_OWNER, USED_PAGES, slotWord } from "./layout.js";
 
 export class MissingSegmentError extends Error {}

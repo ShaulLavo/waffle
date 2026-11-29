@@ -1,4 +1,4 @@
-import type { WalkEntry } from "../../fs/walk.js";
+import type { WalkEntry } from "../../fs/traversal/walk.js";
 import { FilesystemClient } from "../../fs/client.js";
 import type { FilesystemConnection } from "../../fs/protocol.js";
 

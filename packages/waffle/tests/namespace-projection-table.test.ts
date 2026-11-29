@@ -1,15 +1,19 @@
 import { expect, spyOn, test } from "bun:test";
 import { ms, storedTimes } from "../testing/fixtures/file-times";
 import { resourceUsage } from "node:process";
-import { parseFileIdentity } from "../fs/file-identity.js";
+import { parseFileIdentity } from "../fs/storage/file-identity.js";
 import {
   NamespaceProjectionTable,
   NamespaceProjectionPressure,
-} from "../fs/namespace-projection-table.js";
+} from "../fs/workspace/namespace-projection-table.js";
 import { pathByteLength, projectLegacyPath } from "../core/path-bytes.js";
 import type { PublicationEffect } from "../fs/publication.js";
-import { ChangeBudget, NamespaceIndex, ProjectionPressure } from "../fs/workspace-index.js";
-import { workspacePublication, type NamespaceRecord } from "../fs/workspace-protocol.js";
+import {
+  ChangeBudget,
+  NamespaceIndex,
+  ProjectionPressure,
+} from "../fs/workspace/workspace-index.js";
+import { workspacePublication, type NamespaceRecord } from "../fs/workspace/workspace-protocol.js";
 import {
   createFilesystemConnection,
   createWorkspaceVfs,

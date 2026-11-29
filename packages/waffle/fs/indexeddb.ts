@@ -14,8 +14,12 @@ import {
   type CommittedStorage,
   type NativeCommit,
   type PreparedDurableGroup,
-} from "./safe-staging.js";
-import { nextReservation, storeReservation, type IdentityReservation } from "./file-identity.js";
+} from "./storage/safe-staging.js";
+import {
+  nextReservation,
+  storeReservation,
+  type IdentityReservation,
+} from "./storage/file-identity.js";
 import {
   checkPayload,
   chunkError,
@@ -32,8 +36,8 @@ import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
   stagingWithinBudget,
-} from "./namespace-budget.js";
-import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
+} from "./storage/namespace-budget.js";
+import { attemptCleanup, throwCleanupFailures } from "./storage/cleanup.js";
 import { VfsError } from "./vfs.js";
 import { reportRuntimeStartup } from "./startup.js";
 import {

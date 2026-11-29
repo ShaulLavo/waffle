@@ -2,9 +2,9 @@ import type { FileHandle, FileStat, FileTime } from "../../core/index.js";
 import { fileTimeMs, fileTimeNow, msFileTime } from "../../core/filesystem.js";
 import { typedArraySet } from "../../proc/intrinsics/host.js";
 import { FilesystemError, State } from "../protocol.js";
-import { DATA_PAGE_BYTES, SLOT_WORDS } from "../storage-geometry.js";
-import { truncateBoundaryEnd } from "../shared-version-pages.js";
-import type { FileIdentity, IdentityAllocator } from "../file-identity.js";
+import { DATA_PAGE_BYTES, SLOT_WORDS } from "../storage/storage-geometry.js";
+import { truncateBoundaryEnd } from "./shared-version-pages.js";
+import type { FileIdentity, IdentityAllocator } from "../storage/file-identity.js";
 import type {
   PreparedPublication,
   PublicationAdmission,

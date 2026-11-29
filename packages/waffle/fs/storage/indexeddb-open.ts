@@ -6,7 +6,7 @@ import {
   type CommitEnvelope,
   type NativeCommitControl,
   type PreparedDurableGroup,
-} from "../safe-staging.js";
+} from "./safe-staging.js";
 import {
   validInteger,
   type ChecksummedRecord,

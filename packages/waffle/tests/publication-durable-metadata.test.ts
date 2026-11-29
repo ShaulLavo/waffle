@@ -7,7 +7,11 @@ import {
   FilesystemService,
   createFilesystemConnection,
 } from "../fs";
-import { MAX_IDENTITY_PART, parseFileIdentity, type FileIdentity } from "../fs/file-identity";
+import {
+  MAX_IDENTITY_PART,
+  parseFileIdentity,
+  type FileIdentity,
+} from "../fs/storage/file-identity";
 import { publicationObserver, type PublicationLimits } from "../fs/publication-internal";
 import {
   decodeEffects,

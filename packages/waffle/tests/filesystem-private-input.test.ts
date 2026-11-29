@@ -11,7 +11,7 @@ import {
   createFilesystemIdentity,
   type FilesystemConnection,
 } from "../fs/index.js";
-import { DirtyCapacityError } from "../fs/dirty-admission.js";
+import { DirtyCapacityError } from "../fs/storage/dirty-admission.js";
 import { State, isRevoked, pack, reapFilesystem, revokeFilesystem } from "../fs/protocol.js";
 import {
   FILESYSTEM_REQUEST_LIMITS,

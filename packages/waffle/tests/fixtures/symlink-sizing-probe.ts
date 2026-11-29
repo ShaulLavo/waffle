@@ -1,8 +1,8 @@
 import { FilesystemError, fileTimeMs } from "../../core/filesystem.js";
-import { parseFileIdentity } from "../../fs/file-identity.js";
+import { parseFileIdentity } from "../../fs/storage/file-identity.js";
 import { newDir, newSymlink, nodeSize } from "../../fs/memory.js";
-import { NamespaceCursor, type NamespaceSource } from "../../fs/namespace-cursor.js";
-import { namespaceCut, nodeMetadata } from "../../fs/workspace-protocol.js";
+import { NamespaceCursor, type NamespaceSource } from "../../fs/workspace/namespace-cursor.js";
+import { namespaceCut, nodeMetadata } from "../../fs/workspace/workspace-protocol.js";
 
 const target = "x".repeat(96);
 const link = newSymlink(target);

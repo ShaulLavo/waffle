@@ -1,5 +1,9 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import { expect, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent";
 import { FilesystemClient } from "../fs/client";
@@ -16,7 +20,7 @@ import {
   type StorageBackend,
 } from "../fs/storage";
 
-import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
+import { DATA_PAGE_BYTES as PAGE } from "../fs/storage/storage-geometry";
 import { ms } from "../testing/fixtures/file-times";
 
 const data = (length: number, value = 65) => new Uint8Array(length).fill(value);

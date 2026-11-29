@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import { MemFS } from "../fs/memory.js";
-import { WatchService } from "../fs/watch-service.js";
+import { WatchService } from "../fs/watch/watch-service.js";
 
 const empty = new Uint8Array();
 const live = () => false;

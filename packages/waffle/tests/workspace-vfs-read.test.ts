@@ -3,8 +3,8 @@ import { untilReady } from "./fixtures/lazy-backing.js";
 import { expect, test } from "bun:test";
 import { FilesystemClient, MemoryBackend, PersistentBackend } from "../fs";
 import { createFilesystemIdentity } from "../fs/protocol";
-import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
-import { workspacePublication } from "../fs/workspace-protocol";
+import { DATA_PAGE_BYTES as PAGE } from "../fs/storage/storage-geometry";
+import { workspacePublication } from "../fs/workspace/workspace-protocol";
 import { Wasi } from "../core/wasi";
 import { shareFileResource } from "../core/open-file";
 import { guestModule, guestFunction } from "./fixtures/publication-wasm";
@@ -573,7 +573,7 @@ test("aborted native public range keeps actual debt until the original I/O settl
 test("all public projections of one actual root share the lease budget", async () => {
   const value = await residentReadFixture(PAGE);
   const { connectFilesystemIdentity } = await import("../fs/protocol");
-  const { createWorkspaceVfs } = await import("../fs/workspace");
+  const { createWorkspaceVfs } = await import("../fs/workspace/workspace");
   const identity = createFilesystemIdentity(value.client.connection);
   if (!identity.publication) throw new Error("missing public root buffers");
   const pair = connectFilesystemIdentity({

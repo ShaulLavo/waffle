@@ -1,15 +1,18 @@
 import { allocateSharedControl } from "../memory/control.js";
 import { FilesystemCompletion, FilesystemRequests, observeResolveWait } from "./client/requests.js";
 
-import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./walk.js";
+import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./traversal/walk.js";
 import { FilesystemWatch, type WatchOptions } from "./watch.js";
-import { checkDirectoryPage } from "./directory-pages.js";
+import { checkDirectoryPage } from "./traversal/directory-pages.js";
 import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachment.js";
 import { localPublication } from "./publication-internal.js";
 import { EpochCache } from "./client/epoch-cache.js";
 import { FilesystemFileIO, type DirectDisabledIOControl } from "./client/file-io.js";
 import { FilesystemLocks } from "./client/locks.js";
-import { takeResolveObservation, type ResolveObservation } from "./resolve-observation.js";
+import {
+  takeResolveObservation,
+  type ResolveObservation,
+} from "./traversal/resolve-observation.js";
 import {
   FilesystemRequestAllocator,
   FilesystemTransportError,

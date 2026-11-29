@@ -1,7 +1,7 @@
 import { residentMemory } from "./fixtures/resident-memory";
 import { storedTimes } from "../testing/fixtures/file-times";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { nextReservation } from "../fs/file-identity";
+import { nextReservation } from "../fs/storage/file-identity";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 import { expect, spyOn, test } from "bun:test";
 import { FilesystemClient } from "../fs/client";

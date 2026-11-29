@@ -8,7 +8,7 @@ import {
   requestCancelled,
 } from "./request-memory.js";
 import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
-import { WatchService } from "./watch-service.js";
+import { WatchService } from "./watch/watch-service.js";
 import { ResidentGrantAuthority } from "./publication-grant.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 import { MemoryBackend, type FilesystemBackend } from "./backend.js";
@@ -240,7 +240,7 @@ export class FilesystemService {
     }
     if (operation === "watchRead") {
       if (this.backend.watchRead) {
-        const register = (held: import("./watch-subscriptions.js").HeldWatchBatch) => {
+        const register = (held: import("./watch/watch-subscriptions.js").HeldWatchBatch) => {
           if (cancelled()) {
             held.rollback();
             throw new FilesystemError(11);
@@ -267,7 +267,7 @@ export class FilesystemService {
     }
     if (operation === "watchDrain") {
       if (this.backend.watchDrain) {
-        const register = (held: import("./watch-service.js").HeldWatchDrain) => {
+        const register = (held: import("./watch/watch-service.js").HeldWatchDrain) => {
           if (cancelled()) {
             held.rollback();
             throw new FilesystemError(11);

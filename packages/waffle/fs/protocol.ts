@@ -8,12 +8,15 @@ import {
   beginIdentityAllocation,
   recordIdentityAllocationFailure,
   type FilesystemIdentityAllocation,
-} from "./identity-allocation.js";
+} from "./storage/identity-allocation.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { wakeFilesystemWatch } from "./watch-ring.js";
+import { wakeFilesystemWatch } from "./watch/watch-ring.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 export { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
-import { workspacePublication, type WorkspaceConfiguration } from "./workspace-protocol.js";
+import {
+  workspacePublication,
+  type WorkspaceConfiguration,
+} from "./workspace/workspace-protocol.js";
 import {
   atomicsAdd,
   atomicsNotify,
@@ -53,13 +56,13 @@ import {
   DEFAULT_SHARED_MAX_BYTES,
   SHARED_SEGMENT_BYTES,
   MAX_SHARED_SEGMENTS,
-} from "./shared-capacity.js";
+} from "./storage/shared-capacity.js";
 export {
   DEFAULT_SHARED_MAX_BYTES,
   SHARED_SEGMENT_BYTES,
   MAX_SHARED_SEGMENTS,
   PAGE,
-} from "./shared-capacity.js";
+} from "./storage/shared-capacity.js";
 export { FilesystemError } from "../core/filesystem.js";
 // Original shared-memory protocol. Ports schedule work; request/response bytes and completion
 // state live in the SAB. The service never waits on a guest, including a terminated one.
@@ -105,8 +108,8 @@ export const CAPABILITY_HEADER = 1;
 export const FILESYSTEM_SECTION_BYTES = 8;
 export const CAPABILITY_WORDS = 3;
 export const MAX_CONNECTION_OWNERS = 65536;
-export { SHARED_ROOT_BYTES as CONNECTION_SHARED_BYTES } from "./storage-geometry.js";
-import { SHARED_ROOT_BYTES } from "./storage-geometry.js";
+export { SHARED_ROOT_BYTES as CONNECTION_SHARED_BYTES } from "./storage/storage-geometry.js";
+import { SHARED_ROOT_BYTES } from "./storage/storage-geometry.js";
 export const CAPABILITY_LENGTH = CAPABILITY_HEADER + CAPABILITY_SLOTS * CAPABILITY_WORDS;
 export const enum State {
   Pending,

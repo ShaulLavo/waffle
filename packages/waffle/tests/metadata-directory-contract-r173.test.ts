@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { FilesystemError } from "../core/filesystem.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { FilesystemClient } from "../fs/client.js";
-import { DirectoryPages, MAX_DIRECTORY_PAGE_BYTES } from "../fs/directory-pages.js";
+import { DirectoryPages, MAX_DIRECTORY_PAGE_BYTES } from "../fs/traversal/directory-pages.js";
 import { MemFS, newDir, newFile } from "../fs/memory.js";
 import { createFilesystemConnection, revokeFilesystem } from "../fs/protocol.js";
 import { FilesystemService } from "../fs/service.js";

@@ -3,7 +3,7 @@ import {
   type FilesystemBackend,
   type MemoryBackendSharedRoot,
 } from "../fs/backend.js";
-import type { MemoryBudget } from "../fs/memory-budget.js";
+import type { MemoryBudget } from "../fs/shared/memory-budget.js";
 import { PersistentBackend } from "../fs/persistent.js";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { OpfsStorage } from "../fs/opfs.js";

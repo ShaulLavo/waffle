@@ -5,7 +5,7 @@ import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
-} from "../fs/namespace-budget.js";
+} from "../fs/storage/namespace-budget.js";
 import {
   encodeRecord,
   encodeSnapshot,
@@ -14,7 +14,7 @@ import {
 } from "../fs/storage.js";
 import { VfsError } from "../fs/vfs.js";
 import { projectLegacyPath } from "../core/path-bytes.js";
-import { workspacePublication } from "../fs/workspace-protocol.js";
+import { workspacePublication } from "../fs/workspace/workspace-protocol.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import { oldFormatRecord, startFreshCase } from "./fixtures/workspace-recovery.js";
 import {

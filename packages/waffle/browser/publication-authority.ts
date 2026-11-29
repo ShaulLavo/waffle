@@ -1,5 +1,5 @@
-import { WorkspacePeer, workspaceRequest } from "../fs/publication-workspace.js";
-import { attemptCleanup, throwCleanupFailures } from "../fs/cleanup.js";
+import { WorkspacePeer, workspaceRequest } from "../fs/publication/publication-workspace.js";
+import { attemptCleanup, throwCleanupFailures } from "../fs/storage/cleanup.js";
 import { FilesystemError } from "../core/filesystem.js";
 import {
   ResidentGrantAuthority,

@@ -7,14 +7,14 @@ import * as native from "../proc/intrinsics.ts";
 import { EpochCache } from "../fs/client/epoch-cache.ts";
 import { localPublication } from "../fs/publication-internal.ts";
 import { mutationIntent } from "../fs/publication.ts";
-import { takeResolveObservation } from "../fs/resolve-observation.ts";
+import { takeResolveObservation } from "../fs/traversal/resolve-observation.ts";
 import {
   CLIENT_MODE,
   CLIENT_MODE_NO_CLIENT_CACHE,
   CLIENT_MODE_NO_DIRECT_IO,
   SharedFilesystemState,
 } from "../fs/shared.ts";
-import { SHARED_ROOT_BYTES } from "../fs/storage-geometry.ts";
+import { SHARED_ROOT_BYTES } from "../fs/storage/storage-geometry.ts";
 import { poisonProcessIntrinsics, type IntrinsicsReport } from "./fixtures/process-intrinsics.ts";
 
 /** Exercise the actual client with explicit protocol/shared boundaries. Those modules have

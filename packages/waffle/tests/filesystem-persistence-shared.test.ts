@@ -1,5 +1,5 @@
 import { SLOT_WORDS } from "../fs/shared.js";
-import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
+import { DATA_PAGE_BYTES as PAGE } from "../fs/storage/storage-geometry";
 import { expect, test } from "bun:test";
 import { createFilesystemIdentity } from "../fs/protocol";
 import * as shared from "../fs/shared";

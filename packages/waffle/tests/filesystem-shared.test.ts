@@ -2,7 +2,7 @@ import { SLOT_WORDS } from "../fs/shared.js";
 import { expect, spyOn, test } from "bun:test";
 import { DEFAULT_SHARED_MAX_BYTES, createFilesystemConnection } from "../fs/protocol";
 import { PersistentBackend } from "../fs/persistent";
-import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-geometry";
+import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage/storage-geometry";
 import { FilesystemService, MemoryBackend, SharedFilesystemState } from "../fs";
 import { ms, statTimes } from "../testing/fixtures/file-times";
 import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store";

@@ -12,7 +12,7 @@ import {
   MemoryBackend,
   SharedFilesystemState,
 } from "../fs";
-import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-geometry";
+import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage/storage-geometry";
 
 const empty = new Uint8Array();
 

@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent.js";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity.js";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity.js";
 import {
   decodeSnapshot,
   encodeSnapshot,

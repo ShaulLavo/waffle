@@ -2,17 +2,17 @@ import { expect, spyOn, test } from "bun:test";
 import { MemoryBackend } from "../fs";
 import { MemFS } from "../fs/memory";
 import { FilesystemError } from "../fs/protocol";
-import { storeIdentity, parseFileIdentity } from "../fs/file-identity";
+import { storeIdentity, parseFileIdentity } from "../fs/storage/file-identity";
 import {
   exportWorkspaceArchive,
   WorkspaceExportError,
   WORKSPACE_EXPORT_LIMITS,
-} from "../fs/workspace-export";
+} from "../fs/workspace/workspace-export";
 import {
   parseWorkspaceArchive,
   type ArchiveEvent,
   type ArchiveOptions,
-} from "../fs/workspace-archive";
+} from "../fs/workspace/workspace-archive";
 import type {
   ByteRange,
   ReadOutcome,
@@ -21,7 +21,7 @@ import type {
   VersionLease,
   VersionStat,
   WorkspaceVfs,
-} from "../fs/workspace-types";
+} from "../fs/workspace/workspace-types";
 import { publicReadFixture, heldNativeReadFixture } from "./fixtures/workspace-read";
 import { RangeFixture } from "./fixtures/opfs-range-storage";
 

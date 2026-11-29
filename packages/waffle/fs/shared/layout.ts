@@ -1,4 +1,4 @@
-import { SLOT_WORDS } from "../storage-geometry.js";
+import { SLOT_WORDS } from "../storage/storage-geometry.js";
 
 export const SERVICE_OWNER = 0x7fffffff;
 export const USED_PAGES = 2;

@@ -9,7 +9,7 @@ import {
   revokeFilesystem,
   reapFilesystem,
 } from "../fs/protocol.js";
-import type { WalkPage, WalkCursor } from "../fs/walk.js";
+import type { WalkPage, WalkCursor } from "../fs/traversal/walk.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {

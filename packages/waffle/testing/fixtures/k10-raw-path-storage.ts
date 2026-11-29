@@ -7,9 +7,9 @@ import {
 } from "../../fs/index.js";
 import { decodePathBytes, encodePathBytes, projectLegacyPath } from "../../core/path-bytes.js";
 import type { StorageBackend } from "../../fs/storage.js";
-import { workspacePublication } from "../../fs/workspace-protocol.js";
-import { exportWorkspaceArchive } from "../../fs/workspace-export.js";
-import { parseWorkspaceArchive, type ArchiveEvent } from "../../fs/workspace-archive.js";
+import { workspacePublication } from "../../fs/workspace/workspace-protocol.js";
+import { exportWorkspaceArchive } from "../../fs/workspace/workspace-export.js";
+import { parseWorkspaceArchive, type ArchiveEvent } from "../../fs/workspace/workspace-archive.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);

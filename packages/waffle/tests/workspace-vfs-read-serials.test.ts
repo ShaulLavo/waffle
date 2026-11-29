@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { FilesystemError, PAGE } from "../fs/protocol";
-import type { NamespaceCut, ReadFailure } from "../fs/workspace-types";
+import type { NamespaceCut, ReadFailure } from "../fs/workspace/workspace-types";
 import { residentReadFixture } from "./fixtures/workspace-read";
 
 type Fixture = Awaited<ReturnType<typeof residentReadFixture>>;

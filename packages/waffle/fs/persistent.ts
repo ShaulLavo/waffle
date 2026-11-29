@@ -1,16 +1,20 @@
-import { restoreTree } from "./persisted-tree.js";
-import { ColdReadCache } from "./cold-read-cache.js";
+import { restoreTree } from "./storage/persisted-tree.js";
+import { ColdReadCache } from "./storage/cold-read-cache.js";
 import { pathByteLength } from "../core/path-bytes.js";
-import { LEGACY_NAMESPACE_METADATA_POLICY } from "./namespace-budget.js";
-import type { ReadBacking } from "./workspace-read.js";
-import type { MemoryBudget } from "./memory-budget.js";
-import { DirtyCapacityError, type DirtyLimits } from "./dirty-admission.js";
-import { restoreIdentity, storeIdentity, type IdentityReservation } from "./file-identity.js";
+import { LEGACY_NAMESPACE_METADATA_POLICY } from "./storage/namespace-budget.js";
+import type { ReadBacking } from "./workspace/workspace-read.js";
+import type { MemoryBudget } from "./shared/memory-budget.js";
+import { DirtyCapacityError, type DirtyLimits } from "./storage/dirty-admission.js";
+import {
+  restoreIdentity,
+  storeIdentity,
+  type IdentityReservation,
+} from "./storage/file-identity.js";
 import {
   CheckpointPressure,
   type CheckpointLimits,
   type CheckpointCost,
-} from "./checkpoint-pressure.js";
+} from "./storage/checkpoint-pressure.js";
 import { FilesystemError, PAGE } from "./protocol.js";
 import type { FileHandle, FileStat } from "../core/index.js";
 import { MemoryBackend, type LocalMutationPlan, type MemoryBackendSharedRoot } from "./backend.js";

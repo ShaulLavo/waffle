@@ -1,7 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { createPersistentResidentOwner } from "../browser/persistent-resident-owner";
 import { MemoryBackend } from "../fs/backend";
-import { MemoryBudget, type MemoryAllocator, type MemoryBackingSpec } from "../fs/memory-budget";
+import {
+  MemoryBudget,
+  type MemoryAllocator,
+  type MemoryBackingSpec,
+} from "../fs/shared/memory-budget";
 import { FilesystemService } from "../fs/service";
 import { FILESYSTEM_SECTION_BYTES, type FilesystemConnection } from "../fs/protocol";
 import { publicationBufferPlan } from "../fs/publication";

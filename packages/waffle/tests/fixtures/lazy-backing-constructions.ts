@@ -39,8 +39,9 @@ const errnoOf = (run: () => unknown): number | null => {
 async function observe() {
   const protocol = await import("../../fs/protocol.js");
   const { SharedFilesystemState } = await import("../../fs/shared.js");
-  const { TOTAL_DATA_PAGES, DATA_PAGE_BYTES } = await import("../../fs/storage-geometry.js");
-  const { workspacePublication } = await import("../../fs/workspace-protocol.js");
+  const { TOTAL_DATA_PAGES, DATA_PAGE_BYTES } =
+    await import("../../fs/storage/storage-geometry.js");
+  const { workspacePublication } = await import("../../fs/workspace/workspace-protocol.js");
   const { publicationBufferPlan } = await import("../../fs/publication.js");
   const segmentBytes = protocol.SHARED_SEGMENT_BYTES;
   const imported = take();

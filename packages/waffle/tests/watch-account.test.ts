@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import { FilesystemService } from "../fs/service.js";
-import { MemoryBudget, type MemoryAllocator } from "../fs/memory-budget.js";
+import { MemoryBudget, type MemoryAllocator } from "../fs/shared/memory-budget.js";
 import {
   RootWatchAccount,
   WATCH_CONTROL_UNITS,
   type WatchResourceLimits,
-} from "../fs/watch-account.js";
-import { WatchIndex } from "../fs/watch-index.js";
+} from "../fs/watch/watch-account.js";
+import { WatchIndex } from "../fs/watch/watch-index.js";
 
 const limits: WatchResourceLimits = {
   backingBytes: 8 * 1024 * 1024,
@@ -355,7 +355,7 @@ test("default accounts allocate nothing before index use and closing invalidates
 });
 
 test("name reservations serialize, merge freed holes and preserve UTF8 without truncation", async () => {
-  const { WatchNames } = await import("../fs/watch-names.js");
+  const { WatchNames } = await import("../fs/watch/watch-names.js");
   const a = account();
   const names = new WatchNames(a);
   try {
@@ -395,7 +395,7 @@ test("name reservations serialize, merge freed holes and preserve UTF8 without t
 const matchesSlot = (slot: number) => (candidate: number) => candidate === slot;
 
 test("equal hash keys retain distinct edge slots through rehash and deletion", async () => {
-  const { WatchIdIndex } = await import("../fs/watch-id-index.js");
+  const { WatchIdIndex } = await import("../fs/watch/watch-id-index.js");
   const a = account();
   const table = new WatchIdIndex(a);
   try {
@@ -506,7 +506,7 @@ test("root backing and declared control units remain separate in backend resourc
 });
 
 test("packed subscriptions admit 256 ordinary file watches and account held event batches until release", async () => {
-  const { WatchSubscriptions } = await import("../fs/watch-subscriptions.js");
+  const { WatchSubscriptions } = await import("../fs/watch/watch-subscriptions.js");
   const a = account({ eventBytes: 65536 });
   const index = new WatchIndex(a);
   const subscriptions = new WatchSubscriptions(a, index);
@@ -540,14 +540,14 @@ test("packed subscriptions admit 256 ordinary file watches and account held even
 });
 
 function fillQueue(
-  subscriptions: import("../fs/watch-subscriptions.js").WatchSubscriptions,
+  subscriptions: import("../fs/watch/watch-subscriptions.js").WatchSubscriptions,
   id: number,
 ): void {
   for (let record = 0; record < 128; record++)
     subscriptions.enqueue(1, id, { type: "change", id: BigInt(record + 1), name: null });
 }
 test("global event storage saturation remains bounded and terminally overflows only refused queues", async () => {
-  const { WatchSubscriptions } = await import("../fs/watch-subscriptions.js");
+  const { WatchSubscriptions } = await import("../fs/watch/watch-subscriptions.js");
   const a = account({ eventBytes: 65536 });
   const index = new WatchIndex(a);
   const subscriptions = new WatchSubscriptions(a, index);
@@ -581,7 +581,7 @@ test("global event storage saturation remains bounded and terminally overflows o
 });
 
 test("batch rollback restores queue order and owner close releases an unconsumed held batch", async () => {
-  const { WatchSubscriptions } = await import("../fs/watch-subscriptions.js");
+  const { WatchSubscriptions } = await import("../fs/watch/watch-subscriptions.js");
   const a = account();
   const index = new WatchIndex(a);
   const subscriptions = new WatchSubscriptions(a, index);

@@ -1,4 +1,4 @@
-import { WalkTable, type WalkTransaction } from "../walk.js";
+import { WalkTable, type WalkTransaction } from "../traversal/walk.js";
 import { LockTable, type OfdLiveness } from "../locks.js";
 import { readSharedOfdBuffer } from "../../core/open-file.js";
 import {
@@ -9,12 +9,12 @@ import {
   type FilesystemRequestMemory,
   type FilesystemRequestBuffer,
 } from "../request-memory.js";
-import { checkDirectoryPage } from "../directory-pages.js";
+import { checkDirectoryPage } from "../traversal/directory-pages.js";
 import type { SocketBinding } from "../../core/filesystem.js";
-import type { WorkspaceReadAuthority } from "../workspace-read.js";
+import type { WorkspaceReadAuthority } from "../workspace/workspace-read.js";
 import { MemoryBackend, type FilesystemBackend } from "../backend.js";
 import { POSIX_LOCK_COUNT, type SharedFilesystemState, type StagedWrite } from "../shared.js";
-import { HEADER_WORDS } from "../storage-geometry.js";
+import { HEADER_WORDS } from "../storage/storage-geometry.js";
 import {
   CAPABILITY_HEADER,
   CAPABILITY_LENGTH,

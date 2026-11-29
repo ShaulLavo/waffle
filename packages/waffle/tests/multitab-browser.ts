@@ -1,5 +1,5 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { openIdleWorkspace, deleteWorkspace } from "../fs/idle-workspace.js";
+import { openIdleWorkspace, deleteWorkspace } from "../fs/storage/idle-workspace.js";
 import { withVfsImplementation } from "../fs/vfs-internal.js";
 import type { FilesystemWatch } from "../fs/watch.js";
 import type { VfsWhenBusy } from "../fs/vfs.js";
