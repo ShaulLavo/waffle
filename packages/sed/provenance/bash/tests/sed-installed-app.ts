@@ -4,7 +4,7 @@ import { installSed } from "bash-web/utilities/sed";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
+const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
 const results: Array<{ name: string; details: unknown }> = [];
 let shell: Shell | undefined;
 let output: number[] = [];

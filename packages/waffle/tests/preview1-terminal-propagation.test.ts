@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   attachTerminal,
   claimTerminalAuthority,
@@ -139,98 +143,143 @@ function required<T>(result: TerminalResult<T>): T {
   return result.value;
 }
 
-for (const observeOperations of [false, true])
-  test(`default Preview 1 worker preserves terminal input through a spawn (observe ${observeOperations})`, async () => {
-    const runtime = createRuntime({ observeOperations });
-    const descriptors = new DescriptorTable();
-    const root = createWorkerProcessTransport({
-      pid: runtime.identities.pid(),
-      job: runtime.identities.job(),
-      identity: runtime.identities.buffer,
+async function terminalPropagation(observeOperations: boolean, missingChunkWorker?: URL) {
+  const runtime = createRuntime({ observeOperations, workers: { preview1: missingChunkWorker } });
+  const descriptors = new DescriptorTable();
+  const root = createWorkerProcessTransport({
+    pid: runtime.identities.pid(),
+    job: runtime.identities.job(),
+    identity: runtime.identities.buffer,
+  });
+  root.data = { filesystem: runtime.filesystem.createIdentity() };
+  const input = createTerminalInput();
+  const display = createTerminalSession({
+    controller: root,
+    geometry: { columns: 80, rows: 24 },
+  });
+  const policy = createTerminalInputPolicy({ input });
+  const authority = required(
+    claimTerminalAuthority({
+      identity: display.identity,
+      process: root,
+      checkActive() {},
+      policy,
+    }),
+  );
+  const group = required(authority.createGroup({ initialMode: "raw" }));
+  try {
+    await installPrograms(runtime, [
+      {
+        name: "terminal-propagation",
+        programs: [
+          { path: "/bin/parent", source: async () => parentProgram() },
+          { path: "/bin/child", source: async () => childProgram() },
+        ],
+      },
+    ]);
+    const service = await runtime.processes();
+    await service.adoptRuntimeRoot(root, {
+      memory: [],
+      prepareDescendant: {
+        terminal: authority,
+        run(descendant) {
+          required(authority.admitExisting({ group, pid: descendant.pid }));
+          return { kind: "ok", value: undefined };
+        },
+      },
     });
-    root.data = { filesystem: runtime.filesystem.createIdentity() };
-    const input = createTerminalInput();
-    const display = createTerminalSession({
-      controller: root,
-      geometry: { columns: 80, rows: 24 },
+    required(authority.admitExisting({ group, pid: root.pid }));
+    required(authority.acquire({ group, expected: null }));
+    const attachment = attachTerminal({
+      context: display.inherit(),
+      process: root,
+      checkActive() {},
+      policy,
     });
-    const policy = createTerminalInputPolicy({ input });
-    const authority = required(
-      claimTerminalAuthority({
-        identity: display.identity,
-        process: root,
-        checkActive() {},
-        policy,
+    descriptors.openAt(0, attachment.resolve(0), (1n << 29n) - 1n, 0n);
+    expect(input.push(Uint8Array.of(65))).toBe(1);
+    const messages: WorkerProcessMessage[] = [];
+    const client = new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
+      prepareSpawn: () => ({
+        data: {
+          filesystem: runtime.filesystem.createIdentity(),
+          terminalContext: display.inherit(),
+          terminalInput: input.buffer,
+        },
       }),
+      postMessage: (message) => messages.push(message),
+    });
+    const pid = client.spawn(root.pid, {
+      executable: "/bin/parent",
+      argv: ["parent"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [{ parent: 0, child: 0 }],
+    });
+    const supervisor = await service.ready();
+    const childExit = Promise.withResolvers<unknown>();
+    supervisor.onChildExit((event) => {
+      if (event.parentPid === pid) childExit.resolve(event.result);
+    });
+    for (const message of messages) await service.runtimeMessage(message, root.pid);
+    await supervisor.start(pid);
+    if (missingChunkWorker) {
+      expect(await supervisor.waitForExit(root.pid, pid)).toMatchObject({
+        kind: "start-failed",
+        error: "EIO",
+      });
+      return;
+    }
+    expect(await childExit.promise).toMatchObject({ kind: "exited", code: 0 });
+    expect(runtime.operationDiagnostics().status).toBe(
+      observeOperations ? "recording" : "disabled",
     );
-    const group = required(authority.createGroup({ initialMode: "raw" }));
+  } finally {
+    await runtime.dispose();
+    descriptors.dispose();
+    display.close("disposed");
+  }
+}
+
+for (const observeOperations of [false, true]) {
+  test(
+    `default Preview 1 worker preserves terminal input through a spawn (observe ${observeOperations})`,
+    () => terminalPropagation(observeOperations),
+    15_000,
+  );
+
+  test(`missing Preview 1 terminal chunk reports a start failure (observe ${observeOperations})`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "waffle-preview1-terminal-"));
     try {
-      await installPrograms(runtime, [
-        {
-          name: "terminal-propagation",
-          programs: [
-            { path: "/bin/parent", source: async () => parentProgram() },
-            { path: "/bin/child", source: async () => childProgram() },
-          ],
-        },
-      ]);
-      const service = await runtime.processes();
-      await service.adoptRuntimeRoot(root, {
-        memory: [],
-        prepareDescendant: {
-          terminal: authority,
-          run(descendant) {
-            required(authority.admitExisting({ group, pid: descendant.pid }));
-            return { kind: "ok", value: undefined };
+      const bundle = await Bun.build({
+        entrypoints: [join(import.meta.dir, "../browser/preview1-worker.ts")],
+        target: "bun",
+        format: "esm",
+        outdir: directory,
+        plugins: [
+          {
+            name: "omit-preview1-terminal-chunk",
+            setup(build) {
+              build.onResolve({ filter: /preview1-terminal\.js$/ }, () => ({
+                path: "./preview1-terminal.js",
+                external: true,
+              }));
+            },
           },
-        },
+        ],
       });
-      required(authority.admitExisting({ group, pid: root.pid }));
-      required(authority.acquire({ group, expected: null }));
-      const attachment = attachTerminal({
-        context: display.inherit(),
-        process: root,
-        checkActive() {},
-        policy,
-      });
-      descriptors.openAt(0, attachment.resolve(0), (1n << 29n) - 1n, 0n);
-      expect(input.push(Uint8Array.of(65))).toBe(1);
-      const messages: WorkerProcessMessage[] = [];
-      const client = new WorkerProcessClient({
-        transport: root,
-        descriptors,
-        codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
-        prepareSpawn: () => ({
-          data: {
-            filesystem: runtime.filesystem.createIdentity(),
-            terminalContext: display.inherit(),
-            terminalInput: input.buffer,
-          },
-        }),
-        postMessage: (message) => messages.push(message),
-      });
-      const pid = client.spawn(root.pid, {
-        executable: "/bin/parent",
-        argv: ["parent"],
-        env: {},
-        cwd: "/",
-        job: 0,
-        fds: [{ parent: 0, child: 0 }],
-      });
-      const supervisor = await service.ready();
-      const childExit = Promise.withResolvers<unknown>();
-      supervisor.onChildExit((event) => {
-        if (event.parentPid === pid) childExit.resolve(event.result);
-      });
-      for (const message of messages) await service.runtimeMessage(message, root.pid);
-      await supervisor.start(pid);
-      expect(await childExit.promise).toMatchObject({ kind: "exited", code: 0 });
-      expect(runtime.operationDiagnostics().status).toBe(
-        observeOperations ? "recording" : "disabled",
+      if (!bundle.success) throw new AggregateError(bundle.logs, "Preview 1 Worker build failed");
+      expect(await bundle.outputs[0]?.text()).toContain('import("./preview1-terminal.js")');
+      await terminalPropagation(
+        observeOperations,
+        pathToFileURL(join(directory, "preview1-worker.js")),
       );
     } finally {
-      await runtime.dispose();
-      descriptors.dispose();
-      display.close("disposed");
+      await rm(directory, { recursive: true, force: true });
     }
   }, 15_000);
+}

@@ -1,4 +1,4 @@
-import { resolvePreview1Executor } from "./worker/preview1.js";
+import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
 export { preview1Executor } from "./worker/preview1.js";
 
 import {
@@ -502,7 +502,20 @@ export function bootstrap<R extends RuntimeWorkerRequest>(
 }
 
 export async function bootstrapPreview1(request: RuntimeWorkerRequest): Promise<void> {
-  return bootstrap(request, await resolvePreview1Executor(request));
+  return bootstrap(request, await preview1BootstrapExecutor(request));
+}
+
+async function preview1BootstrapExecutor(request: RuntimeWorkerRequest): Promise<WorkerExecutor> {
+  try {
+    return await resolvePreview1Executor(request);
+  } catch (error) {
+    return {
+      ...preview1Executor,
+      setup() {
+        throw error;
+      },
+    };
+  }
 }
 
 /** Internal entry point for the broker envelope. Executor requests never contain the binding. */
@@ -511,7 +524,7 @@ export async function bootstrapObservedPreview1(
 ): Promise<void> {
   return bootstrapWorker(
     envelope[0],
-    await resolvePreview1Executor(envelope[0]),
+    await preview1BootstrapExecutor(envelope[0]),
     globalThis as unknown as RuntimeWorkerHost,
     envelope[1],
   );
