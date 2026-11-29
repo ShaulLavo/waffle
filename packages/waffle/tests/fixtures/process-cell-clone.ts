@@ -1,13 +1,28 @@
-import { captureNativeReturn } from "@waffle-os/runtime/adapter/node";
 import assert from "node:assert/strict";
 import { MessageChannel, MessagePort, Worker, isMainThread, workerData } from "node:worker_threads";
-import { DescriptorTable } from "@waffle-os/runtime/adapter/node";
-import * as control from "@waffle-os/runtime/adapter/node";
-import * as outcome from "@waffle-os/runtime/adapter/node";
-import { ExecutableRegistry } from "@waffle-os/runtime/adapter/node";
-import { ProcessSupervisor } from "@waffle-os/runtime/adapter/node";
-import { WorkerProcessBroker } from "@waffle-os/runtime/adapter/node";
 import {
+  captureNativeReturn,
+  DescriptorTable,
+  ExecutableRegistry,
+  ProcessSupervisor,
+  WorkerProcessBroker,
+  ProcessErrno,
+  ProcessError,
+  TaggedCells,
+  controlCas,
+  controlLoad,
+  reviveTaggedCells,
+  serializeTaggedCells,
+  type TaggedCellsTransfer,
+  OutcomeCell,
+  claimOutcome,
+  markStarted,
+  readOutcome,
+  reviveOutcome,
+  serializeOutcome,
+  startStatus,
+  type OutcomeCellTransfer,
+  type OutcomeTransfer,
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
@@ -15,7 +30,6 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "@waffle-os/runtime/adapter/node";
-import { ProcessErrno, ProcessError } from "@waffle-os/runtime/adapter/node";
 import {
   collectDirectoryJob,
   collectDirectoryProcess,
@@ -27,8 +41,8 @@ import {
 
 // All executable fixtures stay TypeScript; Node 24+ strips their types. Public
 // package imports select prepared dist modules, just as a Node consumer does.
-type Cells = { outcome: outcome.OutcomeCell; controls: control.TaggedCells[] };
-type Transfer = { outcome: outcome.OutcomeTransfer; controls: control.TaggedCellsTransfer[] };
+type Cells = { outcome: OutcomeCell; controls: TaggedCells[] };
+type Transfer = { outcome: OutcomeTransfer; controls: TaggedCellsTransfer[] };
 type Command = Transfer & { command: "stale" | "exit" | "terminal" };
 const unused = (): never => {
   throw new Error("unexpected descriptor transfer");
@@ -38,15 +52,15 @@ const exited = { kind: "exited", code: 23, status: 23 } as const;
 
 function serialize(cells: Cells): Transfer {
   return {
-    outcome: outcome.serializeOutcome(cells.outcome),
-    controls: cells.controls.map(control.serializeTaggedCells),
+    outcome: serializeOutcome(cells.outcome),
+    controls: cells.controls.map(serializeTaggedCells),
   };
 }
 function revive(transfer: Transfer): Cells {
-  const result = outcome.reviveOutcome(transfer.outcome);
-  assert.ok(result instanceof outcome.OutcomeCell);
-  const controls = transfer.controls.map(control.reviveTaggedCells);
-  assert.equal(result.byteOffset, (transfer.outcome as outcome.OutcomeCellTransfer).byteOffset);
+  const result = reviveOutcome(transfer.outcome);
+  assert.ok(result instanceof OutcomeCell);
+  const controls = transfer.controls.map(reviveTaggedCells);
+  assert.equal(result.byteOffset, (transfer.outcome as OutcomeCellTransfer).byteOffset);
   for (let index = 0; index < controls.length; index++) {
     assert.equal(controls[index]!.byteOffset, transfer.controls[index]!.byteOffset);
     assert.equal(controls[index]!.length, transfer.controls[index]!.length);
@@ -54,47 +68,31 @@ function revive(transfer: Transfer): Cells {
   return { outcome: result, controls };
 }
 function checkLive(cells: Cells): void {
-  assert.equal(outcome.readOutcome(cells.outcome), null);
+  assert.equal(readOutcome(cells.outcome), null);
   for (const word of cells.controls) {
     for (let index = 0; index < word.length; index++) {
-      const previous = control.controlLoad(word, index);
-      assert.equal(control.controlCas(word, index, previous, previous + 1), previous);
-      assert.equal(control.controlCas(word, index, previous + 1, previous), previous + 1);
+      const previous = controlLoad(word, index);
+      assert.equal(controlCas(word, index, previous, previous + 1), previous);
+      assert.equal(controlCas(word, index, previous + 1, previous), previous + 1);
     }
   }
 }
 function checkStale(cells: Cells): void {
   const srch = (error: unknown) =>
     error instanceof ProcessError && error.errno === ProcessErrno.SRCH;
+  assert.throws(() => readOutcome(cells.outcome), srch, "stale outcome read must reject SRCH");
+  assert.throws(() => startStatus(cells.outcome), srch, "stale startup read must reject SRCH");
+  assert.throws(() => markStarted(cells.outcome), srch, "stale startup commit must reject SRCH");
   assert.throws(
-    () => outcome.readOutcome(cells.outcome),
-    srch,
-    "stale outcome read must reject SRCH",
-  );
-  assert.throws(
-    () => outcome.startStatus(cells.outcome),
-    srch,
-    "stale startup read must reject SRCH",
-  );
-  assert.throws(
-    () => outcome.markStarted(cells.outcome),
-    srch,
-    "stale startup commit must reject SRCH",
-  );
-  assert.throws(
-    () => outcome.claimOutcome(cells.outcome, { kind: "signaled", code: 9 }),
+    () => claimOutcome(cells.outcome, { kind: "signaled", code: 9 }),
     srch,
     "stale outcome claim must reject SRCH",
   );
   for (const word of cells.controls) {
     for (let index = 0; index < word.length; index++) {
+      assert.throws(() => controlLoad(word, index), srch, "stale control load must reject SRCH");
       assert.throws(
-        () => control.controlLoad(word, index),
-        srch,
-        "stale control load must reject SRCH",
-      );
-      assert.throws(
-        () => control.controlCas(word, index, 0, 99),
+        () => controlCas(word, index, 0, 99),
         srch,
         "stale control CAS must reject SRCH",
       );
@@ -237,16 +235,16 @@ async function stale(mode: "process" | "job"): Promise<void> {
   assert.ok(cells.outcome.byteOffset > 0);
   let guest: Guest | undefined;
   try {
-    assert.equal(outcome.markStarted(cells.outcome), true);
+    assert.equal(markStarted(cells.outcome), true);
     guest = new Guest({ role: "stale", cells: serialize(cells) });
     assert.deepEqual(await guest.next(), { phase: "live" });
-    assert.equal(outcome.readOutcome(cells.outcome), null);
-    assert.equal(outcome.startStatus(cells.outcome), 0);
-    assert.deepEqual(outcome.claimOutcome(cells.outcome, exited), exited);
-    assert.deepEqual(outcome.claimOutcome(cells.outcome, { kind: "exited", code: 99 }), exited);
+    assert.equal(readOutcome(cells.outcome), null);
+    assert.equal(startStatus(cells.outcome), 0);
+    assert.deepEqual(claimOutcome(cells.outcome, exited), exited);
+    assert.deepEqual(claimOutcome(cells.outcome, { kind: "exited", code: 99 }), exited);
     guest.post({ command: "terminal", ...serialize(cells) });
     assert.deepEqual(await guest.next(), { phase: "terminal" });
-    outcome.claimOutcome(state.signals.outcome, exited);
+    claimOutcome(state.signals.outcome, exited);
     confirmDirectoryProcess(child);
     assert.deepEqual(collectDirectoryProcess(child), exited);
     assert.deepEqual(collectDirectoryJob(root.directory, state.jobSlot, state.job), exited);
@@ -259,8 +257,8 @@ async function stale(mode: "process" | "job"): Promise<void> {
         const replacementState = workerProcessState(replacement);
         assert.equal(replacement.slot, child.slot, "exercise the very same process row");
         assert.equal(replacementState.jobSlot, state.jobSlot, "exercise the very same job row");
-        assert.equal(outcome.readOutcome(replacementState.signals.outcome), null);
-        assert.equal(outcome.readOutcome(replacementState.jobOutcome), null);
+        assert.equal(readOutcome(replacementState.signals.outcome), null);
+        assert.equal(readOutcome(replacementState.jobOutcome), null);
       }
       // Collection alone must invalidate escaping cells, even though their tagged
       // data words still contain the old incarnation until the next allocation.
@@ -300,12 +298,12 @@ async function broker(): Promise<void> {
         role: "broker",
         transport: child,
         cells: serialize({
-          outcome: context.outcome as outcome.OutcomeCell,
+          outcome: context.outcome as OutcomeCell,
           controls: [
             context.interrupt,
             context.requestedSignal,
             context.signalState,
-          ] as control.TaggedCells[],
+          ] as TaggedCells[],
         }),
       });
       return { terminate: () => guest!.close() };
@@ -406,10 +404,10 @@ async function broker(): Promise<void> {
 
 function checkTerminalCopies(cells: Cells, transfer: Transfer): void {
   for (const copy of [cells, revive(transfer)]) {
-    assert.equal(outcome.startStatus(copy.outcome), 0);
-    assert.deepEqual(outcome.readOutcome(copy.outcome), exited);
-    assert.deepEqual(outcome.claimOutcome(copy.outcome, { kind: "signaled", code: 9 }), exited);
-    assert.equal(outcome.markStarted(copy.outcome), false);
+    assert.equal(startStatus(copy.outcome), 0);
+    assert.deepEqual(readOutcome(copy.outcome), exited);
+    assert.deepEqual(claimOutcome(copy.outcome, { kind: "signaled", code: 9 }), exited);
+    assert.equal(markStarted(copy.outcome), false);
   }
 }
 
@@ -420,9 +418,9 @@ async function runWorker(): Promise<void> {
     if (workerData.role === "no-reply") return;
     if (workerData.role === "instances") {
       const cloned = workerData as {
-        process: outcome.OutcomeCell;
-        job: outcome.OutcomeCell;
-        controls: control.TaggedCells[];
+        process: OutcomeCell;
+        job: OutcomeCell;
+        controls: TaggedCells[];
         transport: WorkerProcessTransport;
       };
       const state = workerProcessState(cloned.transport);
@@ -433,17 +431,17 @@ async function runWorker(): Promise<void> {
           "structured clone strips class prototypes",
         );
         assert.ok(cell.validity.buffer instanceof SharedArrayBuffer);
-        const revived = new outcome.OutcomeCell(cell.cells, cell.pid, cell.validity);
-        assert.equal(outcome.readOutcome(revived), null);
+        const revived = new OutcomeCell(cell.cells, cell.pid, cell.validity);
+        assert.equal(readOutcome(revived), null);
       }
       for (const word of cloned.controls)
         checkLive({
-          outcome: new outcome.OutcomeCell(
+          outcome: new OutcomeCell(
             cloned.process.cells,
             cloned.process.pid,
             cloned.process.validity,
           ),
-          controls: [new control.TaggedCells(word.cells, word.id, word.validity)],
+          controls: [new TaggedCells(word.cells, word.id, word.validity)],
         });
       assert.equal(cloned.job.validity.id, state.job);
       assert.notEqual(cloned.job.validity.id, cloned.job.pid);
@@ -453,8 +451,8 @@ async function runWorker(): Promise<void> {
     const cells = revive(workerData.cells);
     checkLive(cells);
     if (workerData.role === "stale") {
-      assert.equal(outcome.startStatus(cells.outcome), 0);
-      assert.equal(outcome.markStarted(cells.outcome), true);
+      assert.equal(startStatus(cells.outcome), 0);
+      assert.equal(markStarted(cells.outcome), true);
     }
     const client =
       workerData.role === "broker"
@@ -466,10 +464,7 @@ async function runWorker(): Promise<void> {
           })
         : undefined;
     if (client) {
-      assert.equal(
-        cells.outcome.byteOffset,
-        (client.signals.outcome as outcome.OutcomeCell).byteOffset,
-      );
+      assert.equal(cells.outcome.byteOffset, (client.signals.outcome as OutcomeCell).byteOffset);
       client.installBindings();
     }
     const commands: Command[] = [];

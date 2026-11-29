@@ -28,20 +28,13 @@ export {
   SharedMemoryAdmissionError,
   type SharedMemorySnapshot,
 } from "../memory/index.js";
-export {
-  type RootProcessOptions,
-} from "../proc/supervisor.js";
-export {
-  createProcessIdentity,
-} from "../browser/process-context.js";
+export { type RootProcessOptions } from "../proc/supervisor.js";
+export { createProcessIdentity } from "../browser/process-context.js";
 export {
   createNotificationBridge,
   type NotificationBridge,
 } from "../browser/notification-relay.js";
-export {
-  createPreview1Network,
-  type Preview1SocketBinding,
-} from "../browser/preview1-network.js";
+export { createPreview1Network, type Preview1SocketBinding } from "../browser/preview1-network.js";
 export {
   claimOutcome,
   readOutcome,
@@ -50,9 +43,7 @@ export {
   startStatus,
   type OutcomeWord,
 } from "../proc/outcome.js";
-export {
-  waitStatus,
-} from "../proc/wait-status.js";
+export { waitStatus } from "../proc/wait-status.js";
 export {
   checkedSignal,
   checkedProcessCwd,
@@ -79,24 +70,11 @@ export {
   SignalDisposition,
   type SignalTransport,
 } from "../proc/signals.js";
-export {
-  type ProcessRecord,
-  ProcessTable,
-} from "../proc/table.js";
-export {
-  CommandStdioError,
-  type HostCommandContext,
-} from "../proc/command.js";
-export {
-  ExecutableFormatError,
-  startFailure,
-} from "../proc/index.js";
-export {
-  ProcessIdentityAllocator,
-} from "../proc/identity.js";
-export {
-  ExecutableRegistry,
-} from "../proc/registry.js";
+export { type ProcessRecord, ProcessTable } from "../proc/table.js";
+export { CommandStdioError, type HostCommandContext } from "../proc/command.js";
+export { ExecutableFormatError, startFailure } from "../proc/index.js";
+export { ProcessIdentityAllocator } from "../proc/identity.js";
+export { ExecutableRegistry } from "../proc/registry.js";
 export {
   captureProcessObserver,
   captureNativeReturn,
@@ -135,22 +113,14 @@ export {
   reserveIdentityCapability,
   revokeFilesystemService,
 } from "../fs/protocol.js";
-export {
-  FilesystemService,
-} from "../fs/service.js";
-export {
-  type FilesystemBackend,
-  MemoryBackend,
-} from "../fs/backend.js";
+export { FilesystemService } from "../fs/service.js";
+export { type FilesystemBackend, MemoryBackend } from "../fs/backend.js";
 export {
   FilesystemCompletion,
   type FilesystemClientOptions,
   FilesystemClient,
 } from "../fs/client.js";
-export {
-  type PersistenceBatch,
-  type StorageBackend,
-} from "../fs/storage.js";
+export { type PersistenceBatch, type StorageBackend } from "../fs/storage.js";
 export {
   type ControlCells,
   TaggedCells,
@@ -206,22 +176,9 @@ export {
   type WriteFileMode,
   type WriteFileOptions,
 } from "../browser/shared-fs.js";
-export {
-  FilesystemWatch,
-  type WatchBatch,
-} from "../fs/watch.js";
-export {
-  DIAGNOSTIC_STALL_TIMEOUT_MS,
-} from "../browser/diagnostic.js";
-export {
-  fileTimeMs,
-} from "../core/filesystem.js";
-export {
-  type WasiOptions,
-} from "../core/wasi.js";
-export {
-  createWorkspaceVfs,
-} from "../fs/workspace/workspace.js";
-export {
-  WorkerPipeHost,
-} from "../proc/worker-pipes.js";
+export { FilesystemWatch, type WatchBatch } from "../fs/watch.js";
+export { DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
+export { fileTimeMs } from "../core/filesystem.js";
+export { type WasiOptions } from "../core/wasi.js";
+export { createWorkspaceVfs } from "../fs/workspace/workspace.js";
+export { WorkerPipeHost } from "../proc/worker-pipes.js";
