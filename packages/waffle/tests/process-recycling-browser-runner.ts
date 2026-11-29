@@ -104,6 +104,29 @@ async function stopCapture(): Promise<void> {
     secondaryCleanupFailure("capture close", error);
   }
 }
+async function removeOwnedScratch(errors: unknown[]): Promise<void> {
+  if (browsers.size !== 0) {
+    console.error(
+      `Browser shutdown unconfirmed; retaining owned scratch ${scratch} and Firefox profile parent ${firefoxScratch}`,
+    );
+    return;
+  }
+  // Closing a browser also closes a context whose own close call failed.
+  contexts.clear();
+  for (const directory of [scratch, firefoxScratch]) {
+    if (!directory) continue;
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+}
+function restoreTmpDirectory(): void {
+  if (previousTmp === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = previousTmp;
+}
+
 function cleanup(): Promise<void> {
   return (cleaning ??= (async () => {
     const errors: unknown[] = [];
@@ -119,25 +142,9 @@ function cleanup(): Promise<void> {
       scratch ??= await scratchCreation?.catch(() => undefined);
       firefoxScratch ??= await firefoxScratchCreation?.catch(() => undefined);
       try {
-        if (browsers.size === 0) {
-          // Closing a browser also closes a context whose own close call failed.
-          contexts.clear();
-          for (const directory of [scratch, firefoxScratch]) {
-            if (!directory) continue;
-            try {
-              await rm(directory, { recursive: true, force: true });
-            } catch (error) {
-              errors.push(error);
-            }
-          }
-        } else {
-          console.error(
-            `Browser shutdown unconfirmed; retaining owned scratch ${scratch} and Firefox profile parent ${firefoxScratch}`,
-          );
-        }
+        await removeOwnedScratch(errors);
       } finally {
-        if (previousTmp === undefined) delete process.env.TMPDIR;
-        else process.env.TMPDIR = previousTmp;
+        restoreTmpDirectory();
       }
     }
     if (errors.length) throw new AggregateError(errors, "Process browser cleanup failed");
@@ -196,6 +203,75 @@ async function inPage<T>(browser: Browser, label?: string): Promise<T> {
   } finally {
     // Context teardown also terminates Workers if a page crashes before its fixture finally.
     await stopObservedContext(owner, observation);
+  }
+}
+
+async function runBrowserCases(
+  browser: Browser,
+  name: Engine,
+  labels: readonly string[],
+  failures: string[],
+): Promise<void> {
+  let passed = 0;
+  for (const label of labels) {
+    active();
+    try {
+      await inPage<string>(browser, label);
+      passed++;
+      console.log(`  PASS ${name}: ${label}`);
+    } catch (error) {
+      const detail =
+        error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+      failures.push(`${name}: ${label}\n${detail}`);
+      console.error(`  FAIL ${failures.at(-1)}`);
+    }
+  }
+  console.log(
+    `${name} ${browser.version()}: ${passed}/${labels.length} process browser cases passed`,
+  );
+}
+
+async function runEngine(name: Engine, failures: string[]): Promise<void> {
+  active();
+  // Firefox profiles on /work's VDO filesystem fail independently of process transport.
+  // Put only Firefox's disposable profile/temp files in task-owned tmpfs, not downloads.
+  if (name === "firefox" && process.platform === "linux" && !firefoxScratch) {
+    firefoxScratchCreation = mkdtemp(
+      resolve(process.env.WAFFLE_BROWSER_SHM_ROOT ?? "/dev/shm", "ff-"),
+    );
+    firefoxScratch = await firefoxScratchCreation;
+    active();
+  }
+  process.env.TMPDIR = name === "firefox" && firefoxScratch ? firefoxScratch : scratch;
+  startNavigationEngine(name);
+  const owner: BrowserOwner = {
+    name,
+    creation: engines[name].launch({
+      headless: true,
+      downloadsPath: scratch,
+      tracesDir: scratch,
+    }),
+    stopped: false,
+  };
+  browsers.add(owner);
+  try {
+    const browser = await owner.creation;
+    active();
+    observeNavigationBrowser(browser);
+    const listed = await inPage<string[]>(browser);
+    const labels = listed.filter(
+      (label) =>
+        !process.env.PROCESS_TEST_FILTER || label.includes(process.env.PROCESS_TEST_FILTER),
+    );
+    if (!labels.length)
+      throw new Error(`No process cases match ${JSON.stringify(process.env.PROCESS_TEST_FILTER)}`);
+    await runBrowserCases(browser, name, labels, failures);
+  } catch (error) {
+    failNavigationEngine(error);
+    failures.push(`${name} setup: ${String(error)}`);
+    console.error(`  FAIL ${failures.at(-1)}`);
+  } finally {
+    await stopBrowser(owner);
   }
 }
 
@@ -325,67 +401,7 @@ try {
   });
   await startNavigationCapture(server.port);
   const failures: string[] = [];
-  for (const name of selected) {
-    active();
-    // Firefox profiles on /work's VDO filesystem fail independently of process transport.
-    // Put only Firefox's disposable profile/temp files in task-owned tmpfs, not downloads.
-    if (name === "firefox" && process.platform === "linux" && !firefoxScratch) {
-      firefoxScratchCreation = mkdtemp(
-        resolve(process.env.WAFFLE_BROWSER_SHM_ROOT ?? "/dev/shm", "ff-"),
-      );
-      firefoxScratch = await firefoxScratchCreation;
-      active();
-    }
-    process.env.TMPDIR = name === "firefox" && firefoxScratch ? firefoxScratch : scratch;
-    startNavigationEngine(name);
-    const owner: BrowserOwner = {
-      name,
-      creation: engines[name].launch({
-        headless: true,
-        downloadsPath: scratch,
-        tracesDir: scratch,
-      }),
-      stopped: false,
-    };
-    browsers.add(owner);
-    try {
-      const browser = await owner.creation;
-      active();
-      observeNavigationBrowser(browser);
-      const listed = await inPage<string[]>(browser);
-      const labels = listed.filter(
-        (label) =>
-          !process.env.PROCESS_TEST_FILTER || label.includes(process.env.PROCESS_TEST_FILTER),
-      );
-      if (!labels.length)
-        throw new Error(
-          `No process cases match ${JSON.stringify(process.env.PROCESS_TEST_FILTER)}`,
-        );
-      let passed = 0;
-      for (const label of labels) {
-        active();
-        try {
-          await inPage<string>(browser, label);
-          passed++;
-          console.log(`  PASS ${name}: ${label}`);
-        } catch (error) {
-          const detail =
-            error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
-          failures.push(`${name}: ${label}\n${detail}`);
-          console.error(`  FAIL ${failures.at(-1)}`);
-        }
-      }
-      console.log(
-        `${name} ${browser.version()}: ${passed}/${labels.length} process browser cases passed`,
-      );
-    } catch (error) {
-      failNavigationEngine(error);
-      failures.push(`${name} setup: ${String(error)}`);
-      console.error(`  FAIL ${failures.at(-1)}`);
-    } finally {
-      await stopBrowser(owner);
-    }
-  }
+  for (const name of selected) await runEngine(name, failures);
   if (failures.length)
     throw new AggregateError(
       failures.map((message) => new Error(message)),
