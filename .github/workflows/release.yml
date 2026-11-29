@@ -20,6 +20,7 @@ env:
 jobs:
   release:
     name: Version or publish @waffle-os/runtime and @waffle-os/relay to npm
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -35,6 +36,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
+          node-version: "26.12.1"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -78,10 +80,17 @@ jobs:
         uses: changesets/action@v2
         with:
           version-script: bun run release:version
-          publish-script: bun run release:publish
+          publish-script: bun run release:publish --workflow-dir .build/runtime-npm
           create-github-releases: true
         env:
           NPM_CONFIG_PROVENANCE: "true"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('.build/runtime-npm/runtime-release.json') != ''
+        with:
+          name: runtime-npm-${{ github.sha }}-${{ github.run_attempt }}
+          path: .build/runtime-npm
+          if-no-files-found: error
 
       - uses: ./.github/actions/save-release-downloads
         if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
