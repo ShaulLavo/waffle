@@ -12,7 +12,6 @@
     "assets",
     "scripts",
     "docs",
-    "patches",
     "third-party",
     "README.md",
     "LICENSE",
@@ -23,8 +22,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./payload": "./src/python-payload.ts",
-    "./install": "./src/install.ts",
-    "./launcher": "./src/launcher.ts"
+    "./install": "./src/install.ts"
   },
   "scripts": {
     "build": "node scripts/build-python.ts",
@@ -34,7 +32,7 @@
     "test:node": "node test/runtime.ts",
     "typecheck": "tsc -p .",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
-    "test:composition": "node --test scripts/test-waffle-source.ts tests/python-launcher.test.ts scripts/test-stage-assets.ts",
+    "test:composition": "node --test scripts/test-waffle-source.ts scripts/test-stage-assets.ts",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
     "prepare:package": "node scripts/stage-assets.ts",
     "test:browser": "bun test/browser.ts"

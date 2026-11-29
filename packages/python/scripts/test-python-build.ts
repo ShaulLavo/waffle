@@ -6,10 +6,13 @@ import { dirname, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
+  commandHarness,
   familyRecipe,
   familyTargetRoot,
   pythonBuildRecipe,
   pythonAuditScript,
+  pythonHostRunnerTemplate,
+  pythonStartupRouteId,
   repositoryRoot,
   withPythonWorkspace,
   stagePythonArtifact,
@@ -19,6 +22,82 @@ import {
 import { pythonSource, regularFiles, sha256, verifyPythonSource } from "./python-source.ts";
 import { auditWaffleSource } from "./waffle-source.ts";
 import { cappedWasiFixture } from "./wasi-artifact-fixture.ts";
+
+function wasmInteger(value: number): number[] {
+  const bytes: number[] = [];
+  do {
+    const part = value & 127;
+    value >>>= 7;
+    bytes.push(part | (value ? 128 : 0));
+  } while (value);
+  return bytes;
+}
+
+function wasmText(value: string): number[] {
+  const encoded = Array.from(new TextEncoder().encode(value));
+  return wasmInteger(encoded.length).concat(encoded);
+}
+
+function wasmSection(kind: number, body: readonly number[]): number[] {
+  return [kind].concat(wasmInteger(body.length), body);
+}
+
+function wasmFunctionBody(instructions: readonly number[]): number[] {
+  const body = [0].concat(instructions, [0x0b]);
+  return wasmInteger(body.length).concat(body);
+}
+
+function sharedCommandCwdFixture(): Buffer {
+  const types = [2, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f];
+  const imports = [1].concat(wasmText("runtime_proc"), wasmText("cwd"), [0, 1]);
+  const functions = [5, 0, 0, 0, 0, 0];
+  const memory = [1, 1, 1].concat(wasmInteger(4096));
+  const exports = [2].concat(wasmText("_start"), [0, 1], wasmText("memory"), [2, 0]);
+  const store = (offset: number, value: number) => [
+    0x41,
+    offset,
+    0x41,
+    value,
+    0x36,
+    0x02,
+    0x00,
+  ];
+  const code = [5].concat(
+    // 1: _start -> __waffle_init_command_cwd, __wasm_call_ctors, __main_void
+    wasmFunctionBody([0x10, 2, 0x10, 3, 0x10, 5]),
+    // 2: __waffle_init_command_cwd -> runtime_proc.cwd(0, 0), __wasilibc_set_initial_cwd
+    wasmFunctionBody([0x41, 0, 0x41, 0, 0x10, 0, 0x1a, 0x10, 4]),
+    // 3: __wasm_call_ctors
+    wasmFunctionBody(store(4, 1)),
+    // 4: __wasilibc_set_initial_cwd
+    wasmFunctionBody(store(8, 2)),
+    // 5: __main_void
+    wasmFunctionBody(store(12, 3)),
+  );
+  const names = [5].concat(
+    [1],
+    wasmText("_start"),
+    [2],
+    wasmText("__waffle_init_command_cwd"),
+    [3],
+    wasmText("__wasm_call_ctors"),
+    [4],
+    wasmText("__wasilibc_set_initial_cwd"),
+    [5],
+    wasmText("__main_void"),
+  );
+  return Buffer.from(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      wasmSection(1, types),
+      wasmSection(2, imports),
+      wasmSection(3, functions),
+      wasmSection(5, memory),
+      wasmSection(7, exports),
+      wasmSection(10, code),
+      wasmSection(0, wasmText("name").concat(wasmSection(1, names))),
+    ),
+  );
+}
 
 function fixture(context: TestContext) {
   const parent = resolve(import.meta.dirname, "../.build");
@@ -51,12 +130,16 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
   assert.equal(familyTargetRoot, resolve(import.meta.dirname, "../.build/python"));
   const source = readFileSync(new URL("./build-python.ts", import.meta.url), "utf8");
   assert.match(source, /wasiSysrootCommand\(familyRecipe\)/);
-  assert.match(source, /wasiBuildConfiguration\(\{ \.\.\.familyRecipe, env \}\)/);
-  assert.match(source, /verifyWasiGuest\(guest, \{ sdk: config\.sdk \}\)/);
+  assert.match(
+    source,
+    /wasiBuildConfiguration\(\{ \.\.\.familyRecipe, env \}, \{ commandCwd: true \}\)/,
+  );
+  assert.match(source, /verifyWasiGuest\(guest, \{ sdk: config\.sdk, commandCwd: "shared" \}\)/);
+  assert.match(source, /verifyLinkedInventoryArtifacts\(/);
   assert.doesNotMatch(source, /\.\/wasi-build\.ts|\.\/verify-wasi-guests\.ts/);
 });
 
-test("official build stages scope patched SDK34 flags to host configure and cap memory exactly", () => {
+test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", () => {
   const recipe = pythonBuildRecipe("/sdk34", "/patched-sysroot", {
     PATH: "/tools",
     CFLAGS: "foreign flags",
@@ -83,9 +166,20 @@ test("official build stages scope patched SDK34 flags to host configure and cap 
       assert.equal(step.env.LDFLAGS, undefined);
       continue;
     }
+    assert.deepEqual(step.args, [
+      "configure-host",
+      "--host-runner",
+      pythonHostRunnerTemplate(),
+      "--",
+      "--config-cache",
+    ]);
+    assert.ok(step.args[2]?.includes(commandHarness));
     assert.equal(step.env.CFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot -Oz -flto");
     assert.equal(step.env.CPPFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot");
-    assert.equal(step.env.LDFLAGS, `${step.env.CFLAGS} -Wl,--max-memory=268435456`);
+    assert.equal(
+      step.env.LDFLAGS,
+      `${step.env.CFLAGS} -Wl,--max-memory=268435456 /patched-sysroot/lib/wasm32-wasip1/waffle-command-cwd.o`,
+    );
   }
 });
 
@@ -170,9 +264,9 @@ test("payload validation rejects changed bytes, extra files, traversal and symbo
   assert.throws(() => validatePythonPayload(output));
 });
 
-test("a validated artifact stages without building and rejects an altered interpreter", (context) => {
+test("a validated artifact stages without building and rejects legacy or altered interpreters", (context) => {
   const { directory, output, put } = fixture(context);
-  const interpreter = Buffer.concat([cappedWasiFixture, Uint8Array.of(0, 5, 4, 110, 97, 109, 101)]);
+  const interpreter = sharedCommandCwdFixture();
   put("artifact/python.wasm", interpreter);
   put("artifact/python.NOTICES.txt", "license text");
   put("artifact/python-licenses.json", "{}");
@@ -186,7 +280,9 @@ test("a validated artifact stages without building and rejects an altered interp
     JSON.stringify({
       cpython: pythonSource.revision,
       waffle: "d0c5f8a1a9a6723c2f9fccf5df8544b8aad84a00",
-      sourcePatch: pythonSource.patch,
+      appliedPatches: [],
+      startupRouteId: pythonStartupRouteId,
+      commandCwd: "shared",
       assets,
     }),
   );
@@ -223,15 +319,23 @@ test("a validated artifact stages without building and rejects an altered interp
     JSON.stringify({
       cpython: pythonSource.revision,
       waffle: "d0c5f8a1a9a6723c2f9fccf5df8544b8aad84a00",
-      sourcePatch: { ...pythonSource.patch, sha256: "0".repeat(64) },
+      appliedPatches: [],
+      startupRouteId: pythonStartupRouteId,
+      commandCwd: "shared",
+      sourcePatch: { path: "patches/cpython-wasi-cwd.patch", sha256: "0".repeat(64) },
       assets,
     }),
   );
   assert.throws(
     () => stagePythonArtifact(output, resolve(directory, "stale-startup")),
-    /startup patch provenance/,
+    /Legacy Python PWD startup patch/,
   );
-  put("artifact/python.wasm", Uint8Array.from(cappedWasiFixture).slice(0, -1));
+  put("artifact/python.wasm", cappedWasiFixture);
+  assert.throws(
+    () => stagePythonArtifact(output, resolve(directory, "missing-shared-cwd")),
+    /missing runtime_proc\.cwd import/,
+  );
+  put("artifact/python.wasm", Uint8Array.from(interpreter).slice(0, -1));
   assert.throws(() => stagePythonArtifact(output, resolve(directory, "altered")));
 });
 
@@ -242,7 +346,7 @@ test("source correspondence checks reject a changed pinned input", (context) => 
   put(
     "third-party/cpython/provenance.json",
     JSON.stringify({
-      appliedPatches: [pythonSource.patch],
+      appliedPatches: [],
       sourceCorrespondence: {
         "Platforms/WASI/config.toml": sha256('host-triple = "wasm32-wasip1"\n'),
       },

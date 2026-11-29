@@ -11,20 +11,21 @@ const python = await installPython(runtime, { launcher });
 await python.dispose();
 ```
 
-The approved CPython startup patch establishes cwd from PWD. `createPythonPackage` wraps only
-its program's launcher with `pythonLauncher`, setting PWD from
-`context.request.cwd`. It handles missing or stale PWD while preserving other environment
-entries, argv and descriptor bindings. The generic launcher receives the interpreter's
-required argv0 and otherwise launches the real preview1 worker unchanged.
+Unmodified CPython links Waffle's shared Preview 1 command-cwd startup object
+(`waffle-command-cwd.o`), so startup reads `runtime_proc.cwd` directly into libc before
+constructors and `main`. `createPythonPackage` installs no launcher override: ordinary
+`env.PWD`, other environment entries, argv, and descriptor bindings pass through unchanged
+to the caller's generic preview1 launcher (which sets only the interpreter's required
+argv0).
 
 For explicit composition, `createPythonPackage` exports the exact `ProgramPackage` shape:
 lazy `source`, canonical `/usr/bin/python`, interpreter `argv0`, and payload disposal.
-The package carries its launch policy when passed to `runtime.programs` or `installPrograms`.
 
 ## Stage an accepted producer artifact
 
 The producer's output directory is an intermediate artifact. The staging helper verifies
-the externally accepted producer receipt SHA-256, pinned CPython/source-patch identity,
+the externally accepted producer receipt SHA-256, pinned unmodified CPython identity,
+shared command-cwd startup admission (`python-cpython-c` / `waffle-command-cwd.o`),
 all 2,650 payload entries, interpreter admission and memory cap, and the receipt's asset
 hashes before copying anything. The original `python-build.json` remains byte-identical;
 consumer qualification records the current Waffle source separately. Staging optimizes a

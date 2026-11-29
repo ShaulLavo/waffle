@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stagePythonArtifact } from "./build-python.ts";
+import { pythonStartupRouteId, stagePythonArtifact } from "./build-python.ts";
 import { pythonSource } from "./python-source.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -22,7 +22,10 @@ export function verifyPythonReceipt(source: string, expectedSha256: string) {
   assert.ok(record(receipt));
   assert.equal(receipt.cpython, pythonSource.revision);
   assert.deepEqual(receipt.source, pythonSource, "Pinned CPython source identity");
-  assert.deepEqual(receipt.sourcePatch, pythonSource.patch, "Pinned CPython startup patch");
+  assert.equal(receipt.startupRouteId, pythonStartupRouteId, "Pinned CPython startup route");
+  assert.equal(receipt.commandCwd, "shared", "Pinned CPython shared command-cwd startup");
+  assert.deepEqual(receipt.appliedPatches, [], "Pinned unmodified CPython source");
+  assert.equal(receipt.sourcePatch, undefined, "Legacy CPython PWD startup patch must be absent");
   assert.equal(receipt.payloadFiles, 2650, "Full unpruned CPython payload");
   return receipt;
 }
