@@ -37,13 +37,14 @@ function runWasi(
     dirEntries.push("--dir", `${guestPath}=${hostPath}`);
   }
   const parameters = [
+    "--disable-warning=ExperimentalWarning",
     runner,
     "--cwd",
     options.cwd ?? "/",
     "--argv0",
     "clear",
   ].concat(envEntries, dirEntries, ["--", guest], args);
-  const result = spawnSync("bun", parameters, {
+  const result = spawnSync(process.execPath, parameters, {
     env: { PATH: process.env.PATH },
     stdio: ["ignore", options.stdoutFd ?? "pipe", "pipe"],
     timeout: 10_000,
