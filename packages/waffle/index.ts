@@ -1,5 +1,12 @@
 export { createRuntime } from "./runtime.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
+export type {
+  RuntimeNetworkListener,
+  RuntimeNetworkListenerHandle,
+  RuntimeNetworkListenerOwner,
+  RuntimeNetworkListenerRoute,
+  RuntimeNetworkProcessOwner,
+} from "./browser/net/listeners.js";
 export {
   DurableWriteError,
   type DurableWriteErrorCode,
@@ -56,6 +63,7 @@ export type {
 
 export {
   RootedFilesystemError,
+  type RootedDurableWriteReceipt,
   type FilesystemVersion,
   type RootedFilesystem,
   type RootedFilesystemErrorCode,

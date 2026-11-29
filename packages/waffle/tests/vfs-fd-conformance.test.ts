@@ -106,6 +106,7 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
         rootedBinding(await request("bindRoot", ["/root"])),
         request,
         request,
+        (args, bytes) => request("writeFileDurable", args, bytes),
       );
       const version = await root.writeFile("nested/file.txt", "first", { exclusive: true });
       const initial = await root.readFile("nested/file.txt");
@@ -196,6 +197,7 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
         rootedBinding(await request("bindRoot", ["/root"])),
         request,
         request,
+        (args, bytes) => request("writeFileDurable", args, bytes),
       );
       await root.mkdirp("nested/path");
       expect(await request("move", ["/root", "/detached"])).toBe(0);
@@ -406,6 +408,7 @@ test("persistent rooted reads reclaim committed file slots before registering co
       rootedBinding(await request("bindRoot", ["/root"])),
       request,
       request,
+      (args, bytes) => request("writeFileDurable", args, bytes),
     );
     expect((await root.readFile("file-1029"))?.bytes).toEqual(empty);
     expect(env.backend.resources?.().files).toBeLessThan(1024);

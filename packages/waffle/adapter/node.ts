@@ -117,3 +117,6 @@ export {
   controlNotify,
   controlWait,
 } from "../proc/control.js";
+export type { ProcessExit } from "../proc/types.js";
+export { TaggedCells, reviveTaggedCells, serializeTaggedCells, type TaggedCellsTransfer } from "../proc/control.js";
+export { OutcomeCell, reviveOutcome, serializeOutcome, type OutcomeCellTransfer, type OutcomeTransfer } from "../proc/outcome.js";

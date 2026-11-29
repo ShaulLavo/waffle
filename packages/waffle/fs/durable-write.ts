@@ -1,8 +1,12 @@
+import type { FilesystemVersion } from "./rooted.js";
+
 /** Proof that the filesystem owner committed the cut containing this write. */
 export interface DurableWriteReceipt {
   readonly ownerId: string;
   readonly operation: bigint;
   readonly generation: number;
+  /** The exact resulting revision for a rooted write. */
+  readonly version?: FilesystemVersion;
 }
 
 export type DurableWriteErrorCode = "OWNER_LOST" | "QUOTA_EXCEEDED";

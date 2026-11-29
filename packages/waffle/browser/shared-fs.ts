@@ -847,6 +847,7 @@ export class SharedFilesystem {
         return this.request(operation, args);
       },
       (operation, args, bytes) => this.mutate(operation, args, bytes),
+      (args, bytes) => this.durableWrite(args, bytes),
     );
   }
   watch(path = "/", options: FilesystemWatchOptions = noWatchCallbacks): FilesystemWatchHandle {
@@ -904,12 +905,15 @@ export class SharedFilesystem {
     text: string | Uint8Array,
     mode: WriteFileMode = false,
   ): Promise<DurableWriteReceipt> {
-    if (!this.vfs.persistent) throw new FilesystemError(58);
     const { append, exclusive } = resolveWriteFileMode(mode);
     const bytes = typeof text === "string" ? new TextEncoder().encode(text) : new Uint8Array(text);
+    return this.durableWrite([path, append, exclusive], bytes);
+  }
+  private async durableWrite(args: unknown[], bytes: Uint8Array): Promise<DurableWriteReceipt> {
+    if (!this.vfs.persistent) throw new FilesystemError(58);
     let result: DurableWriteOutcome;
     try {
-      result = await this.mutate(WRITE_FILE_DURABLE, [path, append, exclusive], bytes);
+      result = await this.mutate(WRITE_FILE_DURABLE, args, bytes);
     } catch (error) {
       if (this.ownershipLost) throw new DurableWriteError("OWNER_LOST");
       throw error;
