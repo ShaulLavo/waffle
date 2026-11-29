@@ -10,95 +10,48 @@ import {
   RIGHT_FD_ADVISE,
   RIGHT_FD_ALLOCATE,
   RIGHT_PATH_CREATE_DIRECTORY,
-  RIGHT_PATH_CREATE_FILE,
   RIGHT_PATH_LINK_SOURCE,
   RIGHT_PATH_LINK_TARGET,
-  RIGHT_PATH_OPEN,
   RIGHT_FD_READDIR,
   RIGHT_PATH_READLINK,
   RIGHT_PATH_SYMLINK,
   RIGHT_PATH_RENAME_SOURCE,
   RIGHT_PATH_RENAME_TARGET,
   RIGHT_PATH_FILESTAT_GET,
-  RIGHT_PATH_FILESTAT_SET_SIZE,
   RIGHT_PATH_FILESTAT_SET_TIMES,
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_FILESTAT_SET_SIZE,
   RIGHT_FD_FILESTAT_SET_TIMES,
   RIGHT_PATH_REMOVE_DIRECTORY,
   RIGHT_PATH_UNLINK_FILE,
-  RIGHT_POLL_FD_READWRITE,
   RIGHT_SOCK_SHUTDOWN,
   RIGHT_SOCK_ACCEPT,
   RIGHT_FD_FILESTAT_SET_MODE,
-  RIGHT_PATH_FILESTAT_SET_MODE,
   RIGHTS_SET_MODE,
 } from "./rights.js";
 import { descriptorFlagError, FDFLAG_APPEND, FDFLAG_NONBLOCK } from "./fd-flags.js";
-import {
-  resolveDescriptorPath,
-  reopenDescriptor,
-  openInode,
-  type DescriptorPath,
-} from "./fd-reopen.js";
 import { ExecutionUnwind } from "./unwind.js";
-import { type ControlCells, controlLoad, controlWait } from "./control/cells.js";
-import {
-  markResourceOfdLocked,
-  releaseOriginOfd,
-  resourceOfdId,
-  withFileOffset,
-} from "./open-file.js";
+import { releaseOriginOfd, withFileOffset } from "./open-file.js";
 // WASI preview1 adapter over filesystem handles and shared open descriptions.
 // Runs synchronously in a guest worker; services supply blocking I/O and readiness.
 
 import {
-  F_GETLK,
-  F_OFD_GETLK,
-  F_OFD_SETLK,
-  F_OFD_SETLKW,
-  F_RDLCK,
-  F_SETLKW,
-  F_UNLCK,
-  F_WRLCK,
   FilesystemError,
-  fileTimeNow,
-  isCooperativePath,
-  LOCK_EX,
-  LOCK_NB,
-  LOCK_SH,
-  LOCK_UN,
-  permissionsFor,
-  PROBE_PATH_LIMIT,
   type FileHandle,
-  type FileSystem,
   type FileStat,
-  type FileTime,
-  type LockWaitControl,
-  type ProbeKind,
   type ResolvedPath,
 } from "./filesystem.js";
 import {
   DescriptorTable,
   OpenDescription,
   MAX_DESCRIPTOR,
-  type Descriptor,
-  type Readiness,
   type Resource,
   type Stream,
 } from "./descriptors.js";
-import { memoryViews, type MemoryViews } from "./memory-views.js";
-import { GuestWatchTable, type GuestWatchReadiness } from "./guest-watch.js";
+import { memoryViews } from "./memory-views.js";
+import { type GuestWatchReadiness } from "./guest-watch.js";
+import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
-  decodePathBytes,
-  isCanonicalPath,
-  pathByteLength,
-  snapshotPathBytes,
-  writePathBytes,
-} from "./path-bytes.js";
-import {
-  createMachineIdFile,
-  createNullDevice,
   MACHINE_ID_FILE_SIZE,
   MACHINE_ID_INO,
   readVirtualFileBytes,
@@ -106,70 +59,71 @@ import {
   tellVirtualFile,
   validateMachineId,
 } from "./devices.js";
+import {
+  EACCES,
+  EBADF,
+  EEXIST,
+  EFAULT,
+  EFBIG,
+  EINVAL,
+  EIO,
+  EISDIR,
+  ENOENT,
+  ENOSYS,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSOCK,
+  ENOTSUP,
+  ESPIPE,
+  FT_CHAR,
+  FT_DIR,
+  FT_FILE,
+  FT_SOCKET,
+  RIGHTS_TTY,
+  SUCCESS,
+  encoder,
+  filetype,
+  followsFinal,
+  getRandomValues,
+  isSupportedClock,
+  isSupportedFileSize,
+  lookupFlags,
+  nowNs,
+  requestedTimes,
+  wasiReadPathname,
+  wasiRootNamespace,
+  wasiRooted,
+  wasiWriteResult,
+  type FinalLookup,
+  type WasiOptions,
+  type WasiState,
+} from "./wasi/constants.js";
+import {
+  fdFlock,
+  fdLock,
+  pollOneoff,
+  releasePosixHandle,
+  releaseUninheritedPosixLocks,
+  watchNext,
+  watchOpen,
+  watchRead,
+  watchTable,
+} from "./wasi/poll-locks.js";
+import {
+  pathOpen,
+  pathOpenCooperative,
+  pathPermissions,
+  pathProbe,
+  pathRealpath,
+  pathSetMode,
+  reopenAlias,
+  reopenFd,
+  resolveVirtualMachineId,
+} from "./wasi/paths.js";
 
-// errno
-const SUCCESS = 0;
-const EACCES = 2;
-const EBADF = 8;
-const EEXIST = 20;
-const EFAULT = 21;
-const EFBIG = 22;
-const EINTR = 27;
-const EINVAL = 28;
-const EIO = 29;
+export type { WasiOptions } from "./wasi/constants.js";
+
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number;
-const EISDIR = 31;
-const ELOOP = 32;
-const ENOBUFS = 42;
-const ENOENT = 44;
-const ENOSYS = 52;
-const ENOTDIR = 54;
-const ENOTSUP = 58;
-const ENOTSOCK = 57;
-const EOVERFLOW = 61;
-const ESPIPE = 70;
-const ENOTCAPABLE = 76;
-
-const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
-function isSupportedFileSize(size: bigint): boolean {
-  return size >= 0n && size <= MAX_FILE_SIZE;
-}
-
-// filetype
-const FT_CHAR = 2;
-const FT_DIR = 3;
-const FT_FILE = 4;
-const FT_SOCKET = 6;
-const FILETYPES: Readonly<Partial<Record<FileStat["kind"], number>>> = {
-  directory: FT_DIR,
-  symlink: 7,
-  socket: FT_SOCKET,
-};
-const filetype = (kind: FileStat["kind"]) => FILETYPES[kind] ?? FT_FILE;
-
-// oflags / fdflags
-const O_CREAT = 1;
-const O_DIRECTORY = 2;
-const O_EXCL = 4;
-const O_TRUNC = 8;
-
-// wasi-libc's isatty(): character device without seek/tell rights.
-const RIGHTS_TTY = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);
-
-const CLOCK_REALTIME = 0;
-const CLOCK_MONOTONIC = 1;
-type SupportedClock = typeof CLOCK_REALTIME | typeof CLOCK_MONOTONIC;
-function isSupportedClock(id: number): id is SupportedClock {
-  return id === CLOCK_REALTIME || id === CLOCK_MONOTONIC;
-}
-const SUBCLOCK_ABSTIME = 1;
-const EVENTTYPE_CLOCK = 0;
-const EVENTTYPE_FD_READ = 1;
-const EVENTRWFLAGS_HANGUP = 1;
-
-function pollHangup(kind: Resource["kind"], type: number, state: Readiness): boolean {
-  return state.hangup && (kind !== "socket" || type === EVENTTYPE_FD_READ);
-}
 
 export class WasiExit extends ExecutionUnwind {
   constructor(public code: number) {
@@ -177,174 +131,19 @@ export class WasiExit extends ExecutionUnwind {
   }
 }
 
-export interface WasiOptions {
-  /** Logical process PID reported in advisory lock queries (F_GETLK). Defaults to 1. */
-  pid?: number;
-  args: readonly string[];
-  env: Record<string, string>;
-  fs: FileSystem;
-  /** Optional explicit 32-char lowercase hex machine-id(5) override for virtual `/etc/machine-id`. */
-  machineId?: string;
-  /** Explicit guest adapter namespaces; unknown imports fail before instantiation. */
-  namespaces?: WebAssembly.Imports;
-  /** Reserved socket number used by a guest adapter, not an ordinary descriptor. */
-  hostCallFd?: number;
-  /** Preopened directories: guest name -> absolute path in `fs`. */
-  preopens: Record<string, string>;
-  /** Child descriptor targets reserved before preopens are placed. */
-  reservedFds?: readonly number[];
-  /** Optional blocking stdin for subprocess pipes; absent means EOF. */
-  stdin?(cap: number): Uint8Array | number;
-  /** Bound endpoints replace the default terminal descriptions (for example child pipes). */
-  stdio?: Partial<Record<0 | 1 | 2, Stream | null>>;
-  stdout(data: Uint8Array): void;
-  stderr(data: Uint8Array): void;
-  /** Host diagnostics may follow live stderr independently of a terminal destination callback. */
-  diagnostic?(data: Uint8Array): void;
-  /** Blocks the calling thread for `ms` milliseconds when no shared notification exists. */
-  sleep(ms: number): void;
-  /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
-  checkActive?(): void;
-  /** Wake word; without interruptPending, a nonzero value is ready. Poll never consumes it. */
-  interrupt?: ControlCells;
-  /** Nonconsuming readiness when interrupt is advisory (for example handled process signals). */
-  interruptPending?(): boolean;
-  /** Shared readiness wait. Preserve expected, observed before the readiness scan, to avoid
-   * losing a publication. Embedders may check process liveness before and after this wait. */
-  wait?(word: ControlCells, expected: number, milliseconds: number): void;
-  trace?: (line: string) => void;
-}
-
-// The host's own clock and RNG, taken before anything runs: the browser engine (engine-host.js)
-// replaces globalThis.performance and crypto with the runtime's polyfills, which call back into
-// bun.wasm, which calls clock_time_get / random_get here.
-const encoder = new TextEncoder();
-const perfNow = performance.now.bind(performance);
-const timeOrigin = performance.timeOrigin;
-const getRandomValues = crypto.getRandomValues.bind(crypto);
-
-/** How a path call treats a final symlink. "strict" never follows it (unlink, rename, rmdir:
- * `link/` there is ENOTDIR); "nofollow" follows only when a trailing slash demands a directory,
- * as Linux lookups with the follow flag clear do; "follow" always follows. */
-type FinalLookup = "strict" | "nofollow" | "follow";
-function followsFinal(final: FinalLookup, path: string): boolean {
-  return final === "follow" || (final === "nofollow" && path.endsWith("/"));
-}
-/** The lookup a Preview1 lookupflags word asks for. */
-function lookupFlags(flags: number): FinalLookup {
-  return flags & 1 ? "follow" : "nofollow";
-}
-
-function guestPathname(bytes: Uint8Array, ptr: number, len: number): string {
-  const path = decodePathBytes(bytes.subarray(ptr, ptr + len));
-  if (path.includes("\0")) throw new FilesystemError(EINVAL);
-  return path;
-}
-
-/** `runtime_fs.path_probe` kinds: 1 a regular file, 2 a directory. */
-const PROBE_KINDS: readonly (ProbeKind | undefined)[] = [undefined, "file", "directory"];
-
-function probePathEnds(input: Uint8Array): number[] | undefined {
-  if (input[input.length - 1] !== 0) return undefined;
-  const ends: number[] = [];
-  for (let at = 0; at < input.length; at++) {
-    if (input[at] !== 0) continue;
-    if (ends.length === PROBE_PATH_LIMIT) return undefined;
-    ends.push(at);
-  }
-  return ends.at(-1) === input.length - 1 ? ends : undefined;
-}
-
-/** Frame the list before copying guest memory. Recheck framing in each private snapshot. */
-function probePathnames(input: Uint8Array): string[] | undefined {
-  const ends = probePathEnds(input);
-  if (!ends) return undefined;
-  const paths: string[] = [];
-  let start = 0;
-  for (const end of ends) {
-    const frame = snapshotPathBytes(input.subarray(start, end + 1));
-    if (frame[frame.length - 1] !== 0) return undefined;
-    const path = decodePathBytes(frame.subarray(0, frame.length - 1));
-    if (path.includes("\0")) return undefined;
-    paths.push(path);
-    start = end + 1;
-  }
-  return paths;
-}
-
-function nowNs(clock: SupportedClock): bigint {
-  if (clock === CLOCK_REALTIME) {
-    const ms = timeOrigin + perfNow();
-    return BigInt(Math.floor(ms)) * 1_000_000n + BigInt(Math.round((ms % 1) * 1e6));
-  }
-  return BigInt(Math.round(perfNow() * 1e6));
-}
-
-function resolveRequestedTime(
-  value: bigint,
-  flags: number,
-  setMask: number,
-  nowMask: number,
-  now: FileTime,
-): FileTime | null {
-  if (flags & setMask) return BigInt.asUintN(64, value);
-  if (flags & nowMask) return now;
-  return null;
-}
-
-/** WASI fst_flags: ATIM 1, ATIM_NOW 2, MTIM 4, MTIM_NOW 8. A time and its NOW flag together are
- * EINVAL, as in wasmtime. Null leaves that time alone; an i64 argument carries an unsigned time. */
-function requestedTimes(
-  atim: bigint,
-  mtim: bigint,
-  flags: number,
-): readonly [FileTime | null, FileTime | null] | number {
-  if (flags & ~15 || (flags & 3) === 3 || (flags & 12) === 12) return EINVAL;
-  const now = flags & 10 ? fileTimeNow() : 0n;
-  return [
-    resolveRequestedTime(atim, flags, 1, 2, now),
-    resolveRequestedTime(mtim, flags, 4, 8, now),
-  ];
-}
-
-function pollMemoryError(
-  byteLength: number,
-  input: number,
-  output: number,
-  count: number,
-  events: number,
-): number {
-  if (count === 0 || count * 48 > byteLength - input) return EINVAL;
-  if (output + count * 32 > byteLength || events + 4 > byteLength) return EFAULT;
-  return SUCCESS;
-}
-
 export class Wasi {
-  private memory!: MemoryViews;
   /**
    * Host-ABI calls the guest makes through `sock_send` on HOST_CALL_FD (net/trampoline.ts,
    * installHostSlotsViaImport): `(slot, [a, b, c, d]) -> result`.
    */
   hostCall: ((slot: number, args: number[]) => number) | null = null;
   readonly descriptors = new DescriptorTable();
-  private watches?: GuestWatchTable;
-  private posixLockedHandles?: Set<FileHandle>;
+  private readonly state: WasiState;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
   private args: Uint8Array[];
   private env: Uint8Array[];
-  /** Whether the guest's `/` is the filesystem root, so path lookups follow Linux in that
-   * namespace: absolute link targets restart at `/` and `..` climbs to it. Other layouts keep
-   * each lookup beneath its directory. Taken from the descriptor layout at guest entry, after a
-   * host has installed its bindings, and fixed from then on. */
-  private rootedSnapshot?: boolean;
-  /** The handle a `/` preopen spelled exactly `/` opened: the filesystem root, known for free. */
-  private literalRoot?: number;
-  private readonly explicitMachineId?: string;
-  private machineId(): string | undefined {
-    return this.explicitMachineId ?? this.opts.fs.machineId;
-  }
   private virtualMachineIdStat(): FileStat {
     return {
       kind: "file",
@@ -356,46 +155,6 @@ export class Wasi {
       ctime: 0n,
       mode: 0o444,
     };
-  }
-  private resolveVirtualMachineId(
-    entry: Descriptor,
-    path: string,
-    follow: boolean,
-  ): "machine-id" | number | undefined {
-    if (this.machineId() === undefined) return undefined;
-    const alias = resolveDescriptorPath(
-      this.descriptors,
-      this.opts.fs,
-      entry,
-      path,
-      follow ? "follow" : "nofollow",
-      this.rooted,
-      true,
-    );
-    if (typeof alias === "number") return alias;
-    if (alias !== undefined && "virtualFile" in alias) return alias.virtualFile;
-    return undefined;
-  }
-  private relativeVirtualMachineId(handle: FileHandle): string {
-    const rootHandle = this.opts.fs.preopen("/");
-    if (
-      handle === rootHandle ||
-      this.opts.fs.stat(handle).ino === this.opts.fs.stat(rootHandle).ino
-    )
-      return "etc/machine-id";
-    return "machine-id";
-  }
-  private get rooted(): boolean {
-    return (this.rootedSnapshot ??= this.rootNamespace());
-  }
-  private rootNamespace(): boolean {
-    const root = this.descriptors.rootPreopen();
-    if (root?.resource.kind !== "directory") return false;
-    const handle = root.resource.handle;
-    if (handle === this.literalRoot) return true;
-    // Any other spelling may pass through links, so compare what it actually opened.
-    const fs = this.opts.fs;
-    return fs.stat(handle).ino === fs.stat(fs.preopen("/")).ino;
   }
 
   private readStdin(iovecs: readonly Uint8Array[]): number {
@@ -426,7 +185,8 @@ export class Wasi {
   }
 
   constructor(private opts: WasiOptions) {
-    if (opts.machineId !== undefined) this.explicitMachineId = validateMachineId(opts.machineId);
+    const explicitMachineId =
+      opts.machineId !== undefined ? validateMachineId(opts.machineId) : undefined;
     const preopens = Object.entries(opts.preopens);
     for (const [name] of preopens) {
       if (name.includes("\0") || !isCanonicalPath(name)) throw new FilesystemError(EINVAL);
@@ -461,6 +221,12 @@ export class Wasi {
         RIGHTS_TTY,
       );
     }
+    this.state = {
+      opts,
+      descriptors: this.descriptors,
+      memory: undefined!,
+      explicitMachineId,
+    };
     // Preopens are contiguous from fd 3 in the absence of bindings, and fill only the
     // lowest gaps that incoming child targets do not reserve. This keeps libc discovery
     // bounded by the occupied prefix rather than by a sparse high descriptor.
@@ -472,51 +238,14 @@ export class Wasi {
       }
       if (fd > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
       const handle = opts.fs.preopen(path);
-      if (name === "/" && path === "/") this.literalRoot = handle;
+      if (name === "/" && path === "/") this.state.literalRoot = handle;
       const rights = RIGHTS_ALL | RIGHTS_SET_MODE;
       this.openFileAt(fd, { kind: "directory", handle }, rights, rights, name);
       fd++;
     }
     if (opts.fs.locks) {
-      this.descriptors.setOnClose((closed) => this.releasePosixHandle(closed.resource));
+      this.descriptors.setOnClose((closed) => releasePosixHandle(this.state, closed.resource));
     }
-  }
-
-  private openDevice(
-    fdflags: number,
-    base: bigint,
-    inheriting: bigint,
-    oflags: number,
-    out: number,
-  ): number {
-    if ((out >>> 0) + 4 > this.bytes().length) return EFAULT;
-    if (oflags & O_DIRECTORY) return ENOTDIR;
-    if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-    if (oflags & ~15) return EINVAL;
-    return this.writeResult(
-      this.descriptors.open(createNullDevice(fdflags), base, inheriting),
-      out >>> 0,
-    );
-  }
-
-  private openVirtualMachineId(
-    fdflags: number,
-    base: bigint,
-    inheriting: bigint,
-    oflags: number,
-    out: number,
-  ): number {
-    if ((out >>> 0) + 4 > this.bytes().length) return EFAULT;
-    if (oflags & O_DIRECTORY) return ENOTDIR;
-    if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-    if (oflags & ~15) return EINVAL;
-    if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES;
-    const id = this.machineId();
-    if (id === undefined) return ENOENT;
-    return this.writeResult(
-      this.descriptors.open(createMachineIdFile(id, fdflags), base, inheriting),
-      out >>> 0,
-    );
   }
 
   private openFileAt(
@@ -539,9 +268,10 @@ export class Wasi {
 
   /** Release all POSIX process-scoped byte-range locks held by this guest. */
   releasePosixLocks(): void {
-    if (!this.posixLockedHandles || this.posixLockedHandles.size === 0) return;
-    const handles = Array.from(this.posixLockedHandles);
-    this.posixLockedHandles.clear();
+    const locked = this.state.posixLockedHandles;
+    if (!locked || locked.size === 0) return;
+    const handles = Array.from(locked);
+    locked.clear();
     const pid = this.opts.pid ?? 1;
     for (let i = 0; i < handles.length; i++) {
       this.opts.fs.locks?.releasePosix(handles[i]!, pid);
@@ -551,46 +281,17 @@ export class Wasi {
   /** Suppress per-descriptor POSIX lock release during thread-member teardown. */
   suppressPosixClose(): void {
     this.descriptors.setOnClose(undefined);
-    this.posixLockedHandles?.clear();
+    this.state.posixLockedHandles?.clear();
   }
 
   /** runtime_proc uses positive errno and checks output memory before changing the inode. */
   fdReopen(fd: number, oflags: number, fdflags: number, base: bigint, out: number): number {
     try {
-      return this.reopen(fd >>> 0, oflags, fdflags, base, 0n, out);
+      return reopenFd(this.state, fd >>> 0, oflags, fdflags, base, 0n, out);
     } catch (error) {
       if (error instanceof FilesystemError) return error.errno;
       throw error;
     }
-  }
-
-  private reopen(
-    source: number,
-    oflags: number,
-    fdflags: number,
-    base: bigint,
-    inheriting: bigint,
-    out: number,
-    intersectCapabilities = false,
-  ): number {
-    if ((out >>> 0) + 4 > this.bytes().length) return 21;
-    const result = reopenDescriptor(
-      this.descriptors,
-      this.opts.fs,
-      source,
-      oflags,
-      fdflags,
-      base,
-      inheriting,
-      intersectCapabilities,
-    );
-    return this.writeResult(result, out >>> 0);
-  }
-
-  private writeResult(result: number, out: number): number {
-    if (result < 0) return -result;
-    this.view().setUint32(out, result, true);
-    return SUCCESS;
   }
 
   /** Runs `_start`; returns the exit code. */
@@ -607,9 +308,9 @@ export class Wasi {
     if (typeof start !== "function") throw new TypeError("guest has no _start entry point");
     if (this.boundMemory && this.boundMemory !== memory)
       throw new TypeError("cannot replace bound WASI memory");
-    this.memory = memoryViews(memory);
+    this.state.memory = memoryViews(memory);
     // The final startup layout: exec has installed its bindings and closed unlisted preopens.
-    this.rootedSnapshot = this.rootNamespace();
+    this.state.rootedSnapshot = wasiRootNamespace(this.state);
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.();
     try {
@@ -627,8 +328,8 @@ export class Wasi {
     if (this.boundMemory && this.boundMemory !== memory)
       throw new TypeError("cannot replace bound WASI memory");
     this.boundMemory = memory;
-    this.memory = memoryViews(memory);
-    this.rootedSnapshot ??= this.rootNamespace();
+    this.state.memory = memoryViews(memory);
+    this.state.rootedSnapshot ??= wasiRootNamespace(this.state);
   }
 
   /** Preview1 `fd_write` over the bound memory, for a host program that owns no instance. */
@@ -647,11 +348,12 @@ export class Wasi {
     },
   ): WebAssembly.Imports {
     const impl: Record<string, (...args: never[]) => number | void> = this.functions();
+    const state = this.state;
     const filesystem: Record<string, (...args: never[]) => number> = {
-      path_open_cooperative: this.pathOpenCooperative.bind(this),
-      fd_reopen_alias: this.reopenAlias.bind(this),
-      path_permissions_get: this.pathPermissions.bind(this),
-      path_filestat_set_mode: this.pathSetMode.bind(this),
+      path_open_cooperative: pathOpenCooperative.bind(null, state),
+      fd_reopen_alias: reopenAlias.bind(null, state),
+      path_permissions_get: pathPermissions.bind(null, state),
+      path_filestat_set_mode: pathSetMode.bind(null, state),
       fd_filestat_set_mode: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_MODE,
         (resource, mode: number) => {
@@ -659,15 +361,15 @@ export class Wasi {
           return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
         },
       ),
-      path_realpath: this.pathRealpath.bind(this),
-      path_probe: this.pathProbe.bind(this),
-      watch_open: this.watchOpen.bind(this),
-      watch_ready: () => (this.watches?.ready() ? 1 : 0),
-      watch_read: this.watchRead.bind(this),
-      watch_next: this.watchNext.bind(this),
-      watch_close: (id: number) => this.watches?.close(id >>> 0) ?? EBADF,
-      fd_flock: this.fdFlock.bind(this),
-      fd_lock: this.fdLock.bind(this),
+      path_realpath: pathRealpath.bind(null, state),
+      path_probe: pathProbe.bind(null, state),
+      watch_open: watchOpen.bind(null, state),
+      watch_ready: () => (state.watches?.ready() ? 1 : 0),
+      watch_read: watchRead.bind(null, state),
+      watch_next: watchNext.bind(null, state),
+      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
+      fd_flock: fdFlock.bind(null, state),
+      fd_lock: fdLock.bind(null, state),
     };
     const resolveSuppliedNamespace = (moduleName: string) => {
       if (
@@ -737,30 +439,22 @@ export class Wasi {
   }
 
   private view(): DataView {
-    return this.memory.view();
+    return this.state.memory.view();
   }
 
   private bytes(): Uint8Array {
-    return this.memory.bytes();
-  }
-
-  private readPathname(ptr: number, len: number): string {
-    ptr >>>= 0;
-    len >>>= 0;
-    const bytes = this.bytes();
-    if (ptr > bytes.length || len > bytes.length - ptr) throw new FilesystemError(EFAULT);
-    return guestPathname(bytes, ptr, len);
+    return this.state.memory.bytes();
   }
 
   private iovecs(ptr: number, count: number): Uint8Array[] {
     const view = this.view();
     if (count === 1)
-      return [this.memory.range(view.getUint32(ptr, true), view.getUint32(ptr + 4, true))];
+      return [this.state.memory.range(view.getUint32(ptr, true), view.getUint32(ptr + 4, true))];
     const out: Uint8Array[] = [];
     for (let i = 0; i < count; i++) {
       const buf = view.getUint32(ptr + i * 8, true);
       const len = view.getUint32(ptr + i * 8 + 4, true);
-      out.push(this.memory.range(buf, len));
+      out.push(this.state.memory.range(buf, len));
     }
     return out;
   }
@@ -829,539 +523,28 @@ export class Wasi {
     if (!dir) return EBADF;
     if (dir.resource.kind !== "directory") return ENOTDIR;
     if ((dir.rightsBase & right) !== right) return ENOTCAPABLE;
-    const path = this.readPathname(ptr, len);
-    return this.opts.fs.resolve(dir.resource.handle, path, followsFinal(final, path), this.rooted);
+    const path = wasiReadPathname(this.state, ptr, len);
+    return this.opts.fs.resolve(
+      dir.resource.handle,
+      path,
+      followsFinal(final, path),
+      wasiRooted(this.state),
+    );
   }
 
   /** Readiness of this process's guest watches, when its filesystem can watch. */
   get filesystemWatches(): GuestWatchReadiness | undefined {
-    return this.watchTable();
+    return watchTable(this.state);
   }
 
   /** Forget guest watch ids at exit. The filesystem session's close releases subscriptions. */
   dropWatches(): void {
-    this.watches?.drop();
-  }
-
-  private watchTable(): GuestWatchTable | undefined {
-    const source = this.opts.fs.watches;
-    if (!source) return;
-    return (this.watches ??= new GuestWatchTable(source));
-  }
-
-  private watchOpen(fd: number, flags: number, out: number): number {
-    out >>>= 0;
-    if (out + 4 > this.bytes().length) return EFAULT;
-    if ((flags >>> 0) & ~1) return EINVAL;
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    const resource = entry.resource;
-    if (resource.kind !== "file" && resource.kind !== "directory") return EINVAL;
-    const table = this.watchTable();
-    if (!table) return ENOTSUP;
-    const id = table.open(resource.handle, (flags & 1) !== 0);
-    // Reacquire after the service round trip; another thread may have grown shared memory.
-    this.view().setUint32(out, id, true);
-    return SUCCESS;
-  }
-
-  private watchRead(id: number, buf: number, len: number, out: number): number {
-    return this.writeWatch(id >>> 0, buf, len, out, -1);
-  }
-
-  private watchNext(outId: number, buf: number, len: number, out: number): number {
-    return this.writeWatch(-1, buf, len, out, outId >>> 0);
-  }
-
-  private writeWatch(id: number, buf: number, len: number, out: number, outId: number): number {
-    buf >>>= 0;
-    len >>>= 0;
-    out >>>= 0;
-    const size = this.bytes().length;
-    if ((outId >= 0 && outId + 4 > size) || buf + len > size || out + 4 > size) return EFAULT;
-    if (
-      (len > 0 && buf < out + 4 && out < buf + len) ||
-      (outId >= 0 &&
-        ((outId < out + 4 && out < outId + 4) || (len > 0 && buf < outId + 4 && outId < buf + len)))
-    )
-      return EINVAL;
-    if (outId >= 0) this.view().setUint32(outId, 0, true);
-    const result = id >= 0 ? this.watches?.read(id, len) : this.watches?.readNext(len);
-    if (!result) return id >= 0 ? EBADF : 6;
-    if (result.kind === "error") return result.errno;
-    const view = this.view();
-    if (outId >= 0) view.setUint32(outId, "id" in result ? result.id : 0, true);
-    if (result.kind === "watch_error") {
-      view.setUint32(out, 0, true);
-      return result.errno;
-    }
-    if (result.kind === "short") {
-      view.setUint32(out, result.needed, true);
-      return ENOBUFS;
-    }
-    // Reacquire after the service round trip; another thread may have grown shared memory.
-    const bytes = this.bytes();
-    let at = buf;
-    for (let index = 0; index < result.records.length; index++) {
-      const record = result.records[index]!;
-      bytes.set(record, at);
-      at += record.length;
-    }
-    this.view().setUint32(out, result.length, true);
-    return SUCCESS;
-  }
-
-  private lockWaitControl(): LockWaitControl | undefined {
-    if (
-      !this.opts.checkActive &&
-      !this.opts.interruptPending &&
-      !this.opts.interrupt &&
-      !this.opts.wait
-    )
-      return undefined;
-    return {
-      checkActive: this.opts.checkActive,
-      interruptPending: () =>
-        this.opts.interruptPending?.() ??
-        (this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0),
-      wait: this.opts.wait
-        ? (word, expected, ms) => this.opts.wait!(word, expected, ms)
-        : undefined,
-    };
-  }
-
-  private resolveRangeBase(
-    resource: Extract<Resource, { kind: "file" | "directory" }>,
-    whence: number,
-  ): bigint | null {
-    switch (whence) {
-      case 0:
-        return 0n;
-      case 1:
-        return BigInt(resource.kind === "file" ? resource.offset : 0);
-      case 2:
-        return BigInt(this.opts.fs.stat(resource.handle).size);
-      default:
-        return null;
-    }
-  }
-
-  private resolveRange(
-    resource: Extract<Resource, { kind: "file" | "directory" }>,
-    whence: number,
-    start: bigint,
-    len: bigint,
-  ): { readonly start: number; readonly len: number } | number {
-    const base = this.resolveRangeBase(resource, whence);
-    if (base === null) return EINVAL;
-    const pos = base + start;
-    if (len === 0n) {
-      if (pos < 0n) return EINVAL;
-      if (pos > MAX_FILE_SIZE) return EOVERFLOW;
-      return { start: Number(pos), len: 0 };
-    }
-    const rangeStart = len > 0n ? pos : pos + len;
-    const rangeEnd = len > 0n ? pos + len : pos;
-    if (rangeStart < 0n || rangeEnd < 0n) return EINVAL;
-    if (rangeStart > MAX_FILE_SIZE || rangeEnd > MAX_FILE_SIZE) return EOVERFLOW;
-    return { start: Number(rangeStart), len: Number(rangeEnd - rangeStart) };
-  }
-
-  private releasePosixHandle(resource: Resource): void {
-    if (resource.kind !== "file" && resource.kind !== "directory") return;
-    const tracked = this.posixLockedHandles?.delete(resource.handle) === true;
-    const locks = this.opts.fs.locks;
-    if (!locks) return;
-    if (!tracked && !locks.hasActivePosixLocks?.()) return;
-    locks.releasePosix(resource.handle, this.opts.pid ?? 1);
+    this.state.watches?.drop();
   }
 
   /** Release POSIX locks only for descriptors not inherited across a successful execve. */
   releaseUninheritedPosixLocks(keptFds: ReadonlySet<number>): void {
-    this.descriptors.setOnClose(undefined);
-    const closedResources: Resource[] = [];
-    this.descriptors.forEach((entry, fd) => {
-      if (!keptFds.has(fd)) closedResources.push(entry.resource);
-    });
-    for (let i = 0; i < closedResources.length; i++) {
-      this.releasePosixHandle(closedResources[i]!);
-    }
-    this.posixLockedHandles?.clear();
-  }
-
-  /** runtime_fs.fd_flock: advisory whole-file lock (flock(2)), OFD-scoped. */
-  private fdFlock(fd: number, operation: number): number {
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
-    if ((operation & ~(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) !== 0) return EINVAL;
-    const base = operation & ~LOCK_NB;
-    if (base !== LOCK_SH && base !== LOCK_EX && base !== LOCK_UN) return EINVAL;
-    const locks = this.opts.fs.locks;
-    if (!locks) return ENOTSUP;
-    const owner = locks.owner ?? 0;
-    const ofdId = resourceOfdId(entry.resource, owner);
-    const blocking = (operation & LOCK_NB) === 0 && base !== LOCK_UN;
-    const err = locks.flock(
-      entry.resource.handle,
-      ofdId,
-      operation,
-      blocking ? this.lockWaitControl() : undefined,
-    );
-    if (err === SUCCESS && base !== LOCK_UN) markResourceOfdLocked(entry.resource, owner);
-    return err;
-  }
-
-  private writeLockConflict(
-    out: number,
-    conflict: {
-      readonly type: number;
-      readonly pid: number;
-      readonly start: number;
-      readonly len: number;
-    },
-  ): number {
-    const view = this.view();
-    if (out + 24 > view.byteLength) return EFAULT;
-    view.setUint32(out, conflict.type, true);
-    view.setInt32(out + 4, conflict.pid, true);
-    view.setBigInt64(out + 8, BigInt(conflict.start), true);
-    view.setBigInt64(out + 16, BigInt(conflict.len), true);
-    return SUCCESS;
-  }
-
-  private validateLockDescriptor(
-    fd: number,
-    isGet: boolean,
-    type: number,
-  ): Extract<Resource, { kind: "file" | "directory" }> | number {
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
-    if (!isGet && type === F_RDLCK && !(entry.rightsBase & RIGHT_FD_READ)) return EBADF;
-    if (!isGet && type === F_WRLCK && !(entry.rightsBase & RIGHT_FD_WRITE)) return EBADF;
-    return entry.resource;
-  }
-
-  /** runtime_fs.fd_lock: POSIX (F_GETLK/F_SETLK/F_SETLKW) and OFD byte-range advisory locks. */
-  private fdLock(
-    fd: number,
-    cmd: number,
-    type: number,
-    whence: number,
-    start: bigint,
-    len: bigint,
-    outPtr: number,
-  ): number {
-    if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
-    if (type !== F_RDLCK && type !== F_WRLCK && type !== F_UNLCK) return EINVAL;
-    if (whence < 0 || whence > 2) return EINVAL;
-    const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
-    const out = outPtr >>> 0;
-    if (isGet && out + 24 > this.bytes().length) return EFAULT;
-    const resource = this.validateLockDescriptor(fd, isGet, type);
-    if (typeof resource === "number") return resource;
-    const locks = this.opts.fs.locks;
-    if (!locks) return ENOTSUP;
-    const resolved = this.resolveRange(resource, whence, start, len);
-    if (typeof resolved === "number") return resolved;
-    const owner = locks.owner ?? 0;
-    const isOfd = cmd === F_OFD_GETLK || cmd === F_OFD_SETLK || cmd === F_OFD_SETLKW;
-    const ofdId = isOfd ? resourceOfdId(resource, owner) : undefined;
-    const range = { type, start: resolved.start, len: resolved.len } as const;
-    const pid = this.opts.pid ?? 1;
-    if (isGet) {
-      const conflict = locks.getRangeLock(resource.handle, ofdId, range, pid);
-      return typeof conflict === "number" ? conflict : this.writeLockConflict(out, conflict);
-    }
-    const blocking = (cmd === F_SETLKW || cmd === F_OFD_SETLKW) && type !== F_UNLCK;
-    const err = locks.setRangeLock(
-      resource.handle,
-      ofdId,
-      pid,
-      range,
-      blocking,
-      blocking ? this.lockWaitControl() : undefined,
-    );
-    if (err !== SUCCESS || type === F_UNLCK) return err;
-    if (isOfd) {
-      markResourceOfdLocked(resource, owner);
-      return err;
-    }
-    (this.posixLockedHandles ??= new Set()).add(resource.handle);
-    return err;
-  }
-
-  private isInterruptPending(): boolean {
-    if (this.opts.interruptPending) return this.opts.interruptPending();
-    return this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0;
-  }
-
-  private pollFdEvent(sub: { userdata: bigint; type: number; fd: number }) {
-    const entry = this.descriptors.get(sub.fd);
-    if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
-    if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
-      return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 };
-    const resource = entry.resource;
-    const state =
-      resource.kind === "file" || resource.kind === "directory"
-        ? {
-            readable: true,
-            writable: true,
-            hangup: false,
-            nbytes:
-              resource.kind === "file"
-                ? Math.max(0, this.opts.fs.stat(resource.handle).size - resource.offset)
-                : 0,
-          }
-        : resource.readiness();
-    const hangup = pollHangup(resource.kind, sub.type, state);
-    if (!(sub.type === EVENTTYPE_FD_READ ? state.readable : state.writable) && !hangup) return;
-    return {
-      ...sub,
-      error: state.error ?? SUCCESS,
-      nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (state.nbytes ?? 0) : 0),
-      flags: hangup ? EVENTRWFLAGS_HANGUP : 0,
-    };
-  }
-
-  private observePollNotifications(
-    subscriptions: readonly { userdata: bigint; type: number; fd: number }[],
-  ): { notification?: ControlCells; observed: number; mixedSources: boolean } {
-    let notification: ControlCells | undefined;
-    let observed = 0;
-    let mixedSources = false;
-    const observe = (word?: ControlCells) => {
-      if (
-        !word ||
-        typeof SharedArrayBuffer === "undefined" ||
-        !(word.buffer instanceof SharedArrayBuffer) ||
-        word.length !== 1
-      ) {
-        mixedSources = true;
-        return;
-      }
-      if (!notification) {
-        notification = word;
-        observed = controlLoad(word, 0);
-        return;
-      }
-      if (notification.buffer !== word.buffer || notification.byteOffset !== word.byteOffset)
-        mixedSources = true;
-    };
-    for (const sub of subscriptions) {
-      const resource = this.descriptors.get(sub.fd)?.resource;
-      observe(
-        resource && resource.kind !== "file" && resource.kind !== "directory"
-          ? resource.notification
-          : undefined,
-      );
-    }
-    if (this.opts.interrupt) observe(this.opts.interrupt);
-    return { notification, observed, mixedSources };
-  }
-
-  private pollOneoff(inPtr: number, outPtr: number, nsubs: number, neventsPtr: number): number {
-    const view = this.view();
-    const memoryError = pollMemoryError(view.byteLength, inPtr, outPtr, nsubs, neventsPtr);
-    if (memoryError) return memoryError;
-    type Event = { userdata: bigint; type: number; error: number; nbytes: bigint; flags: number };
-    const ready: Event[] = [];
-    const clocks: { userdata: bigint; deadline: bigint; clock: SupportedClock }[] = [];
-    const subscriptions: { userdata: bigint; type: number; fd: number }[] = [];
-    for (let i = 0; i < nsubs; i++) {
-      const sub = inPtr + i * 48;
-      const userdata = view.getBigUint64(sub, true);
-      const type = view.getUint8(sub + 8);
-      if (type === EVENTTYPE_CLOCK) {
-        const clock = view.getUint32(sub + 16, true);
-        if (!isSupportedClock(clock)) {
-          ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
-          continue;
-        }
-        const timeout = view.getBigUint64(sub + 24, true);
-        const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0;
-        clocks.push({ userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout });
-      } else if (type === EVENTTYPE_FD_READ || type === 2) {
-        subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
-      } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
-    }
-    for (;;) {
-      // Snapshot before checking readiness. A publisher racing the scan makes wait return
-      // not-equal instead of sleeping after its only notification has already happened.
-      const { notification, observed, mixedSources } = this.observePollNotifications(subscriptions);
-      if (this.isInterruptPending()) return EINTR;
-      let waitMs = Infinity;
-      for (const c of clocks) {
-        const remaining = c.deadline - nowNs(c.clock);
-        if (remaining <= 0n)
-          ready.push({
-            userdata: c.userdata,
-            type: EVENTTYPE_CLOCK,
-            error: SUCCESS,
-            nbytes: 0n,
-            flags: 0,
-          });
-        else waitMs = Math.min(waitMs, Number(remaining) / 1e6);
-      }
-      for (const sub of subscriptions) {
-        const event = this.pollFdEvent(sub);
-        if (event) ready.push(event);
-      }
-      if (ready.length > 0) break;
-      if (this.isInterruptPending()) return EINTR;
-      // Advisory signal hints can repeat the same value after the readiness scan, losing
-      // a notify before wait. Bound rescans for those as well as independent sources.
-      if (mixedSources || this.opts.interruptPending) waitMs = Math.min(waitMs, 10);
-      if (notification) {
-        if (this.opts.wait) this.opts.wait(notification, observed, waitMs);
-        else controlWait(notification, 0, observed, waitMs);
-      } else this.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
-    }
-    // A service may have reentered or grown memory while waiting.
-    const output = this.view();
-    ready.forEach((ev, i) => {
-      const at = outPtr + i * 32;
-      output.setBigUint64(at, ev.userdata, true);
-      output.setUint16(at + 8, ev.error, true);
-      output.setUint8(at + 10, ev.type);
-      output.setBigUint64(at + 16, ev.nbytes, true);
-      output.setUint16(at + 24, ev.flags, true);
-    });
-    output.setUint32(neventsPtr, ready.length, true);
-    return SUCCESS;
-  }
-
-  /** runtime_fs.path_realpath: realpath(3) of `path` from `fd` in one filesystem request. Writes
-   * the result's byte length to `used`; a result longer than `capacity` is ENOBUFS, with
-   * nothing written to `buf`. See docs/host-abi.md. */
-  private pathRealpath(
-    fd: number,
-    ptr: number,
-    len: number,
-    buf: number,
-    capacity: number,
-    used: number,
-  ): number {
-    ptr >>>= 0;
-    len >>>= 0;
-    buf >>>= 0;
-    capacity >>>= 0;
-    used >>>= 0;
-    const bytes = this.bytes();
-    if (ptr + len > bytes.length || buf + capacity > bytes.length || used + 4 > bytes.length)
-      return EFAULT;
-    // Either result would clobber the other.
-    if (capacity > 0 && buf < used + 4 && used < buf + capacity) return EINVAL;
-    const path = guestPathname(bytes, ptr, len);
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "directory") return ENOTDIR;
-    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-    let real = this.opts.fs.realpath(entry.resource.handle, path, this.rooted);
-    if (real === ENOENT) {
-      const virtual = this.resolveVirtualMachineId(entry, path, true);
-      if (typeof virtual === "number") return virtual;
-      if (virtual === "machine-id")
-        real = this.rooted
-          ? "/etc/machine-id"
-          : this.relativeVirtualMachineId(entry.resource.handle);
-    }
-    if (typeof real === "number") return real;
-    const length = pathByteLength(real);
-    // Reacquire after the service round trip; another thread may have grown shared memory.
-    this.view().setUint32(used, length, true);
-    if (length > capacity) return ENOBUFS;
-    writePathBytes(real, this.memory.range(buf, length));
-    return SUCCESS;
-  }
-
-  /** runtime_fs.path_probe: the index of the first NUL-terminated pathname in `ptr..ptr+len`
-   * that names a regular file (`kind` 1) or a directory (`kind` 2), each looked up from `fd` as
-   * path_filestat_get with the follow flag does, in one filesystem request. Writes the index, or
-   * 0xffffffff when none matches, to the u32 at `found`. See docs/host-abi.md. */
-  private pathProbe(fd: number, ptr: number, len: number, kind: number, found: number): number {
-    ptr >>>= 0;
-    len >>>= 0;
-    found >>>= 0;
-    const bytes = this.bytes();
-    if (ptr + len > bytes.length || found + 4 > bytes.length) return EFAULT;
-    const wanted = PROBE_KINDS[kind >>> 0];
-    if (wanted === undefined) return EINVAL;
-    const paths = probePathnames(bytes.subarray(ptr, ptr + len));
-    if (paths === undefined) return EINVAL;
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "directory") return ENOTDIR;
-    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-    const index = this.opts.fs.probe(entry.resource.handle, paths, wanted, this.rooted);
-    // Reacquire after the service round trip; another thread may have grown shared memory.
-    this.view().setUint32(found, index < 0 ? 0xffffffff : index, true);
-    return SUCCESS;
-  }
-
-  private pathPermissions(
-    fd: number,
-    ptr: number,
-    len: number,
-    flags: number,
-    out: number,
-  ): number {
-    if (flags & ~1) return ENOTSUP;
-    const bytes = this.bytes();
-    ptr >>>= 0;
-    len >>>= 0;
-    out >>>= 0;
-    if (ptr + len > bytes.length || out + 16 > bytes.length) return 21;
-    const path = guestPathname(bytes, ptr, len);
-    if (!path) return EINVAL;
-    const entry = this.descriptors.get(fd);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "directory") return ENOTDIR;
-    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-    const follow = followsFinal(lookupFlags(flags), path);
-    const resolved = this.opts.fs.resolve(entry.resource.handle, path, follow, this.rooted);
-    let result =
-      typeof resolved !== "number" && resolved.node !== undefined
-        ? this.opts.fs.permissions?.(resolved.node)
-        : undefined;
-    if (typeof resolved === "number" || resolved.node === undefined) {
-      if (typeof resolved === "number" && resolved !== ENOENT) return resolved;
-      const virtual = this.resolveVirtualMachineId(entry, path, follow);
-      if (typeof virtual === "number") return virtual;
-      if (virtual !== "machine-id") return ENOENT;
-      result = permissionsFor("file", 0o444);
-    }
-    if (!result) return ENOTSUP;
-    const view = this.view();
-    view.setUint32(out, result.mode, true);
-    view.setUint32(out + 4, result.modeSupported, true);
-    view.setUint32(out + 8, result.access, true);
-    view.setUint32(out + 12, result.accessSupported, true);
-    return SUCCESS;
-  }
-
-  private pathSetMode(fd: number, ptr: number, len: number, flags: number, mode: number): number {
-    if (flags & ~1) return ENOTSUP;
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "directory") return ENOTDIR;
-    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_SET_MODE)) return ENOTCAPABLE;
-    const bytes = this.bytes();
-    ptr >>>= 0;
-    len >>>= 0;
-    if (ptr + len > bytes.length) return EFAULT;
-    const path = guestPathname(bytes, ptr, len);
-    if (!path) return EINVAL;
-    const follow = followsFinal(lookupFlags(flags), path);
-    const fs = this.opts.fs;
-    const resolved = fs.resolve(entry.resource.handle, path, follow, this.rooted);
-    if (typeof resolved === "number") return resolved;
-    const handle = resolved.node;
-    if (handle === undefined) return ENOENT;
-    const { kind } = fs.stat(handle);
-    if (kind !== "file" && kind !== "directory") return ENOTSUP;
-    return fs.setMode?.(handle, mode >>> 0) ?? ENOTSUP;
+    releaseUninheritedPosixLocks(this.state, keptFds);
   }
 
   private writeFilestat(ptr: number, node: FileStat | null, streamType = FT_CHAR): void {
@@ -1438,237 +621,6 @@ export class Wasi {
       if ((entry.rightsBase & right) !== right) return ENOTCAPABLE;
       return operation(entry.resource, ...args);
     };
-  }
-
-  private pathOpenCooperative(
-    fd: number,
-    dirflags: number,
-    ptr: number,
-    len: number,
-    oflags: number,
-    rightsBase: bigint,
-    rightsInheriting: bigint,
-    fdflags: number,
-    expected: bigint,
-    out: number,
-  ): number {
-    if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~15) return EINVAL;
-    if (expected !== -1n && oflags & (O_CREAT | O_EXCL)) return EINVAL;
-    return this.pathOpen(
-      fd >>> 0,
-      dirflags,
-      ptr,
-      len,
-      oflags,
-      rightsBase,
-      rightsInheriting,
-      fdflags,
-      out,
-      expected === -1n ? null : Number(expected),
-    );
-  }
-
-  private reopenAlias(
-    fd: number,
-    oflags: number,
-    fdflags: number,
-    base: bigint,
-    out: number,
-  ): number {
-    const root = this.descriptors.rootPreopen();
-    if (!root || !this.rootNamespace() || !(root.rightsBase & RIGHT_PATH_OPEN)) return ENOTCAPABLE;
-    if (oflags & (O_CREAT | O_EXCL)) return EINVAL;
-    base = BigInt.asUintN(64, base);
-    if ((base & root.rightsInheriting) !== base) return ENOTCAPABLE;
-    if (oflags & O_TRUNC && !(root.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
-    return this.reopen(fd >>> 0, oflags, fdflags, base, 0n, out, true);
-  }
-
-  private pathOpen(
-    fd: number,
-    dirflags: number,
-    ptr: number,
-    len: number,
-    oflags: number,
-    rightsBase: bigint,
-    rightsInheriting: bigint,
-    fdflags: number,
-    fdOut: number,
-    expectedAlias?: number | null,
-  ): number {
-    const dir = this.descriptors.get(fd);
-    if (!dir) return EBADF;
-    if (dir.resource.kind !== "directory") return ENOTDIR;
-    if (!(dir.rightsBase & RIGHT_PATH_OPEN)) return ENOTCAPABLE;
-    rightsBase = BigInt.asUintN(64, rightsBase);
-    rightsInheriting = BigInt.asUintN(64, rightsInheriting);
-    if (
-      (rightsBase & dir.rightsInheriting) !== rightsBase ||
-      (rightsInheriting & dir.rightsInheriting) !== rightsInheriting
-    )
-      return ENOTCAPABLE;
-    if (oflags & O_CREAT && !(dir.rightsBase & RIGHT_PATH_CREATE_FILE)) return ENOTCAPABLE;
-    if (oflags & O_TRUNC && !(dir.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
-    const invalidFlags = descriptorFlagError(fdflags);
-    if (invalidFlags) return invalidFlags;
-    fdOut >>>= 0;
-    if (expectedAlias !== undefined && fdOut + 8 > this.bytes().length) return EFAULT;
-    const name = this.readPathname(ptr, len);
-    const exclusive = (oflags & O_CREAT && oflags & O_EXCL) !== 0;
-    const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
-    const handle = dir.resource.handle;
-    if (expectedAlias !== undefined) {
-      if (dir !== this.descriptors.rootPreopen()) return ENOTCAPABLE;
-      return this.openCooperativePath(
-        handle,
-        name,
-        follow,
-        oflags,
-        rightsBase,
-        rightsInheriting,
-        fdflags,
-        fdOut,
-        expectedAlias,
-      );
-    }
-    let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow";
-    if (exclusive) finalLink = "exclusive-create";
-    else if (follow) finalLink = "follow";
-    const alias = resolveDescriptorPath(
-      this.descriptors,
-      this.opts.fs,
-      dir,
-      name,
-      finalLink,
-      this.rooted,
-      this.machineId() !== undefined,
-    );
-    return this.openResolvedPath(
-      handle,
-      name,
-      follow,
-      oflags,
-      rightsBase,
-      rightsInheriting,
-      fdflags,
-      fdOut,
-      alias,
-    );
-  }
-
-  private openCooperativePath(
-    handle: FileHandle,
-    name: string,
-    follow: boolean,
-    oflags: number,
-    rightsBase: bigint,
-    rightsInheriting: bigint,
-    fdflags: number,
-    out: number,
-    expectedAlias: number | null,
-  ): number {
-    const lease = this.opts.fs.resolveCooperative?.(handle, name, follow, {
-      expectedAlias,
-      machineId: this.machineId() !== undefined,
-    });
-    if (lease === undefined) return ENOTSUP;
-    if (typeof lease === "number") return lease;
-    try {
-      const result = lease.result;
-      if (!isCooperativePath(result)) return ENOTSUP;
-      if (expectedAlias !== null) {
-        if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE;
-        this.view().setUint32(out + 4, result.logical, true);
-        this.view().setUint32(out, 1, true);
-        return SUCCESS;
-      }
-      if (result.kind === "alias") return ENOTCAPABLE;
-      let resolved: DescriptorPath = { device: "null" };
-      if (result.kind === "inode") resolved = { resolved: result };
-      if (result.kind === "machine-id") resolved = { virtualFile: "machine-id" };
-      const error = this.openResolvedPath(
-        handle,
-        name,
-        follow,
-        oflags,
-        rightsBase,
-        rightsInheriting,
-        fdflags,
-        out + 4,
-        resolved,
-      );
-      if (error === SUCCESS) this.view().setUint32(out, 0, true);
-      return error;
-    } finally {
-      lease.release();
-    }
-  }
-
-  private openResolvedPath(
-    handle: FileHandle,
-    name: string,
-    follow: boolean,
-    oflags: number,
-    rightsBase: bigint,
-    rightsInheriting: bigint,
-    fdflags: number,
-    fdOut: number,
-    alias: DescriptorPath | number | undefined,
-  ): number {
-    if (typeof alias === "number") return alias;
-    if (alias !== undefined && !("resolved" in alias)) {
-      if ("virtualFile" in alias) {
-        if (fdOut + 4 > this.bytes().length) return EFAULT;
-        return this.openVirtualMachineId(fdflags, rightsBase, rightsInheriting, oflags, fdOut);
-      }
-      if ("device" in alias) {
-        if (fdOut + 4 > this.bytes().length) return EFAULT;
-        return this.openDevice(fdflags, rightsBase, rightsInheriting, oflags, fdOut);
-      }
-      if (!this.descriptors.get(alias.source)) return ENOENT;
-      if (fdOut + 4 > this.bytes().length) return EFAULT;
-      return this.reopen(alias.source, oflags, fdflags, rightsBase, rightsInheriting, fdOut, true);
-    }
-    const path = alias?.resolved ?? this.opts.fs.resolve(handle, name, follow, this.rooted);
-    if (typeof path === "number") return path;
-    let node = path.node;
-    let stat: FileStat | undefined;
-    if (node !== undefined) {
-      if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-      stat = this.opts.fs.stat(node);
-      if (stat.kind === "symlink") return ELOOP;
-      if (stat.kind === "socket") return 60;
-    } else {
-      if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
-      if (oflags & O_DIRECTORY) return EINVAL;
-    }
-    fdOut >>>= 0;
-    if (fdOut + 4 > this.bytes().length) return EFAULT;
-    if (node === undefined) {
-      // Create exclusively first: success proves this open made the file, and POSIX
-      // truncates only a file that already existed. On any failure (a competing creator
-      // won, or a service refused the probe), create as before, truncate included.
-      let result = this.opts.fs.create(path, "file", true);
-      if (typeof result === "number") oflags &= ~O_TRUNC;
-      else if (!(oflags & O_EXCL)) result = this.opts.fs.create(path, "file", false);
-      if (typeof result !== "number") return result.error;
-      node = result;
-      stat = this.opts.fs.stat(node);
-    }
-    return this.writeResult(
-      openInode(
-        this.descriptors,
-        this.opts.fs,
-        node,
-        stat!.kind === "directory" ? "directory" : "file",
-        oflags,
-        fdflags,
-        rightsBase,
-        rightsInheriting,
-        stat,
-      ),
-      fdOut,
-    );
   }
 
   private functions() {
@@ -1833,7 +785,8 @@ export class Wasi {
           if (resource.kind === "directory") return EISDIR;
           if (resource.kind === "device" && resource.virtualFile) {
             if (offset < 0n) return EINVAL;
-            return this.writeResult(
+            return wasiWriteResult(
+              this.state,
               readVirtualFileBytes(
                 resource.virtualFile.data,
                 this.iovecs(iovs, count),
@@ -1844,7 +797,8 @@ export class Wasi {
           }
           if (resource.kind !== "file") return ESPIPE;
           if (offset < 0n) return EINVAL;
-          return this.writeResult(
+          return wasiWriteResult(
+            this.state,
             this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
           );
@@ -1857,7 +811,8 @@ export class Wasi {
           if (resource.kind === "device" && resource.virtualFile) return EACCES;
           if (resource.kind !== "file") return ESPIPE;
           if (offset < 0n) return EINVAL;
-          return this.writeResult(
+          return wasiWriteResult(
+            this.state,
             this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,
           );
@@ -1881,7 +836,7 @@ export class Wasi {
         ptr >>>= 0;
         len = Math.min(len >>> 0, pathByteLength(entry.preopen));
         if (ptr + len > this.bytes().length) return EFAULT;
-        writePathBytes(entry.preopen, this.memory.range(ptr, len));
+        writePathBytes(entry.preopen, this.state.memory.range(ptr, len));
         return SUCCESS;
       },
       fd_read: this.descriptorCall(
@@ -1894,12 +849,12 @@ export class Wasi {
               : this.iovecs(iovs, count);
           if (typeof chunks === "number") return chunks;
           if (resource.kind === "file")
-            return this.writeResult(this.readIn(resource, chunks, null), nreadPtr);
+            return wasiWriteResult(this.state, this.readIn(resource, chunks, null), nreadPtr);
           const result =
             (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
               ? (resource.tryRead?.(chunks) ?? -ENOTSUP)
               : resource.read(chunks);
-          return this.writeResult(result, nreadPtr);
+          return wasiWriteResult(this.state, result, nreadPtr);
         },
       ),
       fd_readdir: this.descriptorCall(
@@ -1916,7 +871,7 @@ export class Wasi {
             BigInt.asUintN(64, cookie),
             bufLen,
           );
-          this.memory.range(buf, page.length).set(page);
+          this.state.memory.range(buf, page.length).set(page);
           this.view().setUint32(usedPtr, page.length, true);
           return SUCCESS;
         },
@@ -1964,7 +919,11 @@ export class Wasi {
         (resource, iovs: number, count: number, nwrittenPtr: number) => {
           if (resource.kind === "directory") return EISDIR;
           if (resource.kind === "file")
-            return this.writeResult(this.writeOut(resource, iovs, count, null), nwrittenPtr);
+            return wasiWriteResult(
+              this.state,
+              this.writeOut(resource, iovs, count, null),
+              nwrittenPtr,
+            );
           const chunks =
             resource.kind === "socket"
               ? this.socketIovecs(iovs, count, nwrittenPtr)
@@ -1974,7 +933,7 @@ export class Wasi {
             (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
               ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
               : resource.write(chunks);
-          return this.writeResult(result, nwrittenPtr);
+          return wasiWriteResult(this.state, result, nwrittenPtr);
         },
       ),
 
@@ -1992,12 +951,17 @@ export class Wasi {
         if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
         buf >>>= 0;
         if (buf + 64 > this.bytes().length) return EFAULT;
-        const name = this.readPathname(ptr, len);
+        const name = wasiReadPathname(this.state, ptr, len);
         const follow = followsFinal(lookupFlags(flags), name);
-        const path = this.opts.fs.resolve(entry.resource.handle, name, follow, this.rooted);
+        const path = this.opts.fs.resolve(
+          entry.resource.handle,
+          name,
+          follow,
+          wasiRooted(this.state),
+        );
         if (typeof path === "number" || path.node === undefined) {
           if (typeof path === "number" && path !== ENOENT) return path;
-          const virtual = this.resolveVirtualMachineId(entry, name, follow);
+          const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
           if (typeof virtual === "number") return virtual;
           if (virtual !== "machine-id") return ENOENT;
           this.writeFilestat(buf, this.virtualMachineIdStat());
@@ -2042,7 +1006,29 @@ export class Wasi {
         if (typeof to === "number") return to;
         return this.opts.fs.link(from, to);
       },
-      path_open: this.pathOpen.bind(this),
+      path_open: (
+        fd: number,
+        dirflags: number,
+        ptr: number,
+        len: number,
+        oflags: number,
+        rightsBase: bigint,
+        rightsInheriting: bigint,
+        fdflags: number,
+        fdOut: number,
+      ) =>
+        pathOpen(
+          this.state,
+          fd,
+          dirflags,
+          ptr,
+          len,
+          oflags,
+          rightsBase,
+          rightsInheriting,
+          fdflags,
+          fdOut,
+        ),
       path_readlink: (
         fd: number,
         ptr: number,
@@ -2069,8 +1055,8 @@ export class Wasi {
           if (!(error instanceof FilesystemError)) throw error;
           return error.errno;
         }
-        const output = this.memory.range(buf, capacity);
-        const result = this.memory.range(used, 4);
+        const output = this.state.memory.range(buf, capacity);
+        const result = this.state.memory.range(used, 4);
         const count = writePathBytes(target, output);
         new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true);
         return SUCCESS;
@@ -2103,7 +1089,7 @@ export class Wasi {
       ) => {
         const path = this.resolve(fd, ptr, len, RIGHT_PATH_SYMLINK);
         if (typeof path === "number") return path;
-        return this.opts.fs.symlink(path, this.readPathname(targetPtr, targetLen));
+        return this.opts.fs.symlink(path, wasiReadPathname(this.state, targetPtr, targetLen));
       },
       path_unlink_file: (fd: number, ptr: number, len: number) => {
         const path = this.resolve(fd, ptr, len, RIGHT_PATH_UNLINK_FILE);
@@ -2112,7 +1098,7 @@ export class Wasi {
       },
 
       poll_oneoff: (inPtr: number, outPtr: number, nsubs: number, neventsPtr: number) =>
-        this.pollOneoff(inPtr >>> 0, outPtr >>> 0, nsubs >>> 0, neventsPtr >>> 0),
+        pollOneoff(this.state, inPtr >>> 0, outPtr >>> 0, nsubs >>> 0, neventsPtr >>> 0),
 
       proc_exit: (code: number) => {
         this.dropWatches();
@@ -2149,7 +1135,7 @@ export class Wasi {
           const result = socket.recv!(chunks, (flags & 2) !== 0);
           if (result < 0) return -result;
           this.view().setUint16(ro >>> 0, 0, true);
-          return this.writeResult(result, out >>> 0);
+          return wasiWriteResult(this.state, result, out >>> 0);
         }),
       sock_send: (fd: number, siData: number, siLen: number, _flags: number, retPtr: number) => {
         if (fd !== this.opts.hostCallFd)
@@ -2161,15 +1147,15 @@ export class Wasi {
               (socket.fdflags ?? 0) & FDFLAG_NONBLOCK
                 ? socket.tryWrite!(chunks)
                 : socket.write(chunks);
-            return this.writeResult(result, retPtr >>> 0);
+            return wasiWriteResult(this.state, result, retPtr >>> 0);
           });
         if (!this.hostCall || siLen !== 5) return ENOTSUP;
-        const view = this.memory.view();
+        const view = this.view();
         const at = siData >>> 0;
         const words = [0, 1, 2, 3, 4].map((i) => view.getInt32(at + 4 * i, true));
         const result = this.hostCall(words[0]!, words.slice(1));
         // Reacquire after reentry for hosts without length-tracking wasm views.
-        this.memory.view().setInt32(retPtr >>> 0, result, true);
+        this.view().setInt32(retPtr >>> 0, result, true);
         return SUCCESS;
       },
       sock_shutdown: (fd: number, how: number) =>
