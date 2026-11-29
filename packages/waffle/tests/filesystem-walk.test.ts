@@ -1,3 +1,4 @@
+import { serviceRequests } from "./fixtures/filesystem-service-internals.js";
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemClient } from "../fs/client.js";
 import { MemoryBackend } from "../fs/backend.js";
@@ -467,18 +468,19 @@ test("failed output publication rolls back the page and its exact grant referenc
   const root = await client.asyncCall("preopen", ["/"]);
   const cursor = await client.asyncCall("walkOpen", [root, plan]);
   const before = Array.from(backend.pins);
-  const write = Reflect.get(service, "writeResponse");
-  if (typeof write !== "function") throw new Error("missing service reply writer");
-  Object.defineProperty(service, "writeResponse", {
-    configurable: true,
-    value: () => {
-      throw new Error("injected output failure");
-    },
-  });
-  const error = await walkPage(client, cursor, { grant: true, maxEntries: 1 }).catch(
-    (error: unknown) => error,
-  );
-  Reflect.deleteProperty(service, "writeResponse");
+  const requests = serviceRequests(service);
+  const write = requests["writeResponse"];
+  let injected = 0;
+  requests["writeResponse"] = () => {
+    injected++;
+    throw new Error("injected output failure");
+  };
+  const error = await walkPage(client, cursor, { grant: true, maxEntries: 1 })
+    .catch((error: unknown) => error)
+    .finally(() => {
+      requests["writeResponse"] = write;
+    });
+  expect(injected).toBe(1);
   expect(error).toMatchObject({ errno: 29 });
   expect(service.resources().walkGrants).toBe(0);
   expect(Array.from(backend.pins)).toEqual(before);

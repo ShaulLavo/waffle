@@ -73,7 +73,7 @@ export interface FilesystemBackend {
     | Promise<import("./watch-service.js").HeldWatchDrain>;
   watchClose?(owner: number, watchId: number): void;
   closeWatchOwner?(owner: number): void;
-  /** Called in FilesystemService.request() finally after finishResult() to settle provisional pins. */
+  /** Drops provisional pins even when request result finalization throws. */
   settleResult?(operation: string, value: unknown): void;
   /** Latched disposal notification posted before Runtime.dispose() awaits filesystem.drain(). */
   beginDispose?(): void;

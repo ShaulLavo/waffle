@@ -1,3 +1,4 @@
+import { serviceRequests } from "./filesystem-service-internals.js";
 import { hostFilesystemClient } from "../../testing/fixtures/filesystem-host.js";
 import {
   FilesystemClient,
@@ -145,29 +146,19 @@ export async function attachedClient(
   return { fs, node };
 }
 
-interface ServiceInternals {
-  execute(
-    session: unknown,
-    id: number,
-    operation: string,
-    args: unknown[],
-    data: Uint8Array,
-  ): unknown;
-}
-
 /** Makes the owner wait before it runs the named operations. Everything else in this agent keeps
  * running, so a test can observe a caller that must not wait for the owner. */
 export function holdOwner(service: FilesystemService, operations: readonly string[]) {
-  const target = service as unknown as ServiceInternals;
+  const target = serviceRequests(service);
   const execute = target.execute;
   const gate = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
-  target.execute = async function (this: unknown, session, id, operation, args, data) {
+  target.execute = async function (session, id, operation, args, data) {
     if (operations.includes(operation)) {
       entered.resolve();
       await gate.promise;
     }
-    return Reflect.apply(execute, this, [session, id, operation, args, data]);
+    return execute.call(this, session, id, operation, args, data);
   };
   return {
     entered: entered.promise,
