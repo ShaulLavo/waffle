@@ -78,4 +78,4 @@ In a worker running JavaScript alongside Wasm (such as a custom JS adapter), gue
 - [Processes and IPC](processes.md): signals, pipes, `AF_UNIX`, PTYs, threads, and memory groups.
 - [Architecture and package map](architecture.md): all 19 public entry points and subsystem internals.
 - [Host ABI](host-abi.md): exact guest imports and wire layouts.
-- [Decisions](README.md#internals-and-decisions): ADRs recording why each boundary is shaped this way.
+- [Decisions](README.md#decisions): ADRs recording why each boundary is shaped this way.

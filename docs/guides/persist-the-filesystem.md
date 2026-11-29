@@ -125,17 +125,28 @@ if (idle !== "busy" && idle !== "missing" && idle !== "exists" && idle.status ==
   if (flushed) await idle.close();
 }
 
-// Export raw records before asking the user to delete an unreadable workspace
+// Export and durably save raw IndexedDB records before resetting an unreadable workspace
 if (confirm("Export recovery data and reset old-ws?")) {
   const backup: unknown[] = [];
-  await exportWorkspaceRecovery({ mode: "fast", name: "old-ws" }, {
-    write: (record) => {
-      backup.push(record);
+  const exported = await exportWorkspaceRecovery(
+    { mode: "fast", name: "old-ws" },
+    {
+      write: (record) => {
+        backup.push(record);
+      },
     },
-  });
-  const outcome = await deleteUnreadableWorkspace({ mode: "fast", name: "old-ws" }, { scope: "all" });
-  const finalOutcome = typeof outcome === "object" ? await outcome.settled : outcome;
-  console.log("reset result:", finalOutcome, "exported records:", backup.length);
+  );
+  if (exported !== "exported") {
+    console.warn("Skipped delete; recovery export returned:", exported);
+  } else {
+    // Persist the exported records (for example trigger a download) before deleting.
+    await saveRecoveryBackup("old-ws", backup);
+    // Default scope deletes IndexedDB only (matching exportWorkspaceRecovery); pass
+    // { scope: "all" } only if you also intend to remove same-name OPFS storage.
+    const outcome = await deleteUnreadableWorkspace({ mode: "fast", name: "old-ws" });
+    const finalOutcome = typeof outcome === "object" ? await outcome.settled : outcome;
+    console.log("reset result:", finalOutcome, "exported records:", backup.length);
+  }
 }
 ```
 

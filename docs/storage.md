@@ -141,20 +141,33 @@ const failure = await runtime.filesystem.ready().then(
   (error) => error,
 );
 if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Export recovery data and start fresh?")) {
-  await runtime.dispose();
-  const records: unknown[] = [];
-  await exportWorkspaceRecovery({ mode: "fast", name }, {
-    write: (record) => {
-      records.push(record);
-    },
+  // Disposing a failed runtime rethrows its startup error; rethrow only unexpected failures.
+  await runtime.dispose().catch((disposeError) => {
+    if (disposeError !== failure) throw disposeError;
   });
-  const result = await deleteUnreadableWorkspace({ mode: "fast", name }, { scope: "all" });
-  const finalResult = typeof result === "object" ? await result.settled : result;
-  if (finalResult === "deleted" || finalResult === "missing") {
-    runtime = createRuntime({ filesystem: { mode: "fast", name } });
+  const records: unknown[] = [];
+  const exported = await exportWorkspaceRecovery(
+    { mode: "fast", name },
+    {
+      write: (record) => {
+        records.push(record);
+      },
+    },
+  );
+  if (exported !== "exported") {
+    console.warn("Skipped delete; recovery export returned:", exported);
   } else {
-    // "busy" (another tab claimed it) or "readable" (recovered before reset)
-    console.warn("Workspace was not deleted:", finalResult);
+    // Persist the exported records (for example trigger a download) before deleting.
+    await saveRecoveryBackup(name, records);
+    // Default scope removes IndexedDB only, matching what exportWorkspaceRecovery saved.
+    const result = await deleteUnreadableWorkspace({ mode: "fast", name });
+    const finalResult = typeof result === "object" ? await result.settled : result;
+    if (finalResult === "deleted" || finalResult === "missing") {
+      runtime = createRuntime({ filesystem: { mode: "fast", name } });
+    } else {
+      // "busy" (another tab claimed it) or "readable" (recovered before reset)
+      console.warn("Workspace was not deleted:", finalResult);
+    }
   }
 }
 ```

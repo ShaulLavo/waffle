@@ -32,6 +32,8 @@ bun add @waffle-os/runtime @waffle-os/base
 bun add -d vite
 ```
 
+> These examples use the host interface 4 entry points (`@waffle-os/runtime/vite` and `@waffle-os/runtime/workers/*`) from `main` (`@waffle-os/runtime >= 0.0.161`). Until `0.0.161` publishes to npm (latest published `0.0.160` is host interface 3), install `@waffle-os/runtime` from a local checkout of `main` (for example `"@waffle-os/runtime": "file:../waffle/packages/waffle"`).
+
 Add Waffle's Vite plugin in `vite.config.ts`. It configures three things automatically:
 
 1. Injects `COOP`, `COEP`, and `CORP` headers on dev and preview responses, including `304 Not Modified` responses where static `server.headers` fails in Safari.

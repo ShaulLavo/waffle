@@ -1,6 +1,6 @@
 # Install program packages
 
-A program package (`@waffle-os/base`, `@waffle-os/git`, `@waffle-os/python`, or your own WASI package) declares WASI programs and their canonical VFS paths. Installing a package writes tiny executable markers and registers metadata; nothing downloads, rewrites, or compiles until a command first runs.
+A program package (`@waffle-os/base`, `@waffle-os/ripgrep`, `@waffle-os/sed`, `@waffle-os/python`, or your own WASI package) declares WASI programs and their canonical VFS paths. Installing a package writes tiny executable markers and registers metadata; nothing downloads, rewrites, or compiles until a command first runs.
 
 ## Describe a package
 
@@ -36,11 +36,11 @@ The simplest way is passing packages directly to `createRuntime()` or `runtime.p
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
-import { base } from "@waffle-os/base";
-import { git } from "@waffle-os/git";
+import { ripgrep } from "@waffle-os/ripgrep";
+import { sed } from "@waffle-os/sed";
 
 const runtime = createRuntime({
-  programs: { onDemand: [base, git] },
+  programs: { onDemand: [ripgrep, sed] },
 });
 
 await runtime.programs.ready;
