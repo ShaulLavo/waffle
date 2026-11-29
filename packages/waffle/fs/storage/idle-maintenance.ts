@@ -58,12 +58,13 @@ export function deleteIdle(
       } finally {
         inspection.closeDatabase(database);
       }
-      if (!indexeddb && !(await inspection.opfs?.exists())) return "missing";
+      const removeOpfs = await inspection.opfs?.inspect();
+      if (!indexeddb && !removeOpfs) return "missing";
       inspection.finishInspection();
       await options.beforeDelete?.();
       options.signal?.throwIfAborted();
       inspection.assertOwned();
-      const opfs = await inspection.opfs?.remove();
+      const opfs = await removeOpfs?.();
       const deleted = indexeddb ? await deleteNative(name, blocked) : "missing";
       return deleted === "deleted" || opfs === "deleted" ? "deleted" : "missing";
     },

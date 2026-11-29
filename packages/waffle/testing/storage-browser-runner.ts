@@ -114,7 +114,8 @@ async function runCase(
   passed: TestList,
   failures: string[],
 ): Promise<void> {
-  const persistent = name === "webkit" && backend === "opfs";
+  // Ephemeral WebKit profiles expose getDirectory() but reject access to the OPFS root.
+  const persistent = name === "webkit";
   try {
     const returned = await inWorker<string>(browser, { kind: "run", backend, label }, persistent);
     if (returned !== label)

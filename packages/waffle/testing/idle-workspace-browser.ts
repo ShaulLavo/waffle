@@ -5,7 +5,7 @@ import { idleCancellationCases } from "./idle-workspace-cancellation-browser.js"
 import { storageQuotaControl } from "./storage-quota-control.js";
 import { storageLifecycleMarker } from "./storage-lifecycle-marker.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
+import { INDEXEDDB_FORMAT, INDEXEDDB_WORKSPACE_OWNER_KEY } from "../fs/vfs-format.js";
 import { createRuntime } from "../index.js";
 import {
   openIdleWorkspace,
@@ -216,6 +216,7 @@ export function idleWorkspaceCases(
     await seed(name);
     await modify(name, (tx) => {
       tx.objectStore("metadata").delete("format");
+      tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
       tx.objectStore("data").put(bytes("saved source"), "file:1");
       tx.objectStore("data").delete(["file:1", 0]);
     });
@@ -252,6 +253,7 @@ export function idleWorkspaceCases(
     await seed(name);
     await modify(name, (tx) => {
       tx.objectStore("metadata").delete("format");
+      tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
       tx.objectStore("data").put(bytes("saved source"), "file:1");
       tx.objectStore("data").delete(["file:1", 0]);
     });

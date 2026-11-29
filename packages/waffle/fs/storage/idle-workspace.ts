@@ -135,7 +135,8 @@ function checkSelection(selection: StoredWorkspaceSelection): void {
     throw new TypeError("A stored workspace needs a name");
 }
 
-/** @public Lists saved Fast workspace names, including busy and unreadable databases. */
+/** @public Lists saved Fast workspace names, including unreadable databases and candidates
+ * whose native open is blocked. Opening or deleting a candidate verifies ownership separately. */
 export async function listWorkspaceNames(mode: "fast"): Promise<string[]> {
   checkMode(mode);
   const { discoverNames } = await import("./idle-database.js");

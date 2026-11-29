@@ -1,5 +1,9 @@
 import { type StorageLockManager } from "../storage-maintenance.js";
-import { INDEXEDDB_FORMAT } from "../vfs-format.js";
+import {
+  INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
+} from "../vfs-format.js";
 import { VfsError } from "../vfs.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "../startup.js";
 import {
@@ -293,7 +297,9 @@ export class NativeUpgradeOpening {
       this.createdSchema = true;
       createStores(request.result);
       if (!committedMode) {
-        request.transaction?.objectStore("metadata").put(INDEXEDDB_FORMAT, "format");
+        const metadata = request.transaction?.objectStore("metadata");
+        metadata?.put(INDEXEDDB_WORKSPACE_OWNER, INDEXEDDB_WORKSPACE_OWNER_KEY);
+        metadata?.put(INDEXEDDB_FORMAT, "format");
       }
       return;
     }
