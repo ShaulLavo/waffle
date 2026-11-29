@@ -343,7 +343,11 @@ test("a parent identity from a different shared directory has a distinct rejecti
   expect(Atomics.load(child.lifetime, 0)).toBe(1);
 });
 
-for (const selected of ["exited", "signaled", "start-failed"] as const)
+for (const [selected, reason] of [
+  ["exited", "preselected-exit"],
+  ["signaled", "preselected-signal"],
+  ["start-failed", "preselected-start-failed"],
+] as const)
   test(`preselected child ${selected} is distinguished from a launched worker`, async () => {
     const f = await fixture(),
       child = f.spawn();
@@ -366,16 +370,7 @@ for (const selected of ["exited", "signaled", "start-failed"] as const)
     await f.broker.runtimeMessage(child.message, workerProcessState(f.root).pid);
     const supervisor = await f.broker.ready();
     await supervisor.waitForExit(workerProcessState(f.root).pid, child.pid);
-    expect(f.events.filter((event) => event.stage === "skipped")).toMatchObject([
-      {
-        reason:
-          selected === "signaled"
-            ? "preselected-signal"
-            : selected === "start-failed"
-              ? "preselected-start-failed"
-              : "preselected-exit",
-      },
-    ]);
+    expect(f.events.filter((event) => event.stage === "skipped")).toMatchObject([{ reason }]);
     expect(
       f.events.some((event) => event.stage === "launching" || event.stage === "launched"),
     ).toBe(false);
