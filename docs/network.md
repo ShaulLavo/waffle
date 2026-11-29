@@ -2,8 +2,8 @@
 
 `await runtime.network()` returns one lazy network capability per `createRuntime()`.
 Each guest worker borrows a distinct helper and ring. Helpers share localhost on
-the runtime owner's event-loop thread. Their object lifetimes own listeners and
-sockets, not PIDs or guest handles. Networking does not activate process services.
+the runtime owner's event-loop thread. Each helper holds its listeners and sockets
+until they close or the helper is disposed. Networking does not activate process services.
 
 ## Launcher wiring
 
@@ -27,6 +27,12 @@ The names `fetchPolicy`, `previewHooks`, `sendNetRequest` and `writeGuestFile` a
 consumer callbacks. Preview hooks register and unregister this helper with the
 existing `PreviewRouter`. External fetch policy remains injected.
 
+Pass the admitted launch context as `owner` to `createHelper` or
+`createPreview1Network` to associate the helper with a process and job. Waffle
+copies the PID and job and registers cleanup with that process image's revocation
+hook. A helper created without a launch context has a manual owner. Its launcher
+disposes it when the worker exits.
+
 To let a guest use pathname sockets, also pass a `pathScope` to `createHelper`. See
 [Unix-domain stream sockets](unix-sockets.md).
 
@@ -41,6 +47,34 @@ second process broker, a second ring consumer or guest-engine bindings.
 Omitting `{ shared: true }` retains standalone, in-host pipes. That mode has no
 cross-worker namespace. It is a separate capability choice, not version detection.
 Do not mix standalone and shared hosts inside one runtime's shared network.
+
+## Listener snapshots
+
+`network.getListenerSnapshot()` returns the current committed TCP listeners,
+including both shared host and Preview 1 binds. It includes the assigned port for
+ephemeral binds, the bind address and family, and either a manual owner or a PID
+and job. Filter by `listener.owner.job` after checking `listener.owner.kind ===
+"process"` to observe the ports of one job. A rejected bind never appears. Closing
+a listener or revoking its process removes that listener alongside its binding.
+
+`network.subscribeListeners(callback)` returns an unsubscribe function. Read the
+initial snapshot with `getListenerSnapshot()`. The callback runs in a microtask
+after changes to the bindings and can read the latest snapshot. Changes in one
+turn can share a notification. Each snapshot and its entries are immutable. The
+array keeps its reference until the listeners change.
+
+`network.resolveListener(listener.route)` returns the owner-side route for HTTP
+requests or raw TCP connections. The handle carries the runtime ID, actual port,
+and bind generation. Its value stays stable while the listener is bound. Closing
+and rebinding the same port gives the new listener a different handle. A retained
+route also checks the binding when it opens a connection.
+
+Snapshots are scoped to the runtime on one page. A host can send their data to a
+peer tab using its own transport, including the separate `network.runtimeId` when
+the snapshot is empty. Routing still runs in the originating runtime. A peer that
+takes over starts its own listeners and publishes its own handles. A host that
+tracks remote snapshots uses its ownership lifecycle to remove a departed page's
+last snapshot, since a closed page may exit before sending an update.
 
 ## Socket contract
 

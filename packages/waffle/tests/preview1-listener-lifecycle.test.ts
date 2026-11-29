@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import type { RuntimeNetwork } from "../browser/net/runtime.js";
-import { lookupAddress } from "../browser/net/address.js";
 import { networkPeer } from "./network-worker-peer.js";
 import { socketGuest, uint, type SocketGuest } from "./preview1-socket-support.js";
 
@@ -19,8 +18,7 @@ for (const accept of [false, true])
   test(`listener owner teardown releases every actual helper handle, accepted=${accept}`, async () => {
     const namespace = await NetNamespace.create();
     const helpers: NetHelper[] = [];
-    const network: RuntimeNetwork = {
-      lookup: lookupAddress,
+    const network: Pick<RuntimeNetwork, "createHelper"> = {
       createHelper(options) {
         const helper = new NetHelper(options.ring, options.fetch, options.hooks, namespace);
         helpers.push(helper);

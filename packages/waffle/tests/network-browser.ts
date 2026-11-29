@@ -12,6 +12,7 @@ import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { preview1ListenerBrowserCases } from "./preview1-listener-browser.js";
 import { networkFlowCases } from "./network-flow-cases.js";
 import { createRing } from "../browser/net/ring.js";
+import type { RuntimeNetworkProcessOwner } from "../browser/net/listeners.js";
 import { PreviewRouter } from "../browser/preview.js";
 import { activated } from "../browser/service-worker.js";
 import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js";
@@ -41,14 +42,18 @@ async function until(
   throw Error("Browser network progress timed out");
 }
 
-type Guest = ReturnType<typeof guest>;
-function guest(
-  network: RuntimeNetwork,
+type Guest = ReturnType<typeof networkGuest>;
+export function networkGuest(
+  network: Pick<RuntimeNetwork, "createHelper">,
   router: PreviewRouter,
-  startupFailurePort = 0,
-  failPublication = false,
-  pathScope?: RuntimeNetworkPathScope,
+  options: {
+    startupFailurePort?: number;
+    failPublication?: boolean;
+    pathScope?: RuntimeNetworkPathScope;
+    owner?: RuntimeNetworkProcessOwner;
+  } = {},
 ) {
+  const { startupFailurePort = 0, failPublication = false, pathScope, owner } = options;
   const ring = createRing();
   const worker = new Worker("/network-worker.js", {
     type: "module",
@@ -67,6 +72,7 @@ function guest(
     },
     hooks,
     pathScope,
+    owner,
   });
   const pending = new Map<
     number,
@@ -493,8 +499,7 @@ export async function networkBrowserCases(
     "Runtime lookup must preserve IPv4 localhost policy before any helper exists",
   );
   const isolatedNamespace = await NetNamespace.create();
-  const isolatedNetwork: RuntimeNetwork = {
-    lookup: network.lookup,
+  const isolatedNetwork: Pick<RuntimeNetwork, "createHelper"> = {
     createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace),
   };
   const router = new PreviewRouter({ baseURL: location.origin, prefix: "/_net" });
@@ -503,12 +508,12 @@ export async function networkBrowserCases(
   const route = (event: MessageEvent<PreviewMessage>) => router.onMessage(event);
   navigator.serviceWorker.addEventListener("message", route);
   const make = (
-    space = network,
+    space: Pick<RuntimeNetwork, "createHelper"> = network,
     startupFailurePort = 0,
     failPublication = false,
     pathScope?: RuntimeNetworkPathScope,
   ) => {
-    const item = guest(space, router, startupFailurePort, failPublication, pathScope);
+    const item = networkGuest(space, router, { startupFailurePort, failPublication, pathScope });
     guests.push(item);
     return item;
   };

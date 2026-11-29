@@ -101,7 +101,6 @@ async function networkForLaunch() {
   ownedNetwork = await createPreview1Network(
     {
       network: async () => ({
-        lookup: network.lookup,
         createHelper(options) {
           networkHelper = network.createHelper(options);
           return networkHelper;
