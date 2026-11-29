@@ -2,7 +2,7 @@ import type { FileHandle, FileStat, FileTime } from "../../core/index.js";
 import { validateMachineId } from "../../core/devices.js";
 import { Int32ArrayConstructor, atomicsLoad } from "../../proc/intrinsics/core.js";
 import type { PublicationConnection } from "../publication-internal.js";
-import { MACHINE_ID_OFFSET, MAX_FILES, SLOT_WORDS } from "../storage-geometry.js";
+import { MACHINE_ID_OFFSET, SLOT_WORDS } from "../storage-geometry.js";
 import { FILE_SIZE, HANDLE, MODE, RESIDENT, REVISION_STATE, slotWord } from "./layout.js";
 
 // Allocator-protected floor for reincarnated handles, even when a collision moves their slot.
@@ -82,21 +82,6 @@ export function readSharedMachineId(cells: Int32Array): string | undefined {
     if (seq1 === seq2) return hexWord(w0) + hexWord(w1) + hexWord(w2) + hexWord(w3);
   }
   return undefined;
-}
-
-export function findSlot(slots: Int32Array, handle: FileHandle, create = false): number {
-  if (!Number.isInteger(handle) || handle < 0 || handle >= 0x7ffffffe) return 0;
-  const start = handle % (MAX_FILES - 1);
-  let available = 0;
-  for (let probe = 0; probe < MAX_FILES - 1; probe++) {
-    const slot = ((start + probe) % (MAX_FILES - 1)) + 1;
-    const key = Atomics.load(slots, slotWord(slot, HANDLE));
-    if (key === handle + 1) return slot;
-    if (key <= 0 && !available) available = slot;
-    // A matching tombstone ends this handle's probe chain, even after table saturation.
-    if (key === 0 || key === -handle - 1) return create ? available : 0;
-  }
-  return create ? available : 0;
 }
 
 export function readSlotTime(times: BigUint64Array, slot: number, field: number): FileTime {

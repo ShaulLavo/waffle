@@ -66,7 +66,6 @@ import {
   REGISTERED_SLOTS,
   advanceSlotRevision,
   clearRegisteredSlot,
-  findSlot,
   readSharedMachineId,
   readSlotRevision,
   readSlotStat,
@@ -322,21 +321,35 @@ export class SharedFilesystemState {
   takeNewSegments(): SharedSegment[] {
     return this.backing.takeNewSegments();
   }
+  private findSlot(handle: FileHandle, create = false): number {
+    if (!Number.isInteger(handle) || handle < 0 || handle >= 0x7ffffffe) return 0;
+    const start = handle % (MAX_FILES - 1);
+    let available = 0;
+    for (let probe = 0; probe < MAX_FILES - 1; probe++) {
+      const slot = ((start + probe) % (MAX_FILES - 1)) + 1;
+      const key = Atomics.load(this.slots, slotWord(slot, HANDLE));
+      if (key === handle + 1) return slot;
+      if (key <= 0 && !available) available = slot;
+      // A matching tombstone ends this handle's probe chain, even after table saturation.
+      if (key === 0 || key === -handle - 1) return create ? available : 0;
+    }
+    return create ? available : 0;
+  }
   private slot(handle: FileHandle): number {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) throw new FilesystemError(8);
     return slot;
   }
   fileSlot(handle: FileHandle): number {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     return slot !== 0 && Atomics.load(this.slots, slotWord(slot, 0)) === 1 ? slot : 0;
   }
   hasFile(handle: FileHandle): boolean {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     return slot !== 0 && Atomics.load(this.slots, slotWord(slot, 0)) === 1;
   }
   isUnlinked(handle: FileHandle): boolean {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     return slot !== 0 && Atomics.load(this.slots, slotWord(slot, UNLINKED)) !== 0;
   }
   /** Spin for a held lock. Only a contended caller checks revocation here; every acquirer
@@ -552,7 +565,7 @@ export class SharedFilesystemState {
     let dirtyBytes = 0;
     let dirtyMetadata = 0;
     for (const handle of handles) {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) continue;
       if (this.fileData.hasStages && this.fileData.hasStage(slot)) this.settleUnderLock(slot);
       const size = reconcileSlotDirty(this.slots, slot, handle, isDirty);
@@ -589,7 +602,7 @@ export class SharedFilesystemState {
   ): void {
     this.globalLock();
     try {
-      const slot = findSlot(this.slots, handle, true);
+      const slot = this.findSlot(handle, true);
       if (!slot) throw new FilesystemError(51, "shared filesystem identity table exhausted");
       this.lock(slotWord(slot, FILE_LOCK));
       let pinned = false;
@@ -619,7 +632,7 @@ export class SharedFilesystemState {
   identity(handle: FileHandle, revoked?: () => boolean): FileIdentity | undefined {
     this.globalLock(revoked, this.lockOwner);
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) return undefined;
       const id = readIdentityWords(this.slots, slotWord(slot, FILE_ID));
       if (id === 0n) return undefined;
@@ -632,7 +645,7 @@ export class SharedFilesystemState {
     }
   }
   updateIdentity(handle: FileHandle, identity: FileIdentity): void {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (slot) this.installIdentity(slot, identity);
   }
   applyPlannedIdentities(apply: () => void): void {
@@ -692,7 +705,7 @@ export class SharedFilesystemState {
     }
   }
   isResident(handle: FileHandle): boolean {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return false;
     this.lock(slotWord(slot, FILE_LOCK));
     try {
@@ -762,7 +775,7 @@ export class SharedFilesystemState {
     revoked: (() => boolean) | undefined,
     owner: number,
   ): number | undefined {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return undefined;
     const lock = slotWord(slot, FILE_LOCK);
     this.section?.enter();
@@ -786,7 +799,7 @@ export class SharedFilesystemState {
   }
   /** One file lock covers the bytes, stat and revision; the returned bytes are an owned copy. */
   snapshot(handle: FileHandle): SharedFileSnapshot | undefined {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return undefined;
     this.lock(slotWord(slot, FILE_LOCK));
     try {
@@ -809,7 +822,7 @@ export class SharedFilesystemState {
   evict(handle: FileHandle, revision: number): boolean {
     this.globalLock();
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) return false;
       this.lock(slotWord(slot, FILE_LOCK));
       try {
@@ -833,7 +846,7 @@ export class SharedFilesystemState {
   unload(handle: FileHandle, revision: number): boolean {
     this.globalLock();
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) return false;
       this.lock(slotWord(slot, FILE_LOCK));
       try {
@@ -866,7 +879,7 @@ export class SharedFilesystemState {
     revoked?: () => boolean,
     owner = this.lockOwner,
   ): SharedFileInfo | undefined {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return undefined;
     this.lock(slotWord(slot, FILE_LOCK), revoked, owner);
     try {
@@ -891,7 +904,7 @@ export class SharedFilesystemState {
     revoked?: () => boolean,
     owner = this.lockOwner,
   ): FileStat | undefined {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return undefined;
     this.lock(slotWord(slot, FILE_LOCK), revoked, owner);
     try {
@@ -906,7 +919,7 @@ export class SharedFilesystemState {
   /** A name change of the inode. The tree records the same ctime for persistence, so the
    * revision, and with it the persisted payload, stays unchanged. */
   setNlink(handle: FileHandle, nlink: number, ctime: FileTime): void {
-    const slot = findSlot(this.slots, handle);
+    const slot = this.findSlot(handle);
     if (!slot) return;
     this.lock(slotWord(slot, FILE_LOCK));
     try {
@@ -1473,7 +1486,7 @@ export class SharedFilesystemState {
     Atomics.add(this.cells, UNLINK_GENERATION, 1);
     this.section?.enter();
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) return;
       // Namespace mutation owns the global lock. A revocation callback may mark a pinned
       // file while its writer still holds the file lock, so only actual reclamation takes it.
@@ -1488,7 +1501,7 @@ export class SharedFilesystemState {
   relink(handle: FileHandle): void {
     this.section?.enter();
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (slot) Atomics.store(this.slots, slotWord(slot, UNLINKED), 0);
     } finally {
       this.section?.exit();
@@ -1513,7 +1526,7 @@ export class SharedFilesystemState {
   private free(handle: FileHandle, access: "data" | "release" = "data"): void {
     this.globalLock(undefined, this.lockOwner, false, access);
     try {
-      const slot = findSlot(this.slots, handle);
+      const slot = this.findSlot(handle);
       if (!slot) return;
       this.lock(slotWord(slot, FILE_LOCK), undefined, this.lockOwner, access);
       try {
