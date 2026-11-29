@@ -189,11 +189,7 @@ export class RootDescendantPreparations {
             ? { kind: "committed", entry: record.entry, receipt: record.receipt }
             : { kind: "rolled-back", receipt: record.receipt };
         try {
-          const notification: unknown = hook.prepare.settled?.(descendant, completion);
-          if (notification !== undefined) {
-            if (isInstance(notification, PromiseConstructor)) observeRejectedPromise(notification);
-            throw new TypeError("preparation settlement must return undefined synchronously");
-          }
+          notifyPreparationSettlement(hook, descendant, completion);
         } catch (error) {
           this.host.report(error);
         } finally {
@@ -260,24 +256,33 @@ export class RootDescendantPreparations {
           record.receipt = receipt;
         },
         work: (turn) => hook.prepare.run(descendant, turn),
-        finish: (result, receipt) => {
-          record.receipt = receipt;
-          try {
-            if (result.kind === "error") throw terminalPreparationError(result.code);
-            const failure = this.preparationFailure(context, hook, state.rootPid);
-            if (failure) throw terminalPreparationError(failure);
-            record.phase = "handed-off";
-            record.entry = "adapter-invoked";
-            wakeDirectory(transport.directory);
-            return this.host.launch(context);
-          } finally {
-            record.finish();
-            wakeDirectory(transport.directory);
-          }
-        },
+        finish: (result, receipt) =>
+          this.handoffPreparation(context, hook, transport, record, result, receipt),
       });
       if (result.kind === "error") throw terminalPreparationError(result.code);
       return result.value;
+    } finally {
+      record.finish();
+      wakeDirectory(transport.directory);
+    }
+  }
+  private handoffPreparation(
+    context: ProcessContext | CommandProcessContext,
+    hook: DescendantHook,
+    transport: WorkerProcessTransport,
+    record: PendingPreparation,
+    result: TerminalResult<void>,
+    receipt: TerminalControlReceipt,
+  ): ProcessHandle | Promise<ProcessHandle> {
+    record.receipt = receipt;
+    try {
+      if (result.kind === "error") throw terminalPreparationError(result.code);
+      const failure = this.preparationFailure(context, hook, record.rootPid);
+      if (failure) throw terminalPreparationError(failure);
+      record.phase = "handed-off";
+      record.entry = "adapter-invoked";
+      wakeDirectory(transport.directory);
+      return this.host.launch(context);
     } finally {
       record.finish();
       wakeDirectory(transport.directory);
@@ -291,6 +296,17 @@ export class RootDescendantPreparations {
       )
         record.controller.abort();
   }
+}
+
+function notifyPreparationSettlement(
+  hook: DescendantHook,
+  descendant: RuntimeDescendant,
+  completion: RootPreparationCompletion,
+): void {
+  const notification: unknown = hook.prepare.settled?.(descendant, completion);
+  if (notification === undefined) return;
+  if (isInstance(notification, PromiseConstructor)) observeRejectedPromise(notification);
+  throw new TypeError("preparation settlement must return undefined synchronously");
 }
 
 function terminalPreparationErrno(code: TerminalFailure): number {
