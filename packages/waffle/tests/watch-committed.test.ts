@@ -1,5 +1,6 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { expect, test } from "bun:test";
+import { getEventListeners } from "node:events";
 import { PersistentBackend } from "../fs/persistent.js";
 import { nextReservation } from "../fs/file-identity.js";
 import { coldPublicationRoot, fixturePayloadHooks } from "./fixtures/publication-storage.js";
@@ -302,20 +303,13 @@ test("unrepresentable UTF8 names overflow without changing or failing the filesy
 test("client disposal detaches abort listeners and releases every service subscription", async () => {
   const f = await fixture();
   const controller = new AbortController();
-  const remove = controller.signal.removeEventListener.bind(controller.signal);
-  let removed = 0;
-  controller.signal.removeEventListener = (
-    ...args: Parameters<AbortSignal["removeEventListener"]>
-  ) => {
-    removed++;
-    remove(...args);
-  };
   try {
     await f.guest.watch(f.guestRoot, { signal: controller.signal });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
     expect(f.backend.shared.watch.active).toBe(true);
     f.guest.dispose();
     f.service.sweep();
-    expect(removed).toBe(1);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     expect(f.backend.shared.watch.active).toBe(false);
   } finally {
     await f.close();
@@ -598,21 +592,14 @@ test("watch registration and idle delivery never hydrate cold persistent content
 test("observed service revocation detaches the watch AbortSignal listener", async () => {
   const f = await fixture();
   const controller = new AbortController();
-  const remove = controller.signal.removeEventListener.bind(controller.signal);
-  let removed = 0;
-  controller.signal.removeEventListener = (
-    ...args: Parameters<AbortSignal["removeEventListener"]>
-  ) => {
-    removed++;
-    remove(...args);
-  };
   try {
     const watch = await f.guest.watch(f.guestRoot, { signal: controller.signal });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
     const pending = watch.next();
     revokeFilesystem(f.guest.connection);
     f.service.sweep();
     await expect(pending).rejects.toMatchObject({ errno: 11 });
-    expect(removed).toBe(1);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     expect((await watch.read()).kind).toBe("closed");
   } finally {
     await f.close();

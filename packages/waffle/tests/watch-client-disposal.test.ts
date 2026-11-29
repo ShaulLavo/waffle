@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { getEventListeners } from "node:events";
 import {
   FilesystemClient,
   FilesystemError,
@@ -148,6 +149,7 @@ async function disposeParkedWatch({
   try {
     const { root, handle } = await owned.prepareWrite();
     const watcher = await client.watch(root, { signal: controller.signal });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
     const read = observeReadReply(client);
     const next = watcher.next();
     await read;
@@ -161,12 +163,13 @@ async function disposeParkedWatch({
     expect(client.completions.has(ordinary.id)).toBe(false);
     expect(Reflect.get(client, "watchers")?.size).toBe(0);
     if (deferred) owned.expectDeferredDisposal();
-    expect(removed).toHaveBeenCalledTimes(1);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(removed).not.toHaveBeenCalled();
     controller.abort();
     await watcher.close();
     expect(calls.filter((operation) => operation === "watchClose")).toEqual([]);
     await owned.expectFinalDisposal();
-    expect(removed).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
   } finally {
     removed.mockRestore();
     await owned.close();
@@ -176,13 +179,13 @@ async function disposeParkedWatch({
 test("deferred disposal detaches a watch parked on its readiness word", () =>
   disposeParkedWatch({ deferred: true }));
 
-test("deferred disposal releases a parked watcher and requests when listener removal throws", () =>
+test("deferred disposal detaches a parked watch when listener removal is overridden", () =>
   disposeParkedWatch({ deferred: true, removalError: new Error("signal removal failed") }));
 
-test("immediate disposal closes the port once when watch listener removal throws", () =>
+test("immediate disposal detaches a watch and closes the port when listener removal is overridden", () =>
   disposeParkedWatch({ deferred: false, removalError: new Error("signal removal failed") }));
 
-test("public close still reports a real service watchClose error after listener removal throws", async () => {
+test("public close detaches the listener and reports a real service watchClose error", async () => {
   const owned = fixture();
   const { client, calls } = owned;
   const controller = new AbortController();
@@ -193,6 +196,7 @@ test("public close still reports a real service watchClose error after listener 
   try {
     const root: number = await client.asyncCall("preopen", ["/"]);
     const watcher = await client.watch(root, { signal: controller.signal });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
     Object.assign(owned.backend, {
       watchClose() {
         closeRequests++;
@@ -202,7 +206,8 @@ test("public close still reports a real service watchClose error after listener 
     const failure = await watcher.close().catch((error: unknown) => error);
     expect(failure).toMatchObject({ errno: 5 });
     await watcher.close();
-    expect(removed).toHaveBeenCalledTimes(1);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(removed).not.toHaveBeenCalled();
     expect(closeRequests).toBe(1);
     expect(calls.filter((operation) => operation === "watchClose")).toEqual(["watchClose"]);
     await expect(watcher.next()).resolves.toEqual({ kind: "closed", events: [] });

@@ -1,7 +1,7 @@
 import { isRevoked } from "../../core/filesystem-section.js";
 import { FilesystemError, type WatchBatch } from "../../core/filesystem.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
-import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
+import { atomicsWaitAsync, unlistenAbort } from "../../proc/intrinsics/host.js";
 import type { FilesystemClient } from "../client.js";
 import type { FilesystemIdentity } from "../protocol.js";
 
@@ -87,11 +87,7 @@ export class FilesystemWatch {
   #detach(): boolean {
     if (this.closed) return false;
     this.closed = true;
-    try {
-      this.signal?.removeEventListener("abort", this.abort);
-    } catch {
-      // A caller's signal must not prevent local teardown or the service close.
-    }
+    if (this.signal) unlistenAbort(this.signal, this.abort);
     this.client.shared.watch.wake();
     this.onClose(this);
     return true;
