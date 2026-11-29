@@ -51,6 +51,17 @@ export class WorkerExecutableAccess {
       }
     if (!requests.size) this.owners!.delete(pid);
   }
+  private cancelRequest(pid: number, directory: string, id: number): void {
+    const requests = this.owners?.get(pid);
+    if (!requests) return;
+    const request = requests.get(id);
+    // Structured-clone SAB wrappers differ: ownership is caller/directory/id.
+    if (request?.directory !== directory) return;
+    atomicsStore(request.cells, 0, 2);
+    requests.delete(id);
+    request.cancel?.();
+    if (!requests.size) this.owners!.delete(pid);
+  }
   dispose(): void {
     for (const pid of this.owners?.keys() ?? []) this.revoke(pid);
   }
@@ -67,18 +78,11 @@ export class WorkerExecutableAccess {
     const cells = new Int32ArrayConstructor(completion),
       state = workerProcessState(sender),
       directory = workerProcessDirectoryId(sender);
-    let requests = this.owners?.get(state.pid);
     if (message.operation === "access-cancel") {
-      const request = requests?.get(id);
-      // Structured-clone SAB wrappers differ: ownership is caller/directory/id.
-      if (request?.directory === directory) {
-        atomicsStore(request.cells, 0, 2);
-        requests!.delete(id);
-        request.cancel?.();
-        if (!requests!.size) this.owners!.delete(state.pid);
-      }
+      this.cancelRequest(state.pid, directory, id);
       return;
     }
+    let requests = this.owners?.get(state.pid);
     if (atomicsLoad(cells, 0) !== 0) return;
     const publish = (result: number) => {
       atomicsStore(cells, 1, result);

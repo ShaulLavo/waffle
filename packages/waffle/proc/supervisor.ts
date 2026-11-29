@@ -79,6 +79,7 @@ import {
   type ProcessLifecycle,
   type CommandProcessContext,
   type ProcessExit,
+  type DescriptorBinding,
   type ProcessHandle,
   type SpawnRequest,
   type ExecRequest,
@@ -154,9 +155,8 @@ export interface RootProcessOptions extends SpawnReservation {
   foreground?: boolean;
 }
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
-  const word = isInstance(source, TaggedCells)
-    ? source
-    : isInt32Array(source)
+  const word =
+    isInstance(source, TaggedCells) || isInt32Array(source)
       ? source
       : new Int32ArrayConstructor(source ?? allocateSharedControl(4));
   if (
@@ -192,6 +192,50 @@ function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
   if (source.resource.kind === "socket")
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
+}
+
+function descriptorForProcess(
+  source: Descriptor,
+  pid: number,
+  revocations: Set<() => void>,
+): Descriptor {
+  const resource = source.resource;
+  if ((resource.kind !== "pipe" && resource.kind !== "terminal") || !resource.forProcess)
+    return source;
+  const owned = resource.forProcess(pid);
+  const target =
+    owned === resource
+      ? source
+      : {
+          ...source,
+          resource: owned,
+          description: new OpenDescription(owned, () => owned.close?.()),
+        };
+  if (owned.revoke) revocations.add(() => owned.revoke!());
+  return target;
+}
+
+function inheritSpawnDescriptors(
+  pid: number,
+  bindings: readonly DescriptorBinding[],
+  parentDescriptors: DescriptorTable,
+  descriptors: DescriptorTable,
+  revocations: Set<() => void>,
+): void {
+  const inherited = new Map<OpenDescription, Descriptor>();
+  for (const binding of bindings) {
+    const source = parentDescriptors.get(binding.parent)!;
+    let target = inherited.get(source.description);
+    if (!target) {
+      target = descriptorForProcess(source, pid, revocations);
+      inherited.set(source.description, target);
+    }
+    descriptors.inherit(binding.child, {
+      ...target,
+      rightsBase: source.rightsBase,
+      rightsInheriting: source.rightsInheriting,
+    });
+  }
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
@@ -738,34 +782,9 @@ export class ProcessSupervisor {
     if (jobIdentity) this.table.adoptJobIdentity(job, jobIdentity);
     this.checkJobAdmission(job, admitted);
     const descriptors = new DescriptorTable();
-    const inherited = new Map<OpenDescription, Descriptor>();
     const revocations = new Set<() => void>();
     try {
-      for (const binding of request.fds) {
-        const source = parentDescriptors.get(binding.parent)!;
-        let target = inherited.get(source.description);
-        if (!target) {
-          const resource = source.resource;
-          if ((resource.kind === "pipe" || resource.kind === "terminal") && resource.forProcess) {
-            const owned = resource.forProcess(pid);
-            target =
-              owned === resource
-                ? source
-                : {
-                    ...source,
-                    resource: owned,
-                    description: new OpenDescription(owned, () => owned.close?.()),
-                  };
-            if (owned.revoke) revocations.add(() => owned.revoke!());
-          } else target = source;
-          inherited.set(source.description, target);
-        }
-        descriptors.inherit(binding.child, {
-          ...target,
-          rightsBase: source.rightsBase,
-          rightsInheriting: source.rightsInheriting,
-        });
-      }
+      inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
       this.table.insert(
         {

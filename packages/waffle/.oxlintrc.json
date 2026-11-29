@@ -94,7 +94,7 @@
       }
     },
     {
-      "files": ["fs/indexeddb.ts", "proc/supervisor.ts"],
+      "files": ["fs/indexeddb.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -118,36 +118,9 @@
       }
     },
     {
-      "files": ["proc/abi.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 36,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
-      "files": ["proc/worker-access.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 31,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": [
         "browser/process-broker.ts",
         "fs/client.ts",
-        "proc/abi.ts",
-        "proc/supervisor.ts",
-        "proc/worker-broker.ts",
         "tests/process-recycling-browser-runner.ts"
       ],
       "rules": {
@@ -209,13 +182,6 @@
         "fs/watch-service.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
-        "proc/abi.ts",
-        "proc/access.ts",
-        "proc/node-wasi.ts",
-        "proc/registry.ts",
-        "proc/supervisor.ts",
-        "proc/worker-broker.ts",
-        "proc/worker-pipes.ts",
         "tests/fixtures/nested-wasi.ts",
         "tests/fixtures/shared-caller-exec.ts",
         "tests/installer-symlinks-borrow.test.ts",
