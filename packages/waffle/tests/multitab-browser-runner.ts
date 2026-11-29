@@ -1,3 +1,4 @@
+import type {} from "./multitab-workspace-delete-page.js";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { BrowserContext, Page } from "playwright";
@@ -7,7 +8,6 @@ import {
   type engines,
 } from "../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
-import type {} from "./multitab-workspace-delete-page.js";
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync("/work/cache/ms-playwright")) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = "/work/cache/ms-playwright";
