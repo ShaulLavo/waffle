@@ -11,6 +11,7 @@ const runners = [
   "publication-cross-tab",
   "publication",
   "network",
+  "network-listener",
   "threads-runtime",
   "link",
   "safe-staging",
