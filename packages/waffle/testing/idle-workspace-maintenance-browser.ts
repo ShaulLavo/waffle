@@ -1,4 +1,8 @@
-import { openIdleWorkspace, storedWorkspaces, type IdleWorkspace } from "../index.js";
+import {
+  openIdleWorkspace,
+  storedWorkspaces,
+  type OpenIdleWorkspaceResult,
+} from "@waffle-os/runtime/workspaces";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { idle, request, seed } from "./idle-workspace-fixtures.js";
 import { assert, batch, rejects, type StorageContractCase } from "./storage-browser-helpers.js";
@@ -81,7 +85,7 @@ async function deletionRace(name: string, cancel: boolean): Promise<void> {
   await seed(name);
   const controller = new AbortController();
   const owner = await openIdleWorkspace({ mode: "fast", name }, { signal: controller.signal });
-  assert(typeof owner !== "string", "idle view accepted");
+  assert(typeof owner !== "string" && owner.status === "open", "idle view accepted");
   const blocker = await request(indexedDB.open(name));
   const nativeDelete = IDBFactory.prototype.deleteDatabase;
   const blocked = Promise.withResolvers<void>();
@@ -100,12 +104,14 @@ async function deletionRace(name: string, cancel: boolean): Promise<void> {
     );
     return deletion;
   };
-  let deletion: Promise<unknown> | undefined;
+  let settlement: Promise<"deleted"> | undefined;
   try {
-    deletion = owner.delete().then(
-      () => undefined,
-      (error: unknown) => error,
+    const deletion = await owner.evict();
+    assert(
+      typeof deletion === "object" && deletion.status === "queued",
+      "blocked eviction reported promptly",
     );
+    settlement = deletion.settled;
     await blocked.promise;
     assert(successor, "opener started at the old final-check boundary");
     await successor.requested;
@@ -118,10 +124,9 @@ async function deletionRace(name: string, cancel: boolean): Promise<void> {
     assert(owner.close() === owner.close(), "close joins the non-cancellable deletion");
     assert(!successor.settled, "cancellation does not release maintenance");
     blocker.close();
-    const outcome = await deletion;
+    const outcome = await settlement;
     assert(removed, "native deletion completed before maintenance release");
-    if (cancel) assert(outcome === controller.signal.reason, "cancellation identity retained");
-    else assert(outcome === undefined, "delete reports actual success");
+    assert(outcome === "deleted", "settlement reports the native outcome after cancellation");
     const writer = await successor.opened;
     try {
       assert((await writer.load()) === undefined, "successor sees a new tree after deletion");
@@ -141,7 +146,7 @@ async function deletionRace(name: string, cancel: boolean): Promise<void> {
   } finally {
     IDBFactory.prototype.deleteDatabase = nativeDelete;
     blocker.close();
-    await deletion;
+    await settlement;
     await owner.close().catch(() => {});
     const writer = await successor?.opened;
     await writer?.close();
@@ -155,7 +160,7 @@ async function abortedNativeOpen(name: string): Promise<void> {
   const gate = gatedIndexedDB(factory);
   const controller = new AbortController();
   Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: gate.factory });
-  let owner: IdleWorkspace | "busy" | "missing" | undefined;
+  let owner: OpenIdleWorkspaceResult | undefined;
   const pending = openIdleWorkspace({ mode: "fast", name }, { signal: controller.signal });
   let successor: ReturnType<typeof observedOpener> | undefined;
   try {
@@ -178,7 +183,7 @@ async function abortedNativeOpen(name: string): Promise<void> {
     if (descriptor) Object.defineProperty(globalThis, "indexedDB", descriptor);
     else Reflect.deleteProperty(globalThis, "indexedDB");
     owner = await pending.catch(() => undefined);
-    if (owner && typeof owner !== "string") await owner.close();
+    if (owner && typeof owner !== "string" && owner.status === "open") await owner.close();
     await (await successor?.opened)?.close();
   }
 }
@@ -239,7 +244,7 @@ export function idleMaintenanceCases(): StorageContractCase[] {
         const before = (await navigator.storage.estimate()).usage;
         const owner = await idle(name);
         try {
-          await owner.delete();
+          await owner.evict();
         } finally {
           await owner.close();
         }

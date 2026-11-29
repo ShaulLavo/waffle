@@ -65,3 +65,17 @@ test("the filesystem worker itself still loads every filesystem-worker module", 
   const inputs = await eagerInputs("browser/fs-worker.ts");
   for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(true);
 });
+
+test("workspace administration is independent of runtime and keeps storage engines lazy", async () => {
+  const entry = "workspaces.ts";
+  const eager = await eagerInputs(entry);
+  for (const path of filesystemWorkerOnly) expect(eager.has(path), path).toBe(false);
+  const built = await Bun.build({
+    entrypoints: [resolve(root, entry)],
+    target: "browser",
+    metafile: true,
+  });
+  if (!built.success || !built.metafile) throw new Error("Could not build the workspace entry");
+  const modules = Object.keys(built.metafile.inputs).map((path) => relative(root, resolve(path)));
+  expect(modules).not.toContain("runtime.ts");
+});

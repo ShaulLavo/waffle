@@ -1,6 +1,5 @@
 import { maintenanceLock } from "../fs/storage-maintenance.js";
-import { openIdle } from "../fs/idle-owner.js";
-import type { IdleWorkspace } from "../fs/storage/idle-workspace.js";
+import { openIdleWorkspace, type IdleWorkspace } from "@waffle-os/runtime/workspaces";
 import { assert, type StorageContractCase } from "./storage-browser-helpers.js";
 import { idle, seed, request } from "./idle-workspace-fixtures.js";
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";
@@ -28,17 +27,18 @@ if (globalThis.location?.hash === "#waffle-release-peer") {
         postMessage({ result: "closed" });
         return;
       }
-      const acquired =
-        data.kind === "maintenance"
-          ? await maintenanceLock(navigator.locks, data.name, "shared")
-          : await openIdle(data.name);
-      assert(typeof acquired !== "string", `peer acquisition returned ${acquired}`);
-      owned = acquired;
+      owned =
+        data.kind === "maintenance" ? await acquireMaintenance(data.name) : await idle(data.name);
       postMessage({ result: "held" });
     } catch (error) {
       postMessage({ error: String(error) });
     }
   };
+}
+async function acquireMaintenance(name: string): Promise<Lease> {
+  const lease = await maintenanceLock(navigator.locks, name, "shared");
+  assert(lease !== "busy", "peer maintenance claim");
+  return lease;
 }
 function closePeer(owned: Lease | IdleWorkspace): Promise<void> {
   return "release" in owned ? owned.release() : owned.close();
@@ -75,8 +75,9 @@ async function releasedTrial(peer: ReleasePeer, name: string, kind: Kind): Promi
   const busy =
     kind === "maintenance"
       ? await maintenanceLock(navigator.locks, name, "exclusive")
-      : await openIdle(name);
-  if (typeof busy !== "string") await closePeer(busy);
+      : await openIdleWorkspace({ mode: "fast", name });
+  if (typeof busy !== "string" && ("release" in busy || busy.status === "open"))
+    await closePeer(busy);
   assert(busy === "busy", "positive control must be busy while peer holds ownership");
   await peer.call({ kind: "close" }, "closed");
   if (kind === "maintenance") {

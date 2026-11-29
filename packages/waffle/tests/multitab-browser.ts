@@ -268,14 +268,15 @@ const api = {
 
   async openIdleStatus(name: string) {
     const res = await openIdleWorkspace({ mode: "fast", name });
-    if (typeof res === "string") return res;
+    if (typeof res === "string" || res.status === "unreadable") return res;
     const files = await res.listFiles("/");
     await res.close();
     return { status: "opened", files };
   },
 
   async deleteWsStatus(name: string) {
-    return deleteWorkspace({ mode: "fast", name });
+    const result = await deleteWorkspace({ mode: "fast", name });
+    return typeof result === "string" ? result : result.settled;
   },
 
   async measureLegacyOpen(name: string) {
