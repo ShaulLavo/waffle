@@ -156,11 +156,9 @@ function checkReport(value: unknown, stage: string | undefined): void {
     !sample(value.after)
   )
     throw new Error(`Incomplete mixed notification report ${stage}`);
-  const source = stage.startsWith("fs-")
-    ? "filesystem"
-    : stage.startsWith("network")
-      ? "network"
-      : "process";
+  let source: "filesystem" | "network" | "process" = "process";
+  if (stage.startsWith("fs-")) source = "filesystem";
+  else if (stage.startsWith("network")) source = "network";
   if (
     value.before[source] === value.after[source] ||
     (!stage.endsWith("-parked") &&

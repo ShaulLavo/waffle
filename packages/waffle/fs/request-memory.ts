@@ -1,17 +1,11 @@
 import { FilesystemError } from "../core/filesystem.js";
-import { FilesystemSection } from "./section.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 import type { FilesystemConnection, FilesystemIdentity } from "./protocol.js";
 import type { ArenaSource, Headroom } from "../memory/reservations.js";
 import {
   Int32ArrayConstructor,
   BigInt64ArrayConstructor,
-  BigIntConstructor,
-  Uint8ArrayConstructor,
-  typedArrayFill,
   typedArrayLength,
-  arrayBufferLength,
-  RangeErrorConstructor,
-  SharedArrayBufferConstructor,
   objectFreeze,
   atomicsLoad,
   atomicsStore,
@@ -19,6 +13,14 @@ import {
   atomicsExchange,
   atomicsCompareExchange,
   atomicsNotify,
+} from "../proc/intrinsics/core.js";
+import {
+  BigIntConstructor,
+  Uint8ArrayConstructor,
+  typedArrayFill,
+  arrayBufferLength,
+  RangeErrorConstructor,
+  SharedArrayBufferConstructor,
   atomicsWaitAsyncFor,
   sharedArrayBufferByteLength,
   sharedArrayBufferMaxByteLength,
@@ -31,7 +33,7 @@ import {
   WeakMapConstructor,
   weakMapGet,
   weakMapSet,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 
 import { PAGE } from "./shared-capacity.js";
 

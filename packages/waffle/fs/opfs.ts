@@ -4,7 +4,8 @@ import {
   type IdentityReservation,
   type StoredReservation,
 } from "./file-identity.js";
-import { OPFS_FORMAT } from "./vfs-format.js";
+import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "./vfs-format.js";
+import { RAW_BYTES_NAMESPACE_METADATA_POLICY } from "./namespace-budget.js";
 import { VfsError } from "./vfs.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 /*
@@ -19,7 +20,7 @@ import {
   type PayloadRetention,
   type ReaderMetadataBudget,
   snapshotBatch,
-  decodeSnapshot,
+  decodeSnapshotWithFormat,
   encodeSnapshot,
   validatePersistedIndex,
   validatePersistedNode,
@@ -69,6 +70,7 @@ type CloseOutcome = { kind: "closed" } | FailedClose;
 interface Snapshot {
   name: string;
   index: PersistedIndex;
+  legacy: boolean;
 }
 const encoder = new TextEncoder();
 const BACKOFF_MS = [5, 10, 20, 40, 80];
@@ -159,6 +161,7 @@ async function readSnapshot<T>(
  * A checkpoint closes payloads without flushing each one; explicit flush(keys) fsyncs those
  * payloads and then the naming snapshot. No payload is read while loading the index. */
 export class OpfsStorage implements StorageBackend {
+  readonly metadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY;
   private tail: Promise<void> = Promise.resolve();
   private readonly readers = new PayloadRetentions();
   private readonly readerWork = new Set<Promise<unknown>>();
@@ -665,11 +668,17 @@ export class OpfsStorage implements StorageBackend {
     let existed = false,
       ordinarySnapshotExisted = false;
     const snapshots: Snapshot[] = [];
-    let formatPresent = false;
+    let currentFormatPresent = false;
+    let legacyFormatPresent = false;
     for await (const [name, handle] of this.metadata.entries()) {
       if (this.readIdentityMarker(name, handle.kind)) continue;
-      if (isFormatEntry(name, handle.kind)) {
-        formatPresent = true;
+      const format = classifyFormatEntry(name, handle.kind);
+      if (format === "current") {
+        currentFormatPresent = true;
+        continue;
+      }
+      if (format === "legacy") {
+        legacyFormatPresent = true;
         continue;
       }
       if (handle.kind !== "file" || !name.startsWith("snapshot-"))
@@ -689,14 +698,15 @@ export class OpfsStorage implements StorageBackend {
         if (error instanceof SyntaxError) continue;
         throw error;
       }
-      const index = await decodeSnapshot(record);
-      if (index) snapshots.push({ name, index });
+      const decoded = await decodeSnapshotWithFormat(record);
+      if (decoded) snapshots.push({ name, index: decoded.index, legacy: decoded.legacy });
     }
-    if (!existed && !formatPresent) await this.assertEmptyData();
+    if (!existed && !currentFormatPresent && !legacyFormatPresent) await this.assertEmptyData();
     snapshots.sort(
       (a, b) =>
         b.index.generation - a.index.generation ||
-        Number(a.name === "snapshot-initial.json") - Number(b.name === "snapshot-initial.json"),
+        Number(a.name === "snapshot-initial.json") - Number(b.name === "snapshot-initial.json") ||
+        Number(a.legacy) - Number(b.legacy),
     );
     if (!snapshots.length && ordinarySnapshotExisted)
       throw new VfsError(
@@ -707,6 +717,40 @@ export class OpfsStorage implements StorageBackend {
     // A torn initial empty baseline means no payload write or committed namespace ever started.
     if (!snapshots.length && existed)
       await this.metadata.removeEntry("snapshot-initial.json").catch(() => {});
+    // Write the mandatory new format marker BEFORE publishing any migrated generation so old
+    // runtimes refuse even while an old recovery snapshot still sits beside it.
+    if (!currentFormatPresent) {
+      await this.write(
+        await this.metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true }),
+        new Uint8Array(),
+        true,
+      );
+    }
+    const newest = snapshots[0];
+    if (newest?.legacy) {
+      const migrated: PersistedIndex = {
+        version: 1,
+        generation: newest.index.generation + 1,
+        root: newest.index.root,
+        nodes: newest.index.nodes,
+      };
+      const migratedName = `snapshot-${migrated.generation}-${crypto.randomUUID()}.json`;
+      const record = encoder.encode(JSON.stringify(await encodeSnapshot(migrated)));
+      try {
+        await this.write(
+          await this.metadata.getFileHandle(migratedName, { create: true }),
+          record,
+          true,
+        );
+      } catch (error) {
+        await this.metadata.removeEntry(migratedName).catch(() => {});
+        throw translate(error, "migrate snapshot");
+      }
+      snapshots.unshift({ name: migratedName, index: migrated, legacy: false });
+    }
+    if (legacyFormatPresent) {
+      await this.metadata.removeEntry(`format-${LEGACY_OPFS_FORMAT}`).catch(() => {});
+    }
     this.snapshots = snapshots.slice(0, 2);
     // A freshly created workspace has no interrupted attempts to collect. Avoid enumerating
     // its just-written corpus; reopened workspaces sweep only after their next checkpoint.
@@ -717,14 +761,6 @@ export class OpfsStorage implements StorageBackend {
     // Reload cannot infer physical durability from a previous close-only checkpoint. Only the
     // current tree, not obsolete rollback-only payloads, is owed by a global fsync.
     if (this.snapshots[0]) this.dirty = new Set(keys(this.snapshots[0].index));
-    // Identity is in the directory entry, so an interrupted marker payload cannot tear it.
-    // Adopt the legacy layout only after validating its recoverable snapshots.
-    if (!formatPresent)
-      await this.write(
-        await this.metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true }),
-        new Uint8Array(),
-        true,
-      );
     this.readers.recovery(new Set(this.snapshots.flatMap((snapshot) => keys(snapshot.index))));
     this.initialized = true;
   }
@@ -804,7 +840,7 @@ export class OpfsStorage implements StorageBackend {
           encoder.encode(JSON.stringify(await encodeSnapshot(empty))),
           true,
         );
-        this.snapshots = [{ name: "snapshot-initial.json", index: empty }];
+        this.snapshots = [{ name: "snapshot-initial.json", index: empty, legacy: false }];
       }
       await parallel(Array.from(batch.data), this.concurrency, async ([key, bytes]) => {
         if (this.known.has(key)) {
@@ -833,7 +869,7 @@ export class OpfsStorage implements StorageBackend {
       throw translate(error, "persist");
     }
     const previous = this.snapshots[0];
-    this.snapshots = [{ name, index }].concat(previous ? [previous] : []);
+    this.snapshots = [{ name, index, legacy: false }].concat(previous ? [previous] : []);
     for (const [key, bytes] of batch.data) {
       this.known.set(key, bytes.length);
       this.dirty.add(key);
@@ -928,13 +964,13 @@ export class OpfsStorage implements StorageBackend {
   }
 }
 
-function isFormatEntry(name: string, kind: string): boolean {
-  if (!name.startsWith("format-")) return false;
-  if (name !== `format-${OPFS_FORMAT}` || kind !== "file")
-    throw new VfsError(
-      "INVALID_VFS_FORMAT",
-      "opfs-memory",
-      "Incompatible OPFS filesystem format identity",
-    );
-  return true;
+function classifyFormatEntry(name: string, kind: string): "current" | "legacy" | undefined {
+  if (!name.startsWith("format-")) return undefined;
+  if (kind === "file" && name === `format-${OPFS_FORMAT}`) return "current";
+  if (kind === "file" && name === `format-${LEGACY_OPFS_FORMAT}`) return "legacy";
+  throw new VfsError(
+    "INVALID_VFS_FORMAT",
+    "opfs-memory",
+    "Incompatible OPFS filesystem format identity",
+  );
 }

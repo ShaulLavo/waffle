@@ -1,20 +1,40 @@
-import { expect, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
+import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/core/open-file";
+import type {
+  FilesystemIdentity,
+  FilesystemSection as PublicSection,
+  isRevoked as publicIsRevoked,
+} from "@waffle-os/runtime/fs/protocol";
 
 import * as Intrinsics from "../proc/intrinsics.ts";
 import * as CoreIntrinsics from "../proc/intrinsics/core.ts";
 import * as HostIntrinsics from "../proc/intrinsics/host.ts";
-import { ProcessError, ProcessErrno } from "../proc/errors.ts";
+import { TaggedCells, controlWait } from "../core/control/cells.ts";
+import {
+  TaggedCells as PublicTaggedCells,
+  controlWait as publicControlWait,
+} from "../proc/control.ts";
+import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import { ProcessError as TypesError, ProcessErrno as TypesErrno } from "../proc/types.ts";
 import { ProcessError as PublicError, ProcessErrno as PublicErrno } from "../proc/index.ts";
-import { FilesystemSection, isRevoked } from "../fs/section.js";
+import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
 import {
   FilesystemSection as ProtocolSection,
   isRevoked as protocolRevoked,
 } from "../fs/protocol.js";
 
 const root = resolve(import.meta.dir, "..");
+
+test("public filesystem helpers accept the full identity", () => {
+  expectTypeOf<Parameters<typeof publicIsRevoked>[0]>().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<
+    ConstructorParameters<typeof PublicSection>[0]
+  >().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<Parameters<typeof shareDirectoryOfd>[1]>().toEqualTypeOf<FilesystemIdentity>();
+  expectTypeOf<Parameters<typeof shareFileResource>[1]>().toEqualTypeOf<FilesystemIdentity>();
+});
 
 test("full core omits unrelated host captures, signal constants and publication initialization", async () => {
   const built = await Bun.build({
@@ -61,7 +81,9 @@ test("intrinsic barrel reexports the original capture and helper identities", ()
   }
 });
 
-test("error and filesystem reexports preserve constructor and function identity", () => {
+test("control and filesystem reexports preserve constructor and function identity", () => {
+  expect(PublicTaggedCells).toBe(TaggedCells);
+  expect(publicControlWait).toBe(controlWait);
   expect(TypesError).toBe(ProcessError);
   expect(PublicError).toBe(ProcessError);
   expect(TypesErrno).toBe(ProcessErrno);

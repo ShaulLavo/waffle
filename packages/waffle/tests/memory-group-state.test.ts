@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
 import { MemoryGroups, type MemberLease } from "../group/state.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 
 const MiB = 1024 * 1024;
 

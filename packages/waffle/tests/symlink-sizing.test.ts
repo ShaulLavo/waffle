@@ -9,6 +9,7 @@ import {
   nodeMetadata,
   type NamespacePage,
 } from "../fs/workspace-protocol.js";
+import { pathByteLength } from "../core/path-bytes.js";
 import { WORKSPACE_LIMITS } from "../fs/workspace-types.js";
 
 const encoder = new TextEncoder();
@@ -68,30 +69,28 @@ const targets = [
   "\0",
   "ascii",
   "\u007f\u0080\u07ff\u0800\uffff",
-  "\ud800",
-  "\udbff",
-  "\udc00",
-  "\udfff",
+  "\udc80",
+  "\udcff",
+  "\udced\udca0\udc80",
   "\ud800\udc00",
   "\udbff\udfff",
   "a😀b",
-  "\ud800a\udc00",
-  "\udc00\ud800",
-  "\ud800\ud800\udc00\udc00",
+  "\udc80a\udcff",
   "./missing//../a\\b",
   '\u0001\t\n\r"\\',
 ];
 
-test.each(targets)("node sizes match TextEncoder for raw target %j", (target) => {
-  expect(nodeSize(newSymlink(target))).toBe(encoder.encode(target).length);
+test.each(targets)("node sizes match pathByteLength for canonical target %j", (target) => {
+  expect(nodeSize(newSymlink(target))).toBe(pathByteLength(target));
 });
 
-test("mixed raw UTF-16 strings retain TextEncoder sizes", () => {
+test("symlink size charges each escaped byte once alongside UTF-8 scalars", () => {
   let seed = 68;
   for (let sample = 0; sample < 256; sample++) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    const target = String.fromCharCode(seed & 0xffff, seed >>> 16, 0xd800, sample, 0xdc00);
-    expect(nodeSize(newSymlink(target))).toBe(encoder.encode(target).length);
+    const text = String.fromCodePoint(seed % 0xd800, 0x10000 + (seed >>> 16), sample);
+    const target = text + String.fromCharCode(0xdc80 + (sample % 128));
+    expect(nodeSize(newSymlink(target))).toBe(encoder.encode(text).length + 1);
   }
 });
 
@@ -120,7 +119,7 @@ test.each(targets.filter((target) => target && !target.includes("\0")))(
         selected: true,
         kind: "symlink",
         target,
-        size: encoder.encode(target).length,
+        size: pathByteLength(target),
         mode: 0o640,
         mtime: 123,
       });
@@ -150,8 +149,16 @@ test("protocol keeps invalid-target and wrong-size errors", () => {
   expect(nodeMetadata({ kind: "directory", size: 0 })).toEqual({ kind: "directory" });
 });
 
+test("a symlink's metadata uses the size of the original target bytes", () => {
+  const target = "\udc80\udc81\ufffd";
+  expect(nodeMetadata({ kind: "symlink", target, size: 5 })).toEqual({ kind: "symlink", target });
+  expect(() => nodeMetadata({ kind: "symlink", target, size: 9 })).toThrow(
+    expect.objectContaining({ errno: 29 }),
+  );
+});
+
 function pageCharge(target: string): number {
-  return 198 + 2 * target.length + encoder.encode(target).length;
+  return 198 + 2 * target.length + pathByteLength(target);
 }
 
 function boundary(target: string, pageBytes: number, fits: boolean): void {
@@ -169,7 +176,7 @@ function boundary(target: string, pageBytes: number, fits: boolean): void {
     }
     if (page.kind !== "entries") throw new Error(`unexpected ${page.kind}`);
     expect(page.entries).toHaveLength(1);
-    expect(page.entries[0]).toMatchObject({ target, size: encoder.encode(target).length });
+    expect(page.entries[0]).toMatchObject({ target, size: pathByteLength(target) });
     expect(cursor.next()).toEqual({ kind: "complete", cut: value.cut });
     expect(value.reads).toEqual(["dir", "symlink"]);
     expect(cursor.resources()).toEqual(released);
@@ -179,22 +186,22 @@ function boundary(target: string, pageBytes: number, fits: boolean): void {
 }
 
 test("exact and one-byte-over tightened pages retain the same pressure category", () => {
-  const target = "😀\ud800\u0001";
+  const target = "😀\udc80\u0001";
   boundary(target, pageCharge(target), true);
   boundary(target, pageCharge(target) - 1, false);
 });
 
 test("default page boundary admits exact charge and refuses one byte over", () => {
-  const target = "a".repeat(21778) + "é";
+  const target = "a".repeat(65470);
   expect(pageCharge(target)).toBe(WORKSPACE_LIMITS.pageBytes);
   boundary(target, WORKSPACE_LIMITS.pageBytes, true);
-  const over = target.slice(0, -1) + "\ud800";
+  const over = "a".repeat(65469) + "é";
   expect(pageCharge(over)).toBe(WORKSPACE_LIMITS.pageBytes + 1);
   boundary(over, WORKSPACE_LIMITS.pageBytes, false);
 });
 
 test("byte-full pages defer the link once without lost or duplicate metadata", () => {
-  const target = "😀\ud800\n";
+  const target = "😀\udc80\n";
   const value = fixture(target);
   const cursor = new NamespaceCursor(value.source, {}, undefined, {
     pageBytes: pageCharge(target),

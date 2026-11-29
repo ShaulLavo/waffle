@@ -284,11 +284,11 @@ test("registration capture excludes a real DIRECT worker until cursor and subscr
   }
 }, 10000);
 
-test("unrepresentable UTF8 names overflow without changing or failing the filesystem mutation", async () => {
+test("names beyond the watch byte bound overflow without failing the filesystem mutation", async () => {
   const f = await fixture();
   try {
     const watch = await f.page.watch(f.root);
-    const name = "bad\ud800";
+    const name = "é".repeat(513);
     const handle = await file(f.guest, f.guestRoot, name);
     expect(typeof handle).toBe("number");
     expect((await f.guest.asyncCall("resolve", [f.guestRoot, name])).node).toBe(handle);

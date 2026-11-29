@@ -80,16 +80,16 @@ export function multitabScope(implementation: MultiTabImplementation, name: stri
   return `${implementation}:${encodeURIComponent(name)}`;
 }
 export function controlChannelName(scope: string): string {
-  return `waffle:multitab:v1:ctrl:${scope}`;
+  return `waffle:multitab:v2:ctrl:${scope}`;
 }
 export function peerChannelName(scope: string, hostTerm: bigint, peerId: string): string {
-  return `waffle:multitab:v1:peer:${scope}:${hostTerm.toString(16)}:${peerId}`;
+  return `waffle:multitab:v2:peer:${scope}:${hostTerm.toString(16)}:${peerId}`;
 }
 export function electionLockName(scope: string): string {
   return `waffle:multitab:v1:host:${scope}`;
 }
 export function attachClaimPrefix(scope: string): string {
-  return `waffle:multitab:v1:attach-claim:${scope}:`;
+  return `waffle:multitab:v2:attach-claim:${scope}:`;
 }
 export function attachClaimLockName(scope: string, attemptId: string, mode: string): string {
   return `${attachClaimPrefix(scope)}${attemptId}:${mode}`;
@@ -102,16 +102,16 @@ export function parseAttachClaimAttemptId(scope: string, lockName: string): stri
   return sep > 0 ? rest.slice(0, sep) : undefined;
 }
 export function aliveLockPrefix(scope: string): string {
-  return `waffle:multitab:v1:alive:${scope}:`;
+  return `waffle:multitab:v2:alive:${scope}:`;
 }
 export function aliveLockName(scope: string, attemptId: string): string {
   return `${aliveLockPrefix(scope)}${attemptId}`;
 }
 export function peerAliveLockName(scope: string, peerId: string): string {
-  return `waffle:multitab:v1:peer-alive:${scope}:${peerId}`;
+  return `waffle:multitab:v2:peer-alive:${scope}:${peerId}`;
 }
 export function recoverLockName(scope: string): string {
-  return `waffle:multitab:v1:recover:${scope}`;
+  return `waffle:multitab:v2:recover:${scope}`;
 }
 export function storageLockNameFor(implementation: MultiTabImplementation, name: string): string {
   return implementation === "indexeddb"

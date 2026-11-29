@@ -1,9 +1,11 @@
 import { createRequire } from "node:module";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, resolve } from "node:path";
 import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import * as native from "../../proc/intrinsics.ts";
 
-const processRoot = new URL("../../proc/", import.meta.url).pathname;
+const processRoot = fileURLToPath(new URL("../../proc/", import.meta.url));
+const controlCells = resolve(processRoot, "../core/control/cells.ts");
 const require = createRequire(import.meta.url);
 const modules = readdirSync(processRoot).filter(
   (name) => name.endsWith(".ts") && name !== "intrinsics.ts",
@@ -66,8 +68,9 @@ export async function isolatedProcess() {
           }));
           build.onResolve({ filter: /^(?:\.\.?\/|\/)/ }, (args) => {
             const path = resolve(args.resolveDir || dirname(args.importer), args.path);
-            if (!path.startsWith(processRoot.endsWith(sep) ? processRoot : processRoot + sep))
-              return { path, external: true };
+            return path.startsWith(processRoot) || path === controlCells
+              ? undefined
+              : { path, external: true };
           });
           build.onLoad(
             { filter: /\/proc\/(?:intrinsics\.ts|intrinsics\/core\.ts|intrinsics\/host\.ts)$/ },

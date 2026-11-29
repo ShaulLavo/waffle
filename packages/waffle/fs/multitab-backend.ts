@@ -3444,7 +3444,14 @@ export class MultiTabBackend implements FilesystemBackend {
         await this.inspectBrokerAfterBusy(signal);
         return undefined;
       }
-      return meta ?? { epoch: 0, lastExclusiveEpoch: 0 };
+      if (!meta) {
+        this.role = "waiting";
+        this.phase = "waiting-storage";
+        this.notifyState("waiting");
+        await delay(this.timings.waitPollMs, signal);
+        return undefined;
+      }
+      return meta;
     } catch (_error) {
       if (signal.aborted || this.disposing) throw abortError();
       if (probe.responded()) {

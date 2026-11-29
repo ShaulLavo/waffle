@@ -1,5 +1,6 @@
-import { Int32ArrayConstructor } from "../proc/intrinsics.js";
+import { Int32ArrayConstructor } from "../proc/intrinsics/core.js";
 import { cooperativeResolveOptions } from "../core/filesystem.js";
+import { isCanonicalPath, pathByteLength, wtf8ByteLength } from "../core/path-bytes.js";
 import { FilesystemClient, type FilesystemCompletion } from "./client.js";
 import { localPublication } from "./publication-internal.js";
 import { mutationIntent, mutationValue, type MutationId } from "./publication.js";
@@ -62,8 +63,9 @@ function argumentSize(value: unknown, budget: number, depth = 0): number {
   // File times; the operation that takes one checks its range.
   if (typeof value === "bigint") return 24;
   if (typeof value === "string") {
-    if (value.length > budget) throw new FilesystemError(6);
-    return value.length * 3 + 4;
+    const rawLength = isCanonicalPath(value) ? pathByteLength(value) : wtf8ByteLength(value);
+    if (rawLength > budget) throw new FilesystemError(6);
+    return rawLength + 16;
   }
   if (typeof value !== "object") throw new FilesystemError(28);
   if (value instanceof Map) return mapArgumentSize(value, budget, depth);

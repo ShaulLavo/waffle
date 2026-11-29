@@ -29,6 +29,9 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
   assert.ok(!byId.get("coreutils-stateless-crates-rust")?.commands.includes("clear"));
+  assert.equal(byId.get("grep-freebsd-c")?.status, "shared-crt");
+  assert.equal(byId.get("awk-onetrueawk-c")?.status, "shared-crt");
+  assert.equal(byId.get("diffutils-gnu-c")?.status, "shared-crt");
 });
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {

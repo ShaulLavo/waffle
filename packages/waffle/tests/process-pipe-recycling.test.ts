@@ -39,37 +39,38 @@ test("3001 pipe-backed child lifetimes reuse two owner slots and root exit leave
   registry.registerProcess(1);
   let completed = 0;
   let stale: ReturnType<typeof attachPipeEndpoint> | undefined;
-  try {
-    for (let pid = 2; pid <= 3002; pid++) {
-      registry.registerProcess(pid);
-      const controller = new PipeController({
-        capacity: 8,
-        maxWriters: 1,
-        maxReaders: 1,
-        registry: cloned,
-        relay: "manual",
-      });
-      try {
-        const reader = controller.retain(pid, "read"),
-          writer = controller.retain(pid, "write");
-        if (pid === 2) stale = attachPipeEndpoint(structuredClone(writer.handle()));
-        broker.attach(structuredClone(reader.handle()));
-        expect(writer.tryWrite([bytes])).toBe(1);
-        expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
-        // No guest closes its descriptors. The host fence alone freezes and retires them.
-        registry.revoke(pid);
-        registry.collectProcess(pid);
-        broker.pump();
-        expect(writer.tryWrite([bytes])).toBe(-PipeErrno.BADF);
-        expect(cloned.isRevoked(pid)).toBe(true);
-        expect(registry.processCount).toBe(1);
-        expect(broker.size).toBe(0);
-        completed++;
-      } finally {
-        registry.collectProcess(pid);
-        controller.dispose();
-      }
+  function recycleChild(pid: number): void {
+    registry.registerProcess(pid);
+    const controller = new PipeController({
+      capacity: 8,
+      maxWriters: 1,
+      maxReaders: 1,
+      registry: cloned,
+      relay: "manual",
+    });
+    try {
+      const reader = controller.retain(pid, "read"),
+        writer = controller.retain(pid, "write");
+      if (pid === 2) stale = attachPipeEndpoint(structuredClone(writer.handle()));
+      broker.attach(structuredClone(reader.handle()));
+      expect(writer.tryWrite([bytes])).toBe(1);
+      expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
+      // No guest closes its descriptors. The host fence alone freezes and retires them.
+      registry.revoke(pid);
+      registry.collectProcess(pid);
+      broker.pump();
+      expect(writer.tryWrite([bytes])).toBe(-PipeErrno.BADF);
+      expect(cloned.isRevoked(pid)).toBe(true);
+      expect(registry.processCount).toBe(1);
+      expect(broker.size).toBe(0);
+      completed++;
+    } finally {
+      registry.collectProcess(pid);
+      controller.dispose();
     }
+  }
+  try {
+    for (let pid = 2; pid <= 3002; pid++) recycleChild(pid);
     expect(completed).toBe(3001);
     expect(stale!.tryWrite([bytes])).toBe(-PipeErrno.BADF);
     expect(() => cloned.allocate(2)).toThrow("revoked");

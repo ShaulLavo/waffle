@@ -1,24 +1,34 @@
 import type { MemoryBudget } from "./memory-budget.js";
 import { TOTAL_DATA_PAGES } from "./storage-geometry.js";
 import { withPublicationMemory } from "./publication-memory-budget.js";
+import {
+  decodePathBytes,
+  encodePathBytes,
+  hasLoneSurrogate,
+  isCanonicalPath,
+  pathByteLength,
+  writePathBytes,
+} from "../core/path-bytes.js";
 import type { InodeMetadata } from "./workspace-types.js";
 import type { CheckpointPublication } from "./storage.js";
 import { parseFileIdentity, type FileIdentity } from "./file-identity.js";
 import {
   arrayAppend,
+  typedArrayLength,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  reflectApply,
+} from "../proc/intrinsics/core.js";
+import {
   bigintToString,
   Uint8ArrayConstructor,
   DataViewConstructor,
   dataViewGetUint32,
   dataViewSetUint32,
-  typedArrayLength,
-  typedArrayBuffer,
-  typedArrayByteOffset,
   typedArrayByteLength,
   typedArraySubarray,
-  reflectApply,
   typedArraySet,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import type { FilesystemSection } from "./protocol.js";
 import {
   FilesystemError,
@@ -403,14 +413,66 @@ function json(value: unknown, bound: number): Uint8Array {
   if (result.length > bound) throw new FilesystemError(6, "publication record bound exceeded");
   return result;
 }
+function appendTailBytes(
+  tails: Uint8Array[],
+  offset: number,
+  bytes: Uint8Array,
+): { readonly at: number; readonly length: number; readonly next: number } {
+  const length = typedArrayLength(bytes);
+  arrayAppend(tails, bytes);
+  return { at: offset, length, next: offset + length };
+}
+function encodeResultBytes(result: MutationResult, bound: number): Uint8Array {
+  if (result.kind !== "socket-path-binding" || !hasLoneSurrogate(result.name)) {
+    return json(result, bound);
+  }
+  const nameBytes = encodePathBytes(result.name);
+  const header = json({ kind: "socket-path-binding", binding: result.binding }, bound);
+  const total = 5 + typedArrayLength(header) + 4 + typedArrayLength(nameBytes);
+  if (total > bound) throw new FilesystemError(6, "publication record bound exceeded");
+  const framed = new Uint8ArrayConstructor(total);
+  const view = new DataViewConstructor(typedArrayBuffer(framed));
+  framed[0] = 0;
+  dataViewSetUint32(view, 1, typedArrayLength(header), true);
+  typedArraySet(framed, header, 5);
+  dataViewSetUint32(view, 5 + typedArrayLength(header), typedArrayLength(nameBytes), true);
+  typedArraySet(framed, nameBytes, 9 + typedArrayLength(header));
+  return framed;
+}
+function parseCompactResult(bytes: Uint8Array): MutationResult {
+  if (typedArrayLength(bytes) < 9) throw new FilesystemError(29, "invalid publication result");
+  const view = new DataViewConstructor(
+    typedArrayBuffer(bytes),
+    typedArrayByteOffset(bytes),
+    typedArrayByteLength(bytes),
+  );
+  const headerLen = dataViewGetUint32(view, 1, true);
+  if (headerLen > typedArrayLength(bytes) - 9)
+    throw new FilesystemError(29, "invalid publication result");
+  const nameLen = dataViewGetUint32(view, 5 + headerLen, true);
+  if (9 + headerLen + nameLen !== typedArrayLength(bytes))
+    throw new FilesystemError(29, "invalid publication result");
+  const value: unknown = parse(decodeText(typedArraySubarray(bytes, 5, 5 + headerLen)));
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("kind" in value) ||
+    value.kind !== "socket-path-binding" ||
+    !("binding" in value)
+  )
+    throw new FilesystemError(29, "invalid publication result");
+  const name = decodePathBytes(typedArraySubarray(bytes, 9 + headerLen, 9 + headerLen + nameLen));
+  return { kind: "socket-path-binding", binding: socketBinding(value.binding), name };
+}
 function parseResult(bytes: Uint8Array): MutationResult {
+  if (typedArrayLength(bytes) > 0 && bytes[0] === 0) return parseCompactResult(bytes);
   const value: unknown = parse(decodeText(bytes));
   if (!value || typeof value !== "object" || !("kind" in value)) throw new FilesystemError(29);
   if (value.kind === "socket-path-binding" && "binding" in value && "name" in value)
     return {
       kind: "socket-path-binding",
       binding: socketBinding(value.binding),
-      name: text(value.name),
+      name: pathText(value.name),
     };
   if (value.kind === "socket-binding" && "binding" in value)
     return { kind: "socket-binding", binding: socketBinding(value.binding) };
@@ -434,6 +496,127 @@ function parseResult(bytes: Uint8Array): MutationResult {
   )
     return { kind: "append", written: value.written, offset: value.offset };
   throw new FilesystemError(29, "invalid publication result");
+}
+
+function encodeIntentPath(value: string, rawPaths: string[]): number {
+  if (!isCanonicalPath(value)) throw new FilesystemError(28);
+  const index = rawPaths.length;
+  arrayAppend(rawPaths, value);
+  return index;
+}
+
+function stripResolvedPath(resolved: ResolvedPath, rawPaths: string[]) {
+  return {
+    parent: resolved.parent,
+    node: resolved.node,
+    name: encodeIntentPath(resolved.name, rawPaths),
+    trailingSlash: resolved.trailingSlash,
+    terminalDot: resolved.terminalDot,
+  };
+}
+
+function intentHeader(intent: MutationIntent, rawPaths: string[]): unknown {
+  switch (intent.kind) {
+    case "bindSocketPath":
+      return {
+        kind: intent.kind,
+        directory: intent.directory,
+        path: isCanonicalPath(intent.path) ? encodeIntentPath(intent.path, rawPaths) : intent.path,
+        lease: intent.lease,
+      };
+    case "bindSocket":
+      return {
+        kind: intent.kind,
+        parent: intent.parent,
+        name: encodeIntentPath(intent.name, rawPaths),
+        lease: intent.lease,
+      };
+    case "unbindSocket":
+      return {
+        kind: intent.kind,
+        binding: intent.binding,
+        name: encodeIntentPath(intent.name, rawPaths),
+        lease: intent.lease,
+        unlink: intent.unlink,
+      };
+    case "preopen":
+    case "mkdirp":
+      return { kind: intent.kind, path: encodeIntentPath(intent.path, rawPaths) };
+    case "remove":
+      return {
+        kind: intent.kind,
+        path: encodeIntentPath(intent.path, rawPaths),
+        ifContent: intent.ifContent,
+      };
+    case "writeFile":
+      return {
+        kind: intent.kind,
+        path: encodeIntentPath(intent.path, rawPaths),
+        append: intent.append,
+        exclusive: intent.exclusive,
+      };
+    case "move":
+      return {
+        kind: intent.kind,
+        from: encodeIntentPath(intent.from, rawPaths),
+        to: encodeIntentPath(intent.to, rawPaths),
+      };
+    case "create":
+      return {
+        kind: intent.kind,
+        path: stripResolvedPath(intent.path, rawPaths),
+        nodeKind: intent.nodeKind,
+        exclusive: intent.exclusive,
+      };
+    case "symlink":
+      return {
+        kind: intent.kind,
+        path: stripResolvedPath(intent.path, rawPaths),
+        target: encodeIntentPath(intent.target, rawPaths),
+      };
+    case "link":
+    case "rename":
+      return {
+        kind: intent.kind,
+        from: stripResolvedPath(intent.from, rawPaths),
+        to: stripResolvedPath(intent.to, rawPaths),
+      };
+    case "removePath":
+      return {
+        kind: intent.kind,
+        path: stripResolvedPath(intent.path, rawPaths),
+        directory: intent.directory,
+      };
+    default:
+      return intent;
+  }
+}
+
+/** Compact length-delimited raw path framing keeps legacy and migrated intents within 8 KiB. */
+function encodeIntent(intent: MutationIntent, bound: number): Uint8Array {
+  const rawPaths: string[] = [];
+  const header = json(intentHeader(intent, rawPaths), bound);
+  if (!rawPaths.length) return header;
+  let tailLength = 0;
+  for (let index = 0; index < rawPaths.length; index++) {
+    tailLength += 4 + pathByteLength(rawPaths[index]!);
+  }
+  const total = 5 + typedArrayLength(header) + tailLength;
+  if (total > bound) throw new FilesystemError(6, "publication record bound exceeded");
+  const framed = new Uint8ArrayConstructor(total);
+  const view = new DataViewConstructor(typedArrayBuffer(framed));
+  framed[0] = 0;
+  dataViewSetUint32(view, 1, typedArrayLength(header), true);
+  typedArraySet(framed, header, 5);
+  let at = 5 + typedArrayLength(header);
+  for (let index = 0; index < rawPaths.length; index++) {
+    const raw = rawPaths[index]!;
+    const length = pathByteLength(raw);
+    dataViewSetUint32(view, at, length, true);
+    writePathBytes(raw, typedArraySubarray(framed, at + 4, at + 4 + length));
+    at += 4 + length;
+  }
+  return framed;
 }
 
 function checkpointObject(value: unknown): Record<string, unknown> {
@@ -483,7 +666,7 @@ function checkpointReceipt(
   checkpointInteger(receipt.cut.generation, cut.generation);
   if (!receipt.id.session || !receipt.id.sequence || receipt.cut.history !== cut.history)
     throw new FilesystemError(29, "invalid checkpoint receipt identity");
-  json(receipt.result, resultBytes);
+  encodeResultBytes(receipt.result, resultBytes);
   return receipt;
 }
 export function snapshotPublicationCheckpoint(value: unknown): CheckpointPublication {
@@ -597,7 +780,7 @@ export class PublicationDomain {
     this.control[Control.Serial] = checkpoint.sessionSerial;
     checkpoint.receipts.forEach((receipt, slot) => {
       const base = slot * OP_WORDS,
-        result = json(receipt.result, this.limits.resultBytes);
+        result = encodeResultBytes(receipt.result, this.limits.resultBytes);
       const [receiptLow, receiptHigh] = words(receipt.cut.generation);
       this.operations[base + Op.State] = (slot + 1) * 8 + Status.Committed;
       this.operations[base + Op.Session] = receipt.id.session;
@@ -868,7 +1051,7 @@ export class PublicationDomain {
   ): AdmissionResult {
     if (input.length > this.limits.inputBytes)
       throw new FilesystemError(6, "publication input bound exceeded");
-    const argumentsBytes = json(intent, this.limits.argumentBytes);
+    const argumentsBytes = encodeIntent(intent, this.limits.argumentBytes);
     return this.arena(() => this.admitLocked(session, id, argumentsBytes, input));
   }
   private admitLocked(
@@ -957,7 +1140,7 @@ export class PublicationDomain {
       at = this.inputAt(admission.slot);
     if (
       !same(
-        json(intent, this.limits.argumentBytes),
+        encodeIntent(intent, this.limits.argumentBytes),
         this.inputs.subarray(at, at + this.operations[base + Op.Arguments]!),
       ) ||
       !same(
@@ -1135,7 +1318,7 @@ export class PublicationDomain {
     return {
       admission,
       receipt,
-      result: json(result, this.limits.resultBytes),
+      result: encodeResultBytes(result, this.limits.resultBytes),
       effects: encodeEffects(receipt, changes, this.limits.effectBytes),
       changed: changes.length > 0,
       versions: this.prepareVersions(changes),
@@ -1434,6 +1617,28 @@ function storedPublicationFile(file: PublicationFile) {
   return { ...file, id: bigintToString(file.id, 16), version: bigintToString(file.version, 16) };
 }
 
+function encodeWireReceipt(
+  receipt: PublicationReceipt,
+  tails: Uint8Array[],
+  offset: number,
+): { readonly wire: unknown; readonly next: number } {
+  if (receipt.result.kind !== "socket-path-binding" || !hasLoneSurrogate(receipt.result.name)) {
+    return { wire: receipt, next: offset };
+  }
+  const appended = appendTailBytes(tails, offset, encodePathBytes(receipt.result.name));
+  return {
+    wire: {
+      ...receipt,
+      result: {
+        kind: "socket-path-binding",
+        binding: receipt.result.binding,
+        nameBytes: { at: appended.at, length: appended.length },
+      },
+    },
+    next: appended.next,
+  };
+}
+
 // Effects use one bounded JSON header and raw byte tails. Encoding finishes before the first
 // visible effect. The log stores owned copies; decoded byte ranges never alias shared storage.
 export function encodeEffects(
@@ -1442,20 +1647,55 @@ export function encodeEffects(
   bound: number,
 ): Uint8Array {
   const tails: Uint8Array[] = [];
-  let length = 0;
+  const wireReceipt = encodeWireReceipt(receipt, tails, 0);
+  let length = wireReceipt.next;
   const metadata: unknown[] = [];
   for (let index = 0; index < changes.length; index++) {
     const change = mapPublicationFiles(changes[index]!, storedPublicationFile);
+    if (change.kind === "entry") {
+      if (!isCanonicalPath(change.name)) throw new FilesystemError(28);
+      if (!hasLoneSurrogate(change.name)) {
+        arrayAppend(metadata, change);
+        continue;
+      }
+      const appended = appendTailBytes(tails, length, encodePathBytes(change.name));
+      length = appended.next;
+      arrayAppend(metadata, {
+        kind: "entry",
+        parent: change.parent,
+        before: change.before,
+        after: change.after,
+        nameBytes: { at: appended.at, length: appended.length },
+      });
+      continue;
+    }
+    if (change.kind === "inode" && change.nodeKind === "symlink") {
+      if (!isCanonicalPath(change.target)) throw new FilesystemError(28);
+      if (!hasLoneSurrogate(change.target)) {
+        arrayAppend(metadata, change);
+        continue;
+      }
+      const appended = appendTailBytes(tails, length, encodePathBytes(change.target));
+      length = appended.next;
+      arrayAppend(metadata, {
+        kind: "inode",
+        file: change.file,
+        mode: change.mode,
+        mtime: change.mtime,
+        nodeKind: "symlink",
+        targetBytes: { at: appended.at, length: appended.length },
+      });
+      continue;
+    }
     if (change.kind !== "bytes") {
       arrayAppend(metadata, change);
       continue;
     }
-    const at = length;
-    arrayAppend(tails, change.bytes);
-    length += typedArrayLength(change.bytes);
-    arrayAppend(metadata, { ...change, bytes: { at, length: typedArrayLength(change.bytes) } });
+    const appended = appendTailBytes(tails, length, change.bytes);
+    length = appended.next;
+    arrayAppend(metadata, { ...change, bytes: { at: appended.at, length: appended.length } });
   }
-  const header = json({ receipt, changes: metadata }, bound);
+  const header = json({ receipt: wireReceipt.wire, changes: metadata }, bound);
   if (4 + typedArrayLength(header) + length > bound)
     throw new FilesystemError(6, "publication effect bytes exceeded");
   const bytes = new Uint8ArrayConstructor(4 + typedArrayLength(header) + length);
@@ -1473,6 +1713,23 @@ export function encodeEffects(
     at += typedArrayLength(tail);
   }
   return bytes;
+}
+function decodeTailRange(range: unknown, tail: Uint8Array): Uint8Array {
+  if (
+    !range ||
+    typeof range !== "object" ||
+    !("at" in range) ||
+    typeof range.at !== "number" ||
+    !("length" in range) ||
+    typeof range.length !== "number" ||
+    !Number.isSafeInteger(range.at) ||
+    !Number.isSafeInteger(range.length) ||
+    range.at < 0 ||
+    range.length < 0 ||
+    range.at + range.length > typedArrayLength(tail)
+  )
+    throw new FilesystemError(29);
+  return typedArraySubarray(tail, range.at, range.at + range.length);
 }
 export function decodeEffects(bytes: Uint8Array): Publication {
   const length = dataViewGetUint32(
@@ -1494,13 +1751,32 @@ export function decodeEffects(bytes: Uint8Array): Publication {
     !Array.isArray(value.changes)
   )
     throw new FilesystemError(29);
-  const receipt = decodeReceipt(value.receipt);
+  const tail = typedArraySubarray(bytes, 4 + length);
+  const receipt = decodeReceipt(value.receipt, tail);
   const changes: PublicationEffect[] = [];
   for (let index = 0; index < value.changes.length; index++)
-    arrayAppend(changes, decodeEffect(value.changes[index], typedArraySubarray(bytes, 4 + length)));
+    arrayAppend(changes, decodeEffect(value.changes[index], tail));
   return { receipt, changes };
 }
-function decodeReceipt(value: unknown): PublicationReceipt {
+function decodeReceiptResult(value: unknown, tail?: Uint8Array): MutationResult {
+  if (
+    tail &&
+    value &&
+    typeof value === "object" &&
+    "kind" in value &&
+    value.kind === "socket-path-binding" &&
+    "binding" in value &&
+    "nameBytes" in value
+  ) {
+    return {
+      kind: "socket-path-binding",
+      binding: socketBinding(value.binding),
+      name: decodePathBytes(decodeTailRange(value.nameBytes, tail)),
+    };
+  }
+  return parseResult(encodeText(stringify(value)));
+}
+function decodeReceipt(value: unknown, tail?: Uint8Array): PublicationReceipt {
   if (
     !value ||
     typeof value !== "object" ||
@@ -1532,7 +1808,7 @@ function decodeReceipt(value: unknown): PublicationReceipt {
   return {
     id: { session: id.session, sequence: id.sequence },
     cut: { history: cut.history, generation: cut.generation },
-    result: parseResult(encodeText(stringify(value.result))),
+    result: decodeReceiptResult(value.result, tail),
     durability: { kind: "untracked" },
   };
 }
@@ -1558,21 +1834,21 @@ function publicationFile(value: unknown): PublicationFile {
 }
 function decodeEffect(value: unknown, tail: Uint8Array): PublicationEffect {
   if (!value || typeof value !== "object" || !("kind" in value)) throw new FilesystemError(29);
-  if (
-    value.kind === "entry" &&
-    "parent" in value &&
-    "name" in value &&
-    typeof value.name === "string" &&
-    "before" in value &&
-    "after" in value
-  )
+  if (value.kind === "entry" && "parent" in value && "before" in value && "after" in value) {
+    let name: string;
+    if ("nameBytes" in value) {
+      name = decodePathBytes(decodeTailRange(value.nameBytes, tail));
+    } else if ("name" in value && typeof value.name === "string" && isCanonicalPath(value.name)) {
+      name = value.name;
+    } else throw new FilesystemError(29);
     return {
       kind: "entry",
       parent: publicationFile(value.parent),
-      name: value.name,
+      name,
       before: value.before === null ? null : publicationFile(value.before),
       after: value.after === null ? null : publicationFile(value.after),
     };
+  }
   if (!("file" in value)) throw new FilesystemError(29);
   const file = publicationFile(value.file);
   if (
@@ -1589,26 +1865,27 @@ function decodeEffect(value: unknown, tail: Uint8Array): PublicationEffect {
       file,
       mode: value.mode,
       mtime: value.mtime,
-      ...decodeInodeMetadata(value),
+      ...decodeInodeMetadata(value, tail),
     };
   }
   return decodeContentEffect(value, file, tail);
 }
-function decodeInodeMetadata(value: object): InodeMetadata {
+function decodeInodeMetadata(value: object, tail: Uint8Array): InodeMetadata {
   if (!("nodeKind" in value)) throw new FilesystemError(29);
   const target = "target" in value ? value.target : undefined;
   if (value.nodeKind === "file" || value.nodeKind === "directory" || value.nodeKind === "socket") {
-    if (target !== undefined) throw new FilesystemError(29);
+    if (target !== undefined || "targetBytes" in value) throw new FilesystemError(29);
     return { nodeKind: value.nodeKind };
   }
-  if (
-    value.nodeKind !== "symlink" ||
-    typeof target !== "string" ||
-    !target ||
-    target.includes("\0")
-  )
-    throw new FilesystemError(29);
-  return { nodeKind: "symlink", target };
+  if (value.nodeKind !== "symlink") throw new FilesystemError(29);
+  let decodedTarget: string;
+  if ("targetBytes" in value) {
+    decodedTarget = decodePathBytes(decodeTailRange(value.targetBytes, tail));
+  } else if (typeof target === "string" && isCanonicalPath(target)) {
+    decodedTarget = target;
+  } else throw new FilesystemError(29);
+  if (!decodedTarget || decodedTarget.includes("\0")) throw new FilesystemError(29);
+  return { nodeKind: "symlink", target: decodedTarget };
 }
 function decodeContentEffect(
   value: object & { readonly kind: unknown },
@@ -1669,6 +1946,10 @@ function text(value: unknown): string {
   if (typeof value !== "string") throw new FilesystemError(28);
   return value;
 }
+function pathText(value: unknown): string {
+  if (typeof value !== "string" || !isCanonicalPath(value)) throw new FilesystemError(28);
+  return value;
+}
 function fileTime(value: unknown): FileTime | null {
   if (value !== null && !isFileTime(value)) throw new FilesystemError(28);
   return value;
@@ -1678,7 +1959,7 @@ function path(value: unknown): ResolvedPath {
   return {
     parent: !("parent" in value) || value.parent === undefined ? undefined : integer(value.parent),
     node: !("node" in value) || value.node === undefined ? undefined : integer(value.node),
-    name: text(value.name),
+    name: pathText(value.name),
     trailingSlash: "trailingSlash" in value && value.trailingSlash === true,
     terminalDot: "terminalDot" in value && value.terminalDot === true,
   };
@@ -1691,14 +1972,19 @@ export function mutationIntent(
   const [a, b, c] = args;
   switch (operation) {
     case "bindSocketPath":
-      return { kind: "bindSocketPath", directory: integer(a), path: text(b), lease: integer(c) };
+      return {
+        kind: "bindSocketPath",
+        directory: integer(a),
+        path: text(b),
+        lease: integer(c),
+      };
     case "bindSocket":
-      return { kind: "bindSocket", parent: integer(a), name: text(b), lease: integer(c) };
+      return { kind: "bindSocket", parent: integer(a), name: pathText(b), lease: integer(c) };
     case "unbindSocket":
       return {
         kind: "unbindSocket",
         binding: socketBinding(a),
-        name: text(b),
+        name: pathText(b),
         lease: integer(c),
         unlink: args[3] === true,
       };
@@ -1714,19 +2000,19 @@ export function mutationIntent(
       return { kind: "setTimes", handle: integer(a), atime: fileTime(b), mtime: fileTime(c) };
     case "preopen":
     case "mkdirp":
-      return { kind: operation, path: text(a) };
+      return { kind: operation, path: pathText(a) };
     case "remove":
       if (b !== undefined && typeof b !== "boolean") throw new FilesystemError(28);
-      return { kind: "remove", path: text(a), ifContent: b === true };
+      return { kind: "remove", path: pathText(a), ifContent: b === true };
     case "writeFile":
-      return { kind: "writeFile", path: text(a), append: b === true, exclusive: c === true };
+      return { kind: "writeFile", path: pathText(a), append: b === true, exclusive: c === true };
     case "move":
-      return { kind: "move", from: text(a), to: text(b) };
+      return { kind: "move", from: pathText(a), to: pathText(b) };
     case "create":
       if (b !== "file" && b !== "directory" && b !== "socket") throw new FilesystemError(28);
       return { kind: "create", path: path(a), nodeKind: b, exclusive: c !== false };
     case "symlink":
-      return { kind: "symlink", path: path(a), target: text(b) };
+      return { kind: "symlink", path: path(a), target: pathText(b) };
     case "link":
     case "rename":
       return { kind: operation, from: path(a), to: path(b) };

@@ -22,7 +22,7 @@ import {
   type MultiTabTimings,
 } from "../fs/multitab-protocol.js";
 import { FilesystemClient } from "../fs/client.js";
-import { GuestWatchTable } from "../fs/guest-watch.js";
+import { GuestWatchTable } from "../core/guest-watch.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";
 import {
   FilesystemError,
@@ -1201,7 +1201,7 @@ describe("multitab failover, cooperative step-down, and terminal storage failure
 
       // Trigger cooperative-step-down on A
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "probe",
       );
       ctrl.postMessage({
@@ -1271,7 +1271,7 @@ describe("multitab failover, cooperative step-down, and terminal storage failure
       // Trigger cooperative-step-down with a TERMINAL OPFS close error (undefined falsy reason!)
       store.flushFault = { terminal: undefined };
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "probe",
       );
       ctrl.postMessage({
@@ -1456,7 +1456,7 @@ describe("multitab failover, cooperative step-down, and terminal storage failure
 
       // Probing Peer MUST receive lease-independent host-status("retiring")!
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("indexeddb", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("indexeddb", name)}`,
         "probe",
       );
       const replies: ControlMessage[] = [];
@@ -1556,7 +1556,7 @@ describe("multitab failover, cooperative step-down, and terminal storage failure
 
       // Broadcast stale external-takeover(lastExclusiveEpoch: 2, affectedEpoch: 1) from oldHost
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("indexeddb", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("indexeddb", name)}`,
         "stale",
       );
       ctrl.postMessage({
@@ -2119,7 +2119,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
           blockDiscover = false;
           // Tab A wakes up and sends host-ready BEFORE steal runs -> continuous targetResponded must abort steal!
           const ctrl = hub.create(
-            `waffle:multitab:v1:ctrl:${multitabScope("indexeddb", name)}`,
+            `waffle:multitab:v2:ctrl:${multitabScope("indexeddb", name)}`,
             "tab-A",
           );
           ctrl.postMessage({
@@ -2344,7 +2344,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
         ) {
           triggered = true;
           const ctrl = hub.create(
-            `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+            `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
             "trigger",
           );
           ctrl.postMessage({
@@ -2784,7 +2784,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
   test("guest watch_next uses host watchDrain, falls back on peer, upgrades on promotion, and retries late lease renewal", async () => {
     const clientUrl = new URL("../fs/client.ts", import.meta.url).href;
-    const guestWatchUrl = new URL("../fs/guest-watch.ts", import.meta.url).href;
+    const guestWatchUrl = new URL("../core/guest-watch.ts", import.meta.url).href;
     const workerSrc = `
       import { FilesystemClient } from ${JSON.stringify(clientUrl)};
       import { GuestWatchTable } from ${JSON.stringify(guestWatchUrl)};
@@ -3131,7 +3131,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
       // Hold recoverLock with a frozen third client!
       const scope = multitabScope("indexeddb", name);
-      const recoverName = `waffle:multitab:v1:recover:${scope}`;
+      const recoverName = `waffle:multitab:v2:recover:${scope}`;
       const frozenLocks = broker.forClient("frozen-contender");
       const holdForever = Promise.withResolvers<void>();
       void frozenLocks
@@ -3445,7 +3445,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
       // Trigger cooperative-step-down while flush is paused!
       const probeCh = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "external-opfs",
       );
       probeCh.postMessage({
@@ -3538,7 +3538,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
         new TextEncoder().encode("pending-final-close"),
       );
       const probeCh = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "external-opfs",
       );
       probeCh.postMessage({
@@ -3595,7 +3595,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
     try {
       // Trigger cooperative-step-down -> Host A releases OPFS, transitions to failover, and remounts!
       const probeCh = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "external-opfs",
       );
       probeCh.postMessage({
@@ -3930,7 +3930,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
       // Step down Host A cooperatively -> Tab B becomes replacement Host -> Tab A attaches & sends __rebind!
       const probeCh = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "external-opfs",
       );
       probeCh.postMessage({
@@ -3998,7 +3998,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
       },
     });
     const probeCh = hub.create(
-      `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+      `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
       "external-opfs",
     );
     try {
@@ -4095,7 +4095,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
       muteA = false;
       hub.interceptor = undefined;
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("indexeddb", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("indexeddb", name)}`,
         "thaw",
       );
       try {
@@ -4226,7 +4226,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
       hub.killOwner("tab-A");
       await stealEntered.promise;
 
-      const recoverName = `waffle:multitab:v1:recover:${multitabScope("indexeddb", name)}`;
+      const recoverName = `waffle:multitab:v2:recover:${multitabScope("indexeddb", name)}`;
       // After recoverTimeoutMs, recoverLock must be released AND tab B must enter "waiting"!
       await waitUntil(() => statesB.includes("waiting"), 3000, "tabB entered waiting state");
       expect(broker.hasLock(recoverName)).toBe(false);
@@ -4496,7 +4496,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
 
       // Broadcast host-failed to wake B's waiting watchOpen immediately with EIO (29) without spinning!
       const ctrl = hub.create(
-        `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+        `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
         "fault",
       );
       try {
@@ -5313,7 +5313,7 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
         ) {
           stepDownTriggered = true;
           const ctrl = hub.create(
-            `waffle:multitab:v1:ctrl:${multitabScope("opfs-memory", name)}`,
+            `waffle:multitab:v2:ctrl:${multitabScope("opfs-memory", name)}`,
             "trigger",
           );
           ctrl.postMessage({

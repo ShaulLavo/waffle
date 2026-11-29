@@ -776,7 +776,7 @@ async function allocatorFailureWithCleanup(
   expect(outcomes).toEqual([{ kind: "resolved" }]);
   expect(budget.snapshot().waiting).toBe(0);
   expect(owned?.backing.buffer.byteLength ?? 0).toBe(
-    mode === "afterGrow" ? 12 : mode === "beforeGrow" ? 4 : 0,
+    { allocate: 0, beforeGrow: 4, afterGrow: 12 }[mode],
   );
   oracle.check();
   lease.close();

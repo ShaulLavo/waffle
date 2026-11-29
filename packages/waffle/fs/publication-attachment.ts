@@ -19,17 +19,15 @@ import {
   type FilesystemRequestBuffer,
 } from "./request-memory.js";
 import { parseFileIdentity } from "./file-identity.js";
+import { Int32ArrayConstructor, atomicsLoad, atomicsStore } from "../proc/intrinsics/core.js";
 import {
-  Int32ArrayConstructor,
   SharedArrayBufferConstructor,
   Uint8ArrayConstructor,
   typedArraySet,
   typedArraySubarray,
-  atomicsLoad,
-  atomicsStore,
   sharedArrayBufferByteLength,
   atomicsWaitAsync,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import { FilesystemError, isFileTime, type FileTime } from "../core/filesystem.js";
 import {
   decodeEffects,

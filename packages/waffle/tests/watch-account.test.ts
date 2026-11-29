@@ -376,7 +376,16 @@ test("name reservations serialize, merge freed holes and preserve UTF8 without t
     expect(a.resources().backingBytes).toBe(prior);
     expect(names.read(mergedAt, merged.length)).toBe("abcdefghijklmnopqrst");
     expect(() => names.stage("bad\ud800")).toThrow(expect.objectContaining({ errno: 6 }));
+    expect(() => names.stage("\udcc3\udca9")).toThrow(expect.objectContaining({ errno: 6 }));
     expect(() => names.stage("é".repeat(513))).toThrow(expect.objectContaining({ errno: 6 }));
+    const raw = "\udc80\udc81" + "\udc80".repeat(1022);
+    const escaped = names.stage(raw);
+    const escapedAt = escaped.commit();
+    expect(escaped.length).toBe(1024);
+    expect(names.resources().nameBytes).toBe(1024 + merged.length);
+    expect(names.read(escapedAt, escaped.length)).toBe(raw);
+    names.release(escapedAt, escaped.length);
+    expect(names.resources().nameBytes).toBe(merged.length);
   } finally {
     names.close();
     a.close();

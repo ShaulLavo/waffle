@@ -1,4 +1,4 @@
-import { objectFreeze } from "./intrinsics/core.ts";
+import { objectFreeze } from "../../proc/intrinsics/core.ts";
 
 export class ProcessError extends Error {
   readonly errno: number;

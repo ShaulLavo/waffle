@@ -1,4 +1,4 @@
-import { objectDefineProperty } from "../proc/intrinsics.js";
+import { objectDefineProperty } from "../proc/intrinsics/core.js";
 
 /** Ordinals count attempts in this module instance, not live roots or native memory. An identity
  * constructs no data segment, so construction has only a root stage and an identity stage. */

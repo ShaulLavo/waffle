@@ -42,7 +42,7 @@ import {
   type DescriptorPath,
 } from "./fd-reopen.js";
 import { ExecutionUnwind } from "./unwind.js";
-import { type ControlCells, controlLoad, controlWait } from "../proc/control.js";
+import { type ControlCells, controlLoad, controlWait } from "./control/cells.js";
 import {
   markResourceOfdLocked,
   releaseOriginOfd,
@@ -88,7 +88,14 @@ import {
   type Stream,
 } from "./descriptors.js";
 import { memoryViews, type MemoryViews } from "./memory-views.js";
-import { GuestWatchTable, type GuestWatchReadiness } from "../fs/guest-watch.js";
+import { GuestWatchTable, type GuestWatchReadiness } from "./guest-watch.js";
+import {
+  decodePathBytes,
+  isCanonicalPath,
+  pathByteLength,
+  snapshotPathBytes,
+  writePathBytes,
+} from "./path-bytes.js";
 import {
   createMachineIdFile,
   createNullDevice,
@@ -208,19 +215,9 @@ export interface WasiOptions {
 // replaces globalThis.performance and crypto with the runtime's polyfills, which call back into
 // bun.wasm, which calls clock_time_get / random_get here.
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const fatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const perfNow = performance.now.bind(performance);
 const timeOrigin = performance.timeOrigin;
 const getRandomValues = crypto.getRandomValues.bind(crypto);
-
-// No zero-length shortcut: decoding a view over detached memory must still fail as it did.
-function decodeBytes(bytes: Uint8Array, ptr: number, len: number, target: TextDecoder): string {
-  const buffer = bytes.buffer;
-  const needsCopy =
-    !(buffer instanceof ArrayBuffer) || ("resizable" in buffer && Boolean(buffer.resizable));
-  return target.decode(needsCopy ? bytes.slice(ptr, ptr + len) : bytes.subarray(ptr, ptr + len));
-}
 
 /** How a path call treats a final symlink. "strict" never follows it (unlink, rename, rmdir:
  * `link/` there is ENOTDIR); "nofollow" follows only when a trailing slash demands a directory,
@@ -234,63 +231,41 @@ function lookupFlags(flags: number): FinalLookup {
   return flags & 1 ? "follow" : "nofollow";
 }
 
-/** A guest pathname exactly as its bytes spell it (a leading U+FEFF kept), or undefined for
- * malformed UTF-8 or a NUL. */
-function guestPathname(bytes: Uint8Array, ptr: number, len: number): string | undefined {
-  try {
-    const path = decodeBytes(bytes, ptr, len, fatalDecoder);
-    return path.includes("\0") ? undefined : path;
-  } catch {
-    return undefined;
-  }
+function guestPathname(bytes: Uint8Array, ptr: number, len: number): string {
+  const path = decodePathBytes(bytes.subarray(ptr, ptr + len));
+  if (path.includes("\0")) throw new FilesystemError(EINVAL);
+  return path;
 }
 
 /** `runtime_fs.path_probe` kinds: 1 a regular file, 2 a directory. */
 const PROBE_KINDS: readonly (ProbeKind | undefined)[] = [undefined, "file", "directory"];
 
-/** A path_probe list: one to PROBE_PATH_LIMIT pathnames, each ended by a NUL, exact UTF-8 bytes
- * (a leading U+FEFF kept). Undefined for malformed UTF-8, a missing final NUL, an empty list or
- * too many pathnames. */
-function probePathnames(bytes: Uint8Array, ptr: number, len: number): string[] | undefined {
-  if (len === 0 || bytes[ptr + len - 1] !== 0) return undefined;
-  const end = ptr + len;
-  const paths: string[] = [];
-  let start = ptr;
-  for (let at = ptr; at < end; at++) {
-    if (bytes[at] !== 0) continue;
-    if (paths.length === PROBE_PATH_LIMIT) return undefined;
-    try {
-      paths.push(decodeBytes(bytes, start, at - start, fatalDecoder));
-    } catch {
-      return undefined;
-    }
-    start = at + 1;
+function probePathEnds(input: Uint8Array): number[] | undefined {
+  if (input[input.length - 1] !== 0) return undefined;
+  const ends: number[] = [];
+  for (let at = 0; at < input.length; at++) {
+    if (input[at] !== 0) continue;
+    if (ends.length === PROBE_PATH_LIMIT) return undefined;
+    ends.push(at);
   }
-  return paths;
+  return ends.at(-1) === input.length - 1 ? ends : undefined;
 }
 
-function writeUtf8Prefix(target: string, output: Uint8Array): number {
-  if (output.length === 0) return 0;
-  // Browser encodeInto rejects resizable backing buffers, including fixed-length views.
-  const scratch = new Uint8Array(Math.min(output.length, 1024));
-  let read = 0;
-  let written = 0;
-  while (read < target.length && written < output.length) {
-    const destination = scratch.subarray(0, output.length - written);
-    // One unit of lookahead keeps a surrogate pair intact at the chunk boundary.
-    const chunk = target.slice(read, read + destination.length + 1);
-    const encoded = encoder.encodeInto(chunk, destination);
-    output.set(destination.subarray(0, encoded.written), written);
-    read += encoded.read;
-    written += encoded.written;
-    if (encoded.read !== 0) continue;
-    // encodeInto stops before a partial character; readlink truncates by byte.
-    const tail = encoder.encode(target.slice(read, read + 2));
-    const count = Math.min(tail.length, output.length - written);
-    output.set(tail.subarray(0, count), written);
-    return written + count;
+/** Frame the list before copying guest memory. Recheck framing in each private snapshot. */
+function probePathnames(input: Uint8Array): string[] | undefined {
+  const ends = probePathEnds(input);
+  if (!ends) return undefined;
+  const paths: string[] = [];
+  let start = 0;
+  for (const end of ends) {
+    const frame = snapshotPathBytes(input.subarray(start, end + 1));
+    if (frame[frame.length - 1] !== 0) return undefined;
+    const path = decodePathBytes(frame.subarray(0, frame.length - 1));
+    if (path.includes("\0")) return undefined;
+    paths.push(path);
+    start = end + 1;
   }
-  return written;
+  return paths;
 }
 
 function nowNs(clock: SupportedClock): bigint {
@@ -436,6 +411,10 @@ export class Wasi {
 
   constructor(private opts: WasiOptions) {
     if (opts.machineId !== undefined) this.explicitMachineId = validateMachineId(opts.machineId);
+    const preopens = Object.entries(opts.preopens);
+    for (const [name] of preopens) {
+      if (name.includes("\0") || !isCanonicalPath(name)) throw new FilesystemError(EINVAL);
+    }
     const reserved = new Set<number>();
     for (const fd of opts.reservedFds ?? []) {
       if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR || reserved.has(fd))
@@ -470,7 +449,7 @@ export class Wasi {
     // lowest gaps that incoming child targets do not reserve. This keeps libc discovery
     // bounded by the occupied prefix rather than by a sparse high descriptor.
     let fd = 3;
-    for (const [name, path] of Object.entries(opts.preopens)) {
+    for (const [name, path] of preopens) {
       while (reserved.has(fd) || this.descriptors.get(fd)) {
         if (fd === MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
         fd++;
@@ -742,12 +721,12 @@ export class Wasi {
     return this.memory.bytes();
   }
 
-  private str(ptr: number, len: number): string {
+  private readPathname(ptr: number, len: number): string {
     ptr >>>= 0;
     len >>>= 0;
     const bytes = this.bytes();
     if (ptr > bytes.length || len > bytes.length - ptr) throw new FilesystemError(EFAULT);
-    return decodeBytes(bytes, ptr, len, decoder);
+    return guestPathname(bytes, ptr, len);
   }
 
   private iovecs(ptr: number, count: number): Uint8Array[] {
@@ -827,7 +806,7 @@ export class Wasi {
     if (!dir) return EBADF;
     if (dir.resource.kind !== "directory") return ENOTDIR;
     if ((dir.rightsBase & right) !== right) return ENOTCAPABLE;
-    const path = this.str(ptr, len);
+    const path = this.readPathname(ptr, len);
     return this.opts.fs.resolve(dir.resource.handle, path, followsFinal(final, path), this.rooted);
   }
 
@@ -1070,7 +1049,7 @@ export class Wasi {
   }
 
   /** runtime_fs.path_realpath: realpath(3) of `path` from `fd` in one filesystem request. Writes
-   * the UTF-8 result's length to `used`; a result longer than `capacity` is ENOBUFS, with
+   * the result's byte length to `used`; a result longer than `capacity` is ENOBUFS, with
    * nothing written to `buf`. See docs/host-abi.md. */
   private pathRealpath(
     fd: number,
@@ -1091,7 +1070,6 @@ export class Wasi {
     // Either result would clobber the other.
     if (capacity > 0 && buf < used + 4 && used < buf + capacity) return EINVAL;
     const path = guestPathname(bytes, ptr, len);
-    if (path === undefined) return EINVAL;
     const entry = this.descriptors.get(fd >>> 0);
     if (!entry) return EBADF;
     if (entry.resource.kind !== "directory") return ENOTDIR;
@@ -1106,11 +1084,11 @@ export class Wasi {
           : this.relativeVirtualMachineId(entry.resource.handle);
     }
     if (typeof real === "number") return real;
-    const encoded = encoder.encode(real);
+    const length = pathByteLength(real);
     // Reacquire after the service round trip; another thread may have grown shared memory.
-    this.view().setUint32(used, encoded.length, true);
-    if (encoded.length > capacity) return ENOBUFS;
-    this.memory.range(buf, encoded.length).set(encoded);
+    this.view().setUint32(used, length, true);
+    if (length > capacity) return ENOBUFS;
+    writePathBytes(real, this.memory.range(buf, length));
     return SUCCESS;
   }
 
@@ -1124,10 +1102,10 @@ export class Wasi {
     found >>>= 0;
     const bytes = this.bytes();
     if (ptr + len > bytes.length || found + 4 > bytes.length) return EFAULT;
-    const paths = probePathnames(bytes, ptr, len);
-    if (paths === undefined) return EINVAL;
     const wanted = PROBE_KINDS[kind >>> 0];
     if (wanted === undefined) return EINVAL;
+    const paths = probePathnames(bytes.subarray(ptr, ptr + len));
+    if (paths === undefined) return EINVAL;
     const entry = this.descriptors.get(fd >>> 0);
     if (!entry) return EBADF;
     if (entry.resource.kind !== "directory") return ENOTDIR;
@@ -1151,13 +1129,8 @@ export class Wasi {
     len >>>= 0;
     out >>>= 0;
     if (ptr + len > bytes.length || out + 16 > bytes.length) return 21;
-    let path: string;
-    try {
-      path = decodeBytes(bytes, ptr, len, fatalDecoder);
-    } catch {
-      return EINVAL;
-    }
-    if (!path || path.includes("\0")) return EINVAL;
+    const path = guestPathname(bytes, ptr, len);
+    if (!path) return EINVAL;
     const entry = this.descriptors.get(fd);
     if (!entry) return EBADF;
     if (entry.resource.kind !== "directory") return ENOTDIR;
@@ -1311,15 +1284,6 @@ export class Wasi {
     );
   }
 
-  private cooperativePathname(ptr: number, len: number): string | number {
-    ptr >>>= 0;
-    len >>>= 0;
-    const bytes = this.bytes();
-    if (ptr + len > bytes.length) return EFAULT;
-    const path = guestPathname(bytes, ptr, len);
-    return path === undefined ? EINVAL : path;
-  }
-
   private reopenAlias(
     fd: number,
     oflags: number,
@@ -1365,9 +1329,7 @@ export class Wasi {
     if (invalidFlags) return invalidFlags;
     fdOut >>>= 0;
     if (expectedAlias !== undefined && fdOut + 8 > this.bytes().length) return EFAULT;
-    const name =
-      expectedAlias === undefined ? this.str(ptr, len) : this.cooperativePathname(ptr, len);
-    if (typeof name === "number") return name;
+    const name = this.readPathname(ptr, len);
     const exclusive = (oflags & O_CREAT && oflags & O_EXCL) !== 0;
     const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
     const handle = dir.resource.handle;
@@ -1721,16 +1683,21 @@ export class Wasi {
         const entry = this.descriptors.get(fd);
         if (!entry || entry.resource.kind !== "directory" || entry.preopen === undefined)
           return EBADF;
+        ptr >>>= 0;
         const view = this.view();
+        if (ptr + 8 > view.byteLength) return EFAULT;
         view.setUint8(ptr, 0);
-        view.setUint32(ptr + 4, encoder.encode(entry.preopen).length, true);
+        view.setUint32(ptr + 4, pathByteLength(entry.preopen), true);
         return SUCCESS;
       },
       fd_prestat_dir_name: (fd: number, ptr: number, len: number) => {
         const entry = this.descriptors.get(fd);
         if (!entry || entry.resource.kind !== "directory" || entry.preopen === undefined)
           return EBADF;
-        this.bytes().set(encoder.encode(entry.preopen).subarray(0, len), ptr);
+        ptr >>>= 0;
+        len = Math.min(len >>> 0, pathByteLength(entry.preopen));
+        if (ptr + len > this.bytes().length) return EFAULT;
+        writePathBytes(entry.preopen, this.memory.range(ptr, len));
         return SUCCESS;
       },
       fd_read: this.descriptorCall(
@@ -1765,7 +1732,7 @@ export class Wasi {
             BigInt.asUintN(64, cookie),
             bufLen,
           );
-          mem.set(page, buf);
+          this.memory.range(buf, page.length).set(page);
           this.view().setUint32(usedPtr, page.length, true);
           return SUCCESS;
         },
@@ -1835,20 +1802,22 @@ export class Wasi {
         return typeof result === "number" ? SUCCESS : result.error;
       },
       path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) => {
-        const follow = lookupFlags(flags);
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_FILESTAT_GET, follow);
+        const entry = this.descriptors.get(fd);
+        if (!entry) return EBADF;
+        if (entry.resource.kind !== "directory") return ENOTDIR;
+        if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+        buf >>>= 0;
+        if (buf + 64 > this.bytes().length) return EFAULT;
+        const name = this.readPathname(ptr, len);
+        const follow = followsFinal(lookupFlags(flags), name);
+        const path = this.opts.fs.resolve(entry.resource.handle, name, follow, this.rooted);
         if (typeof path === "number" || path.node === undefined) {
           if (typeof path === "number" && path !== ENOENT) return path;
-          const entry = this.descriptors.get(fd);
-          if (!entry) return EBADF;
-          const name = this.str(ptr, len);
-          const virtual = this.resolveVirtualMachineId(entry, name, followsFinal(follow, name));
+          const virtual = this.resolveVirtualMachineId(entry, name, follow);
           if (typeof virtual === "number") return virtual;
-          if (virtual === "machine-id") {
-            this.writeFilestat(buf, this.virtualMachineIdStat());
-            return SUCCESS;
-          }
-          return ENOENT;
+          if (virtual !== "machine-id") return ENOENT;
+          this.writeFilestat(buf, this.virtualMachineIdStat());
+          return SUCCESS;
         }
         this.writeFilestat(buf, this.opts.fs.stat(path.node));
         return SUCCESS;
@@ -1918,7 +1887,7 @@ export class Wasi {
         }
         const output = this.memory.range(buf, capacity);
         const result = this.memory.range(used, 4);
-        const count = writeUtf8Prefix(target, output);
+        const count = writePathBytes(target, output);
         new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true);
         return SUCCESS;
       },
@@ -1950,7 +1919,7 @@ export class Wasi {
       ) => {
         const path = this.resolve(fd, ptr, len, RIGHT_PATH_SYMLINK);
         if (typeof path === "number") return path;
-        return this.opts.fs.symlink(path, this.str(targetPtr, targetLen));
+        return this.opts.fs.symlink(path, this.readPathname(targetPtr, targetLen));
       },
       path_unlink_file: (fd: number, ptr: number, len: number) => {
         const path = this.resolve(fd, ptr, len, RIGHT_PATH_UNLINK_FILE);
