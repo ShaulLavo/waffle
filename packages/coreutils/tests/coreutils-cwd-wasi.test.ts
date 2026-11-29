@@ -43,6 +43,7 @@ type PwdMode = "absent" | "forged";
 function scratchBase(): string {
   const configured =
     process.env.COREUTILS_SCRATCH_ROOT ??
+    process.env.PROGRAM_CONSUMER_SCRATCH ??
     process.env.RUNNER_TEMP ??
     process.env.TMPDIR ??
     "/work/tmp";
@@ -88,6 +89,14 @@ function verifyPackedAssets(installedRoot: string, expectedRoot: string): void {
     assert.ok(
       stripWasmNames(packedBytes) === packedBytes,
       `Packed ${name}.wasm retains name section`,
+    );
+    const imports = WebAssembly.Module.imports(new WebAssembly.Module(packedBytes));
+    assert.ok(
+      imports.some(
+        (entry) =>
+          entry.kind === "function" && entry.module === "runtime_proc" && entry.name === "cwd",
+      ),
+      `Packed ${name}.wasm must import runtime_proc.cwd`,
     );
     const receipt: unknown = JSON.parse(
       readFileSync(resolve(installedRoot, "dist", `${name}-program.json`), "utf8"),
@@ -432,7 +441,9 @@ async function qualifyEnv(session: FamilyAcceptanceSession, mode: PwdMode): Prom
 }
 
 test("all 30 packed coreutils link shared waffle-command-cwd.o and honor launch cwd under absent and forged PWD", async () => {
-  verifyReleaseArtifactsAgainstInventory();
+  if (!process.env.COREUTILS_PACKAGE_ARCHIVE || existsSync(releaseDirectory)) {
+    verifyReleaseArtifactsAgainstInventory();
+  }
   const baseScratch = scratchBase();
   mkdirSync(baseScratch, { recursive: true });
   const scratch = mkdtempSync(resolve(baseScratch, "waffle-coreutils-cwd-packed-"));

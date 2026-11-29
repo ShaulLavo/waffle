@@ -78,6 +78,7 @@
     "../packages/coreutils/scripts/prepare-utilities-source.ts",
     "../packages/coreutils/scripts/build-utilities.ts",
     "../packages/coreutils/scripts/utilities-source.test.ts",
-    "../packages/coreutils/tests/utilities-wasi.test.ts"
+    "../packages/coreutils/tests/utilities-wasi.test.ts",
+    "../packages/coreutils/tests/coreutils-cwd-wasi.test.ts"
   ]
 }
