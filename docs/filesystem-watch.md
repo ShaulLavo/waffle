@@ -6,7 +6,7 @@
 
 The handle's `ready` promise resolves after the service registers the subscription and the runtime captures the target inode. The runtime awaits each `onEvents` and `onResync` callback before delivering the next one. After overflow or attach host handoff, it registers a replacement before calling `onResync`. A change to the target or its ancestors triggers reconciliation, with `target-replaced` when the inode changes.
 
-For a reset that keeps the same runtime, await `rebind({ reconcile: false })` before starting your own refresh. Await `dispose()` to stop future delivery and wait for the service to close the subscription. A callback can await either operation. Callback delivery stays serialized while the subscription changes. A failed or disposed runtime stops the watch and calls `onTerminal` once.
+For a reset that keeps the same runtime, await `rebind({ reconcile: false })` before starting your own refresh. `dispose()` stops future delivery and rejects if the runtime cannot confirm that the subscription closed. A callback can await either operation. Callback delivery stays serialized while the subscription changes. A failed or disposed runtime stops the watch and calls `onTerminal` once.
 
 ## Filesystem client watch
 

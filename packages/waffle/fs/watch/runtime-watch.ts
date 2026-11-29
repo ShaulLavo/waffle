@@ -45,7 +45,7 @@ export interface FilesystemWatchHandle {
   readonly ready: Promise<void>;
   /** Joins the old subscription and registers a new one before resolving. */
   rebind(options?: WatchRebindOptions): Promise<void>;
-  /** Stops future delivery and waits for the service to close the subscription. */
+  /** Stops future delivery. Rejects if service closure cannot be confirmed. */
   dispose(): Promise<void>;
 }
 
@@ -265,7 +265,9 @@ class RootedWatch {
         retry = !!ended || (!!request && this.activeRebind === request);
       }
     } catch (error) {
-      this.stop(undefined, error);
+      const failure =
+        error instanceof Error ? error : new Error("Filesystem watch failed", { cause: error });
+      this.stop(failure);
       throw error;
     } finally {
       this.options.signal?.removeEventListener("abort", this.abort);
@@ -330,14 +332,7 @@ class RootedWatch {
         return;
       } catch (error) {
         if (this.ownerStopped) return;
-        if (!transientClose(error)) {
-          this.stop(
-            error instanceof Error
-              ? error
-              : new Error("Filesystem watch close failed", { cause: error }),
-          );
-          return;
-        }
+        if (!transientClose(error)) throw error;
         this.notify(() => this.options.onError?.(error));
       }
       const waiting = (this.closeWait = new AbortController());

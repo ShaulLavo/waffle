@@ -7,7 +7,11 @@ import {
 } from "../index.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { FilesystemClient } from "../fs/client.js";
-import { closeRequestMemory, requestMemoryExhausted } from "../fs/request-memory.js";
+import {
+  closeRequestMemory,
+  FilesystemTransportError,
+  requestMemoryExhausted,
+} from "../fs/request-memory.js";
 import type { WatchGuestRequest } from "./fixtures/rooted-watch-guest-worker.js";
 
 const project = "/parent/project";
@@ -359,7 +363,11 @@ async function closedTransport(): Promise<void> {
     const watcher = fs.watch("/");
     await watcher.ready;
     closeRequestMemory(fs.client.connection.requests);
-    await watcher.dispose();
+    const failure = await watcher.dispose().catch((error: unknown) => error);
+    check(
+      failure instanceof FilesystemTransportError,
+      "unacknowledged watch disposal reported success",
+    );
     check(fs.state.status === "ready", "watch disposal required runtime shutdown");
   } finally {
     await fs.dispose();
