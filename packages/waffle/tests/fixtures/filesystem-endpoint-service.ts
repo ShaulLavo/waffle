@@ -30,7 +30,7 @@ function execute(command: ServiceCommand) {
       tree: command.tree,
       realm: "dedicated-service-worker",
       endpoint: "service",
-      workerURL: import.meta.url,
+      worker: import.meta.url,
     });
     sessions.set(connection.owner, { connection, observer });
     service.connect(connection);

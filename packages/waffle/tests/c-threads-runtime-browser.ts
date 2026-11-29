@@ -203,7 +203,7 @@ export async function runCThreadsRuntime(
   try {
     runtime.registerAdapter("c-threads", (context, service) =>
       service.launchWorker(context, {
-        workerUrl: local
+        worker: local
           ? new URL("../browser/preview1-worker.ts", import.meta.url).href
           : "/preview1-worker.js",
         threaded: {

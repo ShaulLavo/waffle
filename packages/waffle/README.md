@@ -10,20 +10,23 @@ bun add @waffle-os/runtime
 
 ## Quick start
 
-Register the filesystem worker (`fs-worker.ts`):
+Enable the Waffle Vite plugin in `vite.config.ts`.
 
 ```ts
-import "@waffle-os/runtime/browser/fs-worker";
+import { defineConfig } from "vite";
+import { waffle } from "@waffle-os/runtime/vite";
+
+export default defineConfig({ plugins: [waffle()] });
 ```
 
-Create one runtime per cross-origin isolated page (`app.ts`):
+Create one runtime in `app.ts`.
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
 
-const runtime = createRuntime({ filesystem: { workerURL: "/fs-worker.js", mode: "memory" } });
+const runtime = createRuntime();
 await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
-console.log(new TextDecoder().decode(await runtime.filesystem.readFile("/hello.txt")));
+console.log(await runtime.filesystem.readText("/hello.txt"));
 await runtime.dispose();
 ```
 

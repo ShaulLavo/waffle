@@ -182,9 +182,9 @@ test("pinned checksum guests stream through Waffle with lazy fetch and disposal"
   const fixture = verifyFixture(readFixture());
   const loaded: string[] = [];
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [checksumPackage(loaded)] },
   });

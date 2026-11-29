@@ -1,7 +1,6 @@
 import type { RuntimeWorkerRequest } from "./worker.js";
 import type { ObservedPreview1Bootstrap } from "./operations/protocol.js";
 
-// Keep the executable entry out of shared chunks: launch URLs can carry a fragment.
 const context = globalThis as unknown as {
   onmessage: (
     event: MessageEvent<RuntimeWorkerRequest | ObservedPreview1Bootstrap>,
@@ -21,5 +20,5 @@ context.onmessage = async (event) => {
     await implementation.bootstrapObservedPreview1(event.data);
     return;
   }
-  await implementation.bootstrap(event.data, implementation.preview1Executor);
+  await implementation.bootstrapPreview1(event.data);
 };

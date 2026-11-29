@@ -247,7 +247,10 @@ async function mode(
     webTransport: probeFactory(probe, selected === "bad-certificate"),
     connectTimeoutMs: 8000,
   });
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/relay-fs.js" } });
+  const runtime = createRuntime({
+    workers: { fs: "/relay-fs.js" },
+    filesystem: { mode: "memory" },
+  });
   let result: RelayModeResult | undefined;
   const failures: unknown[] = [];
   try {

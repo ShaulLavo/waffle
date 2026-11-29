@@ -10,10 +10,10 @@ A page creates one runtime. Programs borrow its filesystem, processes, pipes and
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
 
-const runtime = createRuntime({ filesystem: { workerURL: "/fs-worker.js", mode: "memory" } });
+const runtime = createRuntime();
 try {
   await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
-  console.log(new TextDecoder().decode(await runtime.filesystem.readFile("/hello.txt")));
+  console.log(await runtime.filesystem.readText("/hello.txt"));
 } finally {
   await runtime.dispose();
 }

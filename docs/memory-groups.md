@@ -11,7 +11,7 @@ A trusted adapter asks for membership in `launchWorker`. Members load through [`
 ```ts
 const plan = await prepareLinkPlan({ core, libraries, reserve });
 service.launchWorker(context, {
-  workerUrl,
+  worker: workerUrl,
   request: {
     module: plan.entryModule,
     args: context.request.argv,

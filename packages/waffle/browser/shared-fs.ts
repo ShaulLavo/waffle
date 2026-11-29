@@ -52,6 +52,7 @@ import {
 } from "../fs/rooted-api.js";
 import { FilesystemWatch } from "../fs/watch.js";
 export type { PathStat, StatOptions } from "../fs/rooted-api.js";
+import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
 
@@ -62,6 +63,7 @@ import {
   type VfsDescriptor,
   type VfsErrorCode,
   type VfsSelection,
+  type VfsWhenBusy,
 } from "../fs/vfs.js";
 export { getVfsDescriptor, VfsError } from "../fs/vfs.js";
 export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "../fs/vfs.js";
@@ -74,23 +76,30 @@ export type SharedFilesystemStatus = "opening" | "waiting" | "ready" | "failed" 
 export interface SharedFilesystemState {
   readonly status: SharedFilesystemStatus;
   readonly error?: Error;
+  /** Monotonic time in the page's time origin, recorded by the worker at lock grant. */
+  readonly lockGrantedAt?: number;
 }
 export type SharedFilesystemStateObserver = (
   state: SharedFilesystemState,
 ) => void | PromiseLike<void>;
 
-export type SharedFilesystemOptions = VfsSelection & {
+export interface SharedFilesystemOptions {
+  mode?: VfsSelection["mode"];
+  whenBusy?: VfsWhenBusy;
   /** Allocate all-writer namespace history before the filesystem worker starts. */
   workspace?: boolean;
   [localPublication]?: PublicationConfiguration;
   [localMemory]?: MemoryBudget;
-  workerURL?: string | URL;
+  worker?: WorkerSource;
   name?: string;
   /** Optional explicit 32-char lowercase hex machine-id(5) served via virtual `/etc/machine-id`. */
   machineId?: string;
-  /** Called when startup enters or leaves the queued ownership state. */
+  /** Called when state changes or the workspace lock is first granted. */
   onStateChange?: SharedFilesystemStateObserver;
-};
+}
+
+const defaultFilesystemWorker = () =>
+  new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
 
 export type ResolvedEntry = { readonly path: string } & (
   | { readonly kind: "file" | "dir" | "socket" }
@@ -162,6 +171,7 @@ export class SharedFilesystem {
   private fatal: Error | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private watches?: RuntimeFilesystemWatches;
+  private readonly readyWaiters = new Set<(state: SharedFilesystemState) => void>();
   private startupComplete = false;
   private cancellableStartup = false;
   private stopped = false;
@@ -237,10 +247,7 @@ export class SharedFilesystem {
     let client: FilesystemClient | undefined;
     let transferred = false;
     try {
-      this.worker = worker = new Worker(
-        options.workerURL ?? new URL("./fs-worker.js", location.href),
-        { type: "module" },
-      );
+      this.worker = worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
       reportRuntimeStartup(onStartupStage, "filesystem-worker-created");
       this.client = client = new FilesystemClient(connection.client, {
         connect: (identity) => this.connect(identity),
@@ -332,6 +339,28 @@ export class SharedFilesystem {
   get state(): SharedFilesystemState {
     return this._state;
   }
+  async ready(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const { status, error } = this.state;
+    if (status === "ready") return;
+    if (status === "failed" || status === "disposed")
+      throw error ?? new Error("Filesystem is disposed");
+    const pending = Promise.withResolvers<void>();
+    const observe = (state: SharedFilesystemState) => {
+      if (state.status === "ready") pending.resolve();
+      if (state.status === "failed" || state.status === "disposed")
+        pending.reject(state.error ?? new Error("Filesystem is disposed"));
+    };
+    const abort = () => pending.reject(signal?.reason);
+    this.readyWaiters.add(observe);
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await pending.promise;
+    } finally {
+      this.readyWaiters.delete(observe);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
   /** Stable 32-char lowercase hex machine-id(5) served via virtual `/etc/machine-id`. */
   get machineId(): string | undefined {
     return this.client.machineId;
@@ -386,17 +415,31 @@ export class SharedFilesystem {
       this.setState(event.data.status);
       return;
     }
-    if (onStartupStage && isWorkerStartupMessage(event.data)) {
-      reportRuntimeStartup(onStartupStage, event.data.stage, event.data.timestamp);
-    }
+    if (!isWorkerStartupMessage(event.data)) return;
+    const { stage, timestamp } = event.data;
+    if (stage === "filesystem-lock-acquired")
+      this.setState(this._state.status, this._state.error, timestamp - performance.timeOrigin);
+    reportRuntimeStartup(onStartupStage, stage, timestamp);
   }
-  private setState(status: SharedFilesystemStatus, error?: Error): void {
-    if (this._state.status === status && this._state.error === error) return;
-    const state = error === undefined ? { status } : { status, error };
-    this._state = Object.freeze(state);
-    this.watches?.stateChanged(this._state);
+  private setState(status: SharedFilesystemStatus, error?: Error, grant?: number): void {
+    const previous = this._state;
+    const lockGrantedAt = previous.lockGrantedAt ?? grant;
+    if (
+      previous.status === status &&
+      previous.error === error &&
+      previous.lockGrantedAt === lockGrantedAt
+    )
+      return;
+    const state = Object.freeze({
+      status,
+      ...(error === undefined ? {} : { error }),
+      ...(lockGrantedAt === undefined ? {} : { lockGrantedAt }),
+    });
+    this._state = state;
+    this.watches?.stateChanged(state);
+    for (const notify of this.readyWaiters) notify(state);
     try {
-      const pending = this.onStateChange?.(this._state);
+      const pending = this.onStateChange?.(state);
       if (pending) void Promise.resolve(pending).catch(() => {});
     } catch {
       /* State observers cannot own filesystem startup or teardown. */
@@ -820,6 +863,10 @@ export class SharedFilesystem {
   async readFile(path: string): Promise<Uint8Array | undefined> {
     await this.drain();
     return this.request("readFile", [path]);
+  }
+  async readText(path: string): Promise<string | undefined> {
+    const bytes = await this.readFile(path);
+    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
   }
   async listFiles(path = "/"): Promise<string[]> {
     await this.drain();

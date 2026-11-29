@@ -8,6 +8,8 @@
     "index.ts",
     "tooling/**/*.ts",
     "runtime.ts",
+    "support.ts",
+    "vite.ts",
     "browser/**/*.ts",
     "core/**/*.ts",
     "memory/**/*.ts",

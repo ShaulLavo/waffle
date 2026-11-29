@@ -51,7 +51,7 @@ import {
 } from "waffle/proc/worker-client";
 
 const runtime = createRuntime({
-  filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
+  workers: { fs: "/fs-worker.js" },
 });
 const descriptors = new DescriptorTable();
 try {
@@ -60,7 +60,7 @@ try {
   // The adapter decides how a program runs. This one starts the generic WASI worker.
   runtime.registerAdapter("preview1", (context, service) =>
     service.launchWorker(context, {
-      workerUrl: "/preview1-worker.js",
+      worker: "/preview1-worker.js",
       request: { module: context.module, args: context.request.argv, env: context.request.env },
     }),
   );
@@ -157,7 +157,7 @@ runtime.registerAdapter("preview1", async (context, service) => {
     sockets: [{ fd: 3, socket: { connect: { host: "echo.example", port: 4321 } } }],
   });
   return service.launchWorker(context, {
-    workerUrl: "/preview1-worker.js",
+    worker: "/preview1-worker.js",
     network,
     request: { module: context.module, args: context.request.argv, env: context.request.env },
   });

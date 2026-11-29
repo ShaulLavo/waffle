@@ -2,7 +2,6 @@ import { defineProgramPackage } from "@waffle-os/runtime/programs/catalog";
 import type { GuestLauncher, Runtime } from "@waffle-os/runtime";
 import {
   installPrograms,
-  type InstallProgramsOptions,
   type ProgramInstallation,
   type ProgramPackage,
 } from "@waffle-os/runtime/programs";
@@ -28,13 +27,12 @@ export const base = defineProgramPackage({
 });
 
 export interface BaseInstallOptions {
-  readonly launcher: GuestLauncher;
+  readonly launcher?: GuestLauncher;
 }
 
 export function installBase(
   runtime: Runtime,
-  options: BaseInstallOptions,
+  options?: BaseInstallOptions,
 ): Promise<ProgramInstallation> {
-  const installOptions: InstallProgramsOptions = { launcher: options.launcher };
-  return installPrograms(runtime, basePackages, installOptions);
+  return installPrograms(runtime, basePackages, options);
 }

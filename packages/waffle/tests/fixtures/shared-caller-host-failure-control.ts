@@ -11,9 +11,9 @@ globalThis.Worker = class extends NativeWorker {
   }
 };
 const runtime = createRuntime({
+  workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../../browser/fs-worker.ts", import.meta.url),
   },
 });
 let channel: MessageChannel | undefined;
@@ -26,7 +26,7 @@ try {
     channel = new MessageChannel();
     if (process.argv[2] === "forbidden")
       return service.launchWorker(context, {
-        workerUrl: "must-not-construct",
+        worker: "must-not-construct",
         request: { module: context.module, args: [], env: {} },
       });
     const failure = new Error("host launcher accepted local work before failing");

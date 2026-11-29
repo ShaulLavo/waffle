@@ -451,9 +451,9 @@ test("all 30 packed coreutils link shared waffle-command-cwd.o and honor launch 
   try {
     const packedCoreutils = await preparePackedConsumer(scratch);
     runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
     });
 

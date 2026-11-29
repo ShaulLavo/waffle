@@ -26,7 +26,7 @@ Create `app.ts`:
 import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
-  filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
+  workers: { fs: "/fs-worker.js" },
 });
 try {
   await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
@@ -37,7 +37,7 @@ try {
 }
 ```
 
-`mode: "memory"` selects a disposable in-memory filesystem, so this example never touches saved workspaces. [Persist the filesystem](guides/persist-the-filesystem.md) shows the other modes.
+The runtime starts with an in-memory filesystem. [Persist the filesystem](guides/persist-the-filesystem.md) shows the other modes.
 
 Create `public/index.html`:
 

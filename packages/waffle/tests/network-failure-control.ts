@@ -40,9 +40,9 @@ globalThis.ArrayBuffer = Refusing;
 const sink = () => ({ data() {}, end() {} });
 const options = () => ({
   sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }),
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory" as const,
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
   },
 });
 async function until<T>(read: () => T, ready: (value: T) => boolean): Promise<T> {

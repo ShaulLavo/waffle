@@ -16,12 +16,13 @@ export function createGpuFixtureRuntime(
       budgetBytes: bytes(3 * 1024 ** 3),
       counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
     }),
-    filesystem: { mode: "memory", workerURL: "/fs-worker.js" },
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory" },
     processHost: (options) => new BrowserProcessBroker({ ...options, onError }),
   });
   runtime.registerAdapter("gpu", (context, service) =>
     service.launchWorker(context, {
-      workerUrl: "/gpu-guest.js",
+      worker: "/gpu-guest.js",
       graphics: grant(),
       request: {
         module: context.module,

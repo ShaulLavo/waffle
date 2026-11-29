@@ -111,7 +111,8 @@ async function head(runtime: Runtime, dir: string) {
 
 Reflect.set(globalThis, "gitLookup", async () => {
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("./fs-worker.js", location.href) },
+    workers: { fs: new URL("./fs-worker.js", location.href) },
+    filesystem: { mode: "memory" },
   });
   const started = performance.now();
   const result: Record<string, unknown> = {};

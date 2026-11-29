@@ -13,7 +13,6 @@ const workerUrl = new URL("/preview1-worker.js", location.href);
 const filesystem = {
   mode: "fast",
   name: "binary-workload",
-  workerURL: new URL("/fs-worker.js", location.href),
 } as const;
 const programs = ["/usr/bin/cat", "/usr/bin/sha256sum"];
 const inputPath = "/input";
@@ -300,6 +299,7 @@ async function cancelPartial(
 async function round(digest: Uint8Array, reopened: boolean) {
   const startup: { stage: string; at: number }[] = [];
   const runtime = createRuntime({
+    workers: { fs: new URL("/fs-worker.js", location.href) },
     filesystem,
     onStartupStage: (stage, timestamp) => {
       startup.push({ stage, at: timestamp - performance.timeOrigin });

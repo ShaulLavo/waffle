@@ -1039,12 +1039,10 @@ not to ordinary guest I/O or application-selected blocking pipe semantics.
 
 ## Mixed notification waits
 
-The browser broker gives each guest a notification connection to one helper Worker that the
-page shares among all guests using the same `notificationWorkerUrl`. The helper starts with the
-first connection and is terminated with the last. Pass `notificationWorkerUrl` to
-`BrowserProcessBroker.launchWorker()`. Bundle the
-`waffle/browser/notification-worker` entry separately as a module Worker, just as
-an embedding bundles its guest Worker. Both Workers require shared memory. The guest
+The browser broker shares a notification Worker among guests that use the same worker source.
+The helper starts on the first connection and stops when the last connection closes.
+The runtime supplies a default helper. To override it, set `workers.notification` on the runtime
+or `notificationWorker` on `BrowserProcessBroker.launchWorker()`. Both Workers require shared memory. The guest
 Worker's lifetime observer also needs `Atomics.waitAsync`; the helper uses only blocking
 waits in its own child Workers. The guest remains free to block synchronously.
 
