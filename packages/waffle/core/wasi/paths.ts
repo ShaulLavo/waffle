@@ -1,0 +1,547 @@
+import { type Descriptor } from "../descriptors.js";
+import { createMachineIdFile, createNullDevice } from "../devices.js";
+import { descriptorFlagError } from "../fd-flags.js";
+import {
+  openInode,
+  reopenDescriptor,
+  resolveDescriptorPath,
+  type DescriptorPath,
+} from "../fd-reopen.js";
+import {
+  isCooperativePath,
+  permissionsFor,
+  type FileHandle,
+  type FileStat,
+} from "../filesystem.js";
+import { pathByteLength, writePathBytes } from "../path-bytes.js";
+import {
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_CREATE_FILE,
+  RIGHT_PATH_FILESTAT_GET,
+  RIGHT_PATH_FILESTAT_SET_MODE,
+  RIGHT_PATH_FILESTAT_SET_SIZE,
+  RIGHT_PATH_OPEN,
+} from "../rights.js";
+import {
+  EACCES,
+  EBADF,
+  EEXIST,
+  EFAULT,
+  EINVAL,
+  ELOOP,
+  ENOBUFS,
+  ENOENT,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSUP,
+  followsFinal,
+  guestPathname,
+  lookupFlags,
+  O_CREAT,
+  O_DIRECTORY,
+  O_EXCL,
+  O_TRUNC,
+  PROBE_KINDS,
+  probePathnames,
+  SUCCESS,
+  wasiMachineId,
+  wasiReadPathname,
+  wasiRooted,
+  wasiRootNamespace,
+  wasiWriteResult,
+  type WasiState,
+} from "./constants.js";
+
+export function resolveVirtualMachineId(
+  state: WasiState,
+  entry: Descriptor,
+  path: string,
+  follow: boolean,
+): "machine-id" | number | undefined {
+  if (wasiMachineId(state) === undefined) return undefined;
+  const alias = resolveDescriptorPath(
+    state.descriptors,
+    state.opts.fs,
+    entry,
+    path,
+    follow ? "follow" : "nofollow",
+    wasiRooted(state),
+    true,
+  );
+  if (typeof alias === "number") return alias;
+  if (alias !== undefined && "virtualFile" in alias) return alias.virtualFile;
+  return undefined;
+}
+
+function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string {
+  const rootHandle = state.opts.fs.preopen("/");
+  if (
+    handle === rootHandle ||
+    state.opts.fs.stat(handle).ino === state.opts.fs.stat(rootHandle).ino
+  )
+    return "etc/machine-id";
+  return "machine-id";
+}
+
+function openDevice(
+  state: WasiState,
+  fdflags: number,
+  base: bigint,
+  inheriting: bigint,
+  oflags: number,
+  out: number,
+): number {
+  if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
+  if (oflags & O_DIRECTORY) return ENOTDIR;
+  if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+  if (oflags & ~15) return EINVAL;
+  return wasiWriteResult(
+    state,
+    state.descriptors.open(createNullDevice(fdflags), base, inheriting),
+    out >>> 0,
+  );
+}
+
+function openVirtualMachineId(
+  state: WasiState,
+  fdflags: number,
+  base: bigint,
+  inheriting: bigint,
+  oflags: number,
+  out: number,
+): number {
+  if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
+  if (oflags & O_DIRECTORY) return ENOTDIR;
+  if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+  if (oflags & ~15) return EINVAL;
+  if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES;
+  const id = wasiMachineId(state);
+  if (id === undefined) return ENOENT;
+  return wasiWriteResult(
+    state,
+    state.descriptors.open(createMachineIdFile(id, fdflags), base, inheriting),
+    out >>> 0,
+  );
+}
+
+export function reopenFd(
+  state: WasiState,
+  source: number,
+  oflags: number,
+  fdflags: number,
+  base: bigint,
+  inheriting: bigint,
+  out: number,
+  intersectCapabilities = false,
+): number {
+  if ((out >>> 0) + 4 > state.memory.bytes().length) return 21;
+  const result = reopenDescriptor(
+    state.descriptors,
+    state.opts.fs,
+    source,
+    oflags,
+    fdflags,
+    base,
+    inheriting,
+    intersectCapabilities,
+  );
+  return wasiWriteResult(state, result, out >>> 0);
+}
+
+export function reopenAlias(
+  state: WasiState,
+  fd: number,
+  oflags: number,
+  fdflags: number,
+  base: bigint,
+  out: number,
+): number {
+  const root = state.descriptors.rootPreopen();
+  if (!root || !wasiRootNamespace(state) || !(root.rightsBase & RIGHT_PATH_OPEN))
+    return ENOTCAPABLE;
+  if (oflags & (O_CREAT | O_EXCL)) return EINVAL;
+  base = BigInt.asUintN(64, base);
+  if ((base & root.rightsInheriting) !== base) return ENOTCAPABLE;
+  if (oflags & O_TRUNC && !(root.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
+  return reopenFd(state, fd >>> 0, oflags, fdflags, base, 0n, out, true);
+}
+
+/** runtime_fs.path_realpath: realpath(3) of `path` from `fd` in one filesystem request. Writes
+ * the result's byte length to `used`; a result longer than `capacity` is ENOBUFS, with
+ * nothing written to `buf`. See docs/host-abi.md. */
+export function pathRealpath(
+  state: WasiState,
+  fd: number,
+  ptr: number,
+  len: number,
+  buf: number,
+  capacity: number,
+  used: number,
+): number {
+  ptr >>>= 0;
+  len >>>= 0;
+  buf >>>= 0;
+  capacity >>>= 0;
+  used >>>= 0;
+  const bytes = state.memory.bytes();
+  if (ptr + len > bytes.length || buf + capacity > bytes.length || used + 4 > bytes.length)
+    return EFAULT;
+  // Either result would clobber the other.
+  if (capacity > 0 && buf < used + 4 && used < buf + capacity) return EINVAL;
+  const path = guestPathname(bytes, ptr, len);
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+  const rooted = wasiRooted(state);
+  let real = state.opts.fs.realpath(entry.resource.handle, path, rooted);
+  if (real === ENOENT) {
+    const virtual = resolveVirtualMachineId(state, entry, path, true);
+    if (typeof virtual === "number") return virtual;
+    if (virtual === "machine-id")
+      real = rooted ? "/etc/machine-id" : relativeVirtualMachineId(state, entry.resource.handle);
+  }
+  if (typeof real === "number") return real;
+  const length = pathByteLength(real);
+  // Reacquire after the service round trip; another thread may have grown shared memory.
+  state.memory.view().setUint32(used, length, true);
+  if (length > capacity) return ENOBUFS;
+  writePathBytes(real, state.memory.range(buf, length));
+  return SUCCESS;
+}
+
+/** runtime_fs.path_probe: the index of the first NUL-terminated pathname in `ptr..ptr+len`
+ * that names a regular file (`kind` 1) or a directory (`kind` 2), each looked up from `fd` as
+ * path_filestat_get with the follow flag does, in one filesystem request. Writes the index, or
+ * 0xffffffff when none matches, to the u32 at `found`. See docs/host-abi.md. */
+export function pathProbe(
+  state: WasiState,
+  fd: number,
+  ptr: number,
+  len: number,
+  kind: number,
+  found: number,
+): number {
+  ptr >>>= 0;
+  len >>>= 0;
+  found >>>= 0;
+  const bytes = state.memory.bytes();
+  if (ptr + len > bytes.length || found + 4 > bytes.length) return EFAULT;
+  const wanted = PROBE_KINDS[kind >>> 0];
+  if (wanted === undefined) return EINVAL;
+  const paths = probePathnames(bytes.subarray(ptr, ptr + len));
+  if (paths === undefined) return EINVAL;
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+  const index = state.opts.fs.probe(entry.resource.handle, paths, wanted, wasiRooted(state));
+  // Reacquire after the service round trip; another thread may have grown shared memory.
+  state.memory.view().setUint32(found, index < 0 ? 0xffffffff : index, true);
+  return SUCCESS;
+}
+
+export function pathPermissions(
+  state: WasiState,
+  fd: number,
+  ptr: number,
+  len: number,
+  flags: number,
+  out: number,
+): number {
+  if (flags & ~1) return ENOTSUP;
+  const bytes = state.memory.bytes();
+  ptr >>>= 0;
+  len >>>= 0;
+  out >>>= 0;
+  if (ptr + len > bytes.length || out + 16 > bytes.length) return 21;
+  const path = guestPathname(bytes, ptr, len);
+  if (!path) return EINVAL;
+  const entry = state.descriptors.get(fd);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+  const follow = followsFinal(lookupFlags(flags), path);
+  const resolved = state.opts.fs.resolve(entry.resource.handle, path, follow, wasiRooted(state));
+  let result =
+    typeof resolved !== "number" && resolved.node !== undefined
+      ? state.opts.fs.permissions?.(resolved.node)
+      : undefined;
+  if (typeof resolved === "number" || resolved.node === undefined) {
+    if (typeof resolved === "number" && resolved !== ENOENT) return resolved;
+    const virtual = resolveVirtualMachineId(state, entry, path, follow);
+    if (typeof virtual === "number") return virtual;
+    if (virtual !== "machine-id") return ENOENT;
+    result = permissionsFor("file", 0o444);
+  }
+  if (!result) return ENOTSUP;
+  const view = state.memory.view();
+  view.setUint32(out, result.mode, true);
+  view.setUint32(out + 4, result.modeSupported, true);
+  view.setUint32(out + 8, result.access, true);
+  view.setUint32(out + 12, result.accessSupported, true);
+  return SUCCESS;
+}
+
+export function pathSetMode(
+  state: WasiState,
+  fd: number,
+  ptr: number,
+  len: number,
+  flags: number,
+  mode: number,
+): number {
+  if (flags & ~1) return ENOTSUP;
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_SET_MODE)) return ENOTCAPABLE;
+  const bytes = state.memory.bytes();
+  ptr >>>= 0;
+  len >>>= 0;
+  if (ptr + len > bytes.length) return EFAULT;
+  const path = guestPathname(bytes, ptr, len);
+  if (!path) return EINVAL;
+  const follow = followsFinal(lookupFlags(flags), path);
+  const fs = state.opts.fs;
+  const resolved = fs.resolve(entry.resource.handle, path, follow, wasiRooted(state));
+  if (typeof resolved === "number") return resolved;
+  const handle = resolved.node;
+  if (handle === undefined) return ENOENT;
+  const { kind } = fs.stat(handle);
+  if (kind !== "file" && kind !== "directory") return ENOTSUP;
+  return fs.setMode?.(handle, mode >>> 0) ?? ENOTSUP;
+}
+
+export function pathOpenCooperative(
+  state: WasiState,
+  fd: number,
+  dirflags: number,
+  ptr: number,
+  len: number,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  expected: bigint,
+  out: number,
+): number {
+  if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~15) return EINVAL;
+  if (expected !== -1n && oflags & (O_CREAT | O_EXCL)) return EINVAL;
+  return pathOpen(
+    state,
+    fd >>> 0,
+    dirflags,
+    ptr,
+    len,
+    oflags,
+    rightsBase,
+    rightsInheriting,
+    fdflags,
+    out,
+    expected === -1n ? null : Number(expected),
+  );
+}
+
+export function pathOpen(
+  state: WasiState,
+  fd: number,
+  dirflags: number,
+  ptr: number,
+  len: number,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  fdOut: number,
+  expectedAlias?: number | null,
+): number {
+  const dir = state.descriptors.get(fd);
+  if (!dir) return EBADF;
+  if (dir.resource.kind !== "directory") return ENOTDIR;
+  if (!(dir.rightsBase & RIGHT_PATH_OPEN)) return ENOTCAPABLE;
+  rightsBase = BigInt.asUintN(64, rightsBase);
+  rightsInheriting = BigInt.asUintN(64, rightsInheriting);
+  if (
+    (rightsBase & dir.rightsInheriting) !== rightsBase ||
+    (rightsInheriting & dir.rightsInheriting) !== rightsInheriting
+  )
+    return ENOTCAPABLE;
+  if (oflags & O_CREAT && !(dir.rightsBase & RIGHT_PATH_CREATE_FILE)) return ENOTCAPABLE;
+  if (oflags & O_TRUNC && !(dir.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
+  const invalidFlags = descriptorFlagError(fdflags);
+  if (invalidFlags) return invalidFlags;
+  fdOut >>>= 0;
+  if (expectedAlias !== undefined && fdOut + 8 > state.memory.bytes().length) return EFAULT;
+  const name = wasiReadPathname(state, ptr, len);
+  const exclusive = (oflags & O_CREAT && oflags & O_EXCL) !== 0;
+  const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
+  const handle = dir.resource.handle;
+  if (expectedAlias !== undefined) {
+    if (dir !== state.descriptors.rootPreopen()) return ENOTCAPABLE;
+    return openCooperativePath(
+      state,
+      handle,
+      name,
+      follow,
+      oflags,
+      rightsBase,
+      rightsInheriting,
+      fdflags,
+      fdOut,
+      expectedAlias,
+    );
+  }
+  let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow";
+  if (exclusive) finalLink = "exclusive-create";
+  else if (follow) finalLink = "follow";
+  const alias = resolveDescriptorPath(
+    state.descriptors,
+    state.opts.fs,
+    dir,
+    name,
+    finalLink,
+    wasiRooted(state),
+    wasiMachineId(state) !== undefined,
+  );
+  return openResolvedPath(
+    state,
+    handle,
+    name,
+    follow,
+    oflags,
+    rightsBase,
+    rightsInheriting,
+    fdflags,
+    fdOut,
+    alias,
+  );
+}
+
+function openCooperativePath(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  follow: boolean,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  out: number,
+  expectedAlias: number | null,
+): number {
+  const lease = state.opts.fs.resolveCooperative?.(handle, name, follow, {
+    expectedAlias,
+    machineId: wasiMachineId(state) !== undefined,
+  });
+  if (lease === undefined) return ENOTSUP;
+  if (typeof lease === "number") return lease;
+  try {
+    const result = lease.result;
+    if (!isCooperativePath(result)) return ENOTSUP;
+    if (expectedAlias !== null) {
+      if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE;
+      state.memory.view().setUint32(out + 4, result.logical, true);
+      state.memory.view().setUint32(out, 1, true);
+      return SUCCESS;
+    }
+    if (result.kind === "alias") return ENOTCAPABLE;
+    let resolved: DescriptorPath = { device: "null" };
+    if (result.kind === "inode") resolved = { resolved: result };
+    if (result.kind === "machine-id") resolved = { virtualFile: "machine-id" };
+    const error = openResolvedPath(
+      state,
+      handle,
+      name,
+      follow,
+      oflags,
+      rightsBase,
+      rightsInheriting,
+      fdflags,
+      out + 4,
+      resolved,
+    );
+    if (error === SUCCESS) state.memory.view().setUint32(out, 0, true);
+    return error;
+  } finally {
+    lease.release();
+  }
+}
+
+function openResolvedPath(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  follow: boolean,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  fdOut: number,
+  alias: DescriptorPath | number | undefined,
+): number {
+  if (typeof alias === "number") return alias;
+  if (alias !== undefined && !("resolved" in alias)) {
+    if ("virtualFile" in alias) {
+      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+      return openVirtualMachineId(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
+    }
+    if ("device" in alias) {
+      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+      return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
+    }
+    if (!state.descriptors.get(alias.source)) return ENOENT;
+    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+    return reopenFd(
+      state,
+      alias.source,
+      oflags,
+      fdflags,
+      rightsBase,
+      rightsInheriting,
+      fdOut,
+      true,
+    );
+  }
+  const path = alias?.resolved ?? state.opts.fs.resolve(handle, name, follow, wasiRooted(state));
+  if (typeof path === "number") return path;
+  let node = path.node;
+  let stat: FileStat | undefined;
+  if (node !== undefined) {
+    if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+    stat = state.opts.fs.stat(node);
+    if (stat.kind === "symlink") return ELOOP;
+    if (stat.kind === "socket") return 60;
+  } else {
+    if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
+    if (oflags & O_DIRECTORY) return EINVAL;
+  }
+  fdOut >>>= 0;
+  if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+  if (node === undefined) {
+    // Create exclusively first: success proves this open made the file, and POSIX
+    // truncates only a file that already existed. On any failure (a competing creator
+    // won, or a service refused the probe), create as before, truncate included.
+    let result = state.opts.fs.create(path, "file", true);
+    if (typeof result === "number") oflags &= ~O_TRUNC;
+    else if (!(oflags & O_EXCL)) result = state.opts.fs.create(path, "file", false);
+    if (typeof result !== "number") return result.error;
+    node = result;
+    stat = state.opts.fs.stat(node);
+  }
+  return wasiWriteResult(
+    state,
+    openInode(
+      state.descriptors,
+      state.opts.fs,
+      node,
+      stat!.kind === "directory" ? "directory" : "file",
+      oflags,
+      fdflags,
+      rightsBase,
+      rightsInheriting,
+      stat,
+    ),
+    fdOut,
+  );
+}
