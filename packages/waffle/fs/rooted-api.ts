@@ -1,6 +1,7 @@
 import { FilesystemError } from "../core/filesystem.js";
 import {
   decodeRootedRead,
+  isFilesystemVersion,
   type FilesystemVersion,
   type RootedFileSnapshot,
   type RootedFilesystemBinding,
@@ -142,7 +143,11 @@ export function rootedFilesystem(
         ),
       ),
     remove: (path, condition) =>
-      rootedResult(() => mutate("remove", [path, false, binding, condition?.ifVersion])),
+      rootedResult(() => {
+        if (condition !== undefined && !isFilesystemVersion(condition?.ifVersion))
+          throw new FilesystemError(28);
+        return mutate("remove", [path, false, binding, condition?.ifVersion]);
+      }),
     move: (from, to) =>
       rootedResult(async () => {
         const errno = await mutate("move", [from, to, binding]);

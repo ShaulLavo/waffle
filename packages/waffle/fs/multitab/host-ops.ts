@@ -602,6 +602,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         const node = this.lookupPeerFile(persistent, target);
         if (!node) return;
         const h = persistent.fs.handleForNode(node);
+        if (target.operation === "rootedReadFile") persistent.evictCleanWhenCrowded(h);
         persistent.retain(h);
         attempt.handle = h;
         attempt.fileId = persistent.ensureIdentity(node).id;

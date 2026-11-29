@@ -183,6 +183,11 @@ export class PersistentBackend extends MemoryBackend {
   ensureLoadedHandle(handle: FileHandle): void | Promise<void> {
     return this.ensureLoaded(handle);
   }
+  evictCleanWhenCrowded(keep?: FileHandle): void {
+    const resources = this.shared.resources();
+    if (resources.files > 1024 || resources.usedBytes >= resources.maxBytes / 2)
+      this.evictClean(keep);
+  }
   isTerminallyFailed(): boolean {
     return this.storage.isTerminallyFailed?.() ?? false;
   }
@@ -705,10 +710,14 @@ export class PersistentBackend extends MemoryBackend {
     this.assertAdmitting();
     if (operation === "rootedReadFile") {
       const handle = this.rootedFile(args[0], args[1], args[2] !== false);
-      if (handle !== undefined) return this.ensureLoaded(handle);
+      if (handle === undefined) return;
+      this.evictCleanWhenCrowded(handle);
+      return this.ensureLoaded(handle);
+    }
+    if (operation === "writeFile" && args[3] !== undefined) {
+      this.evictCleanWhenCrowded();
       return;
     }
-    if (operation === "writeFile" && args[3] !== undefined) return;
     const handle = this.prepareHandle(operation, args);
     if (handle !== undefined && operation !== "writeFile") {
       const access = operation === "read" || operation === "readFile" ? 4 : 2;
@@ -717,9 +726,7 @@ export class PersistentBackend extends MemoryBackend {
     if (handle !== undefined && operation === "writeFile" && !args[2]) {
       if (!(this.fs.permissions(handle).access & 2)) throw new FilesystemError(2);
     }
-    const resources = this.shared.resources();
-    if (resources.files > 1024 || resources.usedBytes >= resources.maxBytes / 2)
-      this.evictClean(handle);
+    this.evictCleanWhenCrowded(handle);
     if (["read", "write", "append", "grow", "resize"].includes(operation)) {
       if (operation === "resize" && args[1] === 0 && args[2]) this.sync(args[0]);
       else return this.ensureLoaded(args[0]);

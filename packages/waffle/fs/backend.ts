@@ -649,6 +649,7 @@ export class MemoryBackend implements FilesystemBackend {
       follow,
       allowMissingParents,
     );
+    if (resolved === 44) return;
     if (typeof resolved === "number") throw new FilesystemError(resolved);
     const absolute = root.path === "/" ? resolved.path : root.path + resolved.path;
     return { ...resolved, path: absolute };
@@ -656,12 +657,7 @@ export class MemoryBackend implements FilesystemBackend {
   private rootedLookup(scope: unknown, path: unknown, follow: boolean): FileHandle | undefined {
     const root = rootedBinding(scope);
     const name = rootedPath(path, true);
-    try {
-      return this.rootedTarget(root, name, follow).handle;
-    } catch (error) {
-      if (error instanceof FilesystemError && error.errno === 44) return;
-      throw error;
-    }
+    return this.rootedTarget(root, name, follow)?.handle;
   }
   private rootedStat(scope: unknown, path: unknown, follow: boolean) {
     const handle = this.rootedLookup(scope, path, follow);
@@ -830,8 +826,9 @@ export class MemoryBackend implements FilesystemBackend {
       case "mkdirp": {
         const path =
           intent.kind === "mkdirp" && intent.root
-            ? this.rootedTarget(intent.root, intent.path, true, true).path
+            ? this.rootedTarget(intent.root, intent.path, true, true)?.path
             : intent.path;
+        if (path === undefined) throw new FilesystemError(44);
         const prepared = this.fs.planMkdirp(path, this.effectBound);
         const handle = this.fs.handleForNode(prepared.node);
         return this.planNamespace(
@@ -938,8 +935,14 @@ export class MemoryBackend implements FilesystemBackend {
       case "remove": {
         if (!intent.ifContent && data.length) throw new FilesystemError(28);
         const path = intent.root
-          ? this.rootedTarget(intent.root, intent.path, false, true).path
+          ? this.rootedTarget(intent.root, intent.path, false, true)?.path
           : intent.path;
+        if (path === undefined)
+          return {
+            action: { kind: "none" },
+            result: { kind: "boolean", value: false },
+            changes: [],
+          };
         const prepared = this.fs.planRemove(
           path,
           this.effectBound,
@@ -1123,16 +1126,13 @@ export class MemoryBackend implements FilesystemBackend {
   }
   private hostWritePath(intent: Extract<MutationIntent, { kind: "writeFile" }>): string {
     if (!intent.root) return intent.path;
-    const { path, handle } = this.rootedTarget(
-      intent.root,
-      intent.path,
-      intent.follow === true,
-      true,
-    );
+    const target = this.rootedTarget(intent.root, intent.path, intent.follow === true, true);
+    const handle = target?.handle;
     if (handle !== undefined && this.fs.nodeForHandle(handle).kind === "symlink")
       throw new FilesystemError(32);
     this.checkRootedWriteConditions(intent, handle);
-    return path;
+    if (!target) throw new FilesystemError(44);
+    return target.path;
   }
   private checkRootedWriteConditions(
     intent: Extract<MutationIntent, { kind: "writeFile" }>,

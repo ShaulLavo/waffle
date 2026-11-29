@@ -861,6 +861,7 @@ function runRootedEdit(fs: FilesystemClient): void {
     for (const [name, target] of [
       ["outside", "../outside.txt"],
       ["inside", "nested/file.txt"],
+      ["dangling", "missing"],
     ]) {
       const targetLength = g.putStr(target!, 4096);
       const nameLength = g.putStr(`root/${name}`, 2048);

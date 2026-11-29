@@ -131,6 +131,16 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
         follow: true,
         ifVersion: afterGuest?.version,
       });
+      const malformed = await Reflect.apply(root.remove, undefined, ["nested/file.txt", {}]).catch(
+        (error: unknown) => error,
+      );
+      expect(malformed).toMatchObject({ code: "invalid-path" });
+      expect(await root.readFile("dangling/entry")).toBeUndefined();
+      const conflict = await root
+        .writeFile("dangling/entry", "editor", { ifVersion: edited })
+        .catch((error: unknown) => error);
+      expect(conflict).toMatchObject({ code: "conflict" });
+      expect(await root.remove("dangling/entry", { ifVersion: edited })).toBe(false);
       expect(await root.stat("nested/file.txt")).toMatchObject({
         kind: "file",
         size: 6,
@@ -369,6 +379,29 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
       await env.close();
     }
   });
+});
+
+test("persistent rooted reads reclaim committed file slots before registering cold entries", async () => {
+  const env = await openVfsBackend("persistent");
+  try {
+    const request = (operation: string, args: unknown[], data?: Uint8Array) =>
+      env.client.asyncCall(operation, args, data);
+    const empty = new Uint8Array();
+    for (let index = 0; index < 1030; index++) {
+      await env.backend.execute("writeFile", [`/root/file-${index}`], empty);
+    }
+    await request("flush", []);
+    expect(env.backend.resources?.().files).toBeGreaterThan(1024);
+    const root = rootedFilesystem(
+      rootedBinding(await request("bindRoot", ["/root"])),
+      request,
+      request,
+    );
+    expect((await root.readFile("file-1029"))?.bytes).toEqual(empty);
+    expect(env.backend.resources?.().files).toBeLessThan(1024);
+  } finally {
+    await env.close();
+  }
 });
 
 describe("MultiTabBackend cross-tab live freshness, failover, and diagnostic safety", () => {
