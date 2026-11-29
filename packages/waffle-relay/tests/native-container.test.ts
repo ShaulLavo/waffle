@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import runtimeManifest from "../../waffle/package.json" with { type: "json" };
 import { nativeRelease } from "../container/native/release.ts";
 import { serveConfig } from "../src/cli-config.js";
 import {
@@ -133,7 +134,7 @@ test("archive tuple checks real source and rejects mismatched bytes, versions an
     const input = await fixture(directory);
     expect(await verifyPairedReleaseArchives(input)).toMatchObject({
       source: input.source,
-      hostInterface: 3,
+      hostInterface: runtimeManifest.waffleHostInterface,
     });
     await expect(
       verifyPairedReleaseArchives({
