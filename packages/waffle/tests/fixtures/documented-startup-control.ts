@@ -4,11 +4,19 @@ import { fileURLToPath } from "node:url";
 const nativeWorker = globalThis.Worker;
 const workers: Worker[] = [];
 const body = { textContent: "" };
-Object.assign(globalThis, { document: { body } });
+Object.assign(globalThis, {
+  document: {
+    body,
+    createElement() {
+      return { relList: { supports: () => true } };
+    },
+  },
+});
 globalThis.Worker = new Proxy(nativeWorker, {
   construct(target, args) {
     const requested = String(args[0]);
-    assert(requested.endsWith("/fs-worker.js"));
+    assert.match(requested, /\/assets\/fs-worker-[\w-]+\.js$/);
+    assert.equal(args[1]?.name, "waffle-fs");
     assert(existsSync(fileURLToPath(requested)));
     const worker = Reflect.construct(target, args);
     workers.push(worker);
