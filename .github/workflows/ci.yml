@@ -87,6 +87,11 @@ jobs:
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
+              - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/program-wasi-command.ts"
+              - "tools/wasi-command-startup-inventory.ts"
+              - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -149,7 +154,21 @@ jobs:
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
+              - ".github/actions/program-optimizer/action.yml"
               - "tools/ci-*.ts"
+              - "package.json"
+              - "bun.lock"
+              - "rust-toolchain.toml"
+              - "tools/program-build-tools.ts"
+              - "tools/program-optimize.ts"
+              - "tools/program-derivation.ts"
+              - "tools/program-symbols.ts"
+              - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/program-wasi-command.ts"
+              - "tools/waffle-family-metadata.ts"
+              - "tools/family-acceptance.ts"
+              - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/sed/**"
             findutils:
@@ -173,6 +192,10 @@ jobs:
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
+              - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/program-wasi-command.ts"
+              - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -194,6 +217,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
               - "tools/search-wasi.test.ts"
@@ -446,6 +470,7 @@ jobs:
           P_PROGRAMS: ${{ steps.paths.outputs.programs }}
           P_COREUTILS: ${{ steps.paths.outputs.coreutils }}
           P_CHECKSUMS: ${{ steps.paths.outputs.checksums }}
+          P_SED: ${{ steps.paths.outputs.sed }}
           P_FINDUTILS: ${{ steps.paths.outputs.findutils }}
           P_SEARCH: ${{ steps.paths.outputs.search }}
           P_DIFFUTILS: ${{ steps.paths.outputs.diffutils }}
@@ -468,6 +493,7 @@ jobs:
           programs=$(pick "$P_PROGRAMS")
           coreutils=$(pick "$P_COREUTILS")
           checksums=$(pick "$P_CHECKSUMS")
+          sed=$(pick "$P_SED")
           findutils=$(pick "$P_FINDUTILS")
           search=$(pick "$P_SEARCH")
           diffutils=$(pick "$P_DIFFUTILS")
@@ -480,11 +506,11 @@ jobs:
           any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
           libc_or_browser=$(any "$libc" "$browser")
           xargs_or_echo=$(any "$findutils" "$coreutils")
-          need_wasi_sdk=$(any "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
+          need_wasi_sdk=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           need_wasmtime=$(any "$tar")
-          need_optimizer=$(any "$programs" "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
-          need_rust_wasip1=$(any "$programs" "$search" "$tar" "$xargs_or_echo" "$checksums")
-          need_wasi_libc=$(any "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
+          need_optimizer=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
+          need_rust_wasip1=$(any "$programs" "$search" "$sed" "$tar" "$xargs_or_echo" "$checksums")
+          need_wasi_libc=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           {
             echo "network=$network"
             echo "browser=$browser"
@@ -493,6 +519,7 @@ jobs:
             echo "programs=$programs"
             echo "coreutils=$coreutils"
             echo "checksums=$checksums"
+            echo "sed=$sed"
             echo "findutils=$findutils"
             echo "search=$search"
             echo "xargs_or_echo=$xargs_or_echo"
@@ -702,12 +729,12 @@ jobs:
 
       # Programs checks (each gated by its exact path filter).
       - name: Fetch locked Cargo sources for selected program checks
-        if: steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true'
+        if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'
+        run: cargo fetch --locked
+      - name: Fetch locked Cargo sources for release-gate program checks
+        if: steps.select.outputs.programs == 'true'
         run: |
-          cargo fetch --locked
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
-          node packages/coreutils/scripts/prepare-checksum-source.ts
-          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
           node packages/ripgrep/scripts/build-rg.ts --prepare-only
           cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - name: Fetch locked Cargo sources for coreutils utilities
@@ -715,6 +742,24 @@ jobs:
         run: |
           node packages/coreutils/scripts/prepare-utilities-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
+      - uses: actions/cache@v4
+        if: steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        id: checksum-cache
+        with:
+          path: |
+            .build/coreutils-checksums
+            .build/program-locales
+            packages/coreutils/.sources/checksums
+          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
+      - name: Discard a generated source restored from a different checksum recipe
+        if: (steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true') && steps.checksum-cache.outputs.cache-hit != 'true'
+        run: rm -rf packages/coreutils/.sources/checksums
+      - name: Fetch locked Cargo sources for coreutils checksums
+        if: steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        run: |
+          node packages/coreutils/scripts/prepare-checksum-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
       - name: Cache programs Cargo target
         if: steps.select.outputs.programs == 'true'
         uses: actions/cache@v4
@@ -845,11 +890,40 @@ jobs:
         run: |
           bun run programs:grep
           bun run --cwd packages/ripgrep build
+          bun run --cwd packages/ripgrep test:wasi
+          pack_output=$(bun run --cwd packages/ripgrep pack)
+          printf '%s\n' "$pack_output"
+          RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts
           bun test tools/search-wasi.test.ts
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           GREP_SCRATCH_ROOT: ${{ runner.temp }}
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+
+      # sed
+      - name: Cache sed build outputs
+        if: steps.select.outputs.sed == 'true'
+        id: sed-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/sed
+            .build/program-locales
+          key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-
+      - name: Build and qualify sed
+        if: steps.select.outputs.sed == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/sed prepare:package
+          pack_output=$(bun run --cwd packages/sed pack)
+          printf '%s\n' "$pack_output"
+          SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi
 
       # awk
       - uses: ./.github/actions/ubuntu-main-archive
@@ -1000,7 +1074,7 @@ jobs:
             .build/findutils
             .build/coreutils
             .build/program-locales
-          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/crates/echo/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-
       - name: Build and qualify findutils xargs
         if: steps.select.outputs.xargs_or_echo == 'true'
@@ -1027,6 +1101,18 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: bun run --cwd packages/findutils test:xargs:wasi
+      - name: Stage, pack and test findutils packed worker cwd
+        if: steps.select.outputs.findutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/findutils prepare:package
+          pack_output=$(bun run --cwd packages/findutils pack)
+          printf '%s\n' "$pack_output"
+          FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts
       - name: Build and qualify coreutils echo with the same-run xargs artifact
         if: steps.select.outputs.coreutils == 'true'
         env:
@@ -1079,7 +1165,7 @@ jobs:
         with:
           path: .build/clear
           key: ${{ runner.os }}-${{ runner.arch }}-ncurses-6.6-clear-v1-${{ steps.clear-oracle-identity.outputs.key }}
-      - name: Build and qualify coreutils clear
+      - name: Build coreutils clear
         if: steps.select.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -1090,25 +1176,8 @@ jobs:
           bun run --cwd packages/coreutils test:clear:types
           bun run --cwd packages/coreutils test:clear:source
           bun run --cwd packages/coreutils build:clear
-          node packages/coreutils/scripts/prepare-checksum-source.ts
-          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
-          bun run --cwd packages/coreutils notices
-          bun run --cwd packages/coreutils test:clear:wasi
 
       # coreutils-checksums
-      - uses: actions/cache@v4
-        if: steps.select.outputs.checksums == 'true'
-        id: checksum-cache
-        with:
-          path: |
-            .build/coreutils-checksums
-            .build/program-locales
-            packages/coreutils/.sources/checksums
-          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
-      - name: Discard a generated source restored from a different checksum recipe
-        if: steps.select.outputs.checksums == 'true' && steps.checksum-cache.outputs.cache-hit != 'true'
-        run: rm -rf packages/coreutils/.sources/checksums
       - name: Identify the pinned GNU checksum source and native toolchain
         if: steps.select.outputs.checksums == 'true'
         id: checksum-oracle-identity
@@ -1163,6 +1232,24 @@ jobs:
             .build/gnu-checksum-native-oracle/metadata.json
           if-no-files-found: error
           retention-days: 7
+      - name: Build remaining coreutils, pack and qualify packed worker cwd
+        if: steps.select.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: |
+          bun run --cwd packages/coreutils build:remaining
+          bun run --cwd packages/coreutils notices
+          pack_output=$(bun run --cwd packages/coreutils pack)
+          printf '%s\n' "$pack_output"
+          archive=$(tail -n 1 <<< "$pack_output")
+          bun run --cwd packages/coreutils test:date:wasi
+          bun run --cwd packages/coreutils test:nl:wasi
+          CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
+          COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
 
       - name: Require successful change detection and site checks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}

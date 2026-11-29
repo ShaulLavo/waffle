@@ -153,9 +153,9 @@ export function installProcessTestWorker(): void {
   globalThis.onmessage = async (event: MessageEvent<Request>) => {
     const request = event.data;
     try {
-      let result: unknown;
+      if (request.operation === "init" && client)
+        throw new Error("Process fixture initialized twice");
       if (request.operation === "init") {
-        if (client) throw new Error("Process fixture initialized twice");
         client = new WorkerProcessClient({
           transport: request.transport,
           descriptors,
@@ -166,67 +166,70 @@ export function installProcessTestWorker(): void {
         });
         client.installBindings();
         captured = workerProcessState(request.transport);
-        result = {
+        const result = {
           pid: client.pid,
           job: client.job,
           isolated: crossOriginIsolated,
           shared: request.transport.directory instanceof SharedArrayBuffer,
         };
-      } else {
-        if (!client) throw new Error("Process fixture not initialized");
-        switch (request.operation) {
-          case "spawn":
-            result = client.spawn(client.pid, spawnRequest(request.job ?? -1));
-            break;
-          case "wait":
-            result = client.wait(client.pid, request.pid);
-            break;
-          case "wait-job":
-            result = client.waitJob(client.pid, request.job);
-            break;
-          case "job-empty":
-            result = client.jobEmpty(client.pid, request.job);
-            break;
-          case "kill":
-            client.kill(request.pid, request.signal);
-            break;
-          case "kill-job":
-            client.killJob(request.job, request.signal);
-            break;
-          case "snapshot":
-            result = snapshot(captured!);
-            break;
-          case "mutate-captured":
-            result = mutateCaptured(client, captured!);
-            break;
-          case "read-captured":
-            result = readCaptured(captured!);
-            break;
-          case "exercise-controls":
-            result = exerciseControls(captured!);
-            break;
-          case "poison-intrinsics":
-            if (poisoned) throw new Error("Process fixture intrinsics already poisoned");
-            poisoned = poisonProcessIntrinsics([
-              client.options.transport.directory,
-              client.options.transport.identity,
-            ]);
-            break;
-          case "restore-intrinsics":
-            result = poisoned?.restore();
-            poisoned = undefined;
-            break;
-          case "bootstrap-check-active":
-            result = await bootstrapCheckActive(client, captured!);
-            break;
-          case "pipe-intrinsics":
-            result = exercisePrivatePipes();
-            break;
-          case "exit":
-            descriptors.dispose();
-            client.exit(request.code);
-            break;
-        }
+        globalThis.postMessage({ id: request.id, result } satisfies Response);
+        return;
+      }
+      if (!client) throw new Error("Process fixture not initialized");
+      if (request.operation === "poison-intrinsics" && poisoned)
+        throw new Error("Process fixture intrinsics already poisoned");
+      let result: unknown;
+      switch (request.operation) {
+        case "spawn":
+          result = client.spawn(client.pid, spawnRequest(request.job ?? -1));
+          break;
+        case "wait":
+          result = client.wait(client.pid, request.pid);
+          break;
+        case "wait-job":
+          result = client.waitJob(client.pid, request.job);
+          break;
+        case "job-empty":
+          result = client.jobEmpty(client.pid, request.job);
+          break;
+        case "kill":
+          client.kill(request.pid, request.signal);
+          break;
+        case "kill-job":
+          client.killJob(request.job, request.signal);
+          break;
+        case "snapshot":
+          result = snapshot(captured!);
+          break;
+        case "mutate-captured":
+          result = mutateCaptured(client, captured!);
+          break;
+        case "read-captured":
+          result = readCaptured(captured!);
+          break;
+        case "exercise-controls":
+          result = exerciseControls(captured!);
+          break;
+        case "poison-intrinsics":
+          poisoned = poisonProcessIntrinsics([
+            client.options.transport.directory,
+            client.options.transport.identity,
+          ]);
+          break;
+        case "restore-intrinsics":
+          result = poisoned?.restore();
+          poisoned = undefined;
+          break;
+        case "bootstrap-check-active":
+          result = await bootstrapCheckActive(client, captured!);
+          break;
+        case "pipe-intrinsics":
+          result = exercisePrivatePipes();
+          break;
+        case "exit":
+          descriptors.dispose();
+          client.exit(request.code);
+          break;
       }
       globalThis.postMessage({ id: request.id, result } satisfies Response);
     } catch (error) {
@@ -666,6 +669,11 @@ export class ProcessWorker {
   }
 }
 
+function stopProcessWorkers(workers: Map<number, ProcessWorker>): void {
+  for (const worker of workers.values()) worker.stop();
+  workers.clear();
+}
+
 class ProcessFixture {
   readonly identities = new ProcessIdentityAllocator();
   readonly root = createWorkerProcessTransport({
@@ -785,13 +793,15 @@ class ProcessFixture {
       try {
         this.broker.dispose();
       } finally {
-        try {
-          this.supervisor.dispose();
-        } finally {
-          for (const worker of this.workers.values()) worker.stop();
-          this.workers.clear();
-        }
+        this.disposeSupervisor();
       }
+    }
+  }
+  private disposeSupervisor(): void {
+    try {
+      this.supervisor.dispose();
+    } finally {
+      stopProcessWorkers(this.workers);
     }
   }
 }
@@ -1013,57 +1023,36 @@ const cases: BrowserCase[] = quietFailureCases.concat(
             "poisoned old job collection",
           );
           // Check both the retired slot and its replacement, not just a still-live zombie.
-          for (const phase of ["collected", "recycled"]) {
-            let replacement: number | undefined;
-            if (phase === "recycled") {
-              replacement = await f.spawn();
-              const worker = f.workers.get(replacement)!;
-              equal(
-                worker.transport.slot,
-                oldWorker.transport.slot,
-                "poisoned replacement reuses process row",
-              );
-              equal(
-                workerProcessState(worker.transport).jobSlot,
-                oldJobSlot,
-                "poisoned replacement reuses job row",
-              );
-              assert(
-                replacement !== oldPid && f.job(replacement) !== oldJob,
-                "recycling must assign fresh identities",
-              );
-              await poison(replacement);
-            }
-            const before = Array.from(new Uint8Array(f.root.directory));
-            const reads = await f.call<MutationResult[]>(oldPid, { operation: "read-captured" });
-            const writes = await f.call<MutationResult[]>(oldPid, { operation: "mutate-captured" });
-            equal(
-              reads.length,
-              30,
-              `${phase}: all stale read, startup, wait and notify checks attempted`,
-            );
-            assert(writes.length >= 39, `${phase}: all stale mutation checks attempted`);
-            for (const result of reads.concat(writes))
-              equal(result.errno, ProcessErrno.SRCH, `${phase}: ${result.operation}`);
-            equal(
-              Array.from(new Uint8Array(f.root.directory)),
-              before,
-              `${phase}: stale checks leave the entire directory untouched`,
-            );
-            if (replacement !== undefined) {
-              equal(
-                await f.call(f.pid, { operation: "wait", pid: replacement }),
-                null,
-                "replacement remains live",
-              );
-              await f.exit(replacement, 23);
-              equal(
-                await f.call(f.pid, { operation: "wait-job", job: f.job(replacement) }),
-                exited(23),
-                "replacement completes normally",
-              );
-            }
-          }
+          await checkStaleIntrinsics(f, oldPid, "collected");
+          const replacement = await f.spawn();
+          const worker = f.workers.get(replacement)!;
+          equal(
+            worker.transport.slot,
+            oldWorker.transport.slot,
+            "poisoned replacement reuses process row",
+          );
+          equal(
+            workerProcessState(worker.transport).jobSlot,
+            oldJobSlot,
+            "poisoned replacement reuses job row",
+          );
+          assert(
+            replacement !== oldPid && f.job(replacement) !== oldJob,
+            "recycling must assign fresh identities",
+          );
+          await poison(replacement);
+          await checkStaleIntrinsics(f, oldPid, "recycled");
+          equal(
+            await f.call(f.pid, { operation: "wait", pid: replacement }),
+            null,
+            "replacement remains live",
+          );
+          await f.exit(replacement, 23);
+          equal(
+            await f.call(f.pid, { operation: "wait-job", job: f.job(replacement) }),
+            exited(23),
+            "replacement completes normally",
+          );
         } finally {
           await restoreAndAuditIntrinsics(f, poisoned);
         }
@@ -1488,6 +1477,25 @@ const cases: BrowserCase[] = quietFailureCases.concat(
   ],
 );
 
+async function checkStaleIntrinsics(
+  f: ProcessFixture,
+  oldPid: number,
+  phase: "collected" | "recycled",
+): Promise<void> {
+  const before = Array.from(new Uint8Array(f.root.directory));
+  const reads = await f.call<MutationResult[]>(oldPid, { operation: "read-captured" });
+  const writes = await f.call<MutationResult[]>(oldPid, { operation: "mutate-captured" });
+  equal(reads.length, 30, `${phase}: all stale read, startup, wait and notify checks attempted`);
+  assert(writes.length >= 39, `${phase}: all stale mutation checks attempted`);
+  for (const result of reads.concat(writes))
+    equal(result.errno, ProcessErrno.SRCH, `${phase}: ${result.operation}`);
+  equal(
+    Array.from(new Uint8Array(f.root.directory)),
+    before,
+    `${phase}: stale checks leave the entire directory untouched`,
+  );
+}
+
 async function restoreAndAuditIntrinsics(
   fixture: ProcessFixture,
   pids: readonly number[],
@@ -1615,61 +1623,62 @@ async function rootCleanupCase(): Promise<void> {
     },
     onError: (error) => diagnostics.push(error),
   });
+  const runActivation = async (activation: "lazy" | "eager") => {
+    const transport = createWorkerProcessTransport({
+      pid: identities.pid(),
+      job: identities.job(),
+      identity: identities.buffer,
+      capacity: 4,
+    });
+    transport.data = { filesystem: createFilesystemIdentity() };
+    const pid = transport.pid,
+      job = workerProcessState(transport).job;
+    await broker.adoptRuntimeRoot(transport, {
+      memory: [],
+      retired() {
+        retired++;
+      },
+    });
+    if (activation === "eager") await broker.ready();
+    // Exit's directory outcome is already published; rootExit owns host completion.
+    // Keep the real Worker notice to replay after retirement, as a queued late message.
+    const worker = new ProcessWorker(
+      transport,
+      (message) => notices.push(message),
+      (error) => diagnostics.push(error),
+    );
+    workers.set(pid, worker);
+    await worker.start();
+    await worker.request({ operation: "exit", code: 0 });
+    equal(notices.length, 1, "one real Worker root-exit notice");
+    const exitNotice = notices.pop()!;
+    equal(exitNotice.operation, "exit", "root Worker published exit notice");
+    await broker.rootExit(pid, 0);
+    equal(directorySlots(transport.directory), [], `${activation} root process row cleanup`);
+    equal(directoryJobs(transport.directory), [], `${activation} root job row cleanup`);
+    assert(
+      !broker.transportFor(pid) && !table.get(pid) && !table.job(job),
+      `${activation} root must leave no live host metadata`,
+    );
+    await broker.runtimeMessage(exitNotice, pid);
+    equal(
+      directorySlots(transport.directory),
+      [],
+      "late root exit does not resurrect directory state",
+    );
+    worker.stop();
+    workers.delete(pid);
+  };
   try {
-    for (const activation of ["lazy", "eager"] as const) {
-      const transport = createWorkerProcessTransport({
-        pid: identities.pid(),
-        job: identities.job(),
-        identity: identities.buffer,
-        capacity: 4,
-      });
-      transport.data = { filesystem: createFilesystemIdentity() };
-      const pid = transport.pid,
-        job = workerProcessState(transport).job;
-      await broker.adoptRuntimeRoot(transport, {
-        memory: [],
-        retired() {
-          retired++;
-        },
-      });
-      if (activation === "eager") await broker.ready();
-      // Exit's directory outcome is already published; rootExit owns host completion.
-      // Keep the real Worker notice to replay after retirement, as a queued late message.
-      const worker = new ProcessWorker(
-        transport,
-        (message) => notices.push(message),
-        (error) => diagnostics.push(error),
-      );
-      workers.set(pid, worker);
-      await worker.start();
-      await worker.request({ operation: "exit", code: 0 });
-      equal(notices.length, 1, "one real Worker root-exit notice");
-      const exitNotice = notices.pop()!;
-      equal(exitNotice.operation, "exit", "root Worker published exit notice");
-      await broker.rootExit(pid, 0);
-      equal(directorySlots(transport.directory), [], `${activation} root process row cleanup`);
-      equal(directoryJobs(transport.directory), [], `${activation} root job row cleanup`);
-      assert(
-        !broker.transportFor(pid) && !table.get(pid) && !table.job(job),
-        `${activation} root must leave no live host metadata`,
-      );
-      await broker.runtimeMessage(exitNotice, pid);
-      equal(
-        directorySlots(transport.directory),
-        [],
-        "late root exit does not resurrect directory state",
-      );
-      worker.stop();
-      workers.delete(pid);
-    }
+    await runActivation("lazy");
+    await runActivation("eager");
     equal(retired, 2, "one retirement callback per completed root");
     equal(Array.from(table.values()).length, 0, "all root host records collected");
   } finally {
     try {
       await broker.dispose();
     } finally {
-      for (const worker of workers.values()) worker.stop();
-      workers.clear();
+      stopProcessWorkers(workers);
     }
   }
   equal(diagnostics.map(String), [], "root retirement diagnostics");

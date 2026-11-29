@@ -274,7 +274,8 @@ test("a settled external root no longer retains its group lease", async () => {
     first.stopped();
     first.stopped();
     expect(broker.memoryGroups()).toEqual([]);
-    expect((Reflect.get(broker, "rootGroups") as Map<number, unknown>).size).toBe(0);
+    const membership: object = Reflect.get(broker, "membership");
+    expect((Reflect.get(membership, "rootGroups") as Map<number, unknown>).size).toBe(0);
     // A later admission for the same root starts a fresh group.
     const second = broker.admitRootMemoryGroup(root.pid, await groupLinkProgram());
     second.request.port.close();

@@ -12,8 +12,12 @@ const artifact = process.env.PYTHON_ALIAS_ARTIFACT;
 const paths = ["/usr/bin/python", "/usr/bin/python3", "/bin/python3"];
 const cases = [
   {
-    args: ["-I", "-c", "import os,sys; print(sys.flags.isolated); print(os.getcwd())"],
-    expected: { status: 0, stdout: "1\n/home/guest\n", stderr: "" },
+    args: [
+      "-I",
+      "-c",
+      "import os,sys; print(sys.flags.isolated); print(os.getcwd()); print(os.environ.get('PWD'))",
+    ],
+    expected: { status: 0, stdout: "1\n/home/guest\n/stale\n", stderr: "" },
   },
   {
     args: [

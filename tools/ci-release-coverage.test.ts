@@ -154,34 +154,68 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
 
   const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
   const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
-  const ciFetch = coreSteps.find(
+  const ciFetchIndex = coreSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for selected program checks",
   );
-  const ciUtilitiesFetch = coreSteps.find(
+  const ciReleaseGateFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for release-gate program checks",
+  );
+  const ciUtilitiesFetchIndex = coreSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for coreutils utilities",
   );
-  expect(String(ciFetch?.run)).toContain("cargo fetch --locked");
-  expect(String(ciFetch?.run)).toContain(
+  const ciChecksumCacheIndex = coreSteps.findIndex((step) => step.id === "checksum-cache");
+  const ciChecksumDiscardIndex = coreSteps.findIndex(
+    (step) => step.name === "Discard a generated source restored from a different checksum recipe",
+  );
+  const ciChecksumFetchIndex = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
+  );
+  const ciSharedChecksIndex = coreSteps.findIndex(
+    (step) => step.name === "Run shared program checks",
+  );
+  expect(ciFetchIndex).toBeGreaterThanOrEqual(0);
+  expect(ciReleaseGateFetchIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciUtilitiesFetchIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciChecksumCacheIndex).toBeGreaterThan(ciFetchIndex);
+  expect(ciChecksumDiscardIndex).toBeGreaterThan(ciChecksumCacheIndex);
+  expect(ciChecksumFetchIndex).toBeGreaterThan(ciChecksumDiscardIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciReleaseGateFetchIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciUtilitiesFetchIndex);
+  expect(ciSharedChecksIndex).toBeGreaterThan(ciChecksumFetchIndex);
+  expect(coreSteps[ciFetchIndex]?.if).toBe(
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'",
+  );
+  expect(String(coreSteps[ciFetchIndex]?.run)).toContain("cargo fetch --locked");
+  expect(coreSteps[ciReleaseGateFetchIndex]?.if).toBe("steps.select.outputs.programs == 'true'");
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
   );
-  expect(String(ciFetch?.run)).toContain(
-    "node packages/coreutils/scripts/prepare-checksum-source.ts",
-  );
-  expect(String(ciFetch?.run)).toContain(
-    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
-  );
-  expect(String(ciFetch?.run)).toContain(
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
   );
-  expect(String(ciFetch?.run)).toContain(
+  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
   );
-  expect(String(ciUtilitiesFetch?.run)).toContain(
+  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
     "node packages/coreutils/scripts/prepare-utilities-source.ts",
   );
-  expect(String(ciUtilitiesFetch?.run)).toContain(
+  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
   );
+  expect(coreSteps[ciChecksumFetchIndex]?.if).toBe(
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  );
+  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+    "node packages/coreutils/scripts/prepare-checksum-source.ts",
+  );
+  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
+  );
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
+    ),
+  ).toHaveLength(1);
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {

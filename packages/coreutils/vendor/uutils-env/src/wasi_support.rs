@@ -14,27 +14,6 @@ pub fn validate_options(matches: &clap::ArgMatches) -> UResult<()> {
     Ok(())
 }
 
-#[link(wasm_import_module = "runtime_proc")]
-unsafe extern "C" {
-    fn cwd(output: *mut u8, capacity: usize) -> i32;
-}
-
-pub fn initialize_cwd() -> UResult<()> {
-    let mut bytes = vec![0; waffle_process_consumer::MAX_REQUEST_BYTES];
-    let length = waffle_process_consumer::decode_host_result("cwd", unsafe {
-        cwd(bytes.as_mut_ptr(), bytes.len())
-    })
-    .map_err(process_error)?;
-    let path = bytes
-        .get(..length as usize)
-        .ok_or_else(|| USimpleError::new(125, "invalid process cwd length"))?;
-    let path = std::str::from_utf8(path)
-        .map_err(|_| USimpleError::new(125, "non-UTF-8 process cwd is unsupported"))?;
-    std::env::set_current_dir(path)
-        .map_err(|error| USimpleError::new(125, format!("cannot initialize cwd: {error}")))?;
-    Ok(())
-}
-
 fn text(value: &std::ffi::OsStr) -> UResult<String> {
     value
         .to_str()

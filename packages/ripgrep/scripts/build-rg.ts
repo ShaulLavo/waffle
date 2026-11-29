@@ -11,6 +11,7 @@ import {
   verifyWasiGuest,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { familyRecipe, packageRoot, releaseDirectory, targetDirectory } from "./build-config.ts";
@@ -29,7 +30,11 @@ export type Execute = (
   args: readonly string[],
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
 ) => unknown;
-export type BuildEnvironment = (recipe: WasiBuildRecipe, target: string) => NodeJS.ProcessEnv;
+export type BuildEnvironment = (
+  recipe: WasiBuildRecipe,
+  target: string,
+  options?: WasiBuildOptions,
+) => NodeJS.ProcessEnv;
 
 export interface RipgrepBuildOptions {
   readonly execute?: Execute;
@@ -95,14 +100,14 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
     {
       cwd: source,
       env: {
-        ...environment(familyRecipe, targetDirectory),
+        ...environment(familyRecipe, targetDirectory, { commandCwd: true }),
         ...programReleaseEnvironment,
         GIT_CEILING_DIRECTORIES: resolve(packageRoot, ".sources"),
       },
       stdio: "inherit",
     },
   );
-  verifier(guest);
+  verifier(guest, { commandCwd: "shared" });
 }
 
 export async function stageRipgrep() {
@@ -110,7 +115,7 @@ export async function stageRipgrep() {
     resolve(packageRoot, directory, "rg.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations);
+  stageProgram(guest, destinations, { commandCwd: "shared" });
   const notices = await ripgrepNotices(source, process.env);
   for (const directory of ["dist", "public/programs"])
     await writeFile(resolve(packageRoot, directory, "rg.NOTICES.txt"), notices);

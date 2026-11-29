@@ -420,7 +420,12 @@ test("invalid mode, encoding, empty/NUL paths, relative cwd and memory faults ne
 });
 
 function accessModule(): WebAssembly.Module {
-  const names = ["access_start", "access_take", "access_cancel", "getpid"];
+  const functions = [
+    { name: "access_start", typeIndex: 0 },
+    { name: "access_take", typeIndex: 1 },
+    { name: "access_cancel", typeIndex: 1 },
+    { name: "getpid", typeIndex: 2 },
+  ];
   const string = (text: string) => {
     const bytes = Array.from(encoder.encode(text));
     return [bytes.length].concat(bytes);
@@ -429,12 +434,14 @@ function accessModule(): WebAssembly.Module {
   const types = [
     3, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f,
   ];
-  const imports = [4].concat(
-    names.flatMap((name, i) =>
-      string("runtime_proc").concat(string(name), [0, i === 0 ? 0 : i === 3 ? 2 : 1]),
+  const imports = [functions.length].concat(
+    functions.flatMap(({ name, typeIndex }) =>
+      string("runtime_proc").concat(string(name), [0, typeIndex]),
     ),
   );
-  const exports = [4].concat(names.flatMap((name, i) => string(name).concat([0, i])));
+  const exports = [functions.length].concat(
+    functions.flatMap(({ name }, i) => string(name).concat([0, i])),
+  );
   return new WebAssembly.Module(
     new Uint8Array(
       [0, 97, 115, 109, 1, 0, 0, 0].concat(

@@ -35,13 +35,26 @@ fn nul_starting_paths_report_errors_without_discarding_valid_records() {
         let output = Command::new(env!("CARGO_BIN_EXE_find"))
             .args(["-files0-from", "roots", "-print0"])
             .current_dir(&fixture.0)
-            .env("PWD", &fixture.0)
+            .env_remove("PWD")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout, b"first\0last\0");
         assert!(
             String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("invalid zero-length file name")
+        );
+        let forged = Command::new(env!("CARGO_BIN_EXE_find"))
+            .args(["-files0-from", "roots", "-print0"])
+            .current_dir(&fixture.0)
+            .env("PWD", "/missing-forged-pwd")
+            .output()
+            .unwrap();
+        assert_eq!(forged.status.code(), Some(1));
+        assert_eq!(forged.stdout, b"first\0last\0");
+        assert!(
+            String::from_utf8(forged.stderr)
                 .unwrap()
                 .contains("invalid zero-length file name")
         );

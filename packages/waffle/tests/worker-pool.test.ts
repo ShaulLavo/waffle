@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { ReadyWorkerPool } from "../browser/worker-pool.js";
+import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 
 const OriginalWorker = globalThis.Worker;
 let workers: FakeWorker[];

@@ -43,9 +43,15 @@ export type SharedExecMode =
   | "adapter-handle-dispose"
   | "late-adapter-dispose";
 
+function sourceTarget(mode: SharedExecMode): string {
+  if (mode === "missing") return "/missing";
+  if (mode === "shebang") return "/script";
+  return "/held-host";
+}
+
 function sourceEnvironment(mode: SharedExecMode): Record<string, string> {
   return {
-    TARGET: mode === "missing" ? "/missing" : mode === "shebang" ? "/script" : "/held-host",
+    TARGET: sourceTarget(mode),
     EXPECT: mode === "missing" ? "-44" : "-58",
     DESCRIPTORS: mode === "descriptors" ? "1" : "0",
   };
@@ -519,7 +525,8 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     } else await finishPositive();
     const exit = await waiting;
     assert.equal(exit.kind, cancelled ? "signaled" : "exited");
-    assert.equal(exit.code, cancelled ? 9 : negative ? 0 : 137);
+    const normalExitCode = negative ? 0 : 137;
+    assert.equal(exit.code, cancelled ? 9 : normalExitCode);
     while (observer.read().kind !== "terminated")
       await new Promise((resolve) => setTimeout(resolve, 1));
     assert.equal(observer.read().kind, "terminated");
@@ -576,11 +583,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     sourceWorker?.postMessage({ kind: "release" });
     try {
       const disposing = runtime?.dispose();
-      if (debt && faulted) await assert.rejects(disposing!);
-      else {
-        await disposing;
-        cleanup.runtimeDisposed = true;
-      }
+      const expectRejection = debt && faulted;
+      await (expectRejection ? assert.rejects(disposing!) : disposing);
+      cleanup.runtimeDisposed = !expectRejection;
     } finally {
       descriptors.dispose();
       descriptorPipe?.close();

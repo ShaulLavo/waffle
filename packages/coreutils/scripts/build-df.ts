@@ -24,8 +24,8 @@ export function dfBuildEnvironment() {
     env: { ...process.env, ...programReleaseEnvironment },
   };
   return {
-    env: wasiBuildEnvironment(recipe, "target"),
-    configuration: wasiBuildConfiguration(recipe),
+    env: wasiBuildEnvironment(recipe, "target", { commandCwd: true }),
+    configuration: wasiBuildConfiguration(recipe, { commandCwd: true }),
   };
 }
 
@@ -51,10 +51,10 @@ export function buildDf() {
   );
   assert.ok(env.CARGO_TARGET_DIR);
   const source = resolve(env.CARGO_TARGET_DIR, wasiTarget, "release/df.wasm");
-  verifyWasiGuest(source);
+  verifyWasiGuest(source, { commandCwd: "shared" });
   const output = resolve(env.CARGO_TARGET_DIR, "../staged");
   mkdirSync(output, { recursive: true });
-  stageProgram(source, [resolve(output, "df.wasm")]);
+  stageProgram(source, [resolve(output, "df.wasm")], { commandCwd: "shared" });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) buildDf();

@@ -9,9 +9,9 @@ node scripts/stage-assets.ts --receipt-sha256 HEX /path/to/accepted-python-artif
 ```
 
 ```ts
-import { createPythonPackage } from "@waffle/python";
-const python = createPythonPackage(runtime);
-// Install with pythonLauncher(launcher); see the package integration guide.
+import { installPython } from "@waffle-os/python/install";
+const python = await installPython(runtime, { launcher });
+// See the package integration guide for createPythonPackage composition.
 ```
 
 [Runtime contract](docs/python.md) · [Build and provenance](docs/python-build.md) · [Package integration](docs/package-integration.md)

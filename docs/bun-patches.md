@@ -30,17 +30,19 @@ Waffle owns the reusable browser runtime extracted from bun-wasm. This ledger re
 | `network/src/{abi,module,virtual_net}.rs`, `browser/net/module.ts`                                                                                       | Original adapter      | Waffle binary ABI, virtual-only namespace, explicit loader and per-runtime module ownership. No Bun API facade copied.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `browser/net/network.buffer.js` (generated, ignored)                                                                                                     | Generated derivation  | Binaryen `src/wasm2js.h` and `src/tools/wasm2js.cpp` at `version_132`, npm `binaryen@132.0.0`. Generated runtime helpers, Apache-2.0. Local changes add only attribution/input header and factory export. See [Binaryen runtime helpers](#binaryen-runtime-helpers).                                                                                                                                                                                                                                                                                                              |
 | `tools/licenses/`                                                                                                                                        | License copy          | Exact upstream MIT license texts for fluent-langneg 0.13.1, intl_pluralrules 7.0.2, base64-simd and vsimd 0.8.0, and blake2b_simd 1.0.5, omitted from their registry archives. Source commits and SHA-256 records accompany the texts.                                                                                                                                                                                                                                                                                                                                            |
-| `packages/findutils/vendor/uutils-xargs/src/lib.rs`                                                                                                      | Adaptation            | uutils/findutils `src/xargs/mod.rs` at `505421d4e03586efeb7b9c55adf057599e192e0a`; original Waffle process-consumer adapter, owned EOF stdin, child status mapping, empty byte-delimited items and explicit unsupported-mode checks.                                                                                                                                                                                                                                                                                                                                              |
-| `packages/findutils/vendor/uutils-find/{Cargo.toml,wasi.patch,src/lib.rs,src/find/mod.rs,src/find/matchers/mod.rs}`                                      | Adaptation            | uutils/findutils 0.11.0 `Cargo.toml`, `src/lib.rs`, `src/find/mod.rs`, and `src/find/matchers/mod.rs` at `505421d4e03586efeb7b9c55adf057599e192e0a`, MIT. Find-only vendoring, `-files0-from` error handling, and WASI-only parser rejection of execution, user, group, and mount-type predicates before matching. See [Find WASI adaptation](#find-wasi-adaptation).                                                                                                                                                                                                             |
-| `packages/coreutils/crates/date/`                                                                                                                        | Original adapter      | Calls unchanged uutils/coreutils `src/uu/date` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Isolated entry, existing WASI cwd helper, and rejection of clock setting before upstream execution. See [External date entry](#external-date-entry).                                                                                                                                                                                                                                                                                                               |
-| `packages/coreutils/crates/echo/`                                                                                                                        | Original adapter      | Calls unchanged uutils/coreutils `src/uu/echo` at `07763857f6b9a547742a994b58aef0ccd036198b`; isolated entry and actual WASI write-failure observation, without flag/output logic.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `packages/findutils/vendor/uutils-xargs/src/lib.rs`                                                                                                      | Adaptation            | uutils/findutils `src/xargs/mod.rs` at `505421d4e03586efeb7b9c55adf057599e192e0a`; links Waffle's shared `waffle-command-cwd.o` startup object (with per-program `runtime_proc.cwd` bootstrap removed), original Waffle process-consumer adapter, owned EOF stdin pipe, child status mapping, empty byte-delimited items and explicit unsupported-mode checks. See [Xargs explicit-command adapter](#xargs-explicit-command-adapter).                                                                                                                                             |
+| `packages/findutils/vendor/uutils-find/{Cargo.toml,wasi.patch,src/lib.rs,src/find/mod.rs,src/find/matchers/mod.rs}`                                      | Adaptation            | uutils/findutils 0.11.0 `Cargo.toml`, `src/lib.rs`, `src/find/mod.rs`, and `src/find/matchers/mod.rs` at `505421d4e03586efeb7b9c55adf057599e192e0a`, MIT. Find-only vendoring, shared `waffle-command-cwd.o` startup (with per-program `PWD` chdir removed from `src/bin/find.rs`), `-files0-from` error handling, and WASI-only parser rejection of execution, user, group, and mount-type predicates before matching. See [Find WASI adaptation](#find-wasi-adaptation).                                                                                                        |
+| `packages/ripgrep/patches/ripgrep-wasi.patch`, `packages/ripgrep/scripts/`                                                                               | Adaptation            | BurntSushi/ripgrep at `6892bc2b7efe5909cbbeec8f757ed2c4c76b1d30` (MIT OR Unlicense). Adds WASI `libc::fstat` stdin detection in `crates/cli` and explicit WASI rejections for multi-thread, mmap, and subprocess flags in `crates/core/flags/hiargs.rs`; links Waffle's shared `waffle-command-cwd.o` startup object with the per-program `PWD` `set_current_dir` hunk removed. See [Ripgrep WASI adaptation](#ripgrep-wasi-adaptation).                                                                                                                                          |
+| `packages/coreutils/crates/date/`                                                                                                                        | Original adapter      | Calls unchanged uutils/coreutils `src/uu/date` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Isolated entry, shared `waffle-command-cwd.o` startup, and rejection of clock setting before upstream execution. See [External date entry](#external-date-entry).                                                                                                                                                                                                                                                                                                  |
+| `packages/coreutils/crates/echo/`                                                                                                                        | Original adapter      | Calls unchanged uutils/coreutils `src/uu/echo` at `07763857f6b9a547742a994b58aef0ccd036198b`; isolated entry, shared `waffle-command-cwd.o` startup, and actual WASI write-failure observation, without flag/output logic.                                                                                                                                                                                                                                                                                                                                                        |
 | `tools/program-locales/patch.ts`                                                                                                                         | Adaptation            | Transforms only the hash-pinned uutils/coreutils `src/uucore/build.rs` at `dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` and `07763857f6b9a547742a994b58aef0ccd036198b`. Retains target aliases and replaces catalog discovery with explicit English inputs.                                                                                                                                                                                                                                                                                                                          |
 | `tools/program-locales/{prepare,selection,rustc-wrapper,build}.ts`, `generate.rs`                                                                        | Original adapter      | Build-source selection, isolated producer identity, compiler pass-through, transaction lock, catalog generation and receipts. No runtime or command implementation copied.                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `packages/diffutils/patches/gnu-wasi.patch`                                                                                                              | Adaptation            | GNU diffutils 3.12 release sources; bounded WASI changes disable unsupported process, signal, timezone and locale recovery APIs. See [GNU diffutils](#gnu-diffutils).                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `packages/coreutils/src/bin/nl.rs`, `packages/coreutils/src/bin/nl_bre/`                                                                                 | Original adapter      | Calls unchanged uutils/coreutils `src/uu/nl` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Initializes WASI cwd and translates bounded common BRE styles into upstream's byte regex grammar; no command algorithm copied. See [External nl entry](#external-nl-entry).                                                                                                                                                                                                                                                                                          |
-| `packages/coreutils/crates/checksums/`                                                                                                                   | Original adapter      | Calls uutils/coreutils checksum packages, `checksum_common` and `uucore` at `07763857f6b9a547742a994b58aef0ccd036198b` through an owned, receipt-sealed dependency patch for selected WASI I/O and escaped checksum records. Isolated workspace, pinned lockfile and runtime-cwd entry; no hashing algorithm copied. See [Checksum entries](#checksum-entries).                                                                                                                                                                                                                   |
+| `packages/coreutils/src/bin/nl.rs`, `packages/coreutils/src/bin/nl_bre/`                                                                                 | Original adapter      | Calls unchanged uutils/coreutils `src/uu/nl` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Links shared `waffle-command-cwd.o` startup and translates bounded common BRE styles into upstream's byte regex grammar; no command algorithm copied. See [External nl entry](#external-nl-entry).                                                                                                                                                                                                                                                                   |
+| `packages/coreutils/crates/checksums/`                                                                                                                   | Original adapter      | Calls uutils/coreutils checksum packages, `checksum_common` and `uucore` at `07763857f6b9a547742a994b58aef0ccd036198b` through an owned, receipt-sealed dependency patch for selected WASI I/O and escaped checksum records. Isolated workspace, pinned lockfile, and shared `waffle-command-cwd.o` startup; no hashing algorithm copied. See [Checksum entries](#checksum-entries).                                                                                                                                                                                              |
 | `packages/coreutils/crates/utilities/`                                                                                                                   | Adaptation            | Builds `cat`, `head`, `mkdir`, `seq`, and `tail` from uutils/coreutils 0.13.0 at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. `patches/wasi-utilities.patch` adapts `uu_cat`, `uu_head`, `uu_mkdir`, and `uu_tail` for WASI descriptors, seekable stdin, and pre-checked directory modes while keeping `uu_seq` and `uucore` unchanged. Thin entries, `stdio.rs`, build scripts, and tests are original Waffle adapters using shared `waffle-command-cwd.o`. See [Upstream coreutils utilities](#upstream-coreutils-utilities).                                               |
-| `packages/coreutils/clear/{compat/termios.h,patches/clear-wasi.patch,LICENSE.ncurses}`                                                                   | Adaptation            | ncurses 6.6 (`20251230`, `MIT-open-group`), archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`. Compiles unmodified `libtinfo` and `progs/tty_settings.c` with a WASI non-tty `<termios.h>` shim, adds the `xterm-ghostty` alias in `misc/terminfo.src`, and flushes stdout in `progs/clear.c` before evaluating `clear_cmd` return status. See [Upstream ncurses clear](#upstream-ncurses-clear).                                                                                                                                                |
+| `packages/coreutils/vendor/uutils-env/{Cargo.toml,wasi.patch,src/env.rs,src/wasi_support.rs}`                                                            | Adaptation            | uutils/coreutils 0.13.0 `src/uu/env` at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. Keeps upstream parser, `-S` splitting, environment edits, and `-C` chdir; `wasi.patch` rejects unsupported signal options with status `125`, enables `-a`/`--argv0`, and delegates child execution to `src/wasi_support.rs` (`waffle_process_consumer`) using `std::env::current_dir()` initialized by shared `waffle-command-cwd.o`. See [Upstream uutils env](#upstream-uutils-env).                                                                                                   |
+| `packages/coreutils/clear/{compat/termios.h,patches/clear-wasi.patch,LICENSE.ncurses}`                                                                   | Adaptation            | ncurses 6.6 (`20251230`, `MIT-open-group`), archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`. Compiles unmodified `libtinfo` and `progs/tty_settings.c` with a WASI non-tty `<termios.h>` shim, adds the `xterm-ghostty` alias in `misc/terminfo.src`, flushes stdout in `progs/clear.c` before evaluating `clear_cmd` return status, and links Waffle's shared `waffle-command-cwd.o` startup object. See [Upstream ncurses clear](#upstream-ncurses-clear).                                                                                   |
 | `packages/jq/scripts/`                                                                                                                                   | Original adapter      | Upstream jqlang/jq 1.8.2 (`34f7186b86743a083a589741b6cea95293524108`) with bundled Oniguruma 6.9.10; zero upstream C patches. Links Waffle's shared `waffle-command-cwd.o` startup, deterministic `src/config_opts.inc`, bounded 512 depth macros, `-D_WASI_EMULATED_SIGNAL`, packaging, notices, native jq oracle, upstream `--run-tests` and runtime tests. See [jq WASI packaging](#jq-wasi-packaging).                                                                                                                                                                        |
 | `tools/program-build-tools.ts`                                                                                                                           | Original adapter      | WASI build/verifier helper extracted from bash-web `9ef027d7` scripts `wasi-build.ts` and `verify-wasi-guests.ts`. Waffle adds verified optimization and bounded final-program name stripping with original optimizer/derivation adapters; no external Wasm parser is copied.                                                                                                                                                                                                                                                                                                     |
 | `packages/awk/patches/wasi-unsupported-ops.patch`, `packages/awk/scripts/`                                                                               | Adaptation            | The One True Awk 20260426 at `5739fd79bcfc75ba7526773d0cf634521f8aca3c`. Preserves the evaluator and real `setjmp` exit behavior. Links Waffle's shared `waffle-command-cwd.o` startup object; the WASI-only patch omits unsupported signal and close-on-exec setup and rejects unavailable `system()` and command pipes with no per-program `PWD` hook. See [Optional One True Awk](#optional-one-true-awk).                                                                                                                                                                     |
@@ -345,12 +347,16 @@ oconnor663/blake2_simd at `47714dc3c424e82213d7f2eb4a833e3843017be5`.
 reversible `wasi.patch`. The original Waffle adapter calls the singular
 `waffle-process-consumer` for executable lookup, exact argv/environment/cwd,
 inherited descriptors, typed child outcomes and cancellation/retirement. An owned
-closed-writer pipe supplies child EOF for stdin-driven input; `-a` preserves stdin.
-The binary initializes libc cwd from runtime identity instead of trusting PWD.
-Empty byte-delimited items are retained. Default print-only echo and rejected
-replacement/parallel modes remain explicit. No shell, host fallback, copied
-process protocol or new runtime controller is introduced. The controlled C test
-utility is original test-only code, never a shipped command.
+closed-writer pipe (`runtime_proc.pipe`) supplies child EOF for stdin-driven input;
+`-a` preserves stdin. `packages/findutils/scripts/build-findutils.ts` links Waffle's
+shared `waffle-command-cwd.o` startup object so libc initializes cwd from
+`runtime_proc.cwd` before constructors and `main`, with the per-program
+`initialize_cwd()` and `runtime_proc.cwd` import removed from `uutils-xargs/src/lib.rs`
+and `src/bin/xargs.rs`. Empty byte-delimited items are retained. Default print-only
+echo and rejected replacement/parallel modes remain explicit. No shell, host fallback,
+copied process protocol or new runtime controller is introduced. The controlled C test
+utility (`tests/fixtures/xargs-child.c`) is original test-only code linked with the
+same shared startup object, never a shipped command.
 
 ## Find WASI adaptation
 
@@ -364,7 +370,9 @@ SHA-256 `6b2426289c34e78256c2e3de7ac9486d08227faf11b46ea004cf3cd1ae52a545`.
 `src/lib.rs`, `src/find/mod.rs`, and `src/find/matchers/mod.rs`. The vendored
 crate exports only `find`, drops the upstream workspace marker to join the
 family workspace, and reports invalid `-files0-from` records with a failing
-status while stopping after read errors.
+status while stopping after read errors. `packages/findutils/scripts/build-findutils.ts`
+links Waffle's shared `waffle-command-cwd.o` startup object and
+`packages/findutils/src/bin/find.rs` has no per-program `PWD` `set_current_dir` hook.
 
 In `src/find/matchers/mod.rs`, the WASI-only parser guard rejects unsupported
 predicates before matching or traversal begins. Alongside `-exec`, `-execdir`,
@@ -372,6 +380,22 @@ predicates before matching or traversal begins. Alongside `-exec`, `-execdir`,
 `-nogroup`, and `-fstype` because WASI has no file ownership or mount-type
 metadata. Rejecting them during parsing stops upstream's non-Unix matcher stubs
 from running against absent metadata.
+
+## Ripgrep WASI adaptation
+
+`packages/ripgrep` builds BurntSushi/ripgrep at
+`6892bc2b7efe5909cbbeec8f757ed2c4c76b1d30` (MIT OR Unlicense, archive SHA-256
+`bc5a3bc1c3d58a192a3c4731c6f2aa159e74b007ce6200d7f6ef05d8fb4e000e`) with
+`--no-default-features`. `packages/ripgrep/patches/ripgrep-wasi.patch` adapts three
+upstream files: `crates/cli/Cargo.toml` enables `libc` on WASI,
+`crates/cli/src/lib.rs` implements `is_readable_stdin` with `libc::fstat`, and
+`crates/core/flags/hiargs.rs` rejects unsupported `--threads > 1`, `--mmap`,
+`--pre`, `--search-zip`, and `--hostname-bin` options before search starts.
+`packages/ripgrep/scripts/build-rg.ts` links Waffle's shared `waffle-command-cwd.o`
+startup object from the patched `wasi-libc` sysroot with the former per-program
+`PWD` `set_current_dir` hunk removed from `crates/core/main.rs`. Build, notices,
+WASI command-harness checks (`scripts/test-rg-wasi.ts`), and packed worker tests
+(`tests/rg-wasi.test.ts`) are original Waffle adapters.
 
 ## External echo entry
 
@@ -460,9 +484,10 @@ and permission restoration cause status 2 before filesystem changes. See
 `packages/coreutils/crates/date/src/main.rs` is an original MIT adapter to unchanged
 uutils/coreutils `src/uu/date` and `src/uucore` at
 `07763857f6b9a547742a994b58aef0ccd036198b`. Upstream owns date parsing,
-formatting, timezone resolution, file timestamps, and wall-clock reads. The entry
-uses the existing WASI cwd helper and rejects the parsed `set` option on every
-target before execution. It cannot set the native host clock during verification.
+formatting, timezone resolution, file timestamps, and wall-clock reads. Working
+directory setup comes from Waffle's shared `waffle-command-cwd.o` startup object,
+and the entry rejects the parsed `set` option on every target before execution.
+It cannot set the native host clock during verification.
 The optional date-localization feature is disabled under the family's English-only
 locale policy. No date parser, timezone data, clock data, or command implementation
 is copied or fabricated. The receipt is
@@ -480,8 +505,9 @@ and record parser remain upstream. `scripts/prepare-checksum-source.ts` exports 
 into `packages/coreutils/.sources/checksums`, applies
 `crates/checksums/patches/selected-io-and-escaped-records.patch` and seals every generated file in
 a receipt. The patch makes absent standard descriptors fail only when selected, propagates
-verification write errors and decodes escaped checksum records once. Each entry is an original
-adapter that enters the runtime's launch cwd through `runtime_proc.cwd`, not `PWD`.
+verification write errors and decodes escaped checksum records once. Working directory setup comes
+from Waffle's shared `waffle-command-cwd.o` startup object (`runtime_proc.cwd`, not `PWD`), with
+no local cwd adapter.
 
 Locale selection embeds only the utility's English catalog, the common uucore catalogs and, for
 every utility except legacy `sum`, `checksum_common`. It accepts the owned dependency only through
@@ -598,6 +624,44 @@ to a broken stdout pipe (`EPIPE`) exit silently with status `141`. Working direc
 from Waffle's shared `waffle-command-cwd.o` startup object, with no local cwd hook. Each binary
 embeds only its own English catalog and the two common `uucore` catalogs through
 `tools/program-locales`.
+
+## Upstream uutils env
+
+`packages/coreutils/vendor/uutils-env` vendors `src/uu/env` from
+[`uutils/coreutils`](https://github.com/uutils/coreutils/tree/07763857f6b9a547742a994b58aef0ccd036198b)
+`0.13.0` at revision `07763857f6b9a547742a994b58aef0ccd036198b` under the MIT license (root
+`LICENSE` SHA-256 `29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c`).
+`packages/coreutils/vendor/uutils-env/provenance.json` pins every upstream source digest
+(`upstreamManifestSha256` `02d68cd6c9ea4380294e61fa7c67a5fbfb4ee45853eed63a65497db988099b46`) and
+local file digest. `packages/coreutils/scripts/notices.ts` verifies the vendored file and license
+digests before emitting `dist/THIRD_PARTY_NOTICES.txt`. `src/diagnostics.rs`, `src/native_int_str.rs`,
+`src/split_iterator.rs`, `src/string_expander.rs`, `src/string_parser.rs`,
+`src/variable_parser.rs`, and `locales/{en-US,fr-FR}.ftl` remain unmodified upstream files.
+
+Local changes are recorded in `packages/coreutils/vendor/uutils-env/wasi.patch` (SHA-256
+`52ba71b2c33aaff64c65e67f57989ef0c1af455d75b50c8a29500efe72823017`):
+
+- `src/env.rs` (upstream SHA-256
+  `fc6a2c309165889137e53342ce721aced87280b5db6c375cbb9383ae2f9a2880`): gates Unix-only and non-WASI
+  execution imports and `make_error_no_such_file_or_dir` off WASI, calls
+  `wasi_support::validate_options(matches)` during option parsing, enables `-a`/`--argv0` on WASI,
+  and dispatches child execution to `wasi_support::run_program(&prog, &arg0, args)`. Upstream
+  argument parsing, `-S` string splitting, environment mutation, printing, and `-C`/`--chdir`
+  handling stay intact with no per-program `runtime_proc.cwd` bootstrap.
+- `Cargo.toml` (SHA-256 `80d39c18ce42589e936b114e40422771d8acbab243503b5238e23fe27946a52f`): adds
+  `waffle-process-consumer` for `target_os = "wasi"` and resolves `uucore` from the pinned
+  workspace source.
+
+Original Waffle adapters are `packages/coreutils/vendor/uutils-env/src/wasi_support.rs` (SHA-256
+`e14da8d468a6fb91ebc9a96a2c17b4bf6dce5a51c4f0dc58d2af809d27cb5e23`) and
+`packages/coreutils/src/bin/env.rs`. `wasi_support.rs` rejects unsupported signal options
+(`--ignore-signal`, `--default-signal`, `--block-signal`, `--list-signal-handling`) with status
+`125`, reads `std::env::current_dir()` (initialized from the process launch cwd by Waffle's shared
+`waffle-command-cwd.o` startup object and updated by upstream `-C`/`--chdir` when passed), resolves
+the target executable against `PATH`, launches the child through `waffle_process_consumer::run`
+with `inherited_descriptors()`, and maps host and interrupt errors to POSIX `env` exit codes
+(`125`, `126`, `127`, or `128 + signal`). `src/bin/env.rs` is a thin entry linking shared
+`waffle-command-cwd.o` with no local cwd hook.
 
 ## Pipe slot lifetimes
 
@@ -917,7 +981,8 @@ Local changes are limited to two files:
   diagnostic, including when `clear_cmd` emits `E3` without a `clear` capability.
 
 `clear` builds against Waffle's common patched `wasi-libc` profile
-(`tools/program-build-tools.ts`) without a private `cwd` or `PWD` hook.
+(`tools/program-build-tools.ts`) and links Waffle's shared `waffle-command-cwd.o`
+startup object without a private `cwd` or `PWD` hook.
 
 Original adapters: `packages/coreutils/scripts/build-clear.ts` (source verification,
 unmodified native `ncurses 6.6` oracle and `tic`/`infocmp` builder, safe same-filesystem

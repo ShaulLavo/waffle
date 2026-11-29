@@ -114,6 +114,20 @@ const RESIDENT = 1;
 const copyBytes = Uint8Array.prototype.set;
 const HEX_DIGITS = "0123456789abcdef";
 
+function encodeSlotKind(kind: FileStat["kind"]): number {
+  if (kind === "file") return 1;
+  if (kind === "symlink") return 3;
+  if (kind === "socket") return 4;
+  return 2;
+}
+
+function decodeSlotKind(kind: number): FileStat["kind"] {
+  if (kind === 1) return "file";
+  if (kind === 3) return "symlink";
+  if (kind === 4) return "socket";
+  return "directory";
+}
+
 function hexWord(word: number): string {
   let out = "";
   for (let shift = 28; shift >= 0; shift -= 4) out += HEX_DIGITS[(word >>> shift) & 0xf]!;
@@ -1074,6 +1088,10 @@ export class SharedFilesystemState {
     }
     return true;
   }
+  private initializeRegisteredFile(slot: number, stat: FileStat, data?: Uint8Array): void {
+    this.allocate(slot, Math.ceil(Math.max(data?.length ?? 0, stat.size) / DATA_PAGE_BYTES));
+    if (data?.length) this.copyInto(slot, data, 0);
+  }
   register(
     handle: FileHandle,
     stat: FileStat,
@@ -1092,14 +1110,11 @@ export class SharedFilesystemState {
         this.dirtyAdmission.pin(1, this.residentBytes());
         pinned = true;
         const loaded = resident || stat.size === 0;
-        if (stat.kind === "file" && loaded) {
-          this.allocate(slot, Math.ceil(Math.max(data?.length ?? 0, stat.size) / DATA_PAGE_BYTES));
-          if (data?.length) this.copyInto(slot, data, 0);
-        }
+        if (stat.kind === "file" && loaded) this.initializeRegisteredFile(slot, stat, data);
         const previousKind = Atomics.exchange(
           this.slots,
           this.at(slot, 0),
-          stat.kind === "file" ? 1 : stat.kind === "symlink" ? 3 : stat.kind === "socket" ? 4 : 2,
+          encodeSlotKind(stat.kind),
         );
         if (!previousKind) Atomics.add(this.cells, REGISTERED_SLOTS, 1);
         Atomics.store(this.slots, this.at(slot, FILE_SIZE), stat.size);
@@ -1431,7 +1446,7 @@ export class SharedFilesystemState {
       const kind = Atomics.load(this.slots, this.at(slot, 0));
       if (!kind || Atomics.load(this.slots, this.at(slot, HANDLE)) !== handle + 1) return undefined;
       return {
-        kind: kind === 1 ? "file" : kind === 3 ? "symlink" : kind === 4 ? "socket" : "directory",
+        kind: decodeSlotKind(kind),
         ino: Atomics.load(this.slots, this.at(slot, INO)),
         nlink: Atomics.load(this.slots, this.at(slot, NLINK)) >>> 0,
         size: kind !== 2 ? Atomics.load(this.slots, this.at(slot, FILE_SIZE)) : 0,
@@ -1748,20 +1763,7 @@ export class SharedFilesystemState {
         if (this.publication && !admission)
           throw new FilesystemError(28, "publication admission required");
         if (!total) {
-          if (this.publication && admission) {
-            this.publication.verifyAdmission(
-              admission,
-              append ? { kind: "append", handle } : { kind: "write", handle, offset },
-              new Uint8Array(),
-            );
-            this.publication.commit(
-              this.publication.prepare(
-                admission,
-                append ? { kind: "append", written: 0, offset: at } : { kind: "number", value: 0 },
-                [],
-              ),
-            );
-          }
+          this.commitEmptyDirectWrite(handle, append, offset, at, admission);
           return at;
         }
         const end = at + total;
@@ -1811,6 +1813,27 @@ export class SharedFilesystemState {
       Atomics.add(epoch, 0, 1);
       this.globalUnlock(owner);
     }
+  }
+  private commitEmptyDirectWrite(
+    handle: FileHandle,
+    append: boolean,
+    offset: number,
+    at: number,
+    admission?: PublicationAdmission,
+  ): void {
+    if (!this.publication || !admission) return;
+    this.publication.verifyAdmission(
+      admission,
+      append ? { kind: "append", handle } : { kind: "write", handle, offset },
+      new Uint8Array(),
+    );
+    this.publication.commit(
+      this.publication.prepare(
+        admission,
+        append ? { kind: "append", written: 0, offset: at } : { kind: "number", value: 0 },
+        [],
+      ),
+    );
   }
   private commitDirectBytes(
     slot: number,
@@ -2014,22 +2037,7 @@ export class SharedFilesystemState {
           State.Complete
         )
           return undefined;
-        try {
-          // The revision moves before the gate closes. If this agent dies between the two, the
-          // owner finds a committed stage on a resident file and finishes the write itself; at
-          // every later point the revision has already moved. Applied bytes are never left
-          // under an old revision.
-          this.changed(slot);
-          slots[base + REVISION_STATE] = slots[base + REVISION_STATE]! & ~RESIDENT;
-          if (end > size) slots[base + FILE_SIZE] = end;
-          this.setModified(slot, msFileTime(mtime));
-          this.commitIdentityVersion(slot, identity);
-          if (prepared) this.publication!.commit(prepared.publication);
-        } catch (error) {
-          // The write is committed; a failure after that point is unknown, never a retry.
-          this.publication?.stop();
-          throw error;
-        }
+        this.finishStagedCommit(slot, size, end, mtime, identity, prepared);
         return end;
       } finally {
         Atomics.compareExchange(slots, lock, owner, 0);
@@ -2037,6 +2045,33 @@ export class SharedFilesystemState {
     } finally {
       Atomics.add(epoch, 0, 1);
       this.globalUnlock(owner);
+    }
+  }
+  private finishStagedCommit(
+    slot: number,
+    size: number,
+    end: number,
+    mtime: number,
+    identity: PlannedIdentityRevision | undefined,
+    prepared: ReturnType<SharedFilesystemState["prepareDirectPublication"]>,
+  ): void {
+    const slots = this.slots,
+      base = slot * SLOT_WORDS;
+    try {
+      // The revision moves before the gate closes. If this agent dies between the two, the
+      // owner finds a committed stage on a resident file and finishes the write itself; at
+      // every later point the revision has already moved. Applied bytes are never left
+      // under an old revision.
+      this.changed(slot);
+      slots[base + REVISION_STATE] = slots[base + REVISION_STATE]! & ~RESIDENT;
+      if (end > size) slots[base + FILE_SIZE] = end;
+      this.setModified(slot, msFileTime(mtime));
+      this.commitIdentityVersion(slot, identity);
+      if (prepared) this.publication!.commit(prepared.publication);
+    } catch (error) {
+      // The write is committed; a failure after that point is unknown, never a retry.
+      this.publication?.stop();
+      throw error;
     }
   }
   /** Owner only. Records a write for a client that cannot reach the target pages itself, and

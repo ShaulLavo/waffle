@@ -191,7 +191,7 @@ for (const kind of ["collection", "installer"] as const) {
       for (const launched of launches) {
         assert.deepEqual(launched.request.argv, [PYTHON_ARGV0].concat(args));
         assert.equal(launched.request.cwd, "/home/guest");
-        assert.deepEqual(launched.request.env, { PWD: "/home/guest", TOKEN: "kept" });
+        assert.deepEqual(launched.request.env, { PWD: "/stale", TOKEN: "kept" });
         assert.equal(launched.module, launches[0]?.module);
       }
       assert.equal(state.fetched.length, files.size + 2);

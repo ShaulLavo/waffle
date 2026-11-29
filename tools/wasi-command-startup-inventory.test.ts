@@ -21,14 +21,44 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-file-ops-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-ls-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-sort-uniq-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-which-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-env-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-checksums-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-cut-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-wc-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-date-crate-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
-  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
+  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-stateless-crates-rust")?.status, "shared-crt");
+  assert.deepEqual(byId.get("coreutils-stateless-crates-rust")?.commands, ["echo", "tr"]);
+  for (const draftId of [
+    "coreutils-tee-crate-rust",
+    "coreutils-sleep-crate-rust",
+    "coreutils-du-crate-rust",
+    "coreutils-df-probe-rust",
+  ]) {
+    assert.equal(byId.get(draftId)?.status, "blocked-source-draft", draftId);
+  }
+  assert.deepEqual(
+    WASI_COMMAND_STARTUP_INVENTORY.filter(
+      (route) => route.packageName === "coreutils" && route.status === "pending-cutover",
+    ),
+    [],
+    "no coreutils route should remain silently pending-cutover",
+  );
   assert.equal(byId.get("jq-upstream-c")?.producer, "c-command");
   assert.equal(byId.get("jq-upstream-c")?.status, "shared-crt");
-  assert.ok(!byId.get("coreutils-stateless-crates-rust")?.commands.includes("clear"));
   assert.equal(byId.get("grep-freebsd-c")?.status, "shared-crt");
   assert.equal(byId.get("awk-onetrueawk-c")?.status, "shared-crt");
   assert.equal(byId.get("diffutils-gnu-c")?.status, "shared-crt");
+  assert.equal(byId.get("python-cpython-c")?.status, "shared-crt");
+  assert.equal(byId.get("findutils-find-rust")?.status, "shared-crt");
+  assert.equal(byId.get("findutils-xargs-rust")?.status, "shared-crt");
+  assert.equal(byId.get("sed-uutils-rust")?.status, "shared-crt");
+  assert.equal(byId.get("ripgrep-rust")?.status, "shared-crt");
 });
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {
@@ -59,6 +89,40 @@ test("inventory rejects a shared-crt route that retains a redundant per-program 
       () => verifyWasiCommandStartupInventory(root, routes),
       /redundant per-program C runtime_proc\.cwd import/,
     );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      '#[link(wasm_import_module = "runtime_proc")]\nunsafe extern "C" { fn cwd(p: *mut u8, n: usize) -> i32; }\n',
+    );
+    const rustCwdRoutes: readonly WasiCommandStartupRoute[] = [
+      {
+        id: "sample-rust-cwd",
+        packageName: "sample",
+        producer: "rust-command",
+        commands: ["sample"],
+        buildRoute: "packages/sample/build.ts",
+        status: "shared-crt",
+        linkedAdmission: "waffle-command-cwd.o",
+        sourceFiles: ["packages/sample/main.rs"],
+        note: "negative control",
+      },
+    ];
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, rustCwdRoutes),
+      /redundant per-program Rust runtime_proc\.cwd import/,
+    );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      'fn main() { if let Ok(p) = std::env::var("PWD") { let _ = std::env::set_current_dir(p); } }\n',
+    );
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, rustCwdRoutes),
+      /redundant per-program Rust PWD set_current_dir adapter/,
+    );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      '#[link(wasm_import_module = "runtime_proc")]\nunsafe extern "C" { fn pipe(output: *mut u8) -> i32; }\n',
+    );
+    verifyWasiCommandStartupInventory(root, rustCwdRoutes);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -139,6 +203,13 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
           { routeId: "waffle-vfs-benchmark-guest", wasmPath: forgedPath },
         ]),
       /must not import runtime_proc\.cwd/,
+    );
+    assert.throws(
+      () =>
+        verifyLinkedInventoryArtifacts([
+          { routeId: "coreutils-df-probe-rust", wasmPath: vfsPath },
+        ]),
+      /blocked source draft cannot admit a linked Wasm artifact/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -109,6 +109,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
           P_PROGRAMS: "false",
           P_COREUTILS: "false",
           P_CHECKSUMS: "false",
+          P_SED: "false",
           P_FINDUTILS: "false",
           P_SEARCH: "false",
           P_DIFFUTILS: "false",
@@ -154,6 +155,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(searchOnly.need_rust_wasip1).toBe("true");
   expect(searchOnly.need_optimizer).toBe("true");
 
+  const sedOnly = runSelect({ P_SED: "true" });
+  expect(sedOnly.sed).toBe("true");
+  expect(sedOnly.need_wasi_sdk).toBe("true");
+  expect(sedOnly.need_wasi_libc).toBe("true");
+  expect(sedOnly.need_rust_wasip1).toBe("true");
+  expect(sedOnly.need_optimizer).toBe("true");
+  expect(sedOnly.need_wasmtime).toBe("false");
+
   const jqOnly = runSelect({ P_JQ: "true" });
   expect(jqOnly.jq).toBe("true");
   expect(jqOnly.need_wasi_sdk).toBe("true");
@@ -183,6 +192,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "programs",
       "coreutils",
       "checksums",
+      "sed",
       "findutils",
       "xargs_or_echo",
       "diffutils",
@@ -740,7 +750,9 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "bun run --cwd packages/findutils build:xargs",
     "bun run --cwd packages/coreutils build:echo",
     "bun run --cwd packages/coreutils build:utilities",
+    "bun run --cwd packages/coreutils build:clear",
     "bun run --cwd packages/coreutils build:checksums",
+    "bun run --cwd packages/coreutils build:remaining",
   ]) {
     const index = coreSteps.findIndex((step) => String(step.run ?? "").includes(command));
     expect(index, command).toBeGreaterThan(optimizer);
@@ -748,6 +760,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   for (const filter of [
     "programs",
     "coreutils",
+    "sed",
     "findutils",
     "jq",
     "diffutils",
@@ -891,24 +904,143 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true);
 });
 
-test("grep and ripgrep use one real-guest streaming check in PR CI", () => {
+test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
     "packages/ripgrep/src/index.ts",
     "rust-toolchain.toml",
     "tools/family-acceptance.ts",
+    "tools/program-wasi-command.ts",
     "tools/search-wasi.test.ts",
     "tools/waffle-family-metadata.ts",
   ]) {
     expect(selected("search", path), path).toBe(true);
   }
+  expect(selected("sed", "packages/sed/src/main.rs")).toBe(true);
+  expect(selected("sed", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("sed", "tools/program-notices.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-package.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-notices.ts")).toBe(true);
+
   const step = coreSteps.find((item) => item.name === "Build and qualify grep and ripgrep");
   expect(step?.if).toBe("steps.select.outputs.search == 'true'");
   expect(String(step?.run).trim().split("\n")).toEqual([
     "bun run programs:grep",
     "bun run --cwd packages/ripgrep build",
+    "bun run --cwd packages/ripgrep test:wasi",
+    "pack_output=$(bun run --cwd packages/ripgrep pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts',
     "bun test tools/search-wasi.test.ts",
   ]);
+
+  const sedStep = coreSteps.find((item) => item.name === "Build and qualify sed");
+  expect(sedStep?.if).toBe("steps.select.outputs.sed == 'true'");
+  expect(String(sedStep?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/sed prepare:package",
+    "pack_output=$(bun run --cwd packages/sed pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi',
+  ]);
+
+  const findutilsPackedStep = coreSteps.find(
+    (item) => item.name === "Stage, pack and test findutils packed worker cwd",
+  );
+  expect(findutilsPackedStep?.if).toBe("steps.select.outputs.findutils == 'true'");
+  expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/findutils prepare:package",
+    "pack_output=$(bun run --cwd packages/findutils pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts',
+  ]);
+});
+
+test("coreutils builds remaining guests once, packs once, and qualifies packed worker cwd in PR CI", () => {
+  for (const path of [
+    "packages/coreutils/src/bin/env.rs",
+    "packages/coreutils/src/bin/which.rs",
+    "packages/coreutils/src/bin/cp.rs",
+    "packages/coreutils/src/bin/ls.rs",
+    "packages/coreutils/crates/date/src/main.rs",
+    "packages/coreutils/tests/coreutils-cwd-wasi.test.ts",
+    "tools/program-package.ts",
+    "tools/program-notices.ts",
+    "tools/program-wasi-command.ts",
+    "tools/wasi-command-startup-inventory.ts",
+    "tools/waffle-family-metadata.ts",
+  ]) {
+    expect(selected("coreutils", path), path).toBe(true);
+  }
+
+  const checksumCache = coreSteps.find((step) => step.id === "checksum-cache");
+  expect(checksumCache?.if).toBe(
+    "steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  );
+  const checksumDiscard = coreSteps.findIndex(
+    (step) => step.name === "Discard a generated source restored from a different checksum recipe",
+  );
+  const checksumFetch = coreSteps.findIndex(
+    (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
+  );
+  const sharedChecks = coreSteps.findIndex((step) => step.name === "Run shared program checks");
+  expect(checksumDiscard).toBeGreaterThan(coreSteps.indexOf(checksumCache!));
+  expect(checksumFetch).toBeGreaterThan(checksumDiscard);
+  expect(sharedChecks).toBeGreaterThan(checksumFetch);
+  expect(coreSteps[checksumFetch]?.if).toBe(
+    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  );
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
+    ),
+  ).toHaveLength(1);
+
+  const echoIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
+  );
+  const utilitiesIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:utilities"),
+  );
+  const clearIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:clear"),
+  );
+  const checksumsIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:checksums"),
+  );
+  const remainingIndex = coreSteps.findIndex(
+    (step) => step.name === "Build remaining coreutils, pack and qualify packed worker cwd",
+  );
+  const remainingStep = coreSteps[remainingIndex];
+
+  expect(remainingIndex).toBeGreaterThan(echoIndex);
+  expect(remainingIndex).toBeGreaterThan(utilitiesIndex);
+  expect(remainingIndex).toBeGreaterThan(clearIndex);
+  expect(remainingIndex).toBeGreaterThan(checksumsIndex);
+  expect(remainingStep?.if).toBe("steps.select.outputs.coreutils == 'true'");
+  expect(record(remainingStep?.env).CLEAR_SCRATCH_ROOT).toBe("${{ runner.temp }}");
+  expect(record(remainingStep?.env).PROGRAM_CONSUMER_SCRATCH).toBe("${{ runner.temp }}");
+  expect(String(remainingStep?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/coreutils build:remaining",
+    "bun run --cwd packages/coreutils notices",
+    "pack_output=$(bun run --cwd packages/coreutils pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'archive=$(tail -n 1 <<< "$pack_output")',
+    "bun run --cwd packages/coreutils test:date:wasi",
+    "bun run --cwd packages/coreutils test:nl:wasi",
+    'CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi',
+    'COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi',
+  ]);
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("bun run --cwd packages/coreutils notices"),
+    ),
+  ).toHaveLength(1);
+  expect(
+    coreSteps.filter((step) =>
+      String(step.run ?? "").includes("bun run --cwd packages/coreutils test:clear:wasi"),
+    ),
+  ).toHaveLength(1);
 });
 
 import "../../../tools/ci-release-coverage.test.ts";

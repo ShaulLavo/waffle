@@ -1,0 +1,153 @@
+import type { FilesystemConnection, FilesystemIdentity } from "../../fs/protocol.js";
+import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
+import type { MemoryGroupHandle, MemoryGroupPolicyOptions } from "../../group/state.js";
+import type { MemoryDeclaration } from "../../memory/declarations.js";
+import type { Headroom, RuntimeReservations } from "../../memory/reservations.js";
+import type { CommandCapabilities } from "../../proc/command-runner.js";
+import type { ProcessIdentityAllocator } from "../../proc/identity.js";
+import type { ProcessAdmissionObserver } from "../../proc/admission.js";
+import type { ExecutableRegistry } from "../../proc/registry.js";
+import type { ProcessTable } from "../../proc/table.js";
+import type {
+  ChildExitEvent,
+  CommandProcessContext,
+  ProcessContext,
+  ProcessHandle,
+} from "../../proc/types.js";
+import type { preview1Launch } from "../../programs/collection.js";
+import type { SignalDelegation } from "../../programs/index.js";
+import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js";
+import type { GraphicsGrant } from "../display/protocol.js";
+import type { OperationBinding } from "../operations/protocol.js";
+import type { Preview1Network } from "../preview1-network-types.js";
+import type { RuntimeHostIdentity } from "../process-context.js";
+import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
+import type { RuntimeWorkerRequest } from "../worker.js";
+
+export interface ProcessFilesystem {
+  fork?(): FilesystemConnection;
+  connect(
+    identity: FilesystemIdentity,
+    headroom?: Headroom | null,
+    operations?: OperationBinding,
+  ): FilesystemConnection;
+  revoke(identity: FilesystemIdentity): void;
+  reap(identity: FilesystemIdentity): void;
+  quiesce(identity: FilesystemIdentity): Promise<void>;
+  sweep?(): void;
+}
+export interface ProcessController {
+  readonly signalDelegation?: SignalDelegation;
+  filesystem?: FilesystemIdentity;
+  acknowledged?(): boolean;
+  launch?(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
+  startFailed?(error: unknown, active: () => boolean): void | Promise<void>;
+  canConfirmExit?(): boolean;
+  quiesce?(): void | Promise<void>;
+  exited?(event: ChildExitEvent): void;
+  revoke?(): void;
+  /** Physical consumer cleanup, after its filesystem admission fence. */
+  stop?(): void | Promise<void>;
+  wake?(): void;
+  /** Release adapter ancestry after this root and its descendants no longer need it. */
+  retired?(): void;
+}
+export interface BrowserProcessBrokerOptions {
+  readonly reservations: RuntimeReservations;
+  hostIdentity?: RuntimeHostIdentity | null;
+  filesystem: ProcessFilesystem;
+  /** Injectable lazy supervisor module loader; pipe-only roots never invoke it. */
+  activate?: () => Promise<typeof import("../../proc/index.js")>;
+  identities: ProcessIdentityAllocator;
+  registry: ExecutableRegistry;
+  table: ProcessTable;
+  launch(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
+  launchCommand?(
+    context: CommandProcessContext,
+    capabilities: CommandCapabilities,
+  ): ProcessHandle | Promise<ProcessHandle>;
+  onError?(error: unknown): void;
+  /** Opt-in metadata only; observers must not reenter process control. Exceptions are ignored. */
+  onProcessAdmission?: ProcessAdmissionObserver;
+  observeOperations?: boolean;
+  /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
+  memoryGroups?: MemoryGroupPolicyOptions;
+}
+/** "new" leads a fresh group; "inherit" joins the parent's group; a handle joins that group. */
+export type MemoryGroupLaunch = "new" | "inherit" | MemoryGroupHandle;
+/** An external root's group membership. Settle it only after the root's agent physically stopped. */
+export interface RootMemoryGroupMember {
+  readonly group: MemoryGroupHandle;
+  /** Broker-owned request field for the root worker; transfer `transfer` with it. */
+  readonly request: MemoryGroupMemberRequest;
+  readonly transfer: readonly Transferable[];
+  /** Call in finally after this root's native terminate attempt, before awaiting its end. */
+  terminating(): void;
+  /** The embedder proved its root worker physically stopped. Idempotent. */
+  stopped(): void;
+}
+export interface RuntimeRootOptions {
+  readonly memory: readonly MemoryDeclaration[] | "group";
+  readonly signalDelegation?: SignalDelegation;
+  filesystem?: FilesystemIdentity;
+  acknowledged?(): boolean;
+  /** Takes every terminal byte of this root's processes, in order. Exclusive with tryOutput. */
+  output?(fd: 1 | 2, data: Uint8Array): void;
+  /**
+   * Bounded terminal destination. Return the exact accepted prefix length, 0 to data.length.
+   * The rest stays in its writer's bounded buffer and that writer waits, like a full TTY.
+   * Call ProcessService.outputDrained(rootPid) when room returns. Exclusive with output.
+   */
+  tryOutput?(fd: 1 | 2, data: Uint8Array): number;
+  quiesce?(): void | Promise<void>;
+  stop?(): void | Promise<void>;
+  wake?(): void;
+  retired?(): void;
+  /** The kernel waits for this exact root authority before invoking run once, then enters
+   * the adapter in the same continuation. Promises from run are invalid. */
+  prepareDescendant?: RootDescendantPreparation;
+}
+export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
+  /** Module entry stays inert until its first request. A fresh worker is created on demand. */
+  workerUrl: string;
+  readonly [preview1Launch]?: true;
+  notificationWorkerUrl?: string;
+  /** Explicit internal proof profile. Source admission is still mandatory. */
+  threaded?: ThreadLaunchOptions;
+  /** Ownership moves to the broker, including all failed launch and termination paths. */
+  network?: Preview1Network;
+  graphics?: GraphicsGrant;
+  request: Omit<
+    T,
+    | "filesystem"
+    | "runtimeProcess"
+    | "startupStderr"
+    | "hostIdentity"
+    | "notifications"
+    | "memoryObservation"
+    | "observation"
+    | "terminalOutput"
+    | "memoryGroup"
+    | "controlGrant"
+    | "network"
+    | "graphics"
+  >;
+  /** Join a memory group. Admission is reserved before the Worker is constructed. */
+  memoryGroup?: MemoryGroupLaunch;
+  /** Trusted adapter-created memories in addition to the module declarations. */
+  memories?: readonly MemoryDeclaration[];
+  cleanup?(): void;
+  onMessage?(message: unknown, context: ProcessContext): void;
+  wake?(): void;
+  executableName?(name: string): string;
+}
+/** Latest sampled linear-memory bytes, retained until successful physical cleanup. */
+export interface WorkerMemoryObservation {
+  readonly pid: number;
+  readonly parentPid: number;
+  readonly rootPid: number;
+  readonly job: number;
+  readonly directory: string;
+  /** null until actual memory becomes visible; may be stale between host boundaries. */
+  readonly bytes: number | null;
+}

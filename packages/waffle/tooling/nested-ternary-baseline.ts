@@ -11,16 +11,6 @@ export type NestedTernaryBaseline = Readonly<Record<string, readonly string[]>>;
  * violation requires removing its fingerprint (and deleting the file from both this map and
  * .oxlintrc.json overrides once empty). */
 export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
-  "browser/process-broker.ts": [
-    "0022dee2bc77",
-    "451f0530bc08",
-    "55625b20b7c6",
-    "7498a99ecb10",
-    "d4437c5244b7",
-    "daa798f35230",
-    "e35f9267ee19",
-    "f41c59f60a44",
-  ],
   "core/wasi.ts": [
     "0fc75e5038fb",
     "70148179c619",
@@ -31,8 +21,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
     "f51bac71589e",
     "fe7462a9611a",
   ],
-  "fs/backend.ts": ["580e1380ca39", "f8484dfcce6a"],
-  "fs/client.ts": ["204e2ebe1a4e", "6772a8e8ec7d"],
   "fs/indexeddb.ts": ["694e4b956a42", "f83036b0cea8"],
   "fs/memory.ts": ["5e4c7c9a9b55", "5e4c7c9a9b55"],
   "fs/multitab-backend.ts": ["67af7fcfcab8"],
@@ -49,22 +37,9 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   ],
   "fs/opfs.ts": ["82c418c62a43", "abca47650a67"],
   "fs/persistent.ts": ["77ec706c11e6", "91bcf83513b7", "b05d577cdbd5", "fb72c29ebddc"],
-  "fs/publication-attachment.ts": ["af44948c07a6"],
-  "fs/request-memory.ts": ["0a46e82554ed", "95bc1a73995d", "ddd291211931"],
-  "fs/service.ts": ["17c91650026e", "222cfff57a0d", "9cb6b5331596", "ab8c38e5a46f"],
-  "fs/shared.ts": ["a66b222226d1", "b790ffaa3bce", "dc714ab37485", "df8b87ad6a34"],
   "fs/workspace-archive.ts": ["0ef8f043eedf", "602f3178ed22", "ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
-  "tests/fixtures/nested-wasi.ts": ["1e34523230ea"],
-  "tests/fixtures/shared-caller-exec.ts": ["0958835bb2fb", "d19b181b1ea8"],
-  "tests/installer-symlinks-borrow.test.ts": ["624dd6e10e5f"],
   "tests/installer-symlinks-readlink.test.ts": ["624dd6e10e5f"],
-  "tests/link-program.test.ts": ["202ced5d666c"],
-  "tests/process-access.test.ts": ["be238fc1ecda"],
-  "tests/process-admission.test.ts": ["903fc38382f6"],
-  "tests/process-execve.test.ts": ["c264333b4b2a", "ec090a609412", "ec090a609412", "fc115c5dab8a"],
-  "tests/process-root-navigation-diagnostic.ts": ["0b2546722d0b", "f047aaa5e516"],
-  "tests/start-failure-quiet-browser.ts": ["51ecddc1cfb8", "987ac12548fd"],
   "tooling/private-authority.ts": ["5469d705e413"],
 };
 
