@@ -350,14 +350,20 @@ export abstract class MultiTabHostLocal extends MultiTabCore {
     const assertValid = () => this.assertLocalAttempt(admittedTerm, cancelled);
     for (;;) {
       assertValid();
+      const preparedMutation = operation === "rootedReadFile" ? this.hostMutationSeq : undefined;
       const preparing = persistent.prepare(operation, translated);
       if (preparing) await awaitUnlessCancelled(preparing, cancelled);
       assertValid();
 
       let result: unknown;
+      let readInvalidated = false;
       let dirtyRetryChange: number | undefined;
       await this.enqueueHostSerial(() => {
         assertValid();
+        if (preparedMutation !== undefined && this.hostMutationSeq !== preparedMutation) {
+          readInvalidated = true;
+          return;
+        }
         const step = this.executePersistentOrDirtyRetry(
           persistent,
           operation,
@@ -372,6 +378,7 @@ export abstract class MultiTabHostLocal extends MultiTabCore {
         result = step.result;
         this.retainGuardedLookup(persistent, guarded, result);
       });
+      if (readInvalidated) continue;
       if (dirtyRetryChange !== undefined) {
         await persistent.waitForDirtyCapacity(dirtyRetryChange, () =>
           this.localAttemptStale(admittedTerm, cancelled),

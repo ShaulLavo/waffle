@@ -28,6 +28,7 @@ interface WorkerRequest {
     | "shared-write"
     | "diagnostic"
     | "live-descriptor"
+    | "rooted-edit"
     | "poisoned-diagnostic";
   readonly connection: FilesystemConnection;
   readonly seedText?: string;
@@ -829,6 +830,7 @@ function runPoisonedDiagnostic(
 
 function runConformance(fs: FilesystemClient, data: WorkerRequest) {
   if (data.scenario === "wasi-fd") return runWasiFdConformance(fs);
+  if (data.scenario === "rooted-edit") return runRootedEdit(fs);
   if (data.scenario === "proc-redirection") return runProcRedirectionConformance(fs, data.seedText);
   if (data.scenario === "live-descriptor")
     return runLiveDescriptorTransitions(fs, data.gate!, Boolean(data.checkFailoverWrite));
@@ -839,6 +841,50 @@ function runConformance(fs: FilesystemClient, data: WorkerRequest) {
     data.barrier!,
     data.byteValue!,
   );
+}
+
+function runRootedEdit(fs: FilesystemClient): void {
+  const g = createGuestHost(fs);
+  try {
+    const fd = g.open("root/nested/file.txt");
+    const length = g.putStr("guest", 4096);
+    g.view().setUint32(64, 4096, true);
+    g.view().setUint32(68, length, true);
+    assertEqual(g.call("fd_write", fd, 64, 1, 72), 0, "guest edit");
+    assertEqual(g.view().getUint32(72, true), length, "guest edit length");
+    assertEqual(g.call("fd_close", fd), 0, "close guest file");
+    assertEqual(
+      g.call("fd_close", g.open("root/taken", OFLAG_CREAT | OFLAG_EXCL)),
+      0,
+      "guest creates destination",
+    );
+    for (const [name, target] of [
+      ["outside", "../outside.txt"],
+      ["inside", "nested/file.txt"],
+    ]) {
+      const targetLength = g.putStr(target!, 4096);
+      const nameLength = g.putStr(`root/${name}`, 2048);
+      assertEqual(
+        g.call("path_symlink", 4096, targetLength, 3, 2048, nameLength),
+        0,
+        `guest symlink ${name}`,
+      );
+    }
+    assertEqual(
+      g.call("fd_close", g.open("root/linked", OFLAG_CREAT | OFLAG_EXCL)),
+      0,
+      "guest creates empty file",
+    );
+    const linkedLength = g.putStr("root/linked", 2048);
+    const aliasLength = g.putStr("root/alias", 4096);
+    assertEqual(
+      g.call("path_link", 3, 0, 2048, linkedLength, 3, 4096, aliasLength),
+      0,
+      "guest creates hard link",
+    );
+  } finally {
+    g.wasi.descriptors.dispose();
+  }
 }
 
 self.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
@@ -859,6 +905,7 @@ self.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
   const fs = new FilesystemClient(data.connection);
   try {
     const result = runConformance(fs, data);
+    if (data.scenario === "rooted-edit") fs.dispose();
     self.postMessage({ value: result });
   } catch (error) {
     self.postMessage({

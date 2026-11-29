@@ -34,6 +34,14 @@ import { MemFS, type Node, type NamespacePlan } from "./memory.js";
 import { FilesystemError, type FilesystemIdentity } from "./protocol.js";
 import { machineIdFromWorkspace, SharedFilesystemState, type SharedSegment } from "./shared.js";
 import { validateMachineId } from "../core/devices.js";
+import {
+  absoluteRoot,
+  allocateRootedRead,
+  rootedBinding,
+  rootedPath,
+  type FilesystemVersion,
+  type RootedFilesystemBinding,
+} from "./rooted.js";
 
 /** Storage boundary. 3b can add asynchronous loading/commit without changing guest transport. */
 export interface FilesystemBackend {
@@ -563,6 +571,14 @@ export class MemoryBackend implements FilesystemBackend {
         return this.lookup(a);
       case "statPath":
         return this.statPath(a, b !== false);
+      case "bindRoot":
+        return this.shared.mutate(undefined, undefined, () => this.bindRoot(a));
+      case "rootedStat":
+        return this.shared.mutate(undefined, undefined, () => this.rootedStat(a, b, c !== false));
+      case "rootedReadFile":
+        return this.shared.mutate(undefined, undefined, () =>
+          this.rootedReadFile(a, b, c !== false),
+        );
       case "readFile": {
         const existing = this.existing(a);
         if (!existing) return;
@@ -578,6 +594,9 @@ export class MemoryBackend implements FilesystemBackend {
   private statPath(path: string, follow: boolean): unknown {
     const node = this.fs.lookup(path, follow);
     if (!node) return;
+    return this.pathMetadata(node);
+  }
+  private pathMetadata(node: Node) {
     const handle = this.fs.handleForNode(node);
     const fsStat = this.fs.stat(handle);
     const stat = this.shared.stat(handle);
@@ -592,6 +611,89 @@ export class MemoryBackend implements FilesystemBackend {
       nlink: stat ? stat.nlink : fsStat.nlink,
       ...(node.kind === "symlink" ? { target: node.target } : {}),
     };
+  }
+  private bindRoot(value: unknown): RootedFilesystemBinding {
+    const path = absoluteRoot(value);
+    const handle = this.rootHandle(path);
+    return { path, id: this.identity(handle).id, workspace: this.workspaceId };
+  }
+  private rootHandle(path: string): FileHandle {
+    const root = this.fs.resolveAbsolute(path);
+    if (typeof root === "number") throw new FilesystemError(root);
+    if (root.node === undefined) throw new FilesystemError(44);
+    if (root.canonicalPath !== path) throw new FilesystemError(63);
+    if (this.fs.nodeForHandle(root.node).kind !== "dir") throw new FilesystemError(54);
+    return root.node;
+  }
+  private boundRoot(root: RootedFilesystemBinding): FileHandle {
+    if (root.workspace !== this.workspaceId) throw new FilesystemError(76);
+    let handle: FileHandle;
+    try {
+      handle = this.rootHandle(root.path);
+    } catch (error) {
+      if (error instanceof FilesystemError) throw new FilesystemError(76);
+      throw error;
+    }
+    if (this.identity(handle).id !== root.id) throw new FilesystemError(76);
+    return handle;
+  }
+  private rootedTarget(
+    root: RootedFilesystemBinding,
+    path: string,
+    follow: boolean,
+    allowMissingParents = false,
+  ) {
+    const resolved = this.fs.resolveBeneath(
+      this.boundRoot(root),
+      path,
+      follow,
+      allowMissingParents,
+    );
+    if (typeof resolved === "number") throw new FilesystemError(resolved);
+    const absolute = root.path === "/" ? resolved.path : root.path + resolved.path;
+    return { ...resolved, path: absolute };
+  }
+  private rootedLookup(scope: unknown, path: unknown, follow: boolean): FileHandle | undefined {
+    const root = rootedBinding(scope);
+    const name = rootedPath(path, true);
+    try {
+      return this.rootedTarget(root, name, follow).handle;
+    } catch (error) {
+      if (error instanceof FilesystemError && error.errno === 44) return;
+      throw error;
+    }
+  }
+  private rootedStat(scope: unknown, path: unknown, follow: boolean) {
+    const handle = this.rootedLookup(scope, path, follow);
+    if (handle === undefined) return;
+    return { ...this.pathMetadata(this.fs.nodeForHandle(handle)), version: this.version(handle) };
+  }
+  rootedFile(scope: unknown, path: unknown, follow: boolean): FileHandle | undefined {
+    const handle = this.rootedLookup(scope, path, follow);
+    if (handle === undefined) return;
+    const node = this.fs.nodeForHandle(handle);
+    if (node.kind === "symlink") throw new FilesystemError(32);
+    if (node.kind !== "file") throw new FilesystemError(31);
+    if (!(this.fs.permissions(handle).access & 4)) throw new FilesystemError(2);
+    return handle;
+  }
+  private rootedReadFile(scope: unknown, path: unknown, follow: boolean) {
+    const handle = this.rootedFile(scope, path, follow);
+    if (handle === undefined) return;
+    return this.readVersionedFile(handle);
+  }
+  /** Caller owns the filesystem turn and has revalidated the selected file. */
+  readVersionedFile(handle: FileHandle): Uint8Array {
+    this.check(handle, "file");
+    const { frame, payload } = allocateRootedRead(
+      this.version(handle),
+      this.shared.info(handle)!.size,
+    );
+    const read = this.shared.read(handle, [payload], 0);
+    return frame.subarray(0, frame.length - payload.length + read);
+  }
+  private version(handle: FileHandle, identity = this.identity(handle)): FilesystemVersion {
+    return `${this.workspaceId}:${identity.version}`;
   }
   private lookup(path: string): unknown {
     const node = this.fs.lookup(path, false);
@@ -628,6 +730,7 @@ export class MemoryBackend implements FilesystemBackend {
       };
       return {
         ...plan,
+        result: this.publicationResult(intent, plan, identities),
         allocation,
         identities,
         changes: plan.changes.map((effect) => mapPublicationFiles(effect, reference)),
@@ -637,6 +740,18 @@ export class MemoryBackend implements FilesystemBackend {
       this.discardPublication(plan);
       throw error;
     }
+  }
+  private publicationResult(
+    intent: MutationIntent,
+    plan: MutationPlan,
+    identities: LocalMutationPlan["identities"],
+  ): MutationResult {
+    const action = plan.action;
+    if (intent.kind !== "writeFile" || !intent.root || action.kind !== "writeFile")
+      return plan.result;
+    const planned = identities.find((entry) => entry.handle === action.handle);
+    if (!planned) throw new FilesystemError(29, "missing planned file version");
+    return { kind: "file-version", value: this.version(action.handle, planned.identity) };
   }
   private preparePublicationBacking(action: LocalMutationAction) {
     if (action.kind !== "write" && action.kind !== "resize" && action.kind !== "writeFile") return;
@@ -713,7 +828,11 @@ export class MemoryBackend implements FilesystemBackend {
         return this.planPublicationTimes(intent);
       case "preopen":
       case "mkdirp": {
-        const prepared = this.fs.planMkdirp(intent.path, this.effectBound);
+        const path =
+          intent.kind === "mkdirp" && intent.root
+            ? this.rootedTarget(intent.root, intent.path, true, true).path
+            : intent.path;
+        const prepared = this.fs.planMkdirp(path, this.effectBound);
         const handle = this.fs.handleForNode(prepared.node);
         return this.planNamespace(
           prepared.plan,
@@ -818,8 +937,14 @@ export class MemoryBackend implements FilesystemBackend {
       }
       case "remove": {
         if (!intent.ifContent && data.length) throw new FilesystemError(28);
-        const accept = intent.ifContent ? (node: Node) => this.hasContent(node, data) : undefined;
-        const prepared = this.fs.planRemove(intent.path, this.effectBound, accept);
+        const path = intent.root
+          ? this.rootedTarget(intent.root, intent.path, false, true).path
+          : intent.path;
+        const prepared = this.fs.planRemove(
+          path,
+          this.effectBound,
+          this.removeCondition(intent, data),
+        );
         return this.planNamespace(
           prepared.plan,
           { kind: "boolean", value: prepared.result },
@@ -827,12 +952,12 @@ export class MemoryBackend implements FilesystemBackend {
         );
       }
       case "move": {
-        const root = this.fs.preopen("/");
+        const root = intent.root ? this.boundRoot(intent.root) : this.fs.preopen("/");
         const from = this.fs.resolve(root, intent.from.replace(/^\//, "")),
           to = this.fs.resolve(root, intent.to.replace(/^\//, ""));
         if (typeof from === "number") return failedMove(from);
         if (typeof to === "number") return failedMove(to);
-        const prepared = this.fs.planRename(from, to, this.effectBound);
+        const prepared = this.fs.planRename(from, to, this.effectBound, intent.root !== undefined);
         return this.planNamespace(
           prepared.plan,
           { kind: "number", value: prepared.result },
@@ -846,6 +971,17 @@ export class MemoryBackend implements FilesystemBackend {
         return exhaustive;
       }
     }
+  }
+  private removeCondition(intent: Extract<MutationIntent, { kind: "remove" }>, data: Uint8Array) {
+    if (!intent.ifContent && intent.ifVersion === undefined) return;
+    return (node: Node): boolean => {
+      if (
+        intent.ifVersion !== undefined &&
+        this.version(this.fs.handleForNode(node)) !== intent.ifVersion
+      )
+        return false;
+      return !intent.ifContent || this.hasContent(node, data);
+    };
   }
   private planNamespace(
     plan: NamespacePlan,
@@ -933,13 +1069,14 @@ export class MemoryBackend implements FilesystemBackend {
     allocation: IdentityAllocator,
   ): MutationPlan {
     if (intent.append && intent.exclusive) throw new FilesystemError(28);
-    const resolved = this.fs.resolveAbsolute(intent.path, false);
+    const path = this.hostWritePath(intent);
+    const resolved = this.fs.resolveAbsolute(path, false);
     if (typeof resolved === "number" && resolved !== 44) throw new FilesystemError(resolved);
-    if (typeof resolved === "number") this.checkMissingParent(intent.path);
+    if (typeof resolved === "number") this.checkMissingParent(path);
     if (typeof resolved !== "number" && resolved.node !== undefined && intent.exclusive)
       throw new FilesystemError(20);
-    if (intent.path.endsWith("/")) throw new FilesystemError(54);
-    const prepared = this.fs.planHostFile(intent.path, intent.exclusive, this.effectBound);
+    if (path.endsWith("/")) throw new FilesystemError(54);
+    const prepared = this.fs.planHostFile(path, intent.exclusive, this.effectBound);
     const namespace = this.planNamespace(prepared.plan, { kind: "void" }, allocation);
     if (namespace.action.kind !== "namespace") throw new FilesystemError(29);
     try {
@@ -960,7 +1097,12 @@ export class MemoryBackend implements FilesystemBackend {
       if (data.length) changes.push({ kind: "bytes", file, offset, bytes: data, size, version });
       if (info.mode !== prepared.node.mode || fileTimeMs(info.mtime) !== mtime)
         changes.push({ kind: "metadata", file, mode: prepared.node.mode, mtime });
-      if (!changes.length) return { action: { kind: "none" }, result: { kind: "void" }, changes };
+      if (!changes.length) {
+        const result: MutationResult = intent.root
+          ? { kind: "file-version", value: this.version(handle) }
+          : { kind: "void" };
+        return { action: { kind: "none" }, result, changes };
+      }
       return {
         action: {
           kind: "writeFile",
@@ -978,6 +1120,35 @@ export class MemoryBackend implements FilesystemBackend {
       this.discardPublication(namespace);
       throw error;
     }
+  }
+  private hostWritePath(intent: Extract<MutationIntent, { kind: "writeFile" }>): string {
+    if (!intent.root) return intent.path;
+    const { path, handle } = this.rootedTarget(
+      intent.root,
+      intent.path,
+      intent.follow === true,
+      true,
+    );
+    if (handle !== undefined && this.fs.nodeForHandle(handle).kind === "symlink")
+      throw new FilesystemError(32);
+    this.checkRootedWriteConditions(intent, handle);
+    return path;
+  }
+  private checkRootedWriteConditions(
+    intent: Extract<MutationIntent, { kind: "writeFile" }>,
+    handle: FileHandle | undefined,
+  ): void {
+    const { ifVersion, ifSize, ifSingleLink } = intent;
+    if (ifVersion === undefined && ifSize === undefined && !ifSingleLink) return;
+    if (handle === undefined) throw new FilesystemError(72);
+    const metadata = this.pathMetadata(this.fs.nodeForHandle(handle));
+    if (
+      metadata.kind !== "file" ||
+      (ifSize !== undefined && metadata.size !== ifSize) ||
+      (ifSingleLink && metadata.nlink !== 1) ||
+      (ifVersion !== undefined && this.version(handle) !== ifVersion)
+    )
+      throw new FilesystemError(72);
   }
   private applyNamespace(action: NamespaceAction): void {
     this.fs.applyNamespace(action.plan);

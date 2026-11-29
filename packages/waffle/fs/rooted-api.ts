@@ -1,0 +1,153 @@
+import { FilesystemError } from "../core/filesystem.js";
+import {
+  decodeRootedRead,
+  type FilesystemVersion,
+  type RootedFileSnapshot,
+  type RootedFilesystemBinding,
+} from "./rooted.js";
+
+export type { FilesystemVersion } from "./rooted.js";
+
+export interface StatOptions {
+  /** Follow the final symbolic link. Defaults to true. */
+  readonly follow?: boolean;
+}
+
+/** Metadata for one path without reading file bytes or enumerating children. */
+export interface PathStat {
+  readonly kind: "file" | "dir" | "socket" | "symlink";
+  readonly size: number;
+  readonly ino: number;
+  /** Times in whole milliseconds since 1970. */
+  readonly mtime: number;
+  readonly ctime: number;
+  readonly atime: number;
+  readonly mode: number;
+  readonly nlink: number;
+  readonly target?: string;
+}
+
+/** @public Metadata and the exact revision of the named entry. */
+export interface RootedPathStat extends PathStat {
+  readonly version: FilesystemVersion;
+}
+
+/** @public Conditions the owner checks before replacing a file. */
+export interface RootedWriteOptions {
+  /** Follow a final symbolic link that stays inside the root. Defaults to false. */
+  readonly follow?: boolean;
+  /** Create only if the name is free. Incompatible with ifVersion. */
+  readonly exclusive?: boolean;
+  /** Replace an existing file only if this exact revision still names it. */
+  readonly ifVersion?: FilesystemVersion;
+  /** Replace only a regular file of this exact byte size. */
+  readonly ifSize?: number;
+  /** Replace only a regular file with a single directory entry. */
+  readonly ifSingleLink?: boolean;
+}
+
+export interface RootedFilesystem {
+  readonly path: string;
+  stat(path: string, options?: StatOptions): Promise<RootedPathStat | undefined>;
+  readFile(path: string, options?: StatOptions): Promise<RootedFileSnapshot | undefined>;
+  mkdirp(path: string): Promise<void>;
+  writeFile(
+    path: string,
+    data: string | Uint8Array,
+    options?: RootedWriteOptions,
+  ): Promise<FilesystemVersion>;
+  /** Unlink the final name itself. Recursively remove directories. */
+  remove(path: string, condition?: { readonly ifVersion: FilesystemVersion }): Promise<boolean>;
+  /** Rename the final name itself and reject an occupied destination. */
+  move(from: string, to: string): Promise<void>;
+}
+
+const rootedErrors = {
+  2: "permission-denied",
+  20: "exists",
+  28: "invalid-path",
+  31: "not-file",
+  32: "symbolic-link",
+  44: "missing",
+  54: "not-directory",
+  63: "outside-root",
+  72: "conflict",
+  76: "stale-root",
+} as const;
+
+export type RootedFilesystemErrorCode = (typeof rootedErrors)[keyof typeof rootedErrors];
+const errorCodes: Partial<Record<number, RootedFilesystemErrorCode>> = rootedErrors;
+
+export class RootedFilesystemError extends Error {
+  constructor(
+    readonly code: RootedFilesystemErrorCode,
+    cause: FilesystemError,
+  ) {
+    super(`Rooted filesystem operation failed: ${code}`, { cause });
+    this.name = "RootedFilesystemError";
+  }
+}
+
+export async function rootedResult<T>(action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof FilesystemError) {
+      const code = errorCodes[error.errno];
+      if (code) throw new RootedFilesystemError(code, error);
+    }
+    throw error;
+  }
+}
+
+type Request = <T>(operation: string, args: unknown[], bytes?: Uint8Array) => Promise<T>;
+
+export function rootedFilesystem(
+  binding: RootedFilesystemBinding,
+  request: Request,
+  mutate: Request,
+): RootedFilesystem {
+  const filesystem: RootedFilesystem = {
+    path: binding.path,
+    stat: (path, options) =>
+      rootedResult(() => request("rootedStat", [binding, path, options?.follow !== false])),
+    readFile: (path, options) =>
+      rootedResult(async () => {
+        const frame = await request<Uint8Array | undefined>("rootedReadFile", [
+          binding,
+          path,
+          options?.follow !== false,
+        ]);
+        return frame === undefined ? undefined : decodeRootedRead(frame);
+      }),
+    mkdirp: (path) =>
+      rootedResult(async () => {
+        await mutate("mkdirp", [path, binding]);
+      }),
+    writeFile: (path, data, options) =>
+      rootedResult(() =>
+        mutate(
+          "writeFile",
+          [
+            path,
+            false,
+            options?.exclusive === true,
+            binding,
+            options?.follow === true,
+            options?.ifVersion,
+            options?.ifSize,
+            options?.ifSingleLink === true,
+          ],
+          typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data),
+        ),
+      ),
+    remove: (path, condition) =>
+      rootedResult(() => mutate("remove", [path, false, binding, condition?.ifVersion])),
+    move: (from, to) =>
+      rootedResult(async () => {
+        const errno = await mutate("move", [from, to, binding]);
+        if (typeof errno === "number" && errno) throw new FilesystemError(errno);
+      }),
+  };
+  return Object.freeze(filesystem);
+}

@@ -630,6 +630,36 @@ export class MemFS implements FileSystem {
     if (!path.startsWith("/")) return 28;
     return this.walk(this.handle(this.root), path.replace(/^\/+/, "") || ".", true, followFinal);
   }
+  /** Resolve relative to a bound directory. Absolute links and upward escapes fail in walkTree. */
+  resolveBeneath(
+    directory: FileHandle,
+    path: string,
+    followFinal: boolean,
+    allowMissingParents = false,
+  ): { readonly path: string; readonly handle?: FileHandle } | number {
+    let missing: string | undefined;
+    let missingLinkTarget = false;
+    const resolved = walkTree(this.directory(directory), path, {
+      clampRoot: false,
+      followFinal,
+      child(parent, name, origin, ancestors, remaining, next) {
+        const node = parent.children.get(name);
+        if (!node && origin === "target") missingLinkTarget = true;
+        if (!node && allowMissingParents && origin === "input") {
+          const suffix = remaining.slice(next);
+          missing = "/" + ancestors.concat(name).join("/") + (suffix ? `/${suffix}` : "");
+        }
+        return node;
+      },
+    });
+    if (missingLinkTarget) return 44;
+    if (resolved === 44 && missing !== undefined) return { path: missing };
+    if (typeof resolved === "number") return resolved;
+    return {
+      path: resolved.canonicalPath,
+      handle: resolved.node === undefined ? undefined : this.handle(resolved.node),
+    };
+  }
   private walk(
     directory: FileHandle,
     path: string,
@@ -1204,10 +1234,12 @@ export class MemFS implements FileSystem {
     from: ResolvedPath,
     to: ResolvedPath,
     bound: number,
+    noReplace = false,
   ): { readonly plan: NamespacePlan; readonly result: number } {
     const failure = (result: number) => ({ plan: namespacePlan(), result });
     if (from.terminalDot || to.terminalDot) return failure(28);
     if (from.node === undefined) return failure(44);
+    if (noReplace && to.node !== undefined) return failure(20);
     const node = this.nodeForHandle(from.node);
     const target = to.node === undefined ? undefined : this.nodeForHandle(to.node);
     if (node === target) return failure(0);

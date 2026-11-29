@@ -1,4 +1,5 @@
 import { PersistentBackend } from "../persistent.js";
+import { rootedBinding, rootedPath } from "../rooted.js";
 import { FilesystemError, errno as errorToErrno, pack } from "../protocol.js";
 import { WatchService } from "../watch/watch-service.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
@@ -30,6 +31,7 @@ import {
   type LeaseRenewalBudget,
   watchLockRelease,
   type HostPeerSession,
+  type PeerFileRead,
   type PeerCreditSlot,
 } from "./types.js";
 import { MultiTabHostLocal } from "./host-local.js";
@@ -983,15 +985,17 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
 
     const { data, reservedUploadBytes } = this.consumeHostStagedUpload(session, msg);
     try {
-      if (msg.op === "readFile") {
-        await this.handleHostPeerReadFile(
-          session,
-          admittedTerm,
-          msg.args[0] as string,
-          msg.reqId,
-          reply,
-          budget,
-        );
+      if (msg.op === "readFile" || msg.op === "rootedReadFile") {
+        const target: PeerFileRead =
+          msg.op === "readFile"
+            ? { operation: msg.op, path: msg.args[0] as string }
+            : {
+                operation: msg.op,
+                binding: rootedBinding(msg.args[0]),
+                path: rootedPath(msg.args[1], true),
+                follow: msg.args[2] !== false,
+              };
+        await this.handleHostPeerReadFile(session, admittedTerm, target, msg.reqId, reply, budget);
         return;
       }
       if (msg.op === "readdir" || msg.op === "lookup" || msg.op === "listFiles") {
@@ -1294,7 +1298,7 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
   protected abstract handleHostPeerReadFile(
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     reqId: number,
     reply: (
       partial: Omit<

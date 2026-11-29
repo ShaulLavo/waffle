@@ -30,6 +30,32 @@ boundary fails with `EINVAL` (28). Persistent backends load a cold file's bytes 
 comparing. If the bytes still aren't resident, the call fails with `ENOTSUP` (58) rather than
 removing unchecked.
 
+### Rooted host operations
+
+`runtime.filesystem.bindRoot("/project")` returns a `RootedFilesystem` for the directory at
+that path. The filesystem owner binds the path to the directory identity and workspace
+incarnation. Operations fail with `RootedFilesystemError` code `stale-root` if that directory
+has moved or the path now names a different directory.
+
+Rooted operations take relative paths with no empty, `.` or `..` components. Use `.` to stat
+the bound directory. Resolution follows relative parent links that stay inside the root.
+An absolute link or an upward escape fails with `outside-root`. `stat` and `readFile` follow
+the final link by default. Set `{ follow: false }` to stat the link itself or reject reading
+through it. `writeFile` rejects final links by default. Set `{ follow: true }` to update the
+target of a link that resolves inside the root. `remove` and `move` always act on the final entry.
+
+`readFile` returns the bytes and their version together under the filesystem lock. Pass that
+version as `{ ifVersion }` to `writeFile` to replace the file only if the path still names that
+revision. A changed or missing revision rejects with `conflict`. A successful write returns
+the version it wrote. `{ exclusive: true }` creates a file only when the name is free. `move`
+rejects an occupied destination with `exists`. The owner checks these conditions in the same
+operation that applies the change, including when a guest or an attached tab writes concurrently.
+
+`writeFile` also checks `ifSize` and `ifSingleLink` in the same operation. Use both to replace
+a single-link empty file. Keep the returned version for rollback. `remove(path, { ifVersion })`
+returns `false` when the version differs or the file is missing. Pass `ifVersion` and
+`ifSingleLink` to `writeFile` with empty bytes to clear that same file while it has one link.
+
 ## Process admission
 
 `BrowserProcessBroker` reserves identities and descriptor bindings synchronously, then activates the lazy supervisor. Worker bootstrap receives a compiled module, argv, environment, filesystem connection and optional process transport. Source bytes must pass interruption admission; a precompiled module is accepted only with explicit cooperative execution.

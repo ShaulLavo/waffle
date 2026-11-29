@@ -1,4 +1,5 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { RootedFilesystemError, type FilesystemVersion } from "../fs/rooted-api.js";
 import { openIdleWorkspace, deleteWorkspace } from "../fs/storage/idle-workspace.js";
 import { withVfsImplementation } from "../fs/vfs-internal.js";
 import type { FilesystemWatch } from "../fs/watch.js";
@@ -6,6 +7,15 @@ import type { VfsWhenBusy } from "../fs/vfs.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+function binarySummary(bytes: Uint8Array) {
+  return {
+    byteLength: bytes.byteLength,
+    first: bytes[0],
+    mid: bytes[4096],
+    last: bytes[bytes.byteLength - 1],
+  };
+}
 
 interface TabHandle {
   fs: SharedFilesystem;
@@ -37,6 +47,32 @@ async function waitForReady(handle: TabHandle, timeoutMs = 30000): Promise<void>
       }
     };
   });
+}
+
+type WorkerScenario =
+  | { scenario: "proc-redirection"; seedText?: string }
+  | { scenario: "rooted-edit" };
+
+async function runFileConformanceWorker(fs: SharedFilesystem, payload: WorkerScenario) {
+  const connection = fs.fork();
+  const worker = new Worker("/fd-conformance-worker.js", { type: "module" });
+  try {
+    return await new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("fd conformance worker timed out")), 30000);
+      worker.onerror = (event) => {
+        clearTimeout(timer);
+        reject(new Error(event.message || "fd conformance worker error"));
+      };
+      worker.onmessage = ({ data }: MessageEvent<{ value?: unknown; error?: string }>) => {
+        clearTimeout(timer);
+        if (data.error) reject(new Error(data.error));
+        else resolve(data.value);
+      };
+      worker.postMessage({ ...payload, connection }, [connection.port]);
+    });
+  } finally {
+    worker.terminate();
+  }
 }
 
 const api = {
@@ -112,13 +148,7 @@ const api = {
 
   async readBinarySummary(id: number, path: string) {
     const bytes = await tabs.get(id)!.fs.readFile(path);
-    if (!bytes) return null;
-    return {
-      byteLength: bytes.byteLength,
-      first: bytes[0],
-      mid: bytes[4096],
-      last: bytes[bytes.byteLength - 1],
-    };
+    return bytes ? binarySummary(bytes) : null;
   },
 
   async mkdirp(id: number, path: string) {
@@ -161,27 +191,34 @@ const api = {
   },
 
   async runWorkerRedirection(id: number, seedText?: string) {
-    const fs = tabs.get(id)!.fs;
-    const connection = fs.fork();
-    const worker = new Worker("/fd-conformance-worker.js", { type: "module" });
+    return runFileConformanceWorker(tabs.get(id)!.fs, { scenario: "proc-redirection", seedText });
+  },
+
+  async runRootedGuestEdit(id: number) {
+    await runFileConformanceWorker(tabs.get(id)!.fs, { scenario: "rooted-edit" });
+  },
+
+  async readRooted(id: number, name: string) {
+    const root = await tabs.get(id)!.fs.bindRoot("/root");
+    const file = await root.readFile(name);
+    if (!file) throw new Error(`Missing rooted test file ${name}`);
+    return { version: file.version, text: decoder.decode(file.bytes) };
+  },
+
+  async readRootedBinary(id: number, name: string) {
+    const root = await tabs.get(id)!.fs.bindRoot("/root");
+    const file = await root.readFile(name);
+    return file && { ...binarySummary(file.bytes), version: file.version };
+  },
+
+  async compareRooted(id: number, version: FilesystemVersion) {
+    const root = await tabs.get(id)!.fs.bindRoot("/root");
     try {
-      return await new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("fd conformance worker timed out")), 30000);
-        worker.onerror = (event) => {
-          clearTimeout(timer);
-          reject(new Error(event.message || "fd conformance worker error"));
-        };
-        worker.onmessage = ({ data }: MessageEvent<{ value?: unknown; error?: string }>) => {
-          clearTimeout(timer);
-          if (data.error) reject(new Error(data.error));
-          else resolve(data.value);
-        };
-        worker.postMessage({ scenario: "proc-redirection", connection, seedText }, [
-          connection.port,
-        ]);
-      });
-    } finally {
-      worker.terminate();
+      await root.writeFile("nested/file.txt", "local", { ifVersion: version });
+      return "written";
+    } catch (error) {
+      if (error instanceof RootedFilesystemError) return error.code;
+      throw error;
     }
   },
 
@@ -262,5 +299,11 @@ const api = {
     return ms;
   },
 };
+
+declare global {
+  interface Window {
+    multitabTest: typeof api;
+  }
+}
 
 Object.assign(globalThis, { multitabTest: api });

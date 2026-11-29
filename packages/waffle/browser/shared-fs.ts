@@ -36,6 +36,15 @@ import {
 import { createWorkspaceVfs } from "../fs/workspace/workspace.js";
 import type { WorkspaceVfs } from "../fs/workspace/workspace-types.js";
 import { FilesystemClient, resolveWriteFileMode, type WriteFileMode } from "../fs/client.js";
+import { rootedBinding } from "../fs/rooted.js";
+import {
+  rootedFilesystem,
+  rootedResult,
+  type PathStat,
+  type RootedFilesystem,
+  type StatOptions,
+} from "../fs/rooted-api.js";
+export type { PathStat, StatOptions } from "../fs/rooted-api.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
 
@@ -91,23 +100,6 @@ type LeafEntry = EntryStat &
 export interface RemoveCondition {
   /** Remove only a regular file whose bytes equal these. */
   readonly ifContent: Uint8Array;
-}
-export interface StatOptions {
-  /** Follow a final symbolic link. Defaults to true, matching POSIX `stat`; false matches `lstat`. */
-  readonly follow?: boolean;
-}
-/** Metadata for a single path without reading file bytes or enumerating directory children. */
-export interface PathStat {
-  readonly kind: "file" | "dir" | "socket" | "symlink";
-  readonly size: number;
-  readonly ino: number;
-  /** Times in whole milliseconds since 1970. */
-  readonly mtime: number;
-  readonly ctime: number;
-  readonly atime: number;
-  readonly mode: number;
-  readonly nlink: number;
-  readonly target?: string;
 }
 export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
@@ -774,6 +766,21 @@ export class SharedFilesystem {
   async stat(path: string, options?: StatOptions): Promise<PathStat | undefined> {
     await this.drain();
     return this.request("statPath", [path, options?.follow !== false]);
+  }
+  /** Bind the named directory and its filesystem incarnation in the owner. */
+  async bindRoot(path: string): Promise<RootedFilesystem> {
+    await this.drain();
+    const binding = await rootedResult(async () =>
+      rootedBinding(await this.request("bindRoot", [path])),
+    );
+    return rootedFilesystem(
+      binding,
+      async (operation, args) => {
+        await this.drain();
+        return this.request(operation, args);
+      },
+      (operation, args, bytes) => this.mutate(operation, args, bytes),
+    );
   }
   async lookup(path: string): Promise<Entry | undefined> {
     await this.drain();

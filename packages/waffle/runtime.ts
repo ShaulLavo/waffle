@@ -262,6 +262,7 @@ const filesystemCapabilities = {
   flush: "async",
   resolvePath: "async",
   stat: "async",
+  bindRoot: "async",
   lookup: "async",
   readFile: "async",
   listFiles: "async",

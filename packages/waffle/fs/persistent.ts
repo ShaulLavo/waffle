@@ -703,6 +703,12 @@ export class PersistentBackend extends MemoryBackend {
   }
   private prepareOperation(operation: string, args: any[]): void | Promise<void> {
     this.assertAdmitting();
+    if (operation === "rootedReadFile") {
+      const handle = this.rootedFile(args[0], args[1], args[2] !== false);
+      if (handle !== undefined) return this.ensureLoaded(handle);
+      return;
+    }
+    if (operation === "writeFile" && args[3] !== undefined) return;
     const handle = this.prepareHandle(operation, args);
     if (handle !== undefined && operation !== "writeFile") {
       const access = operation === "read" || operation === "readFile" ? 4 : 2;

@@ -38,6 +38,15 @@ export const MUTATION_OPS = new Set([
   "grow",
 ]);
 
+export type PeerFileRead =
+  | { readonly operation: "readFile"; readonly path: string }
+  | {
+      readonly operation: "rootedReadFile";
+      readonly path: string;
+      readonly binding: import("../rooted.js").RootedFilesystemBinding;
+      readonly follow: boolean;
+    };
+
 export function guardedResolve(operation: string, args: readonly unknown[]): boolean {
   return operation === "resolve" && typeof args[3] === "object";
 }
