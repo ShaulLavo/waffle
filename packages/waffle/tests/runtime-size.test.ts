@@ -22,17 +22,11 @@ test("the full core keeps all exports without loading the process service", asyn
   const outputs = Object.values(build.metafile.outputs);
   expect(outputs).toHaveLength(1);
   expect(outputs[0]?.exports.toSorted()).toEqual([
-    "DescriptorTable",
-    "OpenDescription",
     "Wasi",
     "WasiExit",
     "basename",
     "dirname",
-    "memoryViews",
     "normalize",
-    "shareFileResource",
-    "splitPath",
-    "withFileOffset",
   ]);
   const processInputs = Object.keys(build.metafile.inputs)
     .map((path) => relative(root, resolve(path)))

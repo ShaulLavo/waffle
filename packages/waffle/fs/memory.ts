@@ -34,7 +34,7 @@ import {
   type MachineIdProbeContext,
 } from "./traversal/virtual-paths.js";
 
-export { normalize, splitPath, dirname, basename } from "../core/index.js";
+export { normalize } from "../core/index.js";
 
 // In-memory filesystem shared by the shell, the editor and every bun.wasm run.
 // The browser filesystem service is the sole owner of this tree.
@@ -79,7 +79,7 @@ export interface SymlinkNode extends NodeTimes {
   mode: number;
   ino: number;
 }
-export interface SocketNode extends NodeTimes {
+interface SocketNode extends NodeTimes {
   identity?: FileIdentity;
   kind: "socket";
   lease?: number;
@@ -87,14 +87,14 @@ export interface SocketNode extends NodeTimes {
   ino: number;
 }
 export type Node = FileNode | DirNode | SymlinkNode | SocketNode;
-export function newSocket(): SocketNode {
+function newSocket(): SocketNode {
   return { kind: "socket", mode: 0o600, ...nodeTimes(), ino: newIno() };
 }
 
 export function newSymlink(target: string): SymlinkNode {
   return { kind: "symlink", target, mode: 0o600, ...nodeTimes(), ino: newIno() };
 }
-export function nodeKind(node: Node): FileStat["kind"] {
+function nodeKind(node: Node): FileStat["kind"] {
   return node.kind === "dir" ? "directory" : node.kind;
 }
 export function nodeMetadata(node: Node): NodeMetadata {
@@ -337,7 +337,7 @@ function boundedNamespace(plan: NamespacePlan, bound: number): NamespacePlan {
 
 let nextIno = 1;
 
-export function newIno(): number {
+function newIno(): number {
   return nextIno++;
 }
 

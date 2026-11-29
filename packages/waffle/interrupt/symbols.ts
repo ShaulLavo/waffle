@@ -1,8 +1,8 @@
 import { sha256Hex } from "./admitted-store.js";
 import { admittedModuleDiagnostics, type AdmittedModuleDiagnostics } from "./diagnostics.js";
 
-export const DEFAULT_MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
-export const DEFAULT_FETCH_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
+const DEFAULT_FETCH_TIMEOUT_MS = 5_000;
 
 export type FrameEngine = "chromium" | "firefox" | "webkit";
 
@@ -12,7 +12,7 @@ export interface OwnedWasmFrame {
   readonly functionIndex: number;
 }
 
-export interface WasmSymbolSidecarIdentity {
+interface WasmSymbolSidecarIdentity {
   readonly bytes: number;
   readonly sha256: string;
 }
@@ -33,7 +33,7 @@ export interface SymbolSidecarSource {
   readonly sha256: string;
 }
 
-export type SymbolSidecarFetch = (
+type SymbolSidecarFetch = (
   input: string | URL,
   init?: { readonly signal?: AbortSignal },
 ) => Promise<Response>;
