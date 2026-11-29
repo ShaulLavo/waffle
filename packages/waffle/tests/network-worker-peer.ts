@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 export function networkPeer(
-  namespace: NetNamespace | RuntimeNetwork,
+  namespace: NetNamespace | Pick<RuntimeNetwork, "createHelper">,
   hooks: NetHelperHooks = {},
   connect?: NetConnect,
 ) {

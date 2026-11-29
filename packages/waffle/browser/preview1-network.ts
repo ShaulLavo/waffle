@@ -1,6 +1,7 @@
-import type { Runtime } from "../runtime.js";
+import type { RuntimeNetworkProcessOwner } from "./net/listeners.js";
 import type { NetConnect } from "./net/outbound.js";
 import type { NetRequest } from "./net/protocol.js";
+import type { RuntimeNetwork } from "./net/runtime.js";
 import { createRing } from "./net/ring.js";
 import type { Preview1Network, Preview1SocketBinding } from "./preview1-network-types.js";
 export type {
@@ -12,6 +13,7 @@ export type {
 export interface Preview1NetworkOptions {
   readonly sockets: readonly Preview1SocketBinding[];
   readonly connect?: NetConnect;
+  readonly owner?: RuntimeNetworkProcessOwner;
 }
 
 function snapshot(bindings: readonly Preview1SocketBinding[]): Preview1SocketBinding[] {
@@ -37,24 +39,43 @@ function snapshot(bindings: readonly Preview1SocketBinding[]): Preview1SocketBin
 
 /** Build one launch's helper on the responsive owner. Empty bindings do not activate networking. */
 export async function createPreview1Network(
-  runtime: Pick<Runtime, "network">,
+  runtime: { network(): Promise<Pick<RuntimeNetwork, "createHelper">> },
   options: Preview1NetworkOptions,
 ): Promise<Preview1Network | undefined> {
   const sockets = snapshot(options.sockets);
   if (!sockets.length) return;
   const connect = options.connect;
+  const owner = options.owner;
   const network = await runtime.network();
   const ring = createRing();
   const channel = new MessageChannel();
+  let disposed = false;
+  const close = () => {
+    if (disposed) return;
+    disposed = true;
+    channel.port1.close();
+    channel.port2.close();
+  };
   try {
     const helper = network.createHelper({
       ring,
       connect,
+      owner: owner && {
+        pid: owner.pid,
+        job: owner.job,
+        registerRevocation: (hook) =>
+          owner.registerRevocation(() => {
+            try {
+              close();
+            } finally {
+              hook();
+            }
+          }),
+      },
       fetch: async () => {
         throw new Error("Preview 1 fetch is unavailable");
       },
     });
-    let disposed = false;
     channel.port1.onmessage = ({ data }: MessageEvent<NetRequest>) => {
       if (disposed) return;
       helper.handle(data);
@@ -62,16 +83,12 @@ export async function createPreview1Network(
     return {
       connection: { ring, port: channel.port2, sockets },
       dispose() {
-        if (disposed) return;
-        disposed = true;
-        channel.port1.close();
-        channel.port2.close();
+        close();
         helper.dispose();
       },
     };
   } catch (error) {
-    channel.port1.close();
-    channel.port2.close();
+    close();
     throw error;
   }
 }

@@ -65,6 +65,7 @@ export default {
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
         "tests/network-{page,relay-page,control-page,signal-control,browser-service-worker,relay-browser-runner}.ts",
+        "tests/network-listener-browser{,-runner}.ts",
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
         "tests/link-browser-runner.ts",

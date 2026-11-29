@@ -21,6 +21,7 @@ import {
   type NetError,
   type NetRequest,
   type NewConn,
+  type PeerAddr,
   ERROR,
   UNSUPPORTED,
   OK,
@@ -142,7 +143,7 @@ export class NetHelper {
   private ring: RingWriter;
   private fetches = new Map<number, FetchJob>();
   private lookups = new Map<number, object>();
-  private listeners = new Map<number, number>(); // listener handle -> port
+  private listeners = new Map<number, PeerAddr>();
   private sharedListeners = new Set<number>();
   private connections = new Map<number, ConnectionSink>();
   private nextConn = CONN_BASE;
@@ -220,7 +221,7 @@ export class NetHelper {
     const outbound = Array.from(this.outbound.values());
     const fetches = Array.from(this.fetches.values());
     const connections = Array.from(this.connections.values());
-    const ports = Array.from(this.listeners.values());
+    const ports = Array.from(this.listeners.values(), ({ port }) => port);
     const bindings = Array.from(this.pathListeners.values());
     this.pathListeners.clear();
     this.abstractListeners.clear();
@@ -258,7 +259,7 @@ export class NetHelper {
 
   /** The listener handle for `port`, if this worker is serving it. */
   listenerFor(port: number): number | undefined {
-    for (const [id, p] of this.listeners) if (p === port) return id;
+    for (const [id, local] of this.listeners) if (local.port === port) return id;
     return undefined;
   }
 
@@ -276,13 +277,19 @@ export class NetHelper {
     req: PreviewRequest,
     sink: PreviewSink,
     options: PreviewRequestOptions = {},
+    expected?: PeerAddr,
   ): boolean {
     const signal = options.signal;
-    if (!signal) return this.requestConnection(port, req, sink) !== null;
+    if (!signal) return this.requestConnection(port, req, sink, undefined, expected) !== null;
     // Caller data is read once, before the abort is checked: a getter that aborts counts.
     const captured = snapshotPreviewRequest(req);
     const target = snapshotSink(sink);
-    if (signal.aborted) return this.live() && this.namespace.has(port);
+    if (signal.aborted) {
+      const local = expected
+        ? this.namespace.activeListener(port)?.local
+        : this.namespace.address(port);
+      return !!local && (!expected || local === expected) && this.live();
+    }
     let connection: CancellableConnection | null = null;
     let abandoned = false;
     const abort = () => {
@@ -293,7 +300,7 @@ export class NetHelper {
     // Armed before dispatch, so an abort during it is not missed.
     signal.addEventListener("abort", abort, { once: true });
     try {
-      connection = this.requestConnection(port, captured, {
+      const guarded: PreviewSink = {
         head: (head) => {
           if (!abandoned) target.head(head);
         },
@@ -306,7 +313,8 @@ export class NetHelper {
           settled();
           if (!abandoned) target.error(message);
         },
-      });
+      };
+      connection = this.requestConnection(port, captured, guarded, undefined, expected);
     } catch (error) {
       settled();
       throw error;
@@ -325,6 +333,7 @@ export class NetHelper {
     req: PreviewRequest,
     sink: PreviewSink,
     host?: string,
+    expected?: PeerAddr,
   ): CancellableConnection | null {
     const captured = snapshotPreviewRequest(req);
     const request = serializeRequest(captured, `localhost:${port}`);
@@ -367,6 +376,7 @@ export class NetHelper {
         error: (message) => finish.error(message),
       },
       host,
+      expected,
     );
     if (!connection) return null;
     connection.write(request);
@@ -410,8 +420,13 @@ export class NetHelper {
   }
 
   /** Connects a host-side byte stream to the guest without HTTP response framing. */
-  connect(port: number, sink: ConnectionSink, host?: string): PreviewConnection | null {
-    const connection = this.openConnection(port, sink, host);
+  connect(
+    port: number,
+    sink: ConnectionSink,
+    host?: string,
+    expected?: PeerAddr,
+  ): PreviewConnection | null {
+    const connection = this.openConnection(port, sink, host, expected);
     if (!connection) return null;
     return { write: (bytes) => connection.write(bytes), close: () => connection.close() };
   }
@@ -421,12 +436,14 @@ export class NetHelper {
     port: number,
     sink: ConnectionSink,
     host?: string,
+    expected?: PeerAddr,
   ): CancellableConnection | null {
     const captured: ConnectionSink = {
       data: sink.data.bind(sink),
       end: sink.end.bind(sink),
       error: sink.error.bind(sink),
     };
+    if (expected && this.namespace.activeListener(port)?.local !== expected) return null;
     const listener = this.listenerFor(port);
     if (!this.live()) return null;
     if (listener === undefined || this.sharedListeners.has(listener)) {
@@ -560,17 +577,19 @@ export class NetHelper {
       accept: (peer, local, socket) => this.acceptSocket(id, peer, local, socket),
     });
     if (bound < 0) return bound;
-    this.listeners.set(id, bound);
+    const local = this.namespace.address(bound);
+    if (!local) return ERROR;
+    this.listeners.set(id, local);
     this.pending.set(id, new Set());
     if (shared) this.sharedListeners.add(id);
     try {
-      listening?.call(this.hooks, bound, host);
-      if (this.live()) return bound;
+      listening?.call(this.hooks, local.port, host);
+      if (this.live() && this.namespace.commitListener(local)) return local.port;
     } catch (error) {
-      this.close(id);
+      if (this.listeners.get(id) === local) this.close(id);
       throw error;
     }
-    this.close(id);
+    if (this.listeners.get(id) === local) this.close(id);
     return ERROR;
   }
 
@@ -1128,13 +1147,13 @@ export class NetHelper {
       job.wake?.();
       return;
     }
-    const port = this.listeners.get(id);
-    if (port !== undefined) {
+    const local = this.listeners.get(id);
+    if (local) {
       this.listeners.delete(id);
       this.sharedListeners.delete(id);
       this.namespace.unlisten(this, id);
       this.endPending(id);
-      this.hooks.stopped?.(port);
+      this.hooks.stopped?.(local.port);
       return;
     }
     const conn = this.connections.get(id);
