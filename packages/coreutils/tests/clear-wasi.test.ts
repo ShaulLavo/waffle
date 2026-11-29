@@ -177,7 +177,7 @@ async function execClear(
   session: FamilyAcceptanceSession,
   args: readonly string[],
   env: Record<string, string>,
-  options: { executable?: string; closeStdout?: boolean } = {},
+  options: { executable?: string; closeStdout?: boolean; cwd?: string } = {},
 ): Promise<Execution> {
   const stdin = session.filledPipe("");
   const fds = options.closeStdout
@@ -194,7 +194,7 @@ async function execClear(
     return await session.exec({
       executable: options.executable ?? "/usr/bin/clear",
       argv: ["clear"].concat(args),
-      cwd: "/",
+      cwd: options.cwd ?? "/",
       env: { PATH: "/usr/bin:/bin", ...env },
       fds,
     });
@@ -370,6 +370,43 @@ async function qualifyVfsTerminfo(
     0,
     "E3-only -x writes nothing and must not fabricate a write failure",
   );
+
+  await qualifyCwdRelativeTerminfo(session, oracle, scratch);
+}
+
+async function qualifyCwdRelativeTerminfo(
+  session: FamilyAcceptanceSession,
+  oracle: NativeClearOracle,
+  scratch: string,
+): Promise<void> {
+  const realDir = resolve(scratch, "terminfo-cwd-real");
+  const decoyDir = resolve(scratch, "terminfo-cwd-decoy");
+  const realEntry = compileCustomTerminfo(oracle, realDir, "waffle-cwd-term", "\\E[31Z", "\\E[32Z");
+  const decoyEntry = compileCustomTerminfo(
+    oracle,
+    decoyDir,
+    "waffle-cwd-term",
+    "\\E[61Z",
+    "\\E[62Z",
+  );
+  await session.filesystem.mkdirp("/cwd-clear/work/rel-terminfo/w");
+  await session.filesystem.writeFile("/cwd-clear/work/rel-terminfo/w/waffle-cwd-term", realEntry);
+  await session.filesystem.mkdirp("/cwd-clear/decoy/rel-terminfo/w");
+  await session.filesystem.writeFile("/cwd-clear/decoy/rel-terminfo/w/waffle-cwd-term", decoyEntry);
+  const expected = runNativeOracle(oracle, [], {
+    TERM: "waffle-cwd-term",
+    TERMINFO: resolve(realDir, "db"),
+  });
+  for (const [label, env] of [
+    ["absent PWD", { TERM: "waffle-cwd-term", TERMINFO: "rel-terminfo" }],
+    [
+      "forged PWD",
+      { TERM: "waffle-cwd-term", TERMINFO: "rel-terminfo", PWD: "/cwd-clear/decoy" },
+    ],
+  ] as const) {
+    const actual = await execClear(session, [], { ...env }, { cwd: "/cwd-clear/work" });
+    assertMatchesOracle(actual, expected, `VFS relative TERMINFO (${label})`);
+  }
 }
 
 async function qualifyInvalidAndClosedStdout(
