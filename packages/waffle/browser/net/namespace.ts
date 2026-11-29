@@ -232,6 +232,7 @@ export class NetNamespace {
   private listeners = new Map<number, ListenerBinding>();
   private nextListenerGeneration = 0;
   private listenerRevision = 0;
+  private listenerObservationStopped = false;
   private listenerEvents: EventTarget | undefined;
   private listenerUpdateQueued = false;
   private sockets = new Set<LoopbackSocket>();
@@ -379,7 +380,6 @@ export class NetNamespace {
   private listenersChanged(): void {
     if (!this.listenerObservationStopped) this.publishListenerChange();
   }
-  private listenerObservationStopped = false;
   stopListenerObservation(): void {
     if (this.listenerObservationStopped) return;
     const published = !this.activeListeners().next().done;

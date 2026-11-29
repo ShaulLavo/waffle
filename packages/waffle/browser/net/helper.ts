@@ -285,7 +285,9 @@ export class NetHelper {
     const captured = snapshotPreviewRequest(req);
     const target = snapshotSink(sink);
     if (signal.aborted) {
-      const local = this.namespace.address(port);
+      const local = expected
+        ? this.namespace.activeListener(port)?.local
+        : this.namespace.address(port);
       return !!local && (!expected || local === expected) && this.live();
     }
     let connection: CancellableConnection | null = null;
@@ -441,7 +443,7 @@ export class NetHelper {
       end: sink.end.bind(sink),
       error: sink.error.bind(sink),
     };
-    if (expected && this.namespace.address(port) !== expected) return null;
+    if (expected && this.namespace.activeListener(port)?.local !== expected) return null;
     const listener = this.listenerFor(port);
     if (!this.live()) return null;
     if (listener === undefined || this.sharedListeners.has(listener)) {

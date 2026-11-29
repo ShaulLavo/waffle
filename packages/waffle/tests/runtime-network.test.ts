@@ -107,6 +107,39 @@ test("listener snapshots follow process revocation, explicit close, and port reu
   }
 });
 
+test.each(["connect", "http", "aborted"] as const)(
+  "a %s route expires if a sink getter starts runtime disposal",
+  async (operation) => {
+    const runtime = create();
+    try {
+      const network = await runtime.network();
+      const port = 32144;
+      expect(bind(network.createHelper({ ring: createRing(), fetch: noFetch }), port)).toBe(0);
+      const listener = network.getListenerSnapshot()[0]!;
+      const route = network.resolveListener(listener.route)!;
+      const sink = {
+        get data() {
+          void runtime.dispose();
+          return ignoreData;
+        },
+        head() {},
+        end() {},
+        error() {},
+      };
+      if (operation === "connect") {
+        expect(route.connect(sink)).toBeNull();
+        return;
+      }
+      const options = operation === "aborted" ? { signal: AbortSignal.abort() } : undefined;
+      expect(
+        route.request({ method: "GET", target: "/", headers: [], body: null }, sink, options),
+      ).toBe(false);
+    } finally {
+      await runtime.dispose();
+    }
+  },
+);
+
 test("runtime lazily memoizes networking and projects only live helper capabilities", async () => {
   const runtime = create();
   const hosts: NetHost[] = [];
