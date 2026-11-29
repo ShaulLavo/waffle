@@ -1,0 +1,81 @@
+{
+  "repository": "https://github.com/uutils/coreutils",
+  "revision": "07763857f6b9a547742a994b58aef0ccd036198b",
+  "archive": "https://codeload.github.com/uutils/coreutils/tar.gz/07763857f6b9a547742a994b58aef0ccd036198b",
+  "classification": "Pinned upstream cat, mkdir, seq, tail and head implementations in an isolated package-local Cargo leaf with a narrow WASI patch for descriptor handling, seekable stdin and directory modes.",
+  "utilities": ["cat", "mkdir", "seq", "tail", "head"],
+  "packages": {
+    "uu_cat": {
+      "version": "0.13.0",
+      "path": "src/uu/cat"
+    },
+    "uu_mkdir": {
+      "version": "0.13.0",
+      "path": "src/uu/mkdir"
+    },
+    "uu_seq": {
+      "version": "0.13.0",
+      "path": "src/uu/seq"
+    },
+    "uu_tail": {
+      "version": "0.13.0",
+      "path": "src/uu/tail"
+    },
+    "uu_head": {
+      "version": "0.13.0",
+      "path": "src/uu/head"
+    }
+  },
+  "sharedPackages": {
+    "uucore": {
+      "version": "0.13.0",
+      "path": "src/uucore"
+    }
+  },
+  "upstreamFiles": {
+    "LICENSE": "29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c",
+    "src/uu/cat/Cargo.toml": "cc6a5f65abae4481a59964c297d74aa36a7023fc6178ad497a533bbd1c8678d6",
+    "src/uu/cat/src/cat.rs": "60d5e554ff8be2f5af209e1a2ff7f027456d625619b244dcbc3e38c71758a551",
+    "src/uu/cat/src/platform/mod.rs": "02ea30e11fa010a677f24991f62b2cf2363aa6ad801e3611e706e0d4cde46f24",
+    "src/uu/cat/locales/en-US.ftl": "40ee4c4fbd2be5c36af0eb7abc737fa2bafa3f734b1c2b42d1992403a110a9a5",
+    "src/uu/mkdir/Cargo.toml": "294f4f629edaa250397a032ffb8d15eb4d72a845efcd571a9162a0ac10a46f03",
+    "src/uu/mkdir/src/mkdir.rs": "8c1c5f12a4facc6b53b58a54081a60a5b2b45dd4af6c184661adf86208d8394a",
+    "src/uu/mkdir/locales/en-US.ftl": "ea6829839959e14d291b29bd79f7fd11e7e185edb63983471cb5f295b9514aac",
+    "src/uu/seq/Cargo.toml": "63d2e6c12a1a17d51b107a36c08d02f643ac009f058c099050f866cf5ac90ff5",
+    "src/uu/seq/src/seq.rs": "477585477d8773f90053793708a29d7543ae7f43eb6613957b7ea8374b2cf9f6",
+    "src/uu/seq/locales/en-US.ftl": "870d0031fdf5d9f98d1ccf31ea7a796b657dad51ba8144b610b13274e2ca8c84",
+    "src/uu/tail/Cargo.toml": "0a9c672b3d0321ebbe61a50a276cec1564fbda374f0d1ed6fdc1b1beabfebf07",
+    "src/uu/tail/src/tail.rs": "1a647c19f55005e49a0fac0d0c4965c8face6465ad8dae7f4130bb88ecbe57fc",
+    "src/uu/tail/src/paths.rs": "f3acc8048330e72a36025e776619a72637944e3fb6116762e8abcea297672cb9",
+    "src/uu/tail/src/follow/mod.rs": "32631a66e855515a9657f5df8350103937bef6b0858e7fb8361bd3ac705a01d5",
+    "src/uu/tail/locales/en-US.ftl": "de81cc91be17e73adeb6915538ead3036592a6ea9c6546f0896a953fd09d8077",
+    "src/uu/head/Cargo.toml": "7f52a5eea760cfec5e57b74c1ffba411c6d30feab6272dc50992f6119e1fa629",
+    "src/uu/head/src/head.rs": "24de20344bf81bae108b7b6179005799ca6331c6ec2b13a3d72a327777275d49",
+    "src/uu/head/src/take.rs": "967494308928e72be8783645ccb3656e05369ca481f65eed615edf90e6598158",
+    "src/uu/head/locales/en-US.ftl": "b14e8433f07f2f7705c7b21fc38abe961ed22208ec3a8bf5d0d09408a279a640",
+    "src/uucore/Cargo.toml": "8bc0f57c0da66ea8b7c5ec880d38a7d090755b127a4845905497877602d18324"
+  },
+  "license": {
+    "spdx": "MIT",
+    "upstreamPath": "LICENSE",
+    "sha256": "29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c"
+  },
+  "localChanges": [
+    "uu_seq and uucore are unmodified upstream code.",
+    "Each local bin probes initial fd 0 and fd 1 state before opening any file, exports waffle_fd_is_dir via zero-right fd_fdstat_get, and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF and nonempty writes to a broken stdout pipe (EPIPE) exit silently with status 141 while zero-output calls and closed-stdin named-file calls succeed.",
+    "All five binaries link Waffle's shared wasi-libc command-cwd object (waffle-command-cwd.o) at final link with no per-program cwd startup hook.",
+    "Each guest embeds only its own English utility catalog and the two common uucore catalogs, bound to the sealed source receipt."
+  ],
+  "dependencyPatch": {
+    "path": "crates/utilities/patches/wasi-utilities.patch",
+    "sha256": "ea3d259e4be3323c87323639627e93d5b20567afa92a5e2013d3c93167aca052",
+    "preparation": "scripts/prepare-utilities-source.ts",
+    "generatedSource": ".sources/utilities",
+    "changes": [
+      "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories via zero-right fd_fdstat_get, report initial closed stdin as EBADF, and emit operand diagnostics immediately when observed so earlier errors survive a later broken stdout pipe.",
+      "mkdir: reject unsupported -m mode bits outside Waffle's 01777 directory mask with ENOTSUP before mutating the filesystem, apply explicit -m permissions on newly created leaf directories via Waffle runtime_fs.path_filestat_set_mode resolved through __wasilibc_find_relpath, and remove a newly created leaf if setting its mode fails so no bad 0700 directory remains.",
+      "tail: route /dev/stdin through tail_stdin on WASI, skip the Windows pre-open metadata check so /dev/null and /dev/fd/N open cleanly, reject directory descriptors through open_wasi_file via zero-right fd_fdstat_get, fall back to unbounded_tail when fd_filestat_get is unavailable on readable pipe descriptors, and report initial closed stdin as EBADF.",
+      "head: enable seekable-stdin continuation on WASI using ManuallyDrop<File> on fd 0 with initial closed-stdin reporting, skip seek restoration when FD_SEEK is unavailable (e.g. FD_READ|FD_TELL descriptors), fall back to non-seeking backward scans when metadata is unavailable, and fix backward negative-count scans to respect nonzero starting offsets."
+    ]
+  }
+}

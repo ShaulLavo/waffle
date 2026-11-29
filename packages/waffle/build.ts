@@ -11,6 +11,27 @@ function inside(root: string, path: string): boolean {
 
 type StringLiteral = { start: number; end: number; value: string };
 
+function decodeHexEscape(
+  source: string,
+  index: number,
+): { value: string; length: number } | undefined {
+  if (source[index] === "x") {
+    const hex = source.slice(index + 1, index + 3);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex)) return undefined;
+    return { value: String.fromCharCode(Number.parseInt(hex, 16)), length: 2 };
+  }
+  if (source[index] !== "u") return undefined;
+  const braced = source[index + 1] === "{";
+  const hex = braced
+    ? source.slice(index + 2, source.indexOf("}", index + 2))
+    : source.slice(index + 1, index + 5);
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined;
+  return {
+    value: String.fromCodePoint(Number.parseInt(hex, 16)),
+    length: braced ? hex.length + 2 : 4,
+  };
+}
+
 function decodeString(source: string, start: number, quote: string): StringLiteral {
   let value = "";
   for (let index = start + 1; index < source.length; index++) {
@@ -35,26 +56,9 @@ function decodeString(source: string, start: number, quote: string): StringLiter
       value += simple[escaped];
       continue;
     }
-    if (escaped === "x") {
-      const hex = source.slice(index + 1, index + 3);
-      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        value += String.fromCharCode(Number.parseInt(hex, 16));
-        index += 2;
-        continue;
-      }
-    }
-    if (escaped === "u") {
-      const hex =
-        source[index + 1] === "{"
-          ? source.slice(index + 2, source.indexOf("}", index + 2))
-          : source.slice(index + 1, index + 5);
-      if (/^[0-9a-fA-F]+$/.test(hex)) {
-        value += String.fromCodePoint(Number.parseInt(hex, 16));
-        index += source[index + 1] === "{" ? hex.length + 2 : 4;
-        continue;
-      }
-    }
-    value += escaped;
+    const hex = decodeHexEscape(source, index);
+    value += hex?.value ?? escaped;
+    index += hex?.length ?? 0;
   }
   throw new SyntaxError(`Unterminated string literal at ${start}`);
 }
@@ -91,7 +95,7 @@ function skipRegex(code: string, index: number): number {
       continue;
     }
     if (code[at] === "[") {
-      for (at++; at < code.length && code[at] !== "]"; at++) if (code[at] === "\\") at++;
+      for (at++; at < code.length && code[at] !== "]";) at += code[at] === "\\" ? 2 : 1;
       continue;
     }
     if (code[at] === "/") {
@@ -215,13 +219,11 @@ export function rewriteNodeImports(code: string, source: string, root: string): 
       canStartRegex = false;
       continue;
     }
-    if (character === "/" && canStartRegex && code[index + 1] !== "/" && code[index + 1] !== "*") {
-      const regexEnd = skipRegex(code, index);
-      if (regexEnd !== index) {
-        index = regexEnd;
-        canStartRegex = false;
-        continue;
-      }
+    const regexEnd = character === "/" && canStartRegex ? skipRegex(code, index) : index;
+    if (regexEnd !== index) {
+      index = regexEnd;
+      canStartRegex = false;
+      continue;
     }
     const token = identifier(code, index);
     if (token) {

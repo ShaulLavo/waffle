@@ -1,7 +1,7 @@
 import { sampledHostImportsGuest } from "./fixtures/memory-observation-guest.js";
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
-import { createWorkerMemorySampler } from "../browser/worker-memory.js";
+import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { isSharedArrayBuffer } from "../proc/intrinsics.js";
 
 function cell() {

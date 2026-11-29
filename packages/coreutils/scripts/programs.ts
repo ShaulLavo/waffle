@@ -12,6 +12,10 @@ export const checksumNames = [
 
 export type ChecksumName = (typeof checksumNames)[number];
 
+export const utilityNames = ["cat", "mkdir", "seq", "tail", "head"] as const;
+
+export type UtilityName = (typeof utilityNames)[number];
+
 export const coreutilsNames = [
   "env",
   "clear",
@@ -40,16 +44,14 @@ export const coreutilsNames = [
 const separatelyBuilt: readonly string[] = ["clear", "cut", "tr", "wc", "echo", "date"];
 
 export const coreutilsPackageNames = coreutilsNames.filter(
-  (name) => !separatelyBuilt.concat(checksumNames).includes(name),
+  (name) => !separatelyBuilt.concat(checksumNames, utilityNames).includes(name),
 );
-
-const cooperative = new Set(["cat", "mkdir", "seq", "tail"]);
 
 /** Programs that publish an optional function-name sidecar for trap diagnostics. */
 export const symbolPrograms: ReadonlySet<string> = new Set(["echo"]);
 
+const utilitySet: ReadonlySet<string> = new Set(utilityNames);
+
 export function verificationOptions(name: string) {
-  return cooperative.has(name)
-    ? { filesystemAdapter: "waffle_program_support::runtime::wasi" }
-    : {};
+  return utilitySet.has(name) ? { commandCwd: "shared" as const } : {};
 }

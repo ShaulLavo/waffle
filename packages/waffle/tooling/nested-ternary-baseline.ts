@@ -11,14 +11,6 @@ export type NestedTernaryBaseline = Readonly<Record<string, readonly string[]>>;
  * violation requires removing its fingerprint (and deleting the file from both this map and
  * .oxlintrc.json overrides once empty). */
 export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
-  "browser/worker.ts": [
-    "2ddaf5649a6e",
-    "68c8ffb41617",
-    "8da17f239a06",
-    "8f2a776531a7",
-    "bb4e546b2be2",
-    "d80eacf38902",
-  ],
   "core/wasi.ts": [
     "0fc75e5038fb",
     "70148179c619",
@@ -31,9 +23,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   ],
   "fs/backend.ts": ["580e1380ca39", "f8484dfcce6a"],
   "fs/client.ts": ["204e2ebe1a4e", "6772a8e8ec7d"],
-  "fs/directory-pages.ts": ["585589a65342", "ba61368c9638"],
-  "fs/identity-allocation.ts": ["abfaa776ef95"],
-  "fs/idle-owner.ts": ["d1b2f3fcb564"],
   "fs/indexeddb.ts": ["694e4b956a42", "f83036b0cea8"],
   "fs/memory.ts": ["5e4c7c9a9b55", "5e4c7c9a9b55"],
   "fs/multitab-backend.ts": ["67af7fcfcab8"],
@@ -54,17 +43,8 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "fs/request-memory.ts": ["0a46e82554ed", "95bc1a73995d", "ddd291211931"],
   "fs/service.ts": ["17c91650026e", "222cfff57a0d", "9cb6b5331596", "ab8c38e5a46f"],
   "fs/shared.ts": ["a66b222226d1", "b790ffaa3bce", "dc714ab37485", "df8b87ad6a34"],
-  "fs/watch-ring.ts": ["c5b2f07db3ee"],
-  "fs/watch-service.ts": ["220ec27a4d25", "377a8ff7b240"],
   "fs/workspace-archive.ts": ["0ef8f043eedf", "602f3178ed22", "ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
-  "proc/abi.ts": ["4da3eaf99b09", "a4c9670b0376", "a5ccaafe43f6"],
-  "proc/access.ts": ["3f2970128f2a", "541be76a1439", "750e7b1fb77c", "78116993f921"],
-  "proc/node-wasi.ts": ["161e459946b4", "5981356ef7d7", "e26cd0ee1a55"],
-  "proc/registry.ts": ["153fe84c3ab3", "1ef7e706acec", "a5a12cb1e348"],
-  "proc/supervisor.ts": ["cc3f679f36cc"],
-  "proc/worker-broker.ts": ["5973591e7274", "6546207ddc2e"],
-  "proc/worker-pipes.ts": ["c03353f225e3"],
   "tests/fixtures/nested-wasi.ts": ["1e34523230ea"],
   "tests/fixtures/shared-caller-exec.ts": ["0958835bb2fb", "d19b181b1ea8"],
   "tests/installer-symlinks-borrow.test.ts": ["624dd6e10e5f"],
@@ -76,11 +56,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "tests/process-root-navigation-diagnostic.ts": ["0b2546722d0b", "f047aaa5e516"],
   "tests/start-failure-quiet-browser.ts": ["51ecddc1cfb8", "987ac12548fd"],
   "tooling/private-authority.ts": ["5469d705e413"],
-  "tooling/vfs-benchmark.ts": ["fe7573432b07"],
-  "tooling/vfs-score-config.ts": ["879025b549a3"],
-  "tooling/vfs-score.ts": ["eb7f8c9f6567"],
-  "tooling/vfs-workloads.ts": ["7b8fd6cd1be5", "f6de0403e483"],
-  "tooling/workspace-safari-runner.ts": ["86f54e565e58", "fa21c0004ded"],
 };
 
 interface OxlintConfig {

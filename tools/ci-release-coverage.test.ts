@@ -100,9 +100,17 @@ test("program qualification fetches the full locked Cargo graph before offline n
   const fetchChecksums = script.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  const prepareUtilities = script.indexOf(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  const fetchUtilities = script.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
-  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchChecksums);
+  expect(prepareUtilities).toBeGreaterThan(fetchChecksums);
+  expect(fetchUtilities).toBeGreaterThan(prepareUtilities);
+  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchUtilities);
 });
 
 test("program qualification requires and uploads the named Wasm evidence", () => {
@@ -377,12 +385,15 @@ test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
     "packages/waffle-relay/scripts/prepare-relay-image.ts",
     "packages/waffle-relay/scripts/install-check.ts",
+    "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
   ]) {
     const source = readFileSync(join(root, path), "utf8");
     expect(source, path).toContain("releaseDownload");
-    expect(source, path).not.toMatch(/await fetch\(url|execFileSync\("curl"/);
+    expect(source, path).not.toMatch(
+      /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
+    );
   }
   const native = readFileSync(
     join(root, "packages/waffle-relay/scripts/prepare-native.ts"),

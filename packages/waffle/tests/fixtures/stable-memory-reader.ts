@@ -31,7 +31,7 @@ Object.defineProperty(
   countedGetter(lengthDescriptor, lengthCalls),
 );
 const { wasmMemoryByteLengthReader } = await import("../../proc/intrinsics/host.ts");
-const { createWorkerMemorySampler } = await import("../../browser/worker-memory.ts");
+const { createWorkerMemorySampler } = await import("../../browser/worker/memory.ts");
 const { memoryViews } = await import("../../core/memory-views.ts");
 
 function sharedMemory() {

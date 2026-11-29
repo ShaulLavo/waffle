@@ -1,13 +1,37 @@
 {
   "schemaVersion": 1,
   "upstream": {
-    "name": "jaq",
-    "version": "3.1.2",
-    "repository": "https://github.com/01mf02/jaq",
-    "revision": "f7fea9219d8d5364c91c6a0278765eaa0e6fa95e",
-    "archive": "https://codeload.github.com/01mf02/jaq/tar.gz/f7fea9219d8d5364c91c6a0278765eaa0e6fa95e",
-    "archiveSha256": "ba670544901c6f9d2faeb03cbdf78e3ef84dac27fe42675cc5ccf81f8cbbea06",
-    "license": "MIT"
+    "name": "jq",
+    "version": "1.8.2",
+    "repository": "https://github.com/jqlang/jq",
+    "tag": "jq-1.8.2",
+    "revision": "34f7186b86743a083a589741b6cea95293524108",
+    "archive": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz",
+    "archiveSha256": "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af",
+    "license": "MIT AND ICU AND BSD-3-Clause AND BSD-2-Clause",
+    "licensePath": "COPYING",
+    "licenseSha256": "ad2b4a266b2268939c1446979759706077421cf906a203aa188c6f396e8cfd74",
+    "bundled": {
+      "oniguruma": {
+        "name": "oniguruma",
+        "version": "6.9.10",
+        "license": "BSD-2-Clause",
+        "licensePath": "vendor/oniguruma/COPYING",
+        "licenseSha256": "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f",
+        "sourceNotices": [
+          {
+            "sourcePath": "vendor/oniguruma/src/unicode_property_data.c",
+            "fileName": "oniguruma-unicode-property.txt",
+            "sha256": "6c529f553385725e9c55739648d6b876169bf2b304d58ce0abe415ca986e9491"
+          },
+          {
+            "sourcePath": "vendor/oniguruma/src/unicode_fold_data.c",
+            "fileName": "oniguruma-unicode-fold.txt",
+            "sha256": "d5a48911038d2fd7c86ace27566373edbc2f0ecff77eadb878b1269f9b12f244"
+          }
+        ]
+      }
+    }
   },
-  "localAdaptation": "Original Waffle build, packaging, and verification recipes. patches/jaq-wasi.patch makes rustyline and the interactive repl native-only; the WASI evaluator and noninteractive CLI remain upstream. mimalloc is disabled for portability."
+  "localAdaptation": "Original Waffle build, packaging, notices, and verification recipes with zero C source patches. Compiles upstream jq 1.8.2 and bundled Oniguruma 6.9.10 for wasm32-wasip1 against Waffle's shared patched wasi-libc sysroot and waffle-command-cwd.o with --disable-docs, -D_WASI_EMULATED_SIGNAL, -lwasi-emulated-signal, a 1 MiB C stack, a 256 MiB memory cap, deterministic sanitized src/config_opts.inc, and all seven MAX_*_DEPTH macros set to 512."
 }
