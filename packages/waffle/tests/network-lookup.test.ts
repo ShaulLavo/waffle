@@ -45,7 +45,7 @@ test("exported runtime lookup follows virtual policy before any helper or listen
     spyOn(Bun, "spawnSync").mockImplementation(noIO),
   ];
   try {
-    expect(Object.keys(network)).toEqual(["createHelper", "lookup"]);
+    expect(network.getListenerSnapshot()).toEqual([]);
     const localhost: RuntimeNetworkLookupResult[] = [{ address: "127.0.0.1", family: 4 }];
     expect(network.lookup("localhost", { family: 0, hints: 0 })).toEqual(localhost);
     expect(network.lookup("localhost")).toEqual(localhost);
