@@ -633,8 +633,8 @@ embeds only its own English catalog and the two common `uucore` catalogs through
 `LICENSE` SHA-256 `29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c`).
 `packages/coreutils/vendor/uutils-env/provenance.json` pins every upstream source digest
 (`upstreamManifestSha256` `02d68cd6c9ea4380294e61fa7c67a5fbfb4ee45853eed63a65497db988099b46`) and
-local file digest, and `packages/coreutils/scripts/notices.ts` verifies those digests before
-emitting `dist/THIRD_PARTY_NOTICES.txt`. `src/diagnostics.rs`, `src/native_int_str.rs`,
+local file digest. `packages/coreutils/scripts/notices.ts` verifies the vendored file and license
+digests before emitting `dist/THIRD_PARTY_NOTICES.txt`. `src/diagnostics.rs`, `src/native_int_str.rs`,
 `src/split_iterator.rs`, `src/string_expander.rs`, `src/string_parser.rs`,
 `src/variable_parser.rs`, and `locales/{en-US,fr-FR}.ftl` remain unmodified upstream files.
 

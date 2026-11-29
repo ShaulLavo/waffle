@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,6 +13,7 @@ import {
   type ProgramBuildOptions,
 } from "./build-family.ts";
 import { buildWc } from "./build-wc.ts";
+import { readStrippedChecksumProgram } from "./checksum-artifact.ts";
 import { checksumNames, coreutilsNames, coreutilsPackageNames } from "./programs.ts";
 
 /** Coreutils commands not built by echo, utilities, clear, or checksums leaf routes. */
@@ -27,14 +28,22 @@ export function isProgramPrepared(
   root = packageRoot,
   release = releaseDirectory,
 ): boolean {
-  const required = [
-    resolve(release, `${name}.wasm`),
-    resolve(root, "dist", `${name}.wasm`),
-    resolve(root, "dist", `${name}.wasm.gz`),
-    resolve(root, "dist", `${name}.wasm.br`),
-    resolve(root, "dist", `${name}-program.json`),
-  ];
-  return required.every((path) => existsSync(path));
+  const rawPath = resolve(release, `${name}.wasm`);
+  const stagedPath = resolve(root, "dist", `${name}.wasm`);
+  const derivationPath = resolve(root, "dist", `${name}-program.json`);
+  const required = [rawPath, stagedPath, `${stagedPath}.gz`, `${stagedPath}.br`, derivationPath];
+  if (!required.every((path) => existsSync(path))) return false;
+  if (!checksumNames.some((checksum) => checksum === name)) return true;
+  try {
+    readStrippedChecksumProgram({
+      raw: readFileSync(rawPath),
+      stagedPath,
+      derivationBytes: readFileSync(derivationPath),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function signalChildGroup(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
