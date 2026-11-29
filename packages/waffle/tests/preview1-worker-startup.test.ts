@@ -54,8 +54,7 @@ async function observeFailure(stage: Stage): Promise<unknown> {
 }
 
 async function writeBootstrap(directory: string, stage: Exclude<Stage, "missing">) {
-  const bootstrap = `export async function bootstrap() { throw new Error(${JSON.stringify(marker)}); }
-    export const preview1Executor = {};`;
+  const bootstrap = `export async function bootstrapPreview1() { throw new Error(${JSON.stringify(marker)}); }`;
   const source = stage === "evaluation" ? `throw new Error(${JSON.stringify(marker)});` : bootstrap;
   await writeFile(join(directory, "worker.js"), source);
 }

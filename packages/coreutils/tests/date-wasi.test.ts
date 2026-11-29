@@ -125,9 +125,9 @@ test("the real date guest is selected lazily, shares aliases, and uses actual ti
     },
   });
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [selection] },
   });

@@ -7,7 +7,8 @@ Reflect.set(
   "pythonPackageResult",
   (async () => {
     const runtime = createRuntime({
-      filesystem: { mode: "memory", workerURL: "/waffle-dist/browser/fs-worker.js" },
+      workers: { fs: "/waffle-dist/browser/fs-worker.js" },
+      filesystem: { mode: "memory" },
     });
     try {
       return await qualifyPython(runtime, {

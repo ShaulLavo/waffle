@@ -287,7 +287,8 @@ export function idleWorkspaceCases(
   if (workerURL !== undefined)
     test("runtime ownership is busy and reads match", async (name) => {
       const runtime = createRuntime({
-        filesystem: { mode: "fast", name, workerURL: new URL(workerURL, location.href) },
+        workers: { fs: new URL(workerURL, location.href) },
+        filesystem: { mode: "fast", name },
       });
       let expected: string[] = [];
       let expectedBytes: Uint8Array | undefined;
@@ -327,7 +328,8 @@ export function idleWorkspaceCases(
     test("works beside the page runtime", async (name) => {
       await seed(name);
       const runtime = createRuntime({
-        filesystem: { mode: "memory", workerURL: new URL(workerURL, location.href) },
+        workers: { fs: new URL(workerURL, location.href) },
+        filesystem: { mode: "memory" },
       });
       let owner: IdleWorkspace | undefined;
       try {

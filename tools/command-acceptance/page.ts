@@ -12,7 +12,7 @@ import { coreutils } from "@waffle-os/coreutils";
 
 const launcher: GuestLauncher = (context, service) =>
   service.launchWorker(context, {
-    workerUrl: "/preview1-worker.js",
+    worker: "/preview1-worker.js",
     request: {
       module: context.module,
       args: context.request.argv,
@@ -25,7 +25,8 @@ const runtime = createRuntime({
   onProcessAdmission: (event) => {
     admission.push(event);
   },
-  filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
+  workers: { fs: "/fs-worker.js" },
+  filesystem: { mode: "memory" },
   programs: { launcher },
   sharedMemory: declareSharedMemoryPlatform({
     kind: "bounded",

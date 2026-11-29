@@ -122,7 +122,7 @@ async function memoryFixture(overrides: Partial<PublicationLimits> = {}) {
   const config = { ...limits, ...overrides };
   const fs = new SharedFilesystem({
     mode: "memory",
-    workerURL: "/fs-worker.js",
+    worker: "/fs-worker.js",
     [localPublication]: { limits: config, observe: true },
   });
   const owners: WorkerOwner[] = [];
@@ -852,7 +852,7 @@ async function sensitivity(): Promise<void> {
   }
 }
 async function uninstrumented(): Promise<void> {
-  const fs = new SharedFilesystem({ mode: "memory", workerURL: "/fs-worker.js" });
+  const fs = new SharedFilesystem({ mode: "memory", worker: "/fs-worker.js" });
   try {
     await fs.writeFile("/ordinary", "plain");
     equal(fs.client.connection.publication, undefined);

@@ -19,7 +19,8 @@ let tables: DescriptorTable[];
 beforeEach(() => {
   tables = [];
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
 });
 afterEach(async () => {

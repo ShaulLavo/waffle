@@ -58,6 +58,10 @@ export type {
   ProcessAdmissionObserver,
   RuntimeStartupStage,
   RuntimeStartupObserver,
+  WorkerSource,
+  SpawnCommandOptions,
+  RunningCommand,
+  CommandResult,
 } from "./runtime.js";
 export type {
   SharedFilesystemOptions,

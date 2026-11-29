@@ -4,12 +4,10 @@ import {
   ProgramConflictError,
   type PackageProgram,
   type ProgramInstallation,
+  type InstallProgramsOptions,
   type ProgramPackage,
 } from "./index.js";
 import { matchesProgram, packageIdentity, defineProgramPackage } from "./catalog.js";
-
-/** Internal marker shared only with the broker and its built-in Preview 1 entry. */
-export const preview1Launch = Symbol("Preview 1 package launch");
 
 export type ProgramMode = "onDemand" | "preload";
 export type ProgramState = ProgramLoadState | { readonly kind: "removed" };
@@ -29,6 +27,7 @@ export interface ProgramsOptions {
 }
 export interface RuntimePrograms extends Iterable<ProgramHandle> {
   readonly ready: Promise<void>;
+  readonly path: readonly string[];
   onDemand(...packages: ProgramPackage[]): Promise<void>;
   preload(...targets: (ProgramPackage | string)[]): Promise<void>;
   get(name: string): ProgramHandle | undefined;
@@ -54,7 +53,8 @@ interface PackageOwner {
 }
 interface ProgramHost {
   load(path: string): Promise<unknown>;
-  launchInterpreter: NonNullable<Parameters<typeof installPrograms>[2]["launchInterpreter"]>;
+  path(): readonly string[];
+  launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>;
 }
 
 /** Page-owned metadata and installation lifetimes. Module promises remain in the registry. */
@@ -90,6 +90,9 @@ export class ProgramCollection implements RuntimePrograms {
 
   startup(): Promise<void> {
     return this.startupRegistration;
+  }
+  get path(): readonly string[] {
+    return this.host.path();
   }
 
   onDemand(...packages: ProgramPackage[]): Promise<void> {
@@ -275,7 +278,7 @@ export class ProgramCollection implements RuntimePrograms {
       [{ ...defineProgramPackage(member.package).pick(member.program.path), dispose: undefined }],
       {
         signal: member.admission.signal,
-        launcher: this.options.launcher ?? preview1Launcher,
+        launcher: this.options.launcher,
         launchInterpreter: this.host.launchInterpreter,
         onLoad: (_program, state) => {
           if (!member.removal) member.state = Object.freeze(state);
@@ -326,22 +329,13 @@ export class ProgramCollection implements RuntimePrograms {
   }
 }
 
-const preview1Launcher: GuestLauncher = (context, service) =>
-  service.launchWorker(context, {
-    [preview1Launch]: true,
-    workerUrl: new URL("../browser/preview1-worker.ts", import.meta.url).href,
-    request: {
-      module: context.module,
-      args: context.request.argv,
-      env: context.request.env,
-      interruptible: context.interruptible,
-    },
-  });
-
 function programView(owner: ProgramCollection): RuntimePrograms {
   return Object.freeze({
     get ready() {
       return owner.ready;
+    },
+    get path() {
+      return owner.path;
     },
     onDemand: (...packages: ProgramPackage[]) => owner.onDemand(...packages),
     preload: (...targets: (ProgramPackage | string)[]) => owner.preload(...targets),

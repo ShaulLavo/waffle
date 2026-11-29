@@ -31,7 +31,7 @@ function filesystem() {
   return new SharedFilesystem({
     mode: "memory",
     workspace: true,
-    workerURL: new URL("/fs-worker.js", location.href),
+    worker: new URL("/fs-worker.js", location.href),
   });
 }
 async function plainAttachment(): Promise<void> {
@@ -92,10 +92,10 @@ function runtimeFilesystemOwner(): {
     return original.call(this, path);
   };
   const runtime = createRuntime({
+    workers: { fs: new URL("/fs-worker.js", location.href) },
     filesystem: {
       mode: "memory",
       workspace: true,
-      workerURL: new URL("/fs-worker.js", location.href),
     },
   });
   return {
@@ -151,10 +151,10 @@ async function delayedAttachment(forwardLate: boolean): Promise<void> {
     );
     if (forwardLate) relay.forward();
     successor = createRuntime({
+      workers: { fs: new URL("/fs-worker.js", location.href) },
       filesystem: {
         mode: "memory",
         workspace: true,
-        workerURL: new URL("/fs-worker.js", location.href),
       },
     });
     await successor.filesystem.listFiles("/");

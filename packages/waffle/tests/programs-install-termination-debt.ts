@@ -19,9 +19,9 @@ let disposals = 0;
 let drains = 0;
 
 const runtime = createRuntime({
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
   },
   processHost: (options) => new BrowserProcessBroker({ ...options, onError: stopReported.resolve }),
 });

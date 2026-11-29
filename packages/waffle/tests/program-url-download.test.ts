@@ -40,7 +40,8 @@ async function create(
     ],
   });
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
     programs: { onDemand: [pkg] },
   });
   await runtime.programs.ready;

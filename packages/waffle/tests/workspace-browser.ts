@@ -265,7 +265,10 @@ function directWrites(
 async function run(mode: "memory" | "fast"): Promise<void> {
   const name = `workspace-public-${crypto.randomUUID()}`;
   const workerURL = `/fs-worker.js?owner=${name}`;
-  const runtime = createRuntime({ filesystem: { mode, workspace: true, name, workerURL } });
+  const runtime = createRuntime({
+    filesystem: { mode, workspace: true, name },
+    workers: { fs: workerURL },
+  });
   let peer: FilesystemClient | undefined;
   let guest: Worker | undefined;
   const guestURL = `/guest.js?owner=${name}`;
@@ -384,7 +387,8 @@ async function run(mode: "memory" | "fast"): Promise<void> {
 async function reopen(name: string, saved: Awaited<ReturnType<typeof complete>>): Promise<void> {
   const url = `/fs-worker.js?reopen=${name}`;
   const runtime: Runtime = createRuntime({
-    filesystem: { mode: "fast", name, workspace: true, workerURL: url },
+    workers: { fs: url },
+    filesystem: { mode: "fast", name, workspace: true },
   });
   try {
     const bytes = await runtime.filesystem.readFile("/file");

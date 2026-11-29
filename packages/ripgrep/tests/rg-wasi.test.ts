@@ -96,9 +96,9 @@ test("packed ripgrep performs relative worker searches with absent and forged PW
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-rg-packed-cwd-"));
   try {
     const runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
     });
     try {

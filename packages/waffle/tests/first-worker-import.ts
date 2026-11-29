@@ -35,6 +35,7 @@ const source = new Bun.Transpiler({ loader: "ts" })
   .transformSync(
     readFileSync(workerSource, "utf8")
       .replace(/^import\s+[\s\S]*?;\r?\n/gm, "")
+      .replace(/^export \{[^\n]+\} from [^\n]+;\r?\n/gm, "")
       .replace(/^export /gm, ""),
   )
   .replace(/import\("(\.\.?\/[^"]+)"\)/g, (_, specifier: string) =>

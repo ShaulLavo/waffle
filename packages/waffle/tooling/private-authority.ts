@@ -53,6 +53,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/command-owner.ts":
     "Page-only mapping from borrowed process service to its command owner.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
+  "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
   "browser/command-input.ts": "Page-only stream and stdin relay consumer.",
   "proc/command.ts": "Trusted page-command data contract, not imported by the guest bootstrap.",
@@ -161,6 +162,8 @@ export const enforcedModules = [
   "thread/protocol.ts",
   "browser/worker.ts",
   "browser/worker/process-bindings.ts",
+  "browser/worker/preview1.ts",
+  "browser/worker/preview1-terminal.ts",
   "browser/worker/memory.ts",
   "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",

@@ -23,8 +23,8 @@ const api = {
         whenBusy: workspace ? "wait" : "attach",
         workspace,
         name,
-        workerURL: key === undefined ? "/fs-worker.js" : `/durable-write-worker.js?key=${key}`,
       },
+      workers: { fs: key === undefined ? "/fs-worker.js" : `/durable-write-worker.js?key=${key}` },
     });
     await runtime.filesystem.stat("/");
   },

@@ -48,7 +48,8 @@ async function entries(runtime: Runtime, path: string) {
 
 Reflect.set(globalThis, "gitDispose", async () => {
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("./fs-worker.js", location.href) },
+    workers: { fs: new URL("./fs-worker.js", location.href) },
+    filesystem: { mode: "memory" },
   });
   const results: Record<string, unknown> = {};
   try {

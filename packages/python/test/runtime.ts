@@ -9,7 +9,8 @@ const nodeRoot = new URL(".", import.meta.resolve("@waffle-os/runtime"));
 const server = await serveTestFiles(new URL("..", import.meta.url).pathname);
 installNodeWorkers();
 const runtime = createRuntime({
-  filesystem: { mode: "memory", workerURL: new URL("browser/fs-worker.js", nodeRoot) },
+  workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
+  filesystem: { mode: "memory" },
 });
 try {
   const result = await qualifyPython(runtime, {

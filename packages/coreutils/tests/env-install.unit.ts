@@ -27,8 +27,8 @@ test("env alias admission uses the caller's real Waffle filesystem and registry"
   workers.installNodeWorkers();
   let registry: ExecutableRegistry | undefined;
   runtime = createRuntime({
+    workers: { fs: new URL("../dist/fs-worker.js", import.meta.url) },
     filesystem: {
-      workerURL: new URL("../dist/fs-worker.js", import.meta.url),
       mode: "memory",
     },
     processHost(options) {

@@ -92,7 +92,8 @@ async function harness() {
     }
   };
   const runtime = createRuntime({
-    filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory" },
     memoryGroups: { members: 4, budgetBytes: 256 * 1024 * 1024, stackBytes: 64 * 1024 },
   });
   const ready = new Map<number, number>();
@@ -115,7 +116,7 @@ async function harness() {
   runtime.registerAdapter("group", (context, service) => {
     workerFields.set(context.pid, context.request.worker);
     return service.launchWorker<LinkedWorkerRequest>(context, {
-      workerUrl: "/memory-group-worker.js",
+      worker: "/memory-group-worker.js",
       request: {
         module: context.module,
         args: context.request.argv,

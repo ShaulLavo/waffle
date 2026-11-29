@@ -280,9 +280,9 @@ test("optional jq catalog loads lazily and runs through the prepared runtime", a
   );
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch);
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [jq.pick("jq")] },
   });
@@ -398,10 +398,6 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
       "const encoder = new TextEncoder();",
       "const decoder = new TextDecoder();",
       "const runtime = createRuntime({",
-      "  filesystem: {",
-      '    mode: "memory",',
-      '    workerURL: new URL(import.meta.resolve("@waffle-os/runtime/browser/fs-worker")),',
-      "  },",
       '  programs: { onDemand: [jq.pick("jq")] },',
       "});",
       "try {",

@@ -83,7 +83,7 @@ async function stopOrdinaryOwner(owner: SharedFilesystem, url: string): Promise<
 }
 async function ordinaryPersistentWorkspace(name: string, seed: boolean): Promise<unknown> {
   const url = new URL(`/fs-worker.js?attempt=${crypto.randomUUID()}`, location.href).href;
-  const owner = new SharedFilesystem({ name, mode: "fast", whenBusy: "wait", workerURL: url });
+  const owner = new SharedFilesystem({ name, mode: "fast", whenBusy: "wait", worker: url });
   try {
     if (seed) {
       await owner.mkdirp("/nested/deeper");
@@ -740,7 +740,7 @@ let nativeBlocker: { database: IDBDatabase; deletion: Promise<void> } | undefine
 async function holdOrdinaryWorkspace(name: string): Promise<unknown> {
   if (ordinaryHolder) throw new Error("ordinary holder still retained");
   const url = new URL(`/fs-worker.js?attempt=${crypto.randomUUID()}`, location.href).href;
-  const owner = new SharedFilesystem({ name, mode: "fast", whenBusy: "wait", workerURL: url });
+  const owner = new SharedFilesystem({ name, mode: "fast", whenBusy: "wait", worker: url });
   ordinaryHolder = { owner, url };
   return Array.from((await owner.readFile("/nested/deeper/a"))!);
 }

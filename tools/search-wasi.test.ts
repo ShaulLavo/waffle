@@ -6,9 +6,9 @@ import { checkSearchStreams, withProgramAcceptance } from "./family-acceptance.t
 
 test("grep and ripgrep WASI stream large inputs and outputs", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url),
     },
   });
   try {

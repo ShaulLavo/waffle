@@ -53,9 +53,9 @@ const sharedMemory =
     : undefined;
 const runtime = createRuntime({
   sharedMemory,
+  workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../../../browser/fs-worker.ts", import.meta.url),
   },
   processHost(options) {
     broker = new BrowserProcessBroker(options);
@@ -69,9 +69,9 @@ if (mode === "pending") {
   await disposal;
   assert.equal(gate, undefined);
   const successor = createRuntime({
+    workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../../browser/fs-worker.ts", import.meta.url),
     },
   });
   await successor.dispose();
@@ -168,9 +168,9 @@ if (mode.startsWith("late-")) {
   assert.equal(retired, true);
   const successor = createRuntime({
     sharedMemory,
+    workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../../browser/fs-worker.ts", import.meta.url),
     },
   });
   for (const buffer of allocations)
