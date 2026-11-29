@@ -11,16 +11,6 @@ export type NestedTernaryBaseline = Readonly<Record<string, readonly string[]>>;
  * violation requires removing its fingerprint (and deleting the file from both this map and
  * .oxlintrc.json overrides once empty). */
 export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
-  "browser/process-broker.ts": [
-    "0022dee2bc77",
-    "451f0530bc08",
-    "55625b20b7c6",
-    "7498a99ecb10",
-    "d4437c5244b7",
-    "daa798f35230",
-    "e35f9267ee19",
-    "f41c59f60a44",
-  ],
   "core/wasi.ts": [
     "0fc75e5038fb",
     "70148179c619",
@@ -31,14 +21,11 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
     "f51bac71589e",
     "fe7462a9611a",
   ],
-  "fs/client.ts": ["204e2ebe1a4e", "6772a8e8ec7d"],
   "fs/memory.ts": ["5e4c7c9a9b55", "5e4c7c9a9b55"],
   "fs/multitab-backend.ts": ["67af7fcfcab8"],
   "fs/namespace-projection-table.ts": ["9e3235b1d500"],
   "fs/opfs.ts": ["82c418c62a43", "abca47650a67"],
   "fs/persistent.ts": ["77ec706c11e6", "91bcf83513b7", "b05d577cdbd5", "fb72c29ebddc"],
-  "fs/publication-attachment.ts": ["af44948c07a6"],
-  "fs/service.ts": ["17c91650026e", "222cfff57a0d", "9cb6b5331596", "ab8c38e5a46f"],
   "fs/workspace-archive.ts": ["ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
   "tests/fixtures/nested-wasi.ts": ["1e34523230ea"],

@@ -58,18 +58,6 @@
       }
     },
     {
-      "files": ["fs/service.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 41,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["fs/indexeddb.ts"],
       "rules": {
         "complexity": [
@@ -82,7 +70,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "fs/opfs.ts"],
+      "files": ["fs/opfs.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -94,11 +82,7 @@
       }
     },
     {
-      "files": [
-        "browser/process-broker.ts",
-        "fs/client.ts",
-        "tests/process-recycling-browser-runner.ts"
-      ],
+      "files": ["tests/process-recycling-browser-runner.ts"],
       "rules": {
         "max-depth": ["error", 5]
       }
@@ -110,7 +94,6 @@
         "fs/memory.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/service.ts",
         "proc/worker-client.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/wasm-start-section.ts",
@@ -132,16 +115,12 @@
     },
     {
       "files": [
-        "browser/process-broker.ts",
         "core/wasi.ts",
-        "fs/client.ts",
         "fs/memory.ts",
         "fs/multitab-backend.ts",
         "fs/namespace-projection-table.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/publication-attachment.ts",
-        "fs/service.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
         "tests/fixtures/nested-wasi.ts",

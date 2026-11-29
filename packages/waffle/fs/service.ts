@@ -354,49 +354,11 @@ export class FilesystemService {
       if (pendingSuccessors.size === 0) this.pendingPosixSuccessors.delete(posixOwner);
     }
     this.clearMismatchedPosixSuccessor(connection.owner, posixOwner);
-    for (const reservation of connection.reservations) {
-      const state = new Int32Array(reservation.state);
-      if (Atomics.compareExchange(state, 1, 0, 1) !== 0) continue;
-      let releaseOfdTransfer = reservation.ofd;
-      try {
-        if (!isRevoked(connection) && !session.handles.has(reservation.handle)) {
-          this.backend.retain(reservation.handle);
-          if (isRevoked(connection) || !this.sessions.has(session)) {
-            this.backend.release(reservation.handle);
-            Atomics.store(session.capabilities, reservation.targetKey + 1, -1);
-            continue;
-          }
-          session.handles.set(reservation.handle, reservation.targetKey);
-          session.transient.set(reservation.handle, true);
-          const index = session.freeEntries.indexOf(reservation.targetKey);
-          if (index >= 0) session.freeEntries.splice(index, 1);
-        } else if (isRevoked(connection)) {
-          Atomics.store(session.capabilities, reservation.targetKey + 1, -1);
-          continue;
-        }
-        if (releaseOfdTransfer) {
-          this.adoptReservationOfd(
-            session,
-            reservation.handle,
-            releaseOfdTransfer,
-            reservation.state,
-          );
-          releaseOfdTransfer = undefined;
-        }
-      } finally {
-        if (releaseOfdTransfer && releaseOfdTransfer.byteLength >= 32)
-          Atomics.sub(new Int32Array(releaseOfdTransfer), 6, 1);
-        Atomics.sub(
-          new Int32Array(reservation.source, 0, CAPABILITY_LENGTH),
-          reservation.sourceKey + 2,
-          1,
-        );
-      }
-    }
+    for (const reservation of connection.reservations) this.adoptReservation(session, reservation);
     Atomics.store(session.capabilities, 0, session.transient.size);
     this.sweep();
     // Adopting a child pin can make the live parent's final detached pin collectible.
-    for (const peer of this.sessions) if (!isRevoked(peer.connection)) this.trim(peer);
+    this.trimLiveSessions();
     // The launch snapshot can be older than the tree. Every segment that exists now is offered
     // again, so an agent that reaches its event loop attaches what its snapshot lacked.
     this.announceSegments(this.backend.sharedSegments?.() ?? [], [session]);
@@ -416,6 +378,50 @@ export class FilesystemService {
     connection.port.onmessageerror = () => this.signalTransportFailure(session);
     connection.port.start();
     if (!session.closed) this.trackWork(session, this.watchTransport(session));
+  }
+  private adoptReservation(
+    session: Session,
+    reservation: FilesystemIdentity["reservations"][number],
+  ): void {
+    const state = new Int32Array(reservation.state);
+    if (Atomics.compareExchange(state, 1, 0, 1) !== 0) return;
+    let releaseOfdTransfer = reservation.ofd;
+    try {
+      if (!this.adoptReservationHandle(session, reservation)) return;
+      if (!releaseOfdTransfer) return;
+      this.adoptReservationOfd(session, reservation.handle, releaseOfdTransfer, reservation.state);
+      releaseOfdTransfer = undefined;
+    } finally {
+      if (releaseOfdTransfer && releaseOfdTransfer.byteLength >= 32)
+        Atomics.sub(new Int32Array(releaseOfdTransfer), 6, 1);
+      Atomics.sub(
+        new Int32Array(reservation.source, 0, CAPABILITY_LENGTH),
+        reservation.sourceKey + 2,
+        1,
+      );
+    }
+  }
+  private adoptReservationHandle(
+    session: Session,
+    reservation: FilesystemIdentity["reservations"][number],
+  ): boolean {
+    const { connection } = session;
+    if (!isRevoked(connection) && !session.handles.has(reservation.handle)) {
+      this.backend.retain(reservation.handle);
+      if (isRevoked(connection) || !this.sessions.has(session)) {
+        this.backend.release(reservation.handle);
+        Atomics.store(session.capabilities, reservation.targetKey + 1, -1);
+        return false;
+      }
+      session.handles.set(reservation.handle, reservation.targetKey);
+      session.transient.set(reservation.handle, true);
+      const index = session.freeEntries.indexOf(reservation.targetKey);
+      if (index >= 0) session.freeEntries.splice(index, 1);
+      return true;
+    }
+    if (!isRevoked(connection)) return true;
+    Atomics.store(session.capabilities, reservation.targetKey + 1, -1);
+    return false;
   }
   private observeAcceptedResolve(
     session: Session,
@@ -951,7 +957,12 @@ export class FilesystemService {
       session.preparingHandles.set(handle, (session.preparingHandles.get(handle) ?? 0) + 1);
     }
   }
-  private checkRequest(session: Session, operation: string, args: any[], held?: number[]): void {
+  private checkSocketRequest(
+    session: Session,
+    operation: string,
+    args: any[],
+    held?: number[],
+  ): void {
     const [a, b] = args;
     const scope = session.socketScope;
     if (
@@ -1001,6 +1012,10 @@ export class FilesystemService {
         throw new FilesystemError(76);
     }
     if (operation === "connectSocket") this.check(session, a, held);
+  }
+  private checkRequest(session: Session, operation: string, args: any[], held?: number[]): void {
+    const [a, b] = args;
+    this.checkSocketRequest(session, operation, args, held);
     if (operation === "watchOpen") {
       if (typeof a !== "number" || !Number.isSafeInteger(a) || typeof b !== "boolean")
         throw new FilesystemError(28);
@@ -1204,15 +1219,7 @@ export class FilesystemService {
       const pending = session.pending.get(id);
       if (!pending) throw new FilesystemError(11);
       const capacity = requestBytes(pending).length;
-      const directory = args[0];
-      if (operation === "walkOpen" && typeof directory !== "number") throw new FilesystemError(28);
-      const transaction =
-        operation === "walkOpen" && typeof directory === "number"
-          ? table.open(directory, args[1])
-          : operation === "walkPage"
-            ? table.page(args[0], args[1], capacity)
-            : undefined;
-      if (!transaction) throw new FilesystemError(52);
+      const transaction = this.beginWalkTransaction(table, operation, args, capacity);
       session.walkTransactions.set(id, transaction);
       if (pack(transaction.value).length > capacity) throw new FilesystemError(28);
       return transaction.value;
@@ -1220,6 +1227,20 @@ export class FilesystemService {
     return backend.shared.ownsServiceMutation
       ? execute()
       : backend.shared.mutate(undefined, () => sessionRevoked(session), execute);
+  }
+  private beginWalkTransaction(
+    table: WalkTable,
+    operation: string,
+    args: unknown[],
+    capacity: number,
+  ): WalkTransaction {
+    if (operation === "walkOpen") {
+      const directory = args[0];
+      if (typeof directory !== "number") throw new FilesystemError(28);
+      return table.open(directory, args[1]);
+    }
+    if (operation === "walkPage") return table.page(args[0], args[1], capacity);
+    throw new FilesystemError(52);
   }
   private cancelLockWaiter(session: Session, id: number): void {
     const cancel = session.lockWaiters.get(id);
@@ -1509,19 +1530,33 @@ export class FilesystemService {
     this.checkRequest(session, input.operation, input.args, next.handles);
     return next;
   }
-  private tryHoldRetryHandles(
+  private prepareRequestRetry(
     session: Session,
     bytes: Uint8Array,
-    inputLength: number,
+    cells: Int32Array,
     prepared: PreparedRequest | undefined,
-    retryError: LockContentionError | undefined,
+    failure: unknown,
   ):
-    | { readonly ok: true; readonly prepared: PreparedRequest }
+    | {
+        readonly ok: true;
+        readonly prepared: PreparedRequest;
+        readonly lockRetry: LockContentionError | undefined;
+        readonly dirtyRetry: number | undefined;
+      }
     | { readonly ok: false; readonly error: unknown } {
+    const dirtyRetry = this.dirtyRetryChange(failure);
+    const lockRetry = failure instanceof LockContentionError ? failure : undefined;
+    if (!lockRetry && dirtyRetry === undefined) return { ok: false, error: failure };
+    const inputLength = cells[1]!;
     try {
-      return { ok: true, prepared: this.holdRetryHandles(session, bytes, inputLength, prepared) };
+      return {
+        ok: true,
+        prepared: this.holdRetryHandles(session, bytes, inputLength, prepared),
+        lockRetry,
+        dirtyRetry,
+      };
     } catch (error) {
-      retryError?.cancel();
+      lockRetry?.cancel();
       return { ok: false, error };
     }
   }
@@ -1569,22 +1604,59 @@ export class FilesystemService {
       session.walkResponses.set(id, transaction.cancel);
     } else transaction.rollback();
   }
+  private settleRequestTransactions(session: Session, id: number, state: State): void {
+    const complete = state === State.Complete;
+    this.settleWalk(session, id, complete);
+    this.settleWatch(session, id, complete || state === State.Overflow);
+    this.settleLock(session, id, complete);
+  }
   private takeResponseChunk(session: Session, a: number, b: number, c: number): Uint8Array {
     const response = session.responses.get(a);
-    const bytes =
-      response?.kind === "bytes"
-        ? response.bytes
-        : response?.payload.kind === "overflow"
-          ? response.payload.bytes
-          : undefined;
-    if (!bytes) throw new FilesystemError(11);
+    if (!response) throw new FilesystemError(11);
+    const payload = response.kind === "resolve" ? response.payload : response;
+    if (payload.kind !== "bytes" && payload.kind !== "overflow") throw new FilesystemError(11);
+    const bytes = payload.bytes;
     const part = bytes.slice(b, b + c);
     if (b + c < bytes.length) return part;
     this.releaseResponseMemory(session, a);
-    if (response?.kind === "resolve") response.payload = { kind: "inline" };
+    if (response.kind === "resolve") response.payload = { kind: "inline" };
     else if (session.watchResponses.has(a)) session.responses.delete(a);
     else this.discardResponse(session, a);
     return part;
+  }
+  private retainReference(session: Session, handle: number): void {
+    const key = session.handles.get(handle)!;
+    for (;;) {
+      const count = Atomics.load(session.capabilities, key + 1);
+      if (count < 0) throw new FilesystemError(8);
+      if (count === 0x7fffffff) throw new FilesystemError(33);
+      if (Atomics.compareExchange(session.capabilities, key + 1, count, count + 1) === count) break;
+    }
+    session.references.set(handle, (session.references.get(handle) ?? 0) + 1);
+  }
+  private releaseReference(session: Session, handle: number): void {
+    const owned = session.references.get(handle) ?? 0;
+    if (!owned) throw new FilesystemError(8);
+    const key = session.handles.get(handle)!;
+    for (;;) {
+      const count = Atomics.load(session.capabilities, key + 1);
+      if (count <= 0) throw new FilesystemError(8);
+      const forget = count === 1 && Atomics.load(session.capabilities, key + 2) === 0;
+      if (
+        Atomics.compareExchange(session.capabilities, key + 1, count, forget ? -1 : count - 1) !==
+        count
+      )
+        continue;
+      // A synchronous reservation publishes while holding a temporary ordinary reference.
+      // Recheck after revocation before dropping the backend's last pin.
+      if (forget && Atomics.load(session.capabilities, key + 2) > 0)
+        Atomics.store(session.capabilities, key + 1, 0);
+      if (owned > 1) session.references.set(handle, owned - 1);
+      else session.references.delete(handle);
+      if (forget && Atomics.load(session.capabilities, key + 1) === -1)
+        this.forget(session, handle, key);
+      return;
+    }
   }
   private execute(
     session: Session,
@@ -1600,45 +1672,10 @@ export class FilesystemService {
     if (operation.startsWith("lock")) return this.lockRequest(session, id, operation, args);
     if (operation === "stageWrite") return this.stageWrite(session, id, a, b, c, data);
     if (operation === "take") return this.takeResponseChunk(session, a, b, c);
-    if (operation === "retain") {
-      const key = session.handles.get(a)!;
-      for (;;) {
-        const count = Atomics.load(session.capabilities, key + 1);
-        if (count < 0) throw new FilesystemError(8);
-        if (count === 0x7fffffff) throw new FilesystemError(33);
-        if (Atomics.compareExchange(session.capabilities, key + 1, count, count + 1) === count)
-          break;
-      }
-      session.references.set(a, (session.references.get(a) ?? 0) + 1);
-      return;
-    }
-    if (operation === "release") {
-      const owned = session.references.get(a) ?? 0;
-      if (!owned) throw new FilesystemError(8);
-      const key = session.handles.get(a)!;
-      for (;;) {
-        const count = Atomics.load(session.capabilities, key + 1);
-        if (count <= 0) throw new FilesystemError(8);
-        const forget = count === 1 && Atomics.load(session.capabilities, key + 2) === 0;
-        if (
-          Atomics.compareExchange(session.capabilities, key + 1, count, forget ? -1 : count - 1) !==
-          count
-        )
-          continue;
-        // A synchronous reservation publishes while holding a temporary ordinary reference.
-        // Recheck after revocation before dropping the backend's last pin.
-        if (forget && Atomics.load(session.capabilities, key + 2) > 0)
-          Atomics.store(session.capabilities, key + 1, 0);
-        if (owned > 1) session.references.set(a, owned - 1);
-        else session.references.delete(a);
-        if (forget && Atomics.load(session.capabilities, key + 1) === -1)
-          this.forget(session, a, key);
-        break;
-      }
-      return;
-    }
+    if (operation === "retain") return this.retainReference(session, a);
+    if (operation === "release") return this.releaseReference(session, a);
     if (operation === "flush" || operation === "sync") {
-      const target = operation === "sync" ? a : typeof a === "string" ? a : undefined;
+      const target = operation === "sync" || typeof a === "string" ? a : undefined;
       if (operation === "sync") this.backend.retain(a);
       let flushing: Promise<void> | undefined;
       try {
@@ -1702,13 +1739,15 @@ export class FilesystemService {
       // to a hard-linked node that was previously the oldest transient capability.
       if (operation === "resolve" && typeof result !== "number")
         this.holdResolvedResponse(session, id, result);
-      if (mutations.has(operation)) {
-        for (const peer of this.sessions) if (!isRevoked(peer.connection)) this.trim(peer);
-      } else this.trim(session);
+      if (mutations.has(operation)) this.trimLiveSessions();
+      else this.trim(session);
       return result;
     } finally {
       this.backend.settleResult?.(operation, result);
     }
+  }
+  private trimLiveSessions(): void {
+    for (const peer of this.sessions) if (!isRevoked(peer.connection)) this.trim(peer);
   }
   private checkSocketTree(session: Session, operation: string, args: any[]): void {
     if (
@@ -1756,6 +1795,11 @@ export class FilesystemService {
     if (!read) return false;
     if (read.startEpoch !== undefined && Atomics.load(epoch, 0) !== read.startEpoch) return true;
     return read.startVersion !== undefined && this.backend.readVersion?.() !== read.startVersion;
+  }
+  private usablePreparedRead(prepared: PreparedRequest | undefined): PreparedRequest["read"] {
+    if (!prepared?.read) return undefined;
+    if (this.backend.isPreparedReadValid && !this.backend.isPreparedReadValid()) return undefined;
+    return prepared.read;
   }
   private dirtyRetryChange(error: unknown): number | undefined {
     if (
@@ -1837,35 +1881,27 @@ export class FilesystemService {
         else opened = this.beginEpochMutation(epoch);
       }
       const payload = bytes.subarray(inputLength, inputLength + dataLength);
-      const preparedRead =
-        prepared?.read && (!this.backend.isPreparedReadValid || this.backend.isPreparedReadValid())
-          ? prepared.read
-          : undefined;
+      const preparedRead = this.usablePreparedRead(prepared);
       if (operation === "write" || operation === "append") session.inFlightWrites.add(id);
-      const value = preparedRead
-        ? this.finishResult(session, id, operation, preparedRead.value)
-        : local && operation !== "flush" && operation !== "sync"
-          ? this.executePublication(session, id, operation, args, payload, admission)
-          : await this.execute(session, id, operation, args, payload);
+      let value: unknown;
+      if (preparedRead) value = this.finishResult(session, id, operation, preparedRead.value);
+      else if (local && operation !== "flush" && operation !== "sync")
+        value = this.executePublication(session, id, operation, args, payload, admission);
+      else value = await this.execute(session, id, operation, args, payload);
       this.announceSegments(this.backend.takeSharedSegments?.() ?? [], this.sessions);
       state = this.writeResponse(session, id, cells, response, value, bytes);
       staging = operation === "stageWrite";
       committedWrite = isCommittedScalarWrite(operation, state);
     } catch (error) {
       this.discardResponse(session, id);
-      const dirtyChange = this.dirtyRetryChange(error);
-      const retryError = error instanceof LockContentionError ? error : undefined;
-      const retry =
-        retryError || dirtyChange !== undefined
-          ? this.tryHoldRetryHandles(session, bytes, cells[1]!, prepared, retryError)
-          : undefined;
-      if (retry?.ok) {
+      const retry = this.prepareRequestRetry(session, bytes, cells, prepared, error);
+      if (retry.ok) {
         prepared = retry.prepared;
-        lockRetry = retryError;
-        dirtyRetry = dirtyChange;
+        lockRetry = retry.lockRetry;
+        dirtyRetry = retry.dirtyRetry;
         preparing = true;
       } else {
-        cells[3] = errno(retry ? retry.error : error);
+        cells[3] = errno(retry.error);
         state = cells[3] === 11 ? State.Cancelled : State.Failed;
       }
     } finally {
@@ -1881,9 +1917,7 @@ export class FilesystemService {
         this.releasePrepared(session, prepared);
         cells[5] = Atomics.load(epoch, 0);
         state = this.settleCancelledState(session, id, buffer, state, staging, committedWrite);
-        this.settleWalk(session, id, state === State.Complete);
-        this.settleWatch(session, id, state === State.Complete || state === State.Overflow);
-        this.settleLock(session, id, state === State.Complete);
+        this.settleRequestTransactions(session, id, state);
         Atomics.store(cells, 0, state);
         Atomics.notify(cells, 0);
         wake(session.connection);
@@ -2440,10 +2474,7 @@ export class FilesystemService {
     }
     session.pending.clear();
   }
-  private releaseSessionPins(session: Session): void {
-    this.cancelSessionWatchResponses(session);
-    this.watchService?.closeOwner(session.connection.owner);
-    this.backend.closeWatchOwner?.(session.connection.owner);
+  private releaseSessionLocks(session: Session): void {
     session.locksReleased = true;
     const posixOwner = this.sessionPosixOwner(session);
     const posixGroup = this.sessionsByPosixOwner.get(posixOwner);
@@ -2467,6 +2498,12 @@ export class FilesystemService {
       posixOwner,
       !this.isPosixOwnerAlive(posixOwner),
     );
+  }
+  private releaseSessionPins(session: Session): void {
+    this.cancelSessionWatchResponses(session);
+    this.watchService?.closeOwner(session.connection.owner);
+    this.backend.closeWatchOwner?.(session.connection.owner);
+    this.releaseSessionLocks(session);
     session.namespace?.close();
     this.stopSessionReader(session);
     if (!session.transportFailed) revokeFilesystem(session.connection);
