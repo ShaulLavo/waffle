@@ -260,6 +260,7 @@ function programFixture(
   root: string,
   names: readonly string[],
   symbols: readonly string[] = [],
+  guestBytes: Uint8Array = named,
 ) {
   const originals = names.map((name) => resolve(release, `${name}.wasm`));
   const staged = names.flatMap((name) =>
@@ -270,10 +271,10 @@ function programFixture(
   context.after(() => paths.forEach((path) => rmSync(path, { force: true })));
   for (const path of originals) {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, named);
+    writeFileSync(path, guestBytes);
   }
   return () => {
-    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(named));
+    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(guestBytes));
     for (const path of staged) {
       const bytes = readFileSync(path);
       assert.equal(
@@ -296,22 +297,28 @@ function programFixture(
         undefined,
         opted ? readFileSync(sidecar) : undefined,
       );
-      assert.deepEqual(metadata.input, programBytesIdentity(named));
+      assert.deepEqual(metadata.input, programBytesIdentity(guestBytes));
     }
   };
 }
 
 test("coreutils staging finalizes ls and echo after retaining their compiler proof", async (context) => {
   const fixture = sourceFixture(context);
+  const sdk = createDisassemblerStub(context);
   const { stageFamilyPrograms } = await import(
     fixture("packages/coreutils/scripts/build-family.ts")
   );
   const config = await import(fixture("packages/coreutils/scripts/build-config.ts"));
   const names = ["ls", "echo"];
-  const check = programFixture(context, config.releaseDirectory, config.packageRoot, names, [
-    "echo",
-  ]);
-  stageFamilyPrograms(names);
+  const check = programFixture(
+    context,
+    config.releaseDirectory,
+    config.packageRoot,
+    names,
+    ["echo"],
+    sharedCommandCwdGuest(),
+  );
+  stageFamilyPrograms(names, { sdk });
   check();
 });
 

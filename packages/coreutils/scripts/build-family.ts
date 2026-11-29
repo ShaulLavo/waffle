@@ -93,18 +93,20 @@ export function buildFamilyPrograms(
   }
 }
 
-export function stageFamilyPrograms(names: readonly string[]) {
+export function stageFamilyPrograms(
+  names: readonly string[],
+  options: { readonly sdk?: string } = {},
+) {
   for (const name of names) {
     const destinations = ["dist", "public/programs"].map((directory) =>
       resolve(packageRoot, directory, `${name}.wasm`),
     );
     for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-    stageProgram(
-      resolve(releaseDirectory, `${name}.wasm`),
-      destinations,
-      verificationOptions(name),
-      undefined,
-      { emitSymbols: symbolPrograms.has(name) },
-    );
+    const verification = options.sdk
+      ? { ...verificationOptions(name), sdk: options.sdk }
+      : verificationOptions(name);
+    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations, verification, undefined, {
+      emitSymbols: symbolPrograms.has(name),
+    });
   }
 }
