@@ -1,5 +1,5 @@
-import type { MemoryBudget } from "./memory-budget.js";
-import { TOTAL_DATA_PAGES } from "./storage-geometry.js";
+import type { MemoryBudget } from "./shared/memory-budget.js";
+import { TOTAL_DATA_PAGES } from "./storage/storage-geometry.js";
 import { withPublicationMemory } from "./publication/memory-budget.js";
 import type { CheckpointPublication } from "./storage.js";
 import { typedArraySet } from "../proc/intrinsics/host.js";

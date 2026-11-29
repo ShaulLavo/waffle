@@ -6,8 +6,8 @@ import {
   publicationCut,
   type PublicationAdmission,
 } from "../publication.js";
-import { ReaderLifetime } from "../workspace-protocol.js";
-import { WorkspaceReadAuthority, WorkspaceReadBudget } from "../workspace-read.js";
+import { ReaderLifetime } from "../workspace/workspace-protocol.js";
+import { WorkspaceReadAuthority, WorkspaceReadBudget } from "../workspace/workspace-read.js";
 import { FilesystemError } from "../protocol.js";
 import { NamespaceAuthority } from "./namespace.js";
 import type { FilesystemSessions, Session } from "./sessions.js";

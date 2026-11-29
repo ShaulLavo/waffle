@@ -22,7 +22,7 @@ const boundaries: Readonly<Record<string, string>> = {
     "Runtime publication receives an exact allocator; standalone/resident tests retain their own authority.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
-  "fs/memory-budget.ts":
+  "fs/shared/memory-budget.ts":
     "Separate resident-byte allocator used by explicit local-memory experiments and standalone tests.",
 };
 const roots = ["memory", "core", "fs", "proc", "browser", "group", "link", "interrupt"];

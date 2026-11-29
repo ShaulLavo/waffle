@@ -8,9 +8,9 @@ import {
   parseStoredIdentity,
   type StoredIdentity,
   type IdentityReservation,
-} from "./file-identity.js";
+} from "./storage/file-identity.js";
 import { MAX_FILE_TIME, permissionsFor, type FileTime } from "../core/filesystem.js";
-import type { NamespaceMetadataPolicy } from "./namespace-budget.js";
+import type { NamespaceMetadataPolicy } from "./storage/namespace-budget.js";
 import {
   decodePathBase64Url,
   encodePathBase64Url,

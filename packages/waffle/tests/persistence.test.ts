@@ -1,6 +1,10 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { ms, storedTimes } from "../testing/fixtures/file-times";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessABI } from "../proc/abi.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";

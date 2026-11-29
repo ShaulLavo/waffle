@@ -16,7 +16,7 @@ import {
 } from "../fs/publication-internal.js";
 import { SLOT_WORDS } from "../fs/shared.js";
 import type { FilesystemConnection } from "../fs/protocol.js";
-import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry.js";
+import { DATA_PAGE_BYTES as PAGE } from "../fs/storage/storage-geometry.js";
 import type { PublicationCut } from "../fs/publication.js";
 
 const limits: PublicationLimits = {

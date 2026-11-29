@@ -1,4 +1,4 @@
-import { STAGED_FORMAT, invalidCommit, sameRecord } from "../safe-staging.js";
+import { STAGED_FORMAT, invalidCommit, sameRecord } from "./safe-staging.js";
 import {
   CHUNK_SIZE,
   chunkChecksum,
@@ -19,7 +19,7 @@ import { type StorageLockManager } from "../storage-maintenance.js";
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
-} from "../namespace-budget.js";
+} from "./namespace-budget.js";
 import { VfsError } from "../vfs.js";
 import {
   PERSISTED_RAW_ENCODING,

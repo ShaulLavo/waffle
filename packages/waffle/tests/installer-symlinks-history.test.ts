@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import type { ResolvedPath } from "../core/filesystem.js";
-import type { NamespaceEntry, SnapshotOptions, WorkspaceVfs } from "../fs/workspace-types.js";
+import type {
+  NamespaceEntry,
+  SnapshotOptions,
+  WorkspaceVfs,
+} from "../fs/workspace/workspace-types.js";
 import { publicReadFixture } from "./fixtures/workspace-read.js";
 
 const bytes = (value: string) => new TextEncoder().encode(value);

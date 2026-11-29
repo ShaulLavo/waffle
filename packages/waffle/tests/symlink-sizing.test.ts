@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
 import { FilesystemError, fileTimeMs } from "../core/filesystem.js";
-import { parseFileIdentity } from "../fs/file-identity.js";
+import { parseFileIdentity } from "../fs/storage/file-identity.js";
 import { newDir, newFile, newSymlink, nodeSize } from "../fs/memory.js";
-import { NamespaceCursor, type NamespaceSource } from "../fs/namespace-cursor.js";
+import { NamespaceCursor, type NamespaceSource } from "../fs/workspace/namespace-cursor.js";
 import {
   namespaceCut,
   namespacePage,
   nodeMetadata,
   type NamespacePage,
-} from "../fs/workspace-protocol.js";
+} from "../fs/workspace/workspace-protocol.js";
 import { pathByteLength } from "../core/path-bytes.js";
-import { WORKSPACE_LIMITS } from "../fs/workspace-types.js";
+import { WORKSPACE_LIMITS } from "../fs/workspace/workspace-types.js";
 
 const encoder = new TextEncoder();
 const rootIdentity = parseFileIdentity({ id: "10000000000000001", version: "10000000000000003" });

@@ -5,8 +5,8 @@ import {
   type MemoryAllocator,
   type MemoryBackingSpec,
   type MemoryRecords,
-} from "../fs/memory-budget";
-import { parseFileIdentity } from "../fs/file-identity";
+} from "../fs/shared/memory-budget";
+import { parseFileIdentity } from "../fs/storage/file-identity";
 import { createPublicationBuffers, PublicationDomain } from "../fs/publication";
 import type { CheckpointPublication } from "../fs/storage";
 import type { PublicationBuffers, PublicationLimits } from "../fs/publication-internal";

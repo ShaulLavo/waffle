@@ -12,7 +12,11 @@ import {
   type PersistenceBatch,
   type StorageBackend,
 } from "../fs/storage";
-import { MAX_IDENTITY_PART, storeIdentity, type IdentityReservation } from "../fs/file-identity";
+import {
+  MAX_IDENTITY_PART,
+  storeIdentity,
+  type IdentityReservation,
+} from "../fs/storage/file-identity";
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 const limits: PublicationLimits = {

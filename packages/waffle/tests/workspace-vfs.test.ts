@@ -18,7 +18,7 @@ import {
   type WorkspaceConfiguration,
 } from "../fs";
 import { MemFS } from "../fs/memory";
-import { nextReservation } from "../fs/file-identity";
+import { nextReservation } from "../fs/storage/file-identity";
 import { type PublicationLimits } from "../fs/publication-internal";
 import type { PersistedIndex, PersistedNode } from "../fs/storage";
 import { Wasi } from "../core/wasi";

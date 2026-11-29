@@ -21,7 +21,7 @@ import {
   REQUEST_SERVICE,
   type FilesystemRequestBuffer,
 } from "../request-memory.js";
-import { DirtyCapacityError } from "../dirty-admission.js";
+import { DirtyCapacityError } from "../storage/dirty-admission.js";
 import { publicationAdmission, type PublicationAdmission } from "../publication.js";
 import { MemoryBackend, type FilesystemBackend } from "../backend.js";
 import {

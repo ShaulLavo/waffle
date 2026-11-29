@@ -40,6 +40,10 @@ function originalFixture(source: string): string {
       "  const name = storageHooks?.name() ?? `root-continuity-${mode}-${crypto.randomUUID()}`;",
       "  const name = `root-continuity-${mode}-${crypto.randomUUID()}`;",
     ],
+    [
+      'import { ResidentConstruction } from "../fs/shared/root-construction";',
+      'import { ResidentConstruction } from "../fs/root-construction";',
+    ],
   ];
   for (const [actual, original] of deltas) restored = replaceOnce(restored, actual!, original!);
   return restored;

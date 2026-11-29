@@ -1,7 +1,7 @@
 import type { ResolvedPath } from "../../core/index.js";
 import { isCooperativePath } from "../../core/filesystem.js";
 import { FilesystemError, unpack } from "../protocol.js";
-import type { HeldWatchBatch } from "../watch-subscriptions.js";
+import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import type { WatchBatch } from "../watch.js";
 import {
   DIR_EPOCH_MAX,

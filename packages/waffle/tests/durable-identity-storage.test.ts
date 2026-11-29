@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { OpfsStorage } from "../fs/opfs";
 import { PersistentBackend } from "../fs/persistent";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs";
-import { MAX_IDENTITY_PART } from "../fs/file-identity";
+import { MAX_IDENTITY_PART } from "../fs/storage/file-identity";
 
 for (const stage of ["create", "open", "flush", "close", "remove", "removed"] as const) {
   test(`OPFS ambiguous reservation ${stage} interruption retains nonreuse highwater with bounded markers`, async () => {

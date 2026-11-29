@@ -5,8 +5,8 @@ import {
   type MemoryAllocator,
   type MemoryBackingSpec,
   type MemoryRecords,
-} from "../fs/memory-budget";
-import { NamespaceProjectionTable } from "../fs/namespace-projection-table";
+} from "../fs/shared/memory-budget";
+import { NamespaceProjectionTable } from "../fs/workspace/namespace-projection-table";
 
 const capacity = {
   nodes: 4,

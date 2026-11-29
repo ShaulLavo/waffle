@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createFilesystemConnection, FilesystemError, pack, PAGE, unpack } from "../fs/protocol.js";
-import { workspaceRequest } from "../fs/publication-workspace.js";
+import { workspaceRequest } from "../fs/publication/publication-workspace.js";
 import { PublicationDomain, createPublicationBuffers } from "../fs/publication.js";
 import {
   decodeBase64Url,
@@ -51,7 +51,7 @@ import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
   LEGACY_STAGING_METADATA_BYTES,
-} from "../fs/namespace-budget.js";
+} from "../fs/storage/namespace-budget.js";
 import {
   StagedCommitDriver,
   STAGING_LIMITS,
@@ -64,7 +64,7 @@ import {
   type NativeCommit,
   type PreparedDurableGroup,
   validateGroup,
-} from "../fs/safe-staging.js";
+} from "../fs/storage/safe-staging.js";
 import { preparePayload } from "../fs/storage/indexeddb-chunks.js";
 import {
   encodeWorkspaceArchive,
@@ -76,9 +76,9 @@ import {
   type ArchiveManifest,
   type ArchiveSourceEntry,
   type ArchiveStagingSink,
-} from "../fs/workspace-archive.js";
-import { exportWorkspaceArchive } from "../fs/workspace-export.js";
-import { workspacePublication } from "../fs/workspace-protocol.js";
+} from "../fs/workspace/workspace-archive.js";
+import { exportWorkspaceArchive } from "../fs/workspace/workspace-export.js";
+import { workspacePublication } from "../fs/workspace/workspace-protocol.js";
 import {
   aliveLockName,
   attachClaimLockName,

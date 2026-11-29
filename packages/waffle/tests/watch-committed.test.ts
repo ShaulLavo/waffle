@@ -1,10 +1,10 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { expect, spyOn, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent.js";
-import { nextReservation } from "../fs/file-identity.js";
+import { nextReservation } from "../fs/storage/file-identity.js";
 import { coldPublicationRoot, fixturePayloadHooks } from "./fixtures/publication-storage.js";
 import { MemFS } from "../fs/memory.js";
-import { WATCH_BYTES } from "../fs/watch-ring.js";
+import { WATCH_BYTES } from "../fs/watch/watch-ring.js";
 import { SharedFilesystemState } from "../fs/shared.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { FilesystemClient } from "../fs/client.js";
@@ -15,13 +15,13 @@ import {
   reapFilesystem,
   type FilesystemConnection,
 } from "../fs/protocol.js";
-import { WatchService } from "../fs/watch-service.js";
-import { WatchRouting } from "../fs/watch-routing.js";
+import { WatchService } from "../fs/watch/watch-service.js";
+import { WatchRouting } from "../fs/watch/watch-routing.js";
 import {
   ORDINARY_WATCH_LIMITS,
   RootWatchAccount,
   type WatchResourceLimits,
-} from "../fs/watch-account.js";
+} from "../fs/watch/watch-account.js";
 import { pathByteLength, pathLogicalUnits, projectLegacyPath } from "../core/path-bytes.js";
 import { Wasi } from "../core/wasi.js";
 import {

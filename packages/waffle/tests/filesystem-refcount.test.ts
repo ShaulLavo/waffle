@@ -8,7 +8,7 @@ import * as native from "../proc/intrinsics.ts";
 import { EpochCache } from "../fs/client/epoch-cache.ts";
 import { localPublication } from "../fs/publication-internal.ts";
 import { mutationIntent } from "../fs/publication.ts";
-import { takeResolveObservation } from "../fs/resolve-observation.ts";
+import { takeResolveObservation } from "../fs/traversal/resolve-observation.ts";
 import { CAPABILITY_HEADER, CAPABILITY_WORDS } from "../fs/protocol";
 import { afterEach, expect, test } from "bun:test";
 import {

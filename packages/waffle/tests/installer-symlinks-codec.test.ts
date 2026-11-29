@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseFileIdentity } from "../fs/file-identity.js";
+import { parseFileIdentity } from "../fs/storage/file-identity.js";
 import { decodeEffects, encodeEffects, type PublicationReceipt } from "../fs/publication.js";
 import { decodeSnapshot, encodeRecord } from "../fs/storage.js";
 import { FilesystemClient } from "../fs/client.js";
@@ -7,7 +7,7 @@ import { FilesystemService } from "../fs/service.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { createFilesystemConnection } from "../fs/protocol.js";
 import { publicationObserver } from "../fs/publication-internal.js";
-import { workspacePublication } from "../fs/workspace-protocol.js";
+import { workspacePublication } from "../fs/workspace/workspace-protocol.js";
 import type { ResolvedPath } from "../core/filesystem.js";
 
 const receipt: PublicationReceipt = {

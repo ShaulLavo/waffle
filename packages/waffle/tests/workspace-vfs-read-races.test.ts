@@ -1,5 +1,5 @@
 import { PayloadRetentions, PayloadMetadataPressure } from "../fs/storage";
-import { WorkspaceReadBudget } from "../fs/workspace-read";
+import { WorkspaceReadBudget } from "../fs/workspace/workspace-read";
 import { expect, test } from "bun:test";
 import { FilesystemClient, MemoryBackend, PersistentBackend } from "../fs";
 import { Wasi } from "../core/wasi";

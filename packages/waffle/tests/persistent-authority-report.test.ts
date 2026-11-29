@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { parseFileIdentity } from "../fs/file-identity";
+import { parseFileIdentity } from "../fs/storage/file-identity";
 import {
   proofEqual,
   proofFileAdvance,

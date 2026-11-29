@@ -1,8 +1,8 @@
-import { WatchRing } from "./watch-ring.js";
-import type { MemoryBudget } from "./memory-budget.js";
+import { WatchRing } from "./watch/watch-ring.js";
+import type { MemoryBudget } from "./shared/memory-budget.js";
 import { allocateStartupRoot } from "./shared/root-memory-budget.js";
-import { DirtyAdmission, DIRTY_NODE_UNITS } from "./dirty-admission.js";
-import type { SharedPageVersion } from "./shared-version-pages.js";
+import { DirtyAdmission, DIRTY_NODE_UNITS } from "./storage/dirty-admission.js";
+import type { SharedPageVersion } from "./shared/shared-version-pages.js";
 import {
   IdentityAllocator,
   readIdentityWords,
@@ -10,7 +10,7 @@ import {
   type FileIdentity,
   type FileId,
   type FileVersion,
-} from "./file-identity.js";
+} from "./storage/file-identity.js";
 import { atomicsLoad } from "../proc/intrinsics/core.js";
 import { PublicationDomain, type PublicationAdmission } from "./publication.js";
 import type { PublicationBuffers } from "./publication-internal.js";
@@ -32,8 +32,8 @@ import {
   SLOT_OFFSET,
   WATCH_OFFSET,
   SHARED_ROOT_BYTES,
-} from "./storage-geometry.js";
-import { SHARED_SEGMENT_BYTES } from "./shared-capacity.js";
+} from "./storage/storage-geometry.js";
+import { SHARED_SEGMENT_BYTES } from "./storage/shared-capacity.js";
 import {
   CAPACITY,
   FILE_SIZE,
@@ -86,7 +86,7 @@ export {
   sharedRevoked,
 } from "./shared/root-metadata.js";
 export { SHARED_SEGMENT_BYTES, DEFAULT_SHARED_MAX_BYTES } from "./protocol.js";
-export { SLOT_WORDS } from "./storage-geometry.js";
+export { SLOT_WORDS } from "./storage/storage-geometry.js";
 export { MissingSegmentError, MissingDataError, fixedWriteSources };
 export type { SharedSegment, StagedWrite };
 

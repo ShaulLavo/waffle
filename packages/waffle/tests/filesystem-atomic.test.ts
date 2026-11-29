@@ -1,6 +1,6 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { nextReservation } from "../fs/file-identity";
+import { nextReservation } from "../fs/storage/file-identity";
 import { afterEach, expect, test } from "bun:test";
 import { MemFS } from "../fs/memory";
 import {

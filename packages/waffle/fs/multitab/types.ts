@@ -2,12 +2,12 @@ import type { ResolvedPath } from "../../core/index.js";
 import type { CooperativePathLease } from "../../core/filesystem.js";
 import type { MemoryBackendSharedRoot } from "../backend.js";
 import { IndexedDBStorage } from "../indexeddb.js";
-import type { MemoryBudget } from "../memory-budget.js";
+import type { MemoryBudget } from "../shared/memory-budget.js";
 import { OpfsStorage } from "../opfs.js";
 import { FilesystemError } from "../protocol.js";
 import type { RuntimeStartupObserver } from "../startup.js";
 import type { StorageBackend } from "../storage.js";
-import type { HeldWatchBatch } from "../watch-subscriptions.js";
+import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import {
   attachClaimPrefix,
   type BroadcastChannelLike,

@@ -4,7 +4,7 @@ import {
   type ImportInputError,
   type ImportLimitAdmission,
   type ImportLimits,
-} from "../fs/workspace-import-admission.js";
+} from "../fs/workspace/workspace-import-admission.js";
 
 type Expected =
   | { readonly kind: "admitted"; readonly defaults?: boolean }

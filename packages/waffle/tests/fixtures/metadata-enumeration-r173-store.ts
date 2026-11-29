@@ -2,7 +2,7 @@ import {
   nextReservation,
   storeReservation,
   type StoredReservation,
-} from "../../fs/file-identity.js";
+} from "../../fs/storage/file-identity.js";
 import {
   decodeSnapshot,
   encodeSnapshot,

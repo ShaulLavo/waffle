@@ -11,8 +11,8 @@ import {
   type FilesystemConnection,
   type FilesystemIdentity,
 } from "../../fs/index.js";
-import { SHARED_SEGMENT_BYTES } from "../../fs/shared-capacity.js";
-import { DATA_PAGE_BYTES } from "../../fs/storage-geometry.js";
+import { SHARED_SEGMENT_BYTES } from "../../fs/storage/shared-capacity.js";
+import { DATA_PAGE_BYTES } from "../../fs/storage/storage-geometry.js";
 
 export { DATA_PAGE_BYTES, SHARED_SEGMENT_BYTES };
 export type Cleanup = () => void | Promise<void>;

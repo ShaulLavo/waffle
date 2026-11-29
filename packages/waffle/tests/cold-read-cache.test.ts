@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { COLD_PAGE_OVERHEAD, ColdReadCache, READAHEAD_BYTES } from "../fs/cold-read-cache";
+import { COLD_PAGE_OVERHEAD, ColdReadCache, READAHEAD_BYTES } from "../fs/storage/cold-read-cache";
 import { PAGE } from "../fs/protocol";
 
 /** Room for exactly this many full pages. */

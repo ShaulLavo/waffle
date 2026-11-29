@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-geometry";
+import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage/storage-geometry";
 import { residentReadFixture } from "./fixtures/workspace-read";
 import { measureTruncatePages } from "./fixtures/truncate-page-work";
 

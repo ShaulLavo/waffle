@@ -1,7 +1,7 @@
 import { PersistentBackend } from "../persistent.js";
 import { FilesystemError, errno as errorToErrno, pack } from "../protocol.js";
-import { WatchService } from "../watch-service.js";
-import type { HeldWatchBatch } from "../watch-subscriptions.js";
+import { WatchService } from "../watch/watch-service.js";
+import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import {
   DEFAULT_PEER_BYTES,
   DEFAULT_PEER_FRAMES,

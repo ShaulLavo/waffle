@@ -1,5 +1,10 @@
-import type { MemoryBudget, MemoryLease, MemoryPlan, MemoryReference } from "../memory-budget.js";
-import { admittedLease } from "../memory-admission.js";
+import type {
+  MemoryBudget,
+  MemoryLease,
+  MemoryPlan,
+  MemoryReference,
+} from "../shared/memory-budget.js";
+import { admittedLease } from "../shared/memory-admission.js";
 import type { PublicationBuffers } from "../publication-internal.js";
 
 const NativeSharedBuffer = SharedArrayBuffer;

@@ -1,10 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import { FilesystemService } from "../fs/service";
-import { MemoryBudget, type MemoryBackingSpec } from "../fs/memory-budget";
+import { MemoryBudget, type MemoryBackingSpec } from "../fs/shared/memory-budget";
 import { OpfsStorage } from "../fs/opfs";
 import { PersistentBackend } from "../fs/persistent";
 import { PublicationDomain } from "../fs/publication";
-import { ResidentConstruction } from "../fs/root-construction";
+import { ResidentConstruction } from "../fs/shared/root-construction";
 import { identityOpfsFixture } from "./fixtures/durable-identity-opfs";
 import { publicationAdapter } from "./indexeddb-publication-browser";
 import type { CheckpointPublication } from "../fs/storage";

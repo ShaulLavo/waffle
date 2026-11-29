@@ -39,7 +39,7 @@ import { NetHost } from "../browser/net/host.js";
 import { createRing } from "../browser/net/ring.js";
 import { createNotificationBridge } from "../browser/notification-relay.js";
 import { NotificationWaitScope } from "../browser/notification-wait.js";
-import { WATCH_OFFSET } from "../fs/storage-geometry.js";
+import { WATCH_OFFSET } from "../fs/storage/storage-geometry.js";
 
 // =============================================================================
 // Deterministic In-Memory Harness: Web Locks Broker, BroadcastHub, MockStorage

@@ -2,7 +2,7 @@ import type { FileHandle, FileStat, FileTime } from "../../core/index.js";
 import { validateMachineId } from "../../core/devices.js";
 import { Int32ArrayConstructor, atomicsLoad } from "../../proc/intrinsics/core.js";
 import type { PublicationConnection } from "../publication-internal.js";
-import { MACHINE_ID_OFFSET, SLOT_WORDS } from "../storage-geometry.js";
+import { MACHINE_ID_OFFSET, SLOT_WORDS } from "../storage/storage-geometry.js";
 import { FILE_SIZE, HANDLE, MODE, RESIDENT, REVISION_STATE, slotWord } from "./layout.js";
 
 // Allocator-protected floor for reincarnated handles, even when a collision moves their slot.

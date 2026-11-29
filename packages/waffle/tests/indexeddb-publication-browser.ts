@@ -1,4 +1,4 @@
-import { IdentityAllocator } from "../fs/file-identity.js";
+import { IdentityAllocator } from "../fs/storage/file-identity.js";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import {
   PublicationDomain,

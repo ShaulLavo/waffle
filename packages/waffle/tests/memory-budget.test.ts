@@ -12,7 +12,7 @@ import {
   type MemoryPlan,
   type MemoryRecords,
   type MemoryReference,
-} from "../fs/memory-budget";
+} from "../fs/shared/memory-budget";
 
 const producerRecords: MemoryRecords = { allocations: 8, references: 16, leases: 8 };
 const progressRecords: MemoryRecords = { allocations: 2, references: 4, leases: 2 };

@@ -7,8 +7,8 @@ import {
   MemoryBudgetError,
   type MemoryAllocator,
   type MemoryBackingSpec,
-} from "../fs/memory-budget";
-import { nextReservation } from "../fs/file-identity";
+} from "../fs/shared/memory-budget";
+import { nextReservation } from "../fs/storage/file-identity";
 import { preparePayload } from "../fs/storage/indexeddb-chunks";
 import {
   snapshotBatch,
@@ -18,7 +18,7 @@ import {
 } from "../fs/storage";
 import { SharedFilesystemState } from "../fs/shared";
 import { createPublicationBuffers } from "../fs/publication";
-import { workspacePublication } from "../fs/workspace-protocol";
+import { workspacePublication } from "../fs/workspace/workspace-protocol";
 
 const MiB = 1024 * 1024;
 

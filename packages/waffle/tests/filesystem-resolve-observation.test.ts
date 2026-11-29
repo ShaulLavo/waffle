@@ -3,7 +3,10 @@ import { FilesystemClient } from "../fs/client.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { FilesystemError, createFilesystemConnection, revokeFilesystem } from "../fs/protocol.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";
-import { registerResolveObservation, takeResolveObservation } from "../fs/resolve-observation.js";
+import {
+  registerResolveObservation,
+  takeResolveObservation,
+} from "../fs/traversal/resolve-observation.js";
 import { ACKNOWLEDGED, OperationCells, type ResultName } from "../browser/operations/cells.js";
 import { OperationOwner } from "../browser/operations/owner.js";
 

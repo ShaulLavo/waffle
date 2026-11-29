@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { CheckpointPressure } from "../fs/checkpoint-pressure";
-import { DATA_PAGE_BYTES as PAGE } from "../fs/storage-geometry";
+import { CheckpointPressure } from "../fs/storage/checkpoint-pressure";
+import { DATA_PAGE_BYTES as PAGE } from "../fs/storage/storage-geometry";
 import { residentReadFixture, publicReadFixture } from "./fixtures/workspace-read";
 import { PersistentBackend } from "../fs/persistent";
 import { RangeFixture } from "./fixtures/opfs-range-storage";

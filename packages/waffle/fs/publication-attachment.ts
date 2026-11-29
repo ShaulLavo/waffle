@@ -1,6 +1,6 @@
 import { allocateSharedControl } from "../memory/control.js";
 import { releasedAtBroker } from "./storage-maintenance.js";
-import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
+import { attemptCleanup, throwCleanupFailures } from "./storage/cleanup.js";
 import {
   REQUEST_BUDGET_BYTES,
   requestLengths,
@@ -18,7 +18,7 @@ import {
   REQUEST_SERVICE,
   type FilesystemRequestBuffer,
 } from "./request-memory.js";
-import { parseFileIdentity } from "./file-identity.js";
+import { parseFileIdentity } from "./storage/file-identity.js";
 import { Int32ArrayConstructor, atomicsLoad, atomicsStore } from "../proc/intrinsics/core.js";
 import {
   SharedArrayBufferConstructor,

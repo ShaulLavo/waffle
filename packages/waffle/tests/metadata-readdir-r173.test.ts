@@ -4,7 +4,7 @@ import { MemoryBackend } from "../fs/backend.js";
 import type { FilesystemService } from "../fs/service.js";
 import { State } from "../fs/protocol.js";
 import { MemFS } from "../fs/memory.js";
-import { DirectoryPages } from "../fs/directory-pages.js";
+import { DirectoryPages } from "../fs/traversal/directory-pages.js";
 import type { FileHandle } from "../core/filesystem.js";
 import { metadataWorker } from "./fixtures/metadata-enumeration-r173-service.js";
 import { enumerateDirectory } from "./fixtures/metadata-enumeration-r173-wasi.js";

@@ -6,9 +6,9 @@ import {
   pathByteLength,
   writePathBytes,
 } from "../../core/path-bytes.js";
-import type { InodeMetadata } from "../workspace-types.js";
+import type { InodeMetadata } from "../workspace/workspace-types.js";
 import type { CheckpointPublication } from "../storage.js";
-import { parseFileIdentity, type FileIdentity } from "../file-identity.js";
+import { parseFileIdentity, type FileIdentity } from "../storage/file-identity.js";
 import {
   arrayAppend,
   typedArrayLength,

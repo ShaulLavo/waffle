@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { PAGE } from "../fs/protocol";
-import { READAHEAD_BYTES, type ColdReadCache } from "../fs/cold-read-cache";
+import { READAHEAD_BYTES, type ColdReadCache } from "../fs/storage/cold-read-cache";
 import { coldByte, coldDescriptorFixture, coldSize } from "./fixtures/cold-descriptor";
 import { SLOT_WORDS } from "../fs/shared";
 

@@ -3,11 +3,15 @@ import { FilesystemError, fileTimeMs } from "../core/filesystem";
 import { MemoryBackend } from "../fs/backend";
 import { FilesystemClient } from "../fs/client";
 import { MemFS, type DirNode, type Node } from "../fs/memory";
-import { NamespaceCursor, type NamespaceSource } from "../fs/namespace-cursor";
+import { NamespaceCursor, type NamespaceSource } from "../fs/workspace/namespace-cursor";
 import { createFilesystemConnection } from "../fs/protocol";
 import { FilesystemService } from "../fs/service";
-import { namespaceCut, type NamespacePage, type NamespaceRecord } from "../fs/workspace-protocol";
-import { WORKSPACE_LIMITS } from "../fs/workspace-types";
+import {
+  namespaceCut,
+  type NamespacePage,
+  type NamespaceRecord,
+} from "../fs/workspace/workspace-protocol";
+import { WORKSPACE_LIMITS } from "../fs/workspace/workspace-types";
 
 function fixture(fs = new MemFS()) {
   const backend = new MemoryBackend(fs);

@@ -1,4 +1,4 @@
-import { IdentityAllocator } from "../fs/file-identity.js";
+import { IdentityAllocator } from "../fs/storage/file-identity.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
 import {
   checkpointDecodeControl,
@@ -25,7 +25,7 @@ import {
   type DurableReceipt,
   type NativeOutcome,
   type StagingOutcome,
-} from "../fs/safe-staging.js";
+} from "../fs/storage/safe-staging.js";
 import {
   decodeRecord,
   encodeRecord,

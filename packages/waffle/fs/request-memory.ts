@@ -35,7 +35,7 @@ import {
   weakMapSet,
 } from "../proc/intrinsics/host.js";
 
-import { PAGE } from "./shared-capacity.js";
+import { PAGE } from "./storage/shared-capacity.js";
 
 export const REQUEST_HEADER = 32;
 // Teardown loops recheck their state, so a bounded wait survives WebKit losing a waitAsync wake.

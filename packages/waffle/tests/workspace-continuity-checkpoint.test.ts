@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent";
 import { FilesystemClient, FilesystemService, createFilesystemConnection } from "../fs";
-import { nextReservation } from "../fs/file-identity";
+import { nextReservation } from "../fs/storage/file-identity";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
 import { snapshotBatch, type PersistenceBatch, type StorageBackend } from "../fs/storage";
 

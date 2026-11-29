@@ -6,7 +6,7 @@ import {
   CLIENT_MODE_NO_WATCH_DRAIN,
 } from "./shared.js";
 import type { StorageBackend } from "./storage.js";
-import { WatchService } from "./watch-service.js";
+import { WatchService } from "./watch/watch-service.js";
 import {
   aliveLockName,
   aliveLockPrefix,

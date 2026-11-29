@@ -3,12 +3,12 @@ import {
   storeReservation,
   type IdentityReservation,
   type StoredReservation,
-} from "./file-identity.js";
+} from "./storage/file-identity.js";
 import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "./vfs-format.js";
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
-} from "./namespace-budget.js";
+} from "./storage/namespace-budget.js";
 import { VfsError } from "./vfs.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 /*

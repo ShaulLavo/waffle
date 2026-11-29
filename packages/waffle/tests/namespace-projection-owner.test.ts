@@ -1,17 +1,17 @@
 import { expect, spyOn, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs";
-import { parseFileIdentity } from "../fs/file-identity";
+import { parseFileIdentity } from "../fs/storage/file-identity";
 import {
   MemoryBudget,
   MemoryBudgetError,
   type MemoryAllocator,
   type MemoryBackingSpec,
   type MemoryRecords,
-} from "../fs/memory-budget";
-import { NamespaceProjectionOwner } from "../fs/namespace-projection-owner";
-import { namespaceProjectionPlan } from "../fs/namespace-projection-table";
+} from "../fs/shared/memory-budget";
+import { NamespaceProjectionOwner } from "../fs/workspace/namespace-projection-owner";
+import { namespaceProjectionPlan } from "../fs/workspace/namespace-projection-table";
 import { localMemory } from "../fs/publication-internal";
-import type { NamespaceRecord } from "../fs/workspace-protocol";
+import type { NamespaceRecord } from "../fs/workspace/workspace-protocol";
 import {
   createFilesystemConnection,
   createWorkspaceVfs,

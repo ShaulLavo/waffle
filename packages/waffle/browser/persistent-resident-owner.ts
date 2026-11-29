@@ -1,6 +1,6 @@
-import { ResidentConstruction } from "../fs/root-construction.js";
-import { attemptCleanup, throwCleanupFailures } from "../fs/cleanup.js";
-import { MemoryBudget } from "../fs/memory-budget.js";
+import { ResidentConstruction } from "../fs/shared/root-construction.js";
+import { attemptCleanup, throwCleanupFailures } from "../fs/storage/cleanup.js";
+import { MemoryBudget } from "../fs/shared/memory-budget.js";
 import { PersistentBackend } from "../fs/persistent.js";
 import { filesystemOwnerPlan } from "../fs/protocol.js";
 import { FilesystemError } from "../core/filesystem.js";

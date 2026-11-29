@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance";
 import { acquirePublicationGuard } from "../fs/publication-attachment";
 import { openIdle } from "../fs/idle-owner";
-import { storedNames } from "../fs/idle-database";
+import { storedNames } from "../fs/storage/idle-database";
 import { IndexedDBStorage } from "../fs/indexeddb";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
 

@@ -1,10 +1,10 @@
 import { validateMachineId } from "../core/devices.js";
-import { DirectoryPages, checkDirectoryPage } from "./directory-pages.js";
+import { DirectoryPages, checkDirectoryPage } from "./traversal/directory-pages.js";
 import { LockTable } from "./locks.js";
 import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import { utf8ByteLength } from "../core/utf8-size.js";
-import type { FileIdentity } from "./file-identity.js";
-import type { NodeMetadata } from "./workspace-types.js";
+import type { FileIdentity } from "./storage/file-identity.js";
+import type { NodeMetadata } from "./workspace/workspace-types.js";
 import {
   permissionsFor,
   FilesystemError,

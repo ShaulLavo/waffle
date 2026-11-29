@@ -1,6 +1,6 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { fixturePayloadHooks, coldPublicationRoot } from "./fixtures/publication-storage";
-import { IdentityAllocator, nextReservation } from "../fs/file-identity";
+import { IdentityAllocator, nextReservation } from "../fs/storage/file-identity";
 import { expect, test } from "bun:test";
 import {
   FilesystemClient,

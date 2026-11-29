@@ -5,7 +5,7 @@ import {
   localPublication,
   type PublicationConfiguration,
 } from "../fs/publication-internal.js";
-import { MemoryBudget } from "../fs/memory-budget.js";
+import { MemoryBudget } from "../fs/shared/memory-budget.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import {
@@ -33,8 +33,8 @@ import {
   isWorkerStartupMessage,
   type RuntimeStartupObserver,
 } from "../fs/startup.js";
-import { createWorkspaceVfs } from "../fs/workspace.js";
-import type { WorkspaceVfs } from "../fs/workspace-types.js";
+import { createWorkspaceVfs } from "../fs/workspace/workspace.js";
+import type { WorkspaceVfs } from "../fs/workspace/workspace-types.js";
 import { FilesystemClient, resolveWriteFileMode, type WriteFileMode } from "../fs/client.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";

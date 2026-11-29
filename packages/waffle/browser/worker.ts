@@ -54,7 +54,7 @@ import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
 import { FilesystemClient } from "../fs/client.js";
 import { isRevoked, revokeFilesystem, type FilesystemConnection } from "../fs/protocol.js";
 import { sharedRevoked } from "../fs/shared.js";
-import { registerResolveObservation } from "../fs/resolve-observation.js";
+import { registerResolveObservation } from "../fs/traversal/resolve-observation.js";
 import { Wasi, WasiExit, type Stream } from "../core/index.js";
 import type { TerminalOutputWriter } from "./terminal-output.js";
 import {

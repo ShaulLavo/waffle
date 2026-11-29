@@ -3,10 +3,10 @@ import type {
   IdleWorkspaceReadOptions,
   IdleWorkspaceWalkOptions,
   IdleWorkspaceWalk,
-} from "./idle-workspace.js";
-import { existingDatabase, isWorkspace } from "./idle-database.js";
+} from "./storage/idle-workspace.js";
+import { existingDatabase, isWorkspace } from "./storage/idle-database.js";
 import { IndexedDBStorage, OWNERSHIP_LOST_MESSAGE } from "./indexeddb.js";
-import { restoreTree } from "./persisted-tree.js";
+import { restoreTree } from "./storage/persisted-tree.js";
 import {
   NOTHING_TO_DELETE,
   holdLock,
@@ -14,8 +14,8 @@ import {
   type DeletionClaim,
   type StorageLockManager,
 } from "./storage-maintenance.js";
-import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
-import { IdleWalk } from "./idle-walk.js";
+import { attemptCleanup, throwCleanupFailures } from "./storage/cleanup.js";
+import { IdleWalk } from "./storage/idle-walk.js";
 import type { MemFS, Node } from "./memory.js";
 import { FilesystemError } from "./protocol.js";
 import type { PersistedIndex } from "./storage.js";

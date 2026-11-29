@@ -10,7 +10,7 @@ export {
   type IdleWorkspaceWalk,
   type IdleWorkspaceReadOptions,
   type IdleWorkspaceWalkOptions,
-} from "./fs/idle-workspace.js";
+} from "./fs/storage/idle-workspace.js";
 export type {
   NetConnect,
   NetConnectErrorCode,
@@ -93,7 +93,7 @@ export type {
   WorkspaceTerminal,
   WorkspacePressure,
   HistoryGap,
-} from "./fs/workspace.js";
+} from "./fs/workspace/workspace.js";
 
 export {
   exportWorkspaceArchive,
@@ -101,8 +101,8 @@ export {
   WORKSPACE_EXPORT_LIMITS,
   type WorkspaceExportOptions,
   type ExportRefusal,
-} from "./fs/workspace-export.js";
-export { WorkspaceArchiveError } from "./fs/workspace-archive.js";
+} from "./fs/workspace/workspace-export.js";
+export { WorkspaceArchiveError } from "./fs/workspace/workspace-archive.js";
 
 export type {
   RuntimePrograms,
@@ -117,7 +117,7 @@ export {
   WorkspaceReadContractError,
   type WorkspaceReadStream,
   type WorkspaceReadStep,
-} from "./fs/workspace-stream.js";
+} from "./fs/workspace/workspace-stream.js";
 
 export { CommandStdioError } from "./proc/command.js";
 export type {

@@ -12,7 +12,7 @@ import {
   StagedCommitDriver,
   type CompleteStage,
   type CommittedStorage,
-} from "../fs/safe-staging.js";
+} from "../fs/storage/safe-staging.js";
 
 const request = { digest: "a".repeat(64), length: 1 };
 const recovery = () => ({ envelope: initialEnvelope(1), epoch: 1, index: undefined });

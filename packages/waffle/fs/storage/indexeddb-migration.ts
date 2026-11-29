@@ -6,7 +6,7 @@ import {
   encodeCommit,
   invalidCommit,
   type CommitEnvelope,
-} from "../safe-staging.js";
+} from "./safe-staging.js";
 import {
   chunkError,
   copyLegacyChunks,
@@ -17,7 +17,7 @@ import { INDEXEDDB_FORMAT, LEGACY_STAGED_FORMAT } from "../vfs-format.js";
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
-} from "../namespace-budget.js";
+} from "./namespace-budget.js";
 import {
   exclusiveMaintenanceLock,
   holdLock,

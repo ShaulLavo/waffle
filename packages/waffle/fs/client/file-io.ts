@@ -19,7 +19,7 @@ import {
   typedArraySet,
   typedArraySubarray,
 } from "../../proc/intrinsics/host.ts";
-import { DirtyCapacityError } from "../dirty-admission.js";
+import { DirtyCapacityError } from "../storage/dirty-admission.js";
 import type { ResidentAttachment } from "../publication-attachment.js";
 import {
   PAGE,

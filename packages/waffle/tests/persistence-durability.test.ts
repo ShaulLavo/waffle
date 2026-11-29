@@ -1,5 +1,9 @@
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
+import {
+  nextReservation,
+  storeReservation,
+  type StoredReservation,
+} from "../fs/storage/file-identity";
 import { expect, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent";
 import { MemoryBackend } from "../fs/backend";
