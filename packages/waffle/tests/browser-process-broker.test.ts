@@ -17,6 +17,7 @@ import {
   type ProcessFilesystem,
 } from "../browser/process-broker.js";
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
+import type { DescriptorTransport } from "../browser/process-broker/descriptor-transport.js";
 import type { TerminalOutputs } from "../browser/process-broker/terminal-outputs.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -3073,12 +3074,7 @@ function rejectAdmissionFixture(
     fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
     return;
   }
-  const codec = spyOn(
-    fixture.broker as unknown as { descriptorCodec(): never },
-    "descriptorCodec",
-  ).mockImplementation(() => {
-    throw new Error("codec factory failed");
-  });
+  const codec = failDescriptorCodec(fixture.broker);
   regressionCleanups.push(async () => {
     codec.mockRestore();
   });
@@ -3173,12 +3169,7 @@ test("codec construction failure waits for a valid identity's actual filesystem 
       return fence;
     },
   });
-  const codec = spyOn(
-    fixture.broker as unknown as { descriptorCodec(): never },
-    "descriptorCodec",
-  ).mockImplementation(() => {
-    throw new Error("codec factory failed");
-  });
+  const codec = failDescriptorCodec(fixture.broker);
   regressionCleanups.push(async () => {
     codec.mockRestore();
     release();
@@ -4166,6 +4157,13 @@ for (const cleanup of [
 
 function brokerRootDirectories(broker: BrowserProcessBroker): RootDirectories {
   return Reflect.get(broker, "rootDirectories");
+}
+
+function failDescriptorCodec(broker: BrowserProcessBroker) {
+  const descriptors: DescriptorTransport = Reflect.get(broker, "descriptors");
+  return spyOn(descriptors, "forProcess").mockImplementation(() => {
+    throw new Error("codec factory failed");
+  });
 }
 
 function expectRootOwnersEmpty(broker: BrowserProcessBroker): void {

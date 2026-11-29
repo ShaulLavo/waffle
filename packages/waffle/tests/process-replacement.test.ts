@@ -1897,10 +1897,8 @@ test("a group member that is not parked has its wait record closed by the stop",
 test("a physical stop whose SIGKILL publication throws still terminates the worker", async () => {
   const { f, worker, stop } = await stopTimed();
   const failure = new Error("injected signal publication failure");
-  const publish = spyOn(
-    f.broker as unknown as { publishStopSignal(pid: number): void },
-    "publishStopSignal",
-  );
+  const signals: { publishStopSignal(pid: number): void } = Reflect.get(f.broker, "signals");
+  const publish = spyOn(signals, "publishStopSignal");
   publish.mockImplementation(() => {
     throw failure;
   });
