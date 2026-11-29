@@ -17,23 +17,24 @@ interface WatchClient {
   asyncCall(operation: "watchClose", args: [number]): Promise<void>;
 }
 
-function onWatchAbort(signal: AbortSignal, abort: (() => void) | undefined): () => void {
+function watchAbortRegistration(signal: AbortSignal, abort: (() => void) | undefined) {
   const listener = () => abort?.();
-  signal.addEventListener("abort", listener, { once: true });
-  return () => {
-    // An undetachable listener must no longer retain the watch or its client.
-    abort = undefined;
-    try {
-      unlistenAbort(signal, listener);
-      return;
-    } catch {
-      // Forwarded signals can require their own EventTarget receiver.
-    }
-    try {
-      signal.removeEventListener("abort", listener);
-    } catch {
-      // The listener is already inert. Continue cleanup of the watch.
-    }
+  return {
+    listener,
+    detach() {
+      // An undetachable listener must no longer retain the watch or its client.
+      abort = undefined;
+      try {
+        signal.removeEventListener("abort", listener);
+      } catch {
+        // Adapters can wrap listeners, but a failing adapter must not stop teardown.
+      }
+      try {
+        unlistenAbort(signal, listener);
+      } catch {
+        // A forwarded signal need not accept a native EventTarget call.
+      }
+    },
   };
 }
 
@@ -61,7 +62,9 @@ export class FilesystemWatch {
   ) {
     this.client = client;
     if (!signal) return;
-    this.detachAbort = onWatchAbort(signal, this.abort);
+    const registration = watchAbortRegistration(signal, this.abort);
+    this.detachAbort = registration.detach;
+    signal.addEventListener("abort", registration.listener, { once: true });
     if (signal.aborted) this.abort();
   }
   async read(): Promise<WatchBatch> {

@@ -176,12 +176,12 @@ async function disposeParkedWatch({
     expect(Reflect.get(client, "watchers")?.size).toBe(0);
     if (deferred) owned.expectDeferredDisposal();
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-    if (!forwarded) expect(removed).not.toHaveBeenCalled();
+    expect(removed).toHaveBeenCalledTimes(1);
     controller.abort();
     await watcher.close();
     expect(calls.filter((operation) => operation === "watchClose")).toEqual([]);
     await owned.expectFinalDisposal();
-    if (!forwarded) expect(removed).not.toHaveBeenCalled();
+    expect(removed).toHaveBeenCalledTimes(1);
   } finally {
     removed.mockRestore();
     await owned.close();
@@ -215,6 +215,59 @@ test("public close removes a forwarded listener and closes the service watch", a
     await owned.close();
   }
 });
+
+function wrapSignalListeners(signal: AbortSignal): () => number {
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  const wrappers = new Map<EventListenerOrEventListenerObject, EventListener>();
+  let calls = 0;
+  signal.addEventListener = (
+    ...[type, listener, options]: Parameters<AbortSignal["addEventListener"]>
+  ) => {
+    if (typeof listener !== "function") {
+      add(type, listener, options);
+      return;
+    }
+    const wrapped: EventListener = (event) => {
+      calls++;
+      listener(event);
+    };
+    wrappers.set(listener, wrapped);
+    add(type, wrapped, options);
+  };
+  signal.removeEventListener = (
+    ...[type, listener, options]: Parameters<AbortSignal["removeEventListener"]>
+  ) => {
+    const wrapped = listener && wrappers.get(listener);
+    if (listener) wrappers.delete(listener);
+    remove(type, wrapped ?? listener, options);
+  };
+  return () => calls;
+}
+
+test.each(["close", "dispose"])(
+  "%s removes the abort adapter's registered wrapper",
+  async (kind) => {
+    const owned = fixture();
+    const controller = new AbortController();
+    const wrapperCalls = wrapSignalListeners(controller.signal);
+    try {
+      const root: number = await owned.client.asyncCall("preopen", ["/"]);
+      const watch = await owned.client.watch(root, { signal: controller.signal });
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+      if (kind === "dispose") {
+        owned.client.dispose();
+        await owned.expectFinalDisposal();
+      } else await watch.close();
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      controller.abort();
+      expect(wrapperCalls()).toBe(0);
+      await expect(watch.next()).resolves.toEqual({ kind: "closed", events: [] });
+    } finally {
+      await owned.close();
+    }
+  },
+);
 
 test("disposal disarms a listener it cannot remove and closes unrelated watches", async () => {
   const owned = fixture();
@@ -262,7 +315,7 @@ test("public close detaches the listener and reports a real service watchClose e
     expect(failure).toMatchObject({ errno: 5 });
     await watcher.close();
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-    expect(removed).not.toHaveBeenCalled();
+    expect(removed).toHaveBeenCalledTimes(1);
     expect(closeRequests).toBe(1);
     expect(calls.filter((operation) => operation === "watchClose")).toEqual(["watchClose"]);
     await expect(watcher.next()).resolves.toEqual({ kind: "closed", events: [] });
