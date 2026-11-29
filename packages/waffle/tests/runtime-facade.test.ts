@@ -1514,7 +1514,7 @@ test("facade initial browser graph keeps process services and interrupt compilat
   expect(processInputs).toEqual([]);
   expect(
     inputs.filter((path) =>
-      /browser\/(?:run-command|command-input|process-broker)\.ts$/.test(path),
+      /browser\/(?:(?:run-command|command-input|process-broker)\.ts$|process-broker\/)/.test(path),
     ),
   ).toEqual([]);
   expect(inputs.filter((path) => /(?:^|\/)(?:network|native)\//.test(path))).toEqual([]);
