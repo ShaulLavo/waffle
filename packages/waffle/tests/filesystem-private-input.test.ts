@@ -1,3 +1,5 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
+import { clientAllocator } from "./fixtures/filesystem-client-internals.js";
 import { expect, test } from "bun:test";
 import {
   FilesystemClient,
@@ -615,13 +617,7 @@ function served(backend: MemoryBackend = new ProbeBackend()) {
       return peer;
     },
     session(identity: FilesystemConnection = root.client) {
-      const sessions = Reflect.get(service, "sessions") as Set<{
-        connection: FilesystemConnection;
-        requests: FilesystemRequestMemory;
-        responses: Map<number, { kind: string; bytes?: Uint8Array }>;
-        pending: Map<number, FilesystemRequestBuffer>;
-        privateInputs: Map<number, Uint8Array>;
-      }>;
+      const sessions = serviceSessions(service);
       for (const session of sessions) if (session.requests === identity.requests) return session;
       for (const session of sessions)
         if (session.requests.control === identity.requests.control) return session;
@@ -777,7 +773,7 @@ test("an admitted client section fences retirement and refunds any late private 
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const exit = peer.beginTransfer();
     revokeFilesystem(peer.connection);
     f.service.sweep();
@@ -828,9 +824,10 @@ for (const [name, operation, length] of [
       expect(completion.cells[0]).toBe(State.Overflow);
       expect(completion.cells[2]).toBe(length);
       const response = f.session().responses.get(completion.id);
-      expect(response?.bytes?.length).toBe(length);
-      expect(response?.bytes?.buffer).not.toBe(f.backend.held!.buffer);
-      expect(response?.bytes?.buffer.byteLength).toBe(length);
+      if (response?.kind !== "bytes") throw new Error("missing overflow bytes");
+      expect(response.bytes.length).toBe(length);
+      expect(response.bytes.buffer).not.toBe(f.backend.held!.buffer);
+      expect(response.bytes.buffer.byteLength).toBe(length);
       expect(f.session().privateInputs.size).toBe(0);
       const value: Uint8Array = await completion.value();
       expect(value.length).toBe(length);
@@ -906,7 +903,8 @@ test("a non-aliased overflow keeps the backend result without a copy", async () 
     const completion = f.client.submit("echo-other", [], new Uint8Array(70_000));
     await until(() => completion.ready, "overflow response");
     const response = f.session().responses.get(completion.id);
-    expect(response?.bytes?.buffer.byteLength).toBe(4096);
+    if (response?.kind !== "bytes") throw new Error("missing overflow bytes");
+    expect(response.bytes.buffer.byteLength).toBe(4096);
     completion.release();
     await until(() => f.session().responses.size === 0, "discard");
   } finally {
@@ -998,7 +996,7 @@ test("a mismatched payload closes the transport without a per-message refund", a
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const charged = requestBudgetBytes(memory.budget);
     const wrong = new ArrayBuffer(69_999);
@@ -1020,7 +1018,7 @@ test("a missing payload closes the transport as a protocol failure", async () =>
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     postRaw(peer.connection, buffer);
     await until(() => !!requestTransportError(memory), "protocol close");
@@ -1036,7 +1034,7 @@ test("malformed lengths in private content complete with errno 28 and refund", a
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const cells = requestCells(buffer);
     cells[1] = 70_001;
@@ -1060,7 +1058,7 @@ test("a duplicate pending private request is a protocol failure and earns no ref
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     f.backend.gatePrepare = true;
     const buffer = allocator.allocate(1024, 70_000);
     const packed = pack({ operation: "gated", args: [] });
@@ -1124,7 +1122,7 @@ test("a replayed private message after completion and block reuse is stale", asy
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const cells = requestCells(buffer);
     const packed = pack({ operation: "echo-other", args: [] });

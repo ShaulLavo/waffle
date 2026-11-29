@@ -32,12 +32,16 @@ async function bundle(entry: string) {
                     loader: "ts",
                   };
                 if (!replaced.has(relative)) return;
+                const contents = execFileSync(
+                  "git",
+                  ["show", `${revision}:packages/waffle/${relative}`],
+                  { encoding: "utf8" },
+                );
                 return {
-                  contents: execFileSync(
-                    "git",
-                    ["show", `${revision}:packages/waffle/${relative}`],
-                    { encoding: "utf8" },
-                  ),
+                  contents:
+                    relative === "browser/process-broker.ts"
+                      ? contents.replace('"./worker-pool.js"', '"./process-broker/worker-pool.js"')
+                      : contents,
                   loader: "ts",
                 };
               });

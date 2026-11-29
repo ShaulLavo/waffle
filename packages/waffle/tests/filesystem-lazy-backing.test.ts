@@ -333,13 +333,12 @@ test("an immediate read across an attached and an absent segment changes nothing
   await rig.client.asyncCall("writeFile", ["/target"], new Uint8Array(PAGE * 2).fill(0x81));
   await settle();
   const { fs, node } = await unattachedClient(rig, "target", cleanups);
-  const owner = rig.backend.shared as unknown as {
-    pages: Int32Array;
-    pageAt(slot: number, logical: number): number;
-    fileSlot(handle: number): number;
+  const owner = rig.backend.shared;
+  const { backing } = owner as unknown as {
+    backing: { pageAt(slot: number, logical: number): number };
   };
   const slot = owner.fileSlot(node);
-  const physical = [0, 1].map((logical) => owner.pages[owner.pageAt(slot, logical)]! - 1);
+  const physical = [0, 1].map((logical) => owner.pages[backing.pageAt(slot, logical)]! - 1);
   // The fixture really spans two segments: the first page is one this client holds.
   expect(physical[0]).toBeLessThan(4096);
   expect(physical[1]).toBeGreaterThanOrEqual(4096);

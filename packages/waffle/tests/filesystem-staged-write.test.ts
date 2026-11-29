@@ -11,7 +11,7 @@ import {
 } from "../fs";
 import { DirtyCapacityError } from "../fs/dirty-admission";
 import { nextReservation, storeReservation, type StoredReservation } from "../fs/file-identity";
-import { State } from "../fs/protocol";
+import { FilesystemSection, State } from "../fs/protocol";
 import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage";
 import { CommandStdio } from "../proc/command-stdio";
 import { fixturePayloadHooks } from "./fixtures/publication-storage";
@@ -462,17 +462,17 @@ test("an interrupted commit is settled without resetting counts or reusing its a
     const { fs, node } = await unattachedClient(rig, "target", cleanups);
     const bytes = new Uint8Array(PAGE).fill(fill);
     await stage(fs, node, bytes, offset);
-    const internals = fs as unknown as {
+    const io = Reflect.get(fs, "io") as {
       stagedWrites: Map<number, { completion: { cells: Int32Array } }>;
       section: { enter(): void; exit(): void };
     };
     // The agent dies inside its counted section, mid-commit.
-    internals.section.enter();
-    boundary(internals.stagedWrites.get(node)!.completion.cells, fs);
+    io.section.enter();
+    boundary(io.stagedWrites.get(node)!.completion.cells, fs);
     fs.connection.port.postMessage = () => {};
     reapFilesystem(fs.connection);
     rig.service.sweep();
-    return { fs, node, bytes, section: internals.section };
+    return { fs, node, bytes, section: io.section };
   };
   const before = owner.revision(reader.node)!;
   // Never reached its commit point: the owner withdraws the stage and nothing changed.
@@ -519,7 +519,18 @@ test("an interrupted commit is settled without resetting counts or reusing its a
 
 test("a late or repeated settle of an old stage cannot touch a newer stage, newer bytes or a reused file", () => {
   const identity = createFilesystemIdentity(undefined, SHARED_SEGMENT_BYTES * 2);
-  const owner = new SharedFilesystemState(identity.shared, identity.maxBytes);
+  let entries = 0;
+  const section = new FilesystemSection(identity, () => {
+    entries++;
+    return false;
+  });
+  const owner = new SharedFilesystemState(
+    identity.shared,
+    identity.maxBytes,
+    undefined,
+    identity.segments,
+    section,
+  );
   owner.register(1, file(1, SHARED_SEGMENT_BYTES), new Uint8Array(SHARED_SEGMENT_BYTES));
   owner.register(2, file(2, PAGE * 4), new Uint8Array(PAGE * 4).fill(0x11));
   const [built] = owner.takeNewSegments();
@@ -561,7 +572,12 @@ test("a late or repeated settle of an old stage cannot touch a newer stage, newe
   // The newer stage: committed by Y. Its gate is closed and its bytes are not applied yet.
   const newBytes = new Uint8Array(PAGE).fill(0x32);
   const newCells = prepared();
+  // Any queued stage triggers the release lock during growth, even on a different slot.
+  const pending = owner.stageWrite(1, 0, false, new Uint8Array(1), prepared());
+  entries = 0;
   const newStage = owner.stageWrite(2, PAGE, false, newBytes.slice(), newCells);
+  expect(entries).toBe(3); // Global admission, growth settlement, version reservation.
+  owner.settleStagedWrite(pending);
   expect(clientY.commitStagedWrite(slot, 2, newCells, newBytes, false, PAGE, epoch, live, 9)).toBe(
     PAGE * 2,
   );
@@ -573,7 +589,16 @@ test("a late or repeated settle of an old stage cannot touch a newer stage, newe
   expect(gated()).toBe(true);
   expect(Atomics.load(newCells, 0)).toBe(State.Committed);
   expect(Atomics.load(oldCells, 0)).toBe(State.Committed);
+  let headerReads = 0;
+  Object.defineProperty(newStage, "cells", {
+    get() {
+      // Acquisition checks the state and applies the position. Settlement must not read again.
+      if (++headerReads > 2) throw new Error("stage header was already released");
+      return newCells;
+    },
+  });
   owner.settleStagedWrite(newStage);
+  expect(headerReads).toBe(2);
   expect(gated()).toBe(false);
   expect([read(0), read(PAGE), read(PAGE * 2)]).toEqual([0x21, 0x32, 0x11]);
   // Newer content, then both stages settle late again. Neither replays its bytes, even if its
@@ -798,21 +823,29 @@ test("a stage the owner cannot prepare fails once with its errno and changes not
   const owner = rig.backend.shared;
   const before = owner.revision(node)!;
   // The write needs growth into segment 2, and the platform refuses that construction.
-  const internals = owner as unknown as { ensureSegment(segment: number): void };
-  const ensure = internals.ensureSegment;
-  internals.ensureSegment = function (this: typeof owner, segment: number) {
-    if (segment === 2) throw new RangeError("injected segment refusal");
+  const { backing } = owner as unknown as { backing: { ensureSegment(segment: number): void } };
+  const ensure = backing.ensureSegment;
+  let refusals = 0;
+  backing.ensureSegment = function (this: typeof backing, segment: number) {
+    if (segment === 2) {
+      refusals++;
+      throw new RangeError("injected segment refusal");
+    }
     return Reflect.apply(ensure, this, [segment]);
   };
   const used = owner.resources().usedBytes;
   const bytes = new Uint8Array(PAGE).fill(0x95);
   const at = SHARED_SEGMENT_BYTES;
   let result = -6;
-  for (let attempt = 0; attempt < 6 && result === -6; attempt++) {
-    result = fs.tryWrite(node, [bytes], at);
-    if (result === -6) await untilReady(fs, node, true);
+  try {
+    for (let attempt = 0; attempt < 6 && result === -6; attempt++) {
+      result = fs.tryWrite(node, [bytes], at);
+      if (result === -6) await untilReady(fs, node, true);
+    }
+    expect(refusals).toBe(1);
+  } finally {
+    backing.ensureSegment = ensure;
   }
-  internals.ensureSegment = ensure;
   expect(result).toBe(-51);
   expect(owner.revision(node)).toBe(before);
   expect(owner.resources().usedBytes).toBe(used);

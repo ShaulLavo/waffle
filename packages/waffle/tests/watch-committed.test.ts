@@ -1,5 +1,5 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent.js";
 import { nextReservation } from "../fs/file-identity.js";
 import { coldPublicationRoot, fixturePayloadHooks } from "./fixtures/publication-storage.js";
@@ -797,6 +797,63 @@ test("guest watch_ready is non-consuming across idle, partial drains and later c
   expect(h.guest.close(first)).toBe(0);
   h.write("/dir/a", 5);
   expectReady(h, 0);
+});
+
+test("a planned write drains earlier direct watch records and allocates one version per write", async () => {
+  const f = await fixture();
+  try {
+    const direct = await file(f.guest, f.guestRoot, "direct");
+    const planned = await file(f.page, f.root, "planned");
+    await f.guest.asyncCall("resize", [direct, 1, false]);
+    await f.page.asyncCall("resize", [planned, 1, false]);
+    const watch = await f.page.watch(f.root);
+    const shared = f.backend.shared;
+    const available = shared.identities.available;
+    const cursor = shared.watch.sequence;
+    expect(f.guest.tryWrite(direct, [new Uint8Array([1])], 0)).toBe(1);
+    expect(await f.page.asyncCall("write", [planned, 0], new Uint8Array([2]))).toBe(1);
+    expect(available - shared.identities.available).toBe(2n);
+    expect(shared.watch.sequence - cursor).toBe(3);
+    expect((await watch.read()).events.map((event) => event.name)).toEqual(["direct", "planned"]);
+    await watch.close();
+  } finally {
+    await f.close();
+  }
+});
+
+test("ordinary backend watch failure clears suppression on the same shared state", () => {
+  const backend = new MemoryBackend();
+  backend.execute("writeFile", ["/file"], new Uint8Array([1]));
+  const root = backend.fs.preopen("/");
+  const path = backend.fs.resolve(root, "file");
+  if (typeof path === "number" || path.node === undefined) throw new Error("missing file");
+  const handle = path.node;
+  const shared = backend.shared;
+  const failure = new Error("ordinary watch delivery failed");
+  const deliver = spyOn(shared.watch, "effects").mockImplementation(() => {
+    throw failure;
+  });
+  shared.watch.retain();
+  try {
+    expect(shared.publication).toBeUndefined();
+    expect(() => backend.execute("write", [handle, 0], new Uint8Array([2]))).toThrow(failure);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const cursor = shared.watch.sequence;
+    const before = shared.identity(handle);
+    const mode = shared.stat(handle)?.mode;
+    if (!before || mode === undefined) throw new Error("missing file identity or mode");
+    const available = shared.identities.available;
+    const records = shared.mutate(undefined, undefined, () => {
+      expect(shared.write(handle, [new Uint8Array([3])], 0)).toBe(1);
+      return shared.watch.read(cursor);
+    });
+    expect(shared.identity(handle)?.version).not.toBe(before.version);
+    expect(available - shared.identities.available).toBe(1n);
+    expect(records).toEqual([{ kind: "metadata", file: before.id, mode }]);
+  } finally {
+    shared.watch.release();
+    deliver.mockRestore();
+  }
 });
 
 test("guest watch_ready retains overflow and end until the registration closes", () => {

@@ -42,6 +42,7 @@ test("Python catalog picks retain one canonical definition, source, and payload 
   assert.ok(program);
   assert.equal(program.path, PYTHON_PATH);
   assert.equal(program.argv0, PYTHON_ARGV0);
+  assert.equal(program.launch, undefined);
   assert.deepEqual(program.aliases, ["/usr/bin/python3", "/bin/python3"]);
   for (const name of ["python", PYTHON_PATH, "/usr/bin/python3", "/bin/python3"]) {
     const picked = catalog.pick(name);

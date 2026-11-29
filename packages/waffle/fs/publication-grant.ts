@@ -323,7 +323,6 @@ export class ResidentGrantCell {
 /** Owns real retained descriptions and the sole publication order, not a second tree. */
 export class ResidentGrantAuthority {
   readonly instance = crypto.randomUUID();
-  workspaceHost: import("./publication-workspace.js").WorkspaceHost | undefined;
   private descriptions = new Map<string, RetainedDescription>();
   private sessions = new Map<string, AuthoritySession>();
   private outstanding: OutstandingGrant = { kind: "idle" };
@@ -334,6 +333,7 @@ export class ResidentGrantAuthority {
     readonly backend: MemoryBackend,
     readonly epoch: Int32Array,
     readonly workspace: string,
+    readonly workspaceHost: import("./publication-workspace.js").WorkspaceHost,
   ) {
     if (!backend.shared.publication) throw new FilesystemError(58);
   }

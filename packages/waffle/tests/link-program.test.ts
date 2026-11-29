@@ -931,11 +931,11 @@ test("data GOT accepts any typed core address export; absent providers fail", as
   );
 });
 
-for (const [symbol, bounds, ok] of [
-  ["__stack_low", [0, 65536], true],
-  ["__stack_high", [0, 131072], true],
-  ["__stack_high", [0, 131073], false],
-  ["stdout", [0, 65536], true],
+for (const [symbol, bounds, expected] of [
+  ["__stack_low", [0, 65536], 0],
+  ["__stack_high", [0, 131072], 131072],
+  ["__stack_high", [0, 131073], undefined],
+  ["stdout", [0, 65536], 32],
 ] as const) {
   test(`stack bound GOT ${symbol} ${bounds.join("..")} may sit on a memory edge`, async () => {
     const input = source();
@@ -944,14 +944,13 @@ for (const [symbol, bounds, ok] of [
       core: { ...input.core, source: core({ stackBounds: bounds }) },
       libraries: [{ ...input.libraries[0]!, source: side(symbol) }],
     });
-    if (!ok) {
+    if (expected === undefined) {
       const group = instantiateLinkPlan(plan, host());
       expectPoisoned(group, "outside core memory");
       return;
     }
     const group = instantiateLinkPlan(plan, host());
     group.initialize();
-    const expected = symbol === "stdout" ? 32 : symbol === "__stack_low" ? bounds[0] : bounds[1];
     expect((group.libraries[0]!.instance.exports.got as WebAssembly.Global).value).toBe(expected);
     group.dispose();
   });

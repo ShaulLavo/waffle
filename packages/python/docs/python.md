@@ -1,17 +1,20 @@
 # Python
 
-`@waffle/python` prepares the official CPython 3.15.2 `wasm32-wasip1` interpreter for the Waffle runtime the page already owns. The public installer is `installPython`; it borrows the caller's runtime and generic launcher.
+`@waffle-os/python` prepares the official CPython 3.15.2 `wasm32-wasip1` interpreter for the Waffle runtime the page already owns. The public installer is `installPython`; it borrows the caller's runtime and generic launcher.
 
 ```ts
-import { installPython } from "@waffle/python/install";
+import { installPython } from "@waffle-os/python/install";
 const python = await installPython(runtime, { launcher });
 // Spawn /usr/bin/python or /usr/bin/python3 with the existing process controller.
 await python.dispose();
 ```
 
 `installPython` is the production composition with Waffle's generic installer. It uses
-`createPythonPackage`, whose launch policy sets PWD so requested cwd wins over missing or
-stale PWD. Lower-level `createPythonProgram` remains the payload/source implementation.
+`createPythonPackage` with no per-program launcher override; the interpreter links
+Waffle's shared Preview 1 command-cwd startup object (`waffle-command-cwd.o`) so the
+kernel's requested cwd establishes libc cwd before `main` while ordinary `env.PWD`
+passes through unchanged. Lower-level `createPythonProgram` remains the payload/source
+implementation.
 
 The canonical program path is `/usr/bin/python`. `/usr/bin/python3` and `/bin/python3` are aliases of that same program, so a shell can find `python3` through `/usr/bin` or `/bin` on PATH. Its fixed CPython argv0 is `/cross-build/wasm32-wasip1/python.wasm`. `createPythonProgram` is lazy: construction does not fetch the interpreter or payload. The first `source()` call loads the interpreter and prepares the payload, and concurrent calls share that work.
 

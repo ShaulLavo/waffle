@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WASI } from "node:wasi";
+import { runWasiCommand } from "../../../tools/program-wasi-command.ts";
 import { nlCases, type NlCase } from "../fixtures/nl-cases.ts";
 
 const environment = { ...process.env, LC_ALL: "C", LANG: "C", LANGUAGE: "en_US", TZ: "UTC" };
@@ -15,18 +15,16 @@ function inputBytes(value: NlCase["input"]): Uint8Array {
 }
 
 async function runGuest(path: string, args: string[]) {
-  const wasi = new WASI({
-    version: "preview1",
-    args: ["nl"].concat(args),
-    env: { ...environment, PWD: "/" },
-    preopens: { "/": process.cwd() },
-    returnOnExit: true,
-  });
+  const env = Object.fromEntries(
+    Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
   const module = await WebAssembly.compile(readFileSync(path));
-  const instance = await WebAssembly.instantiate(module, {
-    wasi_snapshot_preview1: wasi.wasiImport,
+  process.exitCode = runWasiCommand(module, {
+    cwd: "/",
+    args: ["nl"].concat(args),
+    env,
+    preopens: { "/": process.cwd() },
   });
-  process.exitCode = wasi.start(instance);
 }
 
 export interface OracleResult {

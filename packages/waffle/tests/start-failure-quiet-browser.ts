@@ -31,6 +31,7 @@ function assert(value: unknown, message: string): asserts value {
 function executableModule(start = true, parent = false): WebAssembly.Module {
   const name = (text: string) => [text.length].concat(Array.from(new TextEncoder().encode(text)));
   const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
+  const nonParentExportCount = start ? 2 : 1;
   return new WebAssembly.Module(
     new Uint8Array(
       [0, 97, 115, 109, 1, 0, 0, 0].concat(
@@ -52,7 +53,7 @@ function executableModule(start = true, parent = false): WebAssembly.Module {
         section(5, [1, 0, 1]),
         section(
           7,
-          [parent ? 4 : start ? 2 : 1].concat(
+          [parent ? 4 : nonParentExportCount].concat(
             name("memory"),
             [2, 0],
             start ? name("_start").concat([0, parent ? 2 : 0]) : [],
@@ -76,6 +77,12 @@ async function disposeFixture(
     pipe.dispose();
     for (const port of ports) port.close();
   }
+}
+
+function workerStage(stage: QuietFailureStage): QuietFailureRequest["stage"] {
+  if (stage === "nested") return "parent";
+  if (stage === "missing-start") return "missing-start";
+  return "adapter-entry";
 }
 
 /** Shared by Bun host tests and the three real-browser process suites. */
@@ -175,12 +182,7 @@ export async function browserQuietStartFailure(
           module: context.module,
           args: [],
           env: {},
-          stage:
-            stage === "nested"
-              ? "parent"
-              : stage === "missing-start"
-                ? "missing-start"
-                : "adapter-entry",
+          stage: workerStage(stage),
         },
         onMessage(message) {
           if (

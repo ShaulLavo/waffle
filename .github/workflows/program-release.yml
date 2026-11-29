@@ -80,8 +80,6 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: ${{ env.NODE_VERSION }}
       - uses: ./.github/actions/program-optimizer
-      - uses: ./.github/actions/setup-wasmtime
-        if: contains(format(',{0},', inputs.families), ',python,')
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
@@ -134,7 +132,6 @@ jobs:
           directories=$(bun scripts/program-release.ts --list --families "$FAMILIES")
           for directory in $directories; do
             if [ "$directory" = python ]; then
-              export PATH="$HOME/downloader/bin:$PATH"
               producer="$RUNNER_TEMP/waffle-python-producer"
               node packages/python/scripts/build-python.ts --output "$producer" \
                 --work "$RUNNER_TEMP/waffle-python-build"

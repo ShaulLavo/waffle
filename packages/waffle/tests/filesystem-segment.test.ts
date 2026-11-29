@@ -35,16 +35,16 @@ const file = (ino: number, size: number) => ({
 });
 /** Refuses the owner's next `count` new segment constructions, as a native RangeError would. */
 function refuseSegments(state: SharedFilesystemState, refused: (attempt: number) => boolean) {
-  const target = state as unknown as { ensureSegment(segment: number): void };
-  const ensure = target.ensureSegment;
+  const { backing } = state as unknown as { backing: { ensureSegment(segment: number): void } };
+  const ensure = backing.ensureSegment;
   let attempts = 0;
-  target.ensureSegment = function (this: SharedFilesystemState, segment: number) {
-    if (segment > 0 && !this.segments[segment] && refused(++attempts))
+  backing.ensureSegment = function (this: typeof backing, segment: number) {
+    if (segment > 0 && !state.segments[segment] && refused(++attempts))
       throw new RangeError("injected segment refusal");
     return Reflect.apply(ensure, this, [segment]);
   };
   return () => {
-    target.ensureSegment = ensure;
+    backing.ensureSegment = ensure;
   };
 }
 

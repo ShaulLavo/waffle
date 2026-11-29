@@ -1716,7 +1716,7 @@ The Rust socket module is not a guest import namespace. Its virtual loopback com
 Process workers can call `FilesystemClient.walkOpen(directory, plan)`,
 `walkPage(cursor, { grant, maxEntries })`, `walkRelease(grants)` and
 `walkClose(cursor)`. These are service operations, not guest WebAssembly imports
-or page filesystem capabilities. Types live in `fs/walk.ts`; `fs/glob.ts` provides
+or page filesystem capabilities. Types live in `fs/walk.ts`; `fs/traversal/glob.ts` provides
 the shared pure glob compiler. The existing session and directory capability
 supply all authority.
 

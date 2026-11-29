@@ -73,21 +73,8 @@ for (const [name, pkg] of Object.entries(envSource.packages)) {
 }
 assert.equal(envProvenance.repository, envSource.repository);
 assert.equal(envProvenance.revision, envSource.revision);
-function historicalEnvSource(path: string, source: string): string {
-  if (path === "Cargo.toml") {
-    return source
-      .replace("waffle-process-consumer", "shell-wasi-process")
-      .replace("../../../process-consumer", "../../shell/wasi-process");
-  }
-  if (path === "src/wasi_support.rs" || path === "wasi.patch") {
-    return source
-      .replaceAll("waffle_process_consumer", "shell_wasi_process")
-      .replaceAll("inherited_descriptors", "inherited_shell_descriptors");
-  }
-  return source;
-}
 for (const [path, digest] of Object.entries(envProvenance.files)) {
-  const source = historicalEnvSource(path, await readFile(resolve(envDirectory, path), "utf8"));
+  const source = await readFile(resolve(envDirectory, path), "utf8");
   assert.equal(
     createHash("sha256").update(source).digest("hex"),
     digest,
