@@ -50,8 +50,6 @@ export const coreutilsPackageNames = coreutilsNames.filter(
 /** Programs that publish an optional function-name sidecar for trap diagnostics. */
 export const symbolPrograms: ReadonlySet<string> = new Set(["echo"]);
 
-const pendingCommandCwd: ReadonlySet<string> = new Set(["clear"].concat(checksumNames));
-
 export function verificationOptions(name: string) {
-  return pendingCommandCwd.has(name) ? {} : { commandCwd: "shared" as const };
+  return name === "clear" ? {} : { commandCwd: "shared" as const };
 }

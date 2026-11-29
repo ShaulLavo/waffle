@@ -21,7 +21,7 @@ import {
 } from "./build-config.ts";
 import { stageFamilyPrograms } from "./build-family.ts";
 import { prepareChecksumSource } from "./prepare-checksum-source.ts";
-import { checksumNames } from "./programs.ts";
+import { checksumNames, verificationOptions } from "./programs.ts";
 
 const manifest = resolve(packageRoot, "crates/checksums/Cargo.toml");
 // The isolated workspace has its own lockfile, so it keeps its own Cargo target.
@@ -34,7 +34,10 @@ function cargoJobs(): string {
 /** Builds each checksum guest with only its English catalogs into the family release directory. */
 export function buildChecksums() {
   const ownedSource = prepareChecksumSource();
-  const env = { ...wasiBuildEnvironment(familyRecipe, cargoTarget), ...programReleaseEnvironment };
+  const env = {
+    ...wasiBuildEnvironment(familyRecipe, cargoTarget, { commandCwd: true }),
+    ...programReleaseEnvironment,
+  };
   const jobs = `-j${cargoJobs()}`;
   for (const name of checksumNames) {
     const buildEnv = prepareProgramLocales({
@@ -62,7 +65,7 @@ export function buildChecksums() {
       ],
     );
     execFileSync(command, args, { cwd: workspaceRoot, env: buildEnv, stdio: "inherit" });
-    verifyWasiGuest(resolve(releaseDirectory, `${name}.wasm`));
+    verifyWasiGuest(resolve(releaseDirectory, `${name}.wasm`), verificationOptions(name));
   }
 }
 
