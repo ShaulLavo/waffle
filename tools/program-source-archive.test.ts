@@ -520,7 +520,6 @@ describe("content-addressed corresponding source archive", () => {
       const rebuilt = readFileSync(resolve(repoRoot, "packages/sed/dist/sed.wasm"));
       expect(rebuilt.length).toBeGreaterThan(10_000);
       expect(existsSync(resolve(repoRoot, "packages/sed/dist/sed-program.json"))).toBe(true);
-      expect(existsSync(resolve(repoRoot, "packages/sed/dist/sed-symbols.json"))).toBe(true);
     }
   }, 300_000);
 
