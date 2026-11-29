@@ -2,7 +2,7 @@
 import {
   DIAGNOSTIC_STALL_TIMEOUT_MS,
   drainDiagnostic,
-} from "@waffle-os/runtime/browser/diagnostic";
+} from "@waffle-os/runtime/adapter/node";
 /** @compileFixture Called outside the import graph by generated pages or compiler probes. */
 export const diagnosticStallTimeout: number = DIAGNOSTIC_STALL_TIMEOUT_MS;
 /** @compileFixture Called outside the import graph by generated pages or compiler probes. */

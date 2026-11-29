@@ -1,22 +1,4 @@
 export { createRuntime } from "./runtime.js";
-export {
-  storedWorkspaces,
-  openIdleWorkspace,
-  deleteWorkspace,
-  type StoredWorkspaceSelection,
-  type IdleWorkspace,
-  type StoredWorkspaceEntry,
-  type IdleWorkspacePage,
-  type IdleWorkspaceWalk,
-  type IdleWorkspaceReadOptions,
-  type IdleWorkspaceWalkOptions,
-} from "./fs/storage/idle-workspace.js";
-export type {
-  NetConnect,
-  NetConnectErrorCode,
-  NetOutboundStream,
-  NetOutboundTarget,
-} from "./browser/net/outbound.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
 export {
   DurableWriteError,
@@ -42,11 +24,7 @@ export type {
   RuntimeNetworkLookupOptions,
   RuntimeNetworkLookupResult,
   RuntimeFilesystem,
-  RuntimeSupervisor,
-  RuntimeConsumer,
   ProcessService,
-  RootDescendantPreparation,
-  RootPreparationCompletion,
   WorkerMemoryObservation,
   ProcessStartState,
   ProcessStartStep,
@@ -55,12 +33,9 @@ export type {
   OperationPhase,
   OperationResult,
   OperationSummary,
-  ProgramDefinition,
   ProgramLoadState,
-  GuestLauncher,
   RuntimeHostIdentity,
   RuntimeProcessIdentity,
-  RuntimeProcessContext,
   ProcessAdmissionEvent,
   ProcessAdmissionObserver,
   RuntimeStartupStage,
@@ -71,7 +46,6 @@ export type {
   CommandResult,
 } from "./runtime.js";
 export type {
-  SharedFilesystemOptions,
   SharedFilesystemState,
   SharedFilesystemStatus,
   SharedFilesystemStateObserver,
@@ -121,15 +95,6 @@ export type {
   HistoryGap,
 } from "./fs/workspace/workspace.js";
 
-export {
-  exportWorkspaceArchive,
-  WorkspaceExportError,
-  WORKSPACE_EXPORT_LIMITS,
-  type WorkspaceExportOptions,
-  type ExportRefusal,
-} from "./fs/workspace/workspace-export.js";
-export { WorkspaceArchiveError } from "./fs/workspace/workspace-archive.js";
-
 export type {
   RuntimePrograms,
   ProgramHandle,
@@ -137,13 +102,6 @@ export type {
   ProgramMode,
   ProgramsOptions,
 } from "./programs/collection.js";
-
-export {
-  openWorkspaceRead,
-  WorkspaceReadContractError,
-  type WorkspaceReadStream,
-  type WorkspaceReadStep,
-} from "./fs/workspace/workspace-stream.js";
 
 export { CommandStdioError } from "./proc/command.js";
 export type {
@@ -167,10 +125,8 @@ export {
   declareSharedMemoryPlatform,
   SharedMemoryAdmissionError,
   declareModuleMemory,
-  createSharedControlAllocator,
 } from "./memory/index.js";
 export type {
-  SharedControlGrant,
   ReservedBytes,
   WasmPages,
   CountedKinds,

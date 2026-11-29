@@ -49,7 +49,7 @@ bun add @waffle-os/runtime
 
 Then:
 
-1. Add `fs-worker.ts` (`import "@waffle-os/runtime/browser/fs-worker";`) and the example above as `app.ts`.
+1. Add `fs-worker.ts` (`import "@waffle-os/runtime/workers/fs";`) and the example above as `app.ts`.
 2. Bundle both entries with `bun build ./app.ts ./fs-worker.ts --outdir ./public --target browser --splitting`.
 3. Serve `public/` with the `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers, then open the page and its console. The runtime needs `SharedArrayBuffer`, which browsers give only to cross-origin isolated pages.
 

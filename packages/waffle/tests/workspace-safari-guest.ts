@@ -2,7 +2,7 @@ import {
   FilesystemClient,
   createWorkspaceVfs,
   type FilesystemConnection,
-} from "@waffle-os/runtime/fs";
+} from "@waffle-os/runtime/adapter/worker";
 
 export type WorkspaceSafariGuestRequest =
   | { connection: FilesystemConnection }
