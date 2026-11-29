@@ -35,11 +35,14 @@ assert.equal(error.message, "Cannot install git: a different filesystem entry al
 assert.equal(typeof installGitProgram, "function");
 const prepared = await import("@waffle-os/runtime/programs");
 const source = await import("./source-catalog.ts");
-const family = source.defineProgramPackage({ name: "mixed", programs: [{ path: "/bin/mixed", source: async () => new Uint8Array() }] });
+const definition = { name: "mixed", programs: [{ path: "/bin/mixed", source: async () => new Uint8Array() }] };
+const family = source.defineProgramPackage(definition);
 const selected = family.pick("mixed");
 const preparedFamily = prepared.defineProgramPackage({ ...selected });
 assert.equal(source.packageIdentity(preparedFamily), source.packageIdentity(family));
 assert.equal(source.packageIdentity(preparedFamily.pick("mixed")), source.packageIdentity(family));
+const preparedOnly = prepared.defineProgramPackage(definition);
+assert.equal(source.packageIdentity(preparedOnly.pick("mixed")), definition);
 assert.equal(GIT_CLI_URL.pathname, resolve("node_modules/@waffle-os/git/dist/git-cli.js"));
 `;
 
