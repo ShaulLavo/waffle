@@ -10,14 +10,11 @@ const START = `${DOCS}/getting-started.md`;
 
 const snippet = `import { createRuntime } from "@waffle-os/runtime";
 
-const runtime = createRuntime({
-  filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
-});
+const runtime = createRuntime();
 const files = runtime.filesystem;
 try {
   await files.writeFile("/hello.txt", "hello from Waffle");
-  const bytes = await files.readFile("/hello.txt");
-  console.log(new TextDecoder().decode(bytes));
+  console.log(await files.readText("/hello.txt"));
 } finally {
   await runtime.dispose();
 }`;

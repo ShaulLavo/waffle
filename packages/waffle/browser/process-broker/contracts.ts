@@ -14,7 +14,8 @@ import type {
   ProcessContext,
   ProcessHandle,
 } from "../../proc/types.js";
-import type { preview1Launch } from "../../programs/collection.js";
+import type { preview1Launch } from "../../programs/preview1.js";
+import type { WorkerSource } from "../worker/source.js";
 import type { SignalDelegation } from "../../programs/index.js";
 import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js";
 import type { GraphicsGrant } from "../display/protocol.js";
@@ -70,6 +71,7 @@ export interface BrowserProcessBrokerOptions {
   /** Opt-in metadata only; observers must not reenter process control. Exceptions are ignored. */
   onProcessAdmission?: ProcessAdmissionObserver;
   observeOperations?: boolean;
+  notificationWorker?: WorkerSource;
   /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
   memoryGroups?: MemoryGroupPolicyOptions;
 }
@@ -109,9 +111,9 @@ export interface RuntimeRootOptions {
 }
 export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
   /** Module entry stays inert until its first request. A fresh worker is created on demand. */
-  workerUrl: string;
+  worker: WorkerSource;
   readonly [preview1Launch]?: true;
-  notificationWorkerUrl?: string;
+  notificationWorker?: WorkerSource;
   /** Explicit internal proof profile. Source admission is still mandatory. */
   threaded?: ThreadLaunchOptions;
   /** Ownership moves to the broker, including all failed launch and termination paths. */

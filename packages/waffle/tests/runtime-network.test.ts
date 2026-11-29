@@ -11,8 +11,8 @@ const noFetch = async () => {
 };
 function create() {
   return createRuntime({
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
       mode: "memory",
     },
     processHost() {

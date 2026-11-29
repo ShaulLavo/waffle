@@ -175,7 +175,7 @@ function createFilesystem(input: BrowserRequest): SharedFilesystem {
   });
   return new SharedFilesystem(
     withVfsImplementation(input.backend === "opfs" ? "opfs-memory" : "indexeddb", {
-      workerURL: "/fs-worker.js",
+      worker: "/fs-worker.js",
       name: input.name,
       mode: "fast",
       ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}),

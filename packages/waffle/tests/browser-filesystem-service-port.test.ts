@@ -73,7 +73,7 @@ class TransferWorker {
 
 function fixture() {
   globalThis.Worker = TransferWorker as unknown as typeof Worker;
-  const fs = new SharedFilesystem({ mode: "memory", workerURL: "https://example.test/fs.js" });
+  const fs = new SharedFilesystem({ mode: "memory", worker: "https://example.test/fs.js" });
   owners.push(fs);
   return { fs, worker: workers.at(-1)! };
 }
@@ -150,7 +150,7 @@ test("bootstrap throw before transfer removes provisional retention and closes o
   globalThis.Worker = TransferWorker as unknown as typeof Worker;
   failNextPost = true;
   expect(
-    () => new SharedFilesystem({ mode: "memory", workerURL: "https://example.test/fs.js" }),
+    () => new SharedFilesystem({ mode: "memory", worker: "https://example.test/fs.js" }),
   ).toThrow("throw before native transfer");
   const worker = workers.at(-1)!;
   const server = lastServer(worker);
@@ -164,7 +164,7 @@ test("constructor failure before posting closes both endpoints without registeri
   globalThis.Worker = TransferWorker as unknown as typeof Worker;
   failWorkerSetup = true;
   expect(
-    () => new SharedFilesystem({ mode: "memory", workerURL: "https://example.test/fs.js" }),
+    () => new SharedFilesystem({ mode: "memory", worker: "https://example.test/fs.js" }),
   ).toThrow("worker setup failed before post");
   expect(Array.from(roots())).toEqual(Array.from(initialRoots));
   expect(new Set(closed).size).toBe(2);

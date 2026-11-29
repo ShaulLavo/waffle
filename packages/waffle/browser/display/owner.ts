@@ -8,6 +8,7 @@ import type { GpuServiceRequest, GpuServiceReply, ServiceSurface } from "./servi
 import { validGraphicsOpen } from "./open.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import type { GraphicsConnection, GraphicsGrant, GraphicsOpen } from "./protocol.js";
+import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 
 export interface DisplaySurface {
   readonly id: number;
@@ -62,8 +63,7 @@ const retainedGrants = new Set<GrantOwner>();
 const ownedWorkers = new WeakSet<Worker>();
 
 export interface DisplayOwnerOptions {
-  readonly workerUrl?: string | URL;
-  readonly worker?: () => Worker;
+  readonly worker?: WorkerSource;
   readonly commandBytes?: number;
   readonly completionBytes?: number;
 }
@@ -551,9 +551,7 @@ function serviceIncarnation(value: number): ServiceIncarnation {
 }
 
 function createGpuWorker(options: DisplayOwnerOptions): Worker {
-  if (options.worker) return options.worker();
-  if (options.workerUrl)
-    return new Worker(options.workerUrl, { type: "module", name: "waffle-gpu" });
+  if (options.worker !== undefined) return createModuleWorker(options.worker);
   return new Worker(new URL("../gpu/service-worker.ts", import.meta.url), {
     type: "module",
     name: "waffle-gpu",

@@ -175,7 +175,7 @@ export async function runExecIntegration(options: {
           .reduce((sum, holder) => sum + holder.declaredBytes, 0);
       const selectedGroup = context.request.executable === "target" ? group : undefined;
       return broker.launchWorker(context, {
-        workerUrl: options.workerUrl,
+        worker: options.workerUrl,
         memoryGroup: selectedGroup ? "new" : undefined,
         request: {
           module: context.module,

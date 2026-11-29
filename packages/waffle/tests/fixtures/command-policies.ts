@@ -4,7 +4,8 @@ import { createRuntime, type ProgramDefinition } from "../../runtime.js";
 import { compileCommandGuests } from "./command-guests.js";
 
 const runtime = createRuntime({
-  filesystem: { mode: "memory", workerURL: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
 });
 const workerUrl = new URL("../../browser/preview1-worker.ts", import.meta.url).href;
 const guests = await compileCommandGuests();
@@ -77,7 +78,7 @@ function startLeader(options: Partial<CommandOptions>) {
 try {
   runtime.registerAdapter("generic", (context, service) =>
     service.launchWorker(context, {
-      workerUrl,
+      worker: workerUrl,
       request: {
         module: context.module,
         args: context.request.argv,

@@ -93,7 +93,8 @@ function cases(oid: string): { argv: string[]; cwd: string; expected: Result }[]
 Reflect.set(globalThis, "gitRevParseSmoke", async () => {
   let admissions = 0;
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("./fs-worker.js", location.href) },
+    workers: { fs: new URL("./fs-worker.js", location.href) },
+    filesystem: { mode: "memory" },
     onProcessAdmission() {
       admissions++;
     },

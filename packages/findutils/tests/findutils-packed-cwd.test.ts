@@ -129,9 +129,9 @@ test("packed find and xargs perform relative worker operations with absent and f
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-findutils-packed-cwd-"));
   try {
     const runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
     });
     try {

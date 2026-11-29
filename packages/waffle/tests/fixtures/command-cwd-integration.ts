@@ -147,7 +147,7 @@ export async function runCommandCwdIntegration(
     filesystem: processFilesystem(filesystem, reservations, ports),
     launch: (context) =>
       broker.launchWorker(context, {
-        workerUrl,
+        worker: workerUrl,
         request: {
           module: context.module,
           args: context.request.argv,

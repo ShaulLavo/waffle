@@ -153,7 +153,7 @@ async function installEcho(
     launcher(context, service) {
       launches.push({ argv: context.request.argv.slice(), executable: context.request.executable });
       return service.launchWorker(context, {
-        workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url).href,
+        worker: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url).href,
         request: {
           module: context.module,
           args: context.request.argv,
@@ -202,9 +202,9 @@ async function proveGap(session: FamilyAcceptanceSession) {
 
 test("real registered echo closes the xargs gap and cleans up a canceled pipeline", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
   });
   const bytes = xargsBytes();

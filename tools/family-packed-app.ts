@@ -29,9 +29,9 @@ for (const family of basePackages) {
   }
 }
 const runtime = createRuntime({
+  workers: { fs: new URL(import.meta.resolve("@waffle-os/runtime/browser/fs-worker")) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL(import.meta.resolve("@waffle-os/runtime/browser/fs-worker")),
   },
 });
 try {

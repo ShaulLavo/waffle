@@ -148,9 +148,9 @@ test("plain-data evaluation preserves bigint, undefined, nested arrays and tag-l
 });
 
 const originalFixtures = {
-  // Updated for IndexedDB schema v2 unversioned probe opens and upgrade-based late-open blocking.
+  // Updated for IndexedDB schema v2 and the filesystem worker option rename.
   "publication-cross-tab-browser.ts":
-    "dc188650eb3419c2df592eefb07641da91e9ee81dbbeb424523d6e9cdfcaa8f2",
+    "dc0847db8eaf758f35aeae4a1e7c7ec83553b8cbadfa289291c4340f44f3a0dc",
   "fixtures/publication-resident-authority.ts":
     "cb935be601bf25b76fdbfdff1c90f68968e9bb380e04a56c7bcc1302a3ae80ea",
   "fixtures/publication-resident-guest.ts":

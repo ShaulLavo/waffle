@@ -195,7 +195,7 @@ async function fixture() {
       launched.push(context.pid);
       adapters.push(context.adapter);
       return broker.launchWorker<DescendantWorkerRequest>(context, {
-        workerUrl: new URL("./fixtures/descendant-real-worker.ts", import.meta.url).href,
+        worker: new URL("./fixtures/descendant-real-worker.ts", import.meta.url).href,
         request: {
           module: context.module,
           args: Array.from(context.request.argv),

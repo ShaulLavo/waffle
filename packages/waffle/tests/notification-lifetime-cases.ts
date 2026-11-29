@@ -218,8 +218,8 @@ export async function brokerNotificationCase(
     },
     launch(context) {
       return broker.launchWorker<NotificationRuntimeRequest>(context, {
-        workerUrl,
-        notificationWorkerUrl: helperUrl,
+        worker: workerUrl,
+        notificationWorker: helperUrl,
         request: { module: context.module, args: [], env: {}, mode: "park", marker },
         onMessage: (data) => notices.accept(data),
         cleanup: () => {

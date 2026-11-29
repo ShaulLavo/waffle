@@ -27,10 +27,7 @@ test("P5 documented two-entry browser build starts the default runtime with its 
       await writeFile(
         join(scratch, match[1]!),
         text
-          .replace(
-            'workerURL: "/fs-worker.js"',
-            'workerURL: new URL("./fs-worker.js", import.meta.url)',
-          )
+          .replace('fs: "/fs-worker.js"', 'fs: new URL("./fs-worker.js", import.meta.url)')
           .replace(
             "try {",
             "globalThis.documentedPlatform=runtime.sharedMemory.snapshot().platform;\ntry {",

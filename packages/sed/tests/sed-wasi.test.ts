@@ -173,9 +173,9 @@ test("packed sed performs relative worker reads, scripts and writes with absent 
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-sed-packed-cwd-"));
   try {
     const runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
     });
     try {

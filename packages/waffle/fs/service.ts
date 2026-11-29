@@ -835,13 +835,17 @@ export function installFilesystemWorker(
     }
     service ??= Promise.resolve()
       .then(() => {
-        if (data.connect && data.observeStartup === true) {
-          onStartupStage = (stage, timestamp) =>
-            scope.postMessage({ type: "filesystem-startup", stage, timestamp });
-          reportRuntimeStartup(onStartupStage, "filesystem-connected");
+        const connection = data.connect;
+        const options = backendOptions(data);
+        if (connection) {
+          onStartupStage = filesystemStartupReporter(scope, data.observeStartup === true, options);
+          reportRuntimeStartup(
+            data.observeStartup ? onStartupStage : undefined,
+            "filesystem-connected",
+          );
         }
         return backendFactory(
-          backendOptions(data),
+          options,
           onStartupStage,
           startupAbort.signal,
           () => {
@@ -896,5 +900,17 @@ export function installFilesystemWorker(
           }
         }
       });
+  };
+}
+
+function filesystemStartupReporter(
+  scope: { postMessage(message: unknown): void },
+  observe: boolean,
+  options: ReturnType<typeof backendOptions>,
+): RuntimeStartupObserver | undefined {
+  if (!observe && options.mode === "memory") return;
+  return (stage, timestamp) => {
+    if (observe || stage === "filesystem-lock-acquired")
+      scope.postMessage({ type: "filesystem-startup", stage, timestamp });
   };
 }

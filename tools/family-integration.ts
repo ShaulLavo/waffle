@@ -19,7 +19,7 @@ export async function runLazyBaseAcceptance(runtime: Runtime, workerUrl: URL) {
     installed = await installBase(runtime, {
       launcher: (context, service) =>
         service.launchWorker(context, {
-          workerUrl: workerUrl.href,
+          worker: workerUrl.href,
           request: {
             module: context.module,
             args: context.request.argv,

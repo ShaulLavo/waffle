@@ -8,6 +8,7 @@ import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operat
 import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
+import type { WorkerSource } from "../worker/source.js";
 
 /** Caps the wait for a signalled guest that never polls or reaches a fatal checkpoint. */
 const STOP_UNWIND_MS = 1000;
@@ -33,12 +34,12 @@ export class WorkerImage {
 
   construct(
     pool: ReadyWorkerPool,
-    url: string,
+    source: WorkerSource,
     commit: () => LaunchedTicket,
     graphics: GraphicsGrant | undefined,
     report: (error: unknown) => void,
   ): void {
-    const worker = (this.#worker = pool.take(url));
+    const worker = (this.#worker = pool.take(source));
     markStart(this.start, "worker-constructed");
     const launched = (this.#launched = commit());
     if (graphics)

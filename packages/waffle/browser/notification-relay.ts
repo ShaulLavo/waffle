@@ -1,4 +1,11 @@
 import { allocateSharedControl } from "../memory/control.js";
+import { createModuleWorker, type WorkerSource } from "./worker/source.js";
+
+const defaultNotificationWorker = () =>
+  new Worker(new URL("./notification-worker.ts", import.meta.url), {
+    type: "module",
+    name: "waffle-notify",
+  });
 export interface NotificationConnection {
   readonly port: MessagePort;
   /** Sequence, external lifetime fence, then the id of the guest's active park (0: none). */
@@ -40,7 +47,7 @@ export interface NotificationBridge {
   dispose(): Promise<void>;
 }
 
-/** One relay Worker serves every bridge on this page that names the same Worker URL. It
+/** One relay Worker serves every bridge on this page that uses the same source. It
  * lives while any of those bridges does and is terminated with the last one. */
 class SharedRelay {
   private readonly worker: Worker;
@@ -51,10 +58,10 @@ class SharedRelay {
   private nextId = 1;
 
   constructor(
-    private readonly url: string,
-    private readonly registry: Map<string, SharedRelay>,
+    private readonly source: string | (() => Worker),
+    private readonly registry: Map<string | (() => Worker), SharedRelay>,
   ) {
-    this.worker = new Worker(url, { type: "module" });
+    this.worker = createModuleWorker(source);
     this.worker.onerror = () => {
       for (const dispose of Array.from(this.members.values())) void dispose().catch(() => {});
     };
@@ -97,7 +104,7 @@ class SharedRelay {
   }
 
   private stop(): Promise<void> {
-    if (this.registry.get(this.url) === this) this.registry.delete(this.url);
+    if (this.registry.get(this.source) === this) this.registry.delete(this.source);
     let stopped: Promise<void>;
     try {
       stopped = Promise.resolve(this.worker.terminate());
@@ -113,22 +120,25 @@ class SharedRelay {
   }
 }
 
-const relays = new Map<string, SharedRelay>();
+const relays = new Map<string | (() => Worker), SharedRelay>();
 
-function relayFor(url: string): SharedRelay {
-  let relay = relays.get(url);
-  if (!relay) relays.set(url, (relay = new SharedRelay(url, relays)));
+function relayFor(source: WorkerSource): SharedRelay {
+  const key = source instanceof URL ? source.href : source;
+  let relay = relays.get(key);
+  if (!relay) relays.set(key, (relay = new SharedRelay(key, relays)));
   return relay;
 }
 
 /** Page-owned. No guest closure is needed to fence or stop forwarding to the guest. */
-export function createNotificationBridge(workerUrl: string): NotificationBridge {
+export function createNotificationBridge(
+  worker: WorkerSource = defaultNotificationWorker,
+): NotificationBridge {
   const channel = new MessageChannel();
   let state: Int32Array;
   let relay: SharedRelay;
   try {
     state = new Int32Array(allocateSharedControl(12));
-    relay = relayFor(workerUrl);
+    relay = relayFor(worker);
   } catch (error) {
     channel.port1.close();
     channel.port2.close();

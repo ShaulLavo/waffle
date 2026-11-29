@@ -122,7 +122,7 @@ function createReadyFilesystem(next: ShutdownSpec): void {
     globalThis.Worker = ConfiguredWorker;
     readyFilesystem = new SharedFilesystem(
       withVfsImplementation("indexeddb", {
-        workerURL: `/filesystem-shutdown-worker.js?nonce=${next.nonce}`,
+        worker: `/filesystem-shutdown-worker.js?nonce=${next.nonce}`,
         name: next.database,
       }),
     );
