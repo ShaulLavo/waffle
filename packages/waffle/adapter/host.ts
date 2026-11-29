@@ -43,7 +43,6 @@ export type {
   Preview1NetworkConnection,
   Preview1SocketBinding,
 } from "../browser/preview1-network-types.js";
-export type { Preview1SocketBinding } from "../browser/preview1-network-types.js";
 export {
   claimOutcome,
   readOutcome,
