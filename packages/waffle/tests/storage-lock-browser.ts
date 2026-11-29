@@ -149,7 +149,7 @@ async function start(
   const options: SharedFilesystemOptions = withVfsImplementation(
     backend === "opfs" ? "opfs-memory" : "indexeddb",
     {
-      workerURL,
+      worker: workerURL,
       name,
       mode: "fast",
       onStateChange: record,
@@ -295,7 +295,7 @@ export const lockTest = {
   },
   async failWithOpfsTakeover(name: string): Promise<void> {
     const invalid = withVfsImplementation("opfs-memory", {
-      workerURL: "/fs-worker.js",
+      worker: "/fs-worker.js",
       name,
       mode: "fast",
       whenBusy: "takeover",

@@ -615,9 +615,9 @@ async function withTarRuntime(
 ): Promise<void> {
   await withPackedTar(async (tarPackage) => {
     const runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
       programs: { onDemand: [tarPackage.pick("tar")] },
     });
@@ -703,9 +703,9 @@ async function provePackedRootTar(tarPackage: typeof tar) {
   );
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch);
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [tarPackage.pick("tar")] },
   });

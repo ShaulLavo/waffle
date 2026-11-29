@@ -19,7 +19,7 @@ export interface EndpointContext {
   tree: string;
   realm: string;
   endpoint: "client" | "service";
-  workerURL: string;
+  worker: string;
 }
 
 /** Test-only. Install on the actual port before its original constructor installs handlers.

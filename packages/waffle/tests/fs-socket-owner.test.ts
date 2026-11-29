@@ -14,7 +14,7 @@ function references(filesystem: SharedFilesystem, handle: number) {
 test("directory leases release one page pin each and runtime disposal releases remaining pins", async () => {
   const page = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   let handle = -1;
   try {
@@ -38,11 +38,11 @@ test("directory leases release one page pin each and runtime disposal releases r
 test("real owner control attaches an independently retained scope and rejects foreign identities", async () => {
   const page = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   const foreign = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   let guest: FilesystemClient | undefined,
     scope: Awaited<ReturnType<SharedFilesystem["attachSocketScope"]>> | undefined;
@@ -86,7 +86,7 @@ test("real owner control attaches an independently retained scope and rejects fo
 test("public scope attachment preserves ECANCELED for a revoked guest holding a root", async () => {
   const page = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   const guest = new FilesystemClient(page.connect(page.createIdentity()));
   try {

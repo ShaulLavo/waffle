@@ -177,7 +177,7 @@ export async function browserQuietStartFailure(
           },
         });
       return broker.launchWorker<QuietFailureRequest>(context, {
-        workerUrl,
+        worker: workerUrl,
         request: {
           module: context.module,
           args: [],

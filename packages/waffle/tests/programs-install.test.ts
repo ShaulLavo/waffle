@@ -41,7 +41,7 @@ const launcher: GuestLauncher = (context, service) => {
   const { argv, env, cwd } = context.request;
   launches.push({ argv: argv.slice(), env: { ...env }, cwd });
   return service.launchWorker(context, {
-    workerUrl,
+    worker: workerUrl,
     request: { module: context.module, args: argv, env, interruptible: context.interruptible },
   });
 };
@@ -51,7 +51,8 @@ beforeEach(() => {
   tables = [];
   launches = [];
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
 });
 afterEach(async () => {

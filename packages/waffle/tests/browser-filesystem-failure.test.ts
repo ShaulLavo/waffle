@@ -27,6 +27,7 @@ function fixture() {
     },
     writes: Promise.resolve(),
     socketAttachments: new Set(),
+    readyWaiters: new Set(),
     _state: { status: "opening" },
   }) as unknown as { fail(error: Error): void; dispose(): Promise<void> };
   cleanups.push(() => {

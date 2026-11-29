@@ -113,10 +113,10 @@ async function exercise(name: string): Promise<void> {
   if (!state.returned || !state.ackReceived) throw new Error("CONSTRUCTOR_BEFORE_VALID_RETURN");
   state.constructors++;
   runtime = createRuntime({
+    workers: { fs: `/storage-worker.js?channel=${encodeURIComponent(channelName)}` },
     filesystem: {
       mode: "fast",
       name,
-      workerURL: `/storage-worker.js?channel=${encodeURIComponent(channelName)}`,
     },
   });
   try {

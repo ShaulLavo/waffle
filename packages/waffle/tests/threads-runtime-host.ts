@@ -15,11 +15,13 @@ export function createThreadRuntime(
       budgetBytes: bytes(3 * 1024 ** 3),
       counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
     }),
-    filesystem: {
-      mode: "memory",
-      workerURL:
+    workers: {
+      fs:
         fixture?.workerURL ??
         (local ? new URL("../browser/fs-worker.ts", import.meta.url) : "/fs-worker.js"),
+    },
+    filesystem: {
+      mode: "memory",
     },
     processHost: (options) => {
       fixture?.connect(options.filesystem);

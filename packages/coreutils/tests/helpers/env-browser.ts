@@ -20,7 +20,8 @@ async function dispose(state: Fixture) {
 async function fixture() {
   const state: Fixture = {
     runtime: createRuntime({
-      filesystem: { mode: "memory", workerURL: "/fs-worker.js" },
+      workers: { fs: "/fs-worker.js" },
+      filesystem: { mode: "memory" },
     }),
     active: undefined,
     installations: [],

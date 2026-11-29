@@ -37,7 +37,7 @@ export async function qualifyPython(
       env: { ...context.request.env },
     });
     return service.launchWorker(context, {
-      workerUrl: options.workerUrl.href,
+      worker: options.workerUrl.href,
       request: {
         module: context.module,
         args: context.request.argv,

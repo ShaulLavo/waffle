@@ -16,7 +16,8 @@ let admin: FilesystemClient;
 let adminRoot: number;
 beforeEach(async () => {
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
   network = await runtime.network();
   await runtime.filesystem.mkdirp("/run/sub");
@@ -251,7 +252,8 @@ test("a failed acknowledged close keeps its lease and the owner retries it", asy
   admin.dispose();
   await runtime.dispose();
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
   admin = new FilesystemClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
 });

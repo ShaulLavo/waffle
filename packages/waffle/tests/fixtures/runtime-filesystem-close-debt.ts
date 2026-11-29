@@ -77,7 +77,8 @@ class CloseBoundary extends EventTarget {
 }
 async function exercise(mode: string, reason: unknown, boundary: CloseBoundary) {
   const runtime = createRuntime({
-    filesystem: withVfsImplementation("indexeddb", { workerURL: "https://fixture.invalid/fs.js" }),
+    workers: { fs: "https://fixture.invalid/fs.js" },
+    filesystem: withVfsImplementation("indexeddb", { mode: "fast" }),
   });
   await runtime.filesystem.writeFile("/marker", "close debt");
   const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"));
@@ -101,7 +102,8 @@ async function exercise(mode: string, reason: unknown, boundary: CloseBoundary) 
   let blocked = false;
   try {
     next = createRuntime({
-      filesystem: { mode: "memory", workerURL: "https://fixture.invalid/next.js" },
+      workers: { fs: "https://fixture.invalid/next.js" },
+      filesystem: { mode: "memory" },
     });
   } catch (error) {
     blocked = error instanceof Error && /live page runtime/.test(error.message);

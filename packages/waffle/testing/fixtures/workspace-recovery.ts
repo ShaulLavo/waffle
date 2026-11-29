@@ -71,10 +71,10 @@ export async function busyDeletesNothingCase(
 
 function runtime(name: string, vfs: VfsImplementation, workerURL: string | URL) {
   return createRuntime({
+    workers: { fs: new URL(workerURL, location.href) },
     filesystem: withVfsImplementation(vfs, {
       name,
       mode: "fast",
-      workerURL: new URL(workerURL, location.href),
     }),
   });
 }

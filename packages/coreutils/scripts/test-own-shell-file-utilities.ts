@@ -35,7 +35,8 @@ const installers = {
 async function fixture(context: TestContext) {
   installNodeWorkers();
   const runtime = api.createRuntime({
-    filesystem: { workerURL: new URL("fs.mjs", nodeDirectory), mode: "memory" },
+    workers: { fs: new URL("fs.mjs", nodeDirectory) },
+    filesystem: { mode: "memory" },
   });
   let stop = () => {};
   context.after(async () => {

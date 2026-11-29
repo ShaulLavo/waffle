@@ -40,7 +40,8 @@ async function install(state: Fixture, name: (typeof fileUtilityNames)[number]) 
 async function fixture() {
   const state: Fixture = {
     runtime: createRuntime({
-      filesystem: { mode: "memory", workerURL: "/fs-worker.js" },
+      workers: { fs: "/fs-worker.js" },
+      filesystem: { mode: "memory" },
       onProcessAdmission(event) {
         if (event.stage === "launched") state.childLaunched();
       },

@@ -15,7 +15,8 @@ class FailingBroker extends BrowserProcessBroker {
   }
 }
 const runtime = createRuntime({
-  filesystem: { mode: "memory", workerURL: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
   processHost: (options) => new FailingBroker(options),
 });
 const entered = Promise.withResolvers<void>();

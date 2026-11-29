@@ -14,6 +14,8 @@
   "include": [
     "index.ts",
     "runtime.ts",
+    "support.ts",
+    "vite.ts",
     "build.ts",
     "tooling",
     "core",

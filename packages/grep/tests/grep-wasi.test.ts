@@ -987,9 +987,9 @@ async function proveDevFd7(session: FamilyAcceptanceSession): Promise<void> {
 
 test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR, symlinks, and /dev/fd/N", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [grep] },
   });
@@ -1347,9 +1347,9 @@ async function collectParityResults(): Promise<
   const results: { readonly status: number; readonly stdout: string; readonly stderr: string }[] =
     [];
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [grep] },
   });

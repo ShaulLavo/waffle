@@ -81,7 +81,7 @@ class InProcessServiceWorker extends QueuedTestWorker {
 
 function createStandInFilesystem(options: SharedFilesystemOptions = {}) {
   globalThis.Worker = QueuedTestWorker as unknown as typeof Worker;
-  const fs = new SharedFilesystem({ workerURL: "https://example.test/fs.js", ...options });
+  const fs = new SharedFilesystem({ worker: "https://example.test/fs.js", ...options });
   const worker = QueuedTestWorker.instances.at(-1)!;
   cleanups.push(async () => {
     const stopping = fs.dispose();
@@ -99,7 +99,7 @@ function createSeededFilesystem(seed: (backend: MemoryBackend) => void) {
   globalThis.Worker = InProcessServiceWorker as unknown as typeof Worker;
   const fs = new SharedFilesystem({
     mode: "memory",
-    workerURL: "https://example.test/fs.js",
+    worker: "https://example.test/fs.js",
   });
   const worker = QueuedTestWorker.instances.at(-1)!;
   cleanups.push(async () => {
@@ -112,7 +112,7 @@ function createSeededFilesystem(seed: (backend: MemoryBackend) => void) {
 function createRealWorkerFilesystem() {
   const fs = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   cleanups.push(async () => {
     await fs.dispose().catch(() => {});

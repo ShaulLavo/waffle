@@ -170,9 +170,9 @@ async function proveCommandCwd(session: FamilyAcceptanceSession) {
 test("optional GNU diffutils catalog loads lazily and runs through Waffle", async () => {
   assert.ok(basePackages.every((pkg) => pkg.name !== diffutils.name));
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [diffutils] },
   });

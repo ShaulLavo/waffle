@@ -39,6 +39,8 @@
     "!browser/gpu/method-coverage.json",
     "index.ts",
     "runtime.ts",
+    "support.ts",
+    "vite.ts",
     "build.ts",
     "prepare.ts",
     "package.json",
@@ -52,6 +54,19 @@
   ],
   "type": "module",
   "exports": {
+    "./vite": {
+      "types": "./vite.ts",
+      "node": "./dist/vite.js",
+      "bun": "./vite.ts",
+      "default": "./dist/vite.js"
+    },
+    "./support": {
+      "types": "./support.ts",
+      "node": "./dist/support.js",
+      "bun": "./support.ts",
+      "browser": "./support.ts",
+      "default": "./support.ts"
+    },
     ".": {
       "types": "./index.ts",
       "node": "./dist/index.js",

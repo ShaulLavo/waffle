@@ -77,7 +77,7 @@ for (const fault of ["none", "client", "service", "control"] as const)
       tree,
       realm: "bun-test-bootstrap",
       endpoint: "client",
-      workerURL: import.meta.url,
+      worker: import.meta.url,
     });
     const rootClient = new FilesystemClient(root.client);
     const siblingClient = new FilesystemClient(sibling.client);
@@ -216,7 +216,7 @@ test("closure before client construction fails coverage before the preopen phase
     tree,
     realm: "bun-test-bootstrap",
     endpoint: "client",
-    workerURL: import.meta.url,
+    worker: import.meta.url,
   });
   const phases: string[] = [];
   try {
@@ -274,7 +274,7 @@ test("endpoint coverage rejects installation after original client handlers", ()
         tree: "unqualified",
         realm: "late",
         endpoint: "client",
-        workerURL: import.meta.url,
+        worker: import.meta.url,
       }),
     ).toThrow("installed too late");
   } finally {
@@ -289,7 +289,7 @@ test("endpoint coverage rejects qualification without original handlers", () => 
     tree: "unqualified",
     realm: "missing-handlers",
     endpoint: "client",
-    workerURL: import.meta.url,
+    worker: import.meta.url,
   });
   try {
     expect(observer.qualifyHandlers).toThrow("original endpoint handlers were not installed");
@@ -308,7 +308,7 @@ test("endpoint observer preserves the actual receiver for borrowed sends", async
     tree: "transparent-receiver",
     realm: "bun-test",
     endpoint: "client",
-    workerURL: import.meta.url,
+    worker: import.meta.url,
   });
   const delivered = Promise.withResolvers<{ receiver: string; value: unknown }>();
   pair.server.port.onmessage = ({ data }: MessageEvent<unknown>) =>
@@ -347,7 +347,7 @@ test("endpoint observer preserves the exact send argument tuple", () => {
     tree: "transparent-arguments",
     realm: "bun-test",
     endpoint: "client",
-    workerURL: import.meta.url,
+    worker: import.meta.url,
   });
   const transfers: Transferable[] = [];
   const options: StructuredSerializeOptions = { transfer: transfers };

@@ -36,7 +36,10 @@ async function until<T>(read: () => T | undefined, label: string): Promise<T> {
 
 /** @browserEntry Runs one normal, one held and one failed worker start and reports their states. */
 export async function processStarts(): Promise<ProcessStartReport> {
-  const runtime = createRuntime({ filesystem: { workerURL: "/fs-worker.js", mode: "memory" } });
+  const runtime = createRuntime({
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory" },
+  });
   const memories = new Map<number, WebAssembly.Memory>();
   const stages = ["installing-bindings", "bindings-installed", "instantiating"] as const;
   const gates = new Int32Array(new SharedArrayBuffer(stages.length * Int32Array.BYTES_PER_ELEMENT));
@@ -51,7 +54,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
   ])
     runtime.registerAdapter(adapter!, (context, service) =>
       service.launchWorker<ProcessStartWorkerRequest>(context, {
-        workerUrl: workerUrl!,
+        worker: workerUrl!,
         request: {
           module: context.module,
           args: context.request.argv,

@@ -183,7 +183,7 @@ async function fixture(
       if (custom) return custom;
       if (options.hostOnly) return { terminate() {} };
       const handle = broker.launchWorker(context, {
-        workerUrl: "http://localhost/exec-fixture.ts",
+        worker: "http://localhost/exec-fixture.ts",
         memoryGroup: shared ? "new" : undefined,
         request: {
           module: context.module,
@@ -389,7 +389,7 @@ test("a pending adapter can still join before the terminal seal, and live siblin
     f.supervisor.kill(f.pid, 9);
     await until(() => f.workers[0]!.stops === 1);
     const handle = f.broker.launchWorker<LinkedWorkerRequest>(context, {
-      workerUrl: "http://localhost/later-group.ts",
+      worker: "http://localhost/later-group.ts",
       memoryGroup: group,
       request: {
         module: context.module,

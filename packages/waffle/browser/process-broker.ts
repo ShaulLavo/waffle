@@ -1,3 +1,5 @@
+import type { WorkerSource } from "./worker/source.js";
+
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
 import {
   admittedNetworkPath,
@@ -926,9 +928,9 @@ export class BrowserProcessBroker {
    * A fresh single-use module worker for a root the consumer launches itself.
    * It stays inert until the consumer posts its request; the consumer owns its termination.
    */
-  takeWorker(workerUrl: string): Worker {
+  takeWorker(source: WorkerSource): Worker {
     if (this.suspended) throw new Error("Process broker is disposed");
-    return this.workers.take(workerUrl);
+    return this.workers.take(source);
   }
   /** Trusted external-root bootstrap field, never guest environment configuration. */
   rootControlGrant(pid: number): SharedControlGrant {

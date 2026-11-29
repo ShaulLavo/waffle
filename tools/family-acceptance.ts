@@ -481,7 +481,7 @@ async function createInstalledSession(
       fds: context.descriptors.inheritable(),
     });
     return service.launchWorker(context, {
-      workerUrl: workerUrl.href,
+      worker: workerUrl.href,
       request: {
         module: context.module,
         args: context.request.argv,

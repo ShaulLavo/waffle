@@ -3,9 +3,9 @@ import { CommandStdio } from "../proc/command-stdio.js";
 import { commandShell } from "./program-host-command-fixture.js";
 
 const runtime = createRuntime({
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
   },
 });
 const callbacks = Promise.withResolvers<void>();

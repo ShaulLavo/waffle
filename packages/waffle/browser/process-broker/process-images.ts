@@ -64,7 +64,7 @@ import { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { PipeEndpoint } from "../../proc/pipes.js";
 import { type TerminalOutputReader } from "../terminal-output.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js";
-import { preview1Launch } from "../../programs/collection.js";
+import { preview1Launch } from "../../programs/preview1.js";
 import type { OperationOwner } from "../operations/owner.js";
 import type { GuestOperationBinding } from "../operations/protocol.js";
 
@@ -203,7 +203,7 @@ export class ProcessImages {
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "table" | "filesystem" | "registry" | "reservations" | "memoryGroups"
+      "table" | "filesystem" | "registry" | "reservations" | "memoryGroups" | "notificationWorker"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -722,8 +722,9 @@ export class ProcessImages {
         child.startupStderr = this.owners.pipes.attach(stderr.handle()).duplicate(stderr);
         context.registerRevocation(() => child.startupStderr!.close());
       }
-      if (options.notificationWorkerUrl)
-        child.notifications = createNotificationBridge(options.notificationWorkerUrl);
+      const notification = options.notificationWorker ?? this.options.notificationWorker;
+      if (notification !== undefined || options[preview1Launch])
+        child.notifications = createNotificationBridge(notification);
       context.registerRevocation(() => {
         this.options.filesystem.revoke(filesystem);
       });
@@ -739,7 +740,7 @@ export class ProcessImages {
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
       workerImage.construct(
         this.owners.workers,
-        options.workerUrl,
+        options.worker,
         () => {
           this.#imageStops.delete(context.pid);
           return ticket.launched();

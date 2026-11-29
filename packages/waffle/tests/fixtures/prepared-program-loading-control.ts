@@ -20,9 +20,9 @@ const pkg = defineProgramPackage({
   ],
 });
 const runtime = createRuntime({
+  workers: { fs: new URL("browser/fs-worker.js", import.meta.resolve("@waffle-os/runtime")) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("browser/fs-worker.js", import.meta.resolve("@waffle-os/runtime")),
   },
   programs: { onDemand: [pkg] },
 });

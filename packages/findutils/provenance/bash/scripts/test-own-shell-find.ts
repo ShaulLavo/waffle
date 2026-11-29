@@ -34,7 +34,7 @@ async function disposeFixture(runtime: Runtime, stop: () => void) {
 async function fixture(context: TestContext, expanded = false) {
   installNodeWorkers();
   const runtime = api.createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("fs.mjs", nodeDirectory) },
+    workers: { fs: new URL("fs.mjs", nodeDirectory) },
   });
   let stop = () => {};
   context.after(() => disposeFixture(runtime, stop));

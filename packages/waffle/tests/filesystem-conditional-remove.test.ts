@@ -129,7 +129,7 @@ for (const publication of [false, true]) {
 test("the page API owns the expected bytes and rejects a missing condition value", async () => {
   const page = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   try {
     await page.writeFile("/marker", marker);

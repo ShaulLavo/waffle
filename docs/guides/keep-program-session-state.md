@@ -15,7 +15,8 @@ import { ripgrep } from "waffle-ripgrep";
 
 const session = new ProgramSession();
 await session.open({
-  filesystem: { mode: "fast", name: "workspace", whenBusy: "wait", workerURL: "/fs-worker.js" },
+  filesystem: { mode: "fast", name: "workspace", whenBusy: "wait" },
+  workers: { fs: "/fs-worker.js" },
   programs: { onDemand: [ripgrep] },
 });
 await session.preload("rg");

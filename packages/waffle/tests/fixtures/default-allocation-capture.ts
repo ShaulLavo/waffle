@@ -32,6 +32,7 @@ const events: {
 const nativeShared = SharedArrayBuffer;
 const nativeMemory = WebAssembly.Memory;
 const nativeWorker = Worker;
+const fsWorker = pathToFileURL(join(root, "browser/fs-worker.ts"));
 const owned: Worker[] = [];
 const fixtureHashes: Record<string, string> = {};
 let phase = "startup";
@@ -86,17 +87,15 @@ globalThis.Worker = new Proxy(nativeWorker, {
     const raw = String(args[0]);
     const url = new URL(raw);
     let purpose = "unknown-worker";
-    if (raw === "https://fixture.invalid/fs-worker.js") purpose = "filesystem-worker";
+    if (raw === "https://fixture.invalid/fs-worker.js" || raw === fsWorker.href)
+      purpose = "filesystem-worker";
     else if (raw === pathToFileURL(join(scratch, "guest.ts")).href) purpose = "guest-worker";
     const descriptor = {
       url: purpose === "unknown-worker" ? raw : purpose,
       options: args[1] ?? null,
     };
     record("Worker", descriptor, "attempt", raw);
-    const actual =
-      purpose === "filesystem-worker"
-        ? new URL("browser/fs-worker.ts", pathToFileURL(root + "/"))
-        : url;
+    const actual = purpose === "filesystem-worker" ? fsWorker : url;
     const worker = Reflect.construct(target, [actual, args[1]]);
     owned.push(worker);
     record("Worker", descriptor, "success", raw);
@@ -156,7 +155,7 @@ try {
   await active.filesystem.writeFile("/group", groupSource);
   active.registerAdapter("pinned", (context, service) =>
     service.launchWorker(context, {
-      workerUrl: pathToFileURL(join(scratch, "guest.ts")).href,
+      worker: pathToFileURL(join(scratch, "guest.ts")).href,
       request: {
         module: context.module,
         args: [],

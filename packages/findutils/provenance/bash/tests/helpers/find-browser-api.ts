@@ -29,7 +29,7 @@ async function run(runtime: ReturnType<typeof createRuntime>, script: string) {
 }
 
 export async function checkFind(script: string) {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   let loads = 0;
   const load = () => {
     loads++;
