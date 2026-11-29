@@ -1,4 +1,4 @@
-import { expectTypeOf, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import type {
   FilesystemClient,
@@ -7,8 +7,15 @@ import type {
 } from "@waffle-os/runtime/fs/client";
 import type { FilesystemWatch } from "@waffle-os/runtime/fs/watch";
 import type { FilesystemConnection } from "@waffle-os/runtime/fs";
+import { FilesystemWatch as SourceBarrelWatch } from "../fs/index.js";
 import type { PublicationAdmission } from "../fs/publication.js";
 import type { FilesystemRequestBuffer } from "../fs/request-memory.js";
+import * as sourceWatch from "../fs/watch.js";
+
+test("source watch entry exposes only the filesystem barrel's watch class", () => {
+  expect(Object.keys(sourceWatch)).toEqual(["FilesystemWatch"]);
+  expect(sourceWatch.FilesystemWatch).toBe(SourceBarrelWatch);
+});
 
 test("filesystem subpaths preserve the exact public constructor parameters", () => {
   expectTypeOf<ConstructorParameters<typeof FilesystemClient>>().toEqualTypeOf<
@@ -41,7 +48,11 @@ for (const [command, condition] of [
       import assert from "node:assert/strict";
       import * as fs from "@waffle-os/runtime/fs";
       import { FilesystemClient, FilesystemCompletion } from "@waffle-os/runtime/fs/client";
-      import { FilesystemWatch } from "@waffle-os/runtime/fs/watch";
+      import * as watchExports from "@waffle-os/runtime/fs/watch";
+      const { FilesystemWatch } = watchExports;
+      assert.deepEqual(Object.keys(watchExports), ["FilesystemWatch"]);
+      assert.equal("detachFilesystemWatch" in fs, false);
+      await assert.rejects(import("@waffle-os/runtime/fs/client/watch"));
       assert.equal(FilesystemClient, fs.FilesystemClient);
       assert.equal(FilesystemCompletion, fs.FilesystemCompletion);
       assert.equal(FilesystemWatch, fs.FilesystemWatch);

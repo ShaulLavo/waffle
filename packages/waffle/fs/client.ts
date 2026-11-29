@@ -2,7 +2,7 @@ import { allocateSharedControl } from "../memory/control.js";
 import { FilesystemCompletion, FilesystemRequests, observeResolveWait } from "./client/requests.js";
 
 import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./walk.js";
-import { FilesystemWatch, detachFilesystemWatch, type WatchOptions } from "./watch.js";
+import { FilesystemWatch, detachFilesystemWatch, type WatchOptions } from "./client/watch.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachment.js";
 import { localPublication } from "./publication-internal.js";

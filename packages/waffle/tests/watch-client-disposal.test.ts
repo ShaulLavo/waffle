@@ -1,5 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
-import { FilesystemClient, FilesystemService, MemoryBackend } from "../fs/index.js";
+import {
+  FilesystemClient,
+  FilesystemError,
+  FilesystemService,
+  MemoryBackend,
+} from "../fs/index.js";
 import { createFilesystemConnection, isRevoked } from "../fs/protocol.js";
 
 function fixture() {
@@ -24,7 +29,7 @@ function fixture() {
   };
   const port = pair.client.port;
   const post = port.postMessage;
-  const close = port.close.bind(port);
+  const closePort = port.close.bind(port);
   const shutdown: string[] = [];
   port.postMessage = (
     message: { sweep?: boolean },
@@ -35,7 +40,7 @@ function fixture() {
   };
   port.close = () => {
     shutdown.push(`close:${isRevoked(pair.client)}`);
-    close();
+    closePort();
   };
   const call = client.asyncCall.bind(client);
   const calls: string[] = [];
@@ -73,55 +78,135 @@ function fixture() {
     async expectFinalDisposal() {
       writeGate.resolve();
       expect(await client.settleDeferredWrites()).toBe(true);
-      expect(shutdown).toEqual(["sweep:true", "close:true"]);
       await reaped.promise;
+      client.dispose();
+      expect(shutdown).toEqual(["sweep:true", "close:true"]);
+      expect(client.completions.size).toBe(0);
       expect(backend.shared.watch.active).toBe(false);
     },
     async close() {
       writeGate.resolve();
-      client.dispose();
-      await service.shutdown();
-      await client.settleDeferredWrites();
+      try {
+        client.dispose();
+        await service.shutdown();
+        await client.settleDeferredWrites();
+      } finally {
+        if (!shutdown.includes("close:true")) closePort();
+      }
     },
   };
 }
 
-test("deferred disposal detaches a watch parked on its readiness word", async () => {
+function observeReadReply(client: FilesystemClient): Promise<void> {
+  const read = Promise.withResolvers<void>();
+  const call = client.asyncCall.bind(client);
+  client.asyncCall = async (operation, ...args) => {
+    const value = await call(operation, ...args);
+    if (operation === "watchRead") read.resolve();
+    return value;
+  };
+  return read.promise;
+}
+
+function disposeAndCountWokenWaiters(client: FilesystemClient): number {
+  const ring = client.shared.watch;
+  const notify = Atomics.notify;
+  let woken = 0;
+  const spy = spyOn(Atomics, "notify").mockImplementation((cells, word, count) => {
+    const result = Reflect.apply(notify, Atomics, [cells, word, count]);
+    if (
+      cells.buffer === ring.cells.buffer &&
+      cells.byteOffset === ring.cells.byteOffset &&
+      word === 3
+    )
+      woken += result;
+    return result;
+  });
+  try {
+    client.dispose();
+    return woken;
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+async function disposeParkedWatch({
+  deferred,
+  removalError,
+}: {
+  deferred: boolean;
+  removalError?: Error;
+}): Promise<void> {
   const owned = fixture();
   const { client, calls } = owned;
   const controller = new AbortController();
   const removed = spyOn(controller.signal, "removeEventListener");
+  if (removalError)
+    removed.mockImplementation(() => {
+      throw removalError;
+    });
   try {
     const { root, handle } = await owned.prepareWrite();
     const watcher = await client.watch(root, { signal: controller.signal });
-    const read = Promise.withResolvers<void>();
-    const call = client.asyncCall.bind(client);
-    client.asyncCall = async (operation, ...args) => {
-      const value = await call(operation, ...args);
-      if (operation === "watchRead") read.resolve();
-      return value;
-    };
-    const ring = client.shared.watch;
-    const wake = ring.wake.bind(ring);
-    let woken = 0;
-    ring.wake = () => {
-      woken += Atomics.notify(ring.cells, 3);
-      wake();
-    };
+    const read = observeReadReply(client);
     const next = watcher.next();
-    await read.promise;
-    // Starting the write takes a port turn, after the watch's read continuation parks.
-    await owned.deferWrite(handle);
-    client.dispose();
-    expect(woken).toBe(1);
+    await read;
+    // A real port turn runs after the watch's read continuation parks.
+    if (deferred) await owned.deferWrite(handle);
+    else await client.asyncCall("stat", [root]);
+    const ordinary = client.submit("stat", [root]);
+    expect(client.completions.get(ordinary.id)).toBe(ordinary);
+    expect(disposeAndCountWokenWaiters(client)).toBe(1);
     await expect(next).resolves.toEqual({ kind: "closed", events: [] });
-    owned.expectDeferredDisposal();
+    expect(client.completions.has(ordinary.id)).toBe(false);
+    expect(Reflect.get(client, "watchers")?.size).toBe(0);
+    if (deferred) owned.expectDeferredDisposal();
     expect(removed).toHaveBeenCalledTimes(1);
     controller.abort();
     await watcher.close();
     expect(calls.filter((operation) => operation === "watchClose")).toEqual([]);
     await owned.expectFinalDisposal();
     expect(removed).toHaveBeenCalledTimes(1);
+  } finally {
+    removed.mockRestore();
+    await owned.close();
+  }
+}
+
+test("deferred disposal detaches a watch parked on its readiness word", () =>
+  disposeParkedWatch({ deferred: true }));
+
+test("deferred disposal releases a parked watcher and requests when listener removal throws", () =>
+  disposeParkedWatch({ deferred: true, removalError: new Error("signal removal failed") }));
+
+test("immediate disposal closes the port once when watch listener removal throws", () =>
+  disposeParkedWatch({ deferred: false, removalError: new Error("signal removal failed") }));
+
+test("public close still reports a real service watchClose error after listener removal throws", async () => {
+  const owned = fixture();
+  const { client, calls } = owned;
+  const controller = new AbortController();
+  const removed = spyOn(controller.signal, "removeEventListener").mockImplementation(() => {
+    throw new Error("signal removal failed");
+  });
+  let closeRequests = 0;
+  try {
+    const root: number = await client.asyncCall("preopen", ["/"]);
+    const watcher = await client.watch(root, { signal: controller.signal });
+    Object.assign(owned.backend, {
+      watchClose() {
+        closeRequests++;
+        throw new FilesystemError(5);
+      },
+    });
+    const failure = await watcher.close().catch((error: unknown) => error);
+    expect(failure).toMatchObject({ errno: 5 });
+    await watcher.close();
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(closeRequests).toBe(1);
+    expect(calls.filter((operation) => operation === "watchClose")).toEqual(["watchClose"]);
+    await expect(watcher.next()).resolves.toEqual({ kind: "closed", events: [] });
+    controller.abort();
   } finally {
     removed.mockRestore();
     await owned.close();

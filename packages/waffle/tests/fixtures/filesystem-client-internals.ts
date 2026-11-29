@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import type { FilesystemClient } from "../../fs/client.js";
 import type { FilesystemRequestAllocator } from "../../fs/request-memory.js";
-import { detachFilesystemWatch, FilesystemWatch } from "../../fs/watch.js";
+import { detachFilesystemWatch, FilesystemWatch } from "../../fs/client/watch.js";
 
 export function clientAllocator(client: FilesystemClient): FilesystemRequestAllocator {
   return Reflect.get(Reflect.get(client, "requests"), "allocator") as FilesystemRequestAllocator;
