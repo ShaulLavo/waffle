@@ -92,7 +92,7 @@ import {
   storageLockNameFor,
   type BroadcastChannelLike,
   type LockManagerLike,
-} from "../fs/multitab-protocol.js";
+} from "../fs/multitab/protocol.js";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
 

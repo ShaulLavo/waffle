@@ -20,7 +20,7 @@ import {
   type ControlMessage,
   type LockManagerLike,
   type MultiTabTimings,
-} from "../fs/multitab-protocol.js";
+} from "../fs/multitab/protocol.js";
 import { FilesystemClient } from "../fs/client.js";
 import { GuestWatchTable } from "../core/guest-watch.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";

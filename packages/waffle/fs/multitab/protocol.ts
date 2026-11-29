@@ -1,4 +1,4 @@
-import { FilesystemError, framePackedPayload, packJsonFragment } from "./protocol.js";
+import { FilesystemError, framePackedPayload, packJsonFragment } from "../protocol.js";
 
 /** Maximum payload bytes in a single BroadcastChannel RPC frame. */
 export const MAX_FRAME_BYTES = 1024 * 1024;
