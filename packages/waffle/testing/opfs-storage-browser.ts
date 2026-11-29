@@ -2,7 +2,10 @@ import { withStorageCleanup, type StorageAllocationHooks } from "./storage-alloc
 import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "../fs/vfs-format.js";
 import { opfsQualificationCases } from "./opfs-qualification-browser.js";
 import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
-import { LEGACY_NAMESPACE_METADATA_POLICY } from "../fs/namespace-budget.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "../fs/namespace-budget.js";
 import {
   encodeRecord,
   encodeSnapshot,
@@ -1220,8 +1223,60 @@ async function k10OpfsRecoveryBoundsCase(
     const loaded = await migrated.load();
     assert(loaded?.generation === 2, "migrated >8 MiB OPFS snapshot recovered");
     assert(loaded?.nodes.length === 4501, "all 4501 migrated nodes recovered");
+
+    // Part 3: Writer refuses over-bound complete OPFS snapshot with ENOSPC before touching disk,
+    // and an oversized corrupt newer snapshot skips before JSON.parse to recover fallback gen 2.
+    const hugeTarget = projectLegacyPath("\ud800".repeat(1200));
+    const hugeEntries: [string, number][] = entries.slice();
+    const hugeNodes: PersistedNode[] = [];
+    for (let i = 0; i < 2000; i++) {
+      const ino = 4502 + i;
+      hugeEntries.push([`h-${i}`, ino]);
+      hugeNodes.push({
+        ino,
+        kind: "symlink",
+        size: hugeTarget.length,
+        ...storedTimes(30),
+        target: hugeTarget,
+      });
+    }
+    hugeNodes.unshift({ ino: 1, kind: "dir", size: 0, ...storedTimes(30), children: hugeEntries });
+    let capError: unknown;
+    try {
+      await migrated.persist({
+        generation: 3,
+        root: 1,
+        upserts: hugeNodes,
+        removes: [],
+        data: new Map(),
+      });
+    } catch (error) {
+      capError = error;
+    }
+    assert(
+      (capError as { code?: unknown })?.code === "ENOSPC",
+      `over-bound OPFS snapshot must reject with ENOSPC, got ${String(capError)}`,
+    );
   } finally {
     await migrated.close();
+  }
+
+  // Inject an oversized corrupt newest snapshot -> OPFS skips it pre-decode and recovers fallback gen 2.
+  const hugeCorrupt = new Uint8Array(RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryFileBytes + 64);
+  hugeCorrupt.fill(0x20);
+  const corruptHandle = await metadata.getFileHandle("snapshot-99-oversized.json", {
+    create: true,
+  });
+  await writeRaw(corruptHandle, hugeCorrupt);
+  const fallback = await open();
+  try {
+    const loaded = await fallback.load();
+    assert(
+      loaded?.generation === 2,
+      "OPFS fallback recovered gen 2 past oversized corrupt snapshot",
+    );
+  } finally {
+    await fallback.close();
   }
 }
 

@@ -25,6 +25,7 @@ import {
   snapshotBatch,
   decodeSnapshotWithFormat,
   encodeSnapshot,
+  metadataCapacityError,
   validatePersistedIndex,
   validatePersistedNode,
   validInteger,
@@ -760,7 +761,18 @@ export class OpfsStorage implements StorageBackend {
         nodes: newest.index.nodes,
       };
       const migratedName = `snapshot-${migrated.generation}-${crypto.randomUUID()}.json`;
-      const record = encoder.encode(JSON.stringify(await encodeSnapshot(migrated)));
+      const encodedMigrated = await encodeSnapshot(migrated);
+      const record = encoder.encode(JSON.stringify(encodedMigrated));
+      if (
+        encodedMigrated.json.length * 2 > this.metadataPolicy.recoveryRecordBytes ||
+        record.byteLength > this.metadataPolicy.recoveryFileBytes
+      ) {
+        throw new VfsError(
+          "INVALID_VFS_FORMAT",
+          "opfs-memory",
+          "Migrated OPFS snapshot metadata exceeds durable recovery bound",
+        );
+      }
       try {
         await this.write(
           await this.metadata.getFileHandle(migratedName, { create: true }),
@@ -847,7 +859,14 @@ export class OpfsStorage implements StorageBackend {
     for (const key of batch.retainedData ?? [])
       if (!this.known.has(key) && !batch.data.has(key))
         throw new Error(`Missing filesystem payload: ${key}`);
-    const record = encoder.encode(JSON.stringify(await encodeSnapshot(index)));
+    const encoded = await encodeSnapshot(index);
+    const record = encoder.encode(JSON.stringify(encoded));
+    if (
+      encoded.json.length * 2 > this.metadataPolicy.recoveryRecordBytes ||
+      record.byteLength > this.metadataPolicy.recoveryFileBytes
+    ) {
+      throw metadataCapacityError();
+    }
     const name = `snapshot-${batch.generation}-${crypto.randomUUID()}.json`;
     const created: string[] = [];
     try {

@@ -70,7 +70,9 @@ import {
   encodeSnapshotWire,
   measurePersistedBatchWireBytes,
   measurePersistedIndexWireBytes,
+  metadataCapacityError,
   recordJsonBytes,
+  recordWithinDecodeBounds,
   snapshotBatch,
   encodeRecord,
   validatePersistedIndex,
@@ -681,7 +683,9 @@ interface TreeState {
 }
 interface State extends TreeState {
   bases: [PersistedIndex | undefined, PersistedIndex | undefined];
+  baseBytes: [number, number];
   journals: Map<number, Journal>;
+  journalBytes: Map<number, number>;
   journalKeys: IDBValidKey[];
   payloadKeys: Set<string>;
   /** Payload sizes named by `nodes`, `bases` and `journals`, kept with every change to them. */
@@ -1345,6 +1349,7 @@ function installBases(state: State, bases: State["bases"]): void {
   state.bases = bases;
 }
 function dropJournal(state: State, generation: number): void {
+  state.journalBytes.delete(generation);
   const journal = state.journals.get(generation);
   if (!journal) return;
   state.journals.delete(generation);
@@ -1540,6 +1545,77 @@ async function prepareLegacyChunks(
   }
   return manifests;
 }
+function journalWindowBudget(limits: RecoveryDecodeLimits): number {
+  return Math.max(0, Math.floor(limits.maxJournalTotalBytes / 2) - limits.bounds.maxJsonBytes);
+}
+
+function newestBaseGeneration(bases: State["bases"]): number {
+  let newest = -1;
+  for (const base of bases) {
+    if (base && base.generation > newest) newest = base.generation;
+  }
+  return newest;
+}
+
+function newestBaseRecordBytes(bases: State["bases"], baseBytes: State["baseBytes"]): number {
+  let newest = -1;
+  let bytes = 0;
+  for (const slot of [0, 1] as const) {
+    const base = bases[slot];
+    if (base && base.generation > newest) {
+      newest = base.generation;
+      bytes = baseBytes[slot];
+    }
+  }
+  return bytes;
+}
+
+function journalOverflowError(committedMode: boolean): never {
+  if (committedMode) invalidCommit();
+  throw new VfsError(
+    "INVALID_VFS_FORMAT",
+    "indexeddb",
+    "Existing filesystem storage journal metadata exceeds recovery bound",
+  );
+}
+
+interface JournalCandidate {
+  readonly key: IDBValidKey;
+  readonly value: unknown;
+  readonly bytes: number;
+}
+
+function selectJournalCandidates(
+  journalValues: readonly unknown[],
+  journalKeys: readonly IDBValidKey[],
+  bases: State["bases"],
+  allowLegacy: boolean,
+  limits: RecoveryDecodeLimits,
+): JournalCandidate[] {
+  const candidates: JournalCandidate[] = [];
+  let totalBytes = 0;
+  for (let i = 0; i < journalValues.length; i++) {
+    const value = journalValues[i];
+    if (!recordWithinDecodeBounds(value, limits.bounds)) continue;
+    const bytes = recordJsonBytes(value);
+    totalBytes += bytes;
+    candidates.push({ key: journalKeys[i]!, value, bytes });
+  }
+  if (totalBytes <= limits.maxJournalTotalBytes) return candidates;
+  const newestBase = newestBaseGeneration(bases);
+  if (allowLegacy && newestBase >= 0) {
+    const tail: JournalCandidate[] = [];
+    let tailBytes = 0;
+    for (const item of candidates) {
+      if (typeof item.key !== "number" || item.key <= newestBase) continue;
+      tailBytes += item.bytes;
+      tail.push(item);
+    }
+    if (tailBytes <= limits.maxJournalTotalBytes) return tail;
+  }
+  journalOverflowError(limits.committedMode);
+}
+
 async function decodeBasesAndJournals(
   first: unknown,
   second: unknown,
@@ -1551,25 +1627,22 @@ async function decodeBasesAndJournals(
   limits: RecoveryDecodeLimits,
   signal?: AbortSignal,
   strictSizeMatch = false,
-): Promise<{ bases: State["bases"]; journals: Map<number, Journal> }> {
-  let totalJournalBytes = 0;
-  for (const value of journalValues) {
-    totalJournalBytes += recordJsonBytes(value);
-    if (totalJournalBytes > limits.maxJournalTotalBytes) {
-      if (limits.committedMode) invalidCommit();
-      throw new VfsError(
-        "INVALID_VFS_FORMAT",
-        "indexeddb",
-        "Existing filesystem storage journal metadata exceeds recovery bound",
-      );
-    }
-  }
+): Promise<{
+  bases: State["bases"];
+  baseBytes: State["baseBytes"];
+  journals: Map<number, Journal>;
+  journalBytes: Map<number, number>;
+}> {
   const decoded = await Promise.all([
     decodeIndex(first, allowLegacy, limits.bounds),
     decodeIndex(second, allowLegacy, limits.bounds),
   ]);
   signal?.throwIfAborted();
   const bases: State["bases"] = [decoded[0], decoded[1]];
+  const baseBytes: State["baseBytes"] = [
+    decoded[0] ? recordJsonBytes(first) : 0,
+    decoded[1] ? recordJsonBytes(second) : 0,
+  ];
   for (const slot of [0, 1] as const) {
     if (!bases[slot]) continue;
     const hasAll = hasPayloads(bases[slot]!.nodes, available);
@@ -1581,13 +1654,18 @@ async function decodeBasesAndJournals(
         "Existing filesystem storage is corrupt; payload size mismatch",
       );
     }
-    if (!hasAll || !sizeMatches) bases[slot] = undefined;
+    if (!hasAll || !sizeMatches) {
+      bases[slot] = undefined;
+      baseBytes[slot] = 0;
+    }
   }
+  const selected = selectJournalCandidates(journalValues, journalKeys, bases, allowLegacy, limits);
   const journals = new Map<number, Journal>();
+  const journalBytes = new Map<number, number>();
   await Promise.all(
-    journalValues.map(async (value, i) => {
+    selected.map(async ({ key, value, bytes }) => {
       const entry = await decodeJournalRecord(value, allowLegacy, limits.bounds);
-      if (!entry || entry.generation !== journalKeys[i]) return;
+      if (!entry || entry.generation !== key) return;
       const hasAll = hasPayloads(entry.upserts, available);
       const sizeMatches = matchPayloadSizes(entry.upserts, physical);
       if (strictSizeMatch && hasAll && !sizeMatches) {
@@ -1597,11 +1675,14 @@ async function decodeBasesAndJournals(
           "Existing filesystem storage is corrupt; payload size mismatch",
         );
       }
-      if (hasAll && sizeMatches) journals.set(entry.generation, entry);
+      if (hasAll && sizeMatches) {
+        journals.set(entry.generation, entry);
+        journalBytes.set(entry.generation, bytes);
+      }
     }),
   );
   signal?.throwIfAborted();
-  return { bases, journals };
+  return { bases, baseBytes, journals, journalBytes };
 }
 async function validateLegacyCommittedHead(
   storedCommit: unknown,
@@ -1633,6 +1714,70 @@ async function validateLegacyCommittedHead(
   }
   return envelope;
 }
+async function reconcileMigratedRecords(
+  bases: State["bases"],
+  journals: ReadonlyMap<number, Journal>,
+  newest: PersistedIndex | undefined,
+  committedMode: boolean,
+): Promise<{
+  encodedBases: [ChecksummedRecord | undefined, ChecksummedRecord | undefined];
+  encodedJournals: Map<number, ChecksummedRecord>;
+}> {
+  const targetLimits = recoveryDecodeLimits(committedMode, true);
+  const maxRecord = targetLimits.bounds.maxJsonBytes;
+  const windowLimit = journalWindowBudget(targetLimits);
+  const encodedBases: [ChecksummedRecord | undefined, ChecksummedRecord | undefined] = [
+    bases[0] ? await encodeSelection(bases[0]) : undefined,
+    bases[1] ? await encodeSelection(bases[1]) : undefined,
+  ];
+  const encodedJournals = new Map<number, ChecksummedRecord>();
+  await Promise.all(
+    Array.from(journals.entries()).map(async ([generation, entry]) => {
+      encodedJournals.set(generation, await encodeSelection(entry));
+    }),
+  );
+  const newestBase = newestBaseGeneration(bases);
+  let totalJournalBytes = 0;
+  let tailJournalBytes = 0;
+  let oversizedJournal = false;
+  for (const [generation, encoded] of encodedJournals) {
+    const size = encoded.json.length * 2;
+    if (size > maxRecord) oversizedJournal = true;
+    totalJournalBytes += size;
+    if (generation > newestBase) tailJournalBytes += size;
+  }
+  const basesFit = encodedBases.every((base) => !base || base.json.length * 2 <= maxRecord);
+  if (
+    basesFit &&
+    !oversizedJournal &&
+    totalJournalBytes <= targetLimits.maxJournalTotalBytes &&
+    tailJournalBytes <= windowLimit
+  ) {
+    return { encodedBases, encodedJournals };
+  }
+  if (!newest) journalOverflowError(committedMode);
+  const encodedNewest = await encodeSelection(newest);
+  if (encodedNewest.json.length * 2 > maxRecord) {
+    if (committedMode) invalidCommit();
+    throw new VfsError(
+      "INVALID_VFS_FORMAT",
+      "indexeddb",
+      "Migrated IndexedDB snapshot metadata exceeds durable recovery bound",
+    );
+  }
+  const keptBases: [ChecksummedRecord | undefined, ChecksummedRecord | undefined] = [
+    encodedBases[0] && encodedBases[0].json.length * 2 <= maxRecord ? encodedBases[0] : undefined,
+    encodedBases[1] && encodedBases[1].json.length * 2 <= maxRecord ? encodedBases[1] : undefined,
+  ];
+  const validBaseRefs: State["bases"] = [
+    keptBases[0] ? bases[0] : undefined,
+    keptBases[1] ? bases[1] : undefined,
+  ];
+  const targetSlot = snapshotSlot(validBaseRefs);
+  keptBases[targetSlot] = encodedNewest;
+  return { encodedBases: keptBases, encodedJournals: new Map() };
+}
+
 async function migrateLegacyDatabase(
   db: IDBDatabase,
   committedMode: boolean,
@@ -1710,15 +1855,11 @@ async function migrateLegacyDatabase(
       "Existing filesystem storage is corrupt; no valid snapshot can be recovered",
     );
   }
-  const encodedBases = await Promise.all([
-    bases[0] ? encodeSelection(bases[0]) : undefined,
-    bases[1] ? encodeSelection(bases[1]) : undefined,
-  ]);
-  const encodedJournals = new Map<number, ChecksummedRecord>();
-  await Promise.all(
-    Array.from(journals.entries()).map(async ([generation, entry]) => {
-      encodedJournals.set(generation, await encodeSelection(entry));
-    }),
+  const { encodedBases, encodedJournals } = await reconcileMigratedRecords(
+    bases,
+    journals,
+    newest,
+    committedMode,
   );
   await runMigrationTx(db, ["metadata", "journal", "data"], "readwrite", signal, (tx) => {
     const metadataStore = tx.objectStore("metadata");
@@ -1878,6 +2019,145 @@ async function createFreshDatabase(
   created.retire();
   await created.settled.catch(() => {});
   await releaseMaintenance(true);
+}
+
+function materializeCandidateIndex(
+  old: State | undefined,
+  staged: StagedChanges,
+  batch: PersistenceBatch,
+): PersistedIndex {
+  const nodes = new Map(old?.nodes);
+  for (const ino of staged.removes) nodes.delete(ino);
+  for (const [ino, node] of staged.upserts) nodes.set(ino, node);
+  const index: PersistedIndex = {
+    version: 1,
+    generation: batch.generation,
+    root: batch.root,
+    ...(batch.publication ? { publication: batch.publication } : {}),
+    nodes: Array.from(nodes.values()),
+  };
+  validatePersistedIndex(index);
+  return index;
+}
+
+function liveJournalTotals(
+  old: State | undefined,
+  discarded: ReadonlySet<IDBValidKey>,
+  newestBaseGen: number,
+): { totalBytes: number; windowBytes: number } {
+  if (!old) return { totalBytes: 0, windowBytes: 0 };
+  let totalBytes = 0;
+  let windowBytes = 0;
+  for (const [gen, bytes] of old.journalBytes) {
+    if (discarded.has(gen)) continue;
+    totalBytes += bytes;
+    if (gen > newestBaseGen) windowBytes += bytes;
+  }
+  return { totalBytes, windowBytes };
+}
+
+function sumJournalBytesAfter(
+  old: State | undefined,
+  discarded: ReadonlySet<IDBValidKey>,
+  cutoff: number,
+): number {
+  if (!old) return 0;
+  let total = 0;
+  for (const [gen, bytes] of old.journalBytes) {
+    if (!discarded.has(gen) && gen > cutoff) total += bytes;
+  }
+  return total;
+}
+
+interface IndexedDBCommitPlan {
+  readonly compact: boolean;
+  readonly entry: Journal | undefined;
+  readonly encodedJournal: ChecksummedRecord | undefined;
+  readonly nextJournalBytes: number;
+  readonly encodedSnapshot: ChecksummedRecord | undefined;
+  readonly bases: State["bases"];
+  readonly baseBytes: State["baseBytes"];
+  readonly slot: 0 | 1;
+  readonly cutoff: number;
+}
+
+async function planIndexedDBCommit(
+  old: State | undefined,
+  batch: PersistenceBatch,
+  staged: StagedChanges,
+  discarded: ReadonlySet<IDBValidKey>,
+  compactEvery: number,
+  committedMode: boolean,
+): Promise<IndexedDBCommitPlan> {
+  const limits = recoveryDecodeLimits(committedMode, true);
+  const maxRecord = limits.bounds.maxJsonBytes;
+  const failCapacity = (): never => {
+    throw committedMode ? new StagingCapacity() : metadataCapacityError();
+  };
+  let entry: Journal | undefined = old && {
+    version: 1,
+    previous: old.generation,
+    generation: batch.generation,
+    root: batch.root,
+    upserts: batch.upserts,
+    removes: batch.removes,
+    publication: batch.publication,
+  };
+  let encodedJournal = entry && (await encodeSelection(entry));
+  let nextJournalBytes = encodedJournal ? encodedJournal.json.length * 2 : 0;
+  if (nextJournalBytes > maxRecord) failCapacity();
+
+  const newestBaseGen = old ? newestBaseGeneration(old.bases) : -1;
+  const { totalBytes, windowBytes } = liveJournalTotals(old, discarded, newestBaseGen);
+  const windowLimit = journalWindowBudget(limits);
+  const compact =
+    !old ||
+    old.sinceCompaction + 1 >= compactEvery ||
+    windowBytes + nextJournalBytes > windowLimit ||
+    totalBytes + nextJournalBytes > limits.maxJournalTotalBytes;
+
+  const bases: State["bases"] = old ? [old.bases[0], old.bases[1]] : [undefined, undefined];
+  const baseBytes: State["baseBytes"] = old ? [old.baseBytes[0], old.baseBytes[1]] : [0, 0];
+  let slot: 0 | 1 = 0;
+  let encodedSnapshot: ChecksummedRecord | undefined;
+  let cutoff = -1;
+
+  if (compact) {
+    const snapshot = materializeCandidateIndex(old, staged, batch);
+    encodedSnapshot = await encodeSelection(snapshot);
+    const snapshotBytes = encodedSnapshot.json.length * 2;
+    if (snapshotBytes > maxRecord) failCapacity();
+    slot = snapshotSlot(bases);
+    bases[slot] = snapshot;
+    baseBytes[slot] = snapshotBytes;
+    cutoff = Math.min(
+      ...bases.filter((base): base is PersistedIndex => !!base).map((base) => base.generation),
+    );
+    const retainedBytes = sumJournalBytesAfter(old, discarded, cutoff) + nextJournalBytes;
+    if (retainedBytes > limits.maxJournalTotalBytes) {
+      cutoff = batch.generation;
+      entry = undefined;
+      encodedJournal = undefined;
+      nextJournalBytes = 0;
+    }
+  } else {
+    const baseSize = newestBaseRecordBytes(old.bases, old.baseBytes);
+    if (baseSize + windowBytes + nextJournalBytes > maxRecord) {
+      const candidate = materializeCandidateIndex(old, staged, batch);
+      if (measurePersistedIndexWireBytes(candidate) > maxRecord) failCapacity();
+    }
+  }
+  return {
+    compact,
+    entry,
+    encodedJournal,
+    nextJournalBytes,
+    encodedSnapshot,
+    bases,
+    baseBytes,
+    slot,
+    cutoff,
+  };
 }
 
 /** Recover newest-first, copying the full tree only for a candidate with a complete chain. */
@@ -2848,7 +3128,7 @@ export class IndexedDBStorage implements StorageBackend {
     const isCurrentFormat = this.committedMode
       ? format === STAGED_FORMAT
       : format === INDEXEDDB_FORMAT;
-    const { bases, journals } = await decodeBasesAndJournals(
+    const { bases, baseBytes, journals, journalBytes } = await decodeBasesAndJournals(
       first,
       second,
       journalValues,
@@ -2909,7 +3189,9 @@ export class IndexedDBStorage implements StorageBackend {
         nodes,
         ...referenceIndex(nodes.values()),
         bases,
+        baseBytes,
         journals,
+        journalBytes,
         journalKeys,
         payloadKeys,
         payloadSizes,
@@ -3035,46 +3317,23 @@ export class IndexedDBStorage implements StorageBackend {
     const discarded = new Set(
       old?.journalKeys.filter((key) => typeof key !== "number" || key > old.generation),
     );
-    const compact = !old || old.sinceCompaction + 1 >= this.compactEvery;
-    const entry: Journal | undefined = old && {
-      version: 1,
-      previous: old.generation,
-      generation: batch.generation,
-      root: batch.root,
-      upserts: batch.upserts,
-      removes: batch.removes,
-      publication: batch.publication,
-    };
-    const encodedJournal = entry && (await encodeSelection(entry));
-    let snapshot: PersistedIndex | undefined;
-    const bases: State["bases"] = old ? [old.bases[0], old.bases[1]] : [undefined, undefined];
-    let slot: 0 | 1 = 0;
-    if (compact) {
-      const nodes = new Map(old?.nodes);
-      for (const ino of staged.removes) nodes.delete(ino);
-      for (const [ino, node] of staged.upserts) nodes.set(ino, node);
-      snapshot = {
-        version: 1,
-        generation: batch.generation,
-        root: batch.root,
-        ...(batch.publication ? { publication: batch.publication } : {}),
-        nodes: Array.from(nodes.values()),
-      };
-      validatePersistedIndex(snapshot);
-      slot = snapshotSlot(bases);
-      bases[slot] = snapshot;
-    }
-    const encodedSnapshot = snapshot && (await encodeSelection(snapshot));
+    const plan = await planIndexedDBCommit(
+      old,
+      batch,
+      staged,
+      discarded,
+      this.compactEvery,
+      this.committedMode,
+    );
+    const { compact, entry, encodedJournal, nextJournalBytes, encodedSnapshot, bases, baseBytes } =
+      plan;
+    const { slot, cutoff } = plan;
     const durableRoots = committed ? commitRoots(committed.envelope) : new Map<string, number>();
     const expected = requiredPayloads(staged.upserts.values(), durableRoots);
     const checking = new Set(Array.from(expected.keys()).concat(Array.from(batch.data.keys())));
     const pinChecks = new Set(batch.retainedData?.filter((key) => !checking.has(key)));
-    let cutoff = -1;
     const retained = new Set((batch.retainedData ?? []).concat(Array.from(durableRoots.keys())));
     if (compact) {
-      cutoff = Math.min(
-        ...bases.filter((base): base is PersistedIndex => !!base).map((base) => base.generation),
-      );
       for (const base of bases) if (base) payloads(base.nodes, retained);
       for (const journal of old?.journals.values() ?? []) {
         if (journal.generation > cutoff && !discarded.has(journal.generation))
@@ -3206,7 +3465,9 @@ export class IndexedDBStorage implements StorageBackend {
       references: new Map(),
       parents: new Map(),
       bases: [undefined, undefined],
+      baseBytes: [0, 0],
       journals: new Map(),
+      journalBytes: new Map(),
       journalKeys: [],
       payloadKeys: new Set(),
       payloadSizes: new PayloadSizes(),
@@ -3217,8 +3478,10 @@ export class IndexedDBStorage implements StorageBackend {
     replaceNodes(state, staged);
     applyChanges(state, staged, batch);
     installBases(state, bases);
+    state.baseBytes = baseBytes;
     if (entry) {
       state.journals.set(entry.generation, entry);
+      state.journalBytes.set(entry.generation, nextJournalBytes);
       state.journalKeys.push(entry.generation);
       state.payloadSizes.add(entry.upserts);
     }

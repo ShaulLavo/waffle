@@ -2580,4 +2580,331 @@ describe("K10 review follow-up: missing-probe v1 writer race, 8 KiB slot, and pr
     });
     expect(stagedV2Parses).toBe(0);
   });
+
+  test("sustained ordinary and staged IndexedDB checkpoints rotate by bytes and reopen at latest generation", async () => {
+    const idb = createBehavioralIDB();
+    const broker = new TestLockBroker();
+
+    const longTarget = projectLegacyPath("\ud800".repeat(300));
+    const makeBatch = (generation: number, count: number): PersistenceBatch => {
+      const children: [string, number][] = [];
+      const upserts: PersistedIndex["nodes"] = [];
+      for (let i = 0; i < count; i++) {
+        const ino = i + 2;
+        children.push([`f-${ino}`, ino]);
+        upserts.push({
+          ino,
+          kind: "symlink",
+          size: longTarget.length,
+          ...storedTimes(generation + 10),
+          target: longTarget,
+        });
+      }
+      upserts.unshift({
+        ino: 1,
+        kind: "dir",
+        size: 0,
+        ...storedTimes(generation + 10),
+        children,
+      });
+      return { generation, root: 1, upserts, removes: [], data: new Map() };
+    };
+
+    // 1. Sustained ordinary IndexedDB checkpoints with compactEvery=128 rotate by bytes (> 24 MiB
+    // window) and reopen at the exact latest generation.
+    const sustained = await IndexedDBStorage.open("idb-sustained-ordinary", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("sust-ord"),
+      compactEvery: 128,
+    });
+    try {
+      for (let gen = 1; gen <= 14; gen++) {
+        await sustained.persist(makeBatch(gen, 750));
+      }
+      await sustained.flush();
+    } finally {
+      await sustained.close();
+    }
+    const reopenedOrd = await IndexedDBStorage.open("idb-sustained-ordinary", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("sust-ord-reopen"),
+      compactEvery: 128,
+    });
+    try {
+      const loaded = await reopenedOrd.load();
+      expect(loaded?.generation).toBe(14);
+      expect(loaded?.nodes.length).toBe(751);
+    } finally {
+      await reopenedOrd.close();
+    }
+
+    // 2. Sustained staged IndexedDB checkpoints with compactEvery=128 rotate by bytes (> 9 MiB
+    // staged window, > 15 MiB cumulative) and reopen at the exact latest committed head.
+    const stagedName = "idb-sustained-staged";
+    const stagedStorage = await IndexedDBStorage.openCommitted(stagedName, {
+      indexedDB: idb.factory,
+      locks: broker.forClient("sust-staged"),
+      compactEvery: 128,
+    });
+    try {
+      const driver = await StagedCommitDriver.open(stagedStorage);
+      for (let seq = 1; seq <= 14; seq++) {
+        const batch = makeBatch(seq, 400);
+        const outcome = await driver.submit({
+          key: operationKey(1n, BigInt(seq)),
+          request: { digest: seq.toString(16).padStart(64, "0"), length: 0 },
+          charge: {
+            inputBytes: 0,
+            payloadBytes: 0,
+            metadataBytes: measurePersistedBatchWireBytes(batch) + 4096,
+            publicationBytes: 0,
+          },
+          async prepare() {
+            return {
+              batch,
+              cut: { history: "h-sustained", generation: seq },
+              result: { kind: "value", value: seq },
+              retained: [],
+              orphans: [],
+              publish() {},
+              release() {},
+            };
+          },
+        });
+        expect(outcome.kind).toBe("committed");
+      }
+    } finally {
+      await stagedStorage.close();
+    }
+    const reopenedStaged = await IndexedDBStorage.openCommitted(stagedName, {
+      indexedDB: idb.factory,
+      locks: broker.forClient("sust-staged-reopen"),
+      compactEvery: 128,
+    });
+    try {
+      const recovery = await reopenedStaged.recoverCommitted();
+      expect(recovery.index?.generation).toBe(14);
+      expect(recovery.envelope.head.generation).toBe(14);
+    } finally {
+      await reopenedStaged.close();
+    }
+  });
+
+  test("writers refuse over-bound snapshots before touching disk and fallback recovers past oversized newest records", async () => {
+    const idb = createBehavioralIDB();
+    const broker = new TestLockBroker();
+
+    // 3. Writer refuses over-bound complete snapshot BEFORE touching durable state (IndexedDB + OPFS),
+    // leaving prior acknowledged generation intact and recoverable.
+    const hugeTarget = projectLegacyPath("\ud800".repeat(1200)); // ~3600 raw bytes -> ~4800 base64url chars (~9.6 KiB UTF-16)
+    const makeHugeBatch = (generation: number, count: number): PersistenceBatch => {
+      const children: [string, number][] = [];
+      const upserts: PersistedIndex["nodes"] = [];
+      for (let i = 0; i < count; i++) {
+        const ino = i + 2;
+        children.push([`h-${ino}`, ino]);
+        upserts.push({
+          ino,
+          kind: "symlink",
+          size: hugeTarget.length,
+          ...storedTimes(generation + 20),
+          target: hugeTarget,
+        });
+      }
+      upserts.unshift({
+        ino: 1,
+        kind: "dir",
+        size: 0,
+        ...storedTimes(generation + 20),
+        children,
+      });
+      return { generation, root: 1, upserts, removes: [], data: new Map() };
+    };
+
+    const idbCap = await IndexedDBStorage.open("idb-writer-cap", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("idb-cap"),
+      compactEvery: 128,
+    });
+    try {
+      await idbCap.persist(makeHugeBatch(1, 200)); // ~2 MiB -> admitted
+      await idbCap.flush();
+      let err: unknown;
+      try {
+        // ~27 MiB > 24 MiB recoveryRecordBytes -> MUST reject BEFORE transaction!
+        await idbCap.persist(makeHugeBatch(2, 2700));
+      } catch (error) {
+        err = error;
+      }
+      expect((err as { code?: unknown })?.code).toBe("ENOSPC");
+    } finally {
+      await idbCap.close();
+    }
+    const idbCapReopen = await IndexedDBStorage.open("idb-writer-cap", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("idb-cap-reopen"),
+    });
+    try {
+      expect((await idbCapReopen.load())?.generation).toBe(1);
+    } finally {
+      await idbCapReopen.close();
+    }
+
+    const opfsRoot = new MemoryOpfsDir("root");
+    const opfsCap = await OpfsStorage.open("opfs-writer-cap", {
+      root: opfsRoot as unknown as FileSystemDirectoryHandle,
+      locks: broker.forClient("opfs-cap"),
+    });
+    try {
+      await opfsCap.persist(makeHugeBatch(1, 200));
+      await opfsCap.flush();
+      let err: unknown;
+      try {
+        await opfsCap.persist(makeHugeBatch(2, 2700));
+      } catch (error) {
+        err = error;
+      }
+      expect((err as { code?: unknown })?.code).toBe("ENOSPC");
+    } finally {
+      await opfsCap.close();
+    }
+    const opfsCapReopen = await OpfsStorage.open("opfs-writer-cap", {
+      root: opfsRoot as unknown as FileSystemDirectoryHandle,
+      locks: broker.forClient("opfs-cap-reopen"),
+    });
+    try {
+      expect((await opfsCapReopen.load())?.generation).toBe(1);
+    } finally {
+      await opfsCapReopen.close();
+    }
+
+    // 4. Previous recoverable fallback generation survives an oversized corrupt newest journal/snapshot!
+    const idbDb = idb.dbs.get("idb-writer-cap")!;
+    const oversizedChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 128;
+    idbDb.stores.get("journal")!.set(keyToken(2), {
+      key: 2,
+      value: { json: "x".repeat(oversizedChars), checksum: "0".repeat(64) },
+    });
+    const idbFallbackParses = await countOversizedJsonParses(oversizedChars, async () => {
+      const recovered = await IndexedDBStorage.open("idb-writer-cap", {
+        indexedDB: idb.factory,
+        locks: broker.forClient("idb-fallback"),
+      });
+      try {
+        expect((await recovered.load())?.generation).toBe(1);
+      } finally {
+        await recovered.close();
+      }
+    });
+    expect(idbFallbackParses).toBe(0);
+
+    const opfsWs = await opfsRoot.getDirectoryHandle(
+      `bun-wasm-${opfsEncoded(JSON.stringify("opfs-writer-cap"))}`,
+    );
+    const opfsMeta = await opfsWs.getDirectoryHandle("metadata");
+    const oversizedOpfsBytes = new Uint8Array(
+      RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryFileBytes + 64,
+    );
+    oversizedOpfsBytes.fill(0x20);
+    opfsMeta.entriesMap.set(
+      "snapshot-99-oversized.json",
+      new MemoryOpfsFile("snapshot-99-oversized.json", oversizedOpfsBytes),
+    );
+    const opfsFallbackParses = await countOversizedJsonParses(1_000_000, async () => {
+      const recovered = await OpfsStorage.open("opfs-writer-cap", {
+        root: opfsRoot as unknown as FileSystemDirectoryHandle,
+        locks: broker.forClient("opfs-fallback"),
+      });
+      try {
+        expect((await recovered.load())?.generation).toBe(1);
+      } finally {
+        await recovered.close();
+      }
+    });
+    expect(opfsFallbackParses).toBe(0);
+  });
+
+  test("already-valid count-rotated legacy IndexedDB store migrates cleanly within exact v2 bounds", async () => {
+    const idb = createBehavioralIDB();
+    const broker = new TestLockBroker();
+
+    // 5. Already-valid count-rotated legacy IndexedDB store (2 windows totaling > 32 MiB, with valid
+    // newest legacy base + bounded active tail) migrates cleanly to v2 within exact v2 bounds!
+    const idbStore = (entries: [IDBValidKey, unknown][]) =>
+      new Map(entries.map(([key, value]) => [keyToken(key), { key, value }]));
+    const legacyBase1 = await encodeRecord({
+      version: 1,
+      generation: 1,
+      root: 1,
+      nodes: [{ ino: 1, kind: "dir", size: 0, ...storedTimes(1), children: [] }],
+    });
+    const legacyBase10 = await encodeRecord({
+      version: 1,
+      generation: 10,
+      root: 1,
+      nodes: [
+        { ino: 1, kind: "dir", size: 0, ...storedTimes(10), children: [["leg\ud800", 2]] },
+        { ino: 2, kind: "file", size: 0, ...storedTimes(10) },
+      ],
+    });
+    const legacyTail11 = await encodeRecord({
+      version: 1,
+      previous: 10,
+      generation: 11,
+      root: 1,
+      upserts: [
+        {
+          ino: 1,
+          kind: "dir",
+          size: 0,
+          ...storedTimes(11),
+          children: [
+            ["leg\ud800", 2],
+            ["tail", 3],
+          ],
+        },
+        { ino: 3, kind: "file", size: 0, ...storedTimes(11) },
+      ],
+      removes: [],
+    });
+    // Window 1 old journals (gen 2..9) totaling > 32 MiB (8 x 4.5 MiB = 36 MiB) + active tail gen 11.
+    const oldWinPadding = "a".repeat(2_250_000);
+    const legacyJournalEntries: [IDBValidKey, unknown][] = [];
+    for (let g = 2; g <= 9; g++) {
+      legacyJournalEntries.push([g, { json: oldWinPadding, checksum: "0".repeat(64) }]);
+    }
+    legacyJournalEntries.push([11, legacyTail11]);
+    idb.dbs.set("idb-legacy-count-rotated", {
+      version: 1,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT],
+            ["epoch", 2],
+            ["active", 11],
+            [0, legacyBase1],
+            [1, legacyBase10],
+          ]),
+        ],
+        ["journal", idbStore(legacyJournalEntries)],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const migratedLegacy = await IndexedDBStorage.open("idb-legacy-count-rotated", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("legacy-cr"),
+    });
+    try {
+      const loaded = await migratedLegacy.load();
+      expect(loaded?.generation).toBe(11);
+      const root = loaded?.nodes.find((n) => n.ino === 1);
+      expect(root?.children?.some(([n]) => n === projectLegacyPath("leg\ud800"))).toBe(true);
+      expect(root?.children?.some(([n]) => n === "tail")).toBe(true);
+    } finally {
+      await migratedLegacy.close();
+    }
+  });
 });

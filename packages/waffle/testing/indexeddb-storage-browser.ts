@@ -49,7 +49,12 @@ import {
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
 } from "../fs/namespace-budget.js";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
-import { initialEnvelope, encodeCommit } from "../fs/safe-staging.js";
+import {
+  StagedCommitDriver,
+  encodeCommit,
+  initialEnvelope,
+  operationKey,
+} from "../fs/safe-staging.js";
 import { CHUNK_SIZE, preparePayload } from "../fs/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
@@ -64,6 +69,7 @@ import { gatedIndexedDB } from "./gated-indexeddb.js";
 import { assertRuntimeStartupTrace } from "./runtime-startup-proof.js";
 import {
   encodeRecord,
+  measurePersistedBatchWireBytes,
   type ChecksummedRecord,
   type PersistenceBatch,
   type PersistedNode,
@@ -2373,6 +2379,134 @@ async function observeOversizedJsonParses(
   }
 }
 
+function makeK10SymlinkBatch(generation: number, count: number, target: string): PersistenceBatch {
+  const children: [string, number][] = [];
+  const upserts: PersistedNode[] = [];
+  for (let i = 0; i < count; i++) {
+    const ino = i + 2;
+    children.push([`k-${ino}`, ino]);
+    upserts.push({
+      ino,
+      kind: "symlink",
+      size: target.length,
+      ...storedTimes(generation + 10),
+      target,
+    });
+  }
+  upserts.unshift({ ino: 1, kind: "dir", size: 0, ...storedTimes(generation + 10), children });
+  return { generation, root: 1, upserts, removes: [], data: new Map() };
+}
+
+async function k10SustainedBrowserDurability(baseName: string): Promise<void> {
+  const ordName = `${baseName}-sustained-ord`;
+  const stagedName = `${baseName}-sustained-staged`;
+  const target = projectLegacyPath("\ud800".repeat(300));
+  const hugeTarget = projectLegacyPath("\ud800".repeat(1200));
+  try {
+    // 1. Sustained ordinary IndexedDB checkpoints (compactEvery=128) crossing the 24 MiB journal
+    // window rotate automatically by bytes and reopen at exact generation 14.
+    const ord = await IndexedDBStorage.open(ordName, { compactEvery: 128 });
+    try {
+      for (let gen = 1; gen <= 14; gen++) {
+        await ord.persist(makeK10SymlinkBatch(gen, 750, target));
+      }
+      await ord.flush();
+      // Over-bound complete snapshot (~27 MiB > 24 MiB) rejects with ENOSPC before touching disk.
+      let capError: unknown;
+      try {
+        await ord.persist(makeK10SymlinkBatch(15, 2700, hugeTarget));
+      } catch (error) {
+        capError = error;
+      }
+      assert(
+        (capError as { code?: unknown })?.code === "ENOSPC",
+        `over-bound IndexedDB write must reject with ENOSPC, got ${String(capError)}`,
+      );
+    } finally {
+      await ord.close();
+    }
+    // Inject an oversized corrupt newest journal -> fallback recovers gen 14 with 0 oversized parses.
+    const oversizedChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 64;
+    const rawDb = await request(indexedDB.open(ordName));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = rawDb.transaction(["journal"], "readwrite");
+        tx.objectStore("journal").put(
+          { json: "z".repeat(oversizedChars), checksum: "0".repeat(64) },
+          15,
+        );
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      rawDb.close();
+    }
+    const fallbackParses = await observeOversizedJsonParses(oversizedChars, async () => {
+      const reopened = await IndexedDBStorage.open(ordName, { compactEvery: 128 });
+      try {
+        const loaded = await reopened.load();
+        assert(
+          loaded?.generation === 14,
+          `sustained IndexedDB reopen expected gen 14, got ${loaded?.generation}`,
+        );
+      } finally {
+        await reopened.close();
+      }
+    });
+    assert(
+      fallbackParses === 0,
+      `oversized journal must skip before JSON.parse (${fallbackParses})`,
+    );
+
+    // 2. Sustained staged IndexedDB checkpoints (compactEvery=128) crossing the 9 MiB staged window
+    // rotate automatically by bytes and reopen at the exact latest committed head (gen 14).
+    const staged = await IndexedDBStorage.openCommitted(stagedName, { compactEvery: 128 });
+    try {
+      const driver = await StagedCommitDriver.open(staged);
+      for (let seq = 1; seq <= 14; seq++) {
+        const next = makeK10SymlinkBatch(seq, 400, target);
+        const outcome = await driver.submit({
+          key: operationKey(1n, BigInt(seq)),
+          request: { digest: seq.toString(16).padStart(64, "0"), length: 0 },
+          charge: {
+            inputBytes: 0,
+            payloadBytes: 0,
+            metadataBytes: measurePersistedBatchWireBytes(next) + 4096,
+            publicationBytes: 0,
+          },
+          async prepare() {
+            return {
+              batch: next,
+              cut: { history: "h-browser-sustained", generation: seq },
+              result: { kind: "value", value: seq },
+              retained: [],
+              orphans: [],
+              publish() {},
+              release() {},
+            };
+          },
+        });
+        assert(outcome.kind === "committed", `staged commit ${seq} committed`);
+      }
+    } finally {
+      await staged.close();
+    }
+    const reopenedStaged = await IndexedDBStorage.openCommitted(stagedName, { compactEvery: 128 });
+    try {
+      const recovery = await reopenedStaged.recoverCommitted();
+      assert(
+        recovery.index?.generation === 14 && recovery.envelope.head.generation === 14,
+        `sustained staged reopen expected gen 14, got ${recovery.index?.generation}`,
+      );
+    } finally {
+      await reopenedStaged.close();
+    }
+  } finally {
+    await request(indexedDB.deleteDatabase(ordName)).catch(() => {});
+    await request(indexedDB.deleteDatabase(stagedName)).catch(() => {});
+  }
+}
+
 async function k10MissingProbeRaceAndBoundsCase(name: string): Promise<void> {
   // Part 1: Legacy v1 writer appears right after the initial missing unversioned probe.
   let versionChanges = 0;
@@ -2494,6 +2628,9 @@ async function k10MissingProbeRaceAndBoundsCase(name: string): Promise<void> {
     await request(indexedDB.deleteDatabase(legacyOversizedName)).catch(() => {});
     await request(indexedDB.deleteDatabase(stagedOversizedName)).catch(() => {});
   }
+
+  // Part 3: Sustained ordinary & staged checkpoints rotate by bytes and preserve writer/reader parity.
+  await k10SustainedBrowserDurability(name);
 }
 
 /** Pass the consumer-owned worker URL to include runtime startup probes. Omit it for backend-only tests. */

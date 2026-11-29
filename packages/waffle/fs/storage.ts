@@ -401,12 +401,25 @@ export function recordJsonBytes(value: unknown): number {
   return typeof json === "string" ? json.length * 2 : 0;
 }
 
+export function metadataCapacityError(): Error {
+  return Object.assign(new Error("Filesystem metadata exceeds durable recovery bound"), {
+    code: "ENOSPC",
+  });
+}
+
 function exceedsDecodeBounds(json: string, bounds?: RecordDecodeBounds): boolean {
   if (!bounds) return false;
   const bytes = json.length * 2;
   if (bytes > bounds.maxJsonBytes) return true;
   if (bounds.legacyMaxJsonBytes === undefined || bytes <= bounds.legacyMaxJsonBytes) return false;
   return !json.includes(RAW_ENCODING_JSON_MARKER);
+}
+
+export function recordWithinDecodeBounds(value: unknown, bounds: RecordDecodeBounds): boolean {
+  if (!value || typeof value !== "object") return false;
+  const record = value as ChecksummedRecord;
+  if (typeof record.json !== "string" || typeof record.checksum !== "string") return false;
+  return !exceedsDecodeBounds(record.json, bounds);
 }
 
 async function decodeRecordWithBounds(
