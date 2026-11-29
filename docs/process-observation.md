@@ -1,6 +1,6 @@
 # Process execution observation
 
-`waffle/proc/observation` separates an execution's observation lifetime from ordinary
+The process observation contract in `@waffle-os/runtime/adapter/host` separates an execution's observation lifetime from ordinary
 process authority and consuming waits. This host contract requires
 `waffleHostInterface` 2. It adds no guest import.
 

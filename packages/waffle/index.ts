@@ -1,23 +1,14 @@
 export { createRuntime } from "./runtime.js";
-export {
-  storedWorkspaces,
-  openIdleWorkspace,
-  deleteWorkspace,
-  type StoredWorkspaceSelection,
-  type IdleWorkspace,
-  type StoredWorkspaceEntry,
-  type IdleWorkspacePage,
-  type IdleWorkspaceWalk,
-  type IdleWorkspaceReadOptions,
-  type IdleWorkspaceWalkOptions,
-} from "./fs/storage/idle-workspace.js";
-export type {
-  NetConnect,
-  NetConnectErrorCode,
-  NetOutboundStream,
-  NetOutboundTarget,
-} from "./browser/net/outbound.js";
+export { probeRuntimeSupport, type RuntimeSupport, type RuntimeSupportOptions } from "./support.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
+export { UNSAVED_CHANGES_LOST, WORKSPACE_TAKEN_OVER } from "./browser/shared-fs.js";
+export type {
+  RuntimeNetworkListener,
+  RuntimeNetworkListenerHandle,
+  RuntimeNetworkListenerOwner,
+  RuntimeNetworkListenerRoute,
+  RuntimeNetworkProcessOwner,
+} from "./browser/net/listeners.js";
 export {
   DurableWriteError,
   type DurableWriteErrorCode,
@@ -42,11 +33,7 @@ export type {
   RuntimeNetworkLookupOptions,
   RuntimeNetworkLookupResult,
   RuntimeFilesystem,
-  RuntimeSupervisor,
-  RuntimeConsumer,
   ProcessService,
-  RootDescendantPreparation,
-  RootPreparationCompletion,
   WorkerMemoryObservation,
   ProcessStartState,
   ProcessStartStep,
@@ -55,23 +42,20 @@ export type {
   OperationPhase,
   OperationResult,
   OperationSummary,
-  ProgramDefinition,
   ProgramLoadState,
-  GuestLauncher,
   RuntimeHostIdentity,
   RuntimeProcessIdentity,
-  RuntimeProcessContext,
   ProcessAdmissionEvent,
   ProcessAdmissionObserver,
   RuntimeStartupStage,
   RuntimeStartupObserver,
+  MemoryGroupPolicyOptions,
   WorkerSource,
   SpawnCommandOptions,
   RunningCommand,
   CommandResult,
 } from "./runtime.js";
 export type {
-  SharedFilesystemOptions,
   SharedFilesystemState,
   SharedFilesystemStatus,
   SharedFilesystemStateObserver,
@@ -82,6 +66,7 @@ export type {
 
 export {
   RootedFilesystemError,
+  type RootedDurableWriteReceipt,
   type FilesystemVersion,
   type RootedFilesystem,
   type RootedFilesystemErrorCode,
@@ -121,15 +106,6 @@ export type {
   HistoryGap,
 } from "./fs/workspace/workspace.js";
 
-export {
-  exportWorkspaceArchive,
-  WorkspaceExportError,
-  WORKSPACE_EXPORT_LIMITS,
-  type WorkspaceExportOptions,
-  type ExportRefusal,
-} from "./fs/workspace/workspace-export.js";
-export { WorkspaceArchiveError } from "./fs/workspace/workspace-archive.js";
-
 export type {
   RuntimePrograms,
   ProgramHandle,
@@ -138,13 +114,7 @@ export type {
   ProgramsOptions,
 } from "./programs/collection.js";
 
-export {
-  openWorkspaceRead,
-  WorkspaceReadContractError,
-  type WorkspaceReadStream,
-  type WorkspaceReadStep,
-} from "./fs/workspace/workspace-stream.js";
-
+export type { CommandLeaderExit, CommandOutputOptions } from "./proc/start-command.js";
 export { CommandStdioError } from "./proc/command.js";
 export type {
   HostCommand,
@@ -167,10 +137,8 @@ export {
   declareSharedMemoryPlatform,
   SharedMemoryAdmissionError,
   declareModuleMemory,
-  createSharedControlAllocator,
 } from "./memory/index.js";
 export type {
-  SharedControlGrant,
   ReservedBytes,
   WasmPages,
   CountedKinds,

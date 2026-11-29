@@ -224,8 +224,7 @@ test("Node imports of runtime and interrupt loader never eagerly load dist/inter
       },
     });
     await import("@waffle-os/runtime");
-    await import("@waffle-os/runtime/interrupt");
-    await import("@waffle-os/runtime/interrupt/loader");
+    await import("@waffle-os/runtime/testing/interrupt");
     assert.ok(!loaded.some((url) => url.endsWith("/dist/interrupt/symbols.js")), loaded.join("\\n"));
   `;
   expect(() =>

@@ -36,7 +36,7 @@ The command:
    dependency. `scripts` and `devDependencies` are dropped. The source checkout is never
    modified, and uncommitted changes under the released packages refuse the release.
 3. Admits prepared guests, notices and payloads with the shared `tools/program-package.ts`, packs
-   once with `bun pm pack`, and reads every required asset back from the tarball.
+   with `bun pm pack`, and reads every required asset back from the tarball.
 4. Rejects any edge outside the closure, `workspace:` or local-path spec, and `0.0.0` pin, and
    checks that every export, packed relative import, static asset URL and root license exists.
    Bare runtime imports must be declared peers or dependencies.
@@ -84,54 +84,48 @@ The command:
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
-The `Program family release` workflow runs the same build, pack, license-closure, and source-archive
-steps in its `release` job on an existing `programs-v<version>` tag on `main`. It always uploads
-`.build/program-release/assets` as the `program-release-<tag>-<attempt>` workflow artifact, using
-`github.run_attempt` as the suffix. That artifact holds the staged tarballs, corresponding-source
-tarballs, `SHA256SUMS`, `SOURCE-SHA256SUMS`, and staged `waffle-program-release/3` manifest, and
-the `release` job exports its artifact ID and qualified commit as outputs.
+### Retain and verify the npm archives
 
-When `publish` is `true`, a separate `publish` job starts after `release`. Rerunning a failed
-`publish` job downloads the exact qualified archives by artifact ID without rebuilding any family.
+After `scripts/program-release.ts` succeeds, pack the qualified assets into a new or empty directory.
 
-1. **Publisher check and source-first GitHub release.** Before building, the `release` job checks
-   that `scripts/publish-programs-npm.ts`, `tools/program-spdx.ts`, `tools/program-license-closure.ts`,
-   and `tools/program-source-archive.ts` on the tag match the workflow revision. In `publish`, the
-   job checks out the qualified commit, confirms `$RELEASE_TAG` still points to it, and downloads
-   `.build/program-release/assets` by artifact ID. Before any npm operation, it publishes all
-   corresponding-source tarballs and `SOURCE-SHA256SUMS` to a public (`draft=false`) GitHub release
-   for `$RELEASE_TAG`. GitHub may expose this source-first release while npm promotion is pending.
-   On retries, the job rejects duplicate releases, unexpected asset names, or any already-uploaded
-   source asset whose SHA-256 differs from the staged file. It deletes only verified zero-byte
-   `starter` placeholders before re-uploading missing files, publishes any interrupted draft so the
-   source assets are consumer-readable, and downloads an existing uploaded `program-release.json`
-   (or records its body digest marker) for the npm preflight.
-2. **Repack, license verification, and receipt preflight.** `scripts/publish-programs-npm.ts` refuses
-   pre-gate manifests (anything other than `waffle-program-release/3` with `licenseGate.verified`).
-   It checks staged tarballs, staged corresponding-source archives, and `SOURCE-SHA256SUMS`, rewrites
-   closure edges to exact versions, writes `license` and `waffleCorrespondingSource` into each npm
-   `package.json`, and repacks with `npm pack --ignore-scripts`. It extracts every repacked npm
-   tarball and verifies all admitted artifacts and required license texts against the receipt. When
-   `--existing-receipt` or `--existing-receipt-sha256` is set, it verifies exact byte or SHA-256
-   equality before contacting npm.
-3. **Durable source readback before the first npm publish.** On every attempt, including retries,
-   `scripts/publish-programs-npm.ts` performs unauthenticated consumer HTTP GET readback of
-   `SOURCE-SHA256SUMS` and every corresponding-source tarball from the GitHub release URLs, verifies
-   exact sizes, SHA-256 digests, `source-manifest.json` hashes, and artifact bindings, and aborts
-   before any `npm publish` if any asset is missing or altered. `--source-readback-base` is allowed
-   only with `--dry-run` for local offline fixtures.
-4. **Registry preflight, npm publish, and receipt attachment.** After durable source readback passes,
-   the script checks every package's canonical npm tarball URL, skips identical already-published
-   archives, fails on any mismatch, publishes only pending packages with `--provenance --access public`,
-   and writes `.build/program-release/program-release.json`. The workflow then attaches
-   `program-release.json` to the source-first GitHub release while keeping all corresponding-source
-   tarballs and `SOURCE-SHA256SUMS` available beside it.
+```sh
+bun scripts/publish-programs-npm.ts "$OUTPUT/assets" --pack-dir "$NPM_OUTPUT"
+bun scripts/publish-programs-npm.ts "$OUTPUT/assets" --verify-dir "$NPM_OUTPUT"
+(cd "$NPM_OUTPUT" && sha256sum -c SHA256SUMS)
+```
 
-The `program-release.json` on the GitHub release is an install-verification manifest for npm consumers. Its `assetBase` is `https://registry.npmjs.org`, and its package records identify the exact npm tarballs, SHA-256 digests, inter-family version pins, and admitted guest and notice artifacts installed from the registry.
+The pack step stamps the source commit as `gitHead`, pins dependencies within the closure to exact
+versions, and adds the SPDX license and corresponding-source identity to each package manifest.
+It runs `npm pack --ignore-scripts` and checks the resulting payload against the qualified archive.
+The verify step checks those same files and receipts without packing them again.
 
-`.github/workflows/program-release.yml` accepts `base,git,python` in `families`. Pass an npm registry URL in `registry` when `families` includes `git`, because Git needs its declared third-party pins. When `families` includes `python`, the workflow runs `packages/python/scripts/build-python.ts` to build and qualify native and WASI CPython, hashes the resulting `python-build.json`, and stages `@waffle-os/python` through `packages/python`'s `prepare:package --receipt-sha256` route. You can still stage `@waffle-os/python` locally from an externally qualified producer artifact through that same route.
+`program-release-manifest.json` lists the npm tarball URLs, byte counts, SHA-256 digests, and
+dependency pins. `SHA256SUMS` lists only the program tarballs, in the manifest's package order.
+Pass a `--named-programs-dir` to the source qualification step to include the pre-strip symbol
+proofs for every selected Wasm guest. Each proof binds the named optimizer output to the stripped
+guest and records the byte offset of the name section and the original function indices.
 
-In hosted qualification, the workflow sets `WAFFLE_NAMED_PROGRAMS_DIR` during `prepare:package` for every non-Python package in the selected closure, then passes that directory to `scripts/program-release.ts` with `--named-programs-dir`. The script requires the exact `<program>-named.wasm` file set for the selected non-Python Wasm guests and rejects missing or extra files. For each named binary, it verifies that the byte identity matches the optimizer output in `<program>-program.json` and that stripping Wasm names reproduces the staged `.wasm` guest bytes. The workflow uploads `program-named-<tag>-<attempt>` with `if-no-files-found: error` only when that verified set is nonempty. If the selected closure has no non-Python Wasm guests, it skips the upload. That artifact holds only those named binaries, separate from the staged rebind inputs in `program-release-<tag>-<attempt>` and the npm receipt on the GitHub release.
+### Publish from an annotated program tag
+
+The `Program family release` workflow checks out an annotated `programs-v<version>` tag on
+`main`. The versioned npm runtime tarball must carry that same commit as its `gitHead`. The
+default closure includes base, Git, GitHub CLI, curl, and Python. The Python route builds and
+qualifies CPython, then stages the package against the producer receipt's SHA-256 digest.
+
+To qualify and publish all 15 in-repo packages under one tag, set `families` to
+`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `diffutils`.
+Use the same selection when retrying that tag.
+
+Qualification uploads both the staged source closure and the verified npm closure. The optional
+publish job downloads both artifacts by ID and verifies the retained npm archives. It makes
+`SOURCE-SHA256SUMS` and every corresponding-source archive publicly readable on the tag's
+GitHub release before uploading any package to npm. It reads those assets back and checks their
+hashes and artifact bindings on each attempt.
+
+The publisher sends the exact verified tarballs with npm provenance, checks the registry's
+`gitHead` and tarball bytes, and skips versions that already match. The workflow attaches the
+same tarballs, `program-release-manifest.json`, and `SHA256SUMS` to the tag's GitHub release.
+Retries check the saved receipt digest and the bytes of existing GitHub assets.
 
 ## Final program bytes
 

@@ -1,4 +1,5 @@
-import type { Runtime, RuntimeSupervisor } from "../../index.js";
+import type { Runtime } from "../../index.js";
+import type { RuntimeSupervisor } from "../../adapter/host.js";
 import { DescriptorTable, type Stream } from "../../core/descriptors.js";
 import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";

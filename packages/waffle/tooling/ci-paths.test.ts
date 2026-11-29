@@ -418,7 +418,9 @@ test("release workflow publishes to npm with Changesets and OIDC provenance", ()
   expect(publishStep?.uses).toBe("changesets/action@v2");
   const inputs = record(publishStep?.with);
   expect(inputs["version-script"]).toBe("bun run release:version");
-  expect(inputs["publish-script"]).toBe("bun run release:publish");
+  expect(inputs["publish-script"]).toBe(
+    "bun run release:publish --workflow-dir .build/runtime-npm",
+  );
   expect(inputs["create-github-releases"]).toBe(true);
   expect(inputs.version).toBeUndefined();
   expect(inputs.publish).toBeUndefined();

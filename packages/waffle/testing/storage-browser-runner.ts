@@ -19,16 +19,7 @@ function storageCases(listed: TestList) {
     listed[backend].map((label) => ({ backend, label })),
   );
 }
-if (process.argv[2] === "ios-safari") {
-  const { nativeMain } = await import("./page-runner/native.js");
-  const { storageAdapter } = await import("./page-runner/storage-host.js");
-  process.exit(
-    await nativeMain(storageAdapter, process.argv.slice(3), {
-      filter: process.env.STORAGE_TEST_FILTER,
-    }),
-  );
-}
-const lifecycle = new BrowserRunnerLifecycle();
+let lifecycle: BrowserRunnerLifecycle;
 const observeLifecycle = process.env.STORAGE_LIFECYCLE_OBSERVER === "1";
 let origin = "",
   activeDiagnostics: NavigationDiagnostics | undefined,
@@ -166,41 +157,60 @@ async function runBrowser(name: string, failures: string[]): Promise<void> {
     else process.env.TMPDIR = previousTmp;
   }
 }
-try {
-  await lifecycle.init();
-  origin = lifecycle.serve(
-    {
-      "/": "<!doctype html><title>Storage tests</title>",
-      "/tests.js": await browserBundle(resolve(import.meta.dir, "storage-browser.ts")),
-      "/fs-worker.js": await browserBundle(
-        resolve(
-          import.meta.dir,
-          observeLifecycle ? "fixtures/storage-lifecycle-fs-worker.ts" : "../browser/fs-worker.ts",
+async function runBrowsers(names: readonly string[]): Promise<void> {
+  lifecycle = new BrowserRunnerLifecycle();
+  try {
+    await lifecycle.init();
+    origin = lifecycle.serve(
+      {
+        "/": "<!doctype html><title>Storage tests</title>",
+        "/tests.js": await browserBundle(resolve(import.meta.dir, "storage-browser.ts")),
+        "/fs-worker.js": await browserBundle(
+          resolve(
+            import.meta.dir,
+            observeLifecycle
+              ? "fixtures/storage-lifecycle-fs-worker.ts"
+              : "../browser/fs-worker.ts",
+          ),
         ),
-      ),
-      "/open-fs-worker.js": await browserBundle(resolve(import.meta.dir, "storage-open-worker.ts")),
-      "/lifecycle-observer.js": observeLifecycle
-        ? await browserBundle(resolve(import.meta.dir, "storage-lifecycle-observer.ts"))
-        : "",
-      "/worker.js":
-        (observeLifecycle
-          ? 'import { installStorageLifecycleObserver } from "/lifecycle-observer.js"; installStorageLifecycleObserver("storage-case");\n'
-          : "") + `(${storageWorker.toString()})();`,
-    },
-    Number(process.env.STORAGE_TEST_PORT ?? 0),
-    () => {
-      const diagnostics = activeDiagnostics;
-      return (event) => diagnostics?.record(formatNavigationServerEvent(event));
-    },
-  );
-  const failures: string[] = [];
-  for (const name of process.argv.slice(2).length ? process.argv.slice(2) : ["chromium"])
-    await runBrowser(name, failures);
-  if (failures.length)
-    throw new AggregateError(
-      failures.map((message) => new Error(message)),
-      `${failures.length} storage browser test(s) failed`,
+        "/open-fs-worker.js": await browserBundle(
+          resolve(import.meta.dir, "storage-open-worker.ts"),
+        ),
+        "/lifecycle-observer.js": observeLifecycle
+          ? await browserBundle(resolve(import.meta.dir, "storage-lifecycle-observer.ts"))
+          : "",
+        "/worker.js":
+          (observeLifecycle
+            ? 'import { installStorageLifecycleObserver } from "/lifecycle-observer.js"; installStorageLifecycleObserver("storage-case");\n'
+            : "") + `(${storageWorker.toString()})();`,
+      },
+      Number(process.env.STORAGE_TEST_PORT ?? 0),
+      () => {
+        const diagnostics = activeDiagnostics;
+        return (event) => diagnostics?.record(formatNavigationServerEvent(event));
+      },
     );
-} finally {
-  await lifecycle.close();
+    const failures: string[] = [];
+    for (const name of names.length ? names : ["chromium"]) await runBrowser(name, failures);
+    if (failures.length)
+      throw new AggregateError(
+        failures.map((message) => new Error(message)),
+        `${failures.length} storage browser test(s) failed`,
+      );
+  } finally {
+    await lifecycle.close();
+  }
 }
+
+async function main(args: string[]): Promise<void> {
+  if (args[0] !== "ios-safari") return runBrowsers(args);
+  const { nativeMain } = await import("./page-runner/native.js");
+  const { storageAdapter } = await import("./page-runner/storage-host.js");
+  process.exit(
+    await nativeMain(storageAdapter, args.slice(1), {
+      filter: process.env.STORAGE_TEST_FILTER,
+    }),
+  );
+}
+
+if (import.meta.main) await main(process.argv.slice(2));

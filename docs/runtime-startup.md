@@ -2,7 +2,7 @@
 
 `createRuntime({ onStartupStage(stage, timestamp) {} })` optionally reports the initial
 filesystem worker's startup. `RuntimeStartupStage` and `RuntimeStartupObserver` are
-exported from `waffle` and `waffle/runtime`. The callback receives only a fixed stage
+exported from `@waffle-os/runtime`. The callback receives only a fixed stage
 string and a number: no database names, paths, identities, or filesystem contents.
 Waffle keeps no event history. Consumers should bound any history they retain.
 

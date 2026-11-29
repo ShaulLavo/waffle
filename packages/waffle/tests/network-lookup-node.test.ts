@@ -5,8 +5,8 @@ import { resolve } from "node:path";
 test("native Bun embedders use lookup through prepared Node package exports", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { createRuntime, declareSharedMemoryPlatform, RuntimeNetworkLookupError } from "@waffle-os/runtime";
-    assert.match(import.meta.resolve("@waffle-os/runtime"), /\\/dist\\/index\\.js$/);
+    import manifest from "./package.json" with { type: "json" };
+    const { createRuntime, declareSharedMemoryPlatform, RuntimeNetworkLookupError } = await import(manifest.exports["."].node);
     const runtime = createRuntime({
       sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }),
       workers: { fs: new URL("./dist/browser/fs-worker.js", import.meta.url) },

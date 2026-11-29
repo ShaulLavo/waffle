@@ -6,10 +6,10 @@ start with [Getting started](getting-started.md).
 
 ## Package layers
 
-The package exports the browser runtime at `waffle`, with separate `waffle/core`, `waffle/fs`,
-`waffle/proc` and lightweight `waffle/proc/stub` entries. Network and terminal adapters live under
-`waffle/browser/net/*` and `waffle/browser/runtime-terminals`; core imports none of them.
-`waffle/programs` installs program packages on a runtime's filesystem, loaded on first exec.
+The package root `@waffle-os/runtime` creates the browser runtime. The `workspaces` entry
+handles idle storage. Adapter authors import page, Worker, network, or Node contracts from
+the corresponding `adapter/*` entry.
+`@waffle-os/runtime/programs` installs program packages on a runtime's filesystem, loaded on first exec.
 For explicit preload, on-demand configuration, picks, and removal, see [Configure program loading](guides/configure-program-loading.md).
 See [network ownership and transports](network.md) for the network contract.
 The [package export map](../packages/waffle/package.json) lists the supported entry points.
@@ -17,7 +17,7 @@ The [package export map](../packages/waffle/package.json) lists the supported en
 ## WASI adapter and filesystem contract
 
 ```ts
-import { Wasi } from "waffle/core";
+import { Wasi } from "@waffle-os/runtime/adapter/worker";
 
 const wasi = new Wasi({
   args: ["program"],
@@ -260,7 +260,7 @@ failed mutations; each mutation promise owns its own rejection.
 
 ## Guest executor extensions
 
-`bootstrap(request, executor, host?)` from `waffle/browser/worker` creates a worker-local
+`bootstrap(request, executor, host?)` from `@waffle-os/runtime/adapter/worker` creates a worker-local
 `Wasi`; it never creates another page runtime. `WorkerExecutor` keeps guest-specific policy
 outside Waffle. Its optional hooks run in this order:
 
@@ -307,7 +307,7 @@ default, just as when no resolver is provided: stdin remains EOF and output uses
 host callbacks. A stdin-only resolver can return `target === 0 ? attachment.resolve(0) : undefined`
 to keep host output without routing it back through `WorkerSetupContext.post`. The same resolver
 option is available directly on
-`createRuntimeTerminalCodec` from `waffle/browser/runtime-terminals`.
+`createRuntimeTerminalCodec` from `@waffle-os/runtime/adapter/worker`.
 
 Terminal-session endpoints for targets 0, 1 and 2 share the policy's input cursor and foreground
 readiness. WASI descriptor rights determine whether each bound fd may read; the endpoint's
@@ -495,7 +495,7 @@ a responsive controller starts the automatic relay.
 Pass `onProcessAdmission` to `createRuntime` to observe child admission without console logging:
 
 ```ts
-import { createRuntime, type ProcessAdmissionEvent } from "waffle";
+import { createRuntime, type ProcessAdmissionEvent } from "@waffle-os/runtime";
 
 const admissions: ProcessAdmissionEvent[] = [];
 const runtime = createRuntime({
@@ -529,7 +529,7 @@ reports only transport admission; its host owns adapter launch and startup-failu
 
 ## Guest process ABI
 
-`ProcessABI` is exported from `waffle/proc`. Install its `imports` as the
+`ProcessABI` is exported from `@waffle-os/runtime/adapter/worker`. Install its `imports` as the
 `runtime_proc` namespace alongside preview1, using the same `wasi.descriptors` table and memory.
 The browser loads this adapter lazily for modules importing the extended process interface;
 `adapter: "preview1"` runs a generic WASI executable without Bun's slot adapter. Existing Bun
@@ -541,22 +541,22 @@ RPCs on backends that disable direct shared-memory file I/O (such as multi-tab a
 zero-length I/O, or a negative WASI errno; a partial write is permitted. EAGAIN is -6 and EPIPE
 is -64. Spawn reserves inherited capabilities before returning the child PID.
 
-| Import                                                      | Contract                                                                                                                                                                                                                                               |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `spawn(ptr, len)`                                           | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                    |
-| `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`  | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                          |
-| `access_take(request)`                                      | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`). |
-| `access_cancel(request)`                                    | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                     |
-| `pipe(out)`                                                 | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                       |
-| `dup(fd)`                                                   | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                             |
-| `read(fd, ptr, len)`, `write(fd, ptr, len)`                 | Use the same fd namespace as preview1. Direct shared-memory cold reads/growth prepare asynchronously and return EAGAIN without consuming bytes or advancing the shared offset; backends with direct shared-memory I/O disabled execute one bounded (`<= 64 KiB`) RPC under the offset lock, yielding on pending signals or contended offsets, interrupting in-flight reads on handled signals, and unwinding on fatal signals. |
-| `start_status(pid)`                                         | Returns 0 once executable entry is committed, `-EAGAIN` while startup is pending, a positive WASI startup errno on failure, or `-ECANCELED` if cancellation prevented entry. Does not consume the child.                                               |
-| `wait(pid, out)`                                            | Returns 0 and writes u32 kind (0 exited, 1 signaled, 2 start-failed), then i32 exit code, signal number or positive WASI startup errno respectively; returns `-EAGAIN` before confirmed cleanup.                                                       |
-| `wait_job(job, flags, out)`                                 | Writes the same eight-byte typed result as `wait`; flags 0 blocks until completion, flags 1 returns `-EAGAIN` while pending.                                                                                                                           |
-| `kill(pid, sig)`, `kill_job(job, sig)`, `probe_process(pid)` | Return 0 or negative errno. PID targets require self/ancestor authority; a job requires its exact owner; `probe_process` probes by logical PID `P` with no side effects.                                                                               |
-| `job_of(pid)`                                               | Returns the job ID or negative errno. PID 0 selects the caller. Ordinary Bun children explicitly join `job_of(0)`; detached children create a new job with selector 0.                                                                                 |
-| `poll(subs, count, timeout_ms, out)`                        | Returns event count; 0 on timeout or a pending signal. Timeout -1 has no deadline.                                                                                                                                                                     |
-| `interrupted()`, `signal(sig, mode)`, `default_signal(sig)` | Share the signal queue and dispositions. Errors use negative WASI errno: EINVAL -28, ENOTSUP -58, unavailable adapter ENOSYS -52. Terminating defaults unwind with `ProcessSignalExit`; ignored defaults return 0.                                     |
+| Import                                                       | Contract                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `spawn(ptr, len)`                                            | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                                                                                                                                                                                            |
+| `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`   | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                                                                                                                                                                                                  |
+| `access_take(request)`                                       | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`).                                                                                                                                                                         |
+| `access_cancel(request)`                                     | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                                                                                                                                                                                             |
+| `pipe(out)`                                                  | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                                                                                                                                                                                               |
+| `dup(fd)`                                                    | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                                                                                                                                                                                                     |
+| `read(fd, ptr, len)`, `write(fd, ptr, len)`                  | Use the same fd namespace as preview1. Direct shared-memory cold reads/growth prepare asynchronously and return EAGAIN without consuming bytes or advancing the shared offset; backends with direct shared-memory I/O disabled execute one bounded (`<= 64 KiB`) RPC under the offset lock, yielding on pending signals or contended offsets, interrupting in-flight reads on handled signals, and unwinding on fatal signals. |
+| `start_status(pid)`                                          | Returns 0 once executable entry is committed, `-EAGAIN` while startup is pending, a positive WASI startup errno on failure, or `-ECANCELED` if cancellation prevented entry. Does not consume the child.                                                                                                                                                                                                                       |
+| `wait(pid, out)`                                             | Returns 0 and writes u32 kind (0 exited, 1 signaled, 2 start-failed), then i32 exit code, signal number or positive WASI startup errno respectively; returns `-EAGAIN` before confirmed cleanup.                                                                                                                                                                                                                               |
+| `wait_job(job, flags, out)`                                  | Writes the same eight-byte typed result as `wait`; flags 0 blocks until completion, flags 1 returns `-EAGAIN` while pending.                                                                                                                                                                                                                                                                                                   |
+| `kill(pid, sig)`, `kill_job(job, sig)`, `probe_process(pid)` | Return 0 or negative errno. PID targets require self/ancestor authority; a job requires its exact owner; `probe_process` probes by logical PID `P` with no side effects.                                                                                                                                                                                                                                                       |
+| `job_of(pid)`                                                | Returns the job ID or negative errno. PID 0 selects the caller. Ordinary Bun children explicitly join `job_of(0)`; detached children create a new job with selector 0.                                                                                                                                                                                                                                                         |
+| `poll(subs, count, timeout_ms, out)`                         | Returns event count; 0 on timeout or a pending signal. Timeout -1 has no deadline.                                                                                                                                                                                                                                                                                                                                             |
+| `interrupted()`, `signal(sig, mode)`, `default_signal(sig)`  | Share the signal queue and dispositions. Errors use negative WASI errno: EINVAL -28, ENOTSUP -58, unavailable adapter ENOSYS -52. Terminating defaults unwind with `ProcessSignalExit`; ignored defaults return 0.                                                                                                                                                                                                             |
 
 Poll subscriptions are 16 bytes: u32 kind, u32 id, u64 userdata. Output events are 16 bytes:
 u64 userdata, u32 kind, u32 flags. All fields are little-endian. Kinds are readable fd (0),
@@ -770,10 +770,7 @@ Imported memories must be supplied as `WebAssembly.Memory` values in their decla
 the host uses that memory even when the guest does not re-export it. Bun's socket slot adapter
 configures `hostCallFd` and `hostCall` in the consumer; no Bun networking code is pulled into core.
 
-Plain Node consumers that only need the JavaScript memory helper use
-`waffle/core/memory-views`, without loading the TypeScript WASI adapter. The repository's
-unbundled headless hosts import that JavaScript source relatively, so native CLI tests do not require
-installing playground dependencies.
+Worker adapters can import `memoryViews` from `@waffle-os/runtime/adapter/worker`.
 
 ## Lazy network implementation
 

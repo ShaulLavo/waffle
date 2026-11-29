@@ -1,4 +1,4 @@
-import type { IdleWorkspaceWalk, StoredWorkspaceEntry } from "../index.js";
+import type { IdleWorkspaceWalk, StoredWorkspaceEntry } from "../workspaces.js";
 import type { PersistenceBatch } from "../fs/storage.js";
 import { idle } from "./idle-workspace-fixtures.js";
 import { storedTimes } from "./fixtures/file-times.js";

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { createRuntime, type GuestLauncher, type RuntimeProcessContext } from "../index.js";
+import { createRuntime } from "../index.js";
+import { type RuntimeProcessContext } from "../adapter/host.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import { installPrograms, type ProgramPackage } from "../programs/index.js";
+import { installPrograms, type GuestLauncher, type ProgramPackage } from "../programs/index.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 

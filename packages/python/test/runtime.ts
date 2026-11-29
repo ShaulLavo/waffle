@@ -14,7 +14,7 @@ const runtime = createRuntime({
 });
 try {
   const result = await qualifyPython(runtime, {
-    workerUrl: new URL(import.meta.resolve("@waffle-os/runtime/browser/preview1-worker")),
+    workerUrl: new URL("browser/preview1-worker.js", nodeRoot),
     wasmUrl: new URL("/assets/python.wasm", server.origin),
     payloadUrl: new URL("/assets/python-stdlib.json", server.origin),
   });

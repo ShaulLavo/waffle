@@ -13,15 +13,20 @@ test("Node resolves every documented Node package entry to prepared JavaScript",
   const nodeEntries = entries.filter(([, target]) => typeof target.node === "string");
   const browserOnly = entries.filter(([, target]) => target.node === undefined).map(([key]) => key);
   expect(browserOnly).toEqual([
-    "./browser/fs-worker",
-    "./testing/interrupt-browser-runner-control",
-    "./testing/storage-browser",
-    "./testing/opfs-storage-browser",
-    "./search/search-worker",
-    "./search/shard-worker",
+    "./workers/fs",
+    "./workers/preview1",
+    "./workers/notification",
+    "./workers/gpu",
+    "./workers/search",
+    "./workers/search-shard",
     "./testing/page-runner",
     "./testing/page-runner/page",
     "./testing/page-runner/playwright",
+    "./testing/interrupt-browser-runner-control",
+    "./testing/storage-browser",
+    "./testing/opfs-storage-browser",
+    "./testing/storage-runner",
+    "./testing/vfs-selector",
   ]);
   for (const key of browserOnly) {
     for (const target of Object.values(metadata.exports[key]!)) {
@@ -56,7 +61,7 @@ test("Node resolves every documented Node package entry to prepared JavaScript",
 test("Node hosts can use the bounded diagnostic drain through its public entry", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { DIAGNOSTIC_STALL_TIMEOUT_MS, drainDiagnostic } from "@waffle-os/runtime/browser/diagnostic";
+    import { DIAGNOSTIC_STALL_TIMEOUT_MS, drainDiagnostic } from "@waffle-os/runtime/adapter/node";
     assert.equal(DIAGNOSTIC_STALL_TIMEOUT_MS, 5000);
     const chunks = [];
     const bytes = new TextEncoder().encode("node diagnostic λ");
@@ -83,8 +88,7 @@ test("prepared runtime and Worker imports leave operation recorders and the supe
       },
     });
     await import("@waffle-os/runtime");
-    await import("@waffle-os/runtime/browser/worker");
-    await import("@waffle-os/runtime/fs");
+    await import("@waffle-os/runtime/adapter/worker");
     assert.ok(modules.some((url) => url.endsWith("/dist/runtime.js")));
     assert.ok(!modules.some((url) => url.includes("/operations/")), modules.join("\\n"));
     assert.ok(!modules.some((url) => url.endsWith("/dist/proc/index.js")), modules.join("\\n"));
@@ -103,8 +107,8 @@ test("prepared runtime and Worker imports leave operation recorders and the supe
 test("Node adapters can read and write tagged process controls through the public helper entry", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { controlLoad, controlStore } from "@waffle-os/runtime/proc/control";
-    import { createWorkerProcessTransport, workerProcessState } from "@waffle-os/runtime/proc/worker-client";
+    import { controlLoad, controlStore } from "@waffle-os/runtime/adapter/node";
+    import { createWorkerProcessTransport, workerProcessState } from "@waffle-os/runtime/adapter/node";
     const state = workerProcessState(createWorkerProcessTransport());
     controlStore(state.signals.requestedSignal, 0, 15);
     assert.equal(controlLoad(state.signals.requestedSignal), 15);
@@ -123,7 +127,7 @@ test("Node adapters can read and write tagged process controls through the publi
 test("Node hosts normalize startup failures through the public process entry", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { startFailure, ExecutableFormatError, ProcessError, ProcessErrno } from "@waffle-os/runtime/proc";
+    import { startFailure, ExecutableFormatError, ProcessError, ProcessErrno } from "@waffle-os/runtime/adapter/node";
     for (const [error, name, code] of [
       [new ExecutableFormatError("bad executable"), "ENOEXEC", 8],
       [new RangeError("allocation failed"), "ENOMEM", 12],
@@ -143,8 +147,8 @@ test("Node hosts normalize startup failures through the public process entry", (
 test("Node process hosts expose fd_kind against their current descriptor bindings", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { DescriptorTable } from "@waffle-os/runtime/core";
-    import { ProcessABI } from "@waffle-os/runtime/proc";
+    import { DescriptorTable } from "@waffle-os/runtime/adapter/node";
+    import { ProcessABI } from "@waffle-os/runtime/adapter/node";
     const descriptors = new DescriptorTable();
     const unused = () => { throw new Error("fd_kind must only consult the descriptor table"); };
     const inaccessible = new Proxy({}, { get: unused });
@@ -216,14 +220,12 @@ for (const [command, entry] of [
   });
 }
 
-test("installed root and filesystem entries share the public workspace stream contract", () => {
+test("installed workspace entry supports the public workspace stream contract", () => {
   const script = `
     import assert from "node:assert/strict";
-    import * as root from "@waffle-os/runtime";
-    import * as fs from "@waffle-os/runtime/fs";
-    import { MemFS } from "@waffle-os/runtime/fs/memory";
-    assert.equal(root.openWorkspaceRead, fs.openWorkspaceRead);
-    assert.equal(root.WorkspaceReadContractError, fs.WorkspaceReadContractError);
+    import { openWorkspaceRead } from "@waffle-os/runtime/workspaces";
+    import * as fs from "@waffle-os/runtime/adapter/host";
+    import { MemFS } from "@waffle-os/runtime/adapter/node";
     const seed = new MemFS();
     seed.writeFile("/file", new Uint8Array([65, 66, 67]));
     const backend = new fs.MemoryBackend(seed);
@@ -233,7 +235,7 @@ test("installed root and filesystem entries share the public workspace stream co
     const client = new fs.FilesystemClient(pair.client);
     const workspace = fs.createWorkspaceVfs(client);
     try {
-      const opened = await root.openWorkspaceRead(workspace, "/file");
+      const opened = await openWorkspaceRead(workspace, "/file");
       assert.equal(opened.kind, "ok");
       const step = await opened.value.next();
       assert.equal(step.kind, "chunk");

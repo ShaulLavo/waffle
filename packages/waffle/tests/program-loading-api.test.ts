@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { createRuntime, type Runtime, type RuntimeOptions, type GuestLauncher } from "../index.js";
+import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import {
   defineProgramPackage,
   ProgramConflictError,
+  type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";

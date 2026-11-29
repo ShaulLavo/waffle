@@ -1,16 +1,18 @@
-import { createSharedControlAllocator } from "@waffle-os/runtime";
 import type { Runtime } from "@waffle-os/runtime";
-import type { SpawnRequest } from "@waffle-os/runtime/proc/types";
-import { DescriptorTable } from "@waffle-os/runtime/core/descriptors";
-import { createRuntimeTerminalCodec } from "@waffle-os/runtime/browser/runtime-terminals";
-import { WorkerPipeHost } from "@waffle-os/runtime/proc/worker-pipes";
 import {
+  createSharedControlAllocator,
   createWorkerProcessTransport,
+  WorkerPipeHost,
+  type SpawnRequest,
+} from "@waffle-os/runtime/adapter/host";
+import {
+  DescriptorTable,
+  createRuntimeTerminalCodec,
   workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
   type WorkerSpawnTransfer,
-} from "@waffle-os/runtime/proc/worker-client";
+} from "@waffle-os/runtime/adapter/worker";
 
 export type TestExecution = { status: number; stdout: string; stderr: string };
 export type TestRequest = Pick<SpawnRequest, "executable" | "argv" | "env" | "cwd"> & {

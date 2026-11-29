@@ -29,12 +29,8 @@ function verifyExportTargets(root: string, entry: Record<string, unknown>): void
   }
 }
 
-async function run(): Promise<void> {
-  await Promise.all([
-    Bun.$`mkdir -p ${archiveDirectory}`.quiet(),
-    Bun.$`mkdir -p ${extractDirectory}`.quiet(),
-    Bun.$`mkdir -p ${consumerDirectory}`.quiet(),
-  ]);
+async function packRuntime(): Promise<string> {
+  await mkdir(archiveDirectory);
   execFileSync("bun", ["pm", "pack", "--destination", archiveDirectory], {
     cwd: packageRoot,
     stdio: "pipe",
@@ -42,7 +38,13 @@ async function run(): Promise<void> {
   const archives = (await readdir(archiveDirectory)).filter((entry) => entry.endsWith(".tgz"));
   if (archives.length !== 1)
     throw new Error(`expected one package archive, found ${archives.length}`);
-  const archive = join(archiveDirectory, archives[0]!);
+  return join(archiveDirectory, archives[0]!);
+}
+
+async function run(): Promise<void> {
+  await Promise.all([mkdir(extractDirectory), mkdir(consumerDirectory)]);
+  const retained = process.argv[2];
+  const archive = retained ? resolve(retained) : await packRuntime();
   execFileSync("tar", ["-xzf", archive, "-C", extractDirectory], { stdio: "pipe" });
   const packedRoot = join(extractDirectory, "package");
   // Test files, the tests/ directory and GPU code-generation inputs are never loaded by a consumer.
@@ -137,12 +139,23 @@ async function run(): Promise<void> {
   }
   const nodeScript = `
     for (const specifier of ${JSON.stringify(nodeSpecifiers)}) await import(specifier);
-    const { startCommand } = await import("@waffle-os/runtime/command");
-    if (typeof startCommand !== "function") throw new Error("packed command entry failed");
-    const link = await import("@waffle-os/runtime/link");
+    const { createRuntime } = await import("@waffle-os/runtime");
+    if (typeof createRuntime !== "function") throw new Error("packed runtime entry failed");
+    for (const removed of ["runtime", "fs", "command", "browser/shared-fs"]) {
+      try {
+        await import("@waffle-os/runtime/" + removed);
+        throw new Error("packed package exposes removed subpath " + removed);
+      } catch (error) {
+        if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+      }
+    }
+    const link = await import("@waffle-os/runtime/adapter/host");
     if (link.adoptLinkPlan !== link.PreparedLinkPlan.adopt || link.prepareLinkPlan !== link.PreparedLinkPlan.prepare)
       throw new Error("packed link exports changed");
     if ("toSource" in link.PreparedLinkPlan.prototype) throw new Error("legacy link transport remains");
+    const protocol = await import("@waffle-os/runtime/adapter/net");
+    for (const name of ["OK", "TCP_PENDING", "AGAIN", "BADF", "ERROR", "UNSUPPORTED", "CONN_BASE", "FETCH_WINDOW", "MAX_RECORD"])
+      if (typeof protocol[name] !== "number") throw new Error("missing packed network protocol constant " + name);
     const { loadBufferNetworkModule } = await import("./node_modules/@waffle-os/runtime/dist/browser/net/buffer-module.js");
     const buffer = (await loadBufferNetworkModule()).create();
     try { if (buffer.call("net_pair") < 1) throw Error("packed translated dynamic import failed"); } finally { buffer.dispose(); }
@@ -159,7 +172,7 @@ async function run(): Promise<void> {
     "bun",
     [
       "-e",
-      'await import("@waffle-os/runtime"); await import("@waffle-os/runtime/browser/worker");',
+      'await import("@waffle-os/runtime"); await import("@waffle-os/runtime/adapter/worker");',
     ],
     {
       cwd: consumerDirectory,
@@ -168,12 +181,22 @@ async function run(): Promise<void> {
   );
   await mkdir(join(consumerDirectory, "src"));
   await writeFile(
+    join(consumerDirectory, "vite.config.ts"),
+    'import { waffle } from "@waffle-os/runtime/vite";\nexport default { plugins: [waffle()] };\n',
+  );
+  await writeFile(
     join(consumerDirectory, "index.html"),
     '<script type="module" src="/src/main.ts"></script>\n',
   );
   await writeFile(
     join(consumerDirectory, "src/main.ts"),
-    'import { bootstrap } from "@waffle-os/runtime/browser/worker";\nimport { startCommand } from "@waffle-os/runtime/command";\nimport { adoptLinkPlan, prepareLinkPlan } from "@waffle-os/runtime/link";\nimport searchUrl from "@waffle-os/runtime/search/search-worker?worker&url";\nimport shardUrl from "@waffle-os/runtime/search/shard-worker?worker&url";\nexport { bootstrap, startCommand, adoptLinkPlan, prepareLinkPlan, searchUrl, shardUrl };\n',
+    [
+      'import { createRuntime } from "@waffle-os/runtime";',
+      'import { defineProgramPackage } from "@waffle-os/runtime/programs";',
+      'const program = defineProgramPackage({ name: "smoke", programs: [{ path: "/bin/test", source: async () => new Uint8Array() }] });',
+      "const runtime = createRuntime({ programs: { onDemand: [program] } });",
+      'try { await runtime.filesystem.writeFile("/hello", "world"); } finally { await runtime.dispose(); }',
+    ].join("\n"),
   );
   execFileSync("bun", ["run", "vite", "build", "--outDir", join(scratch, "vite-dist")], {
     cwd: consumerDirectory,
@@ -411,7 +434,10 @@ async function pageRunnerConsumer(directory: string): Promise<void> {
     .map((key) => `@waffle-os/runtime${key.slice(1)}`);
   consumerCommand(directory, "bun", [
     "--eval",
-    `for (const specifier of ${JSON.stringify(helperSpecifiers)}) await import(specifier);`,
+    `
+    Bun.env.PLAYWRIGHT_BROWSERS_PATH = ${JSON.stringify(join(directory, "no-browser-binaries"))};
+    for (const specifier of ${JSON.stringify(helperSpecifiers)}) await import(specifier);
+    `,
   ]);
   await writeFile(
     join(directory, "cleanup-errors.ts"),

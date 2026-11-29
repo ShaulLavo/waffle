@@ -4,11 +4,7 @@ import type { NetRequest } from "./net/protocol.js";
 import type { RuntimeNetwork } from "./net/runtime.js";
 import { createRing } from "./net/ring.js";
 import type { Preview1Network, Preview1SocketBinding } from "./preview1-network-types.js";
-export type {
-  Preview1Network,
-  Preview1NetworkConnection,
-  Preview1SocketBinding,
-} from "./preview1-network-types.js";
+export type { Preview1Network } from "./preview1-network-types.js";
 
 export interface Preview1NetworkOptions {
   readonly sockets: readonly Preview1SocketBinding[];

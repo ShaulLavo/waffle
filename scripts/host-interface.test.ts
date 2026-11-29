@@ -18,6 +18,7 @@ import {
   runtimeReleaseUrl,
   type PackageArchive,
 } from "./program-release.ts";
+import { githubReleaseMissing } from "./publish-runtime.ts";
 
 const provided = parseHostInterface(1, "fixture");
 const manifest = {
@@ -26,6 +27,29 @@ const manifest = {
   peerDependencies: { "@waffle-os/runtime": "*" },
 };
 const control = { signal: undefined, timeoutMs: 30_000 };
+
+test("a versioned release retry distinguishes a missing release from an existing one", async () => {
+  const tag = "@waffle-os/runtime@0.0.161";
+  const context = {
+    GITHUB_API_URL: "https://api.example.test",
+    GITHUB_REPOSITORY: "owner/waffle",
+    GITHUB_TOKEN: "test-token",
+  };
+  for (const status of [404, 200, 503]) {
+    const result = githubReleaseMissing(tag, context, async (url, options) => {
+      expect(url).toBe(
+        "https://api.example.test/repos/owner/waffle/releases/tags/%40waffle-os%2Fruntime%400.0.161",
+      );
+      expect(new Headers(options.headers).get("Authorization")).toBe("Bearer test-token");
+      return new Response("{}", { status });
+    });
+    if (status === 503) {
+      await expect(result).rejects.toThrow("HTTP 503");
+      continue;
+    }
+    expect(await result).toBe(status === 404);
+  }
+});
 
 function ownedFixture(run: (root: string) => void) {
   const root = mkdtempSync(resolve(tmpdir(), "waffle-host-interface-"));
@@ -131,6 +155,7 @@ test("runtime reader validates actual archive metadata and marks a local candida
       writeManifest(source, {
         name: "@waffle-os/runtime",
         version: "0.0.106",
+        gitHead: "a".repeat(40),
         waffleHostInterface: value,
       });
       execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {

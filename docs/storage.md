@@ -94,19 +94,19 @@ These ordinary paths do not finalize private publication owners.
 
 ## Inspect and delete an idle workspace
 
-`storedWorkspaces("fast")` returns actual stored workspace names in the current origin,
-without a naming prefix or ordering guarantee. It validates FAST storage and omits unrelated,
-unsupported and corrupt databases. It never creates or upgrades a database. Selecting corrupt
-Waffle storage explicitly with `openIdleWorkspace` rejects with `VfsError` code
-`INVALID_VFS_FORMAT`; selecting an unrelated database returns `"missing"`.
+Import idle workspace administration from `@waffle-os/runtime/workspaces`.
+`listWorkspaceNames("fast")` returns discovery candidates, including names whose native
+connection is busy. Use `openIdleWorkspace()` to check each name. A handle with
+`status: "open"` holds an exclusive claim until it closes. The result can also be
+`"busy"`, `"missing"`, `"exists"` for a create collision, or `{ status: "unreadable", error }`.
 
 ```ts
-import { openIdleWorkspace, storedWorkspaces } from "waffle";
+import { listWorkspaceNames, openIdleWorkspace } from "@waffle-os/runtime/workspaces";
 
-for (const name of await storedWorkspaces("fast")) {
+for (const name of await listWorkspaceNames("fast")) {
   const workspace = await openIdleWorkspace({ mode: "fast", name });
-  if (typeof workspace === "string") continue;
-  const cursor = workspace.walk("/", { ignoreRoots: ["/app/node_modules"] });
+  if (typeof workspace === "string" || workspace.status !== "open") continue;
+  const cursor = workspace.walk("/");
   try {
     for (;;) {
       const page = await cursor.next();
@@ -120,46 +120,23 @@ for (const name of await storedWorkspaces("fast")) {
 }
 ```
 
-`deleteWorkspace({ mode: "fast", name }, { signal })` deletes a workspace that no longer
-opens, for example one saved in an older format, so the next runtime with that name starts
-empty. It removes the named workspace from IndexedDB and OPFS without reading its records;
-only the stored format markers identify it. It returns `"deleted"`, `"missing"` when neither
-store holds a Waffle workspace of that name, or `"busy"` when a runtime, opener or idle
-handle owns it in either store. It claims both stores before touching either, so `"busy"`
-means nothing was deleted. Offer it
-when opening fails with `INVALID_VFS_FORMAT`, after the user agrees to lose the saved files.
+Read-only handles do not create, upgrade, or repair storage. To create a workspace
+under an exclusive claim, pass `{ writable: true, create: "new" }`. The returned handle
+can populate and flush it before releasing the claim, or call `delete()` to roll back.
 
-```ts
-import { createRuntime, deleteWorkspace } from "waffle";
-
-let runtime = createRuntime({ filesystem: { mode: "fast", name } });
-const failure = await runtime.filesystem.listFiles().then(
-  () => undefined,
-  (error) => error,
-);
-if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Start fresh?")) {
-  await runtime.dispose().catch(() => {});
-  if ((await deleteWorkspace({ mode: "fast", name })) === "deleted")
-    runtime = createRuntime({ filesystem: { mode: "fast", name } });
-}
-```
-
-`openIdleWorkspace(selection, { signal })` takes a non-stealable maintenance lock without
-waiting. It returns `"busy"` if a runtime, queued ordinary opener or another idle handle owns
-the workspace, and `"missing"` if no Waffle workspace is stored. It does not need or create
-the page runtime, shared filesystem memory, processes or network. Opening and reading use
-only readonly transactions. They allocate no epoch or file identity and perform no migration,
-garbage collection or recovery commit. A legacy or recovered tree is inspected in place,
-including when the origin refuses new writes. Payload corruption is reported when its bytes
-are read.
+`exportWorkspaceRecovery()` streams raw IndexedDB records from a verified unreadable
+workspace and leaves the stored workspace intact. `deleteUnreadableWorkspace()` takes
+a fresh claim and checks that the workspace is still unreadable before removing it.
+It defaults to IndexedDB only. Pass `scope: "all"` to include named OPFS storage.
+`deleteWorkspace()` claims both stores before it runs `beforeDelete` and removes OPFS
+first. A result with `status: "queued"` carries a `settled` promise for native deletion
+and claim release.
 
 Every ordinary IndexedDB connection acquires shared maintenance ownership before opening the
 database or requesting its writer lock. Ordinary runtimes can still take over from each other.
-An accepted idle view holds exclusive maintenance ownership until `close()` or `delete()`
-finishes. Ordinary opening waits behind it, including default takeover. A hidden or frozen
-runtime remains busy, and a frozen idle owner can delay ordinary opening until it closes or
-its browser context exits. Enumeration also waits behind maintenance; close an idle handle
-before enumerating the same origin again.
+An accepted idle view holds exclusive maintenance ownership until it closes or its deletion settles. Ordinary opening waits behind it, including default takeover. A hidden or frozen
+runtime remains busy. A frozen idle owner can delay ordinary opening until it closes or
+its browser context exits.
 
 `walk(path = "/", { signal, ignoreRoots })` includes the selected entry and every descendant
 without traversing symlinks. Each page has at most 256 entries. `done: true` means exhaustive
@@ -187,10 +164,9 @@ before loading its payload. Cancellation rejects with `signal.reason`; reads nev
 entries. A preservation tool must inspect all retained metadata and total sizes before reading
 payloads, and refuse entries its restore writer cannot recreate.
 
-`delete()` closes the inspection connection and removes the entire database while retaining
+`evict()` closes the inspection connection and removes the entire database while retaining
 maintenance ownership. It resolves only on native deletion success. A blocking external
-connection leaves deletion pending. Cancelling after the non-cancellable native request starts
-does not release ownership early; the deletion settles first, then reports cancellation. A
+connection can return a queued deletion while the claim stays held until the native request settles. A
 concurrent `close()` joins that same operation. `close()` without deletion releases resources
 without changing storage, and repeated calls return the same promise. Always close cursors
 and handles in `finally`, including after a read or preservation failure. Once an idle handle

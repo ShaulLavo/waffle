@@ -10,7 +10,7 @@ export function normalize(path: string, cwd = "/"): string {
   return `/${parts.join("/")}`;
 }
 
-export function splitPath(path: string): string[] {
+function splitPath(path: string): string[] {
   return path.split("/").filter((p) => p !== "");
 }
 

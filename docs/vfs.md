@@ -1,22 +1,20 @@
 # Filesystem modes
 
-Choose guarantees, not a browser storage API.
+Choose a filesystem mode when you create the runtime.
 
 ```ts
-import { createRuntime, getVfsDescriptor, VfsError } from "waffle";
+import { createRuntime, getVfsDescriptor } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
   filesystem: { name: "workspace", mode: "fast", whenBusy: "wait" },
 });
 const selected = runtime.filesystem.vfs;
-const defaultContract = getVfsDescriptor(); // FAST, without opening storage
+const memoryContract = getVfsDescriptor("memory");
 ```
 
-The same exports are available from `waffle/runtime`, `waffle/fs` and
-`waffle/browser/shared-fs`. `SharedFilesystem` accepts the same `VfsSelection`.
-`mode` is `"fast" | "safe" | "memory"`; omitted means FAST. Memory is nonpersistent
-and accepts no `whenBusy`. The removed `vfs`, `storage` and `persistence` selectors
-are rejected, not translated. Backend names are not accepted modes.
+The runtime defaults to `"memory"`. Set `mode: "fast"` to keep workspace data in IndexedDB.
+Memory mode accepts no `whenBusy` option. Custom page adapters can construct
+`SharedFilesystem` from `@waffle-os/runtime/adapter/host` with explicit filesystem options.
 
 ## Guarantees and current availability
 

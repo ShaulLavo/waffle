@@ -1,10 +1,6 @@
 import { declareModuleMemory } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
-import {
-  admittedModuleDiagnostics,
-  recordAdmittedModuleDiagnostics,
-  type AdmittedModuleDiagnostics,
-} from "./diagnostics.js";
+import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js";
 import { type InterruptRewriteProfile, rewriteInterruptsOwned } from "./rewriter-internal.js";
 import {
   cacheStorageAdmittedStore,
@@ -19,7 +15,7 @@ import {
   type AdmittedModuleStore,
 } from "./admitted-store.js";
 
-export { admittedModuleDiagnostics, type AdmittedModuleDiagnostics };
+export { admittedModuleDiagnostics };
 
 export interface InterruptCompileOptions {
   /** Opt-in: append an ephemeral CSPRNG subsection-0 module name and record admission facts. */

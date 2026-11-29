@@ -4,7 +4,11 @@ import {
   type NamespaceEntry,
   type WorkspaceVfs,
 } from "@waffle-os/runtime";
-import { FilesystemClient, createWorkspaceVfs, revokeFilesystem } from "@waffle-os/runtime/fs";
+import {
+  FilesystemClient,
+  createWorkspaceVfs,
+  revokeFilesystem,
+} from "@waffle-os/runtime/adapter/host";
 
 import type { WorkspaceSafariGuestRequest } from "./workspace-safari-guest.js";
 

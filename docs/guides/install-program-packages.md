@@ -1,13 +1,13 @@
 # Install program packages
 
-A program package (coreutils, sed, ripgrep, python, …) ships WASI programs and the paths they belong at. `installPrograms` from `waffle/programs` puts them on a runtime: it writes one small marker file per path and registers it. Nothing is fetched, prepared or compiled until a program first runs. This guide assumes the launcher from [Run a WASI program](run-a-wasi-program.md).
+A program package (coreutils, sed, ripgrep, python, …) ships WASI programs and the paths they belong at. `installPrograms` from `@waffle-os/runtime/programs` puts them on a runtime: it writes one small marker file per path and registers it. Nothing is fetched, prepared or compiled until a program first runs. The runtime provides the Preview 1 launcher.
 
 ## Describe a package
 
 A package exports a `ProgramPackage`. Write each `wasm` URL as `new URL("./name.wasm", import.meta.url)` in the package's own module, so bundlers emit the file and rewrite the URL:
 
 ```ts
-import type { ProgramPackage } from "waffle/programs";
+import type { ProgramPackage } from "@waffle-os/runtime/programs";
 
 export const coreutils: ProgramPackage = {
   name: "coreutils",
@@ -36,7 +36,7 @@ const pkg: ProgramPackage = {
 Pass the launcher that starts a process, such as the preview1 launcher from the guide above. The installation registers its own adapters around it:
 
 ```ts
-import { installPrograms } from "waffle/programs";
+import { installPrograms } from "@waffle-os/runtime/programs";
 
 const programs = await installPrograms(runtime, [coreutils, sed], { launcher });
 const env = { PATH: programs.path.join(":") };

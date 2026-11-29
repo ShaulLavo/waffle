@@ -1,7 +1,7 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs/catalog";
+import { defineProgramPackage } from "@waffle-os/runtime/programs";
 import type { Runtime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/fs/client";
-import { FilesystemError } from "@waffle-os/runtime/fs/protocol";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
+import { FilesystemError } from "@waffle-os/runtime/adapter/worker";
 
 /** Bundler-visible URL for the prepared CLI script. */
 export const GIT_CLI_URL = new URL("../dist/git-cli.js", import.meta.url);

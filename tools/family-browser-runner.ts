@@ -167,8 +167,8 @@ export async function runPackedWorkload(consumer: string, entry: string, engine:
     return path;
   }
   const paths = await Promise.all([
-    installedPath("@waffle-os/runtime/browser/fs-worker"),
-    installedPath("@waffle-os/runtime/browser/preview1-worker"),
+    installedPath("@waffle-os/runtime/workers/fs"),
+    installedPath("@waffle-os/runtime/workers/preview1"),
     installedPath("@waffle-os/coreutils"),
   ]);
   const [fsWorker, preview1Worker, coreutils] = paths;

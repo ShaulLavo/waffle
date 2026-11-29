@@ -1,1 +1,1 @@
-import "@waffle-os/runtime/browser/fs-worker";
+import "@waffle-os/runtime/workers/fs";

@@ -11,11 +11,14 @@ const temporary =
   process.env.WAFFLE_RELAY_TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 const scratch = mkdtempSync(join(temporary, "waffle-relay-pack-"));
 try {
-  const archive = join(scratch, "relay.tgz");
-  execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {
-    cwd: root,
-    stdio: "pipe",
-  });
+  const retained = process.argv[2];
+  const archive = retained ? resolve(retained) : join(scratch, "relay.tgz");
+  if (!retained) {
+    execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {
+      cwd: root,
+      stdio: "pipe",
+    });
+  }
   execFileSync("tar", ["-xzf", archive, "-C", scratch]);
   const packed = join(scratch, "package");
   mkdirSync(join(scratch, "node_modules/@waffle-os"), { recursive: true });

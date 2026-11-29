@@ -1,3 +1,4 @@
+/** @public Results of the live browser capability checks. */
 export interface RuntimeSupport {
   readonly worker: boolean;
   /** Shared memory was written in a module worker and read back by the page. */
@@ -7,6 +8,7 @@ export interface RuntimeSupport {
   readonly jspi?: boolean;
 }
 
+/** @public Selects the optional live JSPI check. */
 export interface RuntimeSupportOptions {
   readonly jspi?: boolean;
 }
@@ -120,6 +122,7 @@ async function probeJspi(): Promise<boolean> {
 }
 
 /** Tests host facilities without creating a runtime or opening a workspace. */
+/** @public Checks browser capabilities before a runtime starts. */
 export async function probeRuntimeSupport(
   options: RuntimeSupportOptions = {},
 ): Promise<RuntimeSupport> {
