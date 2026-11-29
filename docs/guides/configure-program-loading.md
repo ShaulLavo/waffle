@@ -3,7 +3,7 @@
 Choose the programs your page installs. Unlisted programs are absent. Waffle never searches a remote catalog or creates an interpreter to satisfy a missing command.
 
 ```ts
-import { createRuntime } from "waffle";
+import { createRuntime } from "@waffle-os/runtime";
 import { coreutils } from "waffle-coreutils";
 import { ripgrep } from "waffle-ripgrep";
 import { sed } from "waffle-sed";
@@ -89,7 +89,7 @@ A program already accepted before removal may still need to finish or report can
 Python is a runtime-bound package because it owns standard-library files.
 
 ```ts
-import { createPythonPackage } from "@waffle/python";
+import { createPythonPackage } from "@waffle-os/python";
 const python = createPythonPackage(runtime);
 await runtime.programs.onDemand(python);
 ```
@@ -108,14 +108,14 @@ The lower-level `registerProgram` and `installPrograms` APIs remain available fo
 
 ## Publish family metadata
 
-Family packages create their catalog with `defineProgramPackage` from `waffle/programs/catalog`. This small entry imports no runtime owner, process service, or compiler. Bun can read its source before preparing Node exports. Node consumers use the prepared catalog module. Picks preserve the same package identity across source and prepared entrypoints.
+Family packages create their catalog with `defineProgramPackage` from `@waffle-os/runtime/programs`. The entry can describe a family without starting a runtime. Bun can read its source before preparing Node exports. Node consumers use the prepared catalog module. Picks preserve the same package identity across source and prepared entrypoints.
 
 ## Install trusted host commands
 
 A command definition loads a page-thread function instead of Wasm bytes. Installation and access checks do not load it. Aliases, picks, preload, and concurrent execution share the definition's lazy loader. A failed load can be retried.
 
 ```ts
-import { defineProgramPackage } from "waffle/programs/catalog";
+import { defineProgramPackage } from "@waffle-os/runtime/programs";
 
 const commands = defineProgramPackage({
   name: "page-tools",

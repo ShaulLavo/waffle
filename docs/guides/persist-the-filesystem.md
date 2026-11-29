@@ -19,7 +19,7 @@ Omitting `mode` means `"fast"`. `name` selects the saved workspace and defaults 
 A write returns when shared memory has it, not when IndexedDB does. Await `flush()` to wait for storage. Create `persist.ts`. It counts page loads:
 
 ```ts
-import { createRuntime } from "waffle";
+import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
   filesystem: { mode: "fast", name: "notes" },
@@ -55,7 +55,7 @@ Only one page can own a persistent workspace. `whenBusy` decides what a second p
 Watch the state to tell the user. Create `busy.ts`:
 
 ```ts
-import { createRuntime } from "waffle";
+import { createRuntime } from "@waffle-os/runtime";
 
 const whenBusy =
   new URLSearchParams(location.search).get("whenBusy") === "wait" ? "wait" : "takeover";

@@ -8,9 +8,8 @@ until they close or the helper is disposed. Networking does not activate process
 ## Launcher wiring
 
 ```ts
-import type { Runtime } from "waffle";
-import { NetHost } from "waffle/browser/net/host";
-import { createRing } from "waffle/browser/net/ring";
+import type { Runtime } from "@waffle-os/runtime";
+import { NetHost, createRing } from "@waffle-os/runtime/adapter/net";
 
 // On the runtime owner's event-loop thread, for each admitted worker:
 const network = await runtime.network();
@@ -116,7 +115,7 @@ Worker termination alone cannot invoke page-side cleanup; the launcher owns that
 exit hook. Host disposal also stops its ring watcher.
 
 Low-level standalone users first await `NetNamespace.create()`, exported by
-`waffle/browser/net/helper`, then pass that initialized namespace as the required
+`@waffle-os/runtime/adapter/net`, then pass that initialized namespace as the required
 fourth argument to `new NetHelper(ring, fetch, hooks, namespace)`. They dispose their
 helpers before disposing the namespace. Compilation is shared and starts only at
 this explicit async boundary; each namespace owns a separate module instance.
@@ -148,7 +147,7 @@ validation, and lifetime rules.
 The page can supply `connect?: NetConnect` alongside its fetch policy:
 
 ```ts
-import type { NetConnect } from "waffle/browser/net/outbound";
+import type { NetConnect } from "@waffle-os/runtime/adapter/net";
 
 const connect: NetConnect = appConnect;
 const helper = network.createHelper({ ring, fetch: fetchPolicy, connect });

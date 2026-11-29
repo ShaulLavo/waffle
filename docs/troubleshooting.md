@@ -15,17 +15,7 @@ The page is not cross-origin isolated. Waffle needs `SharedArrayBuffer`, and bro
 `runtime.filesystem.state.status` is `"failed"` and every file operation rejects with this message. The filesystem worker did not start. The usual cause is a `workers.fs` that does not match your build output, such as `/nope.js` when the bundle is `/fs-worker.js`.
 
 1. Open the network tab and look for a 404 on the worker URL.
-2. Check that your build includes the entry `import "waffle/browser/fs-worker";` and that `workers.fs` points at its output.
-
-## `Cannot find module .../waffle/dist/core/index.js`
-
-This happens in Node, not in a browser bundle. `bun install` printed `Blocked 1 postinstall` because the consumer did not trust Waffle, so `prepare` never wrote `dist/`. Browser bundlers read the TypeScript source and are not affected.
-
-Add `"trustedDependencies": ["waffle"]` to `package.json`, or run:
-
-```sh
-bun pm trust waffle
-```
+2. Check that your build includes the entry `import "@waffle-os/runtime/workers/fs";` and that `workers.fs` points at its output.
 
 ## `A live page runtime already owns this page`
 

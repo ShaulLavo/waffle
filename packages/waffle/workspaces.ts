@@ -26,6 +26,7 @@ export {
   type WritableIdleWorkspace,
 } from "./fs/storage/idle-workspace.js";
 export { VfsError } from "./fs/vfs.js";
+export { WORKSPACE_LIMITS } from "./fs/workspace/workspace-types.js";
 export type { ResolvedEntry } from "./browser/shared-fs.js";
 export {
   WORKSPACE_EXPORT_LIMITS,

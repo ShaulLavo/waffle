@@ -1,10 +1,8 @@
 # Run a WASI program
 
-Register a compiled WASI command with a runtime, spawn it from the page, read its output, and wait for its exit status. This guide assumes you finished [Getting started](../getting-started.md) and have the `fs-worker.ts` entry, the build command and the isolation-header server.
-
-To run a packaged command, use [Run an installed Wasm command](run-an-installed-command.md).
-
-The pieces below are low-level. Bash Web and the Bun build use the same calls through their own adapters. Waffle makes no compatibility promise between revisions, so pin a commit.
+Use the page from [Getting started](../getting-started.md) to run a WASI Preview 1
+command and collect its output. For a packaged command, see
+[Run an installed Wasm command](run-an-installed-command.md).
 
 ## Compile a guest
 
@@ -29,125 +27,49 @@ Any WASI Preview 1 command that exports `_start` and a memory works. This one wr
 wat2wasm hello.wat -o public/hello.wasm
 ```
 
-## Add the worker entry
+## Run the program
 
-A process runs in its own worker. Waffle ships a generic WASI worker. Create `preview1-worker.ts` so your build includes it:
-
-```ts
-import "waffle/browser/preview1-worker";
-```
-
-## Spawn the program
-
-Create `run.ts`. It registers an adapter that starts the generic worker, registers the program at an absolute path, and spawns it from a root process that stands in for the page:
+Replace the example in `app.ts`:
 
 ```ts
-import { createRuntime } from "waffle";
-import { DescriptorTable } from "waffle/core/descriptors";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "waffle/proc/worker-client";
+import { createRuntime } from "@waffle-os/runtime";
 
-const runtime = createRuntime({
-  workers: { fs: "/fs-worker.js" },
-});
-const descriptors = new DescriptorTable();
+const runtime = createRuntime();
 try {
   const module = await WebAssembly.compileStreaming(fetch("/hello.wasm"));
-
-  // The adapter decides how a program runs. This one starts the generic WASI worker.
-  runtime.registerAdapter("preview1", (context, service) =>
-    service.launchWorker(context, {
-      worker: "/preview1-worker.js",
-      request: { module: context.module, args: context.request.argv, env: context.request.env },
-    }),
-  );
-  await runtime.filesystem.writeFile("/bin/hello", "registered executable\n");
+  await runtime.filesystem.writeFile("/bin/hello", "registered executable");
   runtime.registerProgram("/bin/hello", { adapter: "preview1", module, cooperative: true });
 
-  const service = await runtime.processes();
-  const supervisor = await service.ready();
-
-  // The page needs a root process to own the spawn and the wait.
-  const root = createWorkerProcessTransport({
-    pid: runtime.identities.pid(),
-    job: runtime.identities.job(),
-    identity: runtime.identities.buffer,
-    capacity: 2,
-  });
-  root.data = { filesystem: runtime.filesystem.createIdentity() };
-  const unused = (): never => {
-    throw new Error("this example transfers no descriptors");
-  };
-  const notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: { export: unused, import: unused, discard: unused },
-    postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
-  });
-  const stdout: string[] = [];
-  await service.adoptRuntimeRoot(root, {
-    output: (fd, bytes) => {
-      if (fd === 1) stdout.push(new TextDecoder().decode(bytes));
-    },
-  });
-
-  const pid = client.spawn(root.pid, {
-    executable: "/bin/hello",
-    argv: ["hello"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  });
-  while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
-  await supervisor.start(pid);
-  const exit = await supervisor.waitForExit(root.pid, pid);
-  console.log(stdout.join("").trimEnd());
-  console.log(JSON.stringify(exit));
+  const result = await runtime.run("/bin/hello");
+  console.log(new TextDecoder().decode(result.stdout.bytes).trimEnd());
+  console.log(JSON.stringify(result.exit));
 } finally {
-  descriptors.dispose();
   await runtime.dispose();
 }
 ```
 
-Point `public/index.html` at `/run.js`, then bundle all three entries:
-
-```sh
-bun build ./run.ts ./fs-worker.ts ./preview1-worker.ts --outdir ./public --target browser --splitting
-```
-
-Serve the page and open the console. You should see:
+The console prints:
 
 ```text
 hello from a guest
 {"kind":"exited","code":7,"status":7}
 ```
 
-## What each part does
-
-- **Program path.** `registerProgram` takes an absolute canonical path such as `/bin/hello`. You create the file at that path yourself with `writeFile`. Its contents do not matter. The registered module is what runs.
-- **`cooperative: true`.** You pass a compiled `WebAssembly.Module`, so Waffle cannot insert interruption checkpoints. The flag says the guest cooperates. To have Waffle instrument the code, pass `source` bytes instead. See [Host ABI](../host-abi.md) for the interruption contract.
-- **Root process.** A spawn needs a parent with a worker transport. A root from `supervisor.createRoot()` has none. `launchWorker` then throws `process has no admitted worker transport` and the spawn ends as `start-failed` with `EIO`.
-- **Output.** `adoptRuntimeRoot` takes an `output(fd, bytes)` callback. It receives the stdout and stderr of every descendant of the root. A destination with limited room, such as a terminal ring, passes `tryOutput` instead. See [Host terminal output](../architecture.md#host-terminal-output).
-- **Result.** `waitForExit` resolves to `{ kind: "exited" | "signaled", code, status }` or `{ kind: "start-failed", code, error, status: null }`. Spawning `/bin/missing` gives `start-failed` with `ENOENT`.
-
-For adapters with their own startup hooks, see [Guest executor extensions](../architecture.md#guest-executor-extensions). For every guest import and result shape, see [Host ABI](../host-abi.md).
+`registerProgram()` takes an absolute canonical path to a regular file. The registered Wasm module
+runs when that path is executed. Choose `source` bytes instead of a precompiled module when
+Waffle needs to insert interruption checkpoints. See [Host ABI](../host-abi.md) for startup
+and interruption behavior.
 
 ## Bind a socket before launch
 
 A Preview 1 guest cannot call `connect`. Bind a socket at launch and give its fd to a program
-that uses `send`, `recv` and `shutdown`, or the equivalent WASI `sock_*` imports. This example
-binds fd 3. The root directory preopen moves to fd 4. When using a custom executor, do not bind
+that uses `send`, `recv` and `shutdown`, or the equivalent WASI `sock_*` imports. This custom launcher uses an explicit Preview 1 worker built from
+`@waffle-os/runtime/workers/preview1` and binds fd 3. The root directory preopen moves to fd 4. When using a custom executor, do not bind
 its reserved `hostCallFd`; bootstrap rejects that collision before socket installation.
 
 ```ts
-import { createPreview1Network } from "waffle/browser/preview1-network";
-import type { NetConnect } from "waffle/browser/net/outbound";
+import { createPreview1Network } from "@waffle-os/runtime/adapter/host";
+import type { NetConnect } from "@waffle-os/runtime/adapter/net";
 
 // Supply the application's trusted connector on the page, never in guest env or worker data.
 const connect: NetConnect = appConnect;
