@@ -1782,27 +1782,58 @@ function verifyPreparedLockAgainstUpstream(
   }
 }
 
-function verifySealedChecksumInputs(
+function sealedPreparedInputPaths(sourceDirectory: string, dirName: string): string[] | null {
+  if (dirName === "checksums") {
+    return [
+      `${sourceDirectory}/scripts/prepare-checksum-source.ts`,
+      "tools/program-locales/prepare.ts",
+      `${sourceDirectory}/crates/checksums/patches/selected-io-and-escaped-records.patch`,
+      `${sourceDirectory}/crates/checksums/src/stdio.rs`,
+      `${sourceDirectory}/crates/checksums/src/record_tests.rs`,
+    ];
+  }
+  if (dirName === "utilities") {
+    return [
+      `${sourceDirectory}/scripts/prepare-utilities-source.ts`,
+      "tools/program-locales/prepare.ts",
+      `${sourceDirectory}/crates/utilities/patches/wasi-utilities.patch`,
+    ];
+  }
+  return null;
+}
+
+function verifySealedPreparedInputs(
   entries: ReadonlyMap<string, Buffer>,
   receiptInputs: readonly unknown[],
+  dirName: string,
   sourceDirectory: string,
   packageName: string,
 ): void {
-  const checksumInputs = [
-    `${sourceDirectory}/scripts/prepare-checksum-source.ts`,
-    "tools/program-locales/prepare.ts",
-    `${sourceDirectory}/crates/checksums/patches/selected-io-and-escaped-records.patch`,
-    `${sourceDirectory}/crates/checksums/src/stdio.rs`,
-    `${sourceDirectory}/crates/checksums/src/record_tests.rs`,
-  ];
-  const allPresent = checksumInputs.every((path) => entries.has(`repo/${path}`));
-  if (!allPresent) return;
-  const expected = checksumInputs.map((path) => sha256(entries.get(`repo/${path}`)!));
-  assert.deepEqual(
-    receiptInputs,
-    expected,
-    `${packageName}: sealed prepared source inputs differ from tracked repo files`,
+  const inputPaths = sealedPreparedInputPaths(sourceDirectory, dirName);
+  if (inputPaths) {
+    assert.ok(
+      inputPaths.every((path) => entries.has(`repo/${path}`)),
+      `${packageName}: missing tracked input files for sealed prepared ${dirName}`,
+    );
+    const expected = inputPaths.map((path) => sha256(entries.get(`repo/${path}`)!));
+    assert.deepEqual(
+      receiptInputs,
+      expected,
+      `${packageName}: sealed prepared ${dirName} inputs differ from tracked repo files`,
+    );
+    return;
+  }
+  const repoDigests = new Set(
+    Array.from(entries)
+      .filter(([path]) => path.startsWith("repo/"))
+      .map(([, bytes]) => sha256(bytes)),
   );
+  for (const digest of receiptInputs) {
+    assert.ok(
+      typeof digest === "string" && repoDigests.has(digest),
+      `${packageName}: sealed prepared ${dirName} input digest ${String(digest)} is not in archived repo files`,
+    );
+  }
 }
 
 function expandDirectorySymlinkFiles(
@@ -1869,7 +1900,13 @@ function verifySealedOwnedLocaleSource(
     );
   }
   if (Array.isArray(parsed.inputs)) {
-    verifySealedChecksumInputs(entries, parsed.inputs, manifest.sourceDirectory, packageName);
+    verifySealedPreparedInputs(
+      entries,
+      parsed.inputs,
+      dirName,
+      manifest.sourceDirectory,
+      packageName,
+    );
   }
   const actual: Record<string, string> = {};
   const prefix = `${dirName}/`;
