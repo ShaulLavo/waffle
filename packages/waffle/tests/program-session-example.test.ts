@@ -11,7 +11,8 @@ const session = new ProgramSession();
 const releases: Array<() => void> = [];
 const tables: DescriptorTable[] = [];
 const options: RuntimeOptions = {
-  filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
 };
 afterEach(async () => {
   for (const release of releases.splice(0)) release();

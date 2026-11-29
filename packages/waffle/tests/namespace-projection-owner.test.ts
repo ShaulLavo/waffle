@@ -708,7 +708,7 @@ function sharedProjectionFixture(budget?: MemoryBudget) {
     fs = new SharedFilesystem({
       mode: "memory",
       workspace: true,
-      workerURL: "https://example.test/fs.js",
+      worker: "https://example.test/fs.js",
       ...(budget === undefined ? {} : { [localMemory]: budget }),
     });
   } catch (error) {
@@ -834,14 +834,14 @@ test("SharedFilesystem rejects invalid funding before connection or Worker creat
     const invalid = await sharedConstructionRejection({
       mode: "memory",
       workspace: true,
-      workerURL: "https://example.test/fs.js",
+      worker: "https://example.test/fs.js",
       [localMemory]: {},
     });
     expect(invalid).toBeInstanceOf(TypeError);
     expect(String(invalid)).toContain("MemoryBudget");
     const withoutWorkspace = await sharedConstructionRejection({
       mode: "memory",
-      workerURL: "https://example.test/fs.js",
+      worker: "https://example.test/fs.js",
       [localMemory]: budget,
     });
     expect(withoutWorkspace).toBeInstanceOf(Error);

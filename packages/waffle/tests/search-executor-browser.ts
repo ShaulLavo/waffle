@@ -131,7 +131,10 @@ class Harness {
     private readonly launches: Map<SharedArrayBuffer, Launch>,
   ) {}
   static async create(launches: Map<SharedArrayBuffer, Launch>): Promise<Harness> {
-    const runtime = createRuntime({ filesystem: { workerURL: "/fs-worker.js", mode: "memory" } });
+    const runtime = createRuntime({
+      workers: { fs: "/fs-worker.js" },
+      filesystem: { mode: "memory" },
+    });
     const harness = new Harness(runtime, launches);
     await harness.start();
     return harness;
@@ -145,7 +148,7 @@ class Harness {
       };
       this.byPid.set(context.pid, launch);
       return service.launchWorker<SearchWorkerRequest>(context, {
-        workerUrl: SEARCH_WORKER,
+        worker: SEARCH_WORKER,
         request: {
           module: context.module,
           args: context.request.argv,

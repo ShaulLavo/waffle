@@ -17,7 +17,7 @@ test("rejected construction cannot disable the active bounded platform or its ad
       terminate(){this.service.dispose()}
     };
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
-    const runtime=createRuntime({sharedMemory:platform,filesystem:{mode:"memory",workerURL:"fixture"}});
+    const runtime=createRuntime({sharedMemory:platform,workers: { fs: "fixture" }});
     const plan={pid:2,executable:"large",guest:{kind:"declared",memories:[{kind:"private",origin:"defined",maximumPages:pages(65536)}]},group:"none",connection:true,controls:true};
     try {
       assert.equal(runtime.sharedMemory.check(plan).kind,"refused");

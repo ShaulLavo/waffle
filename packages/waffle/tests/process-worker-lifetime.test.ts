@@ -18,7 +18,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
     await runtime.filesystem.writeFile("/bin/fixture", "fixture");
     runtime.registerAdapter("fixture", (context, service) =>
       service.launchWorker(context, {
-        workerUrl,
+        worker: workerUrl,
         request: { module: context.module, args: [], env: {} },
       }),
     );
@@ -95,9 +95,9 @@ for (const delayed of [false, true])
     let runtime: ReturnType<typeof createRuntime> | undefined;
     try {
       runtime = createRuntime({
+        workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
         filesystem: {
           mode: "memory",
-          workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
         },
       });
       await runChild(runtime);

@@ -5,7 +5,7 @@ import { createRing } from "../../browser/net/ring.js";
 import { FilesystemClient } from "../../fs/client.js";
 
 const worker = new URL("../../browser/fs-worker.ts", import.meta.url);
-const options = { filesystem: { mode: "memory" as const, workerURL: worker } };
+const options = { workers: { fs: worker }, filesystem: { mode: "memory" as const } };
 const runtime = createRuntime(options);
 await runtime.filesystem.mkdirp("/run/sub");
 const network = await runtime.network();

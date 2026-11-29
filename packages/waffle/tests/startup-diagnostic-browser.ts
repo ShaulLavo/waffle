@@ -73,7 +73,7 @@ export async function browserStartupDiagnostic(
         close();
       };
       return broker.launchWorker<StartupDiagnosticRequest>(context, {
-        workerUrl,
+        worker: workerUrl,
         request: {
           module,
           args: [],

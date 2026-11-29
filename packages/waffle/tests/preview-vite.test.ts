@@ -180,8 +180,8 @@ test("stock Vite 8 dev and preview use virtual listeners through standalone, emb
   let production: PreviewServer | undefined;
   try {
     runtime = createRuntime({
+      workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
         mode: "memory",
       },
       processHost() {

@@ -62,7 +62,7 @@ class PageWorkerStandIn {
 
 function fixture(options: SharedFilesystemOptions = {}) {
   globalThis.Worker = PageWorkerStandIn as unknown as typeof Worker;
-  const fs = new SharedFilesystem({ workerURL: "https://example.test/fs.js", ...options });
+  const fs = new SharedFilesystem({ worker: "https://example.test/fs.js", ...options });
   const worker = workers.at(-1)!;
   const releases: (() => void)[] = [];
   const value = {

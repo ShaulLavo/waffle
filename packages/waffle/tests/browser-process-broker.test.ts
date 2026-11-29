@@ -1480,7 +1480,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       },
       launch: (context) =>
         broker.launchWorker(context, {
-          workerUrl: "http://localhost/fixture-worker.js",
+          worker: "http://localhost/fixture-worker.js",
           request: { module: context.module, args: context.request.argv, env: context.request.env },
         }),
     });
@@ -1724,7 +1724,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       },
       launch: (context) =>
         broker.launchWorker(context, {
-          workerUrl: "http://localhost/worker.js",
+          worker: "http://localhost/worker.js",
           request: { module: context.module, args: [], env: {} },
         }),
     });
@@ -1881,7 +1881,7 @@ for (const activation of ["lazy", "eager"] as const)
         launch(context) {
           contexts.set(context.pid, context);
           return broker!.launchWorker(context, {
-            workerUrl: "https://example.test/fixture-worker.js",
+            worker: "https://example.test/fixture-worker.js",
             request: {
               module: context.module,
               args: context.request.argv,
@@ -2111,7 +2111,7 @@ for (const completion of [
           },
         });
         return broker.launchWorker(context, {
-          workerUrl: "http://localhost/fixture-worker.js",
+          worker: "http://localhost/fixture-worker.js",
           cleanup() {
             events.push("cleanup");
           },
@@ -3767,7 +3767,7 @@ for (const threaded of [false, true]) {
       onError() {},
       launch: (context) =>
         broker.launchWorker(context, {
-          workerUrl: "unused",
+          worker: "unused",
           graphics,
           request: { module: context.module, args: [], env: {} },
         }),
@@ -3871,7 +3871,7 @@ for (const bounded of [false, true])
         },
         launch: (context) =>
           broker.launchWorker(context, {
-            workerUrl: "http://localhost/receipt.js",
+            worker: "http://localhost/receipt.js",
             graphics,
             request: { module: context.module, args: [], env: {} },
           }),

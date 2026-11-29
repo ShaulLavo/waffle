@@ -32,7 +32,7 @@ test("page filesystem accepts a consumer-owned worker URL and storage namespace"
   try {
     fs = new SharedFilesystem(
       withVfsImplementation("opfs-memory", {
-        workerURL: "https://example.test/assets/filesystem.js",
+        worker: "https://example.test/assets/filesystem.js",
         name: "editor-workspace",
         mode: "fast",
       }),
@@ -96,7 +96,7 @@ test("page filesystem exposes typed waiting and ready state transitions", async 
     });
     fs = new SharedFilesystem(
       withVfsImplementation("opfs-memory", {
-        workerURL: "https://example.test/fs.js",
+        worker: "https://example.test/fs.js",
         mode: "fast",
         onStateChange: (state: SharedFilesystem["state"]) => {
           states.push(state.status);
@@ -105,8 +105,17 @@ test("page filesystem exposes typed waiting and ready state transitions", async 
     );
     deliver({ type: "filesystem-state", status: "waiting" });
     expect(fs.state.status).toBe("waiting");
+    const ready = fs.ready();
+    const timestamp = performance.timeOrigin + performance.now();
+    deliver({ type: "filesystem-startup", stage: "filesystem-lock-acquired", timestamp });
+    expect(fs.state).toMatchObject({
+      status: "waiting",
+      lockGrantedAt: timestamp - performance.timeOrigin,
+    });
     deliver({ type: "filesystem-state", status: "ready" });
     expect(fs.state.status).toBe("ready");
+    expect(fs.state.lockGrantedAt).toBe(timestamp - performance.timeOrigin);
+    await ready;
     const stopping = fs.dispose();
     let settled = false;
     void stopping.then(
@@ -125,13 +134,13 @@ test("page filesystem exposes typed waiting and ready state transitions", async 
     turn.port2.postMessage(null);
     await checkpoint.promise;
     expect(settled).toBe(false);
-    expect(states).toEqual(["waiting", "ready"]);
+    expect(states).toEqual(["waiting", "waiting", "ready"]);
     expect(fs.state.status).toBe("ready");
     expect(terminated).toBe(0);
     deliver({ type: "filesystem-disposed" });
     await stopping;
     expect(fs.dispose()).toBe(stopping);
-    expect(states).toEqual(["waiting", "ready", "disposed"]);
+    expect(states).toEqual(["waiting", "waiting", "ready", "disposed"]);
     expect(fs.state.status).toBe("disposed");
     expect(requests).toBe(1);
     expect(terminated).toBe(1);
@@ -163,7 +172,7 @@ test("page restores a worker's typed startup failure without losing its code", a
   } as unknown as typeof Worker;
   let fs: SharedFilesystem | undefined;
   try {
-    fs = new SharedFilesystem({ workerURL: "https://example.test/fs.js" });
+    fs = new SharedFilesystem({ worker: "https://example.test/fs.js" });
     const descriptor = fs.vfs;
     const operation = fs.listFiles().catch((error) => error);
     receive!({

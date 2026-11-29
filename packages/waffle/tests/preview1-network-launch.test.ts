@@ -115,7 +115,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       filesystem: processFilesystem(filesystem, reservations, ports),
       launch: (context) =>
         broker.launchWorker(context, {
-          workerUrl: "generic",
+          worker: "generic",
           network: owned,
           request: { module, args: [], env: {} },
         }),

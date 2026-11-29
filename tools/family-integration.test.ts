@@ -13,9 +13,9 @@ const workerUrl = new URL("../packages/waffle/browser/preview1-worker.ts", impor
 
 test("every real base program installs lazily, run on one generic runtime, and release their paths", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url),
     },
   });
   try {

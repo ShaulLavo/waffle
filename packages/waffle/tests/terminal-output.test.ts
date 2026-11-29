@@ -451,9 +451,9 @@ describe("generic preview1 Worker terminal output", () => {
   let broker: BrokerOutputs;
   beforeEach(() => {
     runtime = createRuntime({
+      workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
       },
       processHost: (options) => {
         const created = new BrowserProcessBroker(options);
@@ -464,7 +464,7 @@ describe("generic preview1 Worker terminal output", () => {
     const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
     runtime.registerAdapter("preview1", (context, service) =>
       service.launchWorker(context, {
-        workerUrl,
+        worker: workerUrl,
         request: { module: context.module, args: context.request.argv, env: {} },
       }),
     );

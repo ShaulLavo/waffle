@@ -1617,7 +1617,7 @@ test("adopted roots reject absent, cloned, forged, adopted, non-PIE and mismatch
         f.broker.launchWorker<RuntimeWorkerRequest & { readonly linkPlan: unknown }>(
           { pid: f.root.pid } as ProcessContext,
           {
-            workerUrl: "unused",
+            worker: "unused",
             memoryGroup: "new",
             request: {
               module: Reflect.get(candidate, "module") as WebAssembly.Module,

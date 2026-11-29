@@ -39,7 +39,8 @@ function reviewRepository(dir: string, env: Record<string, string>): GitReviewRe
 const api = {
   async setup() {
     runtime = createRuntime({
-      filesystem: { mode: "memory", workerURL: "/fs-worker.js" },
+      workers: { fs: "/fs-worker.js" },
+      filesystem: { mode: "memory" },
       onProcessAdmission() {
         admissions++;
       },

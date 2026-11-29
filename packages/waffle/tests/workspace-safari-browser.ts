@@ -143,7 +143,8 @@ export async function runWorkspaceSafari() {
     "COOP/COEP isolation missing",
   );
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workspace: true, workerURL: "/fs-worker.js" },
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory", workspace: true },
   });
   const fs = runtime.filesystem;
   const workspace = fs.workspace;

@@ -86,7 +86,7 @@ test(
     const launcher: GuestLauncher = (guest, service) => {
       launches.push(guest);
       return service.launchWorker(guest, {
-        workerUrl: import.meta.resolve("@waffle-os/runtime/browser/preview1-worker"),
+        worker: import.meta.resolve("@waffle-os/runtime/browser/preview1-worker"),
         request: {
           module: guest.module,
           args: guest.request.argv,
@@ -96,7 +96,8 @@ test(
       });
     };
     const owner = createRuntime({
-      filesystem: { mode: "memory", workerURL: new URL("browser/fs-worker.js", nodeRoot) },
+      workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
+      filesystem: { mode: "memory" },
       programs: { launcher },
     });
     cleanup.splice(1, 0, () => owner.dispose());

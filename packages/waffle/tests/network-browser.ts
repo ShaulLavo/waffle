@@ -479,7 +479,8 @@ export async function networkBrowserCases(
   let processActivations = 0;
   const activationCount = () => processActivations;
   const runtime = createRuntime({
-    filesystem: { workerURL: "/network-fs.js", mode: "memory" },
+    workers: { fs: "/network-fs.js" },
+    filesystem: { mode: "memory" },
     processHost(options) {
       processActivations++;
       if (phase !== "preview1") throw Error("Networking activated processes");

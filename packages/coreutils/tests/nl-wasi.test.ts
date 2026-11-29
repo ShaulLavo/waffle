@@ -74,9 +74,9 @@ async function selectedNl(session: FamilyAcceptanceSession) {
 
 test("the selectable nl catalog runs real file and stdin guests on one runtime", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [coreutils.pick("nl")] },
   });

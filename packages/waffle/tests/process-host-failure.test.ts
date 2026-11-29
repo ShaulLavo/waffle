@@ -92,7 +92,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
     },
     launch(context) {
       return broker.launchWorker(context, {
-        workerUrl: new URL("./fixtures/host-failure-worker.ts", import.meta.url).href,
+        worker: new URL("./fixtures/host-failure-worker.ts", import.meta.url).href,
         request: { module, args: [], env: {} },
         onMessage: failHostMessage,
         cleanup() {

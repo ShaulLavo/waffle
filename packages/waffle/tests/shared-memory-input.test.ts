@@ -41,8 +41,8 @@ test("only omission selects the default; recovered, null and foreign inputs are 
       postMessage({connect}){ports.push(connect.port);this.service.connect(connect)}
       terminate(){this.service.dispose()}
     };
-    const filesystem={mode:"memory",workerURL:"fixture"};
-    const omitted=createRuntime({filesystem});
+    const workers={fs:"fixture"};
+    const omitted=createRuntime({workers});
     const recovered=omitted.sharedMemory.snapshot().platform;
     assert.deepEqual(recovered,{kind:"unbounded",source:"default"});
     assert(Object.isFrozen(recovered));
@@ -51,20 +51,20 @@ test("only omission selects the default; recovered, null and foreign inputs are 
     const explicit=declareSharedMemoryPlatform({kind:"unbounded"});
     const refused=[recovered,null,{...explicit},{kind:"unbounded",source:"application"},{kind:"unbounded",source:"default"}];
     for (const sharedMemory of refused)
-      assert.throws(()=>createRuntime({sharedMemory,filesystem}),TypeError);
+      assert.throws(()=>createRuntime({sharedMemory,workers}),TypeError);
     let reentered=false;
-    assert.throws(()=>createRuntime({filesystem,get sharedMemory(){
-      assert.throws(()=>createRuntime({filesystem}),/live page runtime/);
+    assert.throws(()=>createRuntime({workers,get sharedMemory(){
+      assert.throws(()=>createRuntime({workers}),/live page runtime/);
       reentered=true;
       return recovered;
     }}),TypeError);
     assert(reentered);
     assert.deepEqual(omitted.sharedMemory.snapshot(),before);
-    const application=createRuntime({sharedMemory:explicit,filesystem});
+    const application=createRuntime({sharedMemory:explicit,workers});
     assert.equal(application.sharedMemory.snapshot().platform,explicit);
     assert.equal(application.sharedMemory.snapshot().platform.source,"application");
     await application.dispose();
-    const again=createRuntime({sharedMemory:undefined,filesystem});
+    const again=createRuntime({sharedMemory:undefined,workers});
     assert.equal(again.sharedMemory.snapshot().platform,recovered);
     await again.dispose();
     for(const port of ports)port.close();
