@@ -20,7 +20,12 @@ export function runEvaluator(command: EvaluatorCommand, timeoutMs = 15_000) {
     killSignal: "SIGKILL",
     maxBuffer: 4 * 1024 * 1024,
   });
-  if (result.error) {
+  const isEarlyExitEpipe =
+    result.error &&
+    "code" in result.error &&
+    result.error.code === "EPIPE" &&
+    typeof result.status === "number";
+  if (result.error && !isEarlyExitEpipe) {
     throw new Error(`${command.name} (${command.executable}): ${result.error.message}`, {
       cause: result.error,
     });

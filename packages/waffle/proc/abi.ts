@@ -138,6 +138,8 @@ interface NonblockingStream extends Stream {
   tryWrite?(chunks: readonly Uint8Array[]): number;
   registerWake?(wake: Int32Array): (() => void) | void;
 }
+type FileResource = Extract<Descriptor["resource"], { kind: "file" }>;
+
 export interface ProcessABIOptions {
   processIdentity: LogicalProcessIdentity;
   memory: WebAssembly.Memory | (() => WebAssembly.Memory);
@@ -711,7 +713,7 @@ export class ProcessABI {
   }
   private directDisabledFileIO(
     write: boolean,
-    resource: Extract<Descriptor["resource"], { kind: "file" }>,
+    resource: FileResource,
     bytes: Uint8Array,
     fs: NonblockingFileSystem,
   ): number {
@@ -729,7 +731,8 @@ export class ProcessABI {
     try {
       const append = write && (lease ? lease.append : resource.append);
       const position = lease ? lease.position : resource.offset;
-      const op = append ? "append" : write ? "write" : "read";
+      const direction = write ? "write" : "read";
+      const op = append ? "append" : direction;
       const commitOffset = (result: { written: number; offset: number } | number): number => {
         if (typeof result !== "number") {
           if (lease) lease.commit(result.offset);
@@ -771,41 +774,44 @@ export class ProcessABI {
     if (resource.kind === "directory") return -ISDIR;
     const bytes = this.span(ptr, length);
     if (typedArrayLength(bytes) === 0) return 0;
-    if (resource.kind === "file") {
-      const fs: NonblockingFileSystem = this.options.fs;
-      if (fs.directDisabled && fs.directDisabledIO)
-        return this.directDisabledFileIO(write, resource, bytes, fs);
-      return withFileOffset(
-        resource,
-        () => {
-          if (write && resource.append) {
-            const result = fs.tryAppend
-              ? fs.tryAppend(resource.handle, [bytes])
-              : fs.append(resource.handle, [bytes]);
-            if (typeof result === "number") return result;
-            resource.offset = result.offset;
-            return result.written;
-          }
-          const position = resource.offset;
-          const count = write
-            ? fs.tryWrite
-              ? fs.tryWrite(resource.handle, [bytes], position)
-              : fs.write(resource.handle, [bytes], position)
-            : fs.tryRead
-              ? fs.tryRead(resource.handle, [bytes], position)
-              : fs.read(resource.handle, [bytes], position);
-          if (count >= 0) resource.offset = position + count;
-          return count;
-        },
-        true,
-      );
-    }
+    if (resource.kind === "file") return this.fileIO(write, resource, bytes);
     const stream: NonblockingStream = resource;
     if (write && stream.tryWrite) return stream.tryWrite([bytes]);
     if (!write && stream.tryRead) return stream.tryRead([bytes]);
     // readiness describes availability, not whether read/write may enter a blocking callback.
     // A terminal backed only by preview1 stdin must opt into the immediate I/O contract.
     return stream.kind === "terminal" ? -ProcessErrno.AGAIN : -NOSYS;
+  }
+  private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
+    const fs: NonblockingFileSystem = this.options.fs;
+    if (fs.directDisabled && fs.directDisabledIO)
+      return this.directDisabledFileIO(write, resource, bytes, fs);
+    return withFileOffset(
+      resource,
+      () => {
+        if (write && resource.append) {
+          const result = fs.tryAppend
+            ? fs.tryAppend(resource.handle, [bytes])
+            : fs.append(resource.handle, [bytes]);
+          if (typeof result === "number") return result;
+          resource.offset = result.offset;
+          return result.written;
+        }
+        const position = resource.offset;
+        let count: number;
+        if (write)
+          count = fs.tryWrite
+            ? fs.tryWrite(resource.handle, [bytes], position)
+            : fs.write(resource.handle, [bytes], position);
+        else
+          count = fs.tryRead
+            ? fs.tryRead(resource.handle, [bytes], position)
+            : fs.read(resource.handle, [bytes], position);
+        if (count >= 0) resource.offset = position + count;
+        return count;
+      },
+      true,
+    );
   }
   private wait(pid: number, ptr: number): number {
     this.span(ptr, 8);
@@ -816,12 +822,10 @@ export class ProcessABI {
   }
   private writeWaitResult(ptr: number, result: ProcessExit): void {
     const output = this.view(ptr, 8);
-    dataViewSetUint32(
-      output,
-      0,
-      result.kind === "exited" ? 0 : result.kind === "signaled" ? 1 : 2,
-      true,
-    );
+    let kind = 2;
+    if (result.kind === "exited") kind = 0;
+    else if (result.kind === "signaled") kind = 1;
+    dataViewSetUint32(output, 0, kind, true);
     dataViewSetInt32(
       output,
       4,
@@ -841,15 +845,10 @@ export class ProcessABI {
       for (;;) {
         const word = wake ?? this.options.signals.interrupt;
         const sequence = controlLoad(word, 0);
-        // Validate/read readiness separately so a host callback growing memory cannot cause
-        // a fault after the consuming operation. No guest code runs between validation/reap.
-        if (this.options.service.jobEmpty(this.options.pid, job)) {
-          this.span(ptr, 8);
-          const result = this.options.service.waitJob(this.options.pid, job);
-          if (result) {
-            this.writeWaitResult(ptr, result);
-            return 0;
-          }
+        const result = this.tryWaitJob(job, ptr);
+        if (result) {
+          this.writeWaitResult(ptr, result);
+          return 0;
         }
         if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
@@ -860,6 +859,12 @@ export class ProcessABI {
     } finally {
       release?.();
     }
+  }
+  private tryWaitJob(job: number, ptr: number): ProcessExit | null {
+    if (!this.options.service.jobEmpty(this.options.pid, job)) return null;
+    // A host readiness callback may grow memory. Validate again before consuming the job.
+    this.span(ptr, 8);
+    return this.options.service.waitJob(this.options.pid, job);
   }
   private cleanupWait(job: number, ptr: number): number {
     this.span(ptr, 8);
