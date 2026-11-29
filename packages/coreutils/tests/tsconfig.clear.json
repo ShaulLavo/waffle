@@ -1,0 +1,9 @@
+{
+  "extends": "../../../tools/tsconfig.programs.json",
+  "include": [
+    "clear-wasi.test.ts",
+    "../scripts/build-clear.ts",
+    "../scripts/clear-source.test.ts",
+    "../scripts/test-clear.ts"
+  ]
+}

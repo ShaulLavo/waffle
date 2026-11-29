@@ -246,6 +246,11 @@ function opfsAllocation(name: string) {
     },
   };
 }
+function malformedOpfsName(variant: string, logical: string, canonical: string): string {
+  if (variant === "foreign-prefix") return `foreign!!${canonical}`;
+  if (variant === "padding") return `bun-wasm-${canonical}=`;
+  return `bun-wasm-${btoa(` ${JSON.stringify(logical)}`).replaceAll("=", "")}`;
+}
 for (const variant of ["foreign-prefix", "padding", "noncanonical-json"]) {
   test(`OPFS ledger rejects ${variant} before accepting cleanup authority`, () => {
     const logical = "bun-wasm-opfs-test-run-own";
@@ -253,12 +258,7 @@ for (const variant of ["foreign-prefix", "padding", "noncanonical-json"]) {
       .replaceAll("+", "-")
       .replaceAll("/", "_")
       .replaceAll("=", "");
-    const name =
-      variant === "foreign-prefix"
-        ? `foreign!!${canonical}`
-        : variant === "padding"
-          ? `bun-wasm-${canonical}=`
-          : `bun-wasm-${btoa(` ${JSON.stringify(logical)}`).replaceAll("=", "")}`;
+    const name = malformedOpfsName(variant, logical, canonical);
     const { collector, report } = opfsAllocation(name);
     expect(() => collector.receive(report)).toThrow();
     expect(collector.ledger).toHaveLength(0);

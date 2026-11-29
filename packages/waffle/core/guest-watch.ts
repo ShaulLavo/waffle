@@ -1,11 +1,11 @@
 import {
   FilesystemError,
   type FileHandle,
+  type WatchBatch,
   type WatchDrainResult,
   type WatchFileSystem,
-} from "../core/filesystem.js";
-import { pathByteLength, writePathBytes } from "./path-bytes.js";
-import type { WatchBatch } from "./watch.js";
+} from "./filesystem.js";
+import { pathByteLength, writePathBytes } from "../fs/path-bytes.js";
 import {
   arrayAppend,
   atomicsLoad,

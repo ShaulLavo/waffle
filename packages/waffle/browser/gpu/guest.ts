@@ -28,7 +28,7 @@ import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
 import { PayloadDirectory, terminalErrno } from "./payload.js";
 import { RecordRing } from "./ring.js";
 import { LogicalAppend } from "./transport.js";
-import { ProcessError } from "../../proc/errors.js";
+import { ProcessError } from "../../core/control/errors.js";
 import { GPU_TERMINAL, GpuResourceError } from "./protocol.js";
 
 interface GuestGpuConnection {
@@ -176,11 +176,8 @@ export function createGraphicsGuest(
       return operation();
     } catch (error) {
       live();
-      return error instanceof GpuResourceError
-        ? -48
-        : error instanceof ProcessError
-          ? -error.errno
-          : -28;
+      if (error instanceof GpuResourceError) return -48;
+      return error instanceof ProcessError ? -error.errno : -28;
     }
   };
   const imports: WebAssembly.Imports = objectCreate(null);

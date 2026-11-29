@@ -34,6 +34,8 @@ function launchReservations(bounded: boolean) {
   return new SharedMemoryLedger(platform).openRuntime(platform);
 }
 
+const startError = { post: "EIO", link: "EIO", "host-call": "ENOEXEC", budget: "ENOMEM" };
+
 for (const failure of [false, "post", "link", "host-call", "budget"] as const)
   test(`broker-owned generic launch transfers only cloneable socket data, startup failure=${failure}`, async () => {
     const originalWorker = globalThis.Worker;
@@ -167,13 +169,9 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       for (const message of notices) await broker.runtimeMessage(message, root.pid);
       await service.start(pid);
       expect(await service.waitForExit(root.pid, pid)).toMatchObject(
-        failure === "budget"
-          ? { kind: "start-failed", error: "ENOMEM" }
-          : failure === "host-call"
-            ? { kind: "start-failed", error: "ENOEXEC" }
-            : failure
-              ? { kind: "start-failed", error: "EIO" }
-              : { kind: "exited", code: 0 },
+        failure
+          ? { kind: "start-failed", error: startError[failure] }
+          : { kind: "exited", code: 0 },
       );
       if (failure === "budget") {
         expect(requests).toEqual([]);

@@ -267,9 +267,7 @@ for (const selected of ["host-failure", "guest-exit", "signal"] as const)
       }
       fence.resolve();
       const result = await supervisor.waitForExit(root, child);
-      expect(result.status).toBe(
-        selected === "host-failure" ? 126 : selected === "signal" ? 137 : 42,
-      );
+      expect(result.status).toBe({ "host-failure": 126, signal: 137, "guest-exit": 42 }[selected]);
       expect(fences).toBe(1);
       expect(stops).toBe(1);
     } finally {

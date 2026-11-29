@@ -611,15 +611,13 @@ export async function runtimeStartupCase(
   const ready = new Promise<void>((resolve) => {
     resolveReady = resolve;
   });
+  const implementation = storage === "opfs" ? "opfs-memory" : "indexeddb";
   const runtime = createRuntime({
-    filesystem: withVfsImplementation(
-      storage === false ? "memory" : storage === "opfs" ? "opfs-memory" : "indexeddb",
-      {
-        name,
-        mode: storage === false ? "memory" : "fast",
-        workerURL: new URL(workerURL, location.href),
-      },
-    ),
+    filesystem: withVfsImplementation(storage === false ? "memory" : implementation, {
+      name,
+      mode: storage === false ? "memory" : "fast",
+      workerURL: new URL(workerURL, location.href),
+    }),
     onStartupStage(stage, timestamp) {
       seen.push([stage, timestamp]);
       if (stage === "filesystem-ready") resolveReady();

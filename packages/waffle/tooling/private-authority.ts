@@ -146,11 +146,11 @@ export const enforcedModules = [
   "browser/gpu/transport.ts",
   "browser/gpu/protocol.ts",
   "fs/request-memory.ts",
-  "fs/section.ts",
+  "core/filesystem-section.ts",
   "proc/intrinsics.ts",
   "proc/intrinsics/core.ts",
   "proc/intrinsics/host.ts",
-  "proc/errors.ts",
+  "core/control/errors.ts",
   "proc/pty.ts",
   "thread/guest-bootstrap.ts",
   "thread/guest-worker.ts",
@@ -164,6 +164,8 @@ export const enforcedModules = [
   "browser/guarded-stream.ts",
   "browser/runtime-terminals.ts",
   "browser/terminal-session.ts",
+  "browser/terminal/state.ts",
+  "browser/terminal/types.ts",
   "browser/terminal-input.ts",
   "browser/terminal-lifetime.ts",
   "browser/terminal-output.ts",
@@ -173,6 +175,7 @@ export const enforcedModules = [
   "proc/abi.ts",
   "proc/access.ts",
   "proc/admission.ts",
+  "core/control/cells.ts",
   "proc/control.ts",
   "proc/directory.ts",
   "proc/filesystem-codec.ts",
@@ -180,6 +183,10 @@ export const enforcedModules = [
   "proc/outcome.ts",
   "proc/observation.ts",
   "proc/pipes.ts",
+  "proc/pipe/control.ts",
+  "proc/pipe/cursor-word.ts",
+  "proc/pipe/registry.ts",
+  "proc/pipe/ring.ts",
   "proc/signals.ts",
   "proc/terminal-lifetime.ts",
   "proc/exec.ts",
@@ -262,7 +269,11 @@ const authority = new Set([
   "WorkerAccessRequest",
   "PipeEndpoint",
   "PipeController",
+  "PipeState",
   "PipePublicationRegistry",
+  "PipeSpace",
+  "PagePool",
+  "PageMap",
   "Ring",
   "PipeEndpointHandle",
   "PipePublicationRegistryHandle",
@@ -1029,7 +1040,7 @@ async function loadExtraFiles(
 }
 
 function assertProcModulesClassified(root: string): void {
-  for (const name of readdirSync(resolve(root, "proc"))) {
+  for (const name of readdirSync(resolve(root, "proc"), { encoding: "utf8", recursive: true })) {
     const path = `proc/${name}`;
     if (!name.endsWith(".ts") || name === "index.ts") continue;
     if (enforcedModules.includes(path) || trustedModules[path]) continue;

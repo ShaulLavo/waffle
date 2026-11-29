@@ -2043,10 +2043,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "waffle-clear"
-version = "0.0.1"
-
-[[package]]
 name = "waffle-coreutils"
 version = "0.0.2"
 dependencies = [

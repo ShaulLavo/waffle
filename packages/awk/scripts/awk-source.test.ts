@@ -19,8 +19,10 @@ test("awk source receipt is pinned to the authoritative archive", () => {
 
 test("WASI adaptation is an explicit patch", () => {
   const patch = readFileSync(resolve(root, "patches/wasi-unsupported-ops.patch"));
-  assert.match(patch.toString(), /system is unavailable on the Waffle WASI guest/);
-  assert.match(patch.toString(), /command pipes are unavailable on the Waffle WASI guest/);
+  const patchText = patch.toString();
+  assert.match(patchText, /system is unavailable on the Waffle WASI guest/);
+  assert.match(patchText, /command pipes are unavailable on the Waffle WASI guest/);
+  assert.doesNotMatch(patchText, /getenv\("PWD"\)|\bchdir\s*\(/);
   const recipe: unknown = JSON.parse(readFileSync(resolve(root, "build-recipe.json"), "utf8"));
   assert.ok(
     recipe &&
@@ -37,6 +39,10 @@ test("WASI build retains real setjmp and uses the shared verifier before name st
   const build = readFileSync(resolve(root, "scripts/build-awk.ts"), "utf8");
   for (const flag of ["-wasm-enable-sjlj", "-wasm-use-legacy-eh=false", "-lsetjmp"])
     assert.ok(build.includes(flag), flag);
-  assert.ok(build.includes("verifyWasiGuest(guest"));
-  assert.ok(build.includes("stageProgram(guest, output, { sdk: config.sdk })"));
+  assert.ok(build.includes("wasiBuildConfiguration(familyRecipe, { commandCwd: true })"));
+  assert.ok(build.includes("config.cLinkFlags"));
+  assert.ok(build.includes('verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" })'));
+  assert.ok(
+    build.includes('stageProgram(guest, output, { sdk: config.sdk, commandCwd: "shared" })'),
+  );
 });

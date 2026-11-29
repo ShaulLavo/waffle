@@ -110,14 +110,17 @@ function victimEvents(phase: number): Event[] {
     phase >= 3 ? [{ ...append, phase: "return", result: -64 }] : [],
   );
 }
+function mutatedWords(kind: string) {
+  if (kind === "header") return { offset: 0, before: 69636, after: 4294901761 };
+  if (kind === "chunk") return { offset: 12, before: 65512, after: 65520 };
+  return { offset: 44, before: 12, after: 4097 };
+}
 function proof(kind = "header") {
   const injection = {
     owner: 3,
     mode: kind,
     read: kind === "chunk" ? 12 : 11,
-    offset: kind === "header" ? 0 : kind === "chunk" ? 12 : 44,
-    before: kind === "header" ? 69636 : kind === "chunk" ? 65512 : 12,
-    after: kind === "header" ? 4294901761 : kind === "chunk" ? 65520 : 4097,
+    ...mutatedWords(kind),
   };
   const phases = ["live", "ready", "armed", "retired", "released"].map((name, i) => {
     const snapshot = (serial: number) => ({

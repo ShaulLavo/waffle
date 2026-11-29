@@ -156,12 +156,10 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
     const { ProcessSignalExit } = await import("../proc/abi.js");
     const { WorkerProcessClient, createWorkerProcessTransport, workerProcessState } =
       await import("../proc/worker-client.js");
-    const error =
-      kind === "exit"
-        ? new WasiExit(0)
-        : kind === "worker signal"
-          ? new RuntimeWorkerSignal(9)
-          : new ProcessSignalExit(15);
+    let error;
+    if (kind === "exit") error = new WasiExit(0);
+    else if (kind === "worker signal") error = new RuntimeWorkerSignal(9);
+    else error = new ProcessSignalExit(15);
     const transport = createWorkerProcessTransport(),
       state = workerProcessState(transport),
       descriptors = new DescriptorTable();

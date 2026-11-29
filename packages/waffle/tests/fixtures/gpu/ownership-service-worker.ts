@@ -309,6 +309,16 @@ CompletionOwner.prototype.fillPayload = function (length, fill) {
   recordAllocation(this, owner, length, readyBefore, before, handle, false);
   return handle;
 };
+function allocationOutcome(
+  threw: boolean,
+  handle: ReturnType<typeof fillPayload>,
+  terminalReason: number,
+) {
+  if (threw) return "threw";
+  if (handle) return "handle";
+  return terminalReason ? "refused" : "empty";
+}
+
 function recordAllocation(
   completions: CompletionOwner,
   owner: Owner,
@@ -319,7 +329,7 @@ function recordAllocation(
   threw: boolean,
 ) {
   const terminalReason = terminatedSince(owner, before.order);
-  const outcome = threw ? "threw" : handle ? "handle" : terminalReason ? "refused" : "empty";
+  const outcome = allocationOutcome(threw, handle, terminalReason);
   payloadRecord(payloadPressure.allocations, {
     ...payloadSubject(owner),
     length,
@@ -481,9 +491,16 @@ function corrupt(owner: Owner, view: DataView) {
   const chunkOffset = view.getUint32(12, true);
   const mode = selection!.mode;
   if (mode === "chunk" && chunkOffset === 0) return;
-  const offset = mode === "header" ? 0 : mode === "chunk" ? 12 : 44;
+  let offset = 44;
+  let after = 0x1001;
+  if (mode === "header") {
+    offset = 0;
+    after = 0xffff0001;
+  } else if (mode === "chunk") {
+    offset = 12;
+    after = chunkOffset + 8;
+  }
   const before = view.getUint32(offset, true);
-  const after = mode === "header" ? 0xffff0001 : mode === "chunk" ? chunkOffset + 8 : 0x1001;
   view.setUint32(offset, after, true);
   injection = {
     owner: owner.id,

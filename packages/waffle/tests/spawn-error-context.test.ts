@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { FilesystemError } from "../fs/protocol.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 import { spawnError } from "../proc/start-failure.js";
 import { formatHostError } from "../testing/page-runner/protocol.js";
 

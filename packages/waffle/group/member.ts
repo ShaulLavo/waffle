@@ -31,7 +31,7 @@ import {
   WATCH_SLOT_WORDS,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
@@ -197,7 +197,6 @@ export function createGroupMember(
   };
   const chunk = (pages: number): number => call(GroupOp.GROW, pages)[0]!;
   const timeout = (ns: bigint): number => (ns < 0n ? Infinity : toNumber(ns) / 1e6);
-  const status = (value: string): number => (value === "ok" ? 0 : value === "not-equal" ? 1 : 2);
   const stopped = (): never => {
     hooks.checkActive();
     throw new ProcessError(GroupErrno.SRCH, "memory group member stopped");
@@ -217,7 +216,8 @@ export function createGroupMember(
       atomicsStore(reply, WAIT_EPOCH, (epoch = (epoch + 1) | 0));
     }
     if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
-    return status(result);
+    if (result === "ok") return 0;
+    return result === "not-equal" ? 1 : 2;
   };
   const nativeWait = (addr: number, width: 4 | 8, expected: number | bigint, ns: bigint) => {
     if (width === 4 && typeof expected === "number")

@@ -1,14 +1,16 @@
 import { allocateSharedControl as allocateInRealm } from "./allocator.ts";
-import { ProcessError, ProcessErrno } from "../proc/errors.ts";
+import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import {
   BigInt64ArrayConstructor,
-  BigIntConstructor,
-  SharedArrayBufferConstructor,
   atomicsLoad,
   atomicsCompareExchange,
   atomicsAdd,
+} from "../proc/intrinsics/core.ts";
+import {
+  BigIntConstructor,
+  SharedArrayBufferConstructor,
   sharedArrayBufferByteLength,
-} from "../proc/intrinsics.ts";
+} from "../proc/intrinsics/host.ts";
 
 /** Bounded grants count all allocations for an incarnation, not just currently open pipes. */
 export type SharedControlGrant =

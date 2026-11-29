@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PipeController, attachPipeEndpoint, pipeReservationBytes } from "../proc/pipes.js";
 import { createSharedControlAllocator, consumedControlBytes } from "../memory/control.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 
 test("the real pipe constructor and inherited endpoint controls enforce their realm byte grant", () => {
   const limits = { capacity: 8, maxReaders: 2, maxWriters: 2 };

@@ -26,9 +26,14 @@ function compiled(id: number) {
 function observedRing(terminal = 0) {
   return { terminal, head: 100, tail: 100, used: 0, writer: 0, capacity: 4194304 };
 }
+function disposalReason(id: number, terminal: boolean): number {
+  if (id === 1) return 1;
+  return terminal ? 4 : 0;
+}
+
 function observedOwner(id: number, at: number) {
-  const done = id === 1 || at >= 120,
-    terminal = done ? (id === 1 ? 1 : 4) : 0;
+  const done = id === 1 || at >= 120;
+  const terminal = disposalReason(id, done);
   return {
     id,
     grant: id,
@@ -151,7 +156,7 @@ function stoppedLedger() {
 }
 function observedControls(terminal: boolean) {
   return [1, 2, 3].map((grant) => {
-    const reason = grant === 1 ? 1 : terminal ? 4 : 0;
+    const reason = disposalReason(grant, terminal);
     return {
       grant,
       connection: 1,

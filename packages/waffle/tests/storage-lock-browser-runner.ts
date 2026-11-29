@@ -78,12 +78,17 @@ function reportLifecycle(trace: LifecycleTrace, outcome: string): void {
   if (outcome === "case-finished" && !process.env.STORAGE_LOCK_TRACE) return;
   console.error(JSON.stringify({ storageLockLifecycle: { ...trace, outcome } }));
 }
+function pageRole(label: string, id: number): string {
+  if (label === "startup") return "startup";
+  if (id === 1) return "owner";
+  if (id === 2) return "waiter";
+  return `peer-${id}`;
+}
 function observePage(page: Page): void {
   const trace = activeTrace;
   if (!trace) return;
   const id = ++trace.pages;
-  const role =
-    trace.label === "startup" ? "startup" : id === 1 ? "owner" : id === 2 ? "waiter" : `peer-${id}`;
+  const role = pageRole(trace.label, id);
   const record = (event: string, detail = "") => {
     if (trace.events.length === 128) trace.events.shift();
     trace.events.push({
@@ -831,6 +836,46 @@ function cases(): TestCase[] {
   }));
 }
 
+async function runDesktopCases(
+  name: string,
+  context: BrowserContext,
+  baseURL: string,
+  failures: string[],
+): Promise<void> {
+  let selected = 0;
+  for (const test of cases()) {
+    if (
+      process.env.STORAGE_LOCK_TEST_FILTER &&
+      !`${test.backend}: ${test.label}`.includes(process.env.STORAGE_LOCK_TEST_FILTER)
+    )
+      continue;
+    selected++;
+    const testName = uniqueName(`${name}-${test.backend}`);
+    activeTrace = {
+      engine: name,
+      label: `${test.backend}: ${test.label}`,
+      started: Date.now(),
+      pages: 0,
+      events: [],
+    };
+    try {
+      await test.run(context, baseURL, testName);
+      console.log(`PASS ${name} ${test.backend}: ${test.label}`);
+    } catch (error) {
+      const failure = `${name} ${test.backend}: ${test.label}\n${text(error)}`;
+      failures.push(failure);
+      console.error(`FAIL ${failure}`);
+      reportLifecycle(activeTrace, "case-failed");
+    } finally {
+      reportLifecycle(activeTrace, "case-finished");
+    }
+  }
+  if (selected === 0)
+    throw new Error(
+      `No storage lock cases match ${JSON.stringify(process.env.STORAGE_LOCK_TEST_FILTER)}`,
+    );
+}
+
 let scratch: string | undefined;
 let scratchCreation: Promise<string> | undefined;
 let firefoxScratch: string | undefined;
@@ -981,38 +1026,7 @@ try {
     await storageLockNavigate(context, `http://127.0.0.1:${server.port}/blank`, (diagnostic) =>
       console.error(JSON.stringify({ engine: name, source, startup: diagnostic })),
     );
-    let selected = 0;
-    for (const test of cases()) {
-      if (
-        process.env.STORAGE_LOCK_TEST_FILTER &&
-        !`${test.backend}: ${test.label}`.includes(process.env.STORAGE_LOCK_TEST_FILTER)
-      )
-        continue;
-      selected++;
-      const testName = uniqueName(`${name}-${test.backend}`);
-      activeTrace = {
-        engine: name,
-        label: `${test.backend}: ${test.label}`,
-        started: Date.now(),
-        pages: 0,
-        events: [],
-      };
-      try {
-        await test.run(context, `http://127.0.0.1:${server.port}/`, testName);
-        console.log(`PASS ${name} ${test.backend}: ${test.label}`);
-      } catch (error) {
-        const failure = `${name} ${test.backend}: ${test.label}\n${text(error)}`;
-        failures.push(failure);
-        console.error(`FAIL ${failure}`);
-        reportLifecycle(activeTrace, "case-failed");
-      } finally {
-        reportLifecycle(activeTrace, "case-finished");
-      }
-    }
-    if (selected === 0)
-      throw new Error(
-        `No storage lock cases match ${JSON.stringify(process.env.STORAGE_LOCK_TEST_FILTER)}`,
-      );
+    await runDesktopCases(name, context, `http://127.0.0.1:${server.port}/`, failures);
     await context.close();
     context = undefined;
     launching = undefined;

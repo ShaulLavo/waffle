@@ -184,7 +184,8 @@ async function contextCase(reason: unknown, reject: boolean, late: boolean) {
     await fixture.operation.promise.catch(() => {});
     await Promise.resolve();
     expect(fixture.counts()).toEqual({ getters: 1, calls: 1 });
-    expect(result.kind).toBe(late ? "invalid" : reject ? "rejected" : "fulfilled");
+    const settledKind = reject ? "rejected" : "fulfilled";
+    expect(result.kind).toBe(late ? "invalid" : settledKind);
     if (late) {
       if (!beforeSettlement) throw new Error("Missing original bounded result");
       expect(result).toBe(beforeSettlement);

@@ -80,6 +80,12 @@ function failedPerformance(event: object): boolean {
     return false;
   }
 }
+function requestAbort(lease: RequestLease, revoked: AbortSignal): CommandFailure["abort"] {
+  if (revoked.aborted && lease.signal.reason === revoked.reason) return "revoked";
+  if (lease.callerSignal?.aborted && lease.signal.reason === lease.callerSignal.reason)
+    return "caller";
+  return lease.signal.aborted ? "unknown" : null;
+}
 export class FrameworkQueue {
   readonly commandFailures: CommandFailure[] = [];
   recordFailure(facts: CommandFailure): void {
@@ -388,14 +394,7 @@ export class FrameworkQueue {
       settledAt: performance.now(),
       stage,
       status,
-      abort:
-        revoked.aborted && lease.signal.reason === revoked.reason
-          ? "revoked"
-          : lease.callerSignal?.aborted && lease.signal.reason === lease.callerSignal.reason
-            ? "caller"
-            : lease.signal.aborted
-              ? "unknown"
-              : null,
+      abort: requestAbort(lease, revoked),
     });
   }
   revoke(): void {

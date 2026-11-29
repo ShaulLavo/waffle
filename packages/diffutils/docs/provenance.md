@@ -6,4 +6,4 @@ GNU diffutils was selected because it implements the actual workflows agents alr
 
 `patches/gnu-wasi.patch` is the only change to upstream source. It provides explicit WASI behavior for unsupported process creation, signal handling, timezone refresh, descriptor limits, and setjmp-based locale recovery. The diff algorithms, output formatters, option parsing, directory traversal, and byte comparison code remain GNU's implementation.
 
-The TypeScript build, packaging, test, and catalog files are original Waffle adapters. They are licensed under the package MIT license. The build disables NLS, optimizes for size with `-Oz`, caps guest memory at 256 MiB, removes Wasm name sections, and emits Brotli quality 11 artifacts. It builds only the `diff` and `cmp` targets.
+The TypeScript build, packaging, test, and catalog files are original Waffle adapters. They are licensed under the package MIT license. The build disables NLS, links Waffle's shared `waffle-command-cwd.o` startup object, optimizes for size with `-Oz`, caps guest memory at 256 MiB, removes Wasm name sections, and emits Brotli quality 11 artifacts. It builds only the `diff` and `cmp` targets.

@@ -132,7 +132,8 @@ function snapshot(serial: number, cycle: number, kind: string, final = false) {
     slices: owners.map((item) => ({ connection: item.id, start: 0, end: 1, draws: 1 })),
     blobs: new Array<{ connection: number; start: number; end: number | null }>(),
   };
-  const connections = final ? 0 : active ? 2 : 1;
+  const liveConnections = active ? 2 : 1;
+  const connections = final ? 0 : liveConnections;
   return {
     realm: "one-service",
     token: "quota",
@@ -178,8 +179,10 @@ function stop(pid: number, text: string, live: number, victim = false, peer = fa
   };
 }
 function capturedGuest(value: ReturnType<typeof guest>, kind: string, cycle: number) {
-  const size =
-    kind === "open" ? (cycle - 1) * 10 + 6 : cycle <= 12 ? cycle * 10 : 120 + (cycle - 12) * 2;
+  let size: number;
+  if (kind === "open") size = (cycle - 1) * 10 + 6;
+  else if (cycle <= 12) size = cycle * 10;
+  else size = 120 + (cycle - 12) * 2;
   return { ...value, events: value.events.slice(0, size) };
 }
 function result() {

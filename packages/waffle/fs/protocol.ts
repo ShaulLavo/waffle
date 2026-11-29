@@ -11,23 +11,25 @@ import {
 } from "./identity-allocation.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { wakeFilesystemWatch } from "./watch-ring.js";
-import { FilesystemSection } from "./section.js";
-export { FilesystemSection, isRevoked } from "./section.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
+export { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
 import { workspacePublication, type WorkspaceConfiguration } from "./workspace-protocol.js";
 import {
   atomicsAdd,
   atomicsNotify,
+  Int32ArrayConstructor,
+  typedArrayBuffer,
+  objectDefineProperty,
+} from "../proc/intrinsics/core.js";
+import {
   BigIntConstructor,
   bigintToString,
-  Int32ArrayConstructor,
   objectHasOwn,
   objectKeys,
   stringIncludes,
   SharedArrayBufferConstructor,
-  typedArrayBuffer,
   Uint8ArrayConstructor,
-  objectDefineProperty,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import type { ResidentDescriptor } from "./publication-grant.js";
 import {
   createPublicationBuffers,

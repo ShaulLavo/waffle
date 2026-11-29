@@ -9,12 +9,18 @@ import {
   isInstance,
   wasmMemoryBuffer,
 } from "../../proc/intrinsics.js";
+import type { ResultName } from "./cells.js";
 import type { OperationWriter } from "./writer.js";
 
 export { createOperationWriters } from "./writer.js";
 
 type Poll = (...args: number[]) => number;
 const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
+
+function pollResult(result: number): ResultName {
+  if (result === 1) return "completed";
+  return result === 0 ? "signalPending" : "pollError";
+}
 
 function qualifyingPipe(
   memory: WebAssembly.Memory | undefined,
@@ -70,7 +76,7 @@ export function observePipePoll(options: {
     guardStopped = false;
     try {
       const result = poll(ptr, count, timeout, out);
-      writer.settle(result === 1 ? "completed" : result === 0 ? "signalPending" : "pollError");
+      writer.settle(pollResult(result));
       return result;
     } catch (error) {
       writer.settle(guardStopped ? "processStop" : "pollError");

@@ -497,6 +497,11 @@ function retiredProgress(
   history.set(native.id, { native, activity });
 }
 
+function seenCohort(index: number, control: Identity, cohort: Identity[], all: Identity[]) {
+  if (index === 0) return [control, cohort[0]!];
+  return index >= 5 ? all : [control].concat(cohort);
+}
+
 function cohortProof(service: Record<string, unknown>, cohort: Cohort) {
   const natives = entries(service.owners);
   const known = new Set(cohort.all.map((entry) => entry.native.id));
@@ -709,7 +714,7 @@ export function validateAdmissionResult(value: unknown) {
       phase.name === names[index] && phase.peerPid === cohort[0]!.guest.pid,
       "missing or replaced peer checkpoint",
     );
-    const seen = index === 0 ? [control, cohort[0]!] : index >= 5 ? all : [control].concat(cohort);
+    const seen = seenCohort(index, control, cohort, all);
     const live = liveCohorts[index]!;
     for (const service of [record(phase.before), record(phase.service)]) {
       phaseSnapshotProof(service, {

@@ -548,8 +548,9 @@ const capacityWorkspace = "a110ca7e-0000-4000-8000-000000000001";
 type IdentityOrder = "forward" | "reverse" | "permuted";
 
 function recoveredIdentity(serial: number, order: IdentityOrder) {
-  const reordered =
-    order === "reverse" ? 55034 - serial : order === "permuted" ? shuffleIdentity(serial) : serial;
+  let reordered = serial;
+  if (order === "reverse") reordered = 55034 - serial;
+  if (order === "permuted") reordered = shuffleIdentity(serial);
   const era = order === "permuted" ? 0x8000000000000001n + BigInt(reordered % 17) : 1n;
   const token = ((era << 64n) | BigInt(reordered)).toString(16);
   return {
@@ -703,11 +704,9 @@ function corpusSerial(path: string): number {
   const [directory, name] = path.slice(1).split("/");
   const dir = Number(directory!.slice(1));
   const parent = 2 + dir * 11 + Math.min(dir, SIZES.W1.largeFiles);
-  return name === undefined
-    ? parent
-    : name === "large"
-      ? parent + 11
-      : parent + 1 + (Number(name.slice(1)) % 10);
+  if (name === undefined) return parent;
+  if (name === "large") return parent + 11;
+  return parent + 1 + (Number(name.slice(1)) % 10);
 }
 
 function inspectCorpus(order: IdentityOrder, pristine = true) {

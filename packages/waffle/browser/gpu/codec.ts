@@ -359,7 +359,8 @@ class OutputWriter {
     }
     if (type.includes("string")) return this.#string(value);
     if (type === "bool") {
-      this.#u32(value === true ? 1 : value === false ? 0 : invalidOutput());
+      if (typeof value !== "boolean") throw new GpuCallError("Invalid C boolean output");
+      this.#u32(value ? 1 : 0);
       return;
     }
     if (type === "uint64" || type === "usize") {
@@ -387,14 +388,17 @@ class OutputWriter {
       throw new GpuProtocolError("Output padding exceeds capacity");
   }
 }
-function invalidOutput(): never {
-  throw new GpuCallError("Invalid C boolean output");
+export function utf8CodePointLength(code: number): number {
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2;
+  return code < 0x10000 ? 3 : 4;
 }
+
 function utf8Length(value: string): number {
   let bytes = 0;
   for (const character of value) {
     const code = character.codePointAt(0) ?? 0;
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    bytes += utf8CodePointLength(code);
   }
   return bytes;
 }

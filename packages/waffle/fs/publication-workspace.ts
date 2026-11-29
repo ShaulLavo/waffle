@@ -1,4 +1,4 @@
-import { Int32ArrayConstructor } from "../proc/intrinsics.js";
+import { Int32ArrayConstructor } from "../proc/intrinsics/core.js";
 import { cooperativeResolveOptions } from "../core/filesystem.js";
 import { isCanonicalPath, pathByteLength, wtf8ByteLength } from "./path-bytes.js";
 import { FilesystemClient, type FilesystemCompletion } from "./client.js";

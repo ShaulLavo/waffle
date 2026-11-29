@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { ProcessErrno, ProcessError } from "../proc/errors.js";
+import { ProcessErrno, ProcessError } from "../core/control/errors.js";
 import {
   beginDirectoryAdmission,
   commitDirectoryAdmission,

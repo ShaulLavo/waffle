@@ -1,5 +1,3 @@
-import type { WatchBatch } from "../fs/watch.js";
-
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -329,6 +327,15 @@ export interface FileLockSystem {
   handoffPosix?(successorOwner: number): void;
   hasActivePosixLocks?(): boolean;
 }
+
+export interface WatchEvent {
+  readonly type: "change" | "rename";
+  readonly id: bigint;
+  readonly name: string | null;
+}
+export type WatchBatch =
+  | { readonly kind: "events"; readonly events: readonly WatchEvent[] }
+  | { readonly kind: "overflow" | "closed"; readonly events: readonly [] };
 
 /** One ready subscription returned by a batched owner drain. */
 export type WatchDrainEntry =

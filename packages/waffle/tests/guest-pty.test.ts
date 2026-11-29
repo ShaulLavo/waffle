@@ -3,7 +3,7 @@ import { Wasi } from "../core/wasi";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL } from "../core/rights";
 import { MemFS } from "../fs/memory";
 import { ProcessABI } from "../proc/abi";
-import { ProcessErrno } from "../proc/errors";
+import { ProcessErrno } from "../core/control/errors";
 import { PtyEndpoint, PTY_GEOMETRY_BYTES, attachPtyEndpoint } from "../proc/pty";
 import type { PipeEndpointHandle } from "../proc/pipes";
 import { ExecutableRegistry } from "../proc/registry";
