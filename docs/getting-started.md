@@ -25,23 +25,24 @@ if (!support.worker || !support.sharedArrayBuffer) {
 
 ## Quick start with Vite (recommended)
 
-Install the runtime, the permissive base utility bundle, and Vite:
+Install the runtime and Vite:
 
 ```sh
-bun add @waffle-os/runtime @waffle-os/base
+bun add @waffle-os/runtime
 bun add -d vite
 ```
 
-> These examples use the host interface 4 entry points (`@waffle-os/runtime/vite` and `@waffle-os/runtime/workers/*`) on `main` (expected published version `@waffle-os/runtime` `0.0.161` on npm) together with matching host interface 4 program packages (`@waffle-os/base` and its five family packages). Until those releases publish to npm (published `0.0.160` and `0.0.24` target host interface 3), prepare a local checkout of `main` (`bun install --frozen-lockfile && bun run prepare:package` for the runtime, plus `prepare:package` for the five base families), pack their tarballs, and map all seven packages (`@waffle-os/runtime`, `@waffle-os/base`, `@waffle-os/coreutils`, `@waffle-os/findutils`, `@waffle-os/grep`, `@waffle-os/ripgrep`, and `@waffle-os/sed`) via local `file:` dependencies and `overrides` so `@waffle-os/base`'s workspace/release dependencies resolve locally (automated by `bun run programs:packed`; see [Preparing program packages](program-package-builds.md#verify-the-actual-runtime-and-packed-consumer)).
+> These examples use the host interface 4 entry points (`@waffle-os/runtime/vite` and `@waffle-os/runtime/workers/*`) on `main` (expected published version `@waffle-os/runtime` `0.0.161` on npm). Until `0.0.161` publishes to npm (published `0.0.160` targets host interface 3), prepare a local checkout of `main` (`bun install --frozen-lockfile && bun run prepare:package`) before pointing `package.json` at the prepared local package.
 
-Add Waffle's Vite plugin in `vite.config.ts`. It configures three things automatically:
+Waffle's Vite plugin configures three things automatically:
 
 1. Injects `COOP`, `COEP`, and `CORP` headers on dev and preview responses, including `304 Not Modified` responses where static `server.headers` fails in Safari.
 2. Excludes Waffle packages from `optimizeDeps` so Vite bundles internal `new Worker(new URL(..., import.meta.url))` calls cleanly.
 3. Disables worker code splitting (`codeSplitting: false` on Vite 8 Rolldown, `inlineDynamicImports: true` on Vite < 8) to avoid WebKit's split-worker double-evaluation bug.
 
+Create `vite.config.ts`:
+
 ```ts
-// vite.config.ts
 import { defineConfig } from "vite";
 import { waffle } from "@waffle-os/runtime/vite";
 
@@ -63,7 +64,34 @@ Create `index.html`:
 </html>
 ```
 
-Create `app.ts`. Zero manual `?worker&url` imports are needed:
+Zero manual `?worker&url` imports are needed. Create `app.ts`:
+
+```ts
+import { createRuntime } from "@waffle-os/runtime";
+
+const runtime = createRuntime();
+try {
+  await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
+  const bytes = await runtime.filesystem.readFile("/hello.txt");
+  document.body.textContent = new TextDecoder().decode(bytes);
+} finally {
+  await runtime.dispose();
+}
+```
+
+Start Vite (`bun run vite`) and open the printed URL. The page displays `hello from Waffle`. Because the page only touches the filesystem, Waffle starts only the filesystem worker; the process supervisor and network stack stay unloaded.
+
+The runtime starts with an in-memory filesystem (`mode: "memory"`). For persistent IndexedDB storage across reloads, pass `filesystem: { mode: "fast", name: "my-workspace" }` as shown in [Persist the filesystem](guides/persist-the-filesystem.md).
+
+## Run a WASI command
+
+Install the permissive base utility bundle (`@waffle-os/base`, 35 MIT/BSD commands) to run real Unix commands inside the same runtime:
+
+```sh
+bun add @waffle-os/base
+```
+
+> `@waffle-os/runtime` on host interface 4 requires matching host-interface-4 program packages (published `0.0.24` tarballs on npm target host interface 3). Until the matching program release publishes, prepare the runtime and the five `@waffle-os/base` families (`coreutils`, `findutils`, `grep`, `ripgrep`, `sed`) from a checkout of `main`, pack their tarballs, and map all seven packages via local `file:` dependencies and `overrides` so `@waffle-os/base`'s workspace/release dependencies resolve locally (automated by `bun run programs:packed`; see [Preparing program packages](program-package-builds.md#verify-the-actual-runtime-and-packed-consumer)).
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
@@ -86,9 +114,7 @@ try {
 }
 ```
 
-Start Vite (`bun run vite`) and open the printed URL. The page renders `HELLO FROM WAFFLE`, and the console prints `{ kind: "exited", code: 0, status: 0 }`.
-
-The runtime starts with an in-memory filesystem (`mode: "memory"`). Nothing in `@waffle-os/base` downloads or compiles until `/usr/bin/tr` runs. For persistent IndexedDB storage across reloads, pass `filesystem: { mode: "fast", name: "my-workspace" }` as shown in [Persist the filesystem](guides/persist-the-filesystem.md).
+Nothing in `@waffle-os/base` downloads or compiles until `/usr/bin/tr` runs. The page displays `HELLO FROM WAFFLE` and the console prints `{ kind: "exited", code: 0, status: 0 }`.
 
 ## Non-Vite bundlers (`Bun.build`, `esbuild`, custom hosts)
 
