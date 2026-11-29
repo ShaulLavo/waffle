@@ -11,12 +11,22 @@ test("echo selects only its English utility and both common catalogs", () => {
 });
 
 test("registry utilities select their own catalog, not neighboring cached utilities", () => {
-  assert.deepEqual(selectCatalogs("head", "0.12.0"), [
+  assert.deepEqual(selectCatalogs("sort", "0.12.0"), [
     "uucore/en-US.ftl",
     "uucore-errors/en-US.ftl",
-    "head/en-US.ftl",
+    "sort/en-US.ftl",
   ]);
   assert.deepEqual(selectCatalogs("ls", "0.12.0"), ["uucore/en-US.ftl", "uucore-errors/en-US.ftl"]);
+});
+
+test("upstream core utilities select their 0.13.0 English catalogs", () => {
+  for (const name of ["cat", "mkdir", "seq", "tail", "head"]) {
+    assert.deepEqual(selectCatalogs(name, "0.13.0"), [
+      "uucore/en-US.ftl",
+      "uucore-errors/en-US.ftl",
+      `${name}/en-US.ftl`,
+    ]);
+  }
 });
 
 test("checksum utilities add shared checksum messages, except legacy sum", () => {
@@ -41,7 +51,7 @@ test("selection rejects unknown programs and dependency versions", () => {
 test("every shipped coreutils program has an explicit payload classification", async () => {
   const { coreutilsNames } = await import("../../packages/coreutils/scripts/programs.ts");
   const { usesProgramCatalogs } = await import("./selection.ts");
-  const notApplicable = ["clear", "cat", "mkdir", "seq", "tail", "which"];
+  const notApplicable = ["clear", "which"];
   assert.equal(new Set(coreutilsNames).size, coreutilsNames.length);
   for (const name of coreutilsNames) {
     assert.equal(usesProgramCatalogs(name), !notApplicable.includes(name), name);

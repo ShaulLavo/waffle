@@ -1,41 +1,20 @@
 # tail
 
-Print final lines from standard input or one file. The `coreutils` ProgramPackage exports this separate lazy guest at `/usr/bin/tail` with a `/bin` alias.
-
-```ts
-import { coreutils } from "waffle-coreutils";
-import { installPrograms } from "waffle/programs";
-
-const installed = await installPrograms(runtime, [coreutils], { launcher });
-// The caller owns its runtime and generic preview1 launcher.
-await installed.dispose();
-```
-
-Installing the family does not fetch or start programs. The runtime owns markers, conflicts,
-first-use source admission, process lifetimes and disposal. `waffle-base` includes this
-family with the other everyday programs. See [installing program packages](../../../docs/guides/install-program-packages.md).
+Print final lines or bytes. The `coreutils` `ProgramPackage` exports this separate lazy guest at `/usr/bin/tail` with a `/bin/tail` alias.
 
 ## Supported behavior
 
-- `tail` and `tail file` write the last 10 lines.
-- `tail -n N` and `tail -nN` select the last `N` lines. Zero writes no bytes.
-- `--` ends option parsing. A file named `-` selects standard input.
-- Output preserves every input byte, including NUL, CRLF, and a missing final newline.
-- The utility reads standard input through EOF before writing. It retains only the requested number of complete records and the current partial record, up to 16 MiB in total. Exceeding that bound returns status 1 with a diagnostic.
-- Invalid options, counts, and extra file operands return status 2. An input open or read failure returns status 1 and writes a diagnostic to standard error.
+- Upstream `uu_tail 0.13.0` from `uutils/coreutils` (`07763857f6b9a547742a994b58aef0ccd036198b`, MIT).
+- Supports `-n`, `-c`, `+N` offsets, obsolete `-N`/`+N`, multiple files, `-q`/`--quiet`, `-v`/`--verbose`, `-z`/`--zero-terminated`, `--`, `--help`, `--version`, seekable `bounded_tail` on large files, `/dev/null`, `/dev/stdin`, and `/dev/fd/N` (including readable pipes lacking `FD_FILESTAT_GET` rights).
+- Live pipes exit immediately with status 0 on `-n 0` / `-c 0`, stream to EOF for positive and negative counts, and stop cleanly on `SIGINT` (status 130).
+- Closed stdin fails when stdin is read (except `-n 0`, which exits 0 without reading); closed stdout fails when nonempty output is written. Nonempty writes to a broken stdout pipe (`EPIPE`) exit silently with status `141`.
 
-## Left out
+## Platform limits
 
-Multiple input files, filename headers, `-c`, `-f`, and other GNU `tail` options are not supported.
+- File follow modes (`-f`, `-F`, `--pid`) are not supported on WASI and exit with status 1 (`follow mode is not supported on this platform` or `cannot follow '-' by name`).
 
 ## Source and verification
 
-The current entry is [src/bin/tail.rs](../src/bin/tail.rs). Prepare this family once with
-`bun run --cwd packages/coreutils prepare:package`. The root `programs:integration`
-command checks the actual public family exports on Waffle after the required assets exist.
-Wrapped uutils guests initialize libc cwd from PWD; keep it aligned with the requested cwd
-when using their relative file operands. Env's child request preserves its own cwd policy.
+Built from [crates/utilities](../crates/utilities) via `bun run --cwd packages/coreutils build:utilities` and qualified with `bun run --cwd packages/coreutils test:utilities:wasi`.
 
-[The original transfer guide](../provenance/history/docs/tail.md) is frozen historical
-source/qualification evidence, not current installation or build instructions. Its
-recordings, license identities and observations have not been rerecorded.
+[The original transfer guide](../provenance/history/docs/tail.md) is frozen historical evidence from the earlier bespoke port.

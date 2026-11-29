@@ -46,18 +46,6 @@
   ],
   "overrides": [
     {
-      "files": ["browser/worker.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 70,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["core/wasi.ts", "proc/worker-client.ts"],
       "rules": {
         "complexity": [
@@ -118,7 +106,6 @@
     {
       "files": [
         "browser/net/helper.ts",
-        "browser/worker.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/opfs.ts",
@@ -146,12 +133,8 @@
     {
       "files": [
         "browser/process-broker.ts",
-        "browser/worker.ts",
         "core/wasi.ts",
         "fs/client.ts",
-        "fs/directory-pages.ts",
-        "fs/identity-allocation.ts",
-        "fs/idle-owner.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/multitab-backend.ts",
@@ -160,8 +143,6 @@
         "fs/persistent.ts",
         "fs/publication-attachment.ts",
         "fs/service.ts",
-        "fs/watch-ring.ts",
-        "fs/watch-service.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
         "tests/fixtures/nested-wasi.ts",

@@ -121,6 +121,7 @@ jobs:
               - "packages/waffle/link/**"
               - "packages/waffle/programs/**"
               - "packages/waffle/browser/*.ts"
+              - "packages/waffle/browser/worker/**"
               - "packages/waffle/package.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/patches/wasi-libc/**"
@@ -680,7 +681,7 @@ jobs:
             ~/.rustup/update-hashes
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
@@ -703,6 +704,11 @@ jobs:
       - name: Fetch locked Cargo sources for selected program checks
         if: steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true'
         run: cargo fetch --locked
+      - name: Fetch locked Cargo sources for coreutils utilities
+        if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true'
+        run: |
+          node packages/coreutils/scripts/prepare-utilities-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
       - name: Cache programs Cargo target
         if: steps.select.outputs.programs == 'true'
         uses: actions/cache@v4
@@ -759,7 +765,10 @@ jobs:
           cargo fmt --all -- --check
       - name: Run native Rust program tests
         if: steps.select.outputs.programs == 'true'
-        run: bash scripts/with-build-cache.sh cargo test --locked -p waffle-program-support -p waffle-process-consumer -p waffle-coreutils -p waffle-cut -p waffle-tr -p waffle-wc -p waffle-findutils-source -p upstream-xargs -p waffle-echo -p waffle-date
+        run: |
+          bash scripts/with-build-cache.sh cargo test --locked -p waffle-program-support -p waffle-process-consumer -p waffle-coreutils -p waffle-cut -p waffle-tr -p waffle-wc -p waffle-findutils-source -p upstream-xargs -p waffle-echo -p waffle-date
+          node packages/coreutils/scripts/prepare-utilities-source.ts
+          bash scripts/with-build-cache.sh cargo test --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
       - name: Verify the cached WASI root preopen
         if: steps.select.outputs.programs == 'true'
         env:
@@ -1031,6 +1040,29 @@ jobs:
           path: .build/echo-artifact
           if-no-files-found: error
           retention-days: 7
+      - name: Cache upstream coreutils utilities build outputs
+        if: steps.select.outputs.coreutils == 'true'
+        id: utilities-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/coreutils-utilities
+            .build/program-locales
+            packages/coreutils/.sources/utilities
+          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
+      - name: Discard a generated source restored from a different utilities recipe
+        if: steps.select.outputs.coreutils == 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
+        run: rm -rf packages/coreutils/.sources/utilities
+      - name: Build and qualify upstream cat, mkdir, seq, tail and head
+        if: steps.select.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: |
+          bun run --cwd packages/coreutils build:utilities
+          bun run --cwd packages/coreutils test:utilities:wasi
       - name: Compute pinned ncurses 6.6 native oracle identity
         if: steps.select.outputs.coreutils == 'true'
         id: clear-oracle-identity
@@ -1065,7 +1097,7 @@ jobs:
           path: |
             .build/coreutils-checksums
             .build/program-locales
-            packages/coreutils/.sources
+            packages/coreutils/.sources/checksums
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
       - name: Discard a generated source restored from a different checksum recipe
@@ -1372,7 +1404,7 @@ jobs:
             ~/.rustup/update-hashes
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-false-thr-true-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-false-thr-true-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/tar/producer/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-false-thr-true-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-

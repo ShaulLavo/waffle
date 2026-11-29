@@ -6,10 +6,10 @@ import { test, type TestContext } from "node:test";
 import * as locales from "./prepare.ts";
 import { sha256 } from "./patch.ts";
 
-function fixture(context: TestContext) {
+function fixture(context: TestContext, leaf = "checksums") {
   const root = mkdtempSync(resolve(tmpdir(), "waffle-owned-locales-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
-  const directory = resolve(root, "packages/coreutils/.sources/checksums");
+  const directory = resolve(root, "packages/coreutils/.sources", leaf);
   mkdirSync(directory, { recursive: true });
   const source = resolve(directory, "lib.rs");
   writeFileSync(source, "sealed compiler input");
@@ -24,21 +24,29 @@ function fixture(context: TestContext) {
 }
 
 test("owned locales require the exact generated directory and receipt identity", (context) => {
-  const { root, owned, directory, receipt } = fixture(context);
-  locales.verifyOwnedLocaleSource(root, owned);
-  const other = resolve(root, "other");
-  mkdirSync(other);
-  assert.throws(
-    () => locales.verifyOwnedLocaleSource(root, { ...owned, directory: other }),
-    /sealed checksum directory/,
-  );
-  assert.throws(
-    () => locales.verifyOwnedLocaleSource(root, { ...owned, receiptSha256: "0".repeat(64) }),
-    /receipt digest/,
-  );
-  writeFileSync(receipt, readFileSync(receipt, "utf8") + "\n");
-  assert.throws(() => locales.verifyOwnedLocaleSource(root, owned), /receipt digest/);
-  assert.equal(owned.directory, directory);
+  for (const leaf of ["checksums", "utilities"]) {
+    const { root, owned, directory, receipt } = fixture(context, leaf);
+    locales.verifyOwnedLocaleSource(root, owned);
+    const other = resolve(root, "other");
+    mkdirSync(other);
+    assert.throws(
+      () => locales.verifyOwnedLocaleSource(root, { ...owned, directory: other }),
+      /sealed coreutils source directory/,
+    );
+    const unapproved = resolve(root, "packages/coreutils/.sources/other");
+    mkdirSync(unapproved, { recursive: true });
+    assert.throws(
+      () => locales.verifyOwnedLocaleSource(root, { ...owned, directory: unapproved }),
+      /sealed coreutils source directory/,
+    );
+    assert.throws(
+      () => locales.verifyOwnedLocaleSource(root, { ...owned, receiptSha256: "0".repeat(64) }),
+      /receipt digest/,
+    );
+    writeFileSync(receipt, readFileSync(receipt, "utf8") + "\n");
+    assert.throws(() => locales.verifyOwnedLocaleSource(root, owned), /receipt digest/);
+    assert.equal(owned.directory, directory);
+  }
 });
 
 test("owned locales reject changed, added and removed compiler source", (context) => {
@@ -92,7 +100,10 @@ test("owned locales reject a symlink replacing the sealed directory", (context) 
   const outside = resolve(root, "replacement");
   mkdirSync(outside);
   symlinkSync(outside, directory, "dir");
-  assert.throws(() => locales.verifyOwnedLocaleSource(root, owned), /sealed checksum directory/);
+  assert.throws(
+    () => locales.verifyOwnedLocaleSource(root, owned),
+    /sealed coreutils source directory/,
+  );
 });
 
 test("owned source validation precedes Cargo metadata", (context) => {
@@ -110,6 +121,6 @@ test("owned source validation precedes Cargo metadata", (context) => {
         manifest: resolve(root, "missing-Cargo.toml"),
         ownedSource: { ...owned, directory: root },
       }),
-    /sealed checksum directory/,
+    /sealed coreutils source directory/,
   );
 });
