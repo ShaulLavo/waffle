@@ -1,4 +1,5 @@
-import { isRevoked, type FilesystemIdentity } from "../../fs/protocol.js";
+import { filesystemIdentity } from "./descriptor-transport.js";
+import { isRevoked } from "../../fs/protocol.js";
 import {
   reportProcessAdmission,
   type ProcessAdmissionEvent,
@@ -44,7 +45,6 @@ function senderRejection(
 
 interface SenderHost {
   suspended(): boolean;
-  filesystem(transport: WorkerProcessTransport): FilesystemIdentity;
   keepsDirectory(directory: string): boolean;
   accessFor(pid: number): WorkerExecutableAccess;
   revoke(pid: number, directory: string): void;
@@ -82,7 +82,7 @@ export class SenderAdmission {
       try {
         // Ordinary exit claims its outcome before reap revokes the filesystem.
         // Sample revocation first so a new reap cannot pair with an old running outcome.
-        filesystemRevoked = isRevoked(this.host.filesystem(sender));
+        filesystemRevoked = isRevoked(filesystemIdentity(sender));
       } catch (error) {
         // Sender validation owns rejection cleanup for incoming transferred resources.
         this.rejectMessage(message, senderPid, "sender-revoked");

@@ -1,4 +1,9 @@
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import type { FileHandle } from "../../core/filesystem.js";
+import { readOutcome } from "../../proc/outcome.js";
+import type { ProcessContext } from "../../proc/types.js";
+import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
+import type { RuntimeNetworkPathScope } from "../net/runtime.js";
+import { isRevoked, type FilesystemIdentity } from "../../fs/protocol.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
 import {
   workerProcessState,
@@ -74,4 +79,22 @@ export class DescriptorTransport {
       }),
     ));
   }
+}
+
+export function admittedNetworkPath(
+  processes: WorkerProcessBroker,
+  context: ProcessContext,
+  directory: FileHandle,
+): RuntimeNetworkPathScope {
+  if (!Number.isSafeInteger(directory) || directory < 0)
+    throw new TypeError("Network path scope requires a directory handle");
+  const transport = processes.get(context.pid);
+  if (!transport) throw new Error("process has no admitted worker transport");
+  const state = workerProcessState(transport);
+  if (state.parentPid !== context.parentPid || state.job !== context.job)
+    throw new Error("process context does not match its admitted transport");
+  if (readOutcome(context.outcome)) throw new Error("process has already exited");
+  const filesystem = filesystemIdentity(transport);
+  if (isRevoked(filesystem)) throw new Error("process filesystem is revoked");
+  return Object.freeze({ filesystem, directory });
 }

@@ -1,3 +1,4 @@
+import { filesystemIdentity } from "./descriptor-transport.js";
 import type { FilesystemIdentity } from "../../fs/protocol.js";
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
@@ -64,7 +65,6 @@ interface RootHost {
   acquireObservation(transfer: ProcessObservationTransfer): void;
   retainObservation(pid: number): (() => void) | undefined;
   retireReadyRoots(): void;
-  filesystem(transport: WorkerProcessTransport): FilesystemIdentity;
   acquireProcess(transport: WorkerProcessTransport): void;
   acquireController(pid: number): void;
   revokeController(pid: number): void;
@@ -320,7 +320,7 @@ export class RootDirectories {
       throw new TypeError("process identity is already registered");
     if (transport.identity !== this.options.identities.buffer)
       throw new TypeError("root must borrow the runtime identity allocator");
-    this.host.filesystem(transport);
+    filesystemIdentity(transport);
     const data = transport.data as {
       filesystem: FilesystemIdentity;
       pipeRegistry?: PipePublicationRegistryHandle;

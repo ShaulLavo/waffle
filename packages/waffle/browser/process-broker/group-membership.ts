@@ -1,3 +1,4 @@
+import { checkGuestImage } from "./guest-admission.js";
 import {
   MemoryGroups,
   type MemberLease,
@@ -30,7 +31,6 @@ import type { RootDirectories } from "./root-directories.js";
 
 interface GroupHost {
   suspended(): boolean;
-  checkGuestImage(pid: number): void;
   controllerNativeStopFor(pid: number): NativeStopHandle | undefined;
   rootStopped(pid: number): void;
   pendingLaunches(): Iterable<{
@@ -107,7 +107,7 @@ export class GroupMembership {
     program: { readonly module: WebAssembly.Module; readonly linkPlan: SharedLinkPlan },
     join: MemoryGroupLaunch = "new",
   ): RootMemoryGroupMember {
-    this.host.checkGuestImage(pid);
+    checkGuestImage(this.options.table, pid);
     requireGroupPlan(program?.module, program?.linkPlan);
     if (this.host.suspended()) throw new Error("Process broker is disposed");
     const transport = this.rootDirectories.transportFor(pid);

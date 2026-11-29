@@ -1,3 +1,5 @@
+import { checkGuestImage } from "./guest-admission.js";
+import { filesystemIdentity } from "./descriptor-transport.js";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { bindGraphicsLaunch } from "../display/launch-retention.js";
@@ -163,13 +165,11 @@ export interface ImageControllerBindings {
 
 interface ImageHost {
   suspended(): boolean;
-  filesystem(transport: WorkerProcessTransport): FilesystemIdentity;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
   forgetController(pid: number): void;
   neverConstructed(error: object, pid: number): void;
-  checkGuestImage(pid: number, generation: number): void;
   admitGroupMember(
     pid: number,
     transport: WorkerProcessTransport,
@@ -506,7 +506,7 @@ export class ProcessImages {
       },
     };
     try {
-      this.host.checkGuestImage(context.pid, context.generation);
+      checkGuestImage(this.options.table, context.pid, context.generation);
       if (options.memoryGroup)
         requireGroupPlan(
           options.request.module,
@@ -569,7 +569,7 @@ export class ProcessImages {
     if (!transport || transport.generation !== context.generation || this.children.has(context.pid))
       throw new Error("process has no available worker transport");
     const state = workerProcessState(transport);
-    const filesystem = this.host.filesystem(transport);
+    const filesystem = filesystemIdentity(transport);
     this.owners.rootDirectories.bindPipeRegistry(transport);
     const memory = new BigInt64Array(allocateSharedControl(8));
     Atomics.store(memory, 0, -1n);
@@ -673,7 +673,7 @@ export class ProcessImages {
       ticket.abort();
       throw error;
     }
-    const filesystem = this.host.filesystem(transport);
+    const filesystem = filesystemIdentity(transport);
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);

@@ -1,4 +1,4 @@
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import { filesystemIdentity } from "./descriptor-transport.js";
 import {
   CommandStdioError,
   type ProcessQuery,
@@ -33,7 +33,6 @@ export function captureSignalPolicy(controller: ProcessController): SignalPolicy
 interface CommandLaunchHost {
   suspended(): boolean;
   transportFor(pid: number): WorkerProcessTransport | undefined;
-  filesystem(transport: WorkerProcessTransport): FilesystemIdentity;
   controllerFor(pid: number): ProcessController | undefined;
   signal(pid: number, signal: number, target: ProcessRecord): void;
 }
@@ -104,7 +103,7 @@ export class CommandLaunch {
     });
     const transport = this.host.transportFor(context.pid);
     const identity = transport
-      ? this.host.filesystem(transport)
+      ? filesystemIdentity(transport)
       : this.host.controllerFor(context.pid)?.filesystem;
     if (identity) context.registerRevocation(() => this.options.filesystem.revoke(identity));
     const connectFilesystem = identity

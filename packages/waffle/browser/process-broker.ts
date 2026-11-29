@@ -1,5 +1,9 @@
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
-import { DescriptorTransport, filesystemIdentity } from "./process-broker/descriptor-transport.js";
+import {
+  admittedNetworkPath,
+  DescriptorTransport,
+  filesystemIdentity,
+} from "./process-broker/descriptor-transport.js";
 import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
 import type { GraphicsGrant } from "./display/protocol.js";
@@ -167,7 +171,6 @@ export class BrowserProcessBroker {
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
       transportFor: (pid) => this.transport.get(pid),
-      filesystem: (transport) => filesystemIdentity(transport),
       controllerFor: (pid) => this.controllerFor(pid),
       signal: (pid, signal, target) => this.signals.publishProcessSignal(pid, signal, target),
     });
@@ -227,7 +230,6 @@ export class BrowserProcessBroker {
         acquireObservation: (observation) => this.acquireObservation(observation),
         retainObservation: (pid) => this.observationOwners.get(pid)?.acquire(),
         retireReadyRoots: () => this.retireRoots(),
-        filesystem: (transport) => filesystemIdentity(transport),
         acquireProcess: (transport) => this.acquireProcess(transport),
         acquireController: (pid) => this.acquireController(pid),
         revokeController: (pid) => this.revokeController(pid),
@@ -245,7 +247,6 @@ export class BrowserProcessBroker {
     });
     this.admission = new SenderAdmission(this.transport, this.commands, options, {
       suspended: () => this.suspended,
-      filesystem: (sender) => filesystemIdentity(sender),
       keepsDirectory: (directory) =>
         Array.from(this.rootDirectories.transports()).some(
           (root) => workerProcessDirectoryId(root) === directory,
@@ -259,7 +260,6 @@ export class BrowserProcessBroker {
     });
     this.membership = new GroupMembership(options, this.rootDirectories, this.preparations, {
       suspended: () => this.suspended,
-      checkGuestImage: (pid) => this.checkGuestImage(pid),
       controllerNativeStopFor: (pid) => this.controllerNativeStopFor(pid),
       rootStopped: (pid) => this.rootStopped(pid),
       pendingLaunches: () => this.pendingLaunches?.values() ?? [],
@@ -283,13 +283,11 @@ export class BrowserProcessBroker {
       },
       {
         suspended: () => this.suspended,
-        filesystem: (transport) => filesystemIdentity(transport),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
         forgetController: (pid) => this.forgetImageController(pid),
         neverConstructed: (error, pid) => this.neverConstructed.set(error, pid),
-        checkGuestImage: (pid, generation) => this.checkGuestImage(pid, generation),
         admitGroupMember: (pid, transport, join, ticket) =>
           this.membership.admitMember(pid, transport, join, ticket),
         acknowledgeReplacement: (pid, generation) =>
@@ -1032,17 +1030,7 @@ export class BrowserProcessBroker {
    */
   networkPathScope(context: ProcessContext, directory: FileHandle): RuntimeNetworkPathScope {
     if (this.suspended) throw new Error("Process broker is disposed");
-    if (!Number.isSafeInteger(directory) || directory < 0)
-      throw new TypeError("Network path scope requires a directory handle");
-    const transport = this.transport.get(context.pid);
-    if (!transport) throw new Error("process has no admitted worker transport");
-    const state = workerProcessState(transport);
-    if (state.parentPid !== context.parentPid || state.job !== context.job)
-      throw new Error("process context does not match its admitted transport");
-    if (readOutcome(context.outcome)) throw new Error("process has already exited");
-    const filesystem = filesystemIdentity(transport);
-    if (isRevoked(filesystem)) throw new Error("process filesystem is revoked");
-    return Object.freeze({ filesystem, directory });
+    return admittedNetworkPath(this.transport, context, directory);
   }
   launchWorker<T extends RuntimeWorkerRequest>(
     context: ProcessContext,
@@ -1204,16 +1192,6 @@ export class BrowserProcessBroker {
       if (controller.filesystem) this.options.filesystem.revoke(controller.filesystem);
       controller.revoke?.();
     };
-  }
-  private checkGuestImage(pid: number, generation?: number): void {
-    const image = this.options.table.get(pid)?.image;
-    if (image?.execution?.kind === "host")
-      throw new ProcessError(
-        ProcessErrno.NOTSUP,
-        "host-only image cannot acquire a guest consumer",
-      );
-    if (generation !== undefined && image?.generation !== generation)
-      throw new ProcessError(ProcessErrno.SRCH, "guest consumer image is no longer current");
   }
   private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
     await this.images.stopReplacing(pid, generation);
