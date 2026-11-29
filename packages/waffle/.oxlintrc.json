@@ -46,18 +46,6 @@
   ],
   "overrides": [
     {
-      "files": ["fs/backend.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 55,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["core/wasi.ts", "proc/worker-client.ts"],
       "rules": {
         "complexity": [
@@ -102,12 +90,10 @@
     {
       "files": [
         "browser/net/helper.ts",
-        "fs/backend.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/shared.ts",
         "proc/worker-client.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/wasm-start-section.ts",
@@ -131,15 +117,12 @@
       "files": [
         "browser/process-broker.ts",
         "core/wasi.ts",
-        "fs/backend.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/multitab-backend.ts",
         "fs/namespace-projection-table.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/request-memory.ts",
-        "fs/shared.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
         "tests/fixtures/nested-wasi.ts",
