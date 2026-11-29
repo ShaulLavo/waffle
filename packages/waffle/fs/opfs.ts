@@ -35,7 +35,7 @@ import {
   type StorageBackend,
 } from "./storage.js";
 import type { StorageLockManager } from "./indexeddb.js";
-import { NOTHING_TO_DELETE, holdLock, type DeletionClaim } from "./storage-maintenance.js";
+import { holdLock } from "./storage-maintenance.js";
 
 /** OPFS is owned by the filesystem worker, never a document or guest. */
 export interface OpfsStorageOptions {
@@ -106,6 +106,43 @@ function encodeName(key: string): string {
   let binary = "";
   for (const byte of encoder.encode(JSON.stringify(key))) binary += String.fromCharCode(byte);
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+export function opfsWorkspaceDirectoryName(name: string): string {
+  return `bun-wasm-${encodeName(name)}`;
+}
+interface OpfsIdleClaim {
+  inspect(): Promise<(() => Promise<"deleted" | "missing">) | undefined>;
+  release(): Promise<void>;
+}
+
+async function inspectWorkspaceDirectory(
+  directory: string,
+  root: FileSystemDirectoryHandle | undefined,
+  storage: StorageManager | undefined,
+): Promise<(() => Promise<"deleted" | "missing">) | undefined> {
+  let inspectedRoot: FileSystemDirectoryHandle | undefined;
+  try {
+    inspectedRoot = root ?? (await storage?.getDirectory?.());
+  } catch (error) {
+    throw translate(error, "inspect");
+  }
+  if (!inspectedRoot) return;
+  try {
+    await inspectedRoot.getDirectoryHandle(directory);
+  } catch (error) {
+    if (missing(error)) return;
+    throw translate(error, "inspect");
+  }
+  const parent = inspectedRoot;
+  return async () => {
+    try {
+      await parent.removeEntry(directory, { recursive: true });
+      return "deleted";
+    } catch (error) {
+      if (missing(error)) return "missing";
+      throw translate(error, "delete");
+    }
+  };
 }
 function payloadName(key: string): string {
   return `p-${encodeName(key)}`;
@@ -209,7 +246,7 @@ export class OpfsStorage implements StorageBackend {
       const storage = options.storage ?? globalThis.navigator?.storage;
       if (!options.root && !storage) throw new Error("OPFS storage requires browser storage");
       const root = options.root ?? (await storage!.getDirectory());
-      await root.removeEntry(`bun-wasm-${encodeName(name)}`, { recursive: true });
+      await root.removeEntry(opfsWorkspaceDirectoryName(name), { recursive: true });
     } catch (error) {
       if (!missing(error)) throw translate(error, "delete");
     } finally {
@@ -221,12 +258,11 @@ export class OpfsStorage implements StorageBackend {
   static async claimIdle(
     name: string,
     options: Pick<OpfsStorageOptions, "root" | "storage" | "locks" | "signal"> = {},
-  ): Promise<DeletionClaim | "busy"> {
+  ): Promise<OpfsIdleClaim | "busy"> {
     options.signal?.throwIfAborted();
     const locks: StorageLockManager | undefined = options.locks ?? globalThis.navigator?.locks;
     const storage = options.storage ?? globalThis.navigator?.storage;
-    if (!locks || (!options.root && typeof storage?.getDirectory !== "function"))
-      return NOTHING_TO_DELETE;
+    if (!locks) throw new Error("OPFS storage requires Web Locks");
     const lease = await holdLock(
       locks,
       `bun-wasm:filesystem:${name}`,
@@ -234,19 +270,9 @@ export class OpfsStorage implements StorageBackend {
       options.signal,
     );
     if (lease === "busy") return "busy";
+    const directory = opfsWorkspaceDirectoryName(name);
     return {
-      async remove() {
-        // A context that cannot open OPFS, such as a WebKit page, cannot hold an OPFS workspace.
-        const root = options.root ?? (await storage!.getDirectory().catch(() => undefined));
-        if (!root) return "missing";
-        try {
-          await root.removeEntry(`bun-wasm-${encodeName(name)}`, { recursive: true });
-          return "deleted";
-        } catch (error) {
-          if (missing(error)) return "missing";
-          throw translate(error, "delete");
-        }
-      },
+      inspect: () => inspectWorkspaceDirectory(directory, options.root, storage),
       release: () => lease.release(),
     };
   }
@@ -290,7 +316,7 @@ export class OpfsStorage implements StorageBackend {
             options.root ??
             (await (options.storage ?? globalThis.navigator?.storage)?.getDirectory());
           if (!root) throw new Error("OPFS storage requires navigator.storage.getDirectory()");
-          const workspace = await root.getDirectoryHandle(`bun-wasm-${encodeName(name)}`, {
+          const workspace = await root.getDirectoryHandle(opfsWorkspaceDirectoryName(name), {
             create: true,
           });
           const data = await workspace.getDirectoryHandle("data", { create: true });

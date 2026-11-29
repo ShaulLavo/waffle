@@ -11,6 +11,8 @@ import {
 } from "../fs/publication.js";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { getVfsDescriptor, VfsError } from "../fs/vfs.js";
+import { LEGACY_STAGED_FORMAT } from "../fs/vfs-format.js";
+import { deleteUnreadableWorkspace, listWorkspaceNames } from "../workspaces.js";
 import {
   StagedCommitDriver,
   StagingCapacity,
@@ -633,9 +635,29 @@ async function retainedRoots(name: string, open: () => Promise<CommittedStorage>
 }
 async function formatIsolation(name: string, open: () => Promise<CommittedStorage>): Promise<void> {
   const storage = await open();
+  await commit(storage, 1);
   await storage.close();
   assert((await readRaw(name, "metadata", "format")) === STAGED_FORMAT, "private marker installed");
+  assert(
+    (await readRaw(name, "metadata", 0)) !== undefined ||
+      (await readRaw(name, "metadata", 1)) !== undefined,
+    "staged writer left a committed checkpoint",
+  );
+  const selection = { mode: "fast", name } as const;
+  assert(
+    !(await listWorkspaceNames("fast")).includes(name),
+    "staged format stayed out of Fast discovery",
+  );
+  assert(
+    (await deleteUnreadableWorkspace(selection)) === "missing",
+    "staged checkpoint is not a Fast reset target",
+  );
   await formatFailure(IndexedDBStorage.open(name));
+  await change(name, "metadata", "format", LEGACY_STAGED_FORMAT);
+  assert(
+    (await deleteUnreadableWorkspace(selection)) === "missing",
+    "legacy staged format is not a Fast reset target",
+  );
   await change(name, "metadata", "format", "waffle-indexeddb-chunks-v3");
   await formatFailure(open());
   try {

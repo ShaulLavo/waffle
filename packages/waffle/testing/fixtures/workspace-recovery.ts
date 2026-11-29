@@ -61,7 +61,8 @@ export async function busyDeletesNothingCase(
     await reopened.close();
     assert(generation === saved.generation, `${lock} held: the saved workspace was deleted`);
   }
-  const deleted = await deleteWorkspace({ mode: "fast", name });
+  const deletion = await deleteWorkspace({ mode: "fast", name });
+  const deleted = typeof deletion === "object" ? await deletion.settled : deletion;
   assert(deleted === "deleted", `with no owner the workspace is deleted, got ${deleted}`);
   const fresh = await open();
   const index = await fresh.load();
@@ -110,7 +111,10 @@ export async function startFreshCase(
     `an old-format workspace reports INVALID_VFS_FORMAT, got ${String(error)}`,
   );
 
-  const deleted = await step("delete", () => deleteWorkspace({ mode: "fast", name }));
+  const deleted = await step("delete", async () => {
+    const deletion = await deleteWorkspace({ mode: "fast", name });
+    return typeof deletion === "object" ? deletion.settled : deletion;
+  });
   assert(deleted === "deleted", `old workspace deleted, got ${deleted}`);
 
   await step("fresh", async () => {

@@ -1,63 +1,37 @@
-import { INDEXEDDB_FORMAT } from "../vfs-format.js";
-import { IndexedDBStorage } from "../indexeddb.js";
-import { maintenanceLock } from "../storage-maintenance.js";
-import { VfsError } from "../vfs.js";
+import { decodeSnapshotWithFormat } from "../storage.js";
+import {
+  INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
+  LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+  LEGACY_INDEXEDDB_V1_FORMAT,
+  LEGACY_STAGED_FORMAT,
+  STAGED_FORMAT,
+} from "../vfs-format.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
+import { hasExpectedStores, INDEXEDDB_SCHEMA_VERSION, request } from "./indexeddb-open.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "./namespace-budget.js";
 
-function databaseRequest<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
+const DISCOVERY_OPEN_TIMEOUT_MS = 1000;
 
 /** An aborted upgrade rolls back the creation if the name disappeared after enumeration. */
-export function existingDatabase(
-  name: string,
-  signal?: AbortSignal,
-  retainDebt?: (completion: Promise<void>) => void,
-): Promise<IDBDatabase | undefined> {
-  signal?.throwIfAborted();
-  const completion = Promise.withResolvers<void>();
-  void completion.promise.catch(() => {});
-  retainDebt?.(completion.promise);
+export function existingDatabase(name: string): Promise<IDBDatabase | undefined> {
   return new Promise((resolve, reject) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(name);
-    } catch (error) {
-      completion.resolve();
-      reject(error);
-      return;
-    }
+    const opening = indexedDB.open(name);
     let missing = false;
-    const abort = () => reject(signal?.reason);
-    signal?.addEventListener("abort", abort, { once: true });
-    request.onupgradeneeded = () => {
+    opening.onupgradeneeded = () => {
       missing = true;
-      request.transaction?.abort();
+      opening.transaction?.abort();
     };
-    request.onerror = () => {
-      completion.resolve();
-      signal?.removeEventListener("abort", abort);
+    opening.onerror = () => {
       if (missing) resolve(undefined);
-      else reject(request.error);
+      else reject(opening.error);
     };
-    request.onsuccess = () => {
-      signal?.removeEventListener("abort", abort);
-      const database = request.result;
-      if (signal?.aborted) {
-        try {
-          database.close();
-          completion.resolve();
-          reject(signal.reason);
-        } catch (error) {
-          completion.reject(error);
-          reject(error);
-        }
-        return;
-      }
-      completion.resolve();
+    opening.onsuccess = () => {
+      const database = opening.result;
       database.onversionchange = () => database.close();
       resolve(database);
     };
@@ -66,67 +40,76 @@ export function existingDatabase(
 
 export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
   if (!database.objectStoreNames.contains("metadata")) return false;
-  const metadata = database.transaction("metadata", "readonly").objectStore("metadata");
-  const [format, epoch, keys] = await Promise.all([
-    databaseRequest<unknown>(metadata.get("format")),
-    databaseRequest<unknown>(metadata.get("epoch")),
-    databaseRequest(metadata.getAllKeys()),
+  const metadata = database.transaction("metadata").objectStore("metadata");
+  const [owner, format] = await Promise.all([
+    request<unknown>(metadata.get(INDEXEDDB_WORKSPACE_OWNER_KEY)),
+    request<unknown>(metadata.get("format")),
   ]);
+  if (format === STAGED_FORMAT || format === LEGACY_STAGED_FORMAT) return false;
   if (
+    owner === INDEXEDDB_WORKSPACE_OWNER ||
     format === INDEXEDDB_FORMAT ||
-    (typeof format === "string" && format.startsWith("waffle-indexeddb-"))
+    format === LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT ||
+    format === LEGACY_INDEXEDDB_V1_FORMAT
   )
     return true;
-  if ((database.version !== 1 && database.version !== 2) || database.objectStoreNames.length !== 3)
-    return false;
-  if (!["journal", "data"].every((name) => database.objectStoreNames.contains(name))) return false;
-  return (
-    typeof epoch === "number" &&
-    Number.isSafeInteger(epoch) &&
-    epoch > 0 &&
-    keys.some((key) => key === 0 || key === 1) &&
-    keys.every(
-      (key) =>
-        key === 0 ||
-        key === 1 ||
-        key === "epoch" ||
-        key === "lastExclusiveEpoch" ||
-        key === "active" ||
-        key === "identity" ||
-        key === "format",
-    )
-  );
+  if (database.version !== 1 && database.version !== INDEXEDDB_SCHEMA_VERSION) return false;
+  if (!hasExpectedStores(database)) return false;
+  return hasWorkspaceSnapshot(database.transaction("metadata").objectStore("metadata"));
 }
 
-async function inspectStoredName(name: string): Promise<boolean> {
-  const maintenance = await maintenanceLock(navigator.locks, name, "shared");
-  if (maintenance === "busy") return false;
-  let database: IDBDatabase | undefined;
-  let storage: IndexedDBStorage | undefined;
+async function hasWorkspaceSnapshot(metadata: IDBObjectStore): Promise<boolean> {
+  const snapshots = await Promise.all([
+    request<unknown>(metadata.get(0)),
+    request<unknown>(metadata.get(1)),
+  ]);
+  const bounds = {
+    maxJsonBytes: RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    legacyMaxJsonBytes: LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+  };
+  for (const snapshot of snapshots) {
+    if (await decodeSnapshotWithFormat(snapshot, bounds)) return true;
+  }
+  return false;
+}
+
+async function discoverName(name: string): Promise<string | undefined> {
+  const inspected = Promise.withResolvers<string | undefined>();
+  let opening = true;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    // A native delete can hold up even an unversioned open. Keep its name as a discovery hint.
+    inspected.resolve(opening ? name : undefined);
+  }, DISCOVERY_OPEN_TIMEOUT_MS);
+  const inspect = async () => {
+    const database = await existingDatabase(name);
+    opening = false;
+    if (!database) return;
+    return identifyName(database, timedOut);
+  };
+  void inspect().then(inspected.resolve, inspected.reject);
+  try {
+    return await inspected.promise;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function identifyName(database: IDBDatabase, timedOut: boolean): Promise<string | undefined> {
   const failures: unknown[] = [];
   try {
-    database = await existingDatabase(name);
-    if (!database || !(await isWorkspace(database))) return false;
-    const connection = IndexedDBStorage.readOnlyConnection(database, () => Promise.resolve());
-    storage = connection.storage;
-    await storage.load();
-    return true;
+    if (!timedOut && (await isWorkspace(database))) return database.name;
   } catch (error) {
-    if (!(error instanceof VfsError)) failures.push(error);
-    return false;
+    failures.push(error);
   } finally {
-    const prior = failures.length;
-    await attemptCleanup(failures, () => storage?.close());
-    await attemptCleanup(failures, () => database?.close());
-    if (failures.length === prior) await attemptCleanup(failures, () => maintenance.release());
-    throwCleanupFailures(failures, "Stored workspace inspection cleanup failed");
+    await attemptCleanup(failures, () => database.close());
+    throwCleanupFailures(failures, "Workspace discovery failed");
   }
 }
 
-export async function storedNames(): Promise<string[]> {
-  const names: string[] = [];
-  for (const { name } of await indexedDB.databases()) {
-    if (name !== undefined && (await inspectStoredName(name))) names.push(name);
-  }
-  return names;
+export async function discoverNames(): Promise<string[]> {
+  const databases = await indexedDB.databases();
+  const names = await Promise.all(databases.map(({ name }) => name && discoverName(name)));
+  return names.filter((name): name is string => Boolean(name));
 }

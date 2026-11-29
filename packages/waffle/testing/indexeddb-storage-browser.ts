@@ -16,6 +16,7 @@ export {
   type StorageContractCase,
 } from "./storage-browser-helpers.js";
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";
+import { idleWorkspaceAdminCases } from "./idle-workspace-admin-browser.js";
 import { idleWorkspaceCases } from "./idle-workspace-browser.js";
 import { checkpointFailureCases } from "./checkpoint-failure-browser.js";
 import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
@@ -41,6 +42,7 @@ import {
 import { existingDatabase } from "../fs/storage/idle-database.js";
 import {
   INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
   LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
   STAGED_FORMAT,
 } from "../fs/vfs-format.js";
@@ -273,6 +275,7 @@ async function reseedLegacy(name: string): Promise<void> {
   await raw(name, async (db) => {
     const tx = db.transaction(["metadata", "data"], "readwrite", { durability: "strict" });
     tx.objectStore("metadata").delete("format");
+    tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
     tx.objectStore("data").put(bytes("legacy data"), "file:1");
     tx.objectStore("data").delete(["file:1", 0]);
     await new Promise<void>((resolve, reject) => {
@@ -1067,6 +1070,7 @@ function indexedDBCases(
     await storage.persist(batch(1));
     await storage.close();
     await change(name, "metadata", "format");
+    await change(name, "metadata", INDEXEDDB_WORKSPACE_OWNER_KEY);
     await change(name, "metadata", "foreign-layout", "untouched");
     await rejects(open(), "metadata layout");
     if (filesystemWorkerURL !== undefined)
@@ -2064,14 +2068,18 @@ function indexedDBCases(
     await seed.close();
 
     const idle = await openIdleWorkspace({ mode: "fast", name });
-    assert(typeof idle !== "string", `expected idle handle, got ${String(idle)}`);
+    assert(
+      typeof idle !== "string" && idle.status === "open",
+      `expected idle handle, got ${String(idle)}`,
+    );
     const waiting = Promise.withResolvers<void>();
     const queuedOpen = IndexedDBStorage.open(name, {
       createIfMissing: false,
       onWaiting: () => waiting.resolve(),
     });
     await waiting.promise;
-    await idle.delete();
+    const evicted = await idle.evict();
+    if (typeof evicted === "object") await evicted.settled;
     let queuedError: unknown;
     try {
       const storage = await queuedOpen;
@@ -2081,11 +2089,11 @@ function indexedDBCases(
     }
     assert(
       queuedError instanceof IndexedDBStorageMissingError,
-      `queued existing-only open after idle.delete() must throw IndexedDBStorageMissingError, got ${String(queuedError)}`,
+      `queued existing-only open after idle.evict() must throw IndexedDBStorageMissingError, got ${String(queuedError)}`,
     );
     const afterIdleDelete = await existingDatabase(name);
     afterIdleDelete?.close();
-    assert(afterIdleDelete === undefined, "idle.delete() race must not recreate database");
+    assert(afterIdleDelete === undefined, "idle.evict() race must not recreate database");
 
     for (let round = 0; round < 10; round++) {
       const target = `${name}-race-${round}`;
@@ -2098,7 +2106,11 @@ function indexedDBCases(
         IndexedDBStorage.open(target, { createIfMissing: false }),
       ]);
       assert(deleteOutcome.status === "fulfilled", `round ${round}: deleteWorkspace must fulfill`);
-      if (deleteOutcome.value === "deleted") {
+      const deletion =
+        typeof deleteOutcome.value === "object"
+          ? await deleteOutcome.value.settled
+          : deleteOutcome.value;
+      if (deletion === "deleted") {
         assert(
           openOutcome.status === "rejected" &&
             openOutcome.reason instanceof IndexedDBStorageMissingError,
@@ -2109,7 +2121,7 @@ function indexedDBCases(
         assert(probe === undefined, `round ${round}: deleted database must never be recreated`);
         continue;
       }
-      assert(deleteOutcome.value === "busy", `round ${round}: unexpected delete outcome`);
+      assert(deletion === "busy", `round ${round}: unexpected delete outcome ${deletion}`);
       assert(openOutcome.status === "fulfilled", `round ${round}: winning open must fulfill`);
       try {
         assert(
@@ -2119,10 +2131,9 @@ function indexedDBCases(
       } finally {
         await openOutcome.value.close();
       }
-      assert(
-        (await deleteWorkspace({ mode: "fast", name: target })) === "deleted",
-        `round ${round}: cleanup delete`,
-      );
+      const cleanup = await deleteWorkspace({ mode: "fast", name: target });
+      const cleaned = typeof cleanup === "object" ? await cleanup.settled : cleanup;
+      assert(cleaned === "deleted", `round ${round}: cleanup delete returned ${cleaned}`);
     }
   });
 
@@ -2645,6 +2656,7 @@ export function storageTests(
     .concat(
       indexedDBCases(filesystemWorkerURL, gatedWorkerURL, allocation),
       idleWorkspaceCases(filesystemWorkerURL, allocation),
+      idleWorkspaceAdminCases(allocation),
       storageReleaseCases(allocation),
       checkpointFailureCases(),
     )

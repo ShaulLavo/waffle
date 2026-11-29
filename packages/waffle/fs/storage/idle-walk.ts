@@ -4,10 +4,11 @@ import type {
   StoredWorkspaceEntry,
   IdleWorkspaceWalkOptions,
 } from "./idle-workspace.js";
-import { type Node, type MemFS, nodeSize, normalize } from "../memory.js";
+import { type Node, type MemFS, normalize } from "../memory.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { FilesystemError } from "../protocol.js";
-import { fileTimeMs } from "../../core/filesystem.js";
+
+export type IdleEntryDetails = Pick<StoredWorkspaceEntry, "nlink" | "mode" | "size" | "mtime">;
 
 interface PendingEntry {
   readonly node: Node;
@@ -26,8 +27,8 @@ export class IdleWalk implements IdleWorkspaceWalk {
   constructor(
     tree: MemFS | undefined,
     path: string,
-    private readonly links: ReadonlyMap<number, number>,
     private readonly check: () => void,
+    private readonly details: (node: Node) => IdleEntryDetails,
     private readonly onClose: () => void,
     options: IdleWorkspaceWalkOptions,
   ) {
@@ -35,8 +36,7 @@ export class IdleWalk implements IdleWorkspaceWalk {
     this.signal = options.signal;
     this.signal?.throwIfAborted();
     this.ignored = ignoreRoots(options.ignoreRoots ?? []);
-    if (path.includes("\0") || !isCanonicalPath(path)) throw new FilesystemError(28);
-    const selected = normalize(path.startsWith("/") ? path : `/${path}`);
+    const selected = idlePath(path);
     for (const root of this.ignored)
       if (root === "/" || root === selected || selected.startsWith(`${root}/`))
         throw new RangeError("An ignored root must not contain the selected entry");
@@ -73,16 +73,7 @@ export class IdleWalk implements IdleWorkspaceWalk {
         if (!this.ignored.has(childPath)) this.pending.push({ node: child, path: childPath });
       }
     }
-    return {
-      path,
-      kind: node.kind,
-      ino: node.ino,
-      nlink: this.links.get(node.ino) ?? 0,
-      mode: node.mode,
-      size: nodeSize(node),
-      mtime: fileTimeMs(node.mtime),
-      ...(node.kind === "symlink" ? { target: node.target } : {}),
-    };
+    return entryMetadata(path, node, this.details);
   }
 
   close(): Promise<void> {
@@ -93,6 +84,42 @@ export class IdleWalk implements IdleWorkspaceWalk {
     this.closed = Promise.resolve();
     return this.closed;
   }
+}
+
+function idlePath(path: string): string {
+  if (path.includes("\0") || !isCanonicalPath(path)) throw new FilesystemError(28);
+  return normalize(path.startsWith("/") ? path : `/${path}`);
+}
+
+function entryMetadata(
+  path: string,
+  node: Node,
+  details: (node: Node) => IdleEntryDetails,
+): StoredWorkspaceEntry {
+  return {
+    path,
+    kind: node.kind,
+    ino: node.ino,
+    ...details(node),
+    ...(node.kind === "symlink" ? { target: node.target } : {}),
+  };
+}
+
+export function listIdleEntries(
+  tree: MemFS | undefined,
+  path: string,
+  details: (node: Node) => IdleEntryDetails,
+): StoredWorkspaceEntry[] {
+  const selected = idlePath(path);
+  if (!tree) return [];
+  const node = selectEntry(tree, selected);
+  if (!node) return [];
+  if (node.kind !== "dir") throw new FilesystemError(54);
+  if ((node.mode & 0o500) !== 0o500) throw new FilesystemError(2);
+  const prefix = selected === "/" ? "" : selected;
+  return Array.from(node.children, ([name, child]) =>
+    entryMetadata(`${prefix}/${name}`, child, details),
+  );
 }
 
 function selectEntry(tree: MemFS, path: string): Node | undefined {

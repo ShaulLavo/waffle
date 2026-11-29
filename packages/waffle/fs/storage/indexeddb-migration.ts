@@ -37,6 +37,7 @@ import {
 } from "../storage.js";
 import {
   INDEXEDDB_SCHEMA_VERSION,
+  INDEXEDDB_WRITER_LOCK_PREFIX,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
   NativeDatabaseOpening,
@@ -467,7 +468,7 @@ async function reconcileMigratedRecords(
   return { encodedBases: keptBases, encodedJournals: new Map() };
 }
 
-async function migrateLegacyDatabase(
+export async function migrateLegacyDatabase(
   db: IDBDatabase,
   committedMode: boolean,
   signal?: AbortSignal,
@@ -585,12 +586,7 @@ export async function ensureUpgradedAndMigrated(
     const writerLockOptions = wait
       ? { mode: "exclusive" as const, signal }
       : { mode: "exclusive" as const, ifAvailable: true as const };
-    writer = await holdLock(
-      locks,
-      `bun-wasm:filesystem:indexeddb:${name}`,
-      writerLockOptions,
-      signal,
-    );
+    writer = await holdLock(locks, INDEXEDDB_WRITER_LOCK_PREFIX + name, writerLockOptions, signal);
   } catch (error) {
     await maintenance.release().catch(() => {});
     throw error;

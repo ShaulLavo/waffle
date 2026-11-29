@@ -5,13 +5,13 @@ import { idleCancellationCases } from "./idle-workspace-cancellation-browser.js"
 import { storageQuotaControl } from "./storage-quota-control.js";
 import { storageLifecycleMarker } from "./storage-lifecycle-marker.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
+import { INDEXEDDB_FORMAT, INDEXEDDB_WORKSPACE_OWNER_KEY } from "../fs/vfs-format.js";
+import { createRuntime } from "../index.js";
 import {
-  createRuntime,
   openIdleWorkspace,
   storedWorkspaces,
   type IdleWorkspace,
-} from "../index.js";
+} from "@waffle-os/runtime/workspaces";
 import {
   assert,
   batch,
@@ -19,6 +19,16 @@ import {
   rejects,
   type StorageContractCase,
 } from "./storage-browser-helpers.js";
+
+async function expectUnreadable(name: string, message: string): Promise<void> {
+  const opened = await openIdleWorkspace({ mode: "fast", name });
+  if (typeof opened !== "string" && opened.status === "open") await opened.close();
+  assert(typeof opened !== "string" && opened.status === "unreadable", "typed unreadable result");
+  assert(
+    opened.error.code === "INVALID_VFS_FORMAT" && opened.error.message.includes(message),
+    message,
+  );
+}
 
 async function readonlyAccess(name: string, legacy = false): Promise<void> {
   const transaction = IDBDatabase.prototype.transaction;
@@ -154,7 +164,7 @@ export function idleWorkspaceCases(
     await modify(name, (tx) => {
       tx.objectStore("metadata").put(INDEXEDDB_FORMAT, "format");
     });
-    await rejects(openIdleWorkspace({ mode: "fast", name }), "metadata layout");
+    await expectUnreadable(name, "metadata layout");
     assert(!(await storedWorkspaces("fast")).includes(name), "invalid FAST schema is omitted");
     const unchanged = await request(indexedDB.open(name));
     try {
@@ -206,6 +216,7 @@ export function idleWorkspaceCases(
     await seed(name);
     await modify(name, (tx) => {
       tx.objectStore("metadata").delete("format");
+      tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
       tx.objectStore("data").put(bytes("saved source"), "file:1");
       tx.objectStore("data").delete(["file:1", 0]);
     });
@@ -226,7 +237,7 @@ export function idleWorkspaceCases(
     await modify(name, (tx) => {
       tx.objectStore("data").delete(["file:1", 0]);
     });
-    await rejects(openIdleWorkspace({ mode: "fast", name }), "corrupt");
+    await expectUnreadable(name, "corrupt");
     assert(!(await storedWorkspaces("fast")).includes(name), "enumeration skips corrupt workspace");
     assert(
       (await indexedDB.databases()).some((database) => database.name === name),
@@ -235,13 +246,14 @@ export function idleWorkspaceCases(
     await modify(name, (tx) => {
       tx.objectStore("metadata").put("another-format-v9", "format");
     });
-    await rejects(openIdleWorkspace({ mode: "fast", name }), "format identity");
+    await expectUnreadable(name, "format identity");
     assert(!(await storedWorkspaces("fast")).includes(name), "unknown format is omitted");
   });
   test("full origin open and read", async (name) => {
     await seed(name);
     await modify(name, (tx) => {
       tx.objectStore("metadata").delete("format");
+      tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
       tx.objectStore("data").put(bytes("saved source"), "file:1");
       tx.objectStore("data").delete(["file:1", 0]);
     });
