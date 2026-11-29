@@ -5,6 +5,8 @@ import {
   type Runtime,
   type WatchResyncReason,
 } from "../index.js";
+import { FilesystemClient } from "../fs/client.js";
+import { requestMemoryExhausted } from "../fs/request-memory.js";
 import type { WatchGuestRequest } from "./fixtures/rooted-watch-guest-worker.js";
 
 const project = "/parent/project";
@@ -136,14 +138,13 @@ async function rootedDelivery(): Promise<void> {
     const abandoned = watcher.rebind({ signal: canceled.signal }).catch((error) => error);
     canceled.abort();
     check((await abandoned) === canceled.signal.reason, "canceled rebind did not reject");
-    let rebound = false;
-    const rebinding = watcher.rebind({ reconcile: false }).then(() => {
-      rebound = true;
-    });
+    await watcher.rebind({ reconcile: false });
     await fs.writeFile(project + "/while-draining", "x");
-    check(!rebound, "rebind resolved before the preceding callback settled");
+    check(
+      !events.values.some((event) => event.name === "while-draining"),
+      "rebind overlapped callbacks",
+    );
     finishDelivery.resolve();
-    await rebinding;
     check(!reasons.values.includes("reconnected"), "reset barrier emitted reconciliation");
     await fs.writeFile(project + "/after-barrier", "x");
     await events.until((event) => event.name === "after-barrier");
@@ -217,14 +218,10 @@ async function overflowRecovery(): Promise<void> {
     );
 
     const disposal = watcher.dispose();
-    let disposed = false;
-    void disposal.then(() => {
-      disposed = true;
-    });
     await fs.writeFile(project + "/while-disposing", "x");
-    check(!disposed && watcher.dispose() === disposal, "disposal did not join the callback");
-    holdEvent.resolve();
     await disposal;
+    check(watcher.dispose() === disposal, "watch cleanup lost its settled barrier");
+    holdEvent.resolve();
   } finally {
     freeze.resolve();
     holdEvent.resolve();
@@ -298,6 +295,59 @@ async function runtimeDisposal(): Promise<void> {
   }
 }
 
+async function reentrantBarriers(): Promise<void> {
+  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const fs = runtime.filesystem;
+  const asyncCall = FilesystemClient.prototype.asyncCall;
+  const errors: unknown[] = [];
+  let failClose = true;
+  FilesystemClient.prototype.asyncCall = function (operation, ...args) {
+    if (operation !== "watchClose" || !failClose) return asyncCall.call(this, operation, ...args);
+    failClose = false;
+    return Promise.reject(requestMemoryExhausted());
+  };
+  try {
+    await seed(runtime);
+    const rebound = Promise.withResolvers<void>();
+    const disposed = Promise.withResolvers<void>();
+    const shutdown = Promise.withResolvers<void>();
+    const watcher = fs.watch(project, {
+      async onEvents(batch) {
+        if (batch.some((event) => event.name === "rebind")) {
+          await Promise.all([watcher.rebind(), watcher.rebind()]);
+          rebound.resolve();
+        }
+        if (batch.some((event) => event.name === "shutdown")) {
+          await runtime.dispose();
+          shutdown.resolve();
+        }
+      },
+      onResync() {},
+      onError: (error) => errors.push(error),
+      backoffMs: [0],
+    });
+    const selfClosing = fs.watch(project, {
+      async onEvents(batch) {
+        if (!batch.some((event) => event.name === "dispose")) return;
+        await selfClosing.dispose();
+        disposed.resolve();
+      },
+      onResync() {},
+    });
+    await Promise.all([watcher.ready, selfClosing.ready]);
+    await fs.writeFile(project + "/rebind", "x");
+    await rebound.promise;
+    check(!failClose && errors.length === 1, "transient close did not recover");
+    await fs.writeFile(project + "/dispose", "x");
+    await disposed.promise;
+    await fs.writeFile(project + "/shutdown", "x");
+    await shutdown.promise;
+  } finally {
+    FilesystemClient.prototype.asyncCall = asyncCall;
+    await runtime.dispose();
+  }
+}
+
 let attached: Runtime | undefined;
 let attachment: FilesystemWatchHandle | undefined;
 const sharedEvents = deferredLog<FilesystemWatchEvent>();
@@ -355,6 +405,7 @@ export const rootedWatchCases = {
   overflowRecovery,
   terminalFailure,
   runtimeDisposal,
+  reentrantBarriers,
   openAttached,
   writeAttached,
   rebindAttached,

@@ -135,6 +135,16 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
         (error: unknown) => error,
       );
       expect(malformed).toMatchObject({ code: "invalid-path" });
+      let versionReads = 0;
+      const staleCondition = {
+        get ifVersion() {
+          return versionReads++ === 0 ? version : undefined;
+        },
+      };
+      expect(await Reflect.apply(root.remove, undefined, ["nested/file.txt", staleCondition])).toBe(
+        false,
+      );
+      expect(versionReads).toBe(1);
       expect(await root.readFile("dangling/entry")).toBeUndefined();
       const conflict = await root
         .writeFile("dangling/entry", "editor", { ifVersion: edited })

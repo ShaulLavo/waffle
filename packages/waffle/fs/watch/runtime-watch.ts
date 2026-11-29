@@ -45,7 +45,7 @@ export interface FilesystemWatchHandle {
   readonly ready: Promise<void>;
   /** Joins the old subscription and registers a new one before resolving. */
   rebind(options?: WatchRebindOptions): Promise<void>;
-  /** Stops delivery and joins in-flight callbacks and subscription cleanup. */
+  /** Stops future delivery and waits for the service to close the subscription. */
   dispose(): Promise<void>;
 }
 
@@ -152,6 +152,10 @@ class RootedWatch {
   private cycle?: AbortController;
   private subscription?: FilesystemWatch;
   private stopped?: { readonly reason: unknown; readonly terminal?: Error };
+  private ownerStopped = false;
+  private closeWait?: AbortController;
+  private delivering = false;
+  private wakeDelivery?: () => void;
   private opened = false;
   private inode?: number;
   private backoffIndex = 0;
@@ -188,6 +192,10 @@ class RootedWatch {
   private readonly abort = () => this.stop(undefined, this.options.signal?.reason);
 
   stop(terminal?: Error, reason: unknown = terminal ?? aborted()): void {
+    if (terminal) {
+      this.ownerStopped = true;
+      this.closeWait?.abort();
+    }
     if (this.stopped) return;
     this.stopped = { reason, terminal };
     this.first.reject(reason);
@@ -202,7 +210,7 @@ class RootedWatch {
   private interrupt(): void {
     this.cycle?.abort();
     if (this.subscription && !this.stopped) this.recovery ??= "reconnected";
-    void this.subscription?.close().catch(() => {});
+    this.subscription?.stopReads();
   }
 
   private rebind(options: WatchRebindOptions = {}): Promise<void> {
@@ -291,9 +299,10 @@ class RootedWatch {
       this.opened = true;
       this.recovery = undefined;
       this.first.resolve();
-      if (reason) await this.callback(() => this.options.onResync(reason));
-      if (signal.aborted) return;
       this.completeRebind();
+      if (this.rebinds.length) return;
+      if (reason) await this.callback(signal, () => this.options.onResync(reason));
+      if (signal.aborted) return;
       if (this.rebinds.length) return;
       return await this.listen(this.subscription, firstBatch, signal);
     } catch (error) {
@@ -308,12 +317,19 @@ class RootedWatch {
   private async closeSubscription(): Promise<void> {
     const subscription = this.subscription;
     this.subscription = undefined;
-    try {
-      await subscription?.close();
-    } catch (error) {
-      if (this.stopped?.terminal) return;
-      this.notify(() => this.options.onError?.(error));
-      throw error;
+    while (subscription) {
+      try {
+        await subscription.close();
+        return;
+      } catch (error) {
+        if (this.ownerStopped) return;
+        this.notify(() => this.options.onError?.(error));
+      }
+      const waiting = (this.closeWait = new AbortController());
+      if (this.ownerStopped) return;
+      await pause(this.nextDelay(), waiting.signal);
+      this.closeWait = undefined;
+      if (this.ownerStopped) return;
     }
   }
 
@@ -347,7 +363,7 @@ class RootedWatch {
       const name = event.name;
       const reason = this.invalidation(name);
       if (reason) {
-        await this.deliverEvents(attributed);
+        await this.deliverEvents(attributed, signal);
         attributed = [];
         if (signal.aborted) return;
         await this.reconcile(reason, signal);
@@ -359,7 +375,7 @@ class RootedWatch {
         attributed.push({ type: event.type, id: event.id, name: relative });
       }
     }
-    if (!signal.aborted) await this.deliverEvents(attributed);
+    if (!signal.aborted) await this.deliverEvents(attributed, signal);
   }
 
   private invalidation(name: string | null): WatchResyncReason | undefined {
@@ -375,14 +391,43 @@ class RootedWatch {
       if (this.inode !== inode) reason = "target-replaced";
       this.inode = inode;
     }
-    if (!signal.aborted) await this.callback(() => this.options.onResync(reason));
+    if (!signal.aborted) await this.callback(signal, () => this.options.onResync(reason));
   }
 
-  private async deliverEvents(events: readonly FilesystemWatchEvent[]): Promise<void> {
-    if (events.length) await this.callback(() => this.options.onEvents(events));
+  private async deliverEvents(
+    events: readonly FilesystemWatchEvent[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (events.length) await this.callback(signal, () => this.options.onEvents(events));
   }
 
-  private async callback(callback: () => void | Promise<void>): Promise<void> {
+  /** A callback can await rebind or disposal. End the old subscription's wait on abort,
+   * while keeping later callbacks serialized behind any callback that already started. */
+  private async callback(signal: AbortSignal, callback: () => void | Promise<void>): Promise<void> {
+    await this.waitForDelivery(signal);
+    if (signal.aborted) return;
+    this.delivering = true;
+    void this.invokeCallback(callback).finally(() => {
+      this.delivering = false;
+      this.wakeDelivery?.();
+    });
+    await this.waitForDelivery(signal);
+  }
+
+  private waitForDelivery(signal: AbortSignal): Promise<void> | undefined {
+    if (!this.delivering || signal.aborted) return;
+    return new Promise((resolve) => {
+      const wake = () => {
+        this.wakeDelivery = undefined;
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      this.wakeDelivery = wake;
+      signal.addEventListener("abort", wake, { once: true });
+    });
+  }
+
+  private async invokeCallback(callback: () => void | Promise<void>): Promise<void> {
     try {
       await callback();
     } catch (error) {

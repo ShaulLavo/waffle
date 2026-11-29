@@ -144,9 +144,9 @@ export function rootedFilesystem(
       ),
     remove: (path, condition) =>
       rootedResult(() => {
-        if (condition !== undefined && !isFilesystemVersion(condition?.ifVersion))
-          throw new FilesystemError(28);
-        return mutate("remove", [path, false, binding, condition?.ifVersion]);
+        const version = condition?.ifVersion;
+        if (condition !== undefined && !isFilesystemVersion(version)) throw new FilesystemError(28);
+        return mutate("remove", [path, false, binding, version]);
       }),
     move: (from, to) =>
       rootedResult(async () => {

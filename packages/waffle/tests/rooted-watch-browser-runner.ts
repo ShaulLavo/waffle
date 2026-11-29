@@ -39,6 +39,7 @@ async function prove(engine: Engine, origin: string): Promise<void> {
       "overflowRecovery",
       "terminalFailure",
       "runtimeDisposal",
+      "reentrantBarriers",
     ] as const) {
       await invoke(page, test);
     }

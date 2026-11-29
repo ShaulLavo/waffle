@@ -88,14 +88,21 @@ export class FilesystemWatch {
     }
   }
   close(): Promise<void> {
-    return (this.closing ??= this.closeSubscription());
+    return (this.closing ??= this.closeSubscription().catch((error) => {
+      this.closing = undefined;
+      throw error;
+    }));
   }
-  private async closeSubscription(): Promise<void> {
+  /** End the local wait before the owner starts the acknowledged close. */
+  stopReads(): void {
     if (this.closed) return;
     this.closed = true;
     this.signal?.removeEventListener("abort", this.abort);
     this.client.shared.watch.wake();
     this.onClose(this);
+  }
+  private async closeSubscription(): Promise<void> {
+    this.stopReads();
     if (!isRevoked(this.client.connection)) await this.client.asyncCall("watchClose", [this.id]);
   }
 }
