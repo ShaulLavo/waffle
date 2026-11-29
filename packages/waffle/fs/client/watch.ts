@@ -17,6 +17,26 @@ interface WatchClient {
   asyncCall(operation: "watchClose", args: [number]): Promise<void>;
 }
 
+function onWatchAbort(signal: AbortSignal, abort: (() => void) | undefined): () => void {
+  const listener = () => abort?.();
+  signal.addEventListener("abort", listener, { once: true });
+  return () => {
+    // An undetachable listener must no longer retain the watch or its client.
+    abort = undefined;
+    try {
+      unlistenAbort(signal, listener);
+      return;
+    } catch {
+      // Forwarded signals can require their own EventTarget receiver.
+    }
+    try {
+      signal.removeEventListener("abort", listener);
+    } catch {
+      // The listener is already inert. Continue cleanup of the watch.
+    }
+  };
+}
+
 /** Detach the local waiter during client disposal. The service reaps the subscription. */
 export let detachFilesystemWatch: (watcher: FilesystemWatch) => void;
 
@@ -27,6 +47,7 @@ export class FilesystemWatch {
   }
 
   private readonly client: WatchClient;
+  private readonly detachAbort?: () => void;
   private closed = false;
   private waiting = false;
   private readonly abort = () => {
@@ -35,12 +56,13 @@ export class FilesystemWatch {
   constructor(
     client: FilesystemClient,
     private readonly id: number,
-    private readonly signal?: AbortSignal,
+    signal?: AbortSignal,
     private readonly onClose: (watcher: FilesystemWatch) => void = () => {},
   ) {
     this.client = client;
-    signal?.addEventListener("abort", this.abort, { once: true });
-    if (signal?.aborted) this.abort();
+    if (!signal) return;
+    this.detachAbort = onWatchAbort(signal, this.abort);
+    if (signal.aborted) this.abort();
   }
   async read(): Promise<WatchBatch> {
     if (this.closed) return { kind: "closed", events: [] };
@@ -87,7 +109,7 @@ export class FilesystemWatch {
   #detach(): boolean {
     if (this.closed) return false;
     this.closed = true;
-    if (this.signal) unlistenAbort(this.signal, this.abort);
+    this.detachAbort?.();
     this.client.shared.watch.wake();
     this.onClose(this);
     return true;

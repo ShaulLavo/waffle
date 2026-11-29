@@ -131,11 +131,22 @@ function disposeAndCountWokenWaiters(client: FilesystemClient): number {
   }
 }
 
+function forwardSignal(signal: AbortSignal): AbortSignal {
+  return new Proxy(signal, {
+    get(target, property) {
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 async function disposeParkedWatch({
   deferred,
+  forwarded = false,
   removalError,
 }: {
   deferred: boolean;
+  forwarded?: boolean;
   removalError?: Error;
 }): Promise<void> {
   const owned = fixture();
@@ -148,7 +159,8 @@ async function disposeParkedWatch({
     });
   try {
     const { root, handle } = await owned.prepareWrite();
-    const watcher = await client.watch(root, { signal: controller.signal });
+    const signal = forwarded ? forwardSignal(controller.signal) : controller.signal;
+    const watcher = await client.watch(root, { signal });
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
     const read = observeReadReply(client);
     const next = watcher.next();
@@ -164,12 +176,12 @@ async function disposeParkedWatch({
     expect(Reflect.get(client, "watchers")?.size).toBe(0);
     if (deferred) owned.expectDeferredDisposal();
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-    expect(removed).not.toHaveBeenCalled();
+    if (!forwarded) expect(removed).not.toHaveBeenCalled();
     controller.abort();
     await watcher.close();
     expect(calls.filter((operation) => operation === "watchClose")).toEqual([]);
     await owned.expectFinalDisposal();
-    expect(removed).not.toHaveBeenCalled();
+    if (!forwarded) expect(removed).not.toHaveBeenCalled();
   } finally {
     removed.mockRestore();
     await owned.close();
@@ -184,6 +196,49 @@ test("deferred disposal detaches a parked watch when listener removal is overrid
 
 test("immediate disposal detaches a watch and closes the port when listener removal is overridden", () =>
   disposeParkedWatch({ deferred: false, removalError: new Error("signal removal failed") }));
+
+test("deferred disposal detaches a parked watch on a forwarded signal", () =>
+  disposeParkedWatch({ deferred: true, forwarded: true }));
+
+test("public close removes a forwarded listener and closes the service watch", async () => {
+  const owned = fixture();
+  const controller = new AbortController();
+  try {
+    const root: number = await owned.client.asyncCall("preopen", ["/"]);
+    const watch = await owned.client.watch(root, { signal: forwardSignal(controller.signal) });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+    await watch.close();
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(owned.calls.filter((operation) => operation === "watchClose")).toEqual(["watchClose"]);
+    await expect(watch.next()).resolves.toEqual({ kind: "closed", events: [] });
+  } finally {
+    await owned.close();
+  }
+});
+
+test("disposal disarms a listener it cannot remove and closes unrelated watches", async () => {
+  const owned = fixture();
+  const controller = new AbortController();
+  const removal = spyOn(controller.signal, "removeEventListener").mockImplementation(() => {
+    throw new Error("forwarded signal removal failed");
+  });
+  try {
+    const root: number = await owned.client.asyncCall("preopen", ["/"]);
+    const watch = await owned.client.watch(root, { signal: forwardSignal(controller.signal) });
+    const close = spyOn(watch, "close");
+    const other = await owned.client.watch(root);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+    owned.client.dispose();
+    await expect(watch.next()).resolves.toEqual({ kind: "closed", events: [] });
+    await expect(other.next()).resolves.toEqual({ kind: "closed", events: [] });
+    controller.abort();
+    expect(close).not.toHaveBeenCalled();
+    await owned.expectFinalDisposal();
+  } finally {
+    removal.mockRestore();
+    await owned.close();
+  }
+});
 
 test("public close detaches the listener and reports a real service watchClose error", async () => {
   const owned = fixture();
