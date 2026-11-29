@@ -5,6 +5,7 @@ import { IndexedDBStorage } from "../indexeddb.js";
 import type { MemoryBudget } from "../shared/memory-budget.js";
 import { OpfsStorage } from "../opfs.js";
 import { FilesystemError } from "../protocol.js";
+import { WRITE_FILE_DURABLE } from "../durable-write.js";
 import type { RuntimeStartupObserver } from "../startup.js";
 import type { StorageBackend } from "../storage.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
@@ -32,6 +33,7 @@ export const MUTATION_OPS = new Set([
   "removePath",
   "rename",
   "writeFile",
+  WRITE_FILE_DURABLE,
   "mkdirp",
   "remove",
   "move",

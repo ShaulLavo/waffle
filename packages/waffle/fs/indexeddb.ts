@@ -167,6 +167,10 @@ export class IndexedDBStorage implements StorageBackend {
     return this.epoch;
   }
 
+  get ownershipLost(): boolean {
+    return this.ownershipError !== undefined;
+  }
+
   get lastExclusiveEpoch(): number {
     return this.initialLastExclusiveEpoch;
   }
