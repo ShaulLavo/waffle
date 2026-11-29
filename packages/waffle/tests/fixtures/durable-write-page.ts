@@ -11,6 +11,7 @@ let runtime: Runtime;
 let control: BroadcastChannel | undefined;
 let generation: number | undefined;
 let pending: boolean;
+let chunkHeld = false;
 const decoder = new TextDecoder();
 
 const api = {
@@ -38,6 +39,17 @@ const api = {
     await armed.promise;
   },
   generation: () => generation,
+  async holdUpload() {
+    const armed = Promise.withResolvers<void>();
+    chunkHeld = false;
+    control!.onmessage = ({ data }) => {
+      if (data.event === "armed") armed.resolve();
+      if (data.event === "chunk-held") chunkHeld = true;
+    };
+    control!.postMessage("hold-upload");
+    await armed.promise;
+  },
+  chunkHeld: () => chunkHeld,
   pending: () => pending,
   release: () => control!.postMessage("release"),
   async save(path: string, text: string, exclusive = false): Promise<SaveResult> {

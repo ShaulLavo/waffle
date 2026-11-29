@@ -498,7 +498,11 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       if (uploadId) this.abortPeerUpload(sessionId, term, uploadId);
       if (
         operation === WRITE_FILE_DURABLE &&
-        ((error instanceof DurableWriteError && error.code === "OWNER_LOST") || this.ownershipLost)
+        ((error instanceof DurableWriteError && error.code === "OWNER_LOST") ||
+          this.ownershipLost ||
+          this.peerSessionId !== sessionId ||
+          this.peerHostTerm !== term ||
+          !this.peerAttached)
       )
         return durableWriteOwnerLost;
       if (error instanceof RetryOnHostReadyError || error instanceof FailoverReplayError) {

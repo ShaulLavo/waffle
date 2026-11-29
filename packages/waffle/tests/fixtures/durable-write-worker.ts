@@ -7,10 +7,35 @@ const decoder = new TextDecoder();
 let fault: { kind: "hold" | "quota"; text: string } | undefined;
 let release: (() => void) | undefined;
 let quotaGeneration: number | undefined;
+let holdUpload = false;
+
+const post = BroadcastChannel.prototype.postMessage;
+BroadcastChannel.prototype.postMessage = function (value: unknown) {
+  if (
+    holdUpload &&
+    this.name.startsWith("waffle:multitab:v2:peer:") &&
+    value &&
+    typeof value === "object" &&
+    "kind" in value &&
+    value.kind === "res" &&
+    "creditBytes" in value &&
+    value.creditBytes === 1024 * 1024
+  ) {
+    holdUpload = false;
+    control.postMessage({ event: "chunk-held" });
+    return;
+  }
+  post.call(this, value);
+};
 
 control.onmessage = ({ data }) => {
   if (data === "release") {
     release?.();
+    return;
+  }
+  if (data === "hold-upload") {
+    holdUpload = true;
+    control.postMessage({ event: "armed" });
     return;
   }
   fault = data;

@@ -97,6 +97,31 @@ async function crash(owner: Page, peer: Page, baseline: DurableWriteReceipt): Pr
   assert.ok(successor.generation > baseline.generation);
 }
 
+async function crashDuringUpload(context: BrowserContext, origin: string): Promise<void> {
+  const name = `durable-upload-${crypto.randomUUID()}`;
+  const owner = await openPage(context, origin);
+  const peer = await openPage(context, origin);
+  try {
+    await owner.evaluate((name) => window.durableWriteTest.open(name, name), name);
+    await peer.evaluate((name) => window.durableWriteTest.open(name), name);
+    await owner.evaluate(() => window.durableWriteTest.holdUpload());
+    const writing = peer.evaluate(() =>
+      window.durableWriteTest.save("/upload", "x".repeat(1048577)),
+    );
+    void writing.catch(() => {});
+    await owner.waitForFunction(() => window.durableWriteTest.chunkHeld());
+    assert.equal(await peer.evaluate(() => window.durableWriteTest.pending()), true);
+    await owner.close();
+    assert.deepEqual(await writing, { code: "OWNER_LOST", typed: true });
+    await peer.evaluate(() => window.durableWriteTest.flush());
+    assert.equal(await peer.evaluate(() => window.durableWriteTest.read("/upload")), undefined);
+    receipt(await peer.evaluate(() => window.durableWriteTest.save("/fresh", "new owner")));
+    await peer.evaluate(() => window.durableWriteTest.dispose());
+  } finally {
+    await Promise.allSettled([owner.close(), peer.close()]);
+  }
+}
+
 export async function runDurableWriteBrowser(
   context: BrowserContext,
   origin: string,
@@ -118,4 +143,5 @@ export async function runDurableWriteBrowser(
   await quota(peer, peer);
   await peer.evaluate(() => window.durableWriteTest.dispose());
   await peer.close();
+  await crashDuringUpload(context, origin);
 }
