@@ -731,24 +731,22 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     attempt: (cleanup: () => void) => boolean,
   ) => {
     const descriptorsReleased = attempt(() => {
-      if (wasi) {
-        if (replacing && execHandoff) {
-          if (fs.locks.hasActivePosixLocks?.()) {
-            fs.locks.handoffPosix?.(execHandoff.successorOwner);
-          }
-          disposeProcessDescriptors(wasi, discardedStdio, {
-            kind: "exec",
-            keptFds: execHandoff.keptFds,
-          });
-          return;
-        }
-        const posixMode: PosixTeardownMode =
-          isThreadMember || hasSpawnedThread ? { kind: "thread-member" } : { kind: "process-exit" };
-        disposeProcessDescriptors(wasi, discardedStdio, posixMode);
+      if (!wasi) {
+        const streams = ownedStreams(ownedStdio);
+        closeDiscardedStdio(streams, new SetConstructor());
         return;
       }
-      const streams = ownedStreams(ownedStdio);
-      closeDiscardedStdio(streams, new SetConstructor());
+      const handoff = replacing ? execHandoff : undefined;
+      if (handoff && fs.locks.hasActivePosixLocks?.()) {
+        fs.locks.handoffPosix?.(handoff.successorOwner);
+      }
+      if (handoff) {
+        disposeProcessDescriptors(wasi, discardedStdio, { kind: "exec", keptFds: handoff.keptFds });
+        return;
+      }
+      const posixMode: PosixTeardownMode =
+        isThreadMember || hasSpawnedThread ? { kind: "thread-member" } : { kind: "process-exit" };
+      disposeProcessDescriptors(wasi, discardedStdio, posixMode);
     });
     attempt(() => socketNetwork?.dispose());
     // Only a terminal authenticated before finish may authorize signaled graphics cleanup.
