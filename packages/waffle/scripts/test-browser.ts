@@ -19,6 +19,7 @@ const runners = [
   "tests/publication-cross-tab-browser-runner.ts",
   "tests/publication-browser-runner.ts",
   "tests/network-browser-runner.ts",
+  "tests/network-listener-browser-runner.ts",
   "tests/threads-runtime-browser-runner.ts",
   "tests/link-browser-runner.ts",
   "tests/safe-staging-browser-runner.ts",

@@ -563,6 +563,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let ownedDisplay: Promise<RuntimeDisplayOwner | undefined> | undefined;
   let displayActivation: Promise<RuntimeDisplay> | undefined;
   let ownedNetwork: Promise<RuntimeNetworkOwner | undefined> | undefined;
+  let networkOwner: RuntimeNetworkOwner | undefined;
   let networkActivation: Promise<RuntimeNetwork> | undefined;
   let disposal: Promise<void> | undefined;
   let terminationFence: Promise<void> | undefined;
@@ -922,6 +923,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       networkActivation = pending.then((owner) => {
         assertLive();
         if (!owner) throw new Error("Runtime is disposed");
+        networkOwner = owner;
         return owner.network;
       });
       return networkActivation;
@@ -1006,6 +1008,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     dispose() {
       if (disposal) return disposal;
       disposed = true;
+      networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
       void programRemoval.catch(() => {});

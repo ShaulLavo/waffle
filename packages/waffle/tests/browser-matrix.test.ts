@@ -11,6 +11,7 @@ const runners = [
   "publication-cross-tab",
   "publication",
   "network",
+  "network-listener",
   "threads-runtime",
   "link",
   "safe-staging",
@@ -533,7 +534,12 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(64);
+  expect(full.commands).toHaveLength(66);
+  const listenerRunner = "tests/network-listener-browser-runner.ts";
+  expect(full.commands.filter((command) => command.includes(listenerRunner))).toEqual([
+    JSON.stringify([listenerRunner, "chromium", "firefox"]),
+    JSON.stringify([listenerRunner, "webkit"]),
+  ]);
   expect(runtime.commands.concat(reporter.commands).toSorted()).toEqual(full.commands.toSorted());
   expect(parallel.peakConcurrency).toBeGreaterThan(1);
   expect(parallel.peakConcurrency).toBeLessThanOrEqual(6);

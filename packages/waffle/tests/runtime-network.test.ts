@@ -26,6 +26,120 @@ function bind(helper: RuntimeNetworkHelper, port: number) {
   return Atomics.load(new Int32Array(reply), 1);
 }
 
+test("listener snapshots follow process revocation, explicit close, and port reuse", async () => {
+  const runtime = create();
+  try {
+    const network = await runtime.network();
+    const snapshots: number[][] = [];
+    const unsubscribe = network.subscribeListeners(() => {
+      snapshots.push(network.getListenerSnapshot().map(({ route }) => route.port));
+    });
+    const revoked = new Set<() => void>();
+    const owner = {
+      pid: 12,
+      job: 9,
+      registerRevocation(hook: () => void) {
+        revoked.add(hook);
+        return () => revoked.delete(hook);
+      },
+    };
+    const manual = network.createHelper({ ring: createRing(), fetch: noFetch });
+    const task = network.createHelper({ ring: createRing(), fetch: noFetch, owner });
+    manual.handle({ type: "listen", id: 32140, port: 32140, host: "localhost" });
+    expect(bind(task, 32141)).toBe(0);
+    expect(bind(task, 32142)).toBe(0);
+    const snapshot = network.getListenerSnapshot();
+    expect(network.getListenerSnapshot()).toBe(snapshot);
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(snapshot.map(({ owner }) => owner)).toEqual([
+      { kind: "manual" },
+      { kind: "process", pid: 12, job: 9 },
+      { kind: "process", pid: 12, job: 9 },
+    ]);
+    const first = structuredClone(snapshot[1]!.route);
+    const second = snapshot[2]!.route;
+    const previous = network.resolveListener(first);
+    expect(previous).toBeDefined();
+    await Promise.resolve();
+    const sink = { data() {}, end() {}, error() {} };
+    previous?.connect(sink)?.close();
+    task.handle({ type: "close", id: 32142 });
+    expect(network.resolveListener(second)).toBeUndefined();
+    expect(network.resolveListener(first)).toBeDefined();
+    for (const revoke of revoked) revoke();
+    expect(revoked.size).toBe(0);
+    expect(network.resolveListener(first)).toBeUndefined();
+    await Promise.resolve();
+    const restarted = network.createHelper({ ring: createRing(), fetch: noFetch, owner });
+    expect(bind(restarted, first.port)).toBe(0);
+    const replacement = network.getListenerSnapshot()[1]!.route;
+    expect(replacement).not.toEqual(first);
+    const liveRoute = network.resolveListener(replacement);
+    expect(liveRoute).toBeDefined();
+    expect(previous?.connect(sink)).toBeNull();
+    expect(
+      previous?.request(
+        { method: "GET", target: "/", headers: [], body: null },
+        {
+          ...sink,
+          head() {},
+        },
+      ),
+    ).toBe(false);
+    await Promise.resolve();
+    expect(snapshots).toEqual([[32140, 32141, 32142], [32140], [32140, 32141]]);
+    const stopping = runtime.dispose();
+    expect(network.getListenerSnapshot()).toEqual([]);
+    expect(network.resolveListener(replacement)).toBeUndefined();
+    expect(liveRoute?.connect(sink)).toBeNull();
+    expect(
+      liveRoute?.request(
+        { method: "GET", target: "/", headers: [], body: null },
+        { ...sink, head() {} },
+      ),
+    ).toBe(false);
+    await stopping;
+    expect(snapshots.at(-1)).toEqual([]);
+    unsubscribe();
+    unsubscribe();
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test.each(["connect", "http", "aborted"] as const)(
+  "a %s route expires if a sink getter starts runtime disposal",
+  async (operation) => {
+    const runtime = create();
+    try {
+      const network = await runtime.network();
+      const port = 32144;
+      expect(bind(network.createHelper({ ring: createRing(), fetch: noFetch }), port)).toBe(0);
+      const listener = network.getListenerSnapshot()[0]!;
+      const route = network.resolveListener(listener.route)!;
+      const sink = {
+        get data() {
+          void runtime.dispose();
+          return ignoreData;
+        },
+        head() {},
+        end() {},
+        error() {},
+      };
+      if (operation === "connect") {
+        expect(route.connect(sink)).toBeNull();
+        return;
+      }
+      const options = operation === "aborted" ? { signal: AbortSignal.abort() } : undefined;
+      expect(
+        route.request({ method: "GET", target: "/", headers: [], body: null }, sink, options),
+      ).toBe(false);
+    } finally {
+      await runtime.dispose();
+    }
+  },
+);
+
 test("runtime lazily memoizes networking and projects only live helper capabilities", async () => {
   const runtime = create();
   const hosts: NetHost[] = [];
@@ -33,7 +147,14 @@ test("runtime lazily memoizes networking and projects only live helper capabilit
     const pending = runtime.network();
     expect(runtime.network()).toBe(pending);
     const network = await pending;
-    expect(Object.keys(network)).toEqual(["createHelper", "lookup"]);
+    expect(Object.keys(network)).toEqual([
+      "runtimeId",
+      "createHelper",
+      "lookup",
+      "getListenerSnapshot",
+      "subscribeListeners",
+      "resolveListener",
+    ]);
     expect(Object.isFrozen(network)).toBe(true);
     const ring = createRing();
     const helper = network.createHelper({ ring, fetch: noFetch });
@@ -85,6 +206,53 @@ test("runtime lazily memoizes networking and projects only live helper capabilit
     await expect(runtime.network()).rejects.toThrow(/disposed/i);
   } finally {
     for (const host of hosts) host.dispose();
+    await runtime.dispose();
+  }
+});
+
+test("a route cannot connect to a replacement bound by a request or sink accessor", async () => {
+  const runtime = create();
+  try {
+    const network = await runtime.network();
+    const helper = network.createHelper({ ring: createRing(), fetch: noFetch });
+    const port = 32143;
+    const route = () => {
+      const listener = network.getListenerSnapshot()[0]!;
+      return network.resolveListener(listener.route)!;
+    };
+    const rebind = () => {
+      helper.handle({ type: "close", id: port });
+      expect(bind(helper, port)).toBe(0);
+    };
+    expect(bind(helper, port)).toBe(0);
+    expect(
+      route().request(
+        {
+          method: "GET",
+          get target() {
+            rebind();
+            return "/";
+          },
+          headers: [],
+          body: null,
+        },
+        { head() {}, data() {}, end() {}, error() {} },
+      ),
+    ).toBe(false);
+    expect(
+      route().connect({
+        get data() {
+          rebind();
+          return ignoreData;
+        },
+        end() {},
+        error() {},
+      }),
+    ).toBeNull();
+    const connected = route().connect({ data() {}, end() {}, error() {} });
+    expect(connected).not.toBeNull();
+    connected?.close();
+  } finally {
     await runtime.dispose();
   }
 });
