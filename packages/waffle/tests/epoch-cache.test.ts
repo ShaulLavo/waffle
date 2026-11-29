@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { EpochCache } from "../fs/epoch-cache";
+import { EpochCache } from "../fs/client/epoch-cache";
 
 test("answers are served only at the epoch they were answered in", () => {
   const cache = new EpochCache<string, number>(8);

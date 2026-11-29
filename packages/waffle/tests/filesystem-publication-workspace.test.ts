@@ -1,3 +1,4 @@
+import { clientAllocator } from "./fixtures/filesystem-client-internals.js";
 import { workspaceFilesystemHost } from "../testing/fixtures/filesystem-host.js";
 import {
   FilesystemRequestAllocator,
@@ -298,7 +299,7 @@ async function privateWorkspace(backend: MemoryBackend = new MemoryBackend()) {
     connection,
     client,
     memory: connection.requests,
-    allocator: Reflect.get(client, "requests") as FilesystemRequestAllocator,
+    allocator: clientAllocator(client),
     async close(stopped = false) {
       if (!stopped) await stopWorkspaceBridge(connection);
       client.dispose();

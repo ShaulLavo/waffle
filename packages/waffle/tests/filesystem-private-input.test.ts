@@ -1,3 +1,4 @@
+import { clientAllocator } from "./fixtures/filesystem-client-internals.js";
 import { expect, test } from "bun:test";
 import {
   FilesystemClient,
@@ -777,7 +778,7 @@ test("an admitted client section fences retirement and refunds any late private 
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const exit = peer.beginTransfer();
     revokeFilesystem(peer.connection);
     f.service.sweep();
@@ -998,7 +999,7 @@ test("a mismatched payload closes the transport without a per-message refund", a
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const charged = requestBudgetBytes(memory.budget);
     const wrong = new ArrayBuffer(69_999);
@@ -1020,7 +1021,7 @@ test("a missing payload closes the transport as a protocol failure", async () =>
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     postRaw(peer.connection, buffer);
     await until(() => !!requestTransportError(memory), "protocol close");
@@ -1036,7 +1037,7 @@ test("malformed lengths in private content complete with errno 28 and refund", a
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const cells = requestCells(buffer);
     cells[1] = 70_001;
@@ -1060,7 +1061,7 @@ test("a duplicate pending private request is a protocol failure and earns no ref
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     f.backend.gatePrepare = true;
     const buffer = allocator.allocate(1024, 70_000);
     const packed = pack({ operation: "gated", args: [] });
@@ -1124,7 +1125,7 @@ test("a replayed private message after completion and block reuse is stale", asy
   const peer = f.peer();
   try {
     const memory = peer.connection.requests;
-    const allocator = Reflect.get(peer, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(peer);
     const buffer = allocator.allocate(1024, 70_000);
     const cells = requestCells(buffer);
     const packed = pack({ operation: "echo-other", args: [] });
