@@ -1,5 +1,5 @@
-import type { MemoryBudget, MemoryLease, MemoryReference } from "./memory-budget.js";
-import { admittedLease } from "./memory-admission.js";
+import type { MemoryBudget, MemoryLease, MemoryReference } from "../memory-budget.js";
+import { admittedLease } from "../memory-admission.js";
 
 // Declared control allowance, not a measurement of JavaScript heap usage.
 const ROOT_OWNER_UNITS = 512;
