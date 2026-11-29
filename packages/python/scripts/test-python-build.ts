@@ -1,7 +1,16 @@
 import { validateProgramDerivation } from "../../../tools/program-derivation.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -264,8 +273,35 @@ test("payload validation rejects changed bytes, extra files, traversal and symbo
   assert.throws(() => validatePythonPayload(output));
 });
 
+function createDisassemblerStub(context: TestContext): string {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const sdk = mkdtempSync(resolve(parent, "python-build-sdk-"));
+  context.after(() => rmSync(sdk, { recursive: true, force: true }));
+  mkdirSync(resolve(sdk, "bin"), { recursive: true });
+  const objdump = resolve(sdk, "bin/llvm-objdump");
+  writeFileSync(
+    objdump,
+    `#!/bin/bash
+case "$1" in
+  --disassemble-symbols=_start) printf '  call 2\\n  call 3\\n  call 5\\n' ;;
+  --disassemble-symbols=__waffle_init_command_cwd) printf '  call 0\\n  call 4\\n' ;;
+esac
+`,
+  );
+  chmodSync(objdump, 0o755);
+  return sdk;
+}
+
+function resolveTestSdk(context: TestContext): string {
+  const current = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
+  if (existsSync(resolve(current, "bin/llvm-objdump"))) return current;
+  return createDisassemblerStub(context);
+}
+
 test("a validated artifact stages without building and rejects legacy or altered interpreters", (context) => {
   const { directory, output, put } = fixture(context);
+  const sdk = resolveTestSdk(context);
   const interpreter = sharedCommandCwdFixture();
   put("artifact/python.wasm", interpreter);
   put("artifact/python.NOTICES.txt", "license text");
@@ -287,7 +323,7 @@ test("a validated artifact stages without building and rejects legacy or altered
     }),
   );
   const staged = resolve(directory, "staged");
-  stagePythonArtifact(output, staged);
+  stagePythonArtifact(output, staged, sdk);
   assert.deepEqual(
     regularFiles(staged),
     regularFiles(output).concat(["python-program.json", "python.wasm.gz", "python.wasm.br"]).sort(),
@@ -327,16 +363,16 @@ test("a validated artifact stages without building and rejects legacy or altered
     }),
   );
   assert.throws(
-    () => stagePythonArtifact(output, resolve(directory, "stale-startup")),
+    () => stagePythonArtifact(output, resolve(directory, "stale-startup"), sdk),
     /Legacy Python PWD startup patch/,
   );
   put("artifact/python.wasm", cappedWasiFixture);
   assert.throws(
-    () => stagePythonArtifact(output, resolve(directory, "missing-shared-cwd")),
+    () => stagePythonArtifact(output, resolve(directory, "missing-shared-cwd"), sdk),
     /missing runtime_proc\.cwd import/,
   );
   put("artifact/python.wasm", Uint8Array.from(interpreter).slice(0, -1));
-  assert.throws(() => stagePythonArtifact(output, resolve(directory, "altered")));
+  assert.throws(() => stagePythonArtifact(output, resolve(directory, "altered"), sdk));
 });
 
 test("source correspondence checks reject a changed pinned input", (context) => {
