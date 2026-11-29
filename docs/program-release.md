@@ -112,6 +112,10 @@ The `Program family release` workflow checks out an annotated `programs-v<versio
 default closure includes base, Git, GitHub CLI, curl, and Python. The Python route builds and
 qualifies CPython, then stages the package against the producer receipt's SHA-256 digest.
 
+To qualify and publish all 15 in-repo packages under one tag, set `families` to
+`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `diffutils`.
+Use the same selection when retrying that tag.
+
 Qualification uploads both the staged source closure and the verified npm closure. The optional
 publish job downloads both artifacts by ID and verifies the retained npm archives. It makes
 `SOURCE-SHA256SUMS` and every corresponding-source archive publicly readable on the tag's

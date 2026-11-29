@@ -153,6 +153,9 @@ async function run(): Promise<void> {
     if (link.adoptLinkPlan !== link.PreparedLinkPlan.adopt || link.prepareLinkPlan !== link.PreparedLinkPlan.prepare)
       throw new Error("packed link exports changed");
     if ("toSource" in link.PreparedLinkPlan.prototype) throw new Error("legacy link transport remains");
+    const protocol = await import("@waffle-os/runtime/adapter/net");
+    for (const name of ["OK", "TCP_PENDING", "AGAIN", "BADF", "ERROR", "UNSUPPORTED", "CONN_BASE", "FETCH_WINDOW", "MAX_RECORD"])
+      if (typeof protocol[name] !== "number") throw new Error("missing packed network protocol constant " + name);
     const { loadBufferNetworkModule } = await import("./node_modules/@waffle-os/runtime/dist/browser/net/buffer-module.js");
     const buffer = (await loadBufferNetworkModule()).create();
     try { if (buffer.call("net_pair") < 1) throw Error("packed translated dynamic import failed"); } finally { buffer.dispose(); }

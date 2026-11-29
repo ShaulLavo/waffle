@@ -12,7 +12,26 @@ export {
   type NetOutboundTarget,
   type NetConnectErrorCode,
 } from "../browser/net/helper.js";
-export { type NetRequest, Kind, AGAIN, BADF, ERROR, UNSUPPORTED } from "../browser/net/protocol.js";
+export {
+  AGAIN,
+  BADF,
+  CONN_BASE,
+  ERROR,
+  FETCH_WINDOW,
+  Kind,
+  MAX_RECORD,
+  OK,
+  TCP_PENDING,
+  UNSUPPORTED,
+  type FetchHead,
+  type NetError,
+  type NetRequest,
+  type NewConn,
+  type PeerAddr,
+  type SocketAddr,
+  type TcpCommand,
+  type TcpRequest,
+} from "../browser/net/protocol.js";
 export { NetHost } from "../browser/net/host.js";
 export { createRuntimeNetwork } from "../browser/net/runtime.js";
 export { ResponseParser, serializeRequest } from "../browser/net/http1.js";
