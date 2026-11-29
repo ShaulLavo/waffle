@@ -1,6 +1,17 @@
-import { INDEXEDDB_FORMAT } from "../vfs-format.js";
+import { decodeSnapshotWithFormat } from "../storage.js";
+import {
+  INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
+  LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+  LEGACY_INDEXEDDB_V1_FORMAT,
+} from "../vfs-format.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
-import { request } from "./indexeddb-open.js";
+import { hasExpectedStores, INDEXEDDB_SCHEMA_VERSION, request } from "./indexeddb-open.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "./namespace-budget.js";
 
 const DISCOVERY_OPEN_TIMEOUT_MS = 1000;
 
@@ -27,44 +38,54 @@ export function existingDatabase(name: string): Promise<IDBDatabase | undefined>
 
 export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
   if (!database.objectStoreNames.contains("metadata")) return false;
-  const format = await request(
-    database.transaction("metadata").objectStore("metadata").get("format"),
-  );
+  const metadata = database.transaction("metadata").objectStore("metadata");
+  const [owner, format] = await Promise.all([
+    request<unknown>(metadata.get(INDEXEDDB_WORKSPACE_OWNER_KEY)),
+    request<unknown>(metadata.get("format")),
+  ]);
   if (
+    owner === INDEXEDDB_WORKSPACE_OWNER ||
     format === INDEXEDDB_FORMAT ||
-    (typeof format === "string" && format.startsWith("waffle-indexeddb-"))
+    format === LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT ||
+    format === LEGACY_INDEXEDDB_V1_FORMAT
   )
     return true;
-  if ((database.version !== 1 && database.version !== 2) || database.objectStoreNames.length !== 3)
-    return false;
-  if (!["journal", "data"].every((name) => database.objectStoreNames.contains(name))) return false;
-  const metadata = database.transaction("metadata").objectStore("metadata");
-  const [epoch, keys] = await Promise.all([
-    request(metadata.get("epoch")),
-    request(metadata.getAllKeys(undefined, 8)),
+  if (database.version !== 1 && database.version !== INDEXEDDB_SCHEMA_VERSION) return false;
+  if (!hasExpectedStores(database)) return false;
+  return hasWorkspaceSnapshot(database.transaction("metadata").objectStore("metadata"));
+}
+
+async function hasWorkspaceSnapshot(metadata: IDBObjectStore): Promise<boolean> {
+  const snapshots = await Promise.all([
+    request<unknown>(metadata.get(0)),
+    request<unknown>(metadata.get(1)),
   ]);
-  return (
-    typeof epoch === "number" &&
-    Number.isSafeInteger(epoch) &&
-    epoch > 0 &&
-    keys.some((key) => key === 0 || key === 1) &&
-    keys.every(
-      (key) =>
-        key === 0 ||
-        key === 1 ||
-        key === "epoch" ||
-        key === "lastExclusiveEpoch" ||
-        key === "active" ||
-        key === "identity" ||
-        key === "format",
-    )
-  );
+  const bounds = {
+    maxJsonBytes: RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    legacyMaxJsonBytes: LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+  };
+  for (const snapshot of snapshots) {
+    if (await decodeSnapshotWithFormat(snapshot, bounds)) return true;
+  }
+  return false;
 }
 
 async function discoverName(name: string): Promise<string | undefined> {
   const inspected = Promise.withResolvers<string | undefined>();
-  const timer = setTimeout(() => inspected.resolve(undefined), DISCOVERY_OPEN_TIMEOUT_MS);
-  void identifyName(name).then(inspected.resolve, inspected.reject);
+  let opening = true;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    // A native delete can hold up even an unversioned open. Keep its name as a discovery hint.
+    inspected.resolve(opening ? name : undefined);
+  }, DISCOVERY_OPEN_TIMEOUT_MS);
+  const inspect = async () => {
+    const database = await existingDatabase(name);
+    opening = false;
+    if (!database) return;
+    return identifyName(database, timedOut);
+  };
+  void inspect().then(inspected.resolve, inspected.reject);
   try {
     return await inspected.promise;
   } finally {
@@ -72,12 +93,10 @@ async function discoverName(name: string): Promise<string | undefined> {
   }
 }
 
-async function identifyName(name: string): Promise<string | undefined> {
-  const database = await existingDatabase(name);
-  if (!database) return;
+async function identifyName(database: IDBDatabase, timedOut: boolean): Promise<string | undefined> {
   const failures: unknown[] = [];
   try {
-    if (await isWorkspace(database)) return name;
+    if (!timedOut && (await isWorkspace(database))) return database.name;
   } catch (error) {
     failures.push(error);
   } finally {

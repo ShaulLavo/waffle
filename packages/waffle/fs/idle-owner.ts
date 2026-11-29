@@ -147,14 +147,10 @@ class IdleOwner<V extends IdleView = IdleView> implements IdleWorkspace {
     return this.removeStorage();
   }
 
-  protected removeStorage(
-    options: DeleteWorkspaceOptions = {},
-    removeOpfs?: () => Promise<unknown>,
-  ): Promise<IdleDeleteResult> {
+  protected removeStorage(options: DeleteWorkspaceOptions = {}): Promise<IdleDeleteResult> {
     if (this.closing) return Promise.reject(new Error("Idle workspace is closed"));
     const deletion = deleteFromHandle(async (blocked) => {
       await this.finish(async () => {
-        await removeOpfs?.();
         await deleteNative(this.name, blocked);
       }, options);
       return "deleted";
@@ -212,7 +208,7 @@ class WritableIdleOwner extends IdleOwner<WritableView> implements WritableIdleW
     backend: PersistentBackend,
     claim: ReturnType<IdleInspection["keepClaim"]>,
     signal: AbortSignal | undefined,
-    private readonly removeOpfs: (() => Promise<unknown>) | undefined,
+    private readonly created: boolean,
   ) {
     super(name, writableView(backend), claim, signal, false);
   }
@@ -264,9 +260,9 @@ class WritableIdleOwner extends IdleOwner<WritableView> implements WritableIdleW
   }
 
   delete(options?: DeleteWorkspaceOptions): Promise<IdleDeleteResult> {
-    if (!this.removeOpfs)
+    if (!this.created)
       return Promise.reject(new TypeError("Full rollback requires a create-new workspace"));
-    return this.removeStorage(options, this.removeOpfs);
+    return this.removeStorage(options);
   }
 
   private async mutate(
@@ -437,7 +433,7 @@ async function handoffWritable(
       backend,
       inspection.keepClaim(),
       options.signal,
-      options.create === "new" ? async () => inspection.opfs?.remove() : undefined,
+      options.create === "new",
     );
     return owner;
   } catch (error) {
@@ -460,7 +456,7 @@ async function openNew(
     inspection.closeDatabase(existing);
     return "exists";
   }
-  if (await inspection.opfs?.exists()) return "exists";
+  if (await inspection.opfs?.inspect()) return "exists";
   const creation = new NativeUpgradeOpening(indexedDB, name, false, true, inspection.signal);
   let handedOff = false;
   try {

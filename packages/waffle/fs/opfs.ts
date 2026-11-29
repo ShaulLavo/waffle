@@ -111,9 +111,38 @@ export function opfsWorkspaceDirectoryName(name: string): string {
   return `bun-wasm-${encodeName(name)}`;
 }
 interface OpfsIdleClaim {
-  exists(): Promise<boolean>;
-  remove(): Promise<"deleted" | "missing">;
+  inspect(): Promise<(() => Promise<"deleted" | "missing">) | undefined>;
   release(): Promise<void>;
+}
+
+async function inspectWorkspaceDirectory(
+  directory: string,
+  root: FileSystemDirectoryHandle | undefined,
+  storage: StorageManager | undefined,
+): Promise<(() => Promise<"deleted" | "missing">) | undefined> {
+  let inspectedRoot: FileSystemDirectoryHandle | undefined;
+  try {
+    inspectedRoot = root ?? (await storage?.getDirectory?.());
+  } catch (error) {
+    throw translate(error, "inspect");
+  }
+  if (!inspectedRoot) return;
+  try {
+    await inspectedRoot.getDirectoryHandle(directory);
+  } catch (error) {
+    if (missing(error)) return;
+    throw translate(error, "inspect");
+  }
+  const parent = inspectedRoot;
+  return async () => {
+    try {
+      await parent.removeEntry(directory, { recursive: true });
+      return "deleted";
+    } catch (error) {
+      if (missing(error)) return "missing";
+      throw translate(error, "delete");
+    }
+  };
 }
 function payloadName(key: string): string {
   return `p-${encodeName(key)}`;
@@ -242,31 +271,8 @@ export class OpfsStorage implements StorageBackend {
     );
     if (lease === "busy") return "busy";
     const directory = opfsWorkspaceDirectoryName(name);
-    // WebKit pages may have no OPFS access even when the storage API is present.
-    const getRoot = () => options.root ?? storage?.getDirectory?.().catch(() => undefined);
     return {
-      async exists() {
-        const root = await getRoot();
-        if (!root) return false;
-        try {
-          await root.getDirectoryHandle(directory);
-          return true;
-        } catch (error) {
-          if (missing(error)) return false;
-          throw translate(error, "inspect");
-        }
-      },
-      async remove() {
-        const root = await getRoot();
-        if (!root) return "missing";
-        try {
-          await root.removeEntry(directory, { recursive: true });
-          return "deleted";
-        } catch (error) {
-          if (missing(error)) return "missing";
-          throw translate(error, "delete");
-        }
-      },
+      inspect: () => inspectWorkspaceDirectory(directory, options.root, storage),
       release: () => lease.release(),
     };
   }

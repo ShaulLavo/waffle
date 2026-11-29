@@ -194,6 +194,7 @@ function idleFixture() {
     return request;
   }
   const database = {
+    name: "idle",
     version: 1,
     objectStoreNames: {
       length: 3,
@@ -207,7 +208,7 @@ function idleFixture() {
       if (operationFailure) throw operationFailure.value;
       return {
         objectStore: () => ({
-          get: () => nativeRequest(INDEXEDDB_FORMAT),
+          get: (key: IDBValidKey) => nativeRequest(key === "format" ? INDEXEDDB_FORMAT : undefined),
           getAllKeys: () => nativeRequest([]),
         }),
       };

@@ -11,6 +11,7 @@ import {
 } from "./indexeddb-chunks.js";
 import {
   INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
   LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
   LEGACY_INDEXEDDB_V1_FORMAT,
   LEGACY_STAGED_FORMAT,
@@ -82,9 +83,11 @@ export function validateDatabaseLayout(
   const validCommittedFormat =
     format === STAGED_FORMAT || (allowLegacy && format === LEGACY_STAGED_FORMAT);
   if (committed && !empty && !validCommittedFormat) invalidCommit();
+  const markedWorkspace = keys.includes(INDEXEDDB_WORKSPACE_OWNER_KEY);
   const validOrdinaryFormat =
-    format === INDEXEDDB_FORMAT || (allowLegacy && isLegacyOrdinaryFormat(format));
-  if (!committed && keys.includes("format") && !validOrdinaryFormat)
+    format === INDEXEDDB_FORMAT ||
+    (allowLegacy && !markedWorkspace && isLegacyOrdinaryFormat(format));
+  if (!committed && (markedWorkspace || keys.includes("format")) && !validOrdinaryFormat)
     throw new VfsError(
       "INVALID_VFS_FORMAT",
       "indexeddb",
@@ -100,6 +103,7 @@ export function validateDatabaseLayout(
     "identity",
   ];
   if (committed) allowed.push("commit");
+  if (!committed) allowed.push(INDEXEDDB_WORKSPACE_OWNER_KEY);
   if (keys.some((key) => !allowed.includes(key)))
     throw new VfsError("INVALID_VFS_FORMAT", "indexeddb", "Incompatible IndexedDB metadata layout");
   return empty;
