@@ -743,16 +743,13 @@ export class OpfsStorage implements StorageBackend {
     // A torn initial empty baseline means no payload write or committed namespace ever started.
     if (!snapshots.length && existed)
       await this.metadata.removeEntry("snapshot-initial.json").catch(() => {});
-    // Write the mandatory new format marker BEFORE publishing any migrated generation so old
-    // runtimes refuse even while an old recovery snapshot still sits beside it.
-    if (!currentFormatPresent) {
-      await this.write(
-        await this.metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true }),
-        new Uint8Array(),
-        true,
-      );
-    }
+    // Encode and validate any legacy migration BEFORE writing the v2 format fence, then write
+    // the mandatory new format marker BEFORE publishing the migrated generation so old runtimes
+    // refuse as soon as any v2 snapshot exists while failed validation leaves no orphan fence.
     const newest = snapshots[0];
+    let pendingMigration:
+      | { readonly name: string; readonly index: PersistedIndex; readonly record: Uint8Array }
+      | undefined;
     if (newest?.legacy) {
       const migrated: PersistedIndex = {
         version: 1,
@@ -773,17 +770,31 @@ export class OpfsStorage implements StorageBackend {
           "Migrated OPFS snapshot metadata exceeds durable recovery bound",
         );
       }
+      pendingMigration = { name: migratedName, index: migrated, record };
+    }
+    if (!currentFormatPresent) {
+      await this.write(
+        await this.metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true }),
+        new Uint8Array(),
+        true,
+      );
+    }
+    if (pendingMigration) {
       try {
         await this.write(
-          await this.metadata.getFileHandle(migratedName, { create: true }),
-          record,
+          await this.metadata.getFileHandle(pendingMigration.name, { create: true }),
+          pendingMigration.record,
           true,
         );
       } catch (error) {
-        await this.metadata.removeEntry(migratedName).catch(() => {});
+        await this.metadata.removeEntry(pendingMigration.name).catch(() => {});
         throw translate(error, "migrate snapshot");
       }
-      snapshots.unshift({ name: migratedName, index: migrated, legacy: false });
+      snapshots.unshift({
+        name: pendingMigration.name,
+        index: pendingMigration.index,
+        legacy: false,
+      });
     }
     if (legacyFormatPresent) {
       await this.metadata.removeEntry(`format-${LEGACY_OPFS_FORMAT}`).catch(() => {});

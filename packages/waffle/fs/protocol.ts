@@ -504,22 +504,52 @@ export function wakeTransport(connection: FilesystemIdentity): void {
 }
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-export function pack(value: unknown): Uint8Array {
-  const rawStrings: Uint8Array[] = [];
-  const jsonBytes = encoder.encode(
+export function packJsonFragment(value: unknown, rawStrings: Uint8Array[]): Uint8Array {
+  return encoder.encode(
     JSON.stringify(value, (key, item: unknown) => storedTransportValue(key, item, rawStrings)),
   );
-  if (!rawStrings.length) return jsonBytes;
+}
+export function packedPathWireDelta(
+  path: string,
+  rawCount: number,
+): { readonly bytes: number; readonly rawAdded: number } {
+  if (hasLoneSurrogate(path) && isCanonicalPath(path)) {
+    const raw = encodePathBytes(path);
+    const jsonBytes = 9 + String(rawCount).length; // `{"$raw":<index>}`
+    const headerDelta = rawCount === 0 ? 5 : 0;
+    return { bytes: jsonBytes + headerDelta + 4 + raw.byteLength, rawAdded: 1 };
+  }
+  return { bytes: encoder.encode(JSON.stringify(path)).byteLength, rawAdded: 0 };
+}
+export function framePackedPayload(
+  jsonChunks: readonly Uint8Array[],
+  jsonByteLength: number,
+  rawStrings: readonly Uint8Array[],
+): Uint8Array<ArrayBuffer> {
+  if (!rawStrings.length) {
+    const out = new Uint8ArrayConstructor(jsonByteLength);
+    let offset = 0;
+    for (let index = 0; index < jsonChunks.length; index++) {
+      const chunk = jsonChunks[index]!;
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
   let tailLength = 0;
   for (let index = 0; index < rawStrings.length; index++) {
     tailLength += 4 + rawStrings[index]!.length;
   }
-  const framed = new Uint8ArrayConstructor(5 + jsonBytes.length + tailLength);
+  const framed = new Uint8ArrayConstructor(5 + jsonByteLength + tailLength);
   framed[0] = 0;
   const view = new DataView(framed.buffer);
-  view.setUint32(1, jsonBytes.length, true);
-  framed.set(jsonBytes, 5);
-  let at = 5 + jsonBytes.length;
+  view.setUint32(1, jsonByteLength, true);
+  let at = 5;
+  for (let index = 0; index < jsonChunks.length; index++) {
+    const chunk = jsonChunks[index]!;
+    framed.set(chunk, at);
+    at += chunk.byteLength;
+  }
   for (let index = 0; index < rawStrings.length; index++) {
     const raw = rawStrings[index]!;
     view.setUint32(at, raw.length, true);
@@ -527,6 +557,12 @@ export function pack(value: unknown): Uint8Array {
     at += 4 + raw.length;
   }
   return framed;
+}
+export function pack(value: unknown): Uint8Array {
+  const rawStrings: Uint8Array[] = [];
+  const jsonBytes = packJsonFragment(value, rawStrings);
+  if (!rawStrings.length) return jsonBytes;
+  return framePackedPayload([jsonBytes], jsonBytes.length, rawStrings);
 }
 function storedTransportValue(_key: string, item: unknown, rawStrings: Uint8Array[]): unknown {
   if (item === undefined) return { $undefined: true };
@@ -604,10 +640,12 @@ function transportRecord(
   if (!Array.isArray(value)) throw new FilesystemError(28, "invalid record transport value");
   const entries: [string, unknown][] = [];
   for (const entry of value) {
-    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string")
+    if (!Array.isArray(entry) || entry.length !== 2)
       throw new FilesystemError(28, "invalid record transport entry");
+    const rawKey = typeof entry[0] === "string" ? entry[0] : transportValue(entry[0], rawStrings);
+    if (typeof rawKey !== "string") throw new FilesystemError(28, "invalid record transport entry");
     const decoded = transportValue(entry[1], rawStrings);
-    if (decoded !== undefined) entries.push([entry[0], decoded]);
+    if (decoded !== undefined) entries.push([rawKey, decoded]);
   }
   return Object.fromEntries(entries);
 }

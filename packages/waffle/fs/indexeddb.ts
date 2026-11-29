@@ -1911,25 +1911,37 @@ async function ensureUpgradedAndMigrated(
     throw new IndexedDBStorageBusyError();
   }
   const ownedWriter = writer;
+  const debts: Promise<void>[] = [];
+  const trackDebt = (debt: Promise<void>) => {
+    debts.push(debt);
+    options.retainOpeningDebt?.(debt);
+  };
   const releaseAll = async () => {
     await ownedWriter.release().catch(() => {});
     await maintenance.release().catch(() => {});
   };
+  const releaseAfterDebts = (awaitDebt: boolean): Promise<void> => {
+    const retirement = Promise.allSettled(debts).then(releaseAll, releaseAll);
+    options.retainOpeningDebt?.(retirement);
+    if (awaitDebt) return retirement;
+    void retirement.catch(() => {});
+    return Promise.resolve();
+  };
   if (options.createIfMissing === false) {
     const check = new NativeDatabaseOpening(factory, name, signal, undefined, {
-      retainOpeningDebt: options.retainOpeningDebt,
+      retainOpeningDebt: trackDebt,
     });
     let existing: IDBDatabase | undefined;
     try {
       existing = await check.ready;
     } catch (error) {
       await check.retire().catch(() => {});
-      await releaseAll();
+      await releaseAfterDebts(false);
       throw error;
     }
     await check.retire().catch(() => {});
     if (!existing) {
-      await releaseAll();
+      await releaseAfterDebts(true);
       throw new IndexedDBStorageMissingError();
     }
   }

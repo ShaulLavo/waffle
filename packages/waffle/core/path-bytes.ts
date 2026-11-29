@@ -115,6 +115,13 @@ export function hasLoneSurrogate(text: string): boolean {
 /** Lossless WTF-8 byte length of any JS string (lone surrogates take 3 bytes, pairs take 4). */
 export { utf8ByteLength as wtf8ByteLength } from "./utf8-size.js";
 
+function surrogatePairCodePointAt(text: string, index: number, unit: number): number {
+  if (unit < 0xd800 || unit > 0xdbff) return -1;
+  const next = text.charCodeAt(index + 1);
+  if (next < 0xdc00 || next > 0xdfff) return -1;
+  return 0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00);
+}
+
 /** Lossless WTF-8 encoding of any JS string, preserving unpaired surrogates as 3-byte sequences. */
 function encodeWtf8(text: string): Uint8Array<ArrayBuffer> {
   const output = new Uint8Array(utf8ByteLength(text));
@@ -130,17 +137,14 @@ function encodeWtf8(text: string): Uint8Array<ArrayBuffer> {
       output[at++] = 0x80 | (unit & 0x3f);
       continue;
     }
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        const point = 0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00);
-        output[at++] = 0xf0 | (point >> 18);
-        output[at++] = 0x80 | ((point >> 12) & 0x3f);
-        output[at++] = 0x80 | ((point >> 6) & 0x3f);
-        output[at++] = 0x80 | (point & 0x3f);
-        index++;
-        continue;
-      }
+    const point = surrogatePairCodePointAt(text, index, unit);
+    if (point >= 0) {
+      output[at++] = 0xf0 | (point >> 18);
+      output[at++] = 0x80 | ((point >> 12) & 0x3f);
+      output[at++] = 0x80 | ((point >> 6) & 0x3f);
+      output[at++] = 0x80 | (point & 0x3f);
+      index++;
+      continue;
     }
     output[at++] = 0xe0 | (unit >> 12);
     output[at++] = 0x80 | ((unit >> 6) & 0x3f);
@@ -171,13 +175,10 @@ export function pathLogicalUnits(path: string): number {
   let units = 0;
   for (let at = 0; at < path.length; at++) {
     const unit = path.charCodeAt(at);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = path.charCodeAt(at + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        units += 2;
-        at++;
-        continue;
-      }
+    if (surrogatePairCodePointAt(path, at, unit) >= 0) {
+      units += 2;
+      at++;
+      continue;
     }
     if (unit === 0xdced && isWtf8SurrogateEscapeAt(path, at)) at += 2;
     units++;

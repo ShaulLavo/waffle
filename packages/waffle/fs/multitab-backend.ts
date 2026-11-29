@@ -16,6 +16,7 @@ import {
   FilesystemError,
   errno as errorToErrno,
   pack,
+  packedPathWireDelta,
   unpack,
 } from "./protocol.js";
 import {
@@ -5766,12 +5767,15 @@ export class MultiTabBackend implements FilesystemBackend {
     if (op === "listFiles") {
       const remaining = Math.max(0, MAX_STAGED_DOWNLOAD_BYTES - this.hostUsedDownloadBytes);
       let actualWire = 2; // "[]"
+      let rawCount = 0;
       let first = true;
       const files = persistent.fs.collectBoundedFilePaths(
         (args[0] as string | undefined) ?? "/",
         (path) => {
-          // Charge actual packed UTF-8 wire bytes as each path is visited (Rev 24 §4.4).
-          actualWire += pack(path).byteLength + (first ? 0 : 1);
+          // Charge actual packed UTF-8 + raw-tail wire bytes as each path is visited (Rev 24 §4.4).
+          const delta = packedPathWireDelta(path, rawCount);
+          rawCount += delta.rawAdded;
+          actualWire += delta.bytes + (first ? 0 : 1);
           first = false;
           if (actualWire > MAX_STAGED_DOWNLOAD_BYTES) {
             throw new FilesystemError(22, "wire response exceeds 32 MiB cap");

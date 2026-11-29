@@ -7,6 +7,7 @@ import {
   pathByteLength,
   writePathBytes,
 } from "../core/path-bytes.js";
+import { pack, unpack } from "../fs/protocol.js";
 
 test("path bytes distinguish invalid bytes, valid scalars, BOM and UTF-8 boundary sequences", () => {
   const examples = [
@@ -68,4 +69,11 @@ test("filesystem string ingress rejects alternate escape spellings before mutati
   expect(fs.listFiles()).toEqual(["/é"]);
   expect(fs.lookup("/link", false)).toBeUndefined();
   expect(fs.lookup("/new")).toBeUndefined();
+});
+
+test("transport pack/unpack preserves escaped record objects with raw-byte property keys", () => {
+  const rawKey = decodePathBytes(Uint8Array.of(0x80, 0x81));
+  const value = { $raw: 1, [rawKey]: "value", nested: { $record: true, [rawKey]: 2 } };
+  const unpacked = unpack(pack(value));
+  expect(unpacked).toEqual(value);
 });

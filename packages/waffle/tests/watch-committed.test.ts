@@ -16,7 +16,13 @@ import {
   type FilesystemConnection,
 } from "../fs/protocol.js";
 import { WatchService } from "../fs/watch-service.js";
-import { ORDINARY_WATCH_LIMITS, type WatchResourceLimits } from "../fs/watch-account.js";
+import { WatchRouting } from "../fs/watch-routing.js";
+import {
+  ORDINARY_WATCH_LIMITS,
+  RootWatchAccount,
+  type WatchResourceLimits,
+} from "../fs/watch-account.js";
+import { pathByteLength, pathLogicalUnits, projectLegacyPath } from "../core/path-bytes.js";
 import { Wasi } from "../core/wasi.js";
 import {
   FilesystemError,
@@ -1675,4 +1681,47 @@ test("watch_next delivers every denied watch ID across capped drains without clo
   expect(seen.size).toBe(256);
   h.backend.execute("setMode", [dirHandle, 0o700], new Uint8Array());
   for (const id of ids) expect(h.guest.close(id)).toBe(0);
+});
+
+test("watch routing and delivery accept migrated legacy paths within 4096 logical units even when UTF-16 length exceeds 4096", () => {
+  const segment = projectLegacyPath("\ud800".repeat(80));
+  expect(segment.length).toBe(240);
+  expect(pathLogicalUnits(segment)).toBe(80);
+  const segments = Array.from({ length: 20 }, () => segment);
+  const relPath = segments.join("/");
+  expect(relPath.length).toBeGreaterThan(4096);
+  expect(pathLogicalUnits(relPath)).toBeLessThanOrEqual(4096);
+  expect(pathByteLength(relPath)).toBeLessThanOrEqual(12288);
+
+  const account = new RootWatchAccount(ORDINARY_WATCH_LIMITS);
+  const routing = new WatchRouting(account);
+  try {
+    routing.push(1n, relPath);
+    expect(routing.pop()).toEqual({ id: 1n, path: relPath });
+    const tooLong = projectLegacyPath("\ud800".repeat(4097));
+    expect(() => routing.push(1n, tooLong)).toThrow(expect.objectContaining({ errno: 6 }));
+  } finally {
+    routing.close();
+  }
+
+  const backend = new MemoryBackend();
+  const service = new WatchService(backend);
+  const root = backend.execute("preopen", ["/"], new Uint8Array()) as number;
+  const watchId = service.open(1, root, true, () => false);
+  const parentDir = `/${segments.slice(0, -1).join("/")}`;
+  backend.execute("mkdirp", [parentDir], new Uint8Array());
+  service.drainHeld(1).release();
+  backend.execute("writeFile", [`/${relPath}`, false], new Uint8Array([1]));
+  const drained = service.drainHeld(1);
+  try {
+    const forWatch = drained.entries.filter((e) => e.id === watchId);
+    const names = forWatch.flatMap((e) =>
+      "batch" in e && e.batch.kind === "events" ? e.batch.events.map((ev) => ev.name) : [],
+    );
+    expect(names).toContain(relPath);
+    expect(forWatch.some((e) => "batch" in e && e.batch.kind === "overflow")).toBe(false);
+  } finally {
+    drained.release();
+    service.closeOwner(1);
+  }
 });

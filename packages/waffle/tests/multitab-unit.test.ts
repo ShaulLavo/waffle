@@ -28,8 +28,11 @@ import {
   FilesystemError,
   createFilesystemConnection,
   createProcessFilesystemIdentity,
+  packedPathWireDelta,
   revokeFilesystemService,
+  unpack,
 } from "../fs/protocol.js";
+import { decodePathBytes } from "../core/path-bytes.js";
 import { readIndexedDBEpochMetadata } from "../fs/indexeddb.js";
 import type { PersistenceBatch, PersistedIndex, StorageBackend } from "../fs/storage.js";
 import { NetHost } from "../browser/net/host.js";
@@ -903,6 +906,56 @@ describe("multitab protocol primitives", () => {
       expect((err as FilesystemError).errno).toBe(6);
     }
     expect(budgetUsed).toBe(0);
+  });
+
+  test("BoundedWireBuilder frames raw-byte fragments as one top-level binary payload", () => {
+    const rawA = decodePathBytes(Uint8Array.of(0x80, 0x61));
+    const rawB = decodePathBytes(Uint8Array.of(0x81, 0x62));
+    let used = 0;
+    const builder = new BoundedWireBuilder(
+      MAX_STAGED_DOWNLOAD_BYTES,
+      (delta) => {
+        used += delta;
+        return true;
+      },
+      (all) => {
+        used -= all;
+      },
+    );
+    builder.appendText("[");
+    builder.appendPacked({ name: rawA, kind: "file", ino: 2 });
+    builder.appendText(",");
+    builder.appendPacked({ name: rawB, kind: "symlink", ino: 3, target: `/${rawA}` });
+    builder.appendText("]");
+    const { bytes, reservedBytes } = builder.finish();
+    expect(bytes[0]).toBe(0);
+    expect(reservedBytes).toBe(used);
+    expect(unpack(bytes)).toEqual([
+      { name: rawA, kind: "file", ino: 2 },
+      { name: rawB, kind: "symlink", ino: 3, target: `/${rawA}` },
+    ]);
+
+    // Verify listFiles wire-size pre-charging matches BoundedWireBuilder byte-for-byte.
+    const paths = [`/${rawA}`, "/plain.txt", `/${rawB}`];
+    let predicted = 2;
+    let rawCount = 0;
+    const listBuilder = new BoundedWireBuilder(
+      MAX_STAGED_DOWNLOAD_BYTES,
+      () => true,
+      () => {},
+    );
+    listBuilder.appendText("[");
+    for (let i = 0; i < paths.length; i++) {
+      if (i > 0) listBuilder.appendText(",");
+      const delta = packedPathWireDelta(paths[i]!, rawCount);
+      rawCount += delta.rawAdded;
+      predicted += delta.bytes + (i > 0 ? 1 : 0);
+      listBuilder.appendPacked(paths[i]!);
+    }
+    listBuilder.appendText("]");
+    const built = listBuilder.finish().bytes;
+    expect(built.byteLength).toBe(predicted);
+    expect(unpack(built)).toEqual(paths);
   });
 });
 
@@ -5514,6 +5567,58 @@ describe("multitab Rev 24 pause-point & protocol invariants", () => {
       await tabPeer?.close();
       await tabHost?.close();
       await tabSeed?.close();
+    }
+  });
+
+  test("multitab peer readdir, listFiles, and directory lookup preserve raw-byte names and symlink targets", async () => {
+    const broker = new MockLockBroker();
+    const hub = new MockBroadcastHub();
+    const store = new MockSharedStore();
+    const name = `ws-k10-wire-${crypto.randomUUID()}`;
+    const rawDir = decodePathBytes(Uint8Array.of(0x64, 0x80));
+    const rawFile = decodePathBytes(Uint8Array.of(0x66, 0x81));
+    const rawLink = decodePathBytes(Uint8Array.of(0x6c, 0xfe));
+    const rawTarget = `/${rawDir}/${rawFile}`;
+
+    const tabHost = await openTab(broker, hub, store, { clientId: "tab-host", name });
+    const tabPeer = await openTab(broker, hub, store, { clientId: "tab-peer", name });
+    try {
+      await tabHost.client.asyncCall("mkdirp", [`/${rawDir}`]);
+      await tabHost.client.asyncCall(
+        "writeFile",
+        [`/${rawDir}/${rawFile}`, true, false],
+        new TextEncoder().encode("raw-wire-payload"),
+      );
+      const dirHandle = await tabHost.client.asyncCall("preopen", [`/${rawDir}`]);
+      const symlinkErrno = await tabHost.client.asyncCall("symlink", [
+        { parent: dirHandle, name: rawLink },
+        rawTarget,
+      ]);
+      expect(symlinkErrno).toBe(0);
+
+      const peerDirHandle = await tabPeer.client.asyncCall("preopen", [`/${rawDir}`]);
+      const entries = (await tabPeer.client.asyncCall("readdir", [peerDirHandle])) as {
+        name: string;
+        kind: string;
+      }[];
+      expect(entries.map((entry) => entry.name).toSorted()).toEqual(
+        [".", "..", rawFile, rawLink].toSorted(),
+      );
+
+      const files = (await tabPeer.client.asyncCall("listFiles", [`/${rawDir}`])) as string[];
+      expect(files).toEqual([`/${rawDir}/${rawFile}`]);
+
+      const dirLookup = (await tabPeer.client.asyncCall("lookup", [`/${rawDir}`])) as {
+        kind: string;
+        children: Map<string, { kind: string; target?: string }>;
+      };
+      expect(dirLookup.kind).toBe("dir");
+      expect(dirLookup.children.get(rawFile)?.kind).toBe("file");
+      expect(dirLookup.children.get(rawLink)?.kind).toBe("symlink");
+      expect(dirLookup.children.get(rawLink)?.target).toBe(rawTarget);
+    } finally {
+      await tabPeer.close();
+      await tabHost.close();
     }
   });
 });
