@@ -1,6 +1,7 @@
 import type { Runtime } from "@waffle-os/runtime";
 import {
   createSharedControlAllocator,
+  createWorkerProcessTransport,
   WorkerPipeHost,
   type DescriptorBinding,
   type ProcessExit,
@@ -11,7 +12,6 @@ import {
   FilesystemClient,
   createFilesystemDescriptorCodec,
   createRuntimeTerminalCodec,
-  createWorkerProcessTransport,
   workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
