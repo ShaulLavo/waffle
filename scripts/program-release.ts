@@ -20,13 +20,14 @@ import { builtinModules } from "node:module";
 import { basename, dirname, extname, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
+import { assertSamePackagePayload } from "./npm-release-archive.ts";
 import { CommandCleanupError, runOwned } from "../packages/waffle/scripts/owned-command.ts";
 import {
   admitProgramPackage,
   assertPackedSymbols,
   verifyProgramTarball,
 } from "../tools/program-package.ts";
-import { stripWasmNames } from "../tools/program-build-tools.ts";
+import { functionNames, separateWasmNames } from "../tools/program-build-tools.ts";
 import { programBytesIdentity } from "../tools/program-derivation.ts";
 import { releaseDownload } from "../tools/ci-release-download.ts";
 import {
@@ -128,6 +129,7 @@ export interface ReleasedPackage {
   readonly artifacts: { path: string; bytes: number; sha256: string }[];
   /** How each admitted guest is reached: an exported program descriptor, or a static asset URL. */
   readonly guests: GuestReach;
+  readonly preStripSymbols?: Record<string, GuestSymbolProof>;
   readonly spdx: PackageSpdxClosure;
   readonly correspondingSource: CorrespondingSourceReceipt;
   readonly original?: {
@@ -152,6 +154,13 @@ export interface LicenseGateReceipt {
 export interface GuestReach {
   readonly descriptor: string[];
   readonly staticReference: string[];
+}
+
+interface GuestSymbolProof {
+  readonly sha256: string;
+  readonly namedSha256: string;
+  readonly nameOffset: number | null;
+  readonly symbols: Record<string, number>;
 }
 
 export interface RebindMetadata {
@@ -591,7 +600,8 @@ interface StagedPackage {
   readonly artifacts: string[];
 }
 
-function verifyNamedPackage(directory: string, item: StagedPackage, remaining: Set<string>): void {
+function verifyNamedPackage(directory: string, item: StagedPackage, remaining: Set<string>) {
+  const proofs: Record<string, GuestSymbolProof> = {};
   for (const file of item.artifacts.filter((path) => path.endsWith(".wasm"))) {
     const name = `${basename(file, ".wasm")}-named.wasm`;
     assert.ok(remaining.delete(name), `${item.entry.name}: missing named program ${name}`);
@@ -601,25 +611,30 @@ function verifyNamedPackage(directory: string, item: StagedPackage, remaining: S
       Array.isArray(receipt.operations) && receipt.operations[0],
       `${file}: optimizer receipt`,
     );
-    assert.deepEqual(
-      programBytesIdentity(named),
-      receipt.operations[0].output,
-      `${name}: named identity`,
-    );
+    const namedIdentity = programBytesIdentity(named);
+    assert.deepEqual(namedIdentity, receipt.operations[0].output, `${name}: named identity`);
+    const { stripped, nameOffset } = separateWasmNames(named);
     assert.ok(
-      readFileSync(resolve(item.staged, file)).equals(stripWasmNames(named)),
+      readFileSync(resolve(item.staged, file)).equals(stripped),
       `${name}: name stripping differs from the staged guest`,
     );
+    proofs[file] = {
+      sha256: sha256(stripped),
+      namedSha256: namedIdentity.sha256,
+      nameOffset: nameOffset ?? null,
+      symbols: Object.fromEntries(functionNames(new WebAssembly.Module(named))),
+    };
   }
+  return proofs;
 }
 
-function verifyNamedPrograms(directory: string, staged: readonly StagedPackage[]): void {
+function verifyNamedPrograms(directory: string, staged: readonly StagedPackage[]) {
   const remaining = new Set(readdirSync(directory));
-  for (const item of staged) {
-    if (item.entry.name === "@waffle-os/python") continue;
-    verifyNamedPackage(directory, item, remaining);
-  }
+  const proofs = new Map(
+    staged.map((item) => [item.entry.name, verifyNamedPackage(directory, item, remaining)]),
+  );
   assert.equal(remaining.size, 0, `Unexpected named programs: ${Array.from(remaining).join(", ")}`);
+  return proofs;
 }
 
 interface PackPlan {
@@ -671,13 +686,6 @@ function closureUrls(order: WorkspacePackage[], version: string, base: string, r
   return urls;
 }
 
-function listTree(root: string, prefix = ""): string[] {
-  return readdirSync(resolve(root, prefix), { withFileTypes: true }).flatMap((item) => {
-    const path = prefix ? `${prefix}/${item.name}` : item.name;
-    return item.isDirectory() ? listTree(root, path) : [path];
-  });
-}
-
 /** The verification twin may differ from production only in the asset URLs in package.json. */
 export interface PackageArchive {
   readonly name: string;
@@ -696,16 +704,11 @@ export function assertTwin(
     resolve(work, "twin-compare", "production", production.name),
   );
   const right = extract(twin.archive, resolve(work, "twin-compare", "local", twin.name));
-  const files = listTree(left).toSorted();
-  assert.deepEqual(listTree(right).toSorted(), files, `${production.name} twin file list differs`);
   const label = production.name;
   const manifest = readFileSync(resolve(right, "package.json"), "utf8");
   const expected = readFileSync(resolve(left, "package.json"), "utf8");
   assert.equal(toProduction(manifest), expected, `${label} twin manifest differs beyond URLs`);
-  for (const file of files.filter((path) => path !== "package.json")) {
-    const same = readFileSync(resolve(left, file)).equals(readFileSync(resolve(right, file)));
-    assert.ok(same, `${label} twin differs: ${file}`);
-  }
+  assertSamePackagePayload(left, right, `${label} twin`);
 }
 
 function runtimeInput(runtime: RuntimeAsset): RuntimeInput {
@@ -742,11 +745,14 @@ export async function readRuntime(runtime: RuntimeAsset, work: string, control: 
   );
   const hostInterface = assertRuntimeManifest(manifest, "runtime package");
   const version = String(manifest.version);
+  if (input.kind === "local-candidate") {
+    assert.equal(manifest.gitHead, input.sourceCommit, "Runtime candidate gitHead differs");
+  }
   if (input.kind === "published-release") {
     const urlVersion = runtimeUrlVersion(runtime.url);
     assert.equal(version, urlVersion, `Runtime URL names ${urlVersion}, its package is ${version}`);
   }
-  return { path, bytes: bytes.length, version, hostInterface, input };
+  return { path, bytes: bytes.length, version, hostInterface, input, gitHead: manifest.gitHead };
 }
 
 async function fetchOk(url: string, control: Control) {
@@ -1274,6 +1280,7 @@ function releasedPackage(
   urls: Map<string, string>,
   receipt: InstallReceipt,
   compliance: PackageCompliance,
+  preStripSymbols: ReleasedPackage["preStripSymbols"],
 ): ReleasedPackage {
   const bytes = readFileSync(item.archive);
   const waffleHostInterface = assertWaffleFamilyManifest(item.rewrite.manifest, item.entry.name);
@@ -1294,6 +1301,7 @@ function releasedPackage(
     typeOnlyUndeclared: item.audit.typeOnlyUndeclared,
     artifacts: artifactRecords(item),
     guests: packageGuests(item, receipt),
+    preStripSymbols,
     spdx: compliance.spdx,
     correspondingSource: compliance.correspondingSource,
   };
@@ -1412,6 +1420,18 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
   let retained = false;
   try {
     const runtime = await readRuntime(options.runtime, work, control);
+    if (options.requireTag) {
+      assert.equal(
+        runtime.input.kind,
+        "published-release",
+        "A tagged release needs an npm runtime",
+      );
+      assert.equal(
+        runtime.gitHead,
+        source.commit,
+        "The npm runtime gitHead must match the program tag",
+      );
+    }
     const urls = closureUrls(order, options.version, assetBase, options.runtime.url);
     assertUniqueFilenames(urls);
     const assets = resolve(out, "assets");
@@ -1427,8 +1447,10 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
       { ...plan, work: productionWork, destination: assets },
       control,
     );
-    if (options.namedProgramsDirectory !== undefined)
-      verifyNamedPrograms(options.namedProgramsDirectory, staged);
+    const namedProofs =
+      options.namedProgramsDirectory === undefined
+        ? undefined
+        : verifyNamedPrograms(options.namedProgramsDirectory, staged);
     const cargoMetadataCache = new Map<string, unknown>();
     const complianceByName = new Map<string, PackageCompliance>();
     const allAssetUrls = new Map(urls);
@@ -1485,7 +1507,14 @@ export async function buildRelease(options: ReleaseOptions): Promise<ReleaseMani
       },
       order: order.map((entry) => entry.name),
       packages: staged.map((item) =>
-        releasedPackage(item, root, urls, installCheck, complianceByName.get(item.entry.name)!),
+        releasedPackage(
+          item,
+          root,
+          urls,
+          installCheck,
+          complianceByName.get(item.entry.name)!,
+          namedProofs?.get(item.entry.name),
+        ),
       ),
       installCheck,
     };

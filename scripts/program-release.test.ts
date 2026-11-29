@@ -30,6 +30,7 @@ import {
   type ReleaseManifest,
   type ReleaseOptions,
 } from "./program-release.ts";
+import { npmProgramReceipt, packPrograms } from "./publish-programs-npm.ts";
 import { verifyCorrespondingSourceArchive } from "../tools/program-source-archive.ts";
 
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
@@ -110,6 +111,7 @@ describe("base closure", () => {
   let out = "";
   let named = "";
   let manifest: ReleaseManifest;
+  let retained: string;
 
   beforeAll(async () => {
     named = resolve(scratch, "closure-named");
@@ -220,8 +222,25 @@ describe("base closure", () => {
     expect(existsSync(resolve(missingOut, "assets/program-release.json"))).toBe(false);
   });
 
-  test("the staged base closure passes npm repacking and durable HTTP source readback before publication", async () => {
-    const npmReceipt = resolve(out, "program-release.json");
+  test("the base closure retains npm archives and passes durable HTTP source readback", async () => {
+    retained = resolve(out, "npm");
+    const assets = resolve(out, "assets");
+    const receipt = packPrograms(assets, retained);
+    expect(readFileSync(resolve(retained, "SHA256SUMS"), "utf8")).toBe(
+      receipt.packages.map(({ sha256, filename }) => `${sha256}  ${filename}\n`).join(""),
+    );
+    for (const item of receipt.packages) {
+      expect(packedManifest(resolve(retained, item.filename)).gitHead).toBe(manifest.sourceCommit);
+      expect(item.preStripSymbols).toEqual(
+        manifest.packages.find((pkg) => pkg.name === item.name)?.preStripSymbols,
+      );
+    }
+    for (const { item, artifact } of receipt.packages.flatMap(rawArtifacts)) {
+      const proof = item.preStripSymbols?.[artifact.path];
+      expect(proof?.sha256).toBe(artifact.sha256);
+      expect(proof?.namedSha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(proof?.nameOffset).toBeGreaterThan(0);
+    }
     const publisher = resolve(repository, "scripts/publish-programs-npm.ts");
     const requests: string[] = [];
     const server = serve([resolve(out, "assets")], requests);
@@ -231,8 +250,8 @@ describe("base closure", () => {
           "bun",
           publisher,
           resolve(out, "assets"),
-          npmReceipt,
-          "--dry-run",
+          "--verify-dir",
+          retained,
           "--source-readback-base",
           `http://127.0.0.1:${server.port}`,
         ],
@@ -245,7 +264,7 @@ describe("base closure", () => {
       );
       const exitCode = await child.exited;
       expect(exitCode, await new Response(child.stderr).text()).toBe(0);
-      expect(existsSync(npmReceipt)).toBe(false);
+      expect(existsSync(resolve(retained, npmProgramReceipt))).toBe(true);
       expect(requests).toContain("/SOURCE-SHA256SUMS");
       for (const item of manifest.packages) {
         expect(requests).toContain(`/${item.correspondingSource.filename}`);
@@ -303,7 +322,6 @@ describe("base closure", () => {
   }, 120_000);
 
   test("a mismatched existing npm receipt stops the release preflight", () => {
-    const npmReceipt = resolve(out, "program-release.json");
     const publisher = resolve(repository, "scripts/publish-programs-npm.ts");
     const existing = resolve(out, "existing-npm-receipt.json");
     writeFileSync(existing, "{}\n");
@@ -312,10 +330,10 @@ describe("base closure", () => {
         "bun",
         publisher,
         resolve(out, "assets"),
-        npmReceipt,
+        "--verify-dir",
+        retained,
         "--existing-receipt",
         existing,
-        "--dry-run",
       ],
       {
         cwd: repository,
@@ -324,19 +342,17 @@ describe("base closure", () => {
     );
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`Existing npm receipt differs for ${tag}`);
-    expect(existsSync(npmReceipt)).toBe(false);
   }, 60_000);
 
   test("an interrupted draft cannot resume with different npm receipt bytes", () => {
-    const npmReceipt = resolve(out, "program-release.json");
     const publisher = resolve(repository, "scripts/publish-programs-npm.ts");
     const result = Bun.spawnSync(
       [
         "bun",
         publisher,
         resolve(out, "assets"),
-        npmReceipt,
-        "--dry-run",
+        "--verify-dir",
+        retained,
         "--existing-receipt-sha256",
         "0".repeat(64),
       ],
@@ -344,7 +360,6 @@ describe("base closure", () => {
     );
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`Draft receipt SHA-256 differs for ${tag}`);
-    expect(existsSync(npmReceipt)).toBe(false);
   }, 60_000);
 
   test("records both compressed companions for every raw Wasm artifact", () => {

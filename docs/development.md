@@ -243,11 +243,22 @@ Run `bun run format:check` and `bun run test:ci` after a docs change. Public pag
 
 ## Release the runtime
 
-The repository root is a private workspace. Installable runtime archives are packed from `packages/waffle`; the root is not a consumer dependency. Existing commit pins keep their immutable pre-move trees. New consumer pins use the runtime's GitHub release archive.
+Changesets versions `@waffle-os/runtime` and `@waffle-os/relay` together. The release workflow
+packs the versioned commit on `main`, checks the exact retained archives, and publishes them to
+npm with provenance. Changesets pushes the package tags after npm readback confirms the archive
+digests and `gitHead`.
 
-After the reviewed move and main checks pass, cut a patch release from main: update both `packages/waffle/package.json` and `packages/waffle-relay/package.json` to the same version and update the workspace lockfile, then create and push the matching `waffle-v<version>` tag. The runtime release workflow checks that the tag version matches the package and that its commit belongs to main. It restores the exact network artifact from CI, packs `waffle-<version>.tgz` and `waffle-relay-<version>.tgz`, and creates a draft GitHub release with both archives and their separate `.sha256` checksums. It uses GitHub's existing workflow token and does not publish to npm. Repeated publication fails instead of replacing release assets.
+From a clean checkout, pack and verify candidate archives without publishing.
 
-Only after the release assets exist, update consumer dependency and peer pins to the release archive URL and remove Waffle's lifecycle trust entry. The archive includes prepared Node modules, source and browser worker entries, network assets, and licenses; installation needs no prepare step. For local development, run `bun link` from `packages/waffle` and `bun link waffle` from the consumer.
+```sh
+bun scripts/publish-runtime.ts --pack-dir "$OUTPUT"
+bun scripts/publish-runtime.ts --verify-dir "$OUTPUT"
+```
+
+The output contains `runtime/runtime-<version>.tgz`, `relay/relay-<version>.tgz`, and
+`runtime-release.json`. The receipt records the archive digests and the digest of each packed
+`package.json`, including its `gitHead` stamp. The runtime archive includes prepared Node
+modules, source and browser worker entries, network assets, and licenses.
 
 ### Run the complete publication command
 

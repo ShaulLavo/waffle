@@ -131,6 +131,7 @@ test("runtime reader validates actual archive metadata and marks a local candida
       writeManifest(source, {
         name: "@waffle-os/runtime",
         version: "0.0.106",
+        gitHead: "a".repeat(40),
         waffleHostInterface: value,
       });
       execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {

@@ -29,12 +29,8 @@ function verifyExportTargets(root: string, entry: Record<string, unknown>): void
   }
 }
 
-async function run(): Promise<void> {
-  await Promise.all([
-    Bun.$`mkdir -p ${archiveDirectory}`.quiet(),
-    Bun.$`mkdir -p ${extractDirectory}`.quiet(),
-    Bun.$`mkdir -p ${consumerDirectory}`.quiet(),
-  ]);
+async function packRuntime(): Promise<string> {
+  await mkdir(archiveDirectory);
   execFileSync("bun", ["pm", "pack", "--destination", archiveDirectory], {
     cwd: packageRoot,
     stdio: "pipe",
@@ -42,7 +38,13 @@ async function run(): Promise<void> {
   const archives = (await readdir(archiveDirectory)).filter((entry) => entry.endsWith(".tgz"));
   if (archives.length !== 1)
     throw new Error(`expected one package archive, found ${archives.length}`);
-  const archive = join(archiveDirectory, archives[0]!);
+  return join(archiveDirectory, archives[0]!);
+}
+
+async function run(): Promise<void> {
+  await Promise.all([mkdir(extractDirectory), mkdir(consumerDirectory)]);
+  const retained = process.argv[2];
+  const archive = retained ? resolve(retained) : await packRuntime();
   execFileSync("tar", ["-xzf", archive, "-C", extractDirectory], { stdio: "pipe" });
   const packedRoot = join(extractDirectory, "package");
   // Test files, the tests/ directory and GPU code-generation inputs are never loaded by a consumer.
