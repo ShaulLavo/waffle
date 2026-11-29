@@ -82,7 +82,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "fs/opfs.ts"],
+      "files": ["fs/opfs.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -94,11 +94,7 @@
       }
     },
     {
-      "files": [
-        "browser/process-broker.ts",
-        "fs/client.ts",
-        "tests/process-recycling-browser-runner.ts"
-      ],
+      "files": ["fs/client.ts", "tests/process-recycling-browser-runner.ts"],
       "rules": {
         "max-depth": ["error", 5]
       }
@@ -132,7 +128,6 @@
     },
     {
       "files": [
-        "browser/process-broker.ts",
         "core/wasi.ts",
         "fs/client.ts",
         "fs/indexeddb.ts",
