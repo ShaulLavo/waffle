@@ -113,6 +113,7 @@ export {
 } from "./storage/indexeddb-open.js";
 export { recoverIndex } from "./storage/indexeddb-migration.js";
 
+/** One lock-owning connection. Writes are strict atomic transactions, never in-place payload edits. */
 export class IndexedDBStorage implements StorageBackend {
   readonly metadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY;
   private tail: Promise<void> = Promise.resolve();

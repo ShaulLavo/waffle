@@ -159,9 +159,9 @@ const originalFixtures = {
     "d30e355a0c6b733dda387a24bd42e522a09d0802df1615dcffea78726246e911",
   "fixtures/publication-wasm.ts":
     "cb34c61cbd68ba7df510e4d8ddbae1b9e60cd68e49503dd792125a841c224a76",
-  // Updated to decode raw-bytes-v1 wire path nodes in current-format journal inspection.
+  // Updated for ../fs/storage/indexeddb-chunks import relocation (raw-bytes-v1 inspection unchanged).
   "persistent-native-inspection.ts":
-    "68f5d99cd44ab1d389ca7d1191728ab85e4bd440180e884af8be969f1337d1f4",
+    "b7a3f56a7f7f52aa5d75d82b972edbed47c16c256bcad64bb1a6981af8eb7368",
 };
 test("original cross-tab fixtures and compiled CLAIMED observer are frozen", async () => {
   for (const [name, expected] of Object.entries(originalFixtures))

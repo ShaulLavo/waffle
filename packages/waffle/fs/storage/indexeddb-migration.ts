@@ -932,5 +932,3 @@ export function recoverIndex(
   }
   return undefined;
 }
-
-/** One lock-owning connection. Writes are strict atomic transactions, never in-place payload edits. */
