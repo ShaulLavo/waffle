@@ -9,3 +9,16 @@ export interface SearchWorkers {
   readonly shard: string;
 }
 export { supportsSearchOperands } from "./paths.js";
+export {
+  createWorkspaceSearch,
+  WORKSPACE_SEARCH_LIMITS,
+  type SearchQuery,
+  type SearchHit,
+  type IndexStamp,
+  type SearchTerminal,
+  type SearchPage,
+  type IndexValidation,
+  type SearchCursor,
+  type WorkspaceSearch,
+  type SearchLimits,
+} from "../fs/workspace/workspace-search.js";

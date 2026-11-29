@@ -17,7 +17,7 @@ reach and every input buffer its policies use. Keep the capture in trusted host 
 `process` is the exact runtime transport for that native consumer, not its parent.
 
 ```ts
-import { captureTerminalProcessLifetime } from "waffle/browser/runtime-terminals";
+import { captureTerminalProcessLifetime } from "@waffle-os/runtime/adapter/host";
 
 const lifetime = captureTerminalProcessLifetime({
   process,

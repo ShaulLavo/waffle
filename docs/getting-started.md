@@ -1,23 +1,36 @@
 # Getting started
 
-In this tutorial you build a small page that starts a Waffle runtime, writes a file into its filesystem, reads it back, and prints it. The tutorial bundles and serves the page with [Bun](https://bun.sh). The steps use Bun 1.4.4, the version CI uses.
-
-Waffle is a library for a browser app, not a command-line shell. The page creates one runtime. Bash Web and Bun are programs that borrow that runtime. See [Bash Web](https://github.com/ShaulLavo/bash-web) and [the Bun browser demo](https://bun.sprockt.dev/) for complete applications.
+Build a browser page that writes and reads a file in Waffle's in-memory filesystem.
 
 ## Install
 
-Install the runtime from npm.
-
 ```sh
 bun add @waffle-os/runtime
+bun add -d vite
+```
+
+Create `vite.config.ts`:
+
+```ts
+import { defineConfig } from "vite";
+import { waffle } from "@waffle-os/runtime/vite";
+
+export default defineConfig({ plugins: [waffle()] });
 ```
 
 ## Write the page
 
-Create `fs-worker.ts`. It makes your build include Waffle's filesystem service:
+Create `index.html`:
 
-```ts
-import "@waffle-os/runtime/workers/fs";
+```html
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Waffle example</title>
+  <body>
+    <script type="module" src="/app.ts"></script>
+  </body>
+</html>
 ```
 
 Create `app.ts`:
@@ -25,9 +38,7 @@ Create `app.ts`:
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
 
-const runtime = createRuntime({
-  workers: { fs: "/fs-worker.js" },
-});
+const runtime = createRuntime();
 try {
   await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
   const bytes = await runtime.filesystem.readFile("/hello.txt");
@@ -37,65 +48,11 @@ try {
 }
 ```
 
-The runtime starts with an in-memory filesystem. [Persist the filesystem](guides/persist-the-filesystem.md) shows the other modes.
-
-Create `public/index.html`:
-
-```html
-<!doctype html>
-<html lang="en">
-  <meta charset="utf-8" />
-  <title>Waffle example</title>
-  <body>
-    <script type="module" src="/app.js"></script>
-  </body>
-</html>
-```
-
-## Build
-
-Bundle both entries into `public/`:
-
-```sh
-bun build ./app.ts ./fs-worker.ts --outdir ./public --target browser --splitting
-```
-
-`public/` now holds `app.js`, `fs-worker.js` and a few chunk files.
-
-## Serve with isolation headers
-
-The runtime needs `SharedArrayBuffer`. Browsers only provide it on a cross-origin isolated page, which means the server must send two headers. Create `serve.ts`:
-
-```ts
-Bun.serve({
-  port: 8080,
-  async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const file = Bun.file("./public" + (path === "/" ? "/index.html" : path));
-    if (!(await file.exists())) return new Response("not found", { status: 404 });
-    return new Response(file, {
-      headers: {
-        "Cross-Origin-Opener-Policy": "same-origin",
-        "Cross-Origin-Embedder-Policy": "require-corp",
-      },
-    });
-  },
-});
-```
-
-Start it and open <http://localhost:8080>:
-
-```sh
-bun serve.ts
-```
-
-The page prints:
-
-```text
-hello from Waffle
-```
-
-Opening the HTML file directly from disk does not work, and neither does a server that omits the headers. Without them the console shows `SharedArrayBuffer is not defined`. Other symptoms are in [Troubleshooting](troubleshooting.md). Production hosts must send the same headers, and must use HTTPS unless they serve `localhost`.
+Start Vite with `bun run vite` and open the printed URL. The page displays `hello from Waffle`.
+The plugin bundles Waffle's workers and sets the isolation headers on Vite's dev and preview
+servers. For `bun run vite build`, serve `dist/` over HTTPS or localhost and set
+`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
+on the production page.
 
 ## Next steps
 

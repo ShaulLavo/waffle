@@ -8,15 +8,15 @@ The native host authenticates its connection to the runtime owner before it
 installs the private grant below. The preview app never receives that grant.
 
 ```ts
-import { PreviewRouter } from "waffle/browser/preview";
-import type {
-  PreviewHostAuthorization,
-  PreviewHostOpen,
-  PreviewSocketRequest,
-  PreviewHostInput,
-  PreviewHostOutput,
-  PreviewHostExchange,
-} from "waffle/browser/preview-host";
+import {
+  PreviewRouter,
+  type PreviewHostAuthorization,
+  type PreviewHostOpen,
+  type PreviewSocketRequest,
+  type PreviewHostInput,
+  type PreviewHostOutput,
+  type PreviewHostExchange,
+} from "@waffle-os/runtime/preview";
 
 const previews = new PreviewRouter({
   mode: "root",

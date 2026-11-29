@@ -542,7 +542,7 @@ validating callable `_start` and exported WebAssembly memory. A later exit notic
 or numeric completion cannot replace the atomic typed startup outcome. Errors
 after execution starts remain ordinary execution failures.
 
-The public `waffle/proc` entry exports `startFailure(error)` to normalize host setup
+The public `@waffle-os/runtime/adapter/host` entry exports `startFailure(error)` to normalize host setup
 errors into the same typed result. Consumers must not duplicate that errno mapping.
 
 ### Spawn error details
@@ -976,13 +976,13 @@ Host control fields in `ProcessContext`, `SignalTransport`, `SpawnReservation`
 and `ProcessABIOptions.wait` use `ControlCells` (`Int32Array | TaggedCells`). Outcome
 fields use `OutcomeWord` (`BigInt64Array | OutcomeCell`). Import `ControlCells`,
 `TaggedCells` and the `controlLoad`/`controlStore`/other control helpers from
-`waffle/proc/control`; they accept both standalone and tagged words. `claimOutcome` and
+`@waffle-os/runtime/adapter/host`; they accept both standalone and tagged words. `claimOutcome` and
 `readOutcome` accept that union, so consumers must use those helpers rather than
 raw atomics on outcome fields. `SpawnReservation` also carries optional
 `controlParent` and `rootPid`; `SharedJobIdentity` carries optional `controlParent`.
 Cells are local class instances, not worker messages. Use `serializeOutcome` /
-`reviveOutcome` from `waffle/proc/outcome` and `serializeTaggedCells` /
-`reviveTaggedCells` from `waffle/proc/control` when carrying them in `postMessage`,
+`reviveOutcome` and `serializeTaggedCells` /
+`reviveTaggedCells` from `@waffle-os/runtime/adapter/node` for Node transports when carrying them in `postMessage`,
 `workerData`, or a `MessagePort`. Transfers contain only shared memory and captured
 identity data; receiving code rebuilds the class and checks the shared lifecycle
 word, never adopts a recycled row's current identity. A job outcome's lifecycle id
@@ -1016,7 +1016,7 @@ resets a five-second no-progress deadline, so a reader that keeps draining recei
 the complete diagnostic even when delivery takes longer than five seconds overall.
 The startup broker and post-entry worker use the same `drainDiagnostic` helper and
 `DIAGNOSTIC_STALL_TIMEOUT_MS` constant, publicly available from
-`waffle/browser/diagnostic` to browser and Node hosts without loading browser globals.
+`@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node` without loading browser globals.
 Redirected regular-file stderr uses the same bounded policy: acquire its shared offset
 lock without waiting and use `tryWrite` / `tryAppend` filesystem operations, yielding
 on `EAGAIN` rather than entering a blocking filesystem transaction. When the backend
@@ -1115,8 +1115,9 @@ first cleanup error to the caller. Bootstrap includes that error in its cleanup
 diagnostics.
 
 Manual embeddings can use `createNotificationBridge(workerUrl)` from
-`waffle/browser/notification-relay`, transfer its `connection.port` with the
-connection to the guest, and construct `NotificationWaitScope(connection, fs)`.
+`@waffle-os/runtime/adapter/host`, transfer its `connection.port` with the
+connection to the guest. In the guest, import `NotificationWaitScope` from
+`@waffle-os/runtime/adapter/worker` and construct it with `(connection, fs)`.
 The external owner must call and await `bridge.dispose()` before terminating the
 guest or releasing its resources. The broker performs that ownership work for
 its launched Workers.
@@ -1247,7 +1248,7 @@ at an explicit fd. Arbitrary unmodified programs cannot initiate connections thr
 standard import. Unknown imports still fail linking. A launcher can also bind a virtual loopback
 listener for standard `sock_accept` calls. This exposes no OS listener or inbound relay.
 
-`waffle/browser/preview1-network` exports `createPreview1Network(runtime, options)` and the types
+`@waffle-os/runtime/adapter/host` exports `createPreview1Network(runtime, options)` and the types
 `Preview1NetworkOptions`, `Preview1SocketBinding`, `Preview1NetworkConnection` and `Preview1Network`.
 The options are `{ sockets: readonly Preview1SocketBinding[], connect?: NetConnect }`.
 Each binding is either `{ fd, socket: { connect: { host, port } } }` or
@@ -1345,9 +1346,8 @@ and mismatched values fail before installation or execution.
 
 The integer covers the guest imports and public family modules that a family can observe. This
 includes Preview 1, `runtime_fs`, `runtime_proc`, `runtime_shm`, the filesystem, process, and
-memory-group services behind them, the network module, and the exported `waffle/programs`,
-`waffle/programs/catalog`, `waffle/search`, `waffle/core/filesystem`, and declared `waffle/fs/*`
-and `waffle/proc/*` modules. It covers signatures, results, errors, readiness, ordering,
+memory-group services behind them, the network module, and the public program, search, and adapter entries of
+`@waffle-os/runtime`. It covers signatures, results, errors, readiness, ordering,
 authority, revocation, and lifetime rules.
 
 Package versions, source commits, URLs, archive hashes, transformer inputs, producer receipts,
