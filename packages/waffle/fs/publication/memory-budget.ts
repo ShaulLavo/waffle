@@ -1,6 +1,6 @@
-import type { MemoryBudget, MemoryLease, MemoryPlan, MemoryReference } from "./memory-budget.js";
-import { admittedLease } from "./memory-admission.js";
-import type { PublicationBuffers } from "./publication-internal.js";
+import type { MemoryBudget, MemoryLease, MemoryPlan, MemoryReference } from "../memory-budget.js";
+import { admittedLease } from "../memory-admission.js";
+import type { PublicationBuffers } from "../publication-internal.js";
 
 const NativeSharedBuffer = SharedArrayBuffer;
 const publishedGroups = new WeakMap<MemoryBudget, Set<PublicationAllocationGroup>>();
