@@ -40,6 +40,7 @@ async function prove(engine: Engine, origin: string): Promise<void> {
       "terminalFailure",
       "runtimeDisposal",
       "reentrantBarriers",
+      "closedTransport",
     ] as const) {
       await invoke(page, test);
     }

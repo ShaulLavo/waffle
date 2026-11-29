@@ -5,8 +5,9 @@ import {
   type Runtime,
   type WatchResyncReason,
 } from "../index.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import { FilesystemClient } from "../fs/client.js";
-import { requestMemoryExhausted } from "../fs/request-memory.js";
+import { closeRequestMemory, requestMemoryExhausted } from "../fs/request-memory.js";
 import type { WatchGuestRequest } from "./fixtures/rooted-watch-guest-worker.js";
 
 const project = "/parent/project";
@@ -309,12 +310,13 @@ async function reentrantBarriers(): Promise<void> {
   try {
     await seed(runtime);
     const rebound = Promise.withResolvers<void>();
+    const reconciled = Promise.withResolvers<void>();
     const disposed = Promise.withResolvers<void>();
     const shutdown = Promise.withResolvers<void>();
     const watcher = fs.watch(project, {
       async onEvents(batch) {
         if (batch.some((event) => event.name === "rebind")) {
-          await Promise.all([watcher.rebind(), watcher.rebind()]);
+          await Promise.all([watcher.rebind(), watcher.rebind({ reconcile: false })]);
           rebound.resolve();
         }
         if (batch.some((event) => event.name === "shutdown")) {
@@ -322,7 +324,9 @@ async function reentrantBarriers(): Promise<void> {
           shutdown.resolve();
         }
       },
-      onResync() {},
+      onResync(reason) {
+        if (reason === "reconnected") reconciled.resolve();
+      },
       onError: (error) => errors.push(error),
       backoffMs: [0],
     });
@@ -337,6 +341,7 @@ async function reentrantBarriers(): Promise<void> {
     await Promise.all([watcher.ready, selfClosing.ready]);
     await fs.writeFile(project + "/rebind", "x");
     await rebound.promise;
+    await reconciled.promise;
     check(!failClose && errors.length === 1, "transient close did not recover");
     await fs.writeFile(project + "/dispose", "x");
     await disposed.promise;
@@ -345,6 +350,19 @@ async function reentrantBarriers(): Promise<void> {
   } finally {
     FilesystemClient.prototype.asyncCall = asyncCall;
     await runtime.dispose();
+  }
+}
+
+async function closedTransport(): Promise<void> {
+  const fs = new SharedFilesystem({ mode: "memory", workerURL: "/fs-worker.js" });
+  try {
+    const watcher = fs.watch("/");
+    await watcher.ready;
+    closeRequestMemory(fs.client.connection.requests);
+    await watcher.dispose();
+    check(fs.state.status === "ready", "watch disposal required runtime shutdown");
+  } finally {
+    await fs.dispose();
   }
 }
 
@@ -406,6 +424,7 @@ export const rootedWatchCases = {
   terminalFailure,
   runtimeDisposal,
   reentrantBarriers,
+  closedTransport,
   openAttached,
   writeAttached,
   rebindAttached,

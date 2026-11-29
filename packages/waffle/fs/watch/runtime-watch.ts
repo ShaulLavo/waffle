@@ -1,5 +1,5 @@
 import { normalize } from "../../core/path.js";
-import type { WatchBatch, WatchEvent } from "../../core/filesystem.js";
+import { FilesystemError, type WatchBatch, type WatchEvent } from "../../core/filesystem.js";
 import type { FilesystemWatch } from "../watch.js";
 import type { PathStat, SharedFilesystemState } from "../../browser/shared-fs.js";
 
@@ -160,6 +160,7 @@ class RootedWatch {
   private inode?: number;
   private backoffIndex = 0;
   private recovery?: Recovery;
+  private pendingResync?: WatchResyncReason;
 
   constructor(
     private readonly host: WatchHost,
@@ -295,13 +296,19 @@ class RootedWatch {
       if (signal.aborted) return;
       if (firstBatch.kind !== "events") return recoveryReason(firstBatch);
 
-      const reason = this.reconcileOnOpen(request);
+      this.pendingResync ??= this.reconcileOnOpen(request);
       this.opened = true;
       this.recovery = undefined;
       this.first.resolve();
       this.completeRebind();
       if (this.rebinds.length) return;
-      if (reason) await this.callback(signal, () => this.options.onResync(reason));
+      if (this.pendingResync) {
+        await this.callback(signal, () => {
+          const reason = this.pendingResync;
+          this.pendingResync = undefined;
+          if (reason) return this.options.onResync(reason);
+        });
+      }
       if (signal.aborted) return;
       if (this.rebinds.length) return;
       return await this.listen(this.subscription, firstBatch, signal);
@@ -323,6 +330,14 @@ class RootedWatch {
         return;
       } catch (error) {
         if (this.ownerStopped) return;
+        if (!transientClose(error)) {
+          this.stop(
+            error instanceof Error
+              ? error
+              : new Error("Filesystem watch close failed", { cause: error }),
+          );
+          return;
+        }
         this.notify(() => this.options.onError?.(error));
       }
       const waiting = (this.closeWait = new AbortController());
@@ -446,4 +461,8 @@ class RootedWatch {
 
 function recoveryReason(batch: Exclude<WatchBatch, { kind: "events" }>): Recovery {
   return batch.kind === "overflow" && !batch.interrupted ? "overflow" : "reconnected";
+}
+
+function transientClose(error: unknown): boolean {
+  return error instanceof FilesystemError && (error.errno === 6 || error.errno === 48);
 }
