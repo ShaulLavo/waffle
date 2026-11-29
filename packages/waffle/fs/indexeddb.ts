@@ -30,7 +30,11 @@ import {
   type ChunkManifest,
   type IndexedDBRange,
 } from "./storage/indexeddb-chunks.js";
-import { INDEXEDDB_FORMAT, LEGACY_STAGED_FORMAT } from "./vfs-format.js";
+import {
+  INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
+  LEGACY_STAGED_FORMAT,
+} from "./vfs-format.js";
 import { maintenanceLock, type StorageLockManager } from "./storage-maintenance.js";
 import {
   LEGACY_NAMESPACE_METADATA_POLICY,
@@ -1080,6 +1084,7 @@ export class IndexedDBStorage implements StorageBackend {
           key !== "format" &&
           key !== "identity" &&
           key !== "lastExclusiveEpoch" &&
+          key !== INDEXEDDB_WORKSPACE_OWNER_KEY &&
           (!this.committedMode || key !== "commit"),
       ).length > 1 ||
         journalKeys.length > 0 ||

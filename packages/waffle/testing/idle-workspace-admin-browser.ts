@@ -12,6 +12,7 @@ import { assert, rejects, type StorageContractCase } from "./storage-browser-hel
 import type { StorageAllocationHooks } from "./storage-allocation.js";
 import { idle, request, seed } from "./idle-workspace-fixtures.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
+import { idleOwnershipCases } from "./idle-workspace-ownership-browser.js";
 
 const selected = (name: string) => ({ mode: "fast", name }) as const;
 
@@ -145,11 +146,16 @@ async function abortBeforeHandoff(name: string, cancel: "abort" | "timeout"): Pr
     writable: true,
     create: "new",
     signal: controller.signal,
-    openTimeoutMs: cancel === "timeout" ? 750 : 30000,
+    openTimeoutMs: cancel === "timeout" ? 5000 : 30000,
   });
   void opened.catch(() => {});
   try {
-    await gate.ready;
+    await Promise.race([
+      gate.ready,
+      opened.then((result) => {
+        throw new Error(`Opening returned ${result} before the native creation gate`);
+      }),
+    ]);
     if (cancel === "abort") {
       controller.abort(new Error("open cancelled"));
       await rejects(opened, "open cancelled");
@@ -200,6 +206,7 @@ async function blockedDelete(
       },
     };
     const result = await beginDelete(name, action, workspace, options);
+    assert((await listWorkspaceNames("fast")).includes(name), "queued workspace is listed");
     if (action === "indexeddb") {
       assert(result === "busy", "IndexedDB-only reset reports native blocking as busy");
       assert(
@@ -250,6 +257,7 @@ async function stalledInspection(name: string): Promise<void> {
   const settled = request(deletion);
   try {
     await blocked.promise;
+    assert((await listWorkspaceNames("fast")).includes(name), "raw blocked deletion stays listed");
     let hook = false;
     assert(
       (await deleteWorkspace(selected(name), {
@@ -274,6 +282,7 @@ async function stalledInspection(name: string): Promise<void> {
     (await openIdleWorkspace(selected(name))) === "missing",
     "late existing-only inspection creates nothing",
   );
+  assert(!(await listWorkspaceNames("fast")).includes(name), "deleted workspace is omitted");
 }
 
 function waitForMaintenance(name: string): Promise<void> {
@@ -424,5 +433,7 @@ export function idleWorkspaceAdminCases(
       label: "failed deletion hook preserves data and releases claims",
       run: (name) => failedDeleteHook(name, allocation),
     },
-  ).map(({ label, run }) => ({ label: `workspace admin ${label}`, run }));
+  )
+    .concat(idleOwnershipCases(allocation))
+    .map(({ label, run }) => ({ label: `workspace admin ${label}`, run }));
 }

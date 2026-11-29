@@ -91,6 +91,13 @@ opens and require database version 2 with the completed `waffle-indexeddb-chunks
 authorizing epoch-based takeover. Read-only idle inspection projects legacy or upgrade-pending
 records without upgrading, allocating epochs, or writing metadata. Downgrade is unsupported.
 
+New Fast databases record their workspace owner in the same transaction that creates the stores.
+That record lets workspace administration identify a database even if its format record is damaged
+before the first checkpoint. Older databases need a recognized Fast format or a valid checksummed
+filesystem snapshot for recovery export or reset. Older databases that have lost both are left
+untouched. Discovery can temporarily return an unverified name while a native open is blocked.
+Opening, exporting, and deleting still check the database under the storage claim.
+
 OPFS keeps `bun-wasm-<base64url(UTF-8(JSON.stringify(name)))>/{data,metadata}` and uses
 `metadata/format-waffle-opfs-snapshots-v2`. Identity is in the OPFS directory-entry name, so an
 interrupted empty marker payload cannot change it. While holding the OPFS writer lock, cutover from

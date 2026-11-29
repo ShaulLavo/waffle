@@ -37,6 +37,7 @@ import {
 import { existingDatabase } from "../fs/storage/idle-database.js";
 import {
   INDEXEDDB_FORMAT,
+  INDEXEDDB_WORKSPACE_OWNER_KEY,
   LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
   STAGED_FORMAT,
 } from "../fs/vfs-format.js";
@@ -269,6 +270,7 @@ async function reseedLegacy(name: string): Promise<void> {
   await raw(name, async (db) => {
     const tx = db.transaction(["metadata", "data"], "readwrite", { durability: "strict" });
     tx.objectStore("metadata").delete("format");
+    tx.objectStore("metadata").delete(INDEXEDDB_WORKSPACE_OWNER_KEY);
     tx.objectStore("data").put(bytes("legacy data"), "file:1");
     tx.objectStore("data").delete(["file:1", 0]);
     await new Promise<void>((resolve, reject) => {
@@ -1063,6 +1065,7 @@ function indexedDBCases(
     await storage.persist(batch(1));
     await storage.close();
     await change(name, "metadata", "format");
+    await change(name, "metadata", INDEXEDDB_WORKSPACE_OWNER_KEY);
     await change(name, "metadata", "foreign-layout", "untouched");
     await rejects(open(), "metadata layout");
     if (filesystemWorkerURL !== undefined)
