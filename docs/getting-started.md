@@ -32,7 +32,7 @@ bun add @waffle-os/runtime @waffle-os/base
 bun add -d vite
 ```
 
-> These examples use the host interface 4 entry points (`@waffle-os/runtime/vite` and `@waffle-os/runtime/workers/*`) from `main` (`@waffle-os/runtime >= 0.0.161`). Until `0.0.161` publishes to npm (latest published `0.0.160` is host interface 3), install `@waffle-os/runtime` from a local checkout of `main` (for example `"@waffle-os/runtime": "file:../waffle/packages/waffle"`).
+> These examples use the host interface 4 entry points (`@waffle-os/runtime/vite` and `@waffle-os/runtime/workers/*`) from `main` (`@waffle-os/runtime >= 0.0.161`) together with matching host interface 4 program packages (`@waffle-os/base` and friends). Until those releases publish to npm (published `0.0.160` / `0.0.24` target host interface 3), prepare a local checkout of `main` first (`bun install --frozen-lockfile && bun run prepare:package` for `@waffle-os/runtime`, plus building any program packages per [Program release](program-release.md)) before pointing `package.json` at the prepared local directories or tarballs.
 
 Add Waffle's Vite plugin in `vite.config.ts`. It configures three things automatically:
 

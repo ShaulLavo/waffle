@@ -97,7 +97,16 @@ import {
   exportWorkspaceRecovery,
   listWorkspaceNames,
   openIdleWorkspace,
+  type WorkspaceRecoveryRecord,
 } from "@waffle-os/runtime/workspaces";
+
+// Application-provided: resolves only after a confirmed, lossless save (for example writing
+// to a user-selected File System Access handle or confirmed remote upload, not merely
+// triggering a browser download that may still fail or be cancelled).
+declare function saveRecoveryBackup(
+  name: string,
+  records: readonly WorkspaceRecoveryRecord[],
+): Promise<void>;
 
 // Non-blocking discovery: keeps busy and unreadable rows visible
 const names = await listWorkspaceNames("fast");
@@ -127,7 +136,7 @@ if (idle !== "busy" && idle !== "missing" && idle !== "exists" && idle.status ==
 
 // Export and durably save raw IndexedDB records before resetting an unreadable workspace
 if (confirm("Export recovery data and reset old-ws?")) {
-  const backup: unknown[] = [];
+  const backup: WorkspaceRecoveryRecord[] = [];
   const exported = await exportWorkspaceRecovery(
     { mode: "fast", name: "old-ws" },
     {
@@ -139,7 +148,7 @@ if (confirm("Export recovery data and reset old-ws?")) {
   if (exported !== "exported") {
     console.warn("Skipped delete; recovery export returned:", exported);
   } else {
-    // Persist the exported records (for example trigger a download) before deleting.
+    // Wait for your confirmed, lossless save before deleting IndexedDB.
     await saveRecoveryBackup("old-ws", backup);
     // Default scope deletes IndexedDB only (matching exportWorkspaceRecovery); pass
     // { scope: "all" } only if you also intend to remove same-name OPFS storage.

@@ -133,7 +133,19 @@ To create a workspace under an exclusive claim, pass `{ writable: true, create: 
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
-import { deleteUnreadableWorkspace, exportWorkspaceRecovery } from "@waffle-os/runtime/workspaces";
+import {
+  deleteUnreadableWorkspace,
+  exportWorkspaceRecovery,
+  type WorkspaceRecoveryRecord,
+} from "@waffle-os/runtime/workspaces";
+
+// Application-provided: resolves only after a confirmed, lossless save (for example writing
+// to a user-selected File System Access handle or confirmed remote upload, not merely
+// triggering a browser download that may still fail or be cancelled).
+declare function saveRecoveryBackup(
+  name: string,
+  records: readonly WorkspaceRecoveryRecord[],
+): Promise<void>;
 
 let runtime = createRuntime({ filesystem: { mode: "fast", name } });
 const failure = await runtime.filesystem.ready().then(
@@ -145,7 +157,7 @@ if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Export recovery data and 
   await runtime.dispose().catch((disposeError) => {
     if (disposeError !== failure) throw disposeError;
   });
-  const records: unknown[] = [];
+  const records: WorkspaceRecoveryRecord[] = [];
   const exported = await exportWorkspaceRecovery(
     { mode: "fast", name },
     {
@@ -157,7 +169,7 @@ if (failure?.code === "INVALID_VFS_FORMAT" && confirm("Export recovery data and 
   if (exported !== "exported") {
     console.warn("Skipped delete; recovery export returned:", exported);
   } else {
-    // Persist the exported records (for example trigger a download) before deleting.
+    // Wait for your confirmed, lossless save before deleting IndexedDB.
     await saveRecoveryBackup(name, records);
     // Default scope removes IndexedDB only, matching what exportWorkspaceRecovery saved.
     const result = await deleteUnreadableWorkspace({ mode: "fast", name });
