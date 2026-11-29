@@ -1,4 +1,4 @@
-import { FilesystemError } from "../core/filesystem.js";
+import { FilesystemError } from "../../core/filesystem.js";
 
 export type GlobPattern = { readonly kind: "basename" | "path"; readonly glob: string };
 type Token =

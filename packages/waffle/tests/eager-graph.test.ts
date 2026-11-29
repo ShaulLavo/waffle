@@ -44,6 +44,7 @@ const filesystemWorkerOnly = [
   "fs/service/namespace.ts",
   "fs/backend.ts",
   "fs/memory.ts",
+  "fs/traversal/virtual-paths.ts",
   "fs/persistent.ts",
   "fs/indexeddb.ts",
   "fs/opfs.ts",
