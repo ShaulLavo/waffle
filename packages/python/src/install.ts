@@ -1,4 +1,5 @@
-import type { GuestLauncher, Runtime } from "@waffle-os/runtime";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
+import type { Runtime } from "@waffle-os/runtime";
 import { installPrograms } from "@waffle-os/runtime/programs";
 import { createPythonPackage, type PythonOptions } from "./index.ts";
 

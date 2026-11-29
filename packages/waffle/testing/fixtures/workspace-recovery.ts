@@ -1,4 +1,5 @@
-import { createRuntime, deleteWorkspace, VfsError } from "../../index.js";
+import { createRuntime, VfsError } from "../../index.js";
+import { deleteWorkspace } from "../../workspaces.js";
 import { withVfsImplementation, type VfsImplementation } from "../../fs/vfs-internal.js";
 import {
   encodeRecord,

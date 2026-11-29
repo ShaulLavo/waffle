@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs/catalog";
+import { defineProgramPackage } from "@waffle-os/runtime/programs";
 
 export const grep = defineProgramPackage({
   name: "grep",

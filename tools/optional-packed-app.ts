@@ -24,7 +24,7 @@ const runtime = createRuntime({
 });
 try {
   const python = await qualifyPython(runtime, {
-    workerUrl: new URL(import.meta.resolve("@waffle-os/runtime/browser/preview1-worker")),
+    workerUrl: new URL(import.meta.resolve("@waffle-os/runtime/workers/preview1")),
     wasmUrl: new URL("../assets/python.wasm", pythonEntry),
     payloadUrl: new URL("../assets/python-stdlib.json", pythonEntry),
   });

@@ -1,12 +1,12 @@
 import { expect, expectTypeOf, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
-import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/core/open-file";
+import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/adapter/worker";
 import type {
   FilesystemIdentity,
   FilesystemSection as PublicSection,
   isRevoked as publicIsRevoked,
-} from "@waffle-os/runtime/fs/protocol";
+} from "@waffle-os/runtime/adapter/host";
 
 import * as Intrinsics from "../proc/intrinsics.ts";
 import * as CoreIntrinsics from "../proc/intrinsics/core.ts";

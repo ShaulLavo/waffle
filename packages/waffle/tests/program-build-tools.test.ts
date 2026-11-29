@@ -19,8 +19,8 @@ import {
   wasiTarget, wasiBuildConfiguration, wasiSysrootCommand,
   wasiCargoEnvironment, wasiBuildEnvironment, verifyWasiGuest, functionNames,
   type WasiBuildRecipe, type WasiGuestVerification,
-} from "@waffle-os/runtime/program-build-tools";
-const entry = import.meta.resolve("@waffle-os/runtime/program-build-tools");
+} from "@waffle-os/runtime/tooling";
+const entry = import.meta.resolve("@waffle-os/runtime/tooling");
 assert.ok(entry.endsWith(process.env.EXPECTED_ENTRY_SUFFIX ?? "missing"), entry);
 const root = resolve("fixture-" + process.env.RUNTIME);
 const waffle = resolve(root, "selected-waffle");

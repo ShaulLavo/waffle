@@ -1,11 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { posix } from "node:path";
-import {
-  createRuntime,
-  type Runtime,
-  type RuntimeOptions,
-  type RuntimeConsumer,
-} from "../index.js";
+import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
+import { type RuntimeConsumer } from "../adapter/host.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { moduleMemoryDeclarations, parseModuleMemory } from "../memory/declarations.js";
 import {
