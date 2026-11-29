@@ -1,7 +1,7 @@
 import type { DirectoryEntry } from "../core/filesystem.js";
 import { FilesystemError, PAGE, TRANSIENT_HANDLES, pack, errno } from "./protocol.js";
-import { compileGlob, type GlobPattern } from "./glob.js";
-export type { GlobPattern } from "./glob.js";
+import { compileGlob, type GlobPattern } from "./traversal/glob.js";
+export type { GlobPattern } from "./traversal/glob.js";
 
 export interface WalkPlan {
   readonly include: readonly GlobPattern[];

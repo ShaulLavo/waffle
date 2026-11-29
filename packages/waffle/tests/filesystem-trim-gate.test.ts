@@ -1,3 +1,4 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemClient, FilesystemService, MemoryBackend, type FilesystemBackend } from "../fs";
 import { createFilesystemConnection } from "../fs/protocol";
@@ -18,9 +19,9 @@ function fixture(wrap?: (memory: MemoryBackend) => FilesystemBackend) {
     await service.drainForOwner();
     service.dispose();
   });
-  const sessions = Reflect.get(service, "sessions") as Set<{ transient: Map<number, true> }>;
-  const transient = () => Array.from(sessions)[0]!.transient;
-  return { memory, client, transient };
+  const sessions = serviceSessions(service);
+  const session = sessions.values().next().value!;
+  return { memory, client, session, transient: () => session.transient };
 }
 
 /** Polls an outcome, with a generous cap that only catches a hang. */
@@ -33,23 +34,31 @@ async function eventually(check: () => boolean): Promise<void> {
 }
 
 test("trims skip their scan while nothing is unlinked and collect a removed file at once", async () => {
-  const { memory, client, transient } = fixture();
+  const { memory, client, session, transient } = fixture();
   await client.asyncCall("writeFile", ["/a"], new Uint8Array([1]));
   const root = await client.asyncCall("preopen", ["/"]);
   const path = await client.asyncCall("resolve", [root, "a"]);
   const handle = path.node as number;
   expect(transient().has(handle)).toBe(true);
   let scans = 0;
+  let responseScans = 0;
   const isUnlinked = memory.shared.isUnlinked.bind(memory.shared);
+  const values = session.responses.values.bind(session.responses);
   memory.shared.isUnlinked = (target) => {
     scans++;
     return isUnlinked(target);
   };
+  session.responses.values = () => {
+    responseScans++;
+    return values();
+  };
   for (let index = 0; index < 20; index++)
     expect((await client.asyncCall("stat", [handle])).size).toBe(1);
   expect(scans).toBe(0);
+  expect(responseScans).toBe(0);
   await client.asyncCall("removePath", [path, false]);
   expect(scans).toBeGreaterThan(0);
+  expect(responseScans).toBeGreaterThan(0);
   expect(transient().has(handle)).toBe(false);
 });
 
@@ -120,7 +129,7 @@ test("an unlink through a separately attached alias of the same table is seen by
   });
   alias.attachShared(structuredClone(pair.server.shared), pair.server.maxBytes);
   expect(alias.shared).not.toBe(memory.shared);
-  const sessions = Reflect.get(service, "sessions") as Set<{ transient: Map<number, true> }>;
+  const sessions = serviceSessions(service);
   await client.asyncCall("writeFile", ["/x"], new Uint8Array([5]));
   const root = await client.asyncCall("preopen", ["/"]);
   const path = await client.asyncCall("resolve", [root, "x"]);

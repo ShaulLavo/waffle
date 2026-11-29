@@ -6,7 +6,6 @@ import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-too
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
   | "legacy-pwd-adapter"
-  | "legacy-pwd-adapter-and-launcher-override"
   | "legacy-pwd-adapter-cooperative"
   | "missing-cwd-startup";
 
@@ -77,9 +76,17 @@ export interface NonWasiRuntimeRoute extends BaseStartupRoute {
   readonly reason: string;
 }
 
+export interface BlockedSourceDraftRoute extends BaseStartupRoute {
+  readonly status: "blocked-source-draft";
+  readonly sourceFiles: readonly string[];
+  readonly buildRouteWiring: "shared-crt";
+  readonly limitation: string;
+}
+
 export type WasiCommandStartupRoute =
   | SharedCrtRoute
   | PendingCutoverRoute
+  | BlockedSourceDraftRoute
   | StandaloneStockWasiRoute
   | NonWasiRuntimeRoute;
 
@@ -100,7 +107,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "c-command",
     commands: ["command-cwd-c"],
-    buildRoute: "packages/waffle/scripts/test-wasi-libc.ts",
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-guest.c"],
@@ -111,7 +118,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "rust-command",
     commands: ["command-cwd-rust"],
-    buildRoute: "packages/waffle/scripts/test-wasi-libc.ts",
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-rust.rs"],
@@ -240,29 +247,21 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     reason: "Portable wasm32-unknown-unknown virtual network module has no WASI CRT.",
   },
 
-  // Maintained C Preview 1 command producers (subsequent cutover PRs dependent on this foundation)
+  // Maintained C Preview 1 command producers
   {
     id: "grep-freebsd-c",
     packageName: "grep",
     producer: "c-command",
     commands: ["grep"],
     buildRoute: "packages/grep/scripts/build-grep.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/grep/patches/freebsd-grep-wasi.patch",
-        pattern: /import_module\("runtime_proc"\),\s*import_name\("cwd"\)/,
-        description: "FreeBSD grep patch still declares a per-program runtime_proc.cwd import",
-      },
-      {
-        file: "packages/grep/patches/freebsd-grep-wasi.patch",
-        pattern: /if \(chdir\(buf\) != 0\)/,
-        description: "FreeBSD grep patch still calls chdir() manually at startup",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/grep/patches/freebsd-grep-wasi.patch",
+      "packages/grep/scripts/build-grep.ts",
+      "packages/grep/src/index.ts",
     ],
-    cutoverNote:
-      "Cut over to waffle-command-cwd.o and delete the per-program runtime_proc.cwd/chdir block from freebsd-grep-wasi.patch.",
+    note: "FreeBSD grep links shared waffle-command-cwd.o; per-program runtime_proc.cwd/chdir startup was removed from freebsd-grep-wasi.patch.",
   },
   {
     id: "awk-onetrueawk-c",
@@ -270,17 +269,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["awk"],
     buildRoute: "packages/awk/scripts/build-awk.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/awk/patches/wasi-unsupported-ops.patch",
-        pattern: /getenv\("PWD"\)/,
-        description: "Awk patch still initializes cwd from PWD",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/awk/patches/wasi-unsupported-ops.patch",
+      "packages/awk/scripts/build-awk.ts",
+      "packages/awk/src/index.ts",
     ],
-    cutoverNote:
-      'Cut over to waffle-command-cwd.o, remove getenv("PWD")/chdir from wasi-unsupported-ops.patch, and run native WASI checks through tools/program-wasi-command.ts.',
+    note: "One True Awk links shared waffle-command-cwd.o; PWD chdir startup was removed from wasi-unsupported-ops.patch and native WASI checks run through tools/program-wasi-command.ts.",
   },
   {
     id: "diffutils-gnu-c",
@@ -288,16 +284,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["diff", "cmp"],
     buildRoute: "packages/diffutils/scripts/build-diffutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/diffutils/scripts/build-diffutils.ts",
-        pattern: /wasiBuildConfiguration/,
-        description: "diffutils builds against patched sysroot without commandCwd opt-in yet",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/diffutils/patches/gnu-wasi.patch",
+      "packages/diffutils/scripts/build-diffutils.ts",
+      "packages/diffutils/src/index.ts",
     ],
-    cutoverNote: "Cut over build-diffutils.ts to link waffle-command-cwd.o for diff and cmp.",
+    note: "GNU diff and cmp link shared waffle-command-cwd.o through build-diffutils.ts and run native WASI checks through tools/program-wasi-command.ts.",
   },
   {
     id: "python-cpython-c",
@@ -305,42 +299,53 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["python"],
     buildRoute: "packages/python/scripts/build-python.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter-and-launcher-override",
-    legacyEvidence: [
-      {
-        file: "packages/python/patches/cpython-wasi-cwd.patch",
-        pattern: /getenv\("PWD"\)/,
-        description: "CPython patch still sets cwd from PWD",
-      },
-      {
-        file: "packages/python/src/launcher.ts",
-        pattern: /PWD:\s*context\.request\.cwd/,
-        description: "Python launcher still overrides env.PWD with request.cwd",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/python/scripts/build-python.ts",
+      "packages/python/scripts/python-source.ts",
+      "packages/python/src/index.ts",
+      "packages/python/src/install.ts",
     ],
-    cutoverNote:
-      "Cut over CPython to waffle-command-cwd.o where its executor provides runtime_proc.cwd, deleting cpython-wasi-cwd.patch PWD logic and launcher.ts PWD override.",
+    note: "Unmodified upstream CPython 3.15.2 links shared waffle-command-cwd.o; private PWD chdir startup patch and launcher.ts PWD override were removed, and host-runner/standalone checks run through tools/program-wasi-command.ts.",
   },
 
   // Maintained Rust Preview 1 command producers (subsequent cutover PRs dependent on this foundation)
   {
+    id: "coreutils-utilities-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["cat", "head", "mkdir", "seq", "tail"],
+    buildRoute: "packages/coreutils/scripts/build-utilities.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/crates/utilities/src/stdio.rs",
+      "packages/coreutils/crates/utilities/src/bin/cat.rs",
+      "packages/coreutils/crates/utilities/src/bin/head.rs",
+      "packages/coreutils/crates/utilities/src/bin/mkdir.rs",
+      "packages/coreutils/crates/utilities/src/bin/seq.rs",
+      "packages/coreutils/crates/utilities/src/bin/tail.rs",
+      "packages/coreutils/crates/utilities/patches/wasi-utilities.patch",
+    ],
+    note: "Upstream uutils 0.13.0 cat, head, mkdir, seq and tail link waffle-command-cwd.o with no local cwd startup hook.",
+  },
+  {
     id: "coreutils-file-ops-rust",
     packageName: "coreutils",
     producer: "rust-command",
-    commands: ["cp", "head", "mv", "nl", "rm", "touch"],
+    commands: ["cp", "mv", "nl", "rm", "touch"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/bin/file_operations/mod.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "file_operations::initialize_cwd still reads PWD",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/src/bin/cp.rs",
+      "packages/coreutils/src/bin/mv.rs",
+      "packages/coreutils/src/bin/nl.rs",
+      "packages/coreutils/src/bin/rm.rs",
+      "packages/coreutils/src/bin/touch.rs",
     ],
-    cutoverNote:
-      "Cut over to waffle-command-cwd.o and delete packages/coreutils/src/bin/file_operations/mod.rs. Upstream port worker owns head replacement and will adopt the shared final-link profile.",
+    note: "File operations link waffle-command-cwd.o through build-family.ts; packages/coreutils/src/bin/file_operations/mod.rs was deleted.",
   },
   {
     id: "coreutils-ls-rust",
@@ -348,16 +353,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["ls"],
     buildRoute: "packages/coreutils/scripts/build-ls.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/bin/ls.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "ls entry still reads PWD and calls set_current_dir",
-      },
-    ],
-    cutoverNote: "Cut over to waffle-command-cwd.o and remove PWD chdir from ls.rs.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/src/bin/ls.rs"],
+    note: "ls links waffle-command-cwd.o through build-family.ts; PWD set_current_dir startup was removed from ls.rs.",
   },
   {
     id: "coreutils-sort-uniq-rust",
@@ -365,16 +364,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["sort", "uniq"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/sort_uniq_cwd.rs",
-        pattern: /std::env::var_os\("PWD"\)/,
-        description: "sort_uniq_cwd.rs still reads PWD and calls set_current_dir",
-      },
-    ],
-    cutoverNote: "Cut over to waffle-command-cwd.o and delete sort_uniq_cwd.rs.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/src/bin/sort.rs", "packages/coreutils/src/bin/uniq.rs"],
+    note: "sort and uniq link waffle-command-cwd.o through build-family.ts; packages/coreutils/src/sort_uniq_cwd.rs was deleted.",
   },
   {
     id: "coreutils-which-rust",
@@ -382,17 +375,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["which"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/bin/which.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "which.rs still reads PWD instead of libc/std current_dir",
-      },
-    ],
-    cutoverNote:
-      "Cut over to waffle-command-cwd.o and read std::env::current_dir() instead of PWD in which.rs.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/src/bin/which.rs", "packages/coreutils/src/which.rs"],
+    note: "which links waffle-command-cwd.o and reads std::env::current_dir() instead of PWD.",
   },
   {
     id: "coreutils-env-rust",
@@ -400,34 +386,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["env"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/bin/env.rs",
-        pattern: /uucore::bin!\(uu_env\)/,
-        description: "env currently links without waffle-command-cwd.o",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/src/bin/env.rs",
+      "packages/coreutils/vendor/uutils-env/src/env.rs",
+      "packages/coreutils/vendor/uutils-env/src/wasi_support.rs",
     ],
-    cutoverNote: "Cut over coreutils workspace build to waffle-command-cwd.o.",
-  },
-  {
-    id: "coreutils-cooperative-rust",
-    packageName: "coreutils",
-    producer: "rust-command",
-    commands: ["cat", "mkdir", "seq", "tail"],
-    buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter-cooperative",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/src/lib.rs",
-        pattern: /cwd:\s*std::env::var\("PWD"\)/,
-        description: "Bespoke cooperative guest_main still reads PWD",
-      },
-    ],
-    cutoverNote:
-      "Upstream port worker owns replacing bespoke cat/mkdir/seq/tail with upstream MIT/BSD WASI builds adopting waffle-command-cwd.o.",
+    note: "env links waffle-command-cwd.o with per-program runtime_proc.cwd startup removed from vendor/uutils-env while preserving explicit -C/--chdir directory changes.",
   },
   {
     id: "coreutils-checksums-crate-rust",
@@ -445,17 +411,22 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "sum",
     ],
     buildRoute: "packages/coreutils/scripts/build-checksums.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/checksums/src/cwd.rs",
-        pattern: /wasm_import_module = "runtime_proc"/,
-        description: "Checksums crate still declares a per-program runtime_proc.cwd import",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/crates/checksums/src/bin/b2sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/cksum.rs",
+      "packages/coreutils/crates/checksums/src/bin/md5sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sha1sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sha224sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sha256sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sha384sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sha512sum.rs",
+      "packages/coreutils/crates/checksums/src/bin/sum.rs",
+      "packages/coreutils/crates/checksums/src/stdio.rs",
+      "packages/coreutils/scripts/build-checksums.ts",
     ],
-    cutoverNote:
-      "Cut over build-checksums.ts to waffle-command-cwd.o and delete packages/coreutils/crates/checksums/src/cwd.rs.",
+    note: "Isolated checksums crate links waffle-command-cwd.o through build-checksums.ts; packages/coreutils/crates/checksums/src/cwd.rs was deleted.",
   },
   {
     id: "coreutils-cut-crate-rust",
@@ -463,16 +434,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["cut"],
     buildRoute: "packages/coreutils/scripts/build-coreutils.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/cut/src/main.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "cut crate still reads PWD and calls set_current_dir",
-      },
-    ],
-    cutoverNote: "Cut over cut crate to waffle-command-cwd.o and remove initialize_cwd.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/crates/cut/src/main.rs"],
+    note: "cut crate links waffle-command-cwd.o through build-family.ts; PWD initialize_cwd was removed.",
   },
   {
     id: "coreutils-wc-crate-rust",
@@ -480,16 +445,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["wc"],
     buildRoute: "packages/coreutils/scripts/build-wc.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/wc/src/bin/wc.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "wc crate still reads PWD and calls set_current_dir",
-      },
-    ],
-    cutoverNote: "Cut over wc crate to waffle-command-cwd.o and remove PWD chdir.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/crates/wc/src/bin/wc.rs"],
+    note: "wc crate links waffle-command-cwd.o through build-wc.ts/build-family.ts with scalar -simd128 retained; PWD configure_directory was removed.",
   },
   {
     id: "coreutils-date-crate-rust",
@@ -497,50 +456,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["date"],
     buildRoute: "packages/coreutils/scripts/build-date.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/date/src/main.rs",
-        pattern: /file_operations::initialize_cwd\("date"\)/,
-        description: "date crate still invokes PWD-based file_operations::initialize_cwd",
-      },
-    ],
-    cutoverNote: "Cut over date crate to waffle-command-cwd.o and remove initialize_cwd call.",
-  },
-  {
-    id: "coreutils-tee-crate-rust",
-    packageName: "coreutils",
-    producer: "rust-command",
-    commands: ["tee"],
-    buildRoute: "packages/coreutils/scripts/build-tee.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/tee/src/main.rs",
-        pattern: /file_operations::initialize_cwd\("tee"\)/,
-        description: "tee crate still invokes PWD-based file_operations::initialize_cwd",
-      },
-    ],
-    cutoverNote: "Cut over tee crate to waffle-command-cwd.o and remove initialize_cwd call.",
-  },
-  {
-    id: "coreutils-du-crate-rust",
-    packageName: "coreutils",
-    producer: "rust-command",
-    commands: ["du"],
-    buildRoute: "packages/coreutils/scripts/build-du.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/crates/du/src/main.rs",
-        pattern: /sort_uniq_cwd\.rs/,
-        description: "du crate still includes PWD-based sort_uniq_cwd.rs",
-      },
-    ],
-    cutoverNote: "Cut over du crate to waffle-command-cwd.o and remove cwd::initialize call.",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/coreutils/crates/date/src/main.rs"],
+    note: "date crate links waffle-command-cwd.o through build-date.ts/build-family.ts; PWD initialize_cwd was removed.",
   },
   {
     id: "coreutils-clear-ncurses-c",
@@ -548,35 +467,80 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["clear"],
     buildRoute: "packages/coreutils/scripts/build-clear.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/scripts/build-clear.ts",
-        pattern: /const config = buildConfig\(familyRecipe\);/,
-        description:
-          "Upstream ncurses clear currently builds against the patched sysroot without commandCwd opt-in yet",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/clear/patches/clear-wasi.patch",
+      "packages/coreutils/clear/compat/termios.h",
+      "packages/coreutils/scripts/build-clear.ts",
     ],
-    cutoverNote:
-      'Cut over packages/coreutils/scripts/build-clear.ts to link waffle-command-cwd.o ({ commandCwd: true }) and verify { commandCwd: "shared" }.',
+    note: "Upstream ncurses 6.6 clear links waffle-command-cwd.o via config.cLinkFlags and verifies commandCwd: shared.",
   },
   {
     id: "coreutils-stateless-crates-rust",
     packageName: "coreutils",
     producer: "rust-command",
-    commands: ["df", "echo", "sleep", "tr"],
+    commands: ["echo", "tr"],
     buildRoute: "packages/coreutils/scripts/build-family.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/coreutils/scripts/build-family.ts",
-        pattern: /wasiBuildEnvironment/,
-        description: "Separate coreutils crates do not opt into commandCwd yet",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/coreutils/crates/echo/src/main.rs",
+      "packages/coreutils/crates/tr/src/main.rs",
+      "packages/coreutils/scripts/build-family.ts",
     ],
-    cutoverNote: "Cut over separate crates (df, echo, sleep, tr) to waffle-command-cwd.o.",
+    note: "Admitted echo and tr crates link waffle-command-cwd.o through build-family.ts.",
+  },
+  {
+    id: "coreutils-tee-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["tee"],
+    buildRoute: "packages/coreutils/scripts/build-tee.ts",
+    status: "blocked-source-draft",
+    sourceFiles: ["packages/coreutils/crates/tee/src/main.rs"],
+    buildRouteWiring: "shared-crt",
+    limitation:
+      "Unadmitted source draft outside root Cargo.toml workspace, lockfile, tools/program-locales, and @waffle-os/coreutils catalog (see packages/coreutils/docs/tee.md). Legacy PWD adapter was removed and build-tee.ts inherits shared commandCwd via build-family.ts.",
+  },
+  {
+    id: "coreutils-sleep-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["sleep"],
+    buildRoute: "packages/coreutils/scripts/build-sleep.ts",
+    status: "blocked-source-draft",
+    sourceFiles: ["packages/coreutils/crates/sleep/src/main.rs"],
+    buildRouteWiring: "shared-crt",
+    limitation:
+      "Unadmitted source draft outside root Cargo.toml workspace, lockfile, tools/program-locales, and @waffle-os/coreutils catalog (see packages/coreutils/docs/sleep.md). build-sleep.ts inherits shared commandCwd via build-family.ts and sleep-oracle.ts supplies runtime_proc.cwd.",
+  },
+  {
+    id: "coreutils-du-crate-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["du"],
+    buildRoute: "packages/coreutils/scripts/build-du.ts",
+    status: "blocked-source-draft",
+    sourceFiles: ["packages/coreutils/crates/du/src/main.rs"],
+    buildRouteWiring: "shared-crt",
+    limitation:
+      "Unadmitted source draft outside root Cargo.toml workspace/catalog and blocked on wasm32-wasip1 compilation: unmodified uu_du 0.13.0 requires Unix st_blocks allocated-block metadata and spawns a printing thread on single-threaded WASI (see packages/coreutils/docs/du.md). Legacy sort_uniq_cwd.rs include was removed and build-du.ts inherits shared commandCwd via build-family.ts.",
+  },
+  {
+    id: "coreutils-df-probe-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["df"],
+    buildRoute: "packages/coreutils/scripts/build-df.ts",
+    status: "blocked-source-draft",
+    sourceFiles: [
+      "packages/coreutils/crates/df/src/main.rs",
+      "packages/coreutils/scripts/build-df.ts",
+    ],
+    buildRouteWiring: "shared-crt",
+    limitation:
+      "Isolated capability probe blocked on wasm32-wasip1 compilation: unmodified uu_df 0.13.0 fails with five missing platform functions (fs_usage, filesystem_from_mount, filesystem_for_path, sync, maybe_unsupported_options) until Waffle adds a filesystem-usage/mount-table ABI (see packages/coreutils/docs/df.md). build-df.ts is wired with commandCwd: true / shared.",
   },
   {
     id: "findutils-find-rust",
@@ -584,17 +548,13 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["find"],
     buildRoute: "packages/findutils/scripts/build-find.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/findutils/src/bin/find.rs",
-        pattern: /std::env::var\("PWD"\)/,
-        description: "find.rs still reads PWD and calls set_current_dir",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/findutils/src/bin/find.rs",
+      "packages/findutils/scripts/build-findutils.ts",
     ],
-    cutoverNote:
-      "Cut over build-find.ts to waffle-command-cwd.o and remove PWD chdir from find.rs.",
+    note: "Final-linked find command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from find.rs.",
   },
   {
     id: "findutils-xargs-rust",
@@ -602,17 +562,16 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["xargs"],
     buildRoute: "packages/findutils/scripts/build-xargs.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-per-program-runtime-proc-cwd",
-    legacyEvidence: [
-      {
-        file: "packages/findutils/vendor/uutils-xargs/src/lib.rs",
-        pattern: /wasm_import_module = "runtime_proc"/,
-        description: "xargs still declares a per-program runtime_proc.cwd import",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/findutils/src/bin/xargs.rs",
+      "packages/findutils/vendor/uutils-xargs/src/lib.rs",
+      "packages/findutils/vendor/uutils-xargs/wasi.patch",
+      "packages/findutils/scripts/build-findutils.ts",
+      "packages/findutils/tests/fixtures/xargs-child.c",
     ],
-    cutoverNote:
-      "Cut over build-xargs.ts to waffle-command-cwd.o and remove per-program runtime_proc.cwd bootstrap from uutils-xargs.",
+    note: "Final-linked xargs command using shared waffle-command-cwd.o startup; per-program runtime_proc.cwd bootstrap removed from uutils-xargs, xargs.rs, and xargs-child.c.",
   },
   {
     id: "sed-uutils-rust",
@@ -620,16 +579,14 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["sed"],
     buildRoute: "packages/sed/scripts/build-sed.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/sed/scripts/build-sed.ts",
-        pattern: /wasiBuildEnvironment/,
-        description: "sed currently builds without commandCwd opt-in",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/sed/src/main.rs",
+      "packages/sed/third-party/uutils-sed/wasi.patch",
+      "packages/sed/scripts/build-sed.ts",
     ],
-    cutoverNote: "Cut over build-sed.ts to waffle-command-cwd.o.",
+    note: "Final-linked sed command using shared waffle-command-cwd.o startup.",
   },
   {
     id: "ripgrep-rust",
@@ -637,35 +594,28 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "rust-command",
     commands: ["rg"],
     buildRoute: "packages/ripgrep/scripts/build-rg.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter",
-    legacyEvidence: [
-      {
-        file: "packages/ripgrep/patches/ripgrep-wasi.patch",
-        pattern: /std::env::var_os\("PWD"\)/,
-        description: "ripgrep patch still reads PWD and calls set_current_dir",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/ripgrep/patches/ripgrep-wasi.patch",
+      "packages/ripgrep/scripts/build-rg.ts",
     ],
-    cutoverNote:
-      "Cut over build-rg.ts to waffle-command-cwd.o, remove PWD chdir from ripgrep-wasi.patch, and move test-rg-wasi.ts onto tools/program-wasi-command.ts.",
+    note: "Final-linked ripgrep command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from ripgrep-wasi.patch.",
   },
   {
-    id: "jq-jaq-rust",
+    id: "jq-upstream-c",
     packageName: "jq",
-    producer: "rust-command",
+    producer: "c-command",
     commands: ["jq"],
-    buildRoute: "packages/jq/scripts/build-jaq.ts",
-    status: "pending-cutover",
-    legacyAdapter: "missing-cwd-startup",
-    legacyEvidence: [
-      {
-        file: "packages/jq/scripts/build-jaq.ts",
-        pattern: /wasiBuildEnvironment/,
-        description: "jq/jaq currently builds without commandCwd opt-in",
-      },
+    buildRoute: "packages/jq/scripts/build-jq.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/jq/scripts/build-jq.ts",
+      "packages/jq/scripts/build-config.ts",
+      "packages/jq/src/index.ts",
     ],
-    cutoverNote:
-      "Upstream port worker owns jq/jaq replacement and will adopt waffle-command-cwd.o.",
+    note: "Upstream jqlang/jq 1.8.2 C command linked against patched sysroot + waffle-command-cwd.o with zero C source patches or per-program cwd adapters.",
   },
 
   // Non-WASI / JS interpreter / host commands / support crates / external engines
@@ -765,8 +715,8 @@ const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
     label: "per-program C runtime_proc.cwd import",
   },
   {
-    pattern: /wasm_import_module\s*=\s*"runtime_proc"/,
-    label: "per-program Rust runtime_proc import",
+    pattern: /wasm_import_module\s*=\s*"runtime_proc"[\s\S]*?extern\s*"C"\s*\{[^}]*\bfn\s+cwd\b/,
+    label: "per-program Rust runtime_proc.cwd import",
   },
   {
     pattern: /chdir\s*\(\s*getenv\s*\(\s*"PWD"\s*\)/,
@@ -776,22 +726,43 @@ const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
     pattern: /set_current_dir\s*\([^)]*PWD/,
     label: "per-program Rust PWD set_current_dir adapter",
   },
+  {
+    pattern: /std::env::var(?:_os)?\s*\(\s*"PWD"\s*\)[\s\S]*?set_current_dir/,
+    label: "per-program Rust PWD set_current_dir adapter",
+  },
 ];
 
-function verifySharedCrtRoute(root: string, route: SharedCrtRoute): void {
-  assert.ok(route.sourceFiles.length > 0, `${route.id}: shared-crt route must list sourceFiles`);
-  for (const relativeFile of route.sourceFiles) {
+function verifyNoForbiddenAdapters(
+  root: string,
+  routeId: string,
+  sourceFiles: readonly string[],
+  label: string,
+): void {
+  assert.ok(sourceFiles.length > 0, `${routeId}: ${label} route must list sourceFiles`);
+  for (const relativeFile of sourceFiles) {
     const absoluteFile = resolve(root, relativeFile);
-    assert.ok(existsSync(absoluteFile), `${route.id}: missing source file ${relativeFile}`);
+    assert.ok(existsSync(absoluteFile), `${routeId}: missing source file ${relativeFile}`);
     const source = readFileSync(absoluteFile, "utf8");
     for (const forbidden of FORBIDDEN_SHARED_CRT_ADAPTERS) {
       assert.doesNotMatch(
         source,
         forbidden.pattern,
-        `${route.id} (${relativeFile}): redundant ${forbidden.label} cannot remain on a shared-crt route`,
+        `${routeId} (${relativeFile}): redundant ${forbidden.label} cannot remain on a ${label} route`,
       );
     }
   }
+}
+
+function verifySharedCrtRoute(root: string, route: SharedCrtRoute): void {
+  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "shared-crt");
+}
+
+function verifyBlockedSourceDraftRoute(root: string, route: BlockedSourceDraftRoute): void {
+  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "blocked-source-draft");
+  assert.ok(
+    route.limitation.trim().length > 0,
+    `${route.id}: blocked-source-draft route must record a concrete limitation`,
+  );
 }
 
 function verifyPendingCutoverRoute(root: string, route: PendingCutoverRoute): void {
@@ -843,6 +814,7 @@ export function verifyWasiCommandStartupInventory(
     }
     if (route.status === "shared-crt") verifySharedCrtRoute(root, route);
     else if (route.status === "pending-cutover") verifyPendingCutoverRoute(root, route);
+    else if (route.status === "blocked-source-draft") verifyBlockedSourceDraftRoute(root, route);
     else if (route.status === "standalone-stock-wasi") verifyStandaloneRoute(root, route);
   }
   const actualPackages = readdirSync(resolve(root, "packages"), { withFileTypes: true })
@@ -896,6 +868,11 @@ function verifyRouteArtifact(
       filesystemAdapter: artifact.filesystemAdapter,
     });
     return;
+  }
+  if (route.status === "blocked-source-draft") {
+    assert.fail(
+      `${route.id}: blocked source draft cannot admit a linked Wasm artifact (${route.limitation})`,
+    );
   }
   assert.fail(`${route.id}: non-wasi-runtime route cannot admit a Wasm artifact`);
 }

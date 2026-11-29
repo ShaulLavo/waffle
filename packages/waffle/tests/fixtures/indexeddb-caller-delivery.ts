@@ -1,4 +1,5 @@
 import type { StorageLockManager } from "../../fs/storage-maintenance.js";
+import { INDEXEDDB_FORMAT, STAGED_FORMAT } from "../../fs/vfs-format.js";
 
 interface Delivery<T> {
   result: T;
@@ -34,19 +35,40 @@ export function indexeddbCallerDelivery(
   let queries = 0;
   let transactions = 0;
   const transaction = transactionDelivery();
+  let openName = "";
   const database: {
     version: number;
     objectStoreNames: { length: number; contains: (name: string) => boolean };
     onversionchange?: () => void;
-    transaction: () => typeof transaction;
+    transaction: (stores: string | string[], mode?: IDBTransactionMode) => unknown;
     close: () => void;
   } = {
-    version: 1,
+    version: 2,
     objectStoreNames: {
       length: 3,
       contains: (name) => ["metadata", "journal", "data"].includes(name),
     },
-    transaction() {
+    transaction(stores, mode) {
+      if (mode === "readonly" && stores === "metadata") {
+        const formatTx: {
+          oncomplete?: () => void;
+          onabort?: () => void;
+          abort: () => void;
+          objectStore: () => { get: () => Delivery<unknown> };
+        } = {
+          abort() {},
+          objectStore: () => ({
+            get() {
+              const req = delivered<unknown>(
+                openName === "recovery" ? STAGED_FORMAT : INDEXEDDB_FORMAT,
+              );
+              queueMicrotask(() => formatTx.oncomplete?.());
+              return req;
+            },
+          }),
+        };
+        return formatTx;
+      }
       if (transactions++ > 0 && options.recoveryFailure) throw options.recoveryFailure.value;
       return transaction;
     },
@@ -58,7 +80,12 @@ export function indexeddbCallerDelivery(
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "indexedDB", {
     configurable: true,
-    value: { open: () => delivered(database) },
+    value: {
+      open(name: string) {
+        openName = name;
+        return delivered(database);
+      },
+    },
   });
   const locks: StorageLockManager = {
     async query() {

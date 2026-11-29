@@ -7,6 +7,7 @@ import {
 } from "../fs/indexeddb-chunks";
 import { recoverIndex } from "../fs/indexeddb";
 import {
+  decodePersistedNodeWire,
   decodeRecord,
   decodeSnapshot,
   validInteger,
@@ -117,8 +118,9 @@ function journal(value: unknown): Journal {
   )
     invalid("journal shape or checksum");
   const upserts = value.upserts.map((node: unknown) => {
-    validatePersistedNode(node);
-    return node;
+    const decoded = decodePersistedNodeWire(node, false);
+    validatePersistedNode(decoded);
+    return decoded;
   });
   const removes = value.removes.map((ino: unknown) => {
     if (!validInteger(ino)) invalid("journal removed inode");

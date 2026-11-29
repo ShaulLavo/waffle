@@ -1,7 +1,8 @@
 import { validateMachineId } from "../core/devices.js";
 import { DirectoryPages, checkDirectoryPage } from "./directory-pages.js";
 import { LockTable } from "./locks.js";
-import { utf8ByteLength } from "./utf8-size.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
+import { utf8ByteLength } from "../core/utf8-size.js";
 import type { FileIdentity } from "./file-identity.js";
 import type { NodeMetadata } from "./workspace-types.js";
 import {
@@ -27,6 +28,11 @@ import {
   type DirectoryEntry,
   type ResolvedPath,
 } from "../core/index.js";
+import {
+  lookupCooperativePath,
+  matchesVirtualMachineId,
+  type MachineIdProbeContext,
+} from "./traversal/virtual-paths.js";
 
 export { normalize, splitPath, dirname, basename } from "../core/index.js";
 
@@ -96,8 +102,13 @@ export function nodeMetadata(node: Node): NodeMetadata {
   return { kind: node.kind === "dir" ? "directory" : node.kind };
 }
 export function nodeSize(node: Node): number {
-  if (node.kind === "symlink") return utf8ByteLength(node.target);
+  if (node.kind === "symlink") return pathByteLength(node.target);
   return node.kind === "file" ? (node.size ?? node.data.length) : 0;
+}
+function newNode(kind: "file" | "directory" | "socket"): Node {
+  if (kind === "file") return newFile();
+  if (kind === "socket") return newSocket();
+  return newDir();
 }
 interface MemoryPath extends ResolvedPath {
   readonly canonicalPath: string;
@@ -148,10 +159,10 @@ function climbAbove(node: DirNode, start: DirNode, options: TreeWalk): DirNode |
 }
 function treePathError(path: string, limit: number | undefined, bytes?: number): number {
   if (!path) return 44;
-  if (path.includes("\0")) return 28;
+  if (path.includes("\0") || !isCanonicalPath(path)) return 28;
   if (bytes !== undefined && /\p{Surrogate}/u.test(path)) return 28;
   if (bytes !== undefined && utf8ByteLength(path) > bytes) return 37;
-  return limit !== undefined && path.length > limit ? 37 : 0;
+  return limit !== undefined && pathLogicalUnits(path) > limit ? 37 : 0;
 }
 function expandTreeLink(
   child: Node,
@@ -274,187 +285,6 @@ export function walkTree(root: DirNode, path: string, options: TreeWalk): TreePa
     canonicalPath: "/" + names.join("/"),
     base,
   };
-}
-
-function stdioAlias(name: string): number | undefined {
-  if (name === "stdin") return 0;
-  if (name === "stdout") return 1;
-  if (name === "stderr") return 2;
-}
-
-function directLogicalAlias(path: string): number | undefined {
-  const parts = path.split("/");
-  const last = parts[parts.length - 1];
-  if (!last || last === "." || last === "..") return;
-  const normalized = parts.filter((part) => part && part !== ".").join("/");
-  if (normalized === "dev/" + last) return stdioAlias(last);
-  if (normalized === "dev/fd/" + last || normalized === "proc/self/fd/" + last)
-    return /^[0-9]+$/.test(last) ? Number(last) : undefined;
-}
-
-type CooperativeEndpoint = Exclude<CooperativePath, { kind: "inode" }>;
-
-interface CooperativeParents {
-  dev?: DirNode;
-  devFd?: DirNode;
-  procFd?: DirNode;
-  etc?: DirNode;
-}
-
-function sameCooperativeParents(a: CooperativeParents, b: CooperativeParents): boolean {
-  return a.dev === b.dev && a.devFd === b.devFd && a.procFd === b.procFd && a.etc === b.etc;
-}
-
-class CooperativeWalk {
-  private readonly parents: CooperativeParents;
-  private readonly ambiguousParents: CooperativeParents | undefined;
-  private readonly synthetic = new Set<DirNode>();
-  result?: CooperativeEndpoint;
-
-  constructor(
-    root: DirNode,
-    private readonly options: CooperativeResolveOptions,
-    private readonly direct: number | undefined,
-  ) {
-    const { confirmed, ambiguous } = this.classifyParents(root);
-    this.parents = confirmed;
-    this.ambiguousParents = ambiguous;
-  }
-
-  private classifyParents(root: DirNode): {
-    confirmed: CooperativeParents;
-    ambiguous?: CooperativeParents;
-  } {
-    // An endpoint can only remove routes. Using all possible parents finds
-    // the confirmed ones. Using only confirmed parents shrinks the possible
-    // set. Stop when no more of the four parent candidates can be eliminated.
-    let possible = this.discoverParents(root, {});
-    while (true) {
-      const confirmed = this.discoverParents(root, possible);
-      if (sameCooperativeParents(confirmed, possible)) return { confirmed };
-      const remaining = this.discoverParents(root, confirmed);
-      if (sameCooperativeParents(remaining, possible)) return { confirmed, ambiguous: possible };
-      possible = remaining;
-    }
-  }
-
-  private discoverParents(root: DirNode, candidates: CooperativeParents): CooperativeParents {
-    return {
-      dev: this.reservedDirectory(root, "dev", candidates),
-      devFd: this.reservedDirectory(root, "dev/fd", candidates),
-      procFd: this.reservedDirectory(root, "proc/self/fd", candidates),
-      etc: this.options.machineId ? this.reservedDirectory(root, "etc", candidates) : undefined,
-    };
-  }
-
-  private reservedDirectory(
-    root: DirNode,
-    path: string,
-    candidates: CooperativeParents,
-  ): DirNode | undefined {
-    const result = walkTree(root, path, {
-      clampRoot: true,
-      followFinal: true,
-      search() {},
-      child: (parent, name, _origin, ancestors, currentPath, next) => {
-        const prefix = ancestors.join("/");
-        if (this.endpoint(candidates, parent, prefix, name)) return;
-        const physical = parent.children.get(name);
-        return physical ?? this.virtualChild(prefix, name, currentPath, next);
-      },
-    });
-    if (
-      typeof result !== "number" &&
-      result.node?.kind === "dir" &&
-      !this.hasSynthetic(result.node)
-    )
-      return result.node;
-  }
-
-  child(
-    parent: DirNode,
-    name: string,
-    _origin: "input" | "target",
-    ancestors: readonly string[],
-    path: string,
-    next: number,
-    expandedLink: boolean,
-  ): Node | undefined {
-    const prefix = ancestors.join("/");
-    const endpoint = this.endpoint(this.parents, parent, prefix, name);
-    if (endpoint === undefined) {
-      if (this.ambiguousParents && this.endpoint(this.ambiguousParents, parent, prefix, name))
-        throw new FilesystemError(76);
-      return parent.children.get(name) ?? this.virtualChild(prefix, name, path, next);
-    }
-    if (/[^/]/.test(path.slice(next)) || path.endsWith("/")) throw new FilesystemError(54);
-    if (endpoint.kind === "alias") this.confirmAlias(endpoint.logical, expandedLink);
-    this.result = endpoint;
-  }
-
-  private confirmAlias(logical: number, expandedLink: boolean): void {
-    if (logical > 0xffff_ffff) throw new FilesystemError(44);
-    if (expandedLink || logical !== this.direct || logical !== this.options.expectedAlias)
-      throw new FilesystemError(76);
-  }
-
-  private virtualChild(prefix: string, name: string, path: string, next: number) {
-    if (!/[^/]/.test(path.slice(next))) return;
-    return this.virtualDirectory(prefix ? prefix + "/" + name : name);
-  }
-
-  private endpoint(
-    parents: CooperativeParents,
-    parent: DirNode,
-    prefix: string,
-    name: string,
-  ): CooperativeEndpoint | undefined {
-    if (prefix === "dev" || parent === parents.dev) {
-      if (name === "null") return { kind: "null" };
-      const stdio = stdioAlias(name);
-      if (stdio !== undefined) return { kind: "alias", logical: stdio };
-    }
-    if (
-      (prefix === "dev/fd" ||
-        prefix === "proc/self/fd" ||
-        parent === parents.devFd ||
-        parent === parents.procFd) &&
-      /^[0-9]+$/.test(name)
-    )
-      return { kind: "alias", logical: Number(name) };
-    if (
-      this.options.machineId &&
-      name === "machine-id" &&
-      (prefix === "etc" || parent === parents.etc) &&
-      !parent.children.has(name)
-    )
-      return { kind: "machine-id" };
-  }
-
-  private virtualDirectory(path: string): DirNode | undefined {
-    if (
-      path !== "dev" &&
-      path !== "dev/fd" &&
-      path !== "proc" &&
-      path !== "proc/self" &&
-      path !== "proc/self/fd" &&
-      !(this.options.machineId && path === "etc")
-    )
-      return;
-    const entry: DirNode = {
-      kind: "dir",
-      mode: 0o100,
-      children: new Map(),
-      ...nodeTimes(),
-      ino: 0,
-    };
-    this.synthetic.add(entry);
-    return entry;
-  }
-
-  hasSynthetic(entry: Node | undefined): boolean {
-    return entry?.kind === "dir" && this.synthetic.has(entry);
-  }
 }
 
 /** `below` ("/" or "/a/b") appended to the absolute directory path `prefix`, or its errno. */
@@ -599,6 +429,7 @@ export class MemFS implements FileSystem {
   }
   private directoryParents = new WeakMap<DirNode, DirNode>();
   private removedDirectories = new WeakSet<DirNode>();
+  #virtualProbeContext?: MachineIdProbeContext;
   private rootedCache?: RootedWalk;
   private rootedWalk(): RootedWalk {
     if (this.rootedCache?.root === this.root) return this.rootedCache;
@@ -779,30 +610,11 @@ export class MemFS implements FileSystem {
     options: CooperativeResolveOptions,
   ): CooperativePath | number {
     if (this.directory(directory) !== this.root || path.startsWith("/")) return 76;
-    const guard = new CooperativeWalk(this.root, options, directLogicalAlias(path));
-    try {
-      const pathResult = walkTree(this.root, path, {
-        clampRoot: true,
-        followFinal,
-        rooted: this.rootedWalk(),
-        child: guard.child.bind(guard),
-      });
-      if (typeof pathResult === "number") return pathResult;
-      if (guard.result) return guard.result;
-      if (options.expectedAlias !== null) return 76;
-      if (guard.hasSynthetic(pathResult.parent) || guard.hasSynthetic(pathResult.node)) return 44;
-      return {
-        kind: "inode",
-        parent: pathResult.parent ? this.handle(pathResult.parent) : undefined,
-        node: pathResult.node ? this.handle(pathResult.node) : undefined,
-        name: pathResult.name,
-        trailingSlash: pathResult.trailingSlash,
-        terminalDot: pathResult.terminalDot,
-      };
-    } catch (error) {
-      if (error instanceof FilesystemError) return error.errno;
-      throw error;
-    }
+    return lookupCooperativePath(walkTree, nodeTimes, path, followFinal, options, {
+      root: () => this.root,
+      rootedWalk: () => this.rootedWalk(),
+      handle: (node) => this.handle(node),
+    });
   }
   resolveCooperative(
     directory: FileHandle,
@@ -896,84 +708,27 @@ export class MemFS implements FileSystem {
       if (path.startsWith("/")) continue;
       const resolved = this.walkNodes(start, path, false, true, undefined, rooted);
       if (typeof resolved !== "number" && resolved.node?.kind === wanted) return index;
-      if (wanted === "file" && this.matchesVirtualMachineId(start, path, resolved, rooted))
+      if (
+        wanted === "file" &&
+        matchesVirtualMachineId(start, path, resolved, rooted, this.#machineIdProbeContext())
+      )
         return index;
     }
     return -1;
   }
-  private matchesVirtualMachineId(
-    start: DirNode,
-    path: string,
-    resolved: TreePath | number,
-    rooted: boolean,
-  ): boolean {
-    if (typeof resolved !== "number") {
-      if (resolved.node !== undefined || resolved.trailingSlash || resolved.name !== "machine-id")
-        return false;
-      const etc = this.walkNodes(this.root, "etc", false, true, undefined, true);
-      return typeof etc !== "number" && etc.node?.kind === "dir" && resolved.parent === etc.node;
-    }
-    if (resolved !== 44) return false;
-    return this.walkSyntheticMachineId(start, path, rooted);
-  }
-  private walkSyntheticMachineId(start: DirNode, path: string, rooted: boolean): boolean {
-    if (path.endsWith("/")) return false;
-    let current: DirNode = start;
-    let pending = path.split("/");
-    let offset = 0;
-    let expansions = 0;
-    while (offset < pending.length) {
-      const part = pending[offset++]!;
-      if (!part || part === ".") continue;
-      if (!(current.mode & 0o100)) return false;
-      if (part === "..") {
-        const parent = this.stepParentForProbe(current, start, rooted);
-        if (!parent) return false;
-        current = parent;
-        continue;
-      }
-      const child = current.children.get(part);
-      if (!child) return this.isSyntheticMachineIdTail(current, part, pending, offset);
-      if (child.kind === "dir") {
-        this.directoryParents.set(child, current);
-        current = child;
-        continue;
-      }
-      if (child.kind !== "symlink" || ++expansions > 40 || !child.target) return false;
-      if (child.target.startsWith("/")) {
-        if (!rooted) return false;
-        current = this.root;
-      }
-      pending = child.target.split("/").concat(pending.slice(offset));
-      offset = 0;
-    }
-    return false;
+  #machineIdProbeContext(): MachineIdProbeContext {
+    return (this.#virtualProbeContext ??= {
+      root: () => this.root,
+      walkRootedEtc: () => this.walkNodes(this.root, "etc", false, true, undefined, true),
+      observeParent: (child, parent) => this.directoryParents.set(child, parent),
+      stepParent: (current, start, rooted) => this.stepParentForProbe(current, start, rooted),
+    });
   }
   private stepParentForProbe(current: DirNode, start: DirNode, rooted: boolean): DirNode | null {
     if (current === this.root) return rooted ? this.root : null;
     if (!rooted && current === start) return null;
     const parent = this.liveParent(current);
     return typeof parent === "number" ? null : parent;
-  }
-  private isSyntheticMachineIdTail(
-    current: DirNode,
-    part: string,
-    pending: readonly string[],
-    offset: number,
-  ): boolean {
-    if (current !== this.root || part !== "etc") return false;
-    let sawMachineId = false;
-    for (let i = offset; i < pending.length; i++) {
-      const next = pending[i]!;
-      if (sawMachineId) return false;
-      if (!next || next === ".") continue;
-      if (next === "machine-id") {
-        sawMachineId = true;
-        continue;
-      }
-      return false;
-    }
-    return sawMachineId;
   }
   /** The absolute path of a live directory, by its parent edges up to the root. */
   private pathOf(dir: DirNode): string | number {
@@ -1003,8 +758,8 @@ export class MemFS implements FileSystem {
     target: string,
     bound: number,
   ): { plan: NamespacePlan; result: number } {
-    if (!target || target.includes("\0"))
-      return { plan: namespacePlan(), result: target ? 28 : 44 };
+    const error = treePathError(target, undefined);
+    if (error) return { plan: namespacePlan(), result: error };
     const parent = this.parentOf(path);
     if (typeof parent === "number") return { plan: namespacePlan(), result: parent };
     if (parent.children.has(path.name)) return { plan: namespacePlan(), result: 20 };
@@ -1129,6 +884,7 @@ export class MemFS implements FileSystem {
     return list;
   }
   private parentOf(path: ResolvedPath): DirNode | number {
+    if (!isCanonicalPath(path.name)) return 28;
     if (path.parent === undefined) return 63;
     const parent = this.directory(path.parent);
     if (this.removedDirectories.has(parent)) return 44;
@@ -1144,7 +900,7 @@ export class MemFS implements FileSystem {
     if (typeof parent === "number") return { error: parent };
     const existing = parent.children.get(path.name);
     if (existing) return !exclusive && kind === "file" ? this.handle(existing) : { error: 20 };
-    const node = kind === "file" ? newFile() : kind === "socket" ? newSocket() : newDir();
+    const node = newNode(kind);
     this.directoryPages(parent).reserve(1);
     this.pageEntry(parent, path.name, node);
     this.setChild(parent, path.name, node);
@@ -1380,7 +1136,7 @@ export class MemFS implements FileSystem {
         plan: namespacePlan(),
         result: !exclusive && kind === "file" ? this.handle(existing) : { error: 20 },
       };
-    const node = kind === "file" ? newFile() : kind === "socket" ? newSocket() : newDir();
+    const node = newNode(kind);
     const plan = boundedNamespace(
       namespacePlan(
         [{ parent, name: path.name, before: undefined, after: node }],

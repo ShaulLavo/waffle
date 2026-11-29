@@ -13,7 +13,7 @@
   "localFiles": {
     "patch": {
       "path": "patches/wasi-unsupported-ops.patch",
-      "sha256": "f86abb28d347886ff591e4e4a6569cdeea86c1010cc3c67f9d33807e92b0825c"
+      "sha256": "cd60f4a0bc968fcf188ca15915b2878c65bb0bacbd6beb4eab7a94adc1c28dfd"
     },
     "sharedBuildTools": {
       "path": "../../../tools/program-build-tools.ts",

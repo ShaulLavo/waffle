@@ -1,4 +1,5 @@
 import { FilesystemError } from "../core/filesystem.js";
+import { pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import { RootWatchAccount } from "./watch-account.js";
 import { WatchArena } from "./watch-arena.js";
 import { watchId, setWatchId } from "./watch-id-index.js";
@@ -16,7 +17,8 @@ export class WatchRouting {
     this.control = account.reserveControl(16384);
   }
   push(id: bigint, path: string): void {
-    if (path.length > 4096) throw new FilesystemError(6, "watch path bound exceeded");
+    if (pathLogicalUnits(path) > 4096 || pathByteLength(path) > 12288)
+      throw new FilesystemError(6, "watch path bound exceeded");
     const growth = this.frames.stage((this.count + 1) * 24);
     let name: WatchNameReservation | undefined;
     try {

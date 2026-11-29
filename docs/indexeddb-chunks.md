@@ -5,14 +5,16 @@ StorageBackend API.
 
 ## Physical records and range reads
 
-The database keeps its three object stores and native schema version 1. The
-filesystem format changes to `waffle-indexeddb-chunks-v2`. OPFS keeps its identity.
-Metadata snapshots, journals, active generation and writer epoch keep their current
-layout. A string key in `data` holds a constant-size version-2 manifest with the
-logical byte length, 64 KiB chunk size and chunk count. Compound `[key, index]`
-keys hold immutable chunk records with bytes and a SHA-256 checksum. Empty files
-have no chunks. Small files use one short chunk, not an inline whole-file exception
-or a shared mutable pack. Packing unrelated small files is deferred.
+The database keeps its three object stores and uses native schema version 2. The
+filesystem format is `waffle-indexeddb-chunks-v3` (and `waffle-indexeddb-staged-v2`
+for committed staging). Metadata snapshots and journals store canonical raw-byte
+pathnames and symlink targets using compact base64url encoding for non-UTF-8 byte
+sequences, with an explicit `raw-bytes-v1` record encoding field. Active generation
+and writer epoch keep their layout. A string key in `data` holds a constant-size
+manifest with the logical byte length, 64 KiB chunk size, and chunk count. Compound
+`[key, index]` keys hold immutable chunk records with bytes and a SHA-256 checksum.
+Empty files have no chunks. Small files use one short chunk, not an inline whole-file
+exception or a shared mutable pack. Packing unrelated small files is deferred.
 
 `readRange(key, {offset, length, signal?})` validates safe nonnegative integers and
 their safe sum. It reads one manifest and only intersecting chunks, validates their
@@ -38,22 +40,30 @@ a complete older base. No valid root means an error, never an empty workspace.
 
 ## Migration and interruption
 
-Only validated v1 data, marked `waffle-indexeddb-v1` or unmarked, is eligible.
-Migration must read each legacy whole-value payload once because v1 has no
-physical range index. It validates legacy byte types and referenced lengths, then
-copies chunks in strict epoch-fenced transactions while retaining every legacy
-string record and all old namespace records. The old marker remains authoritative.
-Compound keys left by an interrupted copy are staging only and are replaced on
-retry. No new-format manifest is exposed until every copy completes.
+Validated legacy stores (unmarked v1, `waffle-indexeddb-v1`, `waffle-indexeddb-chunks-v2`,
+and `waffle-indexeddb-staged-v1`) upgrade under the exclusive maintenance lock after
+draining active writers and queued contenders. Raising the native IndexedDB schema
+version to 2 blocks older runtimes with `VersionError` before they acquire writer
+locks or allocate epochs. If an older unleased connection blocks the native version-2
+upgrade request, startup returns a bounded refusal or cancellation, aborts any late
+`onupgradeneeded` transaction, and retains only the retired maintenance lease debt
+until native settlement.
 
-One final strict epoch-fenced transaction replaces the legacy string records with
-manifests and publishes the v2 marker. Failure, cancellation or epoch loss
-before that commit leaves the complete old namespace and bytes authoritative.
-After commit the complete v2 root is authoritative. An abort racing after durable
-publication may reject its caller without rolling back that completed migration.
-Close drains admitted work before releasing ownership. Unknown markers and invalid
-legacy layouts are not adopted. Downgrade is unsupported.
-This is saved-data migration, not concurrent code-version negotiation.
+For unchunked v1 stores, migration reads each whole-value payload once, verifies its
+type and referenced length, and writes compound `[key, index]` chunk records while
+keeping the original string records intact. One final strict transaction writes any
+prepared manifests, re-encodes all recovered bases and journals with canonical raw-byte
+paths (projecting legacy unpaired surrogates through WTF-8 and dropping legacy
+publication checkpoints so observers resnapshot), and writes the `waffle-indexeddb-chunks-v3`
+or `waffle-indexeddb-staged-v2` marker.
+
+Failure or cancellation before that final commit leaves all legacy records and the
+legacy format marker untouched, so a later open retries cleanly without double-projecting
+names, and read-only idle inspection reads either legacy or upgrade-pending stores
+without upgrading or writing. Recovery probes use existing-only unversioned opens and
+require version 2 plus `waffle-indexeddb-chunks-v3` before authorizing epoch-based
+takeover. Close drains admitted work before releasing ownership. Unknown markers and
+invalid legacy layouts are rejected. Downgrade is unsupported.
 
 ## Immutable revisions and reclamation
 

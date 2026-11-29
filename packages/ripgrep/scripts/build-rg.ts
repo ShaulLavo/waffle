@@ -11,6 +11,7 @@ import {
   verifyWasiGuest,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { familyRecipe, packageRoot, releaseDirectory, targetDirectory } from "./build-config.ts";
@@ -29,7 +30,11 @@ export type Execute = (
   args: readonly string[],
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
 ) => unknown;
-export type BuildEnvironment = (recipe: WasiBuildRecipe, target: string) => NodeJS.ProcessEnv;
+export type BuildEnvironment = (
+  recipe: WasiBuildRecipe,
+  target: string,
+  options?: WasiBuildOptions,
+) => NodeJS.ProcessEnv;
 
 export interface RipgrepBuildOptions {
   readonly execute?: Execute;
@@ -46,12 +51,18 @@ async function recipeIdentity() {
     .digest("hex");
 }
 
+async function readRipgrepArchiveBytes(): Promise<Uint8Array> {
+  const localArchive = process.env.WAFFLE_UPSTREAM_ARCHIVE ?? process.env.RIPGREP_ARCHIVE;
+  if (localArchive) return new Uint8Array(await readFile(localArchive));
+  const response = await fetch(`https://codeload.github.com/BurntSushi/ripgrep/tar.gz/${revision}`);
+  if (!response.ok) throw new Error(`ripgrep source download failed: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 export async function prepareRipgrepSource() {
   const identity = await recipeIdentity();
   if ((await readFile(receipt, "utf8").catch(() => "")) === identity) return;
-  const response = await fetch(`https://codeload.github.com/BurntSushi/ripgrep/tar.gz/${revision}`);
-  if (!response.ok) throw new Error(`ripgrep source download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = await readRipgrepArchiveBytes();
   assert.equal(createHash("sha256").update(bytes).digest("hex"), archiveSha256);
   const archive = resolve(packageRoot, ".build/ripgrep.tar.gz");
   await mkdir(resolve(packageRoot, ".build"), { recursive: true });
@@ -89,14 +100,14 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
     {
       cwd: source,
       env: {
-        ...environment(familyRecipe, targetDirectory),
+        ...environment(familyRecipe, targetDirectory, { commandCwd: true }),
         ...programReleaseEnvironment,
         GIT_CEILING_DIRECTORIES: resolve(packageRoot, ".sources"),
       },
       stdio: "inherit",
     },
   );
-  verifier(guest);
+  verifier(guest, { commandCwd: "shared" });
 }
 
 export async function stageRipgrep() {
@@ -104,13 +115,17 @@ export async function stageRipgrep() {
     resolve(packageRoot, directory, "rg.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations);
+  stageProgram(guest, destinations, { commandCwd: "shared" });
   const notices = await ripgrepNotices(source, process.env);
   for (const directory of ["dist", "public/programs"])
     await writeFile(resolve(packageRoot, directory, "rg.NOTICES.txt"), notices);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await buildRipgrep();
-  await stageRipgrep();
+  if (process.argv.includes("--prepare-only")) {
+    await prepareRipgrepSource();
+  } else {
+    await buildRipgrep();
+    await stageRipgrep();
+  }
 }

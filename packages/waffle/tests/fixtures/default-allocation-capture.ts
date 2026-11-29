@@ -85,12 +85,9 @@ globalThis.Worker = new Proxy(nativeWorker, {
   construct(target, args) {
     const raw = String(args[0]);
     const url = new URL(raw);
-    const purpose =
-      raw === "https://fixture.invalid/fs-worker.js"
-        ? "filesystem-worker"
-        : raw === pathToFileURL(join(scratch, "guest.ts")).href
-          ? "guest-worker"
-          : "unknown-worker";
+    let purpose = "unknown-worker";
+    if (raw === "https://fixture.invalid/fs-worker.js") purpose = "filesystem-worker";
+    else if (raw === pathToFileURL(join(scratch, "guest.ts")).href) purpose = "guest-worker";
     const descriptor = {
       url: purpose === "unknown-worker" ? raw : purpose,
       options: args[1] ?? null,

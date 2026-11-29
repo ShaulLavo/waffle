@@ -3,6 +3,7 @@ import type { WalkStep } from "./walk.js";
 import { truncateBoundaryEnd } from "./shared-version-pages.js";
 import type { ReaderMetadataBudget } from "./storage.js";
 import type { ReadBacking } from "./workspace-read.js";
+import type { InodeMetadata } from "./workspace-types.js";
 import type { MemoryBudget } from "./memory-budget.js";
 import {
   mapPublicationFiles,
@@ -72,7 +73,7 @@ export interface FilesystemBackend {
     | Promise<import("./watch-service.js").HeldWatchDrain>;
   watchClose?(owner: number, watchId: number): void;
   closeWatchOwner?(owner: number): void;
-  /** Called in FilesystemService.request() finally after finishResult() to settle provisional pins. */
+  /** Drops provisional pins even when request result finalization throws. */
   settleResult?(operation: string, value: unknown): void;
   /** Latched disposal notification posted before Runtime.dispose() awaits filesystem.drain(). */
   beginDispose?(): void;
@@ -187,6 +188,15 @@ export interface LocalMutationPlan extends Omit<MutationPlan, "changes"> {
 export interface WatchMutationObserver {
   beforeMutation(): void;
   committed(plan: LocalMutationPlan): void;
+}
+
+function failedMove(errno: number): MutationPlan {
+  return { action: { kind: "none" }, result: { kind: "number", value: errno }, changes: [] };
+}
+
+function publicationInodeMetadata(node: Node): InodeMetadata {
+  if (node.kind === "symlink") return { nodeKind: "symlink", target: node.target };
+  return { nodeKind: node.kind === "dir" ? "directory" : node.kind };
 }
 export type MemoryBackendSharedRoot = Pick<FilesystemIdentity, "shared" | "maxBytes" | "segments">;
 
@@ -316,6 +326,14 @@ export class MemoryBackend implements FilesystemBackend {
     this.shared.continueUnlinks(previous);
     this.sharedPhase = "attached";
   }
+  attachServiceRoot(
+    root: MemoryBackendSharedRoot,
+    publication: PublicationBuffers | undefined,
+    sweep: () => void,
+  ): void {
+    this.attachShared(root.shared, root.maxBytes, root.segments, publication);
+    this.shared.onContention = sweep;
+  }
   /** revoked ends a wait for another owner's shared lock when the caller's request is cancelled. */
   readMetadata(node: Node, revoked?: () => boolean) {
     const handle = this.fs.handleForNode(node);
@@ -398,8 +416,9 @@ export class MemoryBackend implements FilesystemBackend {
       throw new FilesystemError(8);
     }
     this.sync(handle);
-    if (kind && stat.kind !== kind)
-      throw new FilesystemError(kind === "directory" ? 54 : stat.kind === "socket" ? 60 : 31);
+    if (!kind || stat.kind === kind) return;
+    if (kind === "directory") throw new FilesystemError(54);
+    throw new FilesystemError(stat.kind === "socket" ? 60 : 31);
   }
   private path(path: ResolvedPath): void {
     if (path.parent === undefined || path.terminalDot) return;
@@ -807,15 +826,8 @@ export class MemoryBackend implements FilesystemBackend {
         const root = this.fs.preopen("/");
         const from = this.fs.resolve(root, intent.from.replace(/^\//, "")),
           to = this.fs.resolve(root, intent.to.replace(/^\//, ""));
-        if (typeof from === "number" || typeof to === "number")
-          return {
-            action: { kind: "none" },
-            result: {
-              kind: "number",
-              value: typeof from === "number" ? from : typeof to === "number" ? to : 28,
-            },
-            changes: [],
-          };
+        if (typeof from === "number") return failedMove(from);
+        if (typeof to === "number") return failedMove(to);
         const prepared = this.fs.planRename(from, to, this.effectBound);
         return this.planNamespace(
           prepared.plan,
@@ -843,9 +855,7 @@ export class MemoryBackend implements FilesystemBackend {
       changes.push({
         kind: "inode",
         file: this.publicationKey(node.ino),
-        ...(node.kind === "symlink"
-          ? { nodeKind: "symlink", target: node.target }
-          : { nodeKind: node.kind === "dir" ? "directory" : node.kind }),
+        ...publicationInodeMetadata(node),
         mode: node.mode,
         mtime,
       });
@@ -1126,8 +1136,7 @@ export class MemoryBackend implements FilesystemBackend {
   /** Only this synchronous typed switch applies a publication-aware service mutation. */
   applyPublication(plan: LocalMutationPlan): void {
     this.watchOwner.observer?.beforeMutation();
-    this.shared.identityGroup = true;
-    try {
+    this.shared.applyPlannedIdentities(() => {
       plan.backing?.commit();
       this.shared.identities.copyFrom(plan.allocation);
       this.applyMutation(plan);
@@ -1138,9 +1147,7 @@ export class MemoryBackend implements FilesystemBackend {
       }
       if (this.watchOwner.observer) this.watchOwner.observer.committed(plan);
       else this.shared.watch.effects(plan.changes);
-    } finally {
-      this.shared.identityGroup = false;
-    }
+    });
   }
   private applyMutation(plan: LocalMutationPlan): void {
     const action = plan.action;

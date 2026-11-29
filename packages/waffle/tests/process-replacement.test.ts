@@ -301,7 +301,8 @@ async function fixture(
     diagnostics,
     notices,
     groups() {
-      const groups: unknown = Reflect.get(broker, "groups");
+      const membership: object = Reflect.get(broker, "membership");
+      const groups: unknown = Reflect.get(membership, "groups");
       if (!(groups instanceof MemoryGroups)) throw new Error("expected admitted memory groups");
       return groups;
     },
@@ -514,11 +515,12 @@ test("an owned child fence failure retains an unattempted blocker without a canc
   const sibling = f.groups().admit(90, workerProcessDirectoryId(f.root), group);
   const launched = sibling.launch();
   try {
-    const children: unknown = Reflect.get(f.broker, "children");
+    const images: object = Reflect.get(f.broker, "images");
+    const children: unknown = Reflect.get(images, "children");
     if (!(children instanceof Map)) throw new Error("missing child ownership map");
-    const stop: unknown = Reflect.get(f.broker, "stopPhysical");
+    const stop: unknown = Reflect.get(images, "stopPhysical");
     if (typeof stop !== "function") throw new Error("missing physical stop path");
-    await expect(Reflect.apply(stop, f.broker, [children.get(f.pid)])).rejects.toBeDefined();
+    await expect(Reflect.apply(stop, images, [children.get(f.pid)])).rejects.toBeDefined();
     expect(f.broker.memoryGroups()[0]?.retained).toBe(1);
     sibling.stopRequested();
     expect(Atomics.load(cells, WAIT_CLOSED)).toBe(0);
@@ -1094,7 +1096,8 @@ test("a failed captured image stop remains charged and is never retried by final
 
 test("an unclassified shared target is rejected after full module resolution", async () => {
   const f = await fixture();
-  const child = (Reflect.get(f.broker, "children") as Map<number, object>).get(f.pid)!;
+  const images: object = Reflect.get(f.broker, "images");
+  const child = (Reflect.get(images, "children") as Map<number, object>).get(f.pid)!;
   let loaded = false;
   f.registry.register("unresolved", {
     adapter: "fixture",
@@ -1894,10 +1897,8 @@ test("a group member that is not parked has its wait record closed by the stop",
 test("a physical stop whose SIGKILL publication throws still terminates the worker", async () => {
   const { f, worker, stop } = await stopTimed();
   const failure = new Error("injected signal publication failure");
-  const publish = spyOn(
-    f.broker as unknown as { publishStopSignal(pid: number): void },
-    "publishStopSignal",
-  );
+  const signals: { publishStopSignal(pid: number): void } = Reflect.get(f.broker, "signals");
+  const publish = spyOn(signals, "publishStopSignal");
   publish.mockImplementation(() => {
     throw failure;
   });

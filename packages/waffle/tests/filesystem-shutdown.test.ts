@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { serviceRequests, serviceSessions } from "./fixtures/filesystem-service-internals.js";
+import { clientAllocator } from "./fixtures/filesystem-client-internals.js";
+import { expect, spyOn, test } from "bun:test";
 import {
   connectFilesystemIdentity,
   createFilesystemConnection,
@@ -22,7 +24,6 @@ import {
   requestBytes,
   releaseRequestBuffer,
   REQUEST_CLIENT,
-  type FilesystemRequestAllocator,
 } from "../fs/request-memory";
 import { installFilesystemWorker } from "../fs/service";
 import type { FilesystemBackend } from "../fs/backend";
@@ -133,10 +134,9 @@ async function expectPending(done: Promise<unknown>): Promise<void> {
   expect(settled).toBe(false);
 }
 
-function fixture() {
+function fixture(root = createFilesystemConnection()) {
   const backend = new ClosingBackend();
   const service = new FilesystemService(backend);
-  const root = createFilesystemConnection();
   const releases: (() => void)[] = [];
   const joins: Promise<unknown>[] = [];
   const connections = [root];
@@ -177,6 +177,103 @@ function fixture() {
   };
   return owned;
 }
+
+for (const asyncErrorsAreClientResults of [false, true]) {
+  test(`shutdown preserves the async lock stat outcome with client-only errors set to ${asyncErrorsAreClientResults}`, async () => {
+    const memory = new ClosingBackend();
+    const stat = gate();
+    const failure = new Error("async lock stat failed");
+    const backend: FilesystemBackend = {
+      asyncErrorsAreClientResults,
+      attachShared: memory.attachShared.bind(memory),
+      retain: memory.retain.bind(memory),
+      release: memory.release.bind(memory),
+      close: memory.close.bind(memory),
+      execute(operation, args, data) {
+        if (operation === "stat") return stat.run();
+        return memory.execute(operation, args, data);
+      },
+    };
+    const service = new FilesystemService(backend);
+    const pair = createFilesystemConnection();
+    const client = new FilesystemClient(pair.client);
+    try {
+      service.connect(pair.server);
+      const directory = await client.asyncCall("preopen", ["/"]);
+      expect(serviceSessions(service).values().next().value?.pendingOfdAdoptions.size).toBe(0);
+      const lock = outcome(client.asyncCall("lockFlock", [directory, "shutdown-lock", 2]));
+      await stat.started;
+      stat.reject(failure);
+      expect(await lock).toMatchObject({ status: "rejected", reason: { errno: 29 } });
+      const stopping = await outcome(service.shutdown());
+      if (asyncErrorsAreClientResults) {
+        expect(stopping).toEqual({ status: "fulfilled", value: undefined });
+        expect(memory.closes).toBe(1);
+      } else {
+        expect(stopping.status).toBe("rejected");
+        expect("reason" in stopping && stopping.reason).toBe(failure);
+        expect(memory.closes).toBe(0);
+      }
+    } finally {
+      stat.resolve();
+      client.dispose();
+      pair.client.port.close();
+      pair.server.port.close();
+      service.dispose();
+      releaseFixturePins(memory);
+      if (!memory.closes) await memory.close();
+      memory.watchAccount.close();
+    }
+  });
+}
+
+test("failed first resident retain blocks shutdown before recovery or session release", async () => {
+  const owned = fixture(createFilesystemConnection(undefined, { workspace: true }));
+  const recover = spyOn(owned.backend, "revokeOwner");
+  const release = spyOn(owned.backend, "release");
+  const failure = new Error("first resident retain failed");
+  try {
+    const client = owned.connect();
+    const directory = await client.asyncCall("preopen", ["/"]);
+    const publication = owned.root.client.publication!;
+    expect(publication.buffers.pageReaders).toBeInstanceOf(SharedArrayBuffer);
+    expect(owned.root.server.residentPublication).toBeUndefined();
+    const retain = spyOn(owned.backend, "retain").mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      const grant = client.asyncCall("publicationWorkspace", [
+        publication.observer,
+        directory,
+        "retained",
+      ]);
+      expect(await outcome(grant)).toMatchObject({ status: "rejected", reason: { errno: 29 } });
+      expect(retain).toHaveBeenCalledTimes(1);
+    } finally {
+      retain.mockRestore();
+    }
+    expect(owned.service.residentPublication?.workspaceHost?.root).toBe(owned.root.server);
+    reapFilesystem(owned.root.client);
+    const stopping = outcome(owned.service.shutdown());
+    owned.joins.push(stopping);
+    expect(await stopping).toMatchObject({
+      status: "rejected",
+      reason: { errno: 6, message: "ordinary shutdown cannot finalize publication owners" },
+    });
+    expect(recover).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(owned.service.resources().clients).toBe(1);
+    expect(owned.backend.pins.get(directory)).toBe(1);
+    expect(owned.backend.closes).toBe(0);
+  } finally {
+    release.mockRestore();
+    recover.mockRestore();
+    owned.service.residentPublication?.dispose();
+    await owned.close();
+    if (!owned.backend.closes) await owned.backend.close();
+    owned.backend.watchAccount.close();
+  }
+});
 
 test("shutdown waits for an independently connected child's distinct section", async () => {
   const owned = fixture();
@@ -321,7 +418,7 @@ test("late request traffic cancels and wakes without new backend work", async ()
     const signal = Atomics.load(new Int32Array(owned.root.client.signal), 0);
     owned.root.client.port.postMessage({ trim: true });
     owned.root.client.port.postMessage({ sweep: true });
-    const allocator = Reflect.get(client, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(client);
     const input = pack({ operation: "listFiles", args: ["/"] });
     const buffer = allocator.allocate(1024);
     const cells = requestCells(buffer);
@@ -763,7 +860,7 @@ test("F2 a failed initiating release keeps its pin and original failure without 
 });
 
 function originalQuiescing(service: FilesystemService) {
-  const sessions: unknown = Reflect.get(service, "sessions");
+  const sessions: unknown = serviceSessions(service);
   if (!(sessions instanceof Set)) throw new Error("missing original sessions");
   for (const session of sessions) {
     if (typeof session !== "object" || session === null) continue;
@@ -803,7 +900,7 @@ async function rejectedQuiescing(reason: unknown, reentrant: boolean): Promise<v
     section.exit();
     held = false;
     expect(await quiesced).toEqual({ status: "rejected", reason });
-    const work: unknown = Reflect.get(owned.service, "work");
+    const work: unknown = serviceRequests(owned.service)["work"];
     expect(work instanceof Map && work.has(original.done)).toBe(true);
     expect(Reflect.get(original.session, "quiescing")).toBeUndefined();
     expect(owned.backend.pins.get(directory)).toBe(1);

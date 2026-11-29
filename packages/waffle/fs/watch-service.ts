@@ -1,4 +1,5 @@
 import { FilesystemError, type WatchDrainEntry } from "../core/filesystem.js";
+import { pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import type { LocalMutationPlan, MemoryBackend } from "./backend.js";
 import { captureWatchIndex, indexWatchNode } from "./watch-capture.js";
 import { WatchIndex } from "./watch-index.js";
@@ -255,11 +256,9 @@ export class WatchService {
   }
   private namespace(plan: LocalMutationPlan) {
     const action = plan.action;
-    return action.kind === "namespace"
-      ? action.plan
-      : action.kind === "writeFile"
-        ? action.namespace.plan
-        : undefined;
+    if (action.kind === "namespace") return action.plan;
+    if (action.kind === "writeFile") return action.namespace.plan;
+    return undefined;
   }
   private restoreEntries(plan: LocalMutationPlan): void {
     for (const edge of this.namespace(plan)?.edges ?? []) {
@@ -347,9 +346,10 @@ export class WatchService {
     suffix: string | undefined,
     changed: bigint,
   ): void {
-    const path =
-      suffix === undefined ? current.path : current.path ? `${current.path}/${suffix}` : suffix;
-    if (path.length > 4096) throw new FilesystemError(6, "watch path bound exceeded");
+    let path = current.path;
+    if (suffix !== undefined) path = path ? `${path}/${suffix}` : suffix;
+    if (pathLogicalUnits(path) > 4096 || pathByteLength(path) > 12288)
+      throw new FilesystemError(6, "watch path bound exceeded");
     this.route(current.id, path, type, changed, suffix !== undefined || !!current.path);
     this.ancestors(routes, current.id, current.path);
   }

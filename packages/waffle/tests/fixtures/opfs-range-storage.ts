@@ -236,7 +236,7 @@ export class RangeFixture {
     this.root.nodes.set(workspace.name, workspace);
     workspace.nodes.set("data", data);
     workspace.nodes.set("metadata", metadata);
-    metadata.nodes.set("format-waffle-opfs-snapshots-v1", new RangeFile("format", 0));
+    metadata.nodes.set("format-waffle-opfs-snapshots-v2", new RangeFile("format", 0));
     for (const [i, size] of sizes.entries()) {
       const key = `revision:${i}`;
       const file = new RangeFile(`p-${encoded(key)}`, size);

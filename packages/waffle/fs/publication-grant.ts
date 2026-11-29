@@ -5,14 +5,16 @@ import {
   atomicsStore,
   atomicsCompareExchange,
   Int32ArrayConstructor,
-  Uint8ArrayConstructor,
-  arrayFrom,
-  typedArraySubarray,
   typedArrayBuffer,
   typedArrayByteOffset,
   typedArrayLength,
+} from "../proc/intrinsics/core.js";
+import {
+  Uint8ArrayConstructor,
+  arrayFrom,
+  typedArraySubarray,
   typedArraySet,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import type { MemoryBackend, LocalMutationPlan } from "./backend.js";
 import type { PublicationSession } from "./publication-internal.js";
 import {
@@ -321,7 +323,6 @@ export class ResidentGrantCell {
 /** Owns real retained descriptions and the sole publication order, not a second tree. */
 export class ResidentGrantAuthority {
   readonly instance = crypto.randomUUID();
-  workspaceHost: import("./publication-workspace.js").WorkspaceHost | undefined;
   private descriptions = new Map<string, RetainedDescription>();
   private sessions = new Map<string, AuthoritySession>();
   private outstanding: OutstandingGrant = { kind: "idle" };
@@ -332,6 +333,7 @@ export class ResidentGrantAuthority {
     readonly backend: MemoryBackend,
     readonly epoch: Int32Array,
     readonly workspace: string,
+    readonly workspaceHost: import("./publication-workspace.js").WorkspaceHost,
   ) {
     if (!backend.shared.publication) throw new FilesystemError(58);
   }

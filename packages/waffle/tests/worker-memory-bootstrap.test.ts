@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { bootstrap, type WorkerExecutor, type WorkerBindingsContext } from "../browser/worker.js";
-import { readStartProgress } from "../browser/worker-memory.js";
+import { readStartProgress } from "../browser/worker/memory.js";
 import { createFilesystemConnection } from "../fs/protocol.js";
 import {
   failingMemoryObservationGuest,

@@ -1,0 +1,124 @@
+import type { Stream, Wasi } from "../../core/index.js";
+import { SetConstructor, arrayAppend, setAdd, setHas } from "../../proc/intrinsics.ts";
+import { guardedStream } from "../guarded-stream.js";
+import {
+  attachTerminalOutput,
+  hostTerminalStream,
+  type TerminalOutputWriter,
+  type TerminalOutputWriterOptions,
+} from "../terminal-output.js";
+import type { RuntimeWorkerState, WorkerExecutor } from "../worker.js";
+
+export function ownedStreams(stdio: WorkerExecutor["stdio"]): Stream[] {
+  const streams = [stdio?.[0], stdio?.[1], stdio?.[2]];
+  const owned: Stream[] = [];
+  for (let index = 0; index < streams.length; index++) {
+    const stream = streams[index];
+    if (stream) arrayAppend(owned, stream);
+  }
+  return owned;
+}
+
+export function hostOutputWriter(
+  buffer: SharedArrayBuffer | undefined,
+  options: TerminalOutputWriterOptions,
+): TerminalOutputWriter | undefined {
+  return buffer ? attachTerminalOutput(buffer, options) : undefined;
+}
+
+export function initialStdio(
+  runtimeState: RuntimeWorkerState | null,
+  ownedStdio: Partial<Record<0 | 1 | 2, Stream>> | undefined,
+  checkIoActive: () => void,
+  hostOutput: TerminalOutputWriter | undefined,
+): {
+  stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined;
+  discarded: Stream[];
+} {
+  if (runtimeState && runtimeState.parentPid !== 0)
+    return {
+      stdio: { 0: null, 1: null, 2: null },
+      discarded: ownedStreams(ownedStdio),
+    };
+  if (!ownedStdio && hostOutput)
+    return {
+      stdio: {
+        1: hostTerminalStream(1, hostOutput, checkIoActive),
+        2: hostTerminalStream(2, hostOutput, checkIoActive),
+      },
+      discarded: [],
+    };
+  if (!ownedStdio) return { stdio: undefined, discarded: [] };
+  return {
+    stdio: {
+      ...(ownedStdio[0] ? { 0: guardedStream(ownedStdio[0], checkIoActive) } : {}),
+      ...(ownedStdio[1] ? { 1: guardedStream(ownedStdio[1], checkIoActive) } : {}),
+      ...(ownedStdio[2] ? { 2: guardedStream(ownedStdio[2], checkIoActive) } : {}),
+    },
+    discarded: [],
+  };
+}
+
+function tableOwnedStdio(
+  descriptors: Wasi["descriptors"],
+  discarded: readonly Stream[],
+): Set<Stream> {
+  const tableOwned = new SetConstructor<Stream>();
+  for (let index = 0; index < discarded.length; index++) {
+    const stream = discarded[index]!;
+    if (descriptors.hasResource(stream)) setAdd(tableOwned, stream);
+  }
+  return tableOwned;
+}
+
+export function closeDiscardedStdio(
+  discarded: readonly Stream[],
+  tableOwned: ReadonlySet<Stream>,
+): void {
+  const closed = new SetConstructor<Stream>();
+  const errors: unknown[] = [];
+  for (let index = 0; index < discarded.length; index++) {
+    const stream = discarded[index]!;
+    if (setHas(tableOwned, stream) || setHas(closed, stream)) continue;
+    setAdd(closed, stream);
+    try {
+      stream.close?.();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "stdio release failed");
+}
+
+export type PosixTeardownMode =
+  | { readonly kind: "process-exit" }
+  | { readonly kind: "thread-member" }
+  | { readonly kind: "exec"; readonly keptFds: ReadonlySet<number> };
+
+export function disposeProcessDescriptors(
+  wasi: Wasi,
+  discarded: readonly Stream[],
+  posixMode: PosixTeardownMode = { kind: "process-exit" },
+): void {
+  const tableOwned = tableOwnedStdio(wasi.descriptors, discarded);
+  const errors: unknown[] = [];
+  wasi.dropWatches();
+  try {
+    if (posixMode.kind === "exec") wasi.releaseUninheritedPosixLocks(posixMode.keptFds);
+    else if (posixMode.kind === "thread-member") wasi.suppressPosixClose();
+    else wasi.releasePosixLocks();
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    wasi.descriptors.dispose();
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    closeDiscardedStdio(discarded, tableOwned);
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length) throw new AggregateError(errors, "descriptor release failed");
+}

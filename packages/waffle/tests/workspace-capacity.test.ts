@@ -14,7 +14,7 @@ import {
 import { MemFS, type Node } from "../fs/memory";
 import { createPublicationBuffers, PublicationDomain } from "../fs/publication";
 import type { PersistedIndex, PersistedNode } from "../fs/storage";
-import { NamespaceAuthority } from "../fs/workspace-namespace";
+import { NamespaceAuthority } from "../fs/service/namespace";
 import { SIZES } from "../tooling/vfs-workloads";
 
 function fixture(backend = new MemoryBackend()) {

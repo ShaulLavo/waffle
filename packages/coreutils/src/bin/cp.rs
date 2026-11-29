@@ -1,10 +1,3 @@
 extern crate uucore_files as uucore;
-mod file_operations;
-mod upstream {
-    uucore::bin!(uu_cp);
-}
-fn main() {
-    #[cfg(target_os = "wasi")]
-    file_operations::initialize_cwd("cp");
-    upstream::main();
-}
+
+uucore::bin!(uu_cp);

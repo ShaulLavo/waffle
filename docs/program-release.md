@@ -55,24 +55,77 @@ The command:
    Every fetch and child command has a deadline (`--timeout-ms`, default ten minutes). Each child
    runs in its own process group. SIGINT or SIGTERM, or a deadline, retires the whole group before
    staging is removed. A group that will not exit leaves its staging in place and is reported.
-6. Writes the tarballs, `program-release.json` using schema `waffle-program-release/2`, and
-   `SHA256SUMS` into `OUT/assets`. The manifest retains source commits and trees, URLs, sizes,
-   SHA-256 values, exact family edges, artifact hashes, and runtime and family interface integers.
+6. Evaluates the artifact-level SPDX license closure for every family (`tools/program-spdx.ts` and
+   `tools/program-license-closure.ts`). Discovery covers root workspace Cargo crates, standalone
+   Cargo workspaces such as `packages/sed`, bundled npm inputs from `.build/*-inputs.json`, and
+   transitive `dependencies` in `node_modules`, failing closed when a lockfile or dependency
+   manifest is missing. `@waffle-os/base` and its entire transitive closure enforce a strict
+   permissive allowlist. Dual-licensed crates such as `Apache-2.0 OR GPL-2.0-only` select a
+   permitted permissive branch deterministically. Copyleft families such as `diffutils` fail closed
+   unless explicitly named with `--allow-copyleft`, and copyleft opt-in is always refused inside
+   `@waffle-os/base`'s transitive closure. Every required license and notice text must exist inside
+   the packed package.
+7. Builds a deterministic, content-addressed corresponding-source tarball
+   (`<slug>-source-<sha256>.tar.gz`) for every package (`tools/program-source-archive.ts`) from
+   tracked sources at the exact commit, root Cargo workspace members and `[patch]` targets whenever
+   a family belongs to the root workspace, prepared producer lockfiles (such as
+   `prepared/packages/ripgrep/.sources/ripgrep/Cargo.lock`) and sealed prepared local source
+   directories (such as `prepared/packages/coreutils/.sources/checksums.tar.gz`), local patches,
+   shared build and locale tools (`tools/program-locales/**`, `tools/program-*.ts`,
+   `build-wasi-libc.sh`), toolchain identities, locked dependency files, `cargo vendor`-normalized
+   external Cargo crate tarballs, bundled and transitive npm dependency tarballs, pinned external
+   upstream source archives or file sets declared by `sources.lock.json`, `build-recipe.json`, or
+   `provenance/*.source.json`, linked license texts, and bound produced artifact hashes. Readback
+   verification checks every file digest, opens every nested dependency and prepared `.tar.gz` to
+   bind its package identity, seal, and checksums, binds prepared `Cargo.lock` files against pinned
+   upstream archives, enforces workspace-member and pinned upstream payload completeness (refusing
+   manifest-only archives even with recomputed hashes), and checks tracked git-tree contents when a
+   repo root is available before writing the manifest.
+8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
+   `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
-The `Program family release` workflow runs the same build, pack, and verification steps in its
-`release` job on an existing `programs-v<version>` tag on `main`. It always uploads
+The `Program family release` workflow runs the same build, pack, license-closure, and source-archive
+steps in its `release` job on an existing `programs-v<version>` tag on `main`. It always uploads
 `.build/program-release/assets` as the `program-release-<tag>-<attempt>` workflow artifact, using
-`github.run_attempt` as the suffix. That artifact holds the staged tarballs, `SHA256SUMS`, and
-staged manifest from qualification, and the `release` job exports its artifact ID and qualified
-commit as outputs.
+`github.run_attempt` as the suffix. That artifact holds the staged tarballs, corresponding-source
+tarballs, `SHA256SUMS`, `SOURCE-SHA256SUMS`, and staged `waffle-program-release/3` manifest, and
+the `release` job exports its artifact ID and qualified commit as outputs.
 
-When `publish` is `true`, a separate `publish` job starts after `release` to publish the closure to npm with `scripts/publish-programs-npm.ts`. Rerunning the failed `publish` job of the original run downloads the exact qualified archives by artifact ID without rebuilding any family, including Python.
+When `publish` is `true`, a separate `publish` job starts after `release`. Rerunning a failed
+`publish` job downloads the exact qualified archives by artifact ID without rebuilding any family.
 
-1. **Publisher check, artifact download, and existing release lookup.** Before building, the `release` job checks that `scripts/publish-programs-npm.ts` on the tag matches the workflow revision and stops if they differ. The `publish` job checks out the qualified commit, confirms `$RELEASE_TAG` still points to it, and downloads `.build/program-release/assets` from the original run by the `release` job's artifact ID. It then queries the repository's GitHub releases for `$RELEASE_TAG` with authenticated pagination, which includes draft releases. Any API error or multiple releases for the tag stops the run. If a published or draft release exists, multiple `program-release.json` assets stop the run. When that release has an uploaded `program-release.json` asset, the workflow downloads it to `.build/program-release/existing-receipt.json` and passes it via `--existing-receipt` so the script compares the receipt before any npm writes. If that release has no uploaded `program-release.json` asset, only a draft left by an interrupted upload can resume. Its first body line must be `<!-- waffle-npm-receipt-sha256=<digest> -->` with a 64-character lowercase hex digest, and it must have either no assets or a lone zero-byte `starter` asset named `program-release.json`. Any other release without an uploaded receipt stops the run. For that draft, the workflow records the `starter` asset ID if present and passes the digest via `--existing-receipt-sha256` so the script checks the receipt hash before any registry writes. Before calling `scripts/publish-programs-npm.ts`, the job verifies that the downloaded `program-release.json` matches the qualified commit and tag and records a clean tagged build.
-2. **Repack and artifact verification.** `scripts/publish-programs-npm.ts` reads `<assets>/program-release.json`, checks every staged tarball's byte count and SHA-256, and verifies each package name matches `@waffle-os/<slug>` with an exact semver version. For each package, it deletes `private`, sets `publishConfig` to `{ "access": "public", "provenance": true, "registry": "https://registry.npmjs.org" }`, rewrites inter-family closure URL edges to exact versions, and repacks with `npm pack --ignore-scripts`. It then extracts each repacked archive and confirms every admitted artifact in `pkg.artifacts` still matches its recorded size and SHA-256.
-3. **Receipt preflight.** The script builds the npm receipt in memory with schema `waffle-program-release/2` and `assetBase` set to `https://registry.npmjs.org`. Each package entry records the canonical npm filename `<slug>-<version>.tgz`, URL `https://registry.npmjs.org/@waffle-os/<slug>/-/<slug>-<version>.tgz`, npm archive `bytes` and `sha256`, exact `closureDependencies` version map, and admitted `artifacts`. When `--existing-receipt` is set, the script compares that file byte-for-byte against the newly built receipt and aborts on any difference. When `--existing-receipt-sha256` is set, the script checks the newly built receipt's SHA-256 against that digest and aborts before any registry writes if they differ. Running with `--dry-run` stops here without contacting npm or writing the output file.
-4. **Registry archive preflight.** Before calling `npm publish` for any package, the script fetches every package's canonical npm tarball URL on `registry.npmjs.org`. A 404 queues the package for publication. A 200 downloads the live npm tarball and checks its byte length and SHA-256 against the newly repacked archive. The script skips an identical archive and aborts before publishing anything on any mismatch or unexpected HTTP status.
-5. **Publication and GitHub receipt.** Only after both preflight checks pass does the script run `npm publish <archive> --provenance --access public` for each pending package and write the npm receipt to `.build/program-release/program-release.json`. When no GitHub release existed yet, the workflow creates the GitHub release for `$RELEASE_TAG` with only `.build/program-release/program-release.json` attached and pins the receipt SHA-256 on the first line of the release body as `<!-- waffle-npm-receipt-sha256=<digest> -->` ahead of the generated notes. When the lookup matched a draft release, the workflow waits until npm publication succeeds. If it recorded a `starter` placeholder, it rechecks the draft to confirm the tag, draft state, receipt digest line, and lone zero-byte `starter` asset named `program-release.json` with that ID still match, then removes that specific placeholder by ID. It uploads the verified `.build/program-release/program-release.json` when the draft had no uploaded receipt, then publishes that draft.
+1. **Publisher check and source-first GitHub release.** Before building, the `release` job checks
+   that `scripts/publish-programs-npm.ts`, `tools/program-spdx.ts`, `tools/program-license-closure.ts`,
+   and `tools/program-source-archive.ts` on the tag match the workflow revision. In `publish`, the
+   job checks out the qualified commit, confirms `$RELEASE_TAG` still points to it, and downloads
+   `.build/program-release/assets` by artifact ID. Before any npm operation, it publishes all
+   corresponding-source tarballs and `SOURCE-SHA256SUMS` to a public (`draft=false`) GitHub release
+   for `$RELEASE_TAG`. GitHub may expose this source-first release while npm promotion is pending.
+   On retries, the job rejects duplicate releases, unexpected asset names, or any already-uploaded
+   source asset whose SHA-256 differs from the staged file. It deletes only verified zero-byte
+   `starter` placeholders before re-uploading missing files, publishes any interrupted draft so the
+   source assets are consumer-readable, and downloads an existing uploaded `program-release.json`
+   (or records its body digest marker) for the npm preflight.
+2. **Repack, license verification, and receipt preflight.** `scripts/publish-programs-npm.ts` refuses
+   pre-gate manifests (anything other than `waffle-program-release/3` with `licenseGate.verified`).
+   It checks staged tarballs, staged corresponding-source archives, and `SOURCE-SHA256SUMS`, rewrites
+   closure edges to exact versions, writes `license` and `waffleCorrespondingSource` into each npm
+   `package.json`, and repacks with `npm pack --ignore-scripts`. It extracts every repacked npm
+   tarball and verifies all admitted artifacts and required license texts against the receipt. When
+   `--existing-receipt` or `--existing-receipt-sha256` is set, it verifies exact byte or SHA-256
+   equality before contacting npm.
+3. **Durable source readback before the first npm publish.** On every attempt, including retries,
+   `scripts/publish-programs-npm.ts` performs unauthenticated consumer HTTP GET readback of
+   `SOURCE-SHA256SUMS` and every corresponding-source tarball from the GitHub release URLs, verifies
+   exact sizes, SHA-256 digests, `source-manifest.json` hashes, and artifact bindings, and aborts
+   before any `npm publish` if any asset is missing or altered. `--source-readback-base` is allowed
+   only with `--dry-run` for local offline fixtures.
+4. **Registry preflight, npm publish, and receipt attachment.** After durable source readback passes,
+   the script checks every package's canonical npm tarball URL, skips identical already-published
+   archives, fails on any mismatch, publishes only pending packages with `--provenance --access public`,
+   and writes `.build/program-release/program-release.json`. The workflow then attaches
+   `program-release.json` to the source-first GitHub release while keeping all corresponding-source
+   tarballs and `SOURCE-SHA256SUMS` available beside it.
 
 The `program-release.json` on the GitHub release is an install-verification manifest for npm consumers. Its `assetBase` is `https://registry.npmjs.org`, and its package records identify the exact npm tarballs, SHA-256 digests, inter-family version pins, and admitted guest and notice artifacts installed from the registry.
 
@@ -123,13 +176,19 @@ repacking, and rewrites only `package.json`. Guest binaries, notices, descriptor
 source trees and artifact bytes remain unchanged. The runtime tarball is read from the local file
 when supplied, so a private draft asset can be qualified without an unauthenticated fetch.
 
-Rebind output uses `program-release.json` schema `waffle-program-release/2`, with
-`operation: "peer-rebind"`. It reads the immutable schema-1 source manifest explicitly, including
-family packages that lack `waffleHostInterface`, and never treats missing metadata as compatible for
-new releases. Migration requires an explicit `--host-interface` and a matching-runtime `--acceptance`
-script from the acceptance source checkout selected by `--root`, which defaults to the checkout containing the executing script. The target runtime archive must carry that same valid integer. A schema-2 source also
-requires equality with its existing runtime and family metadata. Each rebound
-package receives that exact integer, a wildcard Waffle peer, and no Waffle runtime dependency.
+Rebind output uses `program-release.json` schema `waffle-program-release/3`, with
+`operation: "peer-rebind"`. Every rebind verifies the original corresponding-source archives, SPDX
+license closure, required license texts, and unchanged Wasm artifacts before writing
+`program-release.json`. Pre-gate history (`waffle-program-release/1` and `waffle-program-release/2`)
+fails closed unless `--source-proof DIR` supplies an equivalent verified `source-proof.json`,
+`SOURCE-SHA256SUMS`, and content-addressed corresponding-source tarballs bound to the exact source
+manifest hash, commit, trees, and artifact hashes. Rebind copies the verified content-addressed
+source tarballs and `SOURCE-SHA256SUMS` into `OUT/assets` and never emits a publishable receipt for
+an unverifiable rebind. Migration from schema 1 also requires an explicit `--host-interface` and a
+matching-runtime `--acceptance` script from `--root`. The target runtime archive must carry that
+same valid integer. Schema 2 and schema 3 sources also require equality with their existing runtime
+and family metadata. Each rebound package receives that exact integer, a wildcard Waffle peer, and
+no Waffle runtime dependency.
 The `rebind` block records the original manifest, historical checker, tool commit, and acceptance
 program. Acceptance records its own source commit, root-relative script path, SHA-256, and a
 sorted `sources` list of every bundled source path and SHA-256. Each source must be a tracked

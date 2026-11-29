@@ -1,4 +1,4 @@
-import { FilesystemError, pack } from "./protocol.js";
+import { FilesystemError, framePackedPayload, packJsonFragment } from "./protocol.js";
 
 /** Maximum payload bytes in a single BroadcastChannel RPC frame. */
 export const MAX_FRAME_BYTES = 1024 * 1024;
@@ -80,16 +80,16 @@ export function multitabScope(implementation: MultiTabImplementation, name: stri
   return `${implementation}:${encodeURIComponent(name)}`;
 }
 export function controlChannelName(scope: string): string {
-  return `waffle:multitab:v1:ctrl:${scope}`;
+  return `waffle:multitab:v2:ctrl:${scope}`;
 }
 export function peerChannelName(scope: string, hostTerm: bigint, peerId: string): string {
-  return `waffle:multitab:v1:peer:${scope}:${hostTerm.toString(16)}:${peerId}`;
+  return `waffle:multitab:v2:peer:${scope}:${hostTerm.toString(16)}:${peerId}`;
 }
 export function electionLockName(scope: string): string {
   return `waffle:multitab:v1:host:${scope}`;
 }
 export function attachClaimPrefix(scope: string): string {
-  return `waffle:multitab:v1:attach-claim:${scope}:`;
+  return `waffle:multitab:v2:attach-claim:${scope}:`;
 }
 export function attachClaimLockName(scope: string, attemptId: string, mode: string): string {
   return `${attachClaimPrefix(scope)}${attemptId}:${mode}`;
@@ -102,16 +102,16 @@ export function parseAttachClaimAttemptId(scope: string, lockName: string): stri
   return sep > 0 ? rest.slice(0, sep) : undefined;
 }
 export function aliveLockPrefix(scope: string): string {
-  return `waffle:multitab:v1:alive:${scope}:`;
+  return `waffle:multitab:v2:alive:${scope}:`;
 }
 export function aliveLockName(scope: string, attemptId: string): string {
   return `${aliveLockPrefix(scope)}${attemptId}`;
 }
 export function peerAliveLockName(scope: string, peerId: string): string {
-  return `waffle:multitab:v1:peer-alive:${scope}:${peerId}`;
+  return `waffle:multitab:v2:peer-alive:${scope}:${peerId}`;
 }
 export function recoverLockName(scope: string): string {
-  return `waffle:multitab:v1:recover:${scope}`;
+  return `waffle:multitab:v2:recover:${scope}`;
 }
 export function storageLockNameFor(implementation: MultiTabImplementation, name: string): string {
   return implementation === "indexeddb"
@@ -588,10 +588,12 @@ export function isPeerMessage(value: unknown): value is PeerMessage {
 
 const wireEncoder = new TextEncoder();
 
-/** Incremental wire-byte builder that charges actual UTF-8 encoded JSON bytes in 64 KiB slabs
- * against the Host's staged download budget BEFORE allocating the final contiguous buffer. */
+/** Incremental wire-byte builder that charges actual UTF-8 JSON and raw-string tail bytes in
+ * 64 KiB slabs against the Host's staged download budget BEFORE allocating the final buffer. */
 export class BoundedWireBuilder {
   private readonly chunks: Uint8Array[] = [];
+  private readonly rawStrings: Uint8Array[] = [];
+  private jsonBytes = 0;
   private totalBytes = 0;
   private reservedBytes = 0;
   private finished = false;
@@ -604,11 +606,30 @@ export class BoundedWireBuilder {
     this.appendBytes(wireEncoder.encode(text));
   }
   appendPacked(value: unknown): void {
-    this.appendBytes(pack(value));
+    const prevRawCount = this.rawStrings.length;
+    const jsonChunk = packJsonFragment(value, this.rawStrings);
+    let tailDelta = 0;
+    if (this.rawStrings.length > prevRawCount) {
+      if (prevRawCount === 0) tailDelta += 5;
+      for (let index = prevRawCount; index < this.rawStrings.length; index++) {
+        tailDelta += 4 + this.rawStrings[index]!.byteLength;
+      }
+    }
+    this.reserveAdditional(jsonChunk.byteLength + tailDelta);
+    if (jsonChunk.byteLength) {
+      this.chunks.push(jsonChunk);
+      this.jsonBytes += jsonChunk.byteLength;
+    }
   }
   appendBytes(chunk: Uint8Array): void {
     if (!chunk.byteLength) return;
-    const nextTotal = this.totalBytes + chunk.byteLength;
+    this.reserveAdditional(chunk.byteLength);
+    this.chunks.push(chunk);
+    this.jsonBytes += chunk.byteLength;
+  }
+  private reserveAdditional(deltaBytes: number): void {
+    if (!deltaBytes) return;
+    const nextTotal = this.totalBytes + deltaBytes;
     if (nextTotal > this.hardCapBytes) {
       this.abort();
       throw new FilesystemError(22, "wire response exceeds download cap");
@@ -625,25 +646,21 @@ export class BoundedWireBuilder {
       }
       this.reservedBytes = target;
     }
-    this.chunks.push(chunk);
     this.totalBytes = nextTotal;
   }
   /** Assemble the exact wire buffer and return the currently reserved budget bytes. */
   finish(): { bytes: Uint8Array<ArrayBuffer>; reservedBytes: number } {
     this.finished = true;
-    const out = new Uint8Array(this.totalBytes);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+    const out = framePackedPayload(this.chunks, this.jsonBytes, this.rawStrings);
     this.chunks.length = 0;
+    this.rawStrings.length = 0;
     return { bytes: out, reservedBytes: this.reservedBytes };
   }
   abort(): void {
     if (this.finished) return;
     this.finished = true;
     this.chunks.length = 0;
+    this.rawStrings.length = 0;
     if (this.reservedBytes > 0) {
       const bytes = this.reservedBytes;
       this.reservedBytes = 0;

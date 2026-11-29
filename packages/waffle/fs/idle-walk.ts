@@ -5,6 +5,7 @@ import type {
   IdleWorkspaceWalkOptions,
 } from "./idle-workspace.js";
 import { type Node, type MemFS, nodeSize, normalize } from "./memory.js";
+import { isCanonicalPath } from "../core/path-bytes.js";
 import { FilesystemError } from "./protocol.js";
 import { fileTimeMs } from "../core/filesystem.js";
 
@@ -34,7 +35,7 @@ export class IdleWalk implements IdleWorkspaceWalk {
     this.signal = options.signal;
     this.signal?.throwIfAborted();
     this.ignored = ignoreRoots(options.ignoreRoots ?? []);
-    if (path.includes("\0")) throw new FilesystemError(28);
+    if (path.includes("\0") || !isCanonicalPath(path)) throw new FilesystemError(28);
     const selected = normalize(path.startsWith("/") ? path : `/${path}`);
     for (const root of this.ignored)
       if (root === "/" || root === selected || selected.startsWith(`${root}/`))
@@ -113,6 +114,7 @@ function ignoreRoots(roots: readonly string[]): ReadonlySet<string> {
       typeof root !== "string" ||
       !root.startsWith("/") ||
       root.includes("\0") ||
+      !isCanonicalPath(root) ||
       (root !== "/" &&
         root
           .slice(1)

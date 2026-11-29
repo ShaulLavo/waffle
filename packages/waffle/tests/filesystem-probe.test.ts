@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { FilesystemError, PROBE_PATH_LIMIT } from "../core/filesystem.js";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
@@ -235,13 +235,28 @@ describe("runtime_fs.path_probe", () => {
     };
     expect(invalid([])).toBe(28);
     expect(invalid([0x61, 0x70, 0x70])).toBe(28);
-    expect(invalid([0xff, 0x00])).toBe(28);
     expect(invalid([0x61, 0x00], 0)).toBe(28);
     expect(invalid([0x61, 0x00], 3)).toBe(28);
     expect(invalid(Array.from({ length: PROBE_PATH_LIMIT + 1 }, () => [0x61, 0x00]).flat())).toBe(
       28,
     );
     expect(g.fs.probes).toBe(0);
+  });
+
+  test("rejects an oversized pathname count before decoding earlier resizable-memory paths", () => {
+    const g = guest();
+    const bytes = new Uint8Array(g.memory.toResizableBuffer());
+    bytes.fill(0x61, 64);
+    for (let index = 0; index <= PROBE_PATH_LIMIT; index++) bytes[65 + index * 2] = 0;
+    bytes[bytes.length - 1] = 0;
+    const decode = spyOn(TextDecoder.prototype, "decode");
+    try {
+      expect(g.call(3, 64, bytes.length - 64, 2, 32)).toBe(28);
+      expect(decode).not.toHaveBeenCalled();
+      expect(g.fs.probes).toBe(0);
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   test("pathnames are their exact bytes: a leading U+FEFF matches path_filestat_get", () => {

@@ -80,20 +80,31 @@ failover and OPFS supports cooperative step-down plus crash failover. See
 ## Persisted identity and startup errors
 
 Default workspace: `waffle-workspace`. IndexedDB uses the exact workspace name,
-database version 1, and metadata/journal/data stores. Its persisted metadata key
-`format` is `waffle-indexeddb-chunks-v2`. Marked or validated unmarked v1
-workspaces migrate through staged chunks; the v1 root stays authoritative until
-the complete v2 root is published. Downgrade to v1 is unsupported. OPFS keeps
-`bun-wasm-<base64url(UTF-8(JSON.stringify(name)))>/{data,metadata}` and adds
-`metadata/format-waffle-opfs-snapshots-v1`. Identity is in the OPFS directory-entry
-name, so an interrupted empty marker payload cannot change it. Existing unmarked
-layouts are adopted only after recovery validates their established format.
+database version 2, and `metadata`, `journal`, and `data` stores. Its persisted metadata key
+`format` is `waffle-indexeddb-chunks-v3` (or `waffle-indexeddb-staged-v2` for committed staging).
+Validated legacy IndexedDB stores (unmarked v1, `waffle-indexeddb-v1`, `waffle-indexeddb-chunks-v2`,
+and `waffle-indexeddb-staged-v1`) upgrade under the exclusive maintenance lock after draining active
+writers and queued contenders. Legacy unpaired surrogates are projected losslessly via WTF-8 into
+canonical raw-byte paths, and canonical metadata, journals, and format markers commit in one strict
+transaction while starting a fresh publication history. Recovery probes use existing-only unversioned
+opens and require database version 2 with the completed `waffle-indexeddb-chunks-v3` marker before
+authorizing epoch-based takeover. Read-only idle inspection projects legacy or upgrade-pending
+records without upgrading, allocating epochs, or writing metadata. Downgrade is unsupported.
 
-The existing checksummed journals/snapshots, immutable payloads and lock names remain:
-`bun-wasm:filesystem:indexeddb:<name>` and `bun-wasm:filesystem:<name>`. A mismatched
-identity, incompatible database version/schema, or unrecoverable established metadata
-fails without resetting or replacing the saved filesystem. No automatic format
-conversion or adapter migration is provided by this step.
+OPFS keeps `bun-wasm-<base64url(UTF-8(JSON.stringify(name)))>/{data,metadata}` and uses
+`metadata/format-waffle-opfs-snapshots-v2`. Identity is in the OPFS directory-entry name, so an
+interrupted empty marker payload cannot change it. While holding the OPFS writer lock, cutover from
+unmarked or `format-waffle-opfs-snapshots-v1` writes `format-waffle-opfs-snapshots-v2` before
+publishing any migrated snapshot, preventing older runtimes from opening the directory even if an
+older recovery snapshot remains. Checksummed snapshot records declare their path encoding so recovery
+after an interrupted cutover selects the matching projection without double-projecting.
+
+Physical writer, election, and maintenance lock names remain stable:
+`bun-wasm:filesystem:indexeddb:<name>`, `bun-wasm:filesystem:<name>`, and the maintenance and host
+election locks. Shared-host multi-tab control, peer, claim, alive, and recovery channels are
+versioned to `v2`, so mixed-version hosts and peers never attach or recover over each other.
+A mismatched identity, incompatible database version or schema, or unrecoverable established
+metadata fails without resetting or replacing the saved filesystem.
 
 `VfsError` preserves class, `name`, `code`, `vfs` and diagnostic stack across startup:
 

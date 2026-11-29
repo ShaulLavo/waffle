@@ -1,3 +1,4 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
 import { SLOT_WORDS } from "../fs/shared.js";
 import { expect, test } from "bun:test";
 import { statTimes } from "../testing/fixtures/file-times";
@@ -16,7 +17,7 @@ import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-g
 const empty = new Uint8Array();
 
 function serviceQuiescence(service: FilesystemService): Promise<void> {
-  const sessions = Reflect.get(service, "sessions");
+  const sessions = serviceSessions(service);
   if (!(sessions instanceof Set)) throw new Error("missing service sessions");
   for (const session of sessions) {
     const done = Reflect.get(session, "quiescing");
@@ -236,19 +237,27 @@ test("a failed SAB allocation rolls back all uncommitted page owners", () => {
     size: PAGE * (DATA_PAGES_PER_SEGMENT - 1),
     ...statTimes(1),
   });
-  const allocator = state as unknown as { ensureSegment(index: number): void };
-  const original = allocator.ensureSegment.bind(state);
-  allocator.ensureSegment = (index) => {
-    if (index === 1) throw new RangeError("injected SAB allocation failure");
-    original(index);
+  const { backing } = state as unknown as { backing: { ensureSegment(index: number): void } };
+  const original = backing.ensureSegment;
+  let refusals = 0;
+  backing.ensureSegment = (index) => {
+    if (index === 1) {
+      refusals++;
+      throw new RangeError("injected SAB allocation failure");
+    }
+    original.call(backing, index);
   };
-  expect(() =>
-    state.register(1, { kind: "file", ino: 2, nlink: 1, size: PAGE * 2, ...statTimes(1) }),
-  ).toThrow();
+  try {
+    expect(() =>
+      state.register(1, { kind: "file", ino: 2, nlink: 1, size: PAGE * 2, ...statTimes(1) }),
+    ).toThrow("shared filesystem segment allocation failed");
+    expect(refusals).toBe(1);
+  } finally {
+    backing.ensureSegment = original;
+  }
   expect(Array.from(state.owners).filter((owner) => owner !== 0).length).toBe(
     DATA_PAGES_PER_SEGMENT - 1,
   );
-  allocator.ensureSegment = original;
   state.register(2, { kind: "file", ino: 3, nlink: 1, size: PAGE, ...statTimes(1) });
   expect(state.resources().usedBytes).toBe(PAGE * DATA_PAGES_PER_SEGMENT);
 });

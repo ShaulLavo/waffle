@@ -6,7 +6,7 @@ import {
   type WorkerExecutor,
 } from "../../../browser/worker.js";
 import { WasiExit } from "../../../core/index.js";
-import { ProcessError } from "../../../proc/errors.js";
+import { ProcessError } from "../../../core/control/errors.js";
 import { RecordRing } from "../../../browser/gpu/ring.js";
 import { section, text } from "../publication-wasm.js";
 

@@ -45,7 +45,7 @@ Before a service namespace commit, the watch owner drains earlier direct-write r
 
 The ring reserves **147,472 bytes per shared filesystem root upfront**, including roots with no watches. A newly allocated default root grows by that amount. A connection that already reserves a larger fixed buffer uses that buffer's existing space. The graph and subscription queues are lazy JavaScript allocations, not included in that fixed figure.
 
-The shared ring holds 128 metadata records. Each watch holds at most 128 coalesced events. The subscription count and live namespace are admitted by their allocated bytes, not separate 128-watch, 4,096-identity, or 16,384-edge limits. Names must be losslessly representable in at most 1,024 UTF-8 bytes. Delivered relative paths remain limited to 4,096 UTF-16 code units. No name or path is truncated.
+The shared ring holds 128 metadata records. Each watch holds at most 128 coalesced events. The subscription count and live namespace are admitted by their allocated bytes, not separate 128-watch, 4,096-identity, or 16,384-edge limits. Names must fit in at most 1,024 raw bytes. Delivered relative paths remain limited to 4,096 logical pathname units (up to 12,288 raw bytes). No name or path is truncated.
 
 Every ordinary memory or persistent backend has one lazy root watch account. Backend wrappers borrow that same account. Its source defaults are:
 

@@ -16,7 +16,7 @@ import { expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker, type WorkerLaunchOptions } from "../browser/process-broker.js";
 import type { ProcessStartStep } from "../browser/process-start.js";
-import { createWorkerMemorySampler } from "../browser/worker-memory.js";
+import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import type { ProcessContext } from "../proc/types.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";

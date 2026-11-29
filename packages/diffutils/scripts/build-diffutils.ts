@@ -53,10 +53,17 @@ export interface DiffutilsBuildOptions {
   readonly prepare?: () => Promise<void>;
 }
 
-async function downloadSource(): Promise<Uint8Array> {
+async function fetchUpstreamBytes(): Promise<Uint8Array> {
   const response = await fetch(sourceLock.upstream.archive);
   assert.ok(response.ok, `GNU diffutils source download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function downloadSource(): Promise<Uint8Array> {
+  const localArchive = process.env.WAFFLE_UPSTREAM_ARCHIVE;
+  const bytes = localArchive
+    ? new Uint8Array(readFileSync(localArchive))
+    : await fetchUpstreamBytes();
   const actual = createHash("sha256").update(bytes).digest("hex");
   assert.equal(actual, sourceLock.upstream.archiveSha256, "GNU diffutils archive checksum");
   return bytes;
@@ -95,14 +102,21 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
   const configuration = options.configuration ?? wasiBuildConfiguration;
   const verifier = options.verifier ?? verifyWasiGuest;
   await prepare();
-  const config = configuration(familyRecipe);
-  const inherited = environment(familyRecipe, ".build/diffutils");
+  const config = configuration(familyRecipe, { commandCwd: true });
+  const inherited = environment(familyRecipe, ".build/diffutils", { commandCwd: true });
   const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
+  const ldFlags = [targetFlags, "-Wl,--max-memory=268435456"]
+    .concat(config.cLinkFlags, [
+      "-lwasi-emulated-mman",
+      "-lwasi-emulated-signal",
+      "-lwasi-emulated-process-clocks",
+    ])
+    .join(" ");
   const env = {
     ...inherited,
     CC: config.linker,
     CFLAGS: `${targetFlags} -Oz -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS`,
-    LDFLAGS: `${targetFlags} -Wl,--max-memory=268435456 -lwasi-emulated-mman -lwasi-emulated-signal -lwasi-emulated-process-clocks`,
+    LDFLAGS: ldFlags,
   };
   mkdirSync(buildDirectory, { recursive: true });
   execute(
@@ -122,13 +136,18 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
     env,
     stdio: "inherit",
   });
+  if (options.execute === undefined) {
+    // Automake does not relink existing executables when only LDFLAGS changes.
+    rmSync(resolve(releaseDirectory, "diff"), { force: true });
+    rmSync(resolve(releaseDirectory, "cmp"), { force: true });
+  }
   execute("make", ["-C", releaseDirectory, "-j2", "paths.h", "version.h", "diff", "cmp"], {
     cwd: workspaceRoot,
     env,
     stdio: "inherit",
   });
-  verifier(resolve(releaseDirectory, "diff"));
-  verifier(resolve(releaseDirectory, "cmp"));
+  verifier(resolve(releaseDirectory, "diff"), { sdk: config.sdk, commandCwd: "shared" });
+  verifier(resolve(releaseDirectory, "cmp"), { sdk: config.sdk, commandCwd: "shared" });
 }
 
 interface ProgramSize {
@@ -138,10 +157,10 @@ interface ProgramSize {
   readonly strippedSha256: string;
 }
 
-function stageGuest(program: "diff" | "cmp"): ProgramSize {
+function stageGuest(program: "diff" | "cmp", sdk: string): ProgramSize {
   const guest = resolve(releaseDirectory, program);
   const destination = resolve(packageRoot, `dist/${program}.wasm`);
-  const derivation = stageProgram(guest, destination);
+  const derivation = stageProgram(guest, destination, { sdk, commandCwd: "shared" });
   return {
     rawBytes: derivation.input.bytes,
     strippedBytes: derivation.output.bytes,
@@ -152,11 +171,12 @@ function stageGuest(program: "diff" | "cmp"): ProgramSize {
 
 export function stageDiffutils() {
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
   const sizes = {
     schemaVersion: 1,
     upstreamVersion: sourceLock.upstream.version,
     archiveSha256: sourceLock.upstream.archiveSha256,
-    programs: { diff: stageGuest("diff"), cmp: stageGuest("cmp") },
+    programs: { diff: stageGuest("diff", config.sdk), cmp: stageGuest("cmp", config.sdk) },
   };
   writeFileSync(
     resolve(packageRoot, "dist/diffutils.sizes.json"),

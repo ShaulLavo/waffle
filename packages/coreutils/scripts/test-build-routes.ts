@@ -5,19 +5,29 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type { WasiBuildRecipe, WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import type {
+  WasiBuildOptions,
+  WasiBuildRecipe,
+  WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts";
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts";
 import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts";
 import { buildFamilyPrograms } from "./build-family.ts";
 import { buildWc } from "./build-wc.ts";
 import type { prepareProgramLocales } from "../../../tools/program-locales/prepare.ts";
-import { coreutilsNames, coreutilsPackageNames } from "./programs.ts";
+import {
+  coreutilsNames,
+  coreutilsPackageNames,
+  utilityNames,
+  verificationOptions,
+} from "./programs.ts";
 
-function environment(recipe: WasiBuildRecipe, target: string) {
+function environment(recipe: WasiBuildRecipe, target: string, options?: WasiBuildOptions) {
   assert.deepEqual(recipe, familyRecipe);
   assert.equal(recipe.root, workspaceRoot);
   assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
   assert.equal(target, ".build/coreutils");
+  assert.deepEqual(options, { commandCwd: true });
   return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
 }
 
@@ -51,11 +61,12 @@ function verifier(calls: { path: string; options: WasiGuestVerification }[]) {
 test("coreutils Cargo route uses the singular recipe and verifies every bin", () => {
   const { calls, execute } = capture();
   const checks: { path: string; options: WasiGuestVerification }[] = [];
-  buildFamilyPrograms(
-    ["-p", "waffle-coreutils", "--bins", "--features", "cooperative-wasi"],
-    coreutilsPackageNames,
-    { execute, environment, locales, verifier: verifier(checks) },
-  );
+  buildFamilyPrograms(["-p", "waffle-coreutils", "--bins"], coreutilsPackageNames, {
+    execute,
+    environment,
+    locales,
+    verifier: verifier(checks),
+  });
   assert.equal(calls.length, coreutilsPackageNames.length);
   assert.equal(calls[0].command, "flock");
   assert.equal(calls[0].env.WAFFLE_PROGRAM_LOCALE_INPUTS, coreutilsPackageNames[0]);
@@ -70,7 +81,7 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     "-j2",
   ]);
   assert.equal(calls[0].env.CARGO_ENCODED_RUSTFLAGS, "fixture-flags");
-  assert.equal(checks.length, 15);
+  assert.equal(checks.length, 10);
   assert.deepEqual(
     calls.map((call) => call.env.WAFFLE_PROGRAM_LOCALE_INPUTS),
     coreutilsPackageNames.map((name) => (usesProgramCatalogs(name) ? name : undefined)),
@@ -81,11 +92,11 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     coreutilsPackageNames.map((name) => ["-p", "waffle-coreutils", "--bin", name]),
   );
   for (const check of checks) {
-    const cooperative = /\/(?:cat|mkdir|seq|tail)\.wasm$/.test(check.path);
-    assert.equal(
-      check.options.filesystemAdapter,
-      cooperative ? "waffle_program_support::runtime::wasi" : undefined,
-    );
+    assert.equal(check.options.filesystemAdapter, undefined);
+    assert.equal(check.options.commandCwd, "shared");
+  }
+  for (const name of utilityNames) {
+    assert.deepEqual(verificationOptions(name), { commandCwd: "shared" });
   }
 });
 
@@ -116,7 +127,7 @@ test("artifact receipts preserve names, source identity, verification and stagin
       writeFileSync(resolve(release, `${name}.wasm`), name);
       if (!usesProgramCatalogs(name)) continue;
       const sha256 = createHash("sha256").update(name).digest("hex");
-      const version = ["head", "sort", "uniq"].includes(name) ? "0.12.0" : "0.13.0";
+      const version = ["sort", "uniq"].includes(name) ? "0.12.0" : "0.13.0";
       const keys = selectCatalogs(name, version);
       const source = keys.map((key) => `"${key}" => Some(""),\n`).join("");
       const generated = createHash("sha256").update(source).digest("hex");
@@ -168,4 +179,79 @@ test("echo has a separate ordinary WASI route with no old coreutils feature unio
   assert.equal(calls[0].args.includes("cooperative-wasi"), false);
   assert.equal(checks.length, 1);
   assert.match(checks[0].path, /\/echo\.wasm$/);
+});
+
+test("build:remaining builds non-leaf commands and reuses already-staged checksums", async () => {
+  const { buildRemainingCoreutils, remainingCoreutilsNames } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames, checksumNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {
+      events.push("date");
+    },
+    buildWc: () => {
+      events.push("wc");
+    },
+    buildFamily: (_args, names) => {
+      events.push(`family:${names.join(",")}`);
+    },
+    stageRemaining: (names) => {
+      events.push(`stage:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: () => {
+      events.push("stage-checksums");
+    },
+  });
+  assert.deepEqual(events, [
+    "date",
+    "family:cut,tr",
+    "wc",
+    `family:${coreutilsPackageNames.join(",")}`,
+    `stage:${remainingCoreutilsNames.length}`,
+  ]);
+});
+
+test("build:remaining builds missing checksums and fails if prerequisite leaves are absent", async () => {
+  const { buildRemainingCoreutils } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {},
+    buildWc: () => {},
+    buildFamily: () => {},
+    stageRemaining: (names) => {
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: (names) => {
+      events.push(`stage-checksums:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+  });
+  assert.deepEqual(events, ["checksums", `stage-checksums:${checksumNames.length}`]);
+
+  prepared.delete("echo");
+  await assert.rejects(
+    () =>
+      buildRemainingCoreutils({
+        isPrepared: (name) => prepared.has(name),
+        buildDate: () => {},
+        buildWc: () => {},
+        buildFamily: () => {},
+        stageRemaining: () => {},
+        buildChecksums: () => {},
+        stageChecksums: () => {},
+      }),
+    /Missing prepared coreutils programs before pack: echo/,
+  );
 });

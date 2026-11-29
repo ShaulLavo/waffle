@@ -5,8 +5,10 @@ import { dirname, resolve } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { generateRustNotices } from "../../../tools/program-notices.ts";
 import { prepareChecksumSource } from "./prepare-checksum-source.ts";
+import { prepareUtilitiesSource } from "./prepare-utilities-source.ts";
 import fileOperations from "../provenance/file-operations.source.json" with { type: "json" };
 import clearSource from "../provenance/clear.source.json" with { type: "json" };
+import utilitiesSource from "../provenance/utilities.source.json" with { type: "json" };
 import envSource from "../provenance/env.source.json" with { type: "json" };
 import envProvenance from "../vendor/uutils-env/provenance.json" with { type: "json" };
 
@@ -71,27 +73,17 @@ for (const [name, pkg] of Object.entries(envSource.packages)) {
 }
 assert.equal(envProvenance.repository, envSource.repository);
 assert.equal(envProvenance.revision, envSource.revision);
-function historicalEnvSource(path: string, source: string): string {
-  if (path === "Cargo.toml") {
-    return source
-      .replace("waffle-process-consumer", "shell-wasi-process")
-      .replace("../../../process-consumer", "../../shell/wasi-process");
-  }
-  if (path === "src/wasi_support.rs" || path === "wasi.patch") {
-    return source
-      .replaceAll("waffle_process_consumer", "shell_wasi_process")
-      .replaceAll("inherited_descriptors", "inherited_shell_descriptors");
-  }
-  return source;
-}
 for (const [path, digest] of Object.entries(envProvenance.files)) {
-  const source = historicalEnvSource(path, await readFile(resolve(envDirectory, path), "utf8"));
+  const source = await readFile(resolve(envDirectory, path), "utf8");
   assert.equal(
     createHash("sha256").update(source).digest("hex"),
     digest,
     `Patched env source digest: ${path}`,
   );
 }
+assert.equal(utilitiesSource.repository, fileOperations.repository);
+assert.equal(utilitiesSource.revision, fileOperations.revision);
+assert.equal(utilitiesSource.license.sha256, fileOperations.license.sha256);
 output += `## uutils env source\n\n${envSource.repository} at ${envSource.revision}. Local WASI changes are recorded in vendor/uutils-env/wasi.patch.\n\n`;
 const clearLicense = await readFile(resolve(root, clearSource.license.localPath));
 assert.equal(
@@ -104,8 +96,9 @@ output += `## ${clearSource.upstream.name} ${clearSource.upstream.version} / ${c
   .replaceAll("\r\n", "\n")
   .replace(/[ \t]+$/gm, "")}\n\n`;
 await include(`uutils coreutils ${fileOperations.revision}`, upstreamRoot);
-// The isolated checksum workspace resolves its patched dependency from the owned source.
+// The isolated workspaces resolve their patched dependencies from owned sealed sources.
 prepareChecksumSource();
+prepareUtilitiesSource();
 generateRustNotices({
   root,
   packages: [
@@ -116,12 +109,15 @@ generateRustNotices({
     "waffle-echo",
     "waffle-date",
   ],
-  features: "cooperative-wasi",
   prefix: output,
   isolated: [
     {
       manifest: resolve(root, "crates/checksums/Cargo.toml"),
       packages: ["waffle-coreutils-checksums"],
+    },
+    {
+      manifest: resolve(root, "crates/utilities/Cargo.toml"),
+      packages: ["waffle-coreutils-utilities"],
     },
   ],
 });

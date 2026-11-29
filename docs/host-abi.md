@@ -310,7 +310,7 @@ fd_reopen_alias(fd:u32, oflags:u32, fdflags:u32, rights_base:u64, out_fd_ptr:u32
 ```
 
 `path_open_cooperative` requires the live `/` preopen backed by the filesystem root and a
-relative UTF-8 path free of NUL bytes. It validates the pathname and the full eight-byte
+relative POSIX byte path free of NUL bytes. It validates the pathname and the full eight-byte
 result span before lookup. Directory search permissions and the symlink limit apply to
 the original components. The filesystem holds the final inode and parent through the open.
 
@@ -1345,13 +1345,32 @@ families have only the wildcard peer and never a Waffle dependency or optional d
 Release and consumer tools enforce integer equality and one physical runtime independently of
 that wildcard.
 
+## Byte pathnames
+
+WASI Preview 1 pathname operations (`path_open`, `path_filestat_get`, `path_filestat_set_times`,
+`path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename`, `path_link`,
+`path_symlink`, `path_readlink`, and `fd_readdir`) and `runtime_fs` pathname, mode, and watch
+calls (`path_open_cooperative`, `path_permissions_get`, `path_filestat_set_mode`, `path_realpath`,
+`path_probe`, `watch_read`, and `watch_next`) operate on lossless POSIX byte sequences.
+
+- Any non-empty sequence of non-NUL bytes is a valid pathname or symlink target, with `/` (`0x2f`)
+  as the only component separator.
+- Non-UTF-8 bytes round-trip through directory listings, `path_readlink`, `path_realpath`, and
+  watch records without replacement by `U+FFFD`. Raw bytes such as `0x80` and `0x81` stay distinct
+  from each other and from literal UTF-8 `0xef 0xbf 0xbd`.
+- Host and workspace APIs use one canonical string codec (valid UTF-8 plus low-surrogate byte
+  escapes for invalid bytes) and reject alternate spellings of the same byte sequence with
+  `EINVAL` (28).
+- Process JSON (`spawn` and `exec`), `runtime_proc.cwd`, and executable lookup or access queries
+  (`runtime_proc.access_start`) remain strict UTF-8.
+
 ## Inode permission query
 
 `runtime_fs.path_permissions_get(dirfd: u32, path_ptr: u32, path_len: u32, flags: u32, out_ptr: u32) -> i32`
 returns zero or a positive WASI errno. The WASI adapter supplies the namespace without activating
 process services. It checks the directory descriptor's `PATH_FILESTAT_GET` right, resolves the
-UTF-8 relative pathname from that capability and checks ancestor search permissions. The path
-must be nonempty, valid UTF-8 and contain no NUL. `flags` uses the same final-symlink rules as
+relative byte pathname from that capability, and checks ancestor search permissions. The path
+must be nonempty and contain no NUL byte. `flags` uses the same final-symlink rules as
 `path_filestat_get`. Bit 0, `LOOKUPFLAGS_SYMLINK_FOLLOW`, follows a final symbolic link. Zero
 leaves a final link alone unless the path ends in `/`, which demands a directory. Any other
 flag bit returns `ENOTSUP`, errno 58.
@@ -1407,7 +1426,8 @@ when the inode denies writes. See [inode policy](permissions.md) for effective a
 
 `path_filestat_set_mode` accepts only `LOOKUPFLAGS_SYMLINK_FOLLOW` in bit 0. Setting it follows
 a final symbolic link. Zero leaves a final link unfollowed unless the path ends in `/`, which
-requires a directory. Pathnames must be nonempty, valid UTF-8, and free of NUL bytes. Traversal
+requires a directory. Pathnames must be nonempty and free of NUL bytes; non-UTF-8 bytes are
+preserved as raw POSIX bytes. Traversal
 checks ancestor search permissions and follows the adapter's [symbolic link rules](#symbolic-links).
 
 A missing descriptor right returns `ENOTCAPABLE`, errno 76. A pathname span outside guest memory
@@ -1424,15 +1444,16 @@ import returns zero or a positive WASI errno. The WASI adapter supplies it witho
 process services.
 
 It checks the directory descriptor's `PATH_FILESTAT_GET` right and resolves the relative
-pathname from that capability as `path_open` does. The pathname is its exact UTF-8 bytes,
-including a leading U+FEFF; malformed UTF-8 or a NUL returns `EINVAL`, errno 28. Resolution
+pathname from that capability as `path_open` does. The pathname is its exact byte sequence,
+including any leading `0xef 0xbb 0xbf` or non-UTF-8 bytes; an embedded NUL returns `EINVAL`,
+errno 28. Resolution
 follows every symbolic link, including the
 final component, with the same 40-expansion limit. In the guest's root namespace (the root
 preopen names the filesystem root) the result is an absolute path from the root, with `.`, `..`
 and every link resolved, as Linux reports it. Otherwise lookups cannot leave the descriptor, and
 the result is relative to it, `.` for the descriptor's directory itself.
 
-Success writes the result's UTF-8 byte length to the u32 at `used_ptr` and the result, with no
+Success writes the result's exact byte length to the u32 at `used_ptr` and the result bytes, with no
 NUL terminator, to `buf_ptr`. A result longer than `buf_len` returns `ENOBUFS`, errno 42, with the
 needed length at `used_ptr` and nothing written to the buffer, so the guest can retry with a
 larger one. The result buffer and the four bytes at `used_ptr` must not overlap: overlapping
@@ -1456,7 +1477,7 @@ the filesystem worker, and most candidates are misses. The import returns zero o
 errno. The WASI adapter supplies it without activating process services.
 
 `paths_ptr` and `paths_len` hold one to 64 pathnames, each followed by a NUL byte. Each pathname
-is its exact UTF-8 bytes, including a leading U+FEFF. `kind` 1 looks for a regular file and 2 for
+is its exact byte sequence, including any leading `0xef 0xbb 0xbf` or non-UTF-8 bytes. `kind` 1 looks for a regular file and 2 for
 a directory. Each pathname is looked up from `dirfd` as `path_filestat_get` with
 `LOOKUPFLAGS_SYMLINK_FOLLOW` looks it up, so every link is followed, including the final one. The
 lookups run in order, in one request, against one state of the tree, and stop at the first match.
@@ -1467,7 +1488,7 @@ match and is not an error: a missing component, `ENOTDIR`, `ELOOP`, a denied anc
 absolute pathname, an empty pathname and an escape from a capability outside the root namespace
 all just fail to match. A symbolic link to the wanted kind matches; a dangling link does not.
 
-A list that is empty, does not end in a NUL, holds malformed UTF-8 or holds more than 64
+A list that is empty, does not end in a NUL, or holds more than 64
 pathnames returns `EINVAL`, errno 28, as does any other `kind`, before any lookup or write. The
 call checks the directory descriptor's `PATH_FILESTAT_GET` right: a bad descriptor returns
 `EBADF`, errno 8, a descriptor that is not a directory returns `ENOTDIR`, errno 54, and a missing
@@ -1523,11 +1544,11 @@ Record (stride = `8 + ((name_len + 3) & ~3)`, or `8` when the name is null):
 u8  type      1 change, 2 rename, 3 overflow (terminal)
 u8  0
 u16 0
-u32 name_len  UTF-8 byte length; 0xffffffff = null (file watch, or overflow)
-u8[name_len]  relative path, '/'-separated, no NUL, lossless UTF-8; zero padding to 4
+u32 name_len  raw byte length; 0xffffffff = null (file watch, or overflow)
+u8[name_len]  relative path bytes, '/'-separated, no NUL; zero padding to 4
 ```
 
-The largest record is 8 + 12,288 bytes (4,096 UTF-16 units at no more than 3 bytes each), so a
+The largest record is 8 + 12,288 bytes (4,096 logical pathname units at no more than 3 bytes each), so a
 64 KiB buffer always fits.
 
 `watch_open` errors: `EBADF` 8 (bad fd), `EINVAL` 28 (fd is not a file or directory, or bad flags),
@@ -1695,7 +1716,7 @@ The Rust socket module is not a guest import namespace. Its virtual loopback com
 Process workers can call `FilesystemClient.walkOpen(directory, plan)`,
 `walkPage(cursor, { grant, maxEntries })`, `walkRelease(grants)` and
 `walkClose(cursor)`. These are service operations, not guest WebAssembly imports
-or page filesystem capabilities. Types live in `fs/walk.ts`; `fs/glob.ts` provides
+or page filesystem capabilities. Types live in `fs/walk.ts`; `fs/traversal/glob.ts` provides
 the shared pure glob compiler. The existing session and directory capability
 supply all authority.
 

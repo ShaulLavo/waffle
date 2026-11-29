@@ -1,5 +1,5 @@
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { PersistentBackend } from "../fs/persistent.js";
 import { nextReservation } from "../fs/file-identity.js";
 import { coldPublicationRoot, fixturePayloadHooks } from "./fixtures/publication-storage.js";
@@ -16,7 +16,13 @@ import {
   type FilesystemConnection,
 } from "../fs/protocol.js";
 import { WatchService } from "../fs/watch-service.js";
-import { ORDINARY_WATCH_LIMITS, type WatchResourceLimits } from "../fs/watch-account.js";
+import { WatchRouting } from "../fs/watch-routing.js";
+import {
+  ORDINARY_WATCH_LIMITS,
+  RootWatchAccount,
+  type WatchResourceLimits,
+} from "../fs/watch-account.js";
+import { pathByteLength, pathLogicalUnits, projectLegacyPath } from "../core/path-bytes.js";
 import { Wasi } from "../core/wasi.js";
 import {
   FilesystemError,
@@ -284,11 +290,11 @@ test("registration capture excludes a real DIRECT worker until cursor and subscr
   }
 }, 10000);
 
-test("unrepresentable UTF8 names overflow without changing or failing the filesystem mutation", async () => {
+test("names beyond the watch byte bound overflow without failing the filesystem mutation", async () => {
   const f = await fixture();
   try {
     const watch = await f.page.watch(f.root);
-    const name = "bad\ud800";
+    const name = "é".repeat(513);
     const handle = await file(f.guest, f.guestRoot, name);
     expect(typeof handle).toBe("number");
     expect((await f.guest.asyncCall("resolve", [f.guestRoot, name])).node).toBe(handle);
@@ -797,6 +803,63 @@ test("guest watch_ready is non-consuming across idle, partial drains and later c
   expect(h.guest.close(first)).toBe(0);
   h.write("/dir/a", 5);
   expectReady(h, 0);
+});
+
+test("a planned write drains earlier direct watch records and allocates one version per write", async () => {
+  const f = await fixture();
+  try {
+    const direct = await file(f.guest, f.guestRoot, "direct");
+    const planned = await file(f.page, f.root, "planned");
+    await f.guest.asyncCall("resize", [direct, 1, false]);
+    await f.page.asyncCall("resize", [planned, 1, false]);
+    const watch = await f.page.watch(f.root);
+    const shared = f.backend.shared;
+    const available = shared.identities.available;
+    const cursor = shared.watch.sequence;
+    expect(f.guest.tryWrite(direct, [new Uint8Array([1])], 0)).toBe(1);
+    expect(await f.page.asyncCall("write", [planned, 0], new Uint8Array([2]))).toBe(1);
+    expect(available - shared.identities.available).toBe(2n);
+    expect(shared.watch.sequence - cursor).toBe(3);
+    expect((await watch.read()).events.map((event) => event.name)).toEqual(["direct", "planned"]);
+    await watch.close();
+  } finally {
+    await f.close();
+  }
+});
+
+test("ordinary backend watch failure clears suppression on the same shared state", () => {
+  const backend = new MemoryBackend();
+  backend.execute("writeFile", ["/file"], new Uint8Array([1]));
+  const root = backend.fs.preopen("/");
+  const path = backend.fs.resolve(root, "file");
+  if (typeof path === "number" || path.node === undefined) throw new Error("missing file");
+  const handle = path.node;
+  const shared = backend.shared;
+  const failure = new Error("ordinary watch delivery failed");
+  const deliver = spyOn(shared.watch, "effects").mockImplementation(() => {
+    throw failure;
+  });
+  shared.watch.retain();
+  try {
+    expect(shared.publication).toBeUndefined();
+    expect(() => backend.execute("write", [handle, 0], new Uint8Array([2]))).toThrow(failure);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const cursor = shared.watch.sequence;
+    const before = shared.identity(handle);
+    const mode = shared.stat(handle)?.mode;
+    if (!before || mode === undefined) throw new Error("missing file identity or mode");
+    const available = shared.identities.available;
+    const records = shared.mutate(undefined, undefined, () => {
+      expect(shared.write(handle, [new Uint8Array([3])], 0)).toBe(1);
+      return shared.watch.read(cursor);
+    });
+    expect(shared.identity(handle)?.version).not.toBe(before.version);
+    expect(available - shared.identities.available).toBe(1n);
+    expect(records).toEqual([{ kind: "metadata", file: before.id, mode }]);
+  } finally {
+    shared.watch.release();
+    deliver.mockRestore();
+  }
 });
 
 test("guest watch_ready retains overflow and end until the registration closes", () => {
@@ -1618,4 +1681,47 @@ test("watch_next delivers every denied watch ID across capped drains without clo
   expect(seen.size).toBe(256);
   h.backend.execute("setMode", [dirHandle, 0o700], new Uint8Array());
   for (const id of ids) expect(h.guest.close(id)).toBe(0);
+});
+
+test("watch routing and delivery accept migrated legacy paths within 4096 logical units even when UTF-16 length exceeds 4096", () => {
+  const segment = projectLegacyPath("\ud800".repeat(80));
+  expect(segment.length).toBe(240);
+  expect(pathLogicalUnits(segment)).toBe(80);
+  const segments = Array.from({ length: 20 }, () => segment);
+  const relPath = segments.join("/");
+  expect(relPath.length).toBeGreaterThan(4096);
+  expect(pathLogicalUnits(relPath)).toBeLessThanOrEqual(4096);
+  expect(pathByteLength(relPath)).toBeLessThanOrEqual(12288);
+
+  const account = new RootWatchAccount(ORDINARY_WATCH_LIMITS);
+  const routing = new WatchRouting(account);
+  try {
+    routing.push(1n, relPath);
+    expect(routing.pop()).toEqual({ id: 1n, path: relPath });
+    const tooLong = projectLegacyPath("\ud800".repeat(4097));
+    expect(() => routing.push(1n, tooLong)).toThrow(expect.objectContaining({ errno: 6 }));
+  } finally {
+    routing.close();
+  }
+
+  const backend = new MemoryBackend();
+  const service = new WatchService(backend);
+  const root = backend.execute("preopen", ["/"], new Uint8Array()) as number;
+  const watchId = service.open(1, root, true, () => false);
+  const parentDir = `/${segments.slice(0, -1).join("/")}`;
+  backend.execute("mkdirp", [parentDir], new Uint8Array());
+  service.drainHeld(1).release();
+  backend.execute("writeFile", [`/${relPath}`, false], new Uint8Array([1]));
+  const drained = service.drainHeld(1);
+  try {
+    const forWatch = drained.entries.filter((e) => e.id === watchId);
+    const names = forWatch.flatMap((e) =>
+      "batch" in e && e.batch.kind === "events" ? e.batch.events.map((ev) => ev.name) : [],
+    );
+    expect(names).toContain(relPath);
+    expect(forWatch.some((e) => "batch" in e && e.batch.kind === "overflow")).toBe(false);
+  } finally {
+    drained.release();
+    service.closeOwner(1);
+  }
 });

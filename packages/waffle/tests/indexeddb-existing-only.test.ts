@@ -6,6 +6,7 @@ import {
   VfsError,
 } from "../fs/index.js";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
+import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 
 interface LockRecord {
   readonly name: string;
@@ -300,9 +301,10 @@ test("createIfMissing: false opens an existing database, increments epoch, and r
   const locks = new FakeLockManager();
   const idb = createFakeIndexedDB(undefined, {
     "existing-db": {
-      version: 1,
+      version: 2,
       stores: ["metadata", "journal", "data"],
       metadata: new Map<unknown, unknown>([
+        ["format", INDEXEDDB_FORMAT],
         ["epoch", 3],
         ["lastExclusiveEpoch", 3],
       ]),
@@ -328,9 +330,12 @@ test("createIfMissing: false waits for exclusive maintenance deletion and never 
   const locks = new FakeLockManager();
   const idb = createFakeIndexedDB(undefined, {
     "raced-db": {
-      version: 1,
+      version: 2,
       stores: ["metadata", "journal", "data"],
-      metadata: new Map<unknown, unknown>([["epoch", 1]]),
+      metadata: new Map<unknown, unknown>([
+        ["format", INDEXEDDB_FORMAT],
+        ["epoch", 1],
+      ]),
     },
   });
 
@@ -360,12 +365,15 @@ test("createIfMissing: false waits for exclusive maintenance deletion and never 
 test("createIfMissing: false preserves VersionError, schema mismatch, and busy-lock errors on existing DBs", async () => {
   const locks = new FakeLockManager();
   const idb = createFakeIndexedDB(undefined, {
-    "future-version": { version: 2, stores: ["metadata", "journal", "data"], metadata: new Map() },
-    "wrong-schema": { version: 1, stores: ["other"], metadata: new Map() },
+    "future-version": { version: 3, stores: ["metadata", "journal", "data"], metadata: new Map() },
+    "wrong-schema": { version: 2, stores: ["other"], metadata: new Map() },
     "busy-db": {
-      version: 1,
+      version: 2,
       stores: ["metadata", "journal", "data"],
-      metadata: new Map<unknown, unknown>([["epoch", 1]]),
+      metadata: new Map<unknown, unknown>([
+        ["format", INDEXEDDB_FORMAT],
+        ["epoch", 1],
+      ]),
     },
   });
 

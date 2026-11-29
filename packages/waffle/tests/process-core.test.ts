@@ -308,26 +308,32 @@ test("spawn snapshots request data and atomically rejects bad descriptor binding
   descriptors.dispose();
 });
 
+function spawnReservationError(
+  supervisor: ProcessSupervisor,
+  root: number,
+  binding: SpawnRequest["fds"][number],
+): unknown {
+  try {
+    supervisor.reserveSpawn(root, request({ fds: [binding] }));
+  } catch (error) {
+    return error;
+  }
+}
+
 test("supervisor validates both fd bindings within the signed WASM success range before retaining", () => {
   const { supervisor, root } = fixture();
   const descriptors = supervisor.get(root)!.image.descriptors;
   const fd = descriptors.open({ kind: "directory", handle: 1 }, 7n, 3n);
   const source = descriptors.get(fd)!;
   try {
-    for (const invalid of [0x80000000, 0xffffffff, -1, 1.5, NaN]) {
-      for (const binding of [
-        { child: invalid, parent: fd },
-        { child: 3, parent: invalid },
-      ]) {
-        let error: unknown;
-        try {
-          supervisor.reserveSpawn(root, request({ fds: [binding] }));
-        } catch (caught) {
-          error = caught;
-        }
-        expect(error).toMatchObject({ name: "ProcessError", errno: 28 });
-        expect(source.description.references).toBe(1);
-      }
+    const bindings = [0x80000000, 0xffffffff, -1, 1.5, NaN].flatMap((invalid) => [
+      { child: invalid, parent: fd },
+      { child: 3, parent: invalid },
+    ]);
+    for (const binding of bindings) {
+      const error = spawnReservationError(supervisor, root, binding);
+      expect(error).toMatchObject({ name: "ProcessError", errno: 28 });
+      expect(source.description.references).toBe(1);
     }
     descriptors.inherit(0x7fffffff, source);
     const pid = supervisor.reserveSpawn(

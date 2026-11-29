@@ -8,12 +8,6 @@ fn collect_utf8_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>
 
 fn main() {
     uucore::panic::mute_sigpipe_panic();
-    if let Ok(cwd) = std::env::var("PWD")
-        && let Err(error) = std::env::set_current_dir(&cwd)
-    {
-        eprintln!("find: cannot set working directory '{cwd}': {error}");
-        std::process::exit(2);
-    }
     let args = match collect_utf8_args(std::env::args_os()) {
         Ok(args) => args,
         Err(invalid) => {

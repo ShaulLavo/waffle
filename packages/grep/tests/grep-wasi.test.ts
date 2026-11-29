@@ -879,33 +879,58 @@ async function proveBrokenStdoutPipe(session: FamilyAcceptanceSession): Promise<
 }
 
 async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<void> {
-  await session.filesystem.mkdirp("/review");
+  await session.filesystem.mkdirp("/review/café/sub");
   await session.filesystem.writeFile("/file", "root-hit\n");
   await session.filesystem.writeFile("/review/file", "review-hit\n");
+  await session.filesystem.writeFile("/review/café/sub/item.txt", "utf8-hit\n");
   const cases: readonly {
     readonly label: string;
+    readonly cwd: string;
     readonly env: Record<string, string>;
     readonly args: readonly string[];
+    readonly expectedStdout: string;
   }[] = [
     {
-      label: "PWD unset uses runtime_proc.cwd",
+      label: "PWD unset uses shared runtime_proc.cwd",
+      cwd: "/review",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
       args: ["hit", "file"],
+      expectedStdout: "review-hit\n",
     },
     {
-      label: "PWD=/ still uses runtime_proc.cwd /review",
+      label: "PWD=/ still uses shared runtime_proc.cwd /review",
+      cwd: "/review",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C", PWD: "/" },
       args: ["hit", "file"],
+      expectedStdout: "review-hit\n",
     },
     {
       label: "stale PWD=/absent does not break absolute operand",
+      cwd: "/review",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C", PWD: "/absent" },
       args: ["hit", "/review/file"],
+      expectedStdout: "review-hit\n",
     },
     {
       label: "stale PWD=/absent still resolves relative operand against /review",
+      cwd: "/review",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C", PWD: "/absent" },
       args: ["hit", "file"],
+      expectedStdout: "review-hit\n",
+    },
+    {
+      label: "recursive relative search in UTF-8 non-root cwd ignores absent PWD",
+      cwd: "/review/café",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+      args: ["-r", "hit", "sub"],
+      expectedStdout: "sub/item.txt:utf8-hit\n",
+    },
+    {
+      label: "recursive relative search in UTF-8 non-root cwd ignores forged PWD=/",
+      cwd: "/review/café",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C", PWD: "/" },
+      args: ["-r", "hit", "sub"],
+      expectedStdout: "sub/item.txt:utf8-hit\n",
     },
   ];
   for (const entry of cases) {
@@ -913,7 +938,7 @@ async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<vo
     const launched: LaunchRequest = {
       executable: "/usr/bin/grep",
       argv: ["grep"].concat(entry.args),
-      cwd: "/review",
+      cwd: entry.cwd,
       env: entry.env,
       fds: [
         { child: 0, parent: stdinFd },
@@ -928,7 +953,7 @@ async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<vo
         { kind: "exited", code: 0, status: 0 },
         `${entry.label}: stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
       );
-      assert.equal(decoder.decode(result.stdout), "review-hit\n", entry.label);
+      assert.equal(decoder.decode(result.stdout), entry.expectedStdout, entry.label);
       assert.equal(decoder.decode(result.stderr), "", entry.label);
     } finally {
       session.descriptors.close(stdinFd);

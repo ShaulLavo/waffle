@@ -1,4 +1,4 @@
-import { objectDefineProperty } from "../proc/intrinsics.js";
+import { objectDefineProperty } from "../proc/intrinsics/core.js";
 
 /** Ordinals count attempts in this module instance, not live roots or native memory. An identity
  * constructs no data segment, so construction has only a root stage and an identity stage. */
@@ -15,10 +15,13 @@ export function beginIdentityAllocation(
   inherited: boolean,
   provided: boolean,
 ): FilesystemIdentityAllocation {
+  let kind: FilesystemIdentityAllocation["kind"] = "independent";
+  if (inherited) kind = "inherited";
+  else if (provided) kind = "provided";
   return {
     identityOrdinal: ++identities,
-    rootOrdinal: inherited || provided ? null : ++roots,
-    kind: inherited ? "inherited" : provided ? "provided" : "independent",
+    rootOrdinal: kind === "independent" ? ++roots : null,
+    kind,
     stage: "root",
     rootComplete: false,
   };

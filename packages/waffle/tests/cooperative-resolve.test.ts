@@ -1,6 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { MemFS } from "../fs/memory.js";
 import { Wasi } from "../core/wasi.js";
+import {
+  createFilesystemConnection,
+  FilesystemService,
+  MemoryBackend,
+  reapFilesystem,
+} from "../fs/index.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 
 test("cooperative resolution validates original components before confirming a logical alias", () => {
@@ -34,6 +40,38 @@ test("cooperative resolution validates original components before confirming a l
   });
   expect(lookup("dev/ordinary")).toBe(44);
 });
+
+test("the worker client holds both cooperative lookup handles until lease release", async () => {
+  const backend = new MemoryBackend();
+  backend.fs.writeFile("/dir/file", "held");
+  const service = new FilesystemService(backend);
+  const { client, server } = createFilesystemConnection();
+  const worker = new Worker(
+    new URL("./fixtures/cooperative-resolve-worker.ts", import.meta.url).href,
+  );
+  const retain = spyOn(backend.fs, "retain");
+  try {
+    service.connect(server);
+    const reply = new Promise<MessageEvent<unknown>>((resolve, reject) => {
+      worker.onmessage = resolve;
+      worker.onerror = reject;
+    });
+    worker.postMessage(client, [client.port]);
+    const { data } = await reply;
+    if (!Array.isArray(data) || data.length !== 2) throw new Error("expected two inode handles");
+    for (const handle of data) {
+      if (typeof handle !== "number") throw new Error("expected a numeric handle");
+      // The service pins each capability once. The backend lookup adds no second retain.
+      expect(retain.mock.calls.filter(([held]) => held === handle)).toHaveLength(1);
+      expect(() => backend.fs.nodeForHandle(handle)).toThrow("unknown filesystem handle");
+    }
+  } finally {
+    retain.mockRestore();
+    worker.terminate();
+    reapFilesystem(client);
+    service.dispose();
+  }
+}, 15_000);
 
 function openGuest(fs: MemFS) {
   const memory = new WebAssembly.Memory({ initial: 4 });

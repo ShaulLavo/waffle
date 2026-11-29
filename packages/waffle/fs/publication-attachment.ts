@@ -19,17 +19,15 @@ import {
   type FilesystemRequestBuffer,
 } from "./request-memory.js";
 import { parseFileIdentity } from "./file-identity.js";
+import { Int32ArrayConstructor, atomicsLoad, atomicsStore } from "../proc/intrinsics/core.js";
 import {
-  Int32ArrayConstructor,
   SharedArrayBufferConstructor,
   Uint8ArrayConstructor,
   typedArraySet,
   typedArraySubarray,
-  atomicsLoad,
-  atomicsStore,
   sharedArrayBufferByteLength,
   atomicsWaitAsync,
-} from "../proc/intrinsics.js";
+} from "../proc/intrinsics/host.js";
 import { FilesystemError, isFileTime, type FileTime } from "../core/filesystem.js";
 import {
   decodeEffects,
@@ -1087,7 +1085,8 @@ class WorkspaceBridge {
     cells[3] = errno;
     cells[4] = binary ? 1 : 0;
     cells[2] = bytes.length;
-    let state = errno === 11 ? State.Cancelled : errno ? State.Failed : State.Complete;
+    let state = State.Complete;
+    if (errno) state = errno === 11 ? State.Cancelled : State.Failed;
     if (!errno && bytes.length > buffer.length - HEADER) {
       if (this.responses.size >= 16 || bytes.length > requestBound) return this.fail(id, buffer, 6);
       this.responses.set(id, bytes);

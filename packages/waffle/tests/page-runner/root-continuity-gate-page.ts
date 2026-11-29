@@ -23,15 +23,29 @@ async function gate(
   let attempts = 0;
   let opens = 0;
   let nativeOpens = 0;
+  let activeAuthorizedOpens = 0;
+  let unauthorizedNativeOpens = 0;
   IndexedDBStorage.open = function (...args: Parameters<typeof original>) {
     attempts++;
     if (attempts > acknowledgements)
       throw new Error("Storage constructor ran before allocation ACK");
     opens++;
-    return Reflect.apply(original, this, args);
+    activeAuthorizedOpens++;
+    try {
+      const opening = Reflect.apply(original, this, args);
+      return opening.finally(() => {
+        activeAuthorizedOpens--;
+      });
+    } catch (error) {
+      activeAuthorizedOpens--;
+      throw error;
+    }
   };
   IDBFactory.prototype.open = function (...args: Parameters<typeof native>) {
     nativeOpens++;
+    if (activeAuthorizedOpens === 0 || opens > acknowledgements) {
+      unauthorizedNativeOpens++;
+    }
     return Reflect.apply(native, this, args);
   };
   const storage = rootContinuityStorage(
@@ -54,16 +68,33 @@ async function gate(
   try {
     const first = await Promise.race([entered.promise.then(() => "entered"), outcome]);
     if (first !== "entered") throw new Error(`Allocation hook was bypassed: ${first}`);
-    if (attempts !== target - 1 || opens !== target - 1 || nativeOpens !== target - 1)
-      throw new Error(`Constructor ran before held ACK: ${attempts}/${opens}/${nativeOpens}`);
+    const nativeOpensBeforeHold = nativeOpens;
+    if (
+      attempts !== target - 1 ||
+      opens !== target - 1 ||
+      unauthorizedNativeOpens !== 0 ||
+      nativeOpensBeforeHold < target - 1
+    ) {
+      throw new Error(
+        `Constructor ran before held ACK: ${attempts}/${opens}/${nativeOpensBeforeHold}/${unauthorizedNativeOpens}`,
+      );
+    }
     if (late) {
       current = false;
       reply.resolve();
     } else reply.reject(new Error("allocation rejected control"));
     const error = await outcome;
     const expected = late ? "acknowledgement is no longer current" : "allocation rejected control";
-    if (!error.includes(expected) || attempts !== target - 1 || nativeOpens !== target - 1)
-      throw new Error(`Rejected ACK admitted a constructor: ${error}, ${attempts}/${nativeOpens}`);
+    if (
+      !error.includes(expected) ||
+      attempts !== target - 1 ||
+      nativeOpens !== nativeOpensBeforeHold ||
+      unauthorizedNativeOpens !== 0
+    ) {
+      throw new Error(
+        `Rejected ACK admitted a constructor: ${error}, ${attempts}/${nativeOpens}/${nativeOpensBeforeHold}/${unauthorizedNativeOpens}`,
+      );
+    }
     return `${control}:${target}:${late ? "late" : "rejected"}`;
   } finally {
     current = false;

@@ -1,4 +1,5 @@
 import type { FileId, FileVersion } from "./file-identity.js";
+import { PUBLIC_NAMESPACE_PAGE_BYTES } from "./namespace-budget.js";
 export type { FileId, FileVersion } from "./file-identity.js";
 
 export type Generation = bigint & { readonly __brand: "Generation" };
@@ -185,7 +186,7 @@ export interface WorkspaceVfs {
 export const WORKSPACE_LIMITS = Object.freeze({
   cursors: 2,
   pageEntries: 128,
-  pageBytes: 64 * 1024,
+  pageBytes: PUBLIC_NAMESPACE_PAGE_BYTES,
   visitedEdges: 512,
   depth: 128,
   pathUnits: 4096,

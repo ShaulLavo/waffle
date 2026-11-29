@@ -26,9 +26,11 @@ import {
   releaseOrder,
   rewriteManifest,
   runtimeReleaseUrl,
+  serve,
   type ReleaseManifest,
   type ReleaseOptions,
 } from "./program-release.ts";
+import { verifyCorrespondingSourceArchive } from "../tools/program-source-archive.ts";
 
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
 
@@ -64,11 +66,11 @@ beforeAll(async () => {
   const fixture = await prepareRuntimeFixture(scratch);
   runtimeArchive = fixture.archive;
   runtimeSha256 = fixture.sha256;
-});
+}, 60_000);
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
-});
+}, 60_000);
 
 function git(root: string, args: string[]) {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
@@ -155,7 +157,13 @@ describe("base closure", () => {
       "@waffle-os/ripgrep",
       "@waffle-os/sed",
     ]);
-    expect(manifest.schema).toBe("waffle-program-release/2");
+    expect(manifest.schema).toBe("waffle-program-release/3");
+    expect(manifest.licenseGate).toEqual({
+      schema: "waffle-license-gate/1",
+      baseStrictPermissive: true,
+      allowCopyleftFamilies: [],
+      verified: true,
+    });
     expect(manifest.runtime).toMatchObject({
       version: runtimeVersion,
       waffleHostInterface: runtimeHostInterface,
@@ -163,12 +171,30 @@ describe("base closure", () => {
       sha256: runtimeSha256,
     });
     const sums = readFileSync(resolve(out, "assets/SHA256SUMS"), "utf8");
+    const sourceSums = readFileSync(resolve(out, "assets/SOURCE-SHA256SUMS"), "utf8");
     for (const item of manifest.packages) {
       const archive = resolve(out, "assets", item.filename);
       expect(item.url).toBe(`${assetBase}/${item.filename}`);
       expect(sha256(archive)).toBe(item.sha256);
       expect(sums).toContain(`${item.sha256}  ${item.filename}\n`);
       expect(item.sourceTree).toBe(git(root, ["rev-parse", `HEAD:${item.sourceDirectory}`]));
+      expect(item.spdx.policy).toBe("permissive");
+      expect(item.spdx.category).toBe("permissive");
+      expect(item.spdx.inBaseClosure).toBe(true);
+      expect(item.spdx.selectedBranches).not.toContain("GPL-2.0-only");
+      expect(item.correspondingSource.url).toBe(
+        `${assetBase}/${item.correspondingSource.filename}`,
+      );
+      expect(sourceSums).toContain(
+        `${item.correspondingSource.sha256}  ${item.correspondingSource.filename}\n`,
+      );
+      verifyCorrespondingSourceArchive(
+        resolve(out, "assets", item.correspondingSource.filename),
+        item.name,
+        item.correspondingSource,
+        item.artifacts,
+        item.spdx,
+      );
     }
     expect(manifest.sourceCommit).toBe(git(root, ["rev-parse", "HEAD"]));
     expect(manifest.dirty).toBe(false);
@@ -194,16 +220,87 @@ describe("base closure", () => {
     expect(existsSync(resolve(missingOut, "assets/program-release.json"))).toBe(false);
   });
 
-  test("the staged base closure passes npm repacking before publication", () => {
+  test("the staged base closure passes npm repacking and durable HTTP source readback before publication", async () => {
     const npmReceipt = resolve(out, "program-release.json");
     const publisher = resolve(repository, "scripts/publish-programs-npm.ts");
-    execFileSync("bun", [publisher, resolve(out, "assets"), npmReceipt, "--dry-run"], {
-      cwd: repository,
-      env: { ...process.env, TMPDIR: scratch },
-      timeout: 30_000,
+    const requests: string[] = [];
+    const server = serve([resolve(out, "assets")], requests);
+    try {
+      const child = Bun.spawn(
+        [
+          "bun",
+          publisher,
+          resolve(out, "assets"),
+          npmReceipt,
+          "--dry-run",
+          "--source-readback-base",
+          `http://127.0.0.1:${server.port}`,
+        ],
+        {
+          cwd: repository,
+          env: { ...process.env, TMPDIR: scratch },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const exitCode = await child.exited;
+      expect(exitCode, await new Response(child.stderr).text()).toBe(0);
+      expect(existsSync(npmReceipt)).toBe(false);
+      expect(requests).toContain("/SOURCE-SHA256SUMS");
+      for (const item of manifest.packages) {
+        expect(requests).toContain(`/${item.correspondingSource.filename}`);
+      }
+    } finally {
+      server.stop(true);
+    }
+  }, 60_000);
+
+  test("copyleft families require explicit opt-in and base closure refuses copyleft opt-in", async () => {
+    const copyleftRoot = makePreparedFixture(scratch, "copyleft-gate", ["diffutils"]);
+    git(copyleftRoot, ["tag", tag]);
+    await expect(
+      buildRelease({
+        root: copyleftRoot,
+        tag,
+        version: "0.0.92",
+        runtime: { url: runtimeUrl, sha256: runtimeSha256, tarball: runtimeArchive },
+        families: ["diffutils"],
+        out: resolve(scratch, "diffutils-denied"),
+      }),
+    ).rejects.toThrow(/no permitted SPDX branch.*permissive.*GPL-3\.0-or-later/);
+    expect(existsSync(resolve(scratch, "diffutils-denied/assets/program-release.json"))).toBe(
+      false,
+    );
+
+    const optedOut = resolve(scratch, "diffutils-opted");
+    const optedManifest = await buildRelease({
+      root: copyleftRoot,
+      tag,
+      version: "0.0.92",
+      runtime: { url: runtimeUrl, sha256: runtimeSha256, tarball: runtimeArchive },
+      families: ["diffutils"],
+      allowCopyleftFamilies: ["diffutils"],
+      out: optedOut,
     });
-    expect(existsSync(npmReceipt)).toBe(false);
-  });
+    expect(optedManifest.licenseGate.allowCopyleftFamilies).toEqual(["diffutils"]);
+    expect(optedManifest.packages[0]?.spdx.category).toBe("copyleft");
+    expect(optedManifest.packages[0]?.spdx.selectedBranches).toContain("GPL-3.0-or-later");
+    expect(optedManifest.packages[0]?.spdx.licenseTexts.map((entry) => entry.path)).toContain(
+      "LICENSE.gnu",
+    );
+
+    await expect(
+      buildRelease({
+        root: copyleftRoot,
+        tag,
+        version: "0.0.92",
+        runtime: { url: runtimeUrl, sha256: runtimeSha256, tarball: runtimeArchive },
+        families: ["base"],
+        allowCopyleftFamilies: ["grep"],
+        out: resolve(scratch, "base-copyleft-denied"),
+      }),
+    ).rejects.toThrow(/Copyleft opt-in is forbidden.*@waffle-os\/base/);
+  }, 120_000);
 
   test("a mismatched existing npm receipt stops the release preflight", () => {
     const npmReceipt = resolve(out, "program-release.json");
@@ -597,6 +694,37 @@ async function waitForFile(path: string, ms: number) {
   return Number(readFileSync(path, "utf8"));
 }
 
+async function waitForChildFile(
+  path: string,
+  cli: Bun.Subprocess<"ignore", "ignore", "pipe">,
+  stderrPromise: Promise<string>,
+  ms: number,
+) {
+  let exitCode: number | undefined;
+  void cli.exited.then((code) => {
+    exitCode = code;
+  });
+  const deadline = Date.now() + ms;
+  while (!existsSync(path) || !readFileSync(path, "utf8")) {
+    if (exitCode !== undefined) {
+      const stderr = await stderrPromise;
+      throw new Error(
+        `CLI exited with code ${exitCode} before writing ${path}${stderr ? `:\n${stderr}` : ""}`,
+      );
+    }
+    if (Date.now() > deadline) {
+      cli.kill("SIGKILL");
+      const code = await cli.exited;
+      const stderr = await stderrPromise;
+      throw new Error(
+        `timed out waiting for ${path} (CLI exited ${code} after SIGKILL)${stderr ? `:\n${stderr}` : ""}`,
+      );
+    }
+    await Bun.sleep(50);
+  }
+  return Number(readFileSync(path, "utf8"));
+}
+
 describe("review r621 refusals", () => {
   test("a family whose exports reach none of its admitted guests", async () => {
     const root = preparedFixture("zero-guests");
@@ -712,11 +840,12 @@ describe("review r621 refusals", () => {
           stderr: "pipe",
         },
       );
+      const stderrPromise = new Response(cli.stderr).text();
       try {
-        const pid = await waitForFile(pidFile, 30_000);
+        const pid = await waitForChildFile(pidFile, cli, stderrPromise, 30_000);
         cli.kill(signal);
         expect(await cli.exited).toBe(signal === "SIGTERM" ? 143 : 130);
-        expect(await new Response(cli.stderr).text()).toContain(`Interrupted by ${signal}`);
+        expect(await stderrPromise).toContain(`Interrupted by ${signal}`);
         expect(alive(pid)).toBe(false);
         expect(leftoverWork(out)).toEqual([]);
       } finally {

@@ -416,6 +416,34 @@ test("codec import automatically attaches the one responsive relay supervisor", 
   expect(result).toBe("auto");
 });
 
+function checkChildPipeTransfer(
+  broker: WorkerPipeBroker,
+  message: { sequence: number; token: unknown },
+  received: number,
+): void {
+  const target = new DescriptorTable();
+  try {
+    expect(message.sequence).toBe(received);
+    target.add(broker.codec().import(message.token, 1), {
+      rightsBase: 3n,
+      rightsInheriting: 3n,
+    });
+    const endpoint = target.get(0)!.resource as PipeEndpoint;
+    let payload = output(endpoint);
+    if (payload === -PipeErrno.AGAIN) {
+      broker.pump();
+      payload = output(endpoint);
+    }
+    expect(payload).toBe(`child pipe ${received}`);
+    broker.pump();
+    expect(output(endpoint)).toBe("");
+  } finally {
+    target.dispose();
+    broker.pump();
+  }
+  expect(broker.size).toBe(0);
+}
+
 async function runChildPipeTransfers(
   f: ReturnType<typeof processFixture>,
   pid: number,
@@ -443,27 +471,7 @@ async function runChildPipeTransfers(
           if (message.type === "runtime-proc" && message.operation === "pipe") {
             f.broker.attach(message.handle);
           } else if (message.phase === "transfer") {
-            const target = new DescriptorTable();
-            try {
-              expect(message.sequence).toBe(received);
-              target.add(f.broker.codec().import(message.token, 1), {
-                rightsBase: 3n,
-                rightsInheriting: 3n,
-              });
-              const endpoint = target.get(0)!.resource as PipeEndpoint;
-              let payload = output(endpoint);
-              if (payload === -PipeErrno.AGAIN) {
-                f.broker.pump();
-                payload = output(endpoint);
-              }
-              expect(payload).toBe(`child pipe ${received}`);
-              f.broker.pump();
-              expect(output(endpoint)).toBe("");
-            } finally {
-              target.dispose();
-              f.broker.pump();
-            }
-            expect(f.broker.size).toBe(0);
+            checkChildPipeTransfer(f.broker, message, received);
             received++;
             worker.postMessage({ sequence: message.sequence });
           } else if (message.phase === "done") {
@@ -633,44 +641,45 @@ test("3001 pipe-backed spawn/waitJob cycles recycle a two-slot runtime and root 
   const { transport, rootState, registry, pipes, messages, supervisor, processes, root, flush } = f;
   const directoryBytes = transport.directory.byteLength;
   let stale: PipeEndpoint | undefined;
-  try {
-    for (let iteration = 0; iteration < 3001; iteration++) {
-      const pid = root.spawn(rootState.pid, request()),
-        job = root.jobOf(pid);
+  async function recycleChild(iteration: number): Promise<void> {
+    const pid = root.spawn(rootState.pid, request()),
+      job = root.jobOf(pid);
+    await flush();
+    await supervisor.start(pid);
+    const { descriptors: childDescriptors, client: child } = f.child(pid);
+    try {
+      const [reader, writer] = child.createPipe();
+      if (!(reader instanceof PipeEndpoint) || !(writer instanceof PipeEndpoint))
+        throw new Error("pipe factory returned a non-pipe stream");
+      childDescriptors.open(reader, 3n, 3n);
+      childDescriptors.open(writer, 3n, 3n);
+      if (!stale) stale = attachPipeEndpoint(structuredClone(writer.handle()));
       await flush();
-      await supervisor.start(pid);
-      const { descriptors: childDescriptors, client: child } = f.child(pid);
-      try {
-        const [reader, writer] = child.createPipe();
-        if (!(reader instanceof PipeEndpoint) || !(writer instanceof PipeEndpoint))
-          throw new Error("pipe factory returned a non-pipe stream");
-        childDescriptors.open(reader, 3n, 3n);
-        childDescriptors.open(writer, 3n, 3n);
-        if (!stale) stale = attachPipeEndpoint(structuredClone(writer.handle()));
-        await flush();
-        expect(writer.tryWrite([encoder.encode("x")])).toBe(1);
-        expect(output(reader)).toBe("x");
-        supervisor.exit(pid, iteration % 32);
-        // Keep the guest descriptor table and retained handle alive through collection.
-        expect(writer.tryWrite([encoder.encode("late")])).toBe(-PipeErrno.BADF);
-        pipes.pump();
-        expect(root.waitJob(rootState.pid, job)?.code).toBe(iteration % 32);
-        await flush();
-        expect(processes.get(pid)).toBeUndefined();
-        expect(supervisor.get(pid)).toBeUndefined();
-        expect(supervisor.job(job)).toBeUndefined();
-        expect(Array.from(supervisor.table.values())).toHaveLength(1);
-        expect(workerProcessSlots(transport)).toHaveLength(1);
-        expect(directoryJobs(transport.directory)).toHaveLength(1);
-        expect(registry.processCount).toBe(1);
-        expect(pipes.size).toBe(0);
-        expect(messages).toHaveLength(0);
-        expect(f.diagnostics).toEqual([]);
-      } finally {
-        childDescriptors.dispose();
-        registry.collectProcess(pid);
-      }
+      expect(writer.tryWrite([encoder.encode("x")])).toBe(1);
+      expect(output(reader)).toBe("x");
+      supervisor.exit(pid, iteration % 32);
+      // Keep the guest descriptor table and retained handle alive through collection.
+      expect(writer.tryWrite([encoder.encode("late")])).toBe(-PipeErrno.BADF);
+      pipes.pump();
+      expect(root.waitJob(rootState.pid, job)?.code).toBe(iteration % 32);
+      await flush();
+      expect(processes.get(pid)).toBeUndefined();
+      expect(supervisor.get(pid)).toBeUndefined();
+      expect(supervisor.job(job)).toBeUndefined();
+      expect(Array.from(supervisor.table.values())).toHaveLength(1);
+      expect(workerProcessSlots(transport)).toHaveLength(1);
+      expect(directoryJobs(transport.directory)).toHaveLength(1);
+      expect(registry.processCount).toBe(1);
+      expect(pipes.size).toBe(0);
+      expect(messages).toHaveLength(0);
+      expect(f.diagnostics).toEqual([]);
+    } finally {
+      childDescriptors.dispose();
+      registry.collectProcess(pid);
     }
+  }
+  try {
+    for (let iteration = 0; iteration < 3001; iteration++) await recycleChild(iteration);
     expect(f.terminated()).toBe(3001);
     expect(stale!.tryWrite([encoder.encode("stale")])).toBe(-PipeErrno.BADF);
     expect(transport.directory.byteLength).toBe(directoryBytes);

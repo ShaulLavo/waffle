@@ -59,6 +59,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/command-runner.ts": "Page-only trusted command execution and physical task ownership.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
+  "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
   "proc/stub.ts": "Page-only lazy process facade, not a guest Worker implementation.",
@@ -146,11 +147,11 @@ export const enforcedModules = [
   "browser/gpu/transport.ts",
   "browser/gpu/protocol.ts",
   "fs/request-memory.ts",
-  "fs/section.ts",
+  "core/filesystem-section.ts",
   "proc/intrinsics.ts",
   "proc/intrinsics/core.ts",
   "proc/intrinsics/host.ts",
-  "proc/errors.ts",
+  "core/control/errors.ts",
   "proc/pty.ts",
   "thread/guest-bootstrap.ts",
   "thread/guest-worker.ts",
@@ -159,11 +160,15 @@ export const enforcedModules = [
   "thread/lane.ts",
   "thread/protocol.ts",
   "browser/worker.ts",
-  "browser/worker-memory.ts",
+  "browser/worker/process-bindings.ts",
+  "browser/worker/memory.ts",
+  "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",
   "browser/guarded-stream.ts",
   "browser/runtime-terminals.ts",
   "browser/terminal-session.ts",
+  "browser/terminal/state.ts",
+  "browser/terminal/types.ts",
   "browser/terminal-input.ts",
   "browser/terminal-lifetime.ts",
   "browser/terminal-output.ts",
@@ -173,6 +178,7 @@ export const enforcedModules = [
   "proc/abi.ts",
   "proc/access.ts",
   "proc/admission.ts",
+  "core/control/cells.ts",
   "proc/control.ts",
   "proc/directory.ts",
   "proc/filesystem-codec.ts",
@@ -893,12 +899,9 @@ function inferNode(
   else if (ast.isImportSpecifier(node)) result = inferImport(context, node);
   else if (ast.isIdentifier(node)) {
     const declared = lookupInference(context, node, node.text);
-    result =
-      declared && ast.isFunctionDeclaration(declared)
-        ? new Set(["Function"])
-        : declared
-          ? inferNode(context, declared, seen)
-          : new Set([node.text]);
+    if (!declared) result = new Set([node.text]);
+    else if (ast.isFunctionDeclaration(declared)) result = new Set(["Function"]);
+    else result = inferNode(context, declared, seen);
   } else if (node.kind === ast.SyntaxKind.ThisKeyword) result = inferThis(node);
   else if (ast.isNewExpression(node)) result = inferNew(context, node, seen);
   else if (ast.isArrayLiteralExpression(node)) result = inferArrayLiteral(context, node, seen);

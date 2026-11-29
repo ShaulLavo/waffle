@@ -1,3 +1,4 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemService, MemoryBackend, createFilesystemConnection } from "../fs";
@@ -17,11 +18,6 @@ async function eventually(check: () => boolean): Promise<void> {
   }
 }
 
-type SessionView = {
-  responses: Map<number, unknown>;
-  retainedRequests: Map<number, unknown>;
-};
-
 async function fixture() {
   const service = new FilesystemService(new MemoryBackend());
   const pair = createFilesystemConnection();
@@ -35,7 +31,7 @@ async function fixture() {
   await client.asyncCall("writeFile", ["/file"], new Uint8Array(200_000).fill(7));
   const root = await client.asyncCall("preopen", ["/"]);
   const handle = (await client.asyncCall("resolve", [root, "file"])).node as number;
-  const sessions = Reflect.get(service, "sessions") as Set<SessionView>;
+  const sessions = serviceSessions(service);
   const session = Array.from(sessions)[0]!;
   const posted: Record<string, unknown>[] = [];
   const port = pair.client.port;

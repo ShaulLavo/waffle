@@ -1,3 +1,4 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
 import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { afterEach, expect, test } from "bun:test";
 import {
@@ -23,7 +24,7 @@ function fixture(connect = true) {
     service.dispose();
   });
   const signal = new Int32Array(pair.client.signal);
-  const sessions = Reflect.get(service, "sessions") as Set<unknown>;
+  const sessions = serviceSessions(service);
   return { service, pair, client, signal, sessions };
 }
 

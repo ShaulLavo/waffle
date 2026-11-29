@@ -31,15 +31,39 @@ export async function maintenanceLock(
   mode: "shared" | "exclusive",
   signal?: AbortSignal,
   onWaiting?: () => void,
+  wait = true,
 ): Promise<MaintenanceLease | "busy"> {
   const lease = await requestMaintenance(locks, name, { mode, ifAvailable: true }, signal);
-  if (lease !== "busy" || mode === "exclusive") return lease;
+  if (lease !== "busy" || mode === "exclusive" || !wait) return lease;
   try {
     onWaiting?.();
   } catch {
     /* Observers do not own the lock. */
   }
   return requestMaintenance(locks, name, { mode: "shared", signal }, signal);
+}
+
+/** Acquires the exclusive maintenance lock, optionally waiting to drain live shared holders. */
+export async function exclusiveMaintenanceLock(
+  locks: StorageLockManager,
+  name: string,
+  wait: boolean,
+  signal?: AbortSignal,
+  onWaiting?: () => void,
+): Promise<MaintenanceLease | "busy"> {
+  const lease = await requestMaintenance(
+    locks,
+    name,
+    { mode: "exclusive", ifAvailable: true },
+    signal,
+  );
+  if (lease !== "busy" || !wait) return lease;
+  try {
+    onWaiting?.();
+  } catch {
+    /* Observers do not own the lock. */
+  }
+  return requestMaintenance(locks, name, { mode: "exclusive", signal }, signal);
 }
 
 function requestMaintenance(

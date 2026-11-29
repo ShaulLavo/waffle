@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -69,8 +70,100 @@ function sourceFixture(context: TestContext) {
   return (name: string) => pathToFileURL(resolve(root, name)).href;
 }
 
+function encodeU32(value: number): number[] {
+  const bytes: number[] = [];
+  do {
+    const part = value & 127;
+    value >>>= 7;
+    bytes.push(part | (value ? 128 : 0));
+  } while (value);
+  return bytes;
+}
+
+function encodeText(value: string): number[] {
+  const bytes = Array.from(new TextEncoder().encode(value));
+  return encodeU32(bytes.length).concat(bytes);
+}
+
+function encodeSection(kind: number, body: number[]): number[] {
+  return [kind].concat(encodeU32(body.length), body);
+}
+
+function encodeStoreBody(address: number, value: number): number[] {
+  // locals=0, i32.const address, i32.const value, i32.store align=2 offset=0, end
+  const body = [0, 0x41].concat(encodeU32(address), [0x41], encodeU32(value), [0x36, 2, 0, 0x0b]);
+  return encodeU32(body.length).concat(body);
+}
+
+function sharedCommandCwdGuest(): Uint8Array {
+  const names = [
+    "_start",
+    "__waffle_init_command_cwd",
+    "__wasm_call_ctors",
+    "__wasilibc_set_initial_cwd",
+    "__main_void",
+  ];
+  const imports = [1].concat(encodeText("runtime_proc"), encodeText("cwd"), [0, 0]);
+  const startBody = [0, 0x10, 2, 0x10, 3, 0x10, 5, 0x0b];
+  const hookBody = [0, 0x10, 0, 0x10, 4, 0x0b];
+  const bodies = [
+    encodeU32(startBody.length).concat(startBody),
+    encodeU32(hookBody.length).concat(hookBody),
+    encodeStoreBody(0, 1),
+    encodeStoreBody(4, 2),
+    encodeStoreBody(8, 3),
+  ];
+  const nameEntries = names.flatMap((name, index) => encodeU32(index + 1).concat(encodeText(name)));
+  return Uint8Array.from(
+    header.concat(
+      encodeSection(1, [1, 0x60, 0, 0]),
+      encodeSection(2, imports),
+      encodeSection(3, encodeU32(names.length).concat(names.map(() => 0))),
+      encodeSection(5, [1, 1, 1].concat(encodeU32(4096))),
+      encodeSection(7, [2].concat(encodeText("_start"), [0, 1], encodeText("memory"), [2, 0])),
+      encodeSection(10, encodeU32(bodies.length).concat(...bodies)),
+      encodeSection(
+        0,
+        encodeText("name").concat(encodeSection(1, encodeU32(names.length).concat(nameEntries))),
+      ),
+    ),
+  );
+}
+
+function createDisassemblerStub(context: TestContext): string {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const sdk = mkdtempSync(resolve(parent, "name-section-sdk-"));
+  context.after(() => rmSync(sdk, { recursive: true, force: true }));
+  mkdirSync(resolve(sdk, "bin"), { recursive: true });
+  const objdump = resolve(sdk, "bin/llvm-objdump");
+  writeFileSync(
+    objdump,
+    `#!/bin/bash
+case "$1" in
+  --disassemble-symbols=_start) printf '  call 2\\n  call 3\\n  call 5\\n' ;;
+  --disassemble-symbols=__waffle_init_command_cwd) printf '  call 0\\n  call 4\\n' ;;
+esac
+`,
+  );
+  chmodSync(objdump, 0o755);
+  return sdk;
+}
+
+function withDisassemblerStub(context: TestContext): void {
+  const current = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
+  if (existsSync(resolve(current, "bin/llvm-objdump"))) return;
+  const previous = process.env.WASI_SDK_PATH;
+  context.after(() => {
+    if (previous === undefined) delete process.env.WASI_SDK_PATH;
+    else process.env.WASI_SDK_PATH = previous;
+  });
+  process.env.WASI_SDK_PATH = createDisassemblerStub(context);
+}
+
 test("program staging removes the name custom section from final bytes", async (context) => {
   const fixture = sourceFixture(context);
+  const sdk = createDisassemblerStub(context);
   const { stageGrep, releaseDirectory, packageRoot } = await import(
     fixture("packages/grep/scripts/build-grep.ts")
   );
@@ -80,14 +173,15 @@ test("program staging removes the name custom section from final bytes", async (
   for (const path of paths) assert.equal(existsSync(path), false, `fixture would replace ${path}`);
   context.after(() => paths.forEach((path) => rmSync(path, { force: true })));
   mkdirSync(dirname(paths[0]!), { recursive: true });
-  writeFileSync(paths[0]!, named);
-  stageGrep();
+  const guest = sharedCommandCwdGuest();
+  writeFileSync(paths[0]!, guest);
+  stageGrep(sdk);
   for (const path of paths.slice(1))
     assert.equal(
       WebAssembly.Module.customSections(new WebAssembly.Module(readFileSync(path)), "name").length,
       0,
     );
-  assert.deepEqual(readFileSync(paths[0]!), Buffer.from(named), "compiler proof remains available");
+  assert.deepEqual(readFileSync(paths[0]!), Buffer.from(guest), "compiler proof remains available");
 });
 
 function custom(name: string, content: readonly number[] = []) {
@@ -180,6 +274,7 @@ function programFixture(
   root: string,
   names: readonly string[],
   symbols: readonly string[] = [],
+  inputBytes: Uint8Array = named,
 ) {
   const originals = names.map((name) => resolve(release, `${name}.wasm`));
   const staged = names.flatMap((name) =>
@@ -190,10 +285,10 @@ function programFixture(
   context.after(() => paths.forEach((path) => rmSync(path, { force: true })));
   for (const path of originals) {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, named);
+    writeFileSync(path, inputBytes);
   }
   return () => {
-    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(named));
+    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(inputBytes));
     for (const path of staged) {
       const bytes = readFileSync(path);
       assert.equal(
@@ -216,26 +311,33 @@ function programFixture(
         undefined,
         opted ? readFileSync(sidecar) : undefined,
       );
-      assert.deepEqual(metadata.input, programBytesIdentity(named));
+      assert.deepEqual(metadata.input, programBytesIdentity(inputBytes));
     }
   };
 }
 
 test("coreutils staging finalizes ls and echo after retaining their compiler proof", async (context) => {
   const fixture = sourceFixture(context);
+  const sdk = createDisassemblerStub(context);
   const { stageFamilyPrograms } = await import(
     fixture("packages/coreutils/scripts/build-family.ts")
   );
   const config = await import(fixture("packages/coreutils/scripts/build-config.ts"));
   const names = ["ls", "echo"];
-  const check = programFixture(context, config.releaseDirectory, config.packageRoot, names, [
-    "echo",
-  ]);
-  stageFamilyPrograms(names);
+  const check = programFixture(
+    context,
+    config.releaseDirectory,
+    config.packageRoot,
+    names,
+    ["echo"],
+    sharedCommandCwdGuest(),
+  );
+  stageFamilyPrograms(names, { sdk });
   check();
 });
 
 test("findutils staging finalizes both find and xargs", async (context) => {
+  withDisassemblerStub(context);
   const fixture = sourceFixture(context);
   const config = await import(fixture("packages/findutils/scripts/build-findutils.ts"));
   const check = programFixture(
@@ -243,16 +345,26 @@ test("findutils staging finalizes both find and xargs", async (context) => {
     config.releaseDirectory,
     config.packageRoot,
     config.programNames,
+    [],
+    sharedCommandCwdGuest(),
   );
   config.stageFindutils();
   check();
 });
 
 test("sed staging finalizes the same bytes for package and direct URL consumers", async (context) => {
+  withDisassemblerStub(context);
   const fixture = sourceFixture(context);
   const { stageSed } = await import(fixture("packages/sed/scripts/build-sed.ts"));
   const config = await import(fixture("packages/sed/scripts/build-config.ts"));
-  const check = programFixture(context, config.releaseDirectory, config.packageRoot, ["sed"]);
+  const check = programFixture(
+    context,
+    config.releaseDirectory,
+    config.packageRoot,
+    ["sed"],
+    [],
+    sharedCommandCwdGuest(),
+  );
   stageSed();
   check();
 });

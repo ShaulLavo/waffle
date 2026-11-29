@@ -1,0 +1,1206 @@
+import { checkGuestImage } from "./guest-admission.js";
+import { filesystemIdentity } from "./descriptor-transport.js";
+import { WorkerStartError } from "../../proc/start-diagnostic.ts";
+import { requireGroupPlan } from "../../link/issuance.js";
+import { bindGraphicsLaunch } from "../display/launch-retention.js";
+import type { GraphicsGrant } from "../display/protocol.js";
+import { allocateSharedControl } from "../../memory/control.js";
+import {
+  type Headroom,
+  type Ticket,
+  type ProcessGuestPlan,
+  type ProcessPlan,
+} from "../../memory/reservations.js";
+import type { ThreadAggregate } from "../../thread/runtime-protocol.js";
+import { threadModuleDeclaration, moduleMemoryDeclarations } from "../../memory/declarations.js";
+import type { Preview1Network } from "../preview1-network-types.js";
+import { SenderAdmission, senderRevoked } from "./sender-admission.js";
+import { TerminalOutputs } from "./terminal-outputs.js";
+import { CommandScopes } from "./command-scopes.js";
+import { RootDirectories } from "./root-directories.js";
+import { WorkerImage } from "./worker-image.js";
+import { ReadyWorkerPool } from "./worker-pool.js";
+import {
+  observeStart,
+  processStartRecord,
+  startSnapshot,
+  type ProcessStartRecord,
+  type ProcessStartState,
+} from "../process-start.js";
+import { createNotificationBridge, type NotificationBridge } from "../notification-relay.js";
+import { type RuntimeHostIdentity } from "../process-context.js";
+import { type MemberLease } from "../../group/state.js";
+import { WorkerExecutableAccess } from "../../proc/worker-access.js";
+import {
+  directoryAdmissionVersion,
+  commitDirectoryAdmission,
+  isCollectedProcess,
+} from "../../proc/directory.js";
+import { controlCas } from "../../proc/control.js";
+import {
+  type FilesystemConnection,
+  type FilesystemIdentity,
+  isRevoked,
+} from "../../fs/protocol.js";
+
+import type { ResolvedExecutable } from "../../proc/registry.js";
+import {
+  type ProcessContext,
+  type ProcessExit,
+  type ProcessHandle,
+  ProcessErrno,
+  ProcessError,
+} from "../../proc/types.js";
+import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js";
+import { WorkerProcessBroker } from "../../proc/worker-broker.js";
+import { type ProcessAdmissionEvent } from "../../proc/admission.js";
+import {
+  workerProcessDirectoryId,
+  workerProcessState,
+  type WorkerProcessMessage,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
+import { WorkerPipeBroker } from "../../proc/worker-pipes.js";
+import { PipeEndpoint } from "../../proc/pipes.js";
+import { type TerminalOutputReader } from "../terminal-output.js";
+import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js";
+import { preview1Launch } from "../../programs/collection.js";
+import type { OperationOwner } from "../operations/owner.js";
+import type { GuestOperationBinding } from "../operations/protocol.js";
+
+import {
+  NativeReturnFollowers,
+  observationKey,
+  ownedAdapterHandle,
+  settleStop,
+  type NativeStopHandle,
+} from "./native-consumers.js";
+import type {
+  BrowserProcessBrokerOptions,
+  MemoryGroupLaunch,
+  ProcessController,
+  WorkerLaunchOptions,
+  WorkerMemoryObservation,
+} from "./contracts.js";
+
+interface RuntimeChild {
+  readonly generation: number;
+  operationCapture?: number;
+  readonly transport: WorkerProcessTransport;
+  readonly launch: ImageLaunch;
+  /** Shared with the pending launch that created this child. */
+  readonly start: ProcessStartRecord;
+  accesses?: WorkerExecutableAccess;
+  controllerStopping?: { pending: Promise<void>; controllerStop: boolean };
+  controller?: ProcessController;
+  controllerQuiet?: boolean;
+  capturedControllerStop?: () => void | Promise<void>;
+  controllerNativeReturn?: NativeReturnFollowers;
+  controllerNativeStop?: NativeStopHandle;
+  fence?: Promise<void>;
+  finalFence?: Promise<void>;
+  finalQuiet?: boolean;
+  revokeController?: () => void;
+  nativeReturned?: () => void;
+  threads?: Promise<ThreadAggregate | undefined>;
+  memory: BigInt64Array;
+  identity: Omit<WorkerMemoryObservation, "bytes">;
+  notifications?: NotificationBridge;
+  filesystem: FilesystemIdentity;
+  context: ProcessContext;
+  readonly workerImage?: WorkerImage;
+  acknowledged: boolean;
+  replacementAcknowledged?: boolean;
+  failed: boolean;
+  stopped: boolean;
+  quiescence?: Promise<void>;
+  stopping?: Promise<void>;
+  /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
+  nativeStopping?: Promise<void>;
+  /** Exact accepted entry handle, captured before acquisition is published. */
+  adapter?: ProcessHandle;
+  replacing?: boolean;
+  startupStderr?: PipeEndpoint;
+  network?: Preview1Network;
+  graphics?: GraphicsGrant;
+  cleanup?(): void;
+  wake?(): void;
+  output?: TerminalOutputReader;
+  group?: MemberLease;
+  ticket?: Ticket;
+}
+
+/** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
+const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
+
+function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
+  const memories = moduleMemoryDeclarations(options.request.module);
+  if (options.memoryGroup) return { kind: "declared", memories: options.memories ?? [] };
+  if (memories) return { kind: "declared", memories: memories.concat(options.memories ?? []) };
+  return { kind: "undeclared" };
+}
+
+interface ImageLaunch {
+  readonly pending?: {
+    readonly start: ProcessStartRecord;
+    readonly acquired: Promise<void>;
+    readonly settled: Promise<void>;
+    readonly acquiring: boolean;
+  };
+}
+
+export interface ImageControllerBindings {
+  readonly controller?: ProcessController;
+  readonly controllerQuiet: boolean;
+  readonly revokeController?: () => void;
+  readonly capturedControllerStop?: () => void | Promise<void>;
+  readonly controllerNativeStop?: NativeStopHandle;
+  readonly controllerNativeReturn?: NativeReturnFollowers;
+  readonly fence?: Promise<void>;
+  readonly controllerStopping?: {
+    readonly pending: Promise<void>;
+    readonly controllerStop: boolean;
+  };
+}
+
+interface ImageHost {
+  suspended(): boolean;
+  launchState(context: ProcessContext): ImageLaunch;
+  nativeReturn(pid: number): (() => void) | undefined;
+  takeController(pid: number): ImageControllerBindings;
+  forgetController(pid: number): void;
+  neverConstructed(error: object, pid: number): void;
+  admitGroupMember(
+    pid: number,
+    transport: WorkerProcessTransport,
+    join: MemoryGroupLaunch,
+    ticket: Headroom | null,
+  ): MemberLease;
+  acknowledgeReplacement(pid: number, generation: number): Promise<void> | undefined;
+  checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void;
+  collect(pid: number): void;
+  closeObservation(pid: number): void;
+  failObservation(pid: number, error: unknown): void;
+  finalizeProcess(pid: number): Promise<void>;
+  retireController(pid: number, controller: ProcessController | undefined): void;
+  quiesceProcess(pid: number): void | Promise<void>;
+  signalStop(pid: number): void;
+  watch(): void;
+  report(error: unknown): void;
+  runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
+  rejectRuntimeMessage(
+    message: WorkerProcessMessage,
+    pid: number,
+    reason: ProcessAdmissionEvent["reason"],
+  ): void;
+}
+
+/** Owns each incarnation from local acquisition through its exact physical stop. */
+export class ProcessImages {
+  private readonly children = new Map<number, RuntimeChild>();
+  readonly #imageStops = new Map<number, Promise<void>>();
+
+  constructor(
+    private readonly options: Pick<
+      BrowserProcessBrokerOptions,
+      "table" | "filesystem" | "registry" | "reservations" | "memoryGroups"
+    >,
+    private readonly owners: {
+      readonly transport: WorkerProcessBroker;
+      readonly workers: ReadyWorkerPool;
+      readonly pipes: WorkerPipeBroker;
+      readonly rootDirectories: RootDirectories;
+      readonly terminalOutputs: TerminalOutputs;
+      readonly admission: SenderAdmission;
+      readonly commands: CommandScopes;
+      readonly hostIdentity: RuntimeHostIdentity | null;
+    },
+    private readonly host: ImageHost,
+  ) {}
+
+  has(pid: number): boolean {
+    return this.children.has(pid);
+  }
+
+  get size(): number {
+    return this.children.size;
+  }
+
+  pids(): IterableIterator<number> {
+    return this.children.keys();
+  }
+
+  rootPids(): Iterable<number> {
+    return Array.from(this.children.values(), (child) => child.identity.rootPid);
+  }
+
+  controller(pid: number): ProcessController | undefined {
+    return this.children.get(pid)?.controller;
+  }
+
+  capturedControllerStop(pid: number): (() => void | Promise<void>) | undefined {
+    return this.children.get(pid)?.capturedControllerStop;
+  }
+
+  controllerNativeStop(pid: number): NativeStopHandle | undefined {
+    return this.children.get(pid)?.controllerNativeStop;
+  }
+
+  controllerNativeReturn(pid: number): NativeReturnFollowers | undefined {
+    return this.children.get(pid)?.controllerNativeReturn;
+  }
+
+  registerController(
+    pid: number,
+    controller: ProcessController,
+    revoke: () => void,
+    capturedStop: (() => void | Promise<void>) | undefined,
+  ): boolean {
+    const child = this.children.get(pid);
+    if (!child) return false;
+    child.revokeController = revoke;
+    child.controller = controller;
+    child.capturedControllerStop = capturedStop;
+    return true;
+  }
+
+  bindControllerStop(
+    pid: number,
+    returned: NativeReturnFollowers,
+    captured: NativeStopHandle,
+  ): void {
+    const child = this.children.get(pid);
+    if (!child) throw new Error("Controller image disappeared during capture");
+    child.controllerNativeReturn = returned;
+    child.controllerNativeStop = captured;
+  }
+
+  revokeController(pid: number): boolean {
+    const child = this.children.get(pid);
+    if (!child) return false;
+    child.revokeController?.();
+    return true;
+  }
+
+  disposeAccess(pid: number): void {
+    this.children.get(pid)?.accesses?.dispose();
+  }
+
+  accessFor(pid: number): WorkerExecutableAccess | undefined {
+    return this.children.get(pid)?.accesses;
+  }
+
+  shutdownNotifications(pid: number): void {
+    this.disposeNotifications(this.children.get(pid));
+  }
+
+  acknowledged(pid: number): boolean | undefined {
+    return this.children.get(pid)?.acknowledged;
+  }
+
+  canConfirmExit(pid: number): boolean | undefined {
+    const child = this.children.get(pid);
+    if (!child) return;
+    return child.threads !== undefined || child.acknowledged || child.failed;
+  }
+
+  generation(pid: number): number | undefined {
+    return this.children.get(pid)?.generation;
+  }
+
+  acceptAdapter(pid: number, generation: number, handle: ProcessHandle): ProcessHandle | undefined {
+    const child = this.children.get(pid);
+    if (child?.generation !== generation) return;
+    return (child.adapter = ownedAdapterHandle(handle));
+  }
+
+  ownsOperation(pid: number, generation: number, captureId: number): boolean {
+    const child = this.children.get(pid);
+    return child?.generation === generation && child.operationCapture === captureId;
+  }
+
+  observedStart(record: ProcessStartRecord): boolean {
+    return this.children.get(record.pid)?.start === record;
+  }
+
+  diagnosticStderr(pid: number): PipeEndpoint | undefined {
+    return this.children.get(pid)?.startupStderr;
+  }
+
+  groupAcquisition(pid: number, key: string): boolean | undefined {
+    const child = this.children.get(pid);
+    if (!child || observationKey(child.transport) !== key || !this.currentChild(child)) return;
+    return !!child.launch.pending?.acquiring;
+  }
+
+  groupIntent(pid: number): "pending" | "current" | undefined {
+    const child = this.children.get(pid);
+    if (child?.launch.pending) return "pending";
+    if (child && this.currentChild(child) && !child.failed) return "current";
+  }
+
+  quiesceFinal(pid: number, terminalFence: () => void | Promise<void>): void | Promise<void> {
+    const child = this.children.get(pid);
+    if (!child || child.finalQuiet) return;
+    const terminal = terminalFence();
+    return (child.finalFence ??= Promise.all([this.imageFence(child), terminal])
+      .then(() => this.owners.commands.joinExec(child.transport))
+      .then(() => {
+        this.host.collect(pid);
+        child.finalQuiet = true;
+      }));
+  }
+
+  fenceThread(
+    pid: number,
+    controller: ProcessController | undefined,
+    pending: Promise<void>[],
+  ): Promise<void> | undefined {
+    const child = this.children.get(pid);
+    if (!child?.threads) return;
+    const adapterFence = controller?.quiesce?.();
+    if (adapterFence) pending.push(adapterFence);
+    pending.push(child.threads.then((owner) => (owner ? owner.fence() : this.quiesceChild(child))));
+    if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
+      pending.push(this.options.filesystem.quiesce(controller.filesystem));
+    return Promise.all(pending).then(() => {});
+  }
+
+  filesystemFence(pid: number): void | Promise<void> {
+    const child = this.children.get(pid);
+    if (child) return this.quiesceChild(child);
+  }
+
+  fences(): Promise<void>[] {
+    return Array.from(
+      this.children.values(),
+      (child) => child.finalFence ?? child.fence ?? Promise.resolve(),
+    );
+  }
+
+  stopFor(pid: number): Promise<void> | undefined {
+    const child = this.children.get(pid);
+    return child && this.stop(child);
+  }
+
+  stopReplacing(pid: number, generation: number): void | Promise<void> {
+    const child = this.children.get(pid);
+    if (!child || child.generation !== generation)
+      throw new Error("replacement lost its image owner");
+    return this.stopPhysical(child, true);
+  }
+
+  pendingStop(pid: number): Promise<void> | undefined {
+    return this.#imageStops.get(pid);
+  }
+
+  forgetStop(pid: number): void {
+    this.#imageStops.delete(pid);
+  }
+
+  stops(): IterableIterator<number> {
+    return this.#imageStops.keys();
+  }
+
+  stopAll(): Promise<void>[] {
+    return Array.from(this.children.values(), (child) =>
+      Promise.resolve().then(() => this.stop(child)),
+    );
+  }
+
+  wake(): void {
+    for (const child of this.children.values()) {
+      child.controller?.wake?.();
+      child.wake?.();
+    }
+  }
+
+  private captureOperations(
+    child: RuntimeChild,
+    options: WorkerLaunchOptions,
+    operations: OperationOwner | undefined,
+  ): GuestOperationBinding | undefined {
+    if (!operations || options.memoryGroup || options.memories?.length) return;
+    const memories = moduleMemoryDeclarations(options.request.module);
+    if (memories?.length !== 1 || memories[0]?.kind !== "private") return;
+    try {
+      const binding = operations.enroll(child.identity.pid, child.generation);
+      if (binding) child.operationCapture = binding.captureId;
+      return binding;
+    } catch {
+      return;
+    }
+  }
+  private connectWorkerFilesystem(
+    filesystem: FilesystemIdentity,
+    arena: Headroom | null,
+    binding: GuestOperationBinding | undefined,
+  ): FilesystemConnection {
+    if (!binding) return this.options.filesystem.connect(filesystem, arena);
+    const { buffer, slot, captureId } = binding;
+    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId });
+  }
+  /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
+  workerMemory(): readonly WorkerMemoryObservation[] {
+    return Array.from(this.children.values(), (child) => {
+      const bytes = Atomics.load(child.memory, 0);
+      return { ...child.identity, bytes: bytes < 0n ? null : Number(bytes) };
+    });
+  }
+  /**
+   * The start step each live launch reached, with page timestamps: a hung start names its
+   * stuck step. Fresh authority-free snapshots; see docs/process-observation.md, "Start states".
+   */
+  startStates(): ProcessStartState[] {
+    const states: ProcessStartState[] = [];
+    for (const child of this.children.values()) {
+      if (child.workerImage?.guestEnded || child.failed || child.stopped) continue;
+      observeStart(child.start, child.memory, child.context.outcome);
+      states.push(startSnapshot(child.start));
+    }
+    return states;
+  }
+  private workerPlan(context: ProcessContext, options: WorkerLaunchOptions): ProcessPlan {
+    const guest = workerGuestPlan(options);
+    const group = this.workerGroupPlan(options);
+    return {
+      pid: context.pid,
+      executable: context.request.executable,
+      guest,
+      group,
+      connection: true,
+      controls: true,
+    };
+  }
+  private workerGroupPlan(options: WorkerLaunchOptions): ProcessPlan["group"] {
+    if (options.memoryGroup !== "new") return options.memoryGroup ? "join" : "none";
+    return {
+      create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
+    };
+  }
+  launchWorker<T extends RuntimeWorkerRequest>(
+    context: ProcessContext,
+    options: WorkerLaunchOptions<T>,
+    diagnostics: OperationOwner | undefined,
+  ): ProcessHandle {
+    const graphicsOwner = options.graphics;
+    let graphicsReleased = false;
+    const graphics: GraphicsGrant | undefined = graphicsOwner && {
+      connection: graphicsOwner.connection,
+      dispose() {
+        if (graphicsReleased) return;
+        graphicsReleased = true;
+        graphicsOwner.dispose();
+      },
+      retired: () => graphicsOwner.retired(),
+    };
+    if (graphics && graphicsOwner) originalGraphicsGrants.set(graphics, graphicsOwner);
+    const owner = options.network;
+    let released = false;
+    const network = owner && {
+      connection: owner.connection,
+      dispose() {
+        if (released) return;
+        released = true;
+        owner.dispose();
+      },
+    };
+    try {
+      checkGuestImage(this.options.table, context.pid, context.generation);
+      if (options.memoryGroup)
+        requireGroupPlan(
+          options.request.module,
+          "linkPlan" in options.request ? options.request.linkPlan : undefined,
+        );
+      if (readOutcome(context.outcome))
+        throw new ProcessError(ProcessErrno.SRCH, "process exited before worker admission");
+      const threaded = threadModuleDeclaration(options.request.module);
+      if (threaded && graphics) throw new Error("Threaded guests do not accept graphics grants");
+      if (threaded) return this.launchThreadWorker(context, options, threaded);
+      if (
+        WebAssembly.Module.imports(options.request.module).some(
+          (entry) => entry.module === "wasi" && entry.name === "thread-spawn",
+        )
+      )
+        throw new Error("Threaded Preview 1 requires validated source bytes");
+      return this.launchOwnedWorker(
+        context,
+        { ...options, network, graphics },
+        options[preview1Launch] === true ? diagnostics : undefined,
+      );
+    } catch (error) {
+      if (
+        !this.children.has(context.pid) &&
+        context.execution?.kind !== "host" &&
+        this.options.table.get(context.pid)?.image.execution?.kind !== "host" &&
+        typeof error === "object" &&
+        error !== null
+      )
+        this.host.neverConstructed(error, context.pid);
+      try {
+        graphics?.dispose();
+      } catch (cleanup) {
+        this.host.report(cleanup);
+      }
+      try {
+        network?.dispose();
+      } catch (cleanup) {
+        this.host.report(cleanup);
+      }
+      throw error;
+    }
+  }
+  private launchThreadWorker(
+    context: ProcessContext,
+    options: WorkerLaunchOptions,
+    declaration: NonNullable<ReturnType<typeof threadModuleDeclaration>>,
+  ): ProcessHandle {
+    const { threaded: urls, cleanup } = options;
+    if (
+      !urls ||
+      options.memoryGroup ||
+      options.network ||
+      options.memories?.length ||
+      !options.request.interruptible
+    )
+      throw new Error("Threaded Preview 1 requires the explicit source-admitted thread launcher");
+    if (this.host.suspended()) throw new Error("Process broker is disposed");
+    const transport = this.owners.transport.get(context.pid);
+    if (!transport || transport.generation !== context.generation || this.children.has(context.pid))
+      throw new Error("process has no available worker transport");
+    const state = workerProcessState(transport);
+    const filesystem = filesystemIdentity(transport);
+    this.owners.rootDirectories.bindPipeRegistry(transport);
+    const memory = new BigInt64Array(allocateSharedControl(8));
+    Atomics.store(memory, 0, -1n);
+    const launch = this.host.launchState(context);
+    const child: RuntimeChild = {
+      generation: context.generation,
+      transport,
+      launch,
+      start: launch.pending?.start ?? processStartRecord(context),
+      nativeReturned: this.host.nativeReturn(context.pid),
+      memory,
+      filesystem,
+      context,
+      cleanup,
+      identity: {
+        pid: state.pid,
+        parentPid: state.parentPid,
+        rootPid: state.rootPid,
+        job: state.job,
+        directory: workerProcessDirectoryId(transport),
+      },
+      acknowledged: false,
+      failed: false,
+      stopped: false,
+    };
+    this.captureImageState(child);
+    this.children.set(context.pid, child);
+    context.registerRevocation(() => {
+      this.options.filesystem.revoke(filesystem);
+      void child.threads
+        ?.then((owner) => owner?.terminal())
+        .catch((error) => this.host.report(error));
+    });
+    child.threads = import("../../thread/runtime-owner.js").then(({ RuntimeThreadOwner }) =>
+      RuntimeThreadOwner.create({
+        context,
+        transport,
+        declaration,
+        urls,
+        reservations: this.options.reservations,
+        connect: (headroom) => this.options.filesystem.connect(filesystem, headroom),
+        filesystemFence: () => this.options.filesystem.quiesce(filesystem),
+        nativeReturned: () => child.nativeReturned?.(),
+        cleanup: () => {
+          const dispose = child.cleanup;
+          child.cleanup = undefined;
+          dispose?.();
+        },
+        failed: (error) => {
+          this.host.report(error);
+          if (startStatus(context.outcome) === 0) context.fail(error);
+          else context.startFailed(error);
+        },
+      }),
+    );
+    void child.threads.catch((error) => {
+      child.failed = true;
+      context.startFailed(error);
+    });
+    this.host.watch();
+    return { terminate: () => this.stop(child) };
+  }
+  private launchOwnedWorker<T extends RuntimeWorkerRequest>(
+    context: ProcessContext,
+    options: WorkerLaunchOptions<T>,
+    diagnostics: OperationOwner | undefined,
+  ): ProcessHandle {
+    if (this.host.suspended()) {
+      options.network?.dispose();
+      throw new Error("Process broker is disposed");
+    }
+    const transport = this.owners.transport.get(context.pid);
+    if (
+      !transport ||
+      transport.generation !== context.generation ||
+      this.children.has(context.pid)
+    ) {
+      options.network?.dispose();
+      throw new Error(
+        !transport ? "process has no admitted worker transport" : "process already has a worker",
+      );
+    }
+    const state = workerProcessState(transport);
+    const ticket = this.options.reservations.admit(this.workerPlan(context, options));
+    if (options.graphics) {
+      try {
+        const retention = ticket.retainControlsForGraphics();
+        bindGraphicsLaunch(options.graphics, retention);
+        const original = originalGraphicsGrants.get(options.graphics);
+        if (original) bindGraphicsLaunch(original, retention);
+      } catch (error) {
+        ticket.abort();
+        throw error;
+      }
+    }
+    let memory: BigInt64Array<SharedArrayBuffer>;
+    try {
+      memory = new BigInt64Array(allocateSharedControl(8));
+      Atomics.store(memory, 0, -1n);
+    } catch (error) {
+      ticket.abort();
+      throw error;
+    }
+    const filesystem = filesystemIdentity(transport);
+    // Record cleanup ownership before either connection or Worker construction can throw.
+    const launch = this.host.launchState(context);
+    const start = launch.pending?.start ?? processStartRecord(context);
+    const workerImage = new WorkerImage(start, memory, context);
+    const child: RuntimeChild = {
+      generation: context.generation,
+      transport,
+      launch,
+      start,
+      nativeReturned: this.host.nativeReturn(context.pid),
+      ticket,
+      memory,
+      identity: {
+        pid: state.pid,
+        parentPid: state.parentPid,
+        rootPid: state.rootPid,
+        job: state.job,
+        directory: workerProcessDirectoryId(transport),
+      },
+      filesystem,
+      context,
+      workerImage,
+      acknowledged: false,
+      failed: false,
+      stopped: false,
+      cleanup: options.cleanup,
+      network: options.network,
+      graphics: options.graphics,
+      wake: options.wake,
+    };
+    this.captureImageState(child);
+    this.children.set(context.pid, child);
+    const operations = this.captureOperations(child, options, diagnostics);
+    context.registerRevocation(() => this.disposeNetwork(child));
+    let connection: FilesystemConnection | undefined;
+    let output: TerminalOutputReader;
+    try {
+      this.owners.rootDirectories.bindPipeRegistry(transport);
+      output = child.output = this.owners.terminalOutputs.open(state.rootPid);
+      context.registerRevocation(() => output.close());
+      const stderr = context.descriptors.get(2)?.resource;
+      if (stderr instanceof PipeEndpoint) {
+        // Imported page/worker descriptions share one close-once lifetime. Keep an independent
+        // diagnostic capability through worker cleanup; bootstrap closes it at executable entry
+        // so it cannot postpone ordinary guest fd2 closure or EOF.
+        child.startupStderr = this.owners.pipes.attach(stderr.handle()).duplicate(stderr);
+        context.registerRevocation(() => child.startupStderr!.close());
+      }
+      if (options.notificationWorkerUrl)
+        child.notifications = createNotificationBridge(options.notificationWorkerUrl);
+      context.registerRevocation(() => {
+        this.options.filesystem.revoke(filesystem);
+      });
+      if (options.memoryGroup)
+        child.group = this.host.admitGroupMember(
+          context.pid,
+          transport,
+          options.memoryGroup,
+          ticket.group,
+        );
+      connection = this.connectWorkerFilesystem(filesystem, ticket.arena, operations);
+      if (readOutcome(context.outcome))
+        throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
+      workerImage.construct(
+        this.owners.workers,
+        options.workerUrl,
+        () => {
+          this.#imageStops.delete(context.pid);
+          return ticket.launched();
+        },
+        options.graphics,
+        (error) => this.host.report(error),
+      );
+    } catch (error) {
+      // The group reservation has not been transferred to a Worker yet.
+      child.group?.abort();
+      ticket.abort();
+      child.failed = true;
+      this.disposeNotifications(child);
+      this.disposeNetwork(child);
+      connection?.port.close();
+      throw error;
+    }
+    const request = {
+      ...options.request,
+      hostIdentity: this.owners.hostIdentity,
+      memoryObservation: memory.buffer,
+      controlGrant: ticket.control,
+      filesystem: connection,
+      runtimeProcess: transport,
+      outcome: serializeOutcome(context.outcome),
+      observation: context.observation,
+      startupStderr: child.startupStderr?.handle(),
+      notifications: child.notifications?.connection,
+      terminalOutput: output.buffer,
+      network: options.network?.connection,
+      graphics: options.graphics?.connection,
+    };
+    const group = child.group?.launch();
+    if (group) Object.assign(request, { memoryGroup: group.request });
+    this.host.watch();
+    workerImage.publish(request, group, operations, {
+      message: (data) => this.childMessage(child, options, data),
+      error: (event) => this.childError(child, event),
+      publicationFailed: () => {
+        child.failed = true;
+        this.disposeNotifications(child);
+        request.filesystem.port.close();
+        this.disposeNetwork(child);
+      },
+    });
+    return { terminate: () => this.stopWorker(child) };
+  }
+  private childMessage<T extends RuntimeWorkerRequest>(
+    child: RuntimeChild,
+    options: WorkerLaunchOptions<T>,
+    data: RuntimeWorkerMessage,
+  ): void {
+    const context = child.context;
+    const filesystem = child.filesystem;
+    if (!this.currentChild(child)) {
+      this.owners.admission.traceProcess(child.identity, "dropped", "stale-image");
+      return;
+    }
+    if (data.type === "replaced") {
+      this.acknowledgeImage(child, data);
+      return;
+    }
+    if (data.type === "shared-control-allocation") {
+      if (!options.graphics) child.workerImage?.controlAllocated(data.buffer);
+      return;
+    }
+    if (data.type === "observation-error") {
+      this.host.report(new Error(data.message));
+      return;
+    }
+    if (data.type === "terminal-output") {
+      // Bytes the guest was told it wrote are delivered even after a signal won.
+      this.owners.terminalOutputs.service(child.identity.rootPid);
+      return;
+    }
+    const filesystemRevoked = data.type === "runtime-proc" && isRevoked(filesystem);
+    let selected: ReturnType<typeof readOutcome>,
+      entered = false;
+    try {
+      selected = readOutcome(context.outcome);
+      if (data.type === "error") entered = startStatus(context.outcome) === 0;
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      if (data.type !== "runtime-proc") return;
+      selected = null;
+    }
+    if (data.type === "runtime-proc") {
+      this.childProcessMessage(child, data, options, selected, filesystemRevoked);
+      return;
+    }
+    if (data.type === "cleanup-error") {
+      if (this.options.table.get(context.pid)?.image.phase === "retiring") {
+        child.failed = true;
+        context.fail(new Error(`Worker replacement cleanup: ${data.message}`));
+        return;
+      }
+      child.failed = true;
+      this.host.report(new Error(`${data.message}: ${data.cleanupErrors.join("; ")}`));
+      if (data.signal) context.defaultSignal(data.signal);
+      else context.exit(data.code);
+      this.stopSafely(child);
+      return;
+    }
+    if (selected?.kind === "signaled" && data.type !== "exit" && data.type !== "error") {
+      options.onMessage?.(data, context);
+      return;
+    }
+    if (data.type !== "exit" && data.type !== "error") {
+      options.onMessage?.(data, context);
+      return;
+    }
+    this.finishWorkerMessage(child, data, entered);
+  }
+  private childProcessMessage(
+    child: RuntimeChild,
+    data: WorkerProcessMessage,
+    options: WorkerLaunchOptions,
+    selected: ProcessExit | null,
+    filesystemRevoked: boolean,
+  ): void {
+    if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(child.transport))
+      return;
+    if (senderRevoked(selected, filesystemRevoked)) {
+      this.host.rejectRuntimeMessage(
+        data,
+        child.context.pid,
+        selected?.kind === "signaled" ? "sender-signaled" : "sender-revoked",
+      );
+      return;
+    }
+    const message = this.executableMessage(data, options.executableName);
+    void this.host
+      .runtimeMessage(message, child.context.pid)
+      .catch((error) => this.host.report(error));
+  }
+  private finishWorkerMessage(
+    child: RuntimeChild,
+    data: Extract<RuntimeWorkerMessage, { type: "exit" | "error" }>,
+    entered: boolean,
+  ): void {
+    const { context, filesystem } = child;
+    this.disposeNotifications(child);
+    this.disposeNetwork(child);
+    child.acknowledged = true;
+    this.options.filesystem.reap(filesystem);
+    if (data.cleanupErrors?.length)
+      this.host.report(new Error(`Worker cleanup: ${data.cleanupErrors.join("; ")}`));
+    if (data.type === "exit" && data.signal) context.defaultSignal(data.signal);
+    else if (data.type === "exit") context.exit(data.code);
+    else if (!entered)
+      context.startFailed(new WorkerStartError(data.message, data.errno, data.diagnostic));
+    else context.fail(new Error(data.message));
+  }
+  private acknowledgeImage(
+    child: RuntimeChild,
+    message: Extract<RuntimeWorkerMessage, { type: "replaced" }>,
+  ): void {
+    if (message.cleanupErrors?.length) {
+      child.failed = true;
+      child.context.fail(
+        new Error(`Worker replacement cleanup: ${message.cleanupErrors.join("; ")}`),
+      );
+      return;
+    }
+    child.acknowledged = true;
+    child.replacementAcknowledged = true;
+    void this.host
+      .acknowledgeReplacement(child.context.pid, child.generation)
+      ?.catch((error) => this.host.report(error));
+  }
+  private executableMessage(
+    message: WorkerProcessMessage,
+    name?: (executable: string) => string,
+  ): WorkerProcessMessage {
+    if (!name) return message;
+    if (message.operation === "spawn")
+      return {
+        ...message,
+        request: { ...message.request, executable: name(message.request.executable) },
+      };
+    if (message.operation === "exec")
+      return {
+        ...message,
+        request: { ...message.request, executable: name(message.request.executable) },
+      };
+    return message;
+  }
+  private childError(child: RuntimeChild, event: ErrorEvent): void {
+    const context = child.context;
+    event.preventDefault();
+    if (!this.currentChild(child)) {
+      this.owners.admission.traceProcess(child.identity, "dropped", "stale-image");
+      return;
+    }
+    child.failed = true;
+    this.disposeNetwork(child);
+    let status: number;
+    try {
+      status = startStatus(context.outcome);
+    } catch (error) {
+      // Browser error delivery may outlive collection; it cannot target a recycled row.
+      if (
+        error instanceof ProcessError &&
+        (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
+      )
+        return;
+      throw error;
+    }
+    if (status !== 0) context.startFailed(event.error ?? new Error(event.message));
+    else context.fail(new Error(event.message));
+  }
+  private quiesceChild(child: RuntimeChild): void | Promise<void> {
+    if (child.acknowledged && !child.replacementAcknowledged) return;
+    return (child.quiescence ??= this.options.filesystem.quiesce(child.filesystem));
+  }
+  private disposeNetwork(child: RuntimeChild): void {
+    try {
+      child.graphics?.dispose();
+    } catch (error) {
+      this.host.report(error);
+    }
+    const network = child.network;
+    child.network = undefined;
+    try {
+      network?.dispose();
+    } catch (error) {
+      this.host.report(error);
+    }
+  }
+  private disposeNotifications(child: RuntimeChild | undefined): void {
+    void child?.notifications?.dispose().catch((error) => this.host.report(error));
+  }
+  private async stopUnstartedThread(child: RuntimeChild): Promise<void> {
+    await this.quiesceChild(child);
+    child.nativeReturned?.();
+  }
+  private async stopNotifications(child: RuntimeChild, errors: unknown[]): Promise<boolean> {
+    try {
+      await child.notifications?.dispose();
+      return true;
+    } catch (error) {
+      errors.push(error);
+      return false;
+    }
+  }
+  launchPending(pid: number): ImageLaunch["pending"] {
+    return this.children.get(pid)?.launch.pending;
+  }
+
+  launches(): readonly ImageLaunch[] {
+    return Array.from(this.children.values(), (child) => child.launch);
+  }
+  private captureImageState(child: RuntimeChild): void {
+    const pid = child.context.pid;
+    if (this.owners.rootDirectories.hasRoot(pid)) return;
+    Object.assign(child, this.host.takeController(pid));
+    child.accesses = new WorkerExecutableAccess({
+      active: () =>
+        this.currentChild(child) &&
+        !this.host.suspended() &&
+        !isRevoked(child.filesystem) &&
+        this.options.table.get(pid)?.image.phase === "current",
+      check: async (_sender, path, cwd, active) => {
+        await this.options.registry.check(path, cwd, active);
+        return 0;
+      },
+    });
+    this.host.forgetController(pid);
+  }
+  private currentChild(child: RuntimeChild): boolean {
+    const image = this.options.table.get(child.context.pid)?.image;
+    return (
+      this.children.get(child.context.pid) === child &&
+      image?.generation === child.generation &&
+      (image.phase === "current" || image.phase === "retiring")
+    );
+  }
+  canExec(transport: WorkerProcessTransport): boolean {
+    const child = this.children.get(transport.pid);
+    return (
+      !!child?.workerImage?.acquired &&
+      this.options.table.get(transport.pid)?.processKind === "process" &&
+      this.currentChild(child) &&
+      !child.threads &&
+      !child.stopped &&
+      !child.stopping &&
+      !child.failed &&
+      !this.owners.rootDirectories.transportFor(transport.pid) &&
+      !this.owners.rootDirectories.reserved(transport.pid) &&
+      !this.owners.rootDirectories.hasAllocation(transport.pid) &&
+      this.options.table.get(transport.pid)?.image.phase === "current" &&
+      child.generation === transport.generation &&
+      !this.options.table.get(transport.pid)?.image.request?.worker &&
+      workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
+    );
+  }
+  commitReplacement(
+    pid: number,
+    generation: number,
+    resolved: ResolvedExecutable,
+  ): { rollback(): void } | undefined {
+    const child = this.children.get(pid);
+    if (!child || child.generation !== generation || !this.canExec(child.transport))
+      throw new ProcessError(ProcessErrno.NOTSUP, "replacement lost its owned source image");
+    const image = this.options.table.require(pid).image;
+    const admission = workerProcessState(child.transport).imageAdmission;
+    if (controlCas(admission, 0, generation, -generation) !== generation)
+      throw new ProcessError(ProcessErrno.NOTSUP, "replacement source image admission is closed");
+    const current = () => this.options.table.get(pid)?.image === image && image.phase === "current";
+    let membership: { rollback(): void } | undefined;
+    const rollback = () => {
+      if (!current()) return;
+      membership?.rollback();
+      controlCas(admission, 0, -generation, generation);
+      if (!readOutcome(child.context.outcome)) child.replacing = false;
+    };
+    try {
+      membership = this.closeReplacementGroup(child, resolved);
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+    child.replacing = true;
+    return { rollback };
+  }
+  private closeReplacementGroup(
+    child: RuntimeChild,
+    resolved: ResolvedExecutable,
+  ): { rollback(): void } | undefined {
+    if (!child.group) return;
+    if (resolved.kind !== "module" || resolved.execution?.kind !== "host")
+      throw new ProcessError(
+        ProcessErrno.NOTSUP,
+        "shared caller requires a bound host-only target",
+      );
+    const directory = child.transport.directory;
+    const version = directoryAdmissionVersion(directory);
+    this.host.checkGroupIntents(child.context.pid, child.identity.directory, directory);
+    commitDirectoryAdmission(directory, version);
+    return child.group.closeAdmission();
+  }
+  private imageFence(child: RuntimeChild): Promise<void> {
+    if (child.fence) return child.fence;
+    const controller = child.controller;
+    child.revokeController?.();
+    const pending: (void | Promise<void>)[] = [
+      child.controllerQuiet ? undefined : controller?.quiesce?.(),
+    ];
+    pending.push(
+      child.threads
+        ? child.threads.then((owner) => (owner ? owner.fence() : this.quiesceChild(child)))
+        : this.quiesceChild(child),
+    );
+    if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
+      pending.push(this.options.filesystem.quiesce(controller.filesystem));
+    return (child.fence = Promise.all(pending).then(() => {
+      child.controllerQuiet = true;
+    }));
+  }
+  private stop(child: RuntimeChild): Promise<void> {
+    this.host.closeObservation(child.context.pid);
+    return Promise.resolve(this.stopPhysical(child)).then(() =>
+      this.host.finalizeProcess(child.context.pid),
+    );
+  }
+  private stopWorker(child: RuntimeChild): Promise<void> {
+    return child.replacing ? this.stopNativeResources(child) : this.stop(child);
+  }
+  private stopPhysical(child: RuntimeChild, replacing = false): void | Promise<void> {
+    if (child.stopping) return child.stopping;
+    child.accesses?.dispose();
+    if (child.threads) {
+      child.stopping = child.threads
+        .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
+        .then(() => {
+          child.stopped = true;
+          if (this.children.get(child.context.pid) === child)
+            this.children.delete(child.context.pid);
+          this.host.retireController(child.context.pid, child.controller);
+        });
+      this.#imageStops.set(child.context.pid, child.stopping);
+      return child.stopping;
+    }
+    const stop = async () => {
+      const errors: unknown[] = [];
+      if (child.replacing) await settleStop(() => this.stopAcceptedAdapter(child), errors);
+      await settleStop(() => this.stopNativeResources(child), errors);
+      if (errors.length) {
+        // Cleanup after a failed terminate proves nothing: keep group memory and capacity.
+        child.group?.failed();
+        child.workerImage?.stopFailed(errors);
+        throw new AggregateError(errors, "Child physical stop failed");
+      }
+      // The launch revocation backing stays strongly owned through physical guest stop.
+      child.graphics = undefined;
+      child.controllerNativeStop?.imageReturned();
+      if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
+      child.group?.stopped();
+      child.workerImage?.retireAllocation();
+      if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
+      // Its accepted bytes stay with the root; its unused credit returns to other writers.
+      child.output?.retire();
+      this.owners.terminalOutputs.service(child.identity.rootPid);
+      this.host.retireController(child.context.pid, child.controller);
+      child.adapter = undefined;
+    };
+    // Select SIGKILL before the quiesce fence revokes the filesystem: a guest that notices the
+    // revocation first would otherwise exit 1 instead of reporting the stop's SIGKILL (137).
+    // No change once an outcome is settled; exec replacement must not end the process.
+    if (!replacing && !child.replacing) this.host.signalStop(child.context.pid);
+    const fence = replacing ? this.imageFence(child) : this.host.quiesceProcess(child.context.pid);
+    child.stopping = (fence ? fence.then(stop) : stop()).catch((error) => {
+      this.host.failObservation(child.context.pid, error);
+      child.group?.failed();
+      child.workerImage?.stopFailed([error]);
+      throw error;
+    });
+    this.#imageStops.set(child.context.pid, child.stopping);
+    return child.stopping;
+  }
+  private async stopAcceptedAdapter(child: RuntimeChild): Promise<void> {
+    await child.launch.pending?.acquired;
+    if (!child.adapter)
+      throw new Error("replacement source has no accepted adapter cleanup handle");
+    await child.adapter.terminate();
+  }
+  private stopNativeResources(child: RuntimeChild): Promise<void> {
+    if (child.nativeStopping) return child.nativeStopping;
+    const stopped = Promise.withResolvers<void>();
+    child.nativeStopping = stopped.promise;
+    void this.stopNativeResourcesNow(child).then(stopped.resolve, stopped.reject);
+    return stopped.promise;
+  }
+  private async stopNativeResourcesNow(child: RuntimeChild): Promise<void> {
+    if (child.replacing) await this.imageFence(child);
+    if (child.stopped) return;
+    child.stopped = true;
+    const errors: unknown[] = [];
+    this.disposeNetwork(child);
+    if (child.graphics) await settleStop(() => child.graphics!.retired(), errors);
+    if (child.notifications) await this.stopNotifications(child, errors);
+    await settleStop(
+      () =>
+        child.workerImage?.terminate(!!child.replacing, child.group, () =>
+          this.host.signalStop(child.context.pid),
+        ),
+      errors,
+    );
+    await settleStop(
+      () => child.controllerStopping?.pending ?? child.capturedControllerStop?.(),
+      errors,
+    );
+    await settleStop(() => child.cleanup?.(), errors);
+    if (errors.length) throw new AggregateError(errors, "Child native resource stop failed");
+  }
+  private stopSafely(child: RuntimeChild): void {
+    try {
+      const pending = this.stop(child);
+      if (pending) void pending.catch((error) => this.host.report(error));
+    } catch (error) {
+      this.host.report(error);
+    }
+  }
+}

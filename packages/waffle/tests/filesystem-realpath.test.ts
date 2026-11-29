@@ -170,7 +170,7 @@ describe("runtime_fs.path_realpath", () => {
     expect(guest(RIGHT_PATH_FILESTAT_GET).realpath("real").errno).toBe(0);
   });
 
-  test("the pathname is its exact bytes: a leading U+FEFF is kept, malformed UTF-8 is EINVAL", () => {
+  test("pathname bytes keep BOM and distinguish an absent raw byte from U+FFFD", () => {
     const g = guest();
     g.fs.writeFile("/plain", "");
     g.fs.writeFile("/﻿plain", "");
@@ -181,10 +181,10 @@ describe("runtime_fs.path_realpath", () => {
       Array.from(encoder.encode("/﻿plain")),
     );
     new Uint8Array(g.memory.buffer).set([0xff], 64);
-    expect(g.call(3, 64, 1, 1024, 256, 32)).toBe(28);
+    expect(g.call(3, 64, 1, 1024, 256, 32)).toBe(44);
     new Uint8Array(g.memory.buffer).set([0x61, 0x00], 64);
     expect(g.call(3, 64, 2, 1024, 256, 32)).toBe(28);
-    expect(g.fs.realpaths).toBe(1);
+    expect(g.fs.realpaths).toBe(2);
   });
 
   test.each([2, 32])(

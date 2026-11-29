@@ -1,9 +1,11 @@
 import { SLOT_WORDS } from "../fs/shared.js";
 import { expect, spyOn, test } from "bun:test";
-import { DEFAULT_SHARED_MAX_BYTES } from "../fs/protocol";
+import { DEFAULT_SHARED_MAX_BYTES, createFilesystemConnection } from "../fs/protocol";
+import { PersistentBackend } from "../fs/persistent";
 import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-geometry";
-import { MemoryBackend, SharedFilesystemState } from "../fs";
+import { FilesystemService, MemoryBackend, SharedFilesystemState } from "../fs";
 import { ms, statTimes } from "../testing/fixtures/file-times";
+import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store";
 
 test("revoking a killed shared-page writer releases its file lock", () => {
   const state = new SharedFilesystemState();
@@ -89,6 +91,84 @@ test("a cloned root attachment preserves service-owned extra segments", () => {
   expect(backend.shared.read(1, [bytes], 0)).toBe(1);
   expect(bytes[0]).toBe(73);
   expect(() => backend.attachShared(SharedFilesystemState.createBuffer())).toThrow();
+});
+
+test("service reconnect refreshes contention only after successful root attachment", () => {
+  const backend = new MemoryBackend();
+  const service = new FilesystemService(backend);
+  const first = createFilesystemConnection(undefined, { workspace: true });
+  const foreign = createFilesystemConnection(undefined, { workspace: true });
+  const reconnect = createFilesystemConnection(first.server);
+  const sweep = spyOn(service, "sweep");
+  try {
+    service.connect(first.server);
+    const shared = backend.shared;
+    const initial = shared.onContention;
+    expect(initial).toBeFunction();
+    expect(() => service.connect({ ...reconnect.server, shared: foreign.server.shared })).toThrow(
+      "second shared tree",
+    );
+    expect(() =>
+      service.connect({ ...reconnect.server, publication: foreign.server.publication }),
+    ).toThrow("publication root mismatch");
+    expect(shared.onContention).toBe(initial);
+
+    const cloned = structuredClone(reconnect.server.shared);
+    expect(cloned).not.toBe(reconnect.server.shared);
+    expect(() =>
+      service.connect({
+        ...reconnect.server,
+        shared: cloned,
+        requestBudget: foreign.server.requestBudget,
+      }),
+    ).toThrow("request namespace mismatch");
+    expect(backend.shared).toBe(shared);
+    const rejected = shared.onContention;
+    expect(rejected).toBeFunction();
+    expect(rejected).not.toBe(initial);
+
+    service.connect({ ...reconnect.server, shared: cloned });
+    expect(backend.shared).toBe(shared);
+    expect(shared.onContention).toBeFunction();
+    expect(shared.onContention).not.toBe(rejected);
+    sweep.mockClear();
+    shared.onContention?.();
+    expect(sweep).toHaveBeenCalledTimes(1);
+  } finally {
+    sweep.mockRestore();
+    service.dispose();
+    for (const pair of [first, foreign, reconnect]) {
+      pair.client.port.close();
+      pair.server.port.close();
+    }
+  }
+});
+
+test("persistent service attachment configures dirty admission before binding contention", async () => {
+  const backend = await PersistentBackend.open(new MetadataStore(), { intervalMs: 0 });
+  const service = new FilesystemService(backend);
+  const pair = createFilesystemConnection();
+  const attach = backend.attachShared.bind(backend);
+  const override = spyOn(backend, "attachShared").mockImplementation((...args) => {
+    attach(...args);
+    expect(backend.shared.dirtyAdmission.enabled).toBe(true);
+    expect(backend.shared.onContention).toBeUndefined();
+  });
+  try {
+    const previous = backend.shared;
+    service.connect(pair.server);
+    expect(override).toHaveBeenCalledTimes(1);
+    expect(backend.shared).not.toBe(previous);
+    expect(backend.shared.onContention).toBeFunction();
+  } finally {
+    override.mockRestore();
+    try {
+      await service.shutdown();
+    } finally {
+      pair.client.port.close();
+      pair.server.port.close();
+    }
+  }
 });
 
 test("revoking a reader must not repair a live writer's odd epoch", () => {

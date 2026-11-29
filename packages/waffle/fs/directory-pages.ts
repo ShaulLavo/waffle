@@ -1,8 +1,8 @@
 import { FilesystemError, type DirectoryEntry } from "../core/filesystem.js";
+import { encodePathBytes } from "../core/path-bytes.js";
 
 export const MAX_DIRECTORY_PAGE_BYTES = 0xffffffff;
 const MAX_COOKIE = (1n << 64n) - 1n;
-const encoder = new TextEncoder();
 
 type Entry = DirectoryEntry & { cookie: bigint; bytes?: Uint8Array };
 interface Branch {
@@ -90,7 +90,7 @@ export function checkDirectoryPage(cookie: unknown, byteLength: unknown): void {
 }
 
 function entryBytes(entry: Entry): Uint8Array {
-  return (entry.bytes ??= encoder.encode(entry.name));
+  return (entry.bytes ??= encodePathBytes(entry.name));
 }
 
 const MAX_TAGGED_RAW_COOKIE = (1n << 48n) - 1n;
@@ -116,10 +116,11 @@ function encodeEntry(
   headerView.setBigUint64(start, wireCookie, true);
   headerView.setBigUint64(start + 8, BigInt(entry.ino), true);
   headerView.setUint32(start + 16, bytes.length, true);
-  headerView.setUint8(
-    start + 20,
-    entry.kind === "directory" ? 3 : entry.kind === "symlink" ? 7 : entry.kind === "socket" ? 6 : 4,
-  );
+  let fileType = 4;
+  if (entry.kind === "directory") fileType = 3;
+  else if (entry.kind === "symlink") fileType = 7;
+  else if (entry.kind === "socket") fileType = 6;
+  headerView.setUint8(start + 20, fileType);
   if (remaining < 24) {
     output.set(header.subarray(0, remaining), offset);
     return output.length;

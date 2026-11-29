@@ -1,5 +1,5 @@
-import { utf8ByteLength } from "./utf8-size.js";
-import { BigIntConstructor } from "../proc/intrinsics.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
+import { BigIntConstructor } from "../proc/intrinsics/host.js";
 import { FilesystemError } from "../core/filesystem.js";
 import type { PublicationConfiguration, PublicationConnection } from "./publication-internal.js";
 import { decodeEffects, publicationCut, type PublicationCut } from "./publication.js";
@@ -119,10 +119,11 @@ export function nodeMetadata(value: Record<string, unknown>): NodeMetadata {
     value.kind !== "symlink" ||
     typeof value.target !== "string" ||
     !value.target ||
-    value.target.includes("\0")
+    value.target.includes("\0") ||
+    !isCanonicalPath(value.target)
   )
     throw new FilesystemError(29);
-  if (value.size !== utf8ByteLength(value.target)) throw new FilesystemError(29);
+  if (value.size !== pathByteLength(value.target)) throw new FilesystemError(29);
   return { kind: "symlink", target: value.target };
 }
 function entry(value: unknown): NamespaceRecord {
@@ -131,11 +132,14 @@ function entry(value: unknown): NamespaceRecord {
   const id = identity(data.id),
     version = identity(data.version);
   if (version < id) throw new FilesystemError(29);
+  const path = text(data.path),
+    name = text(data.name);
+  if (!isCanonicalPath(path) || !isCanonicalPath(name)) throw new FilesystemError(29);
   return {
     id: id as FileId,
     version: version as FileVersion,
-    path: text(data.path),
-    name: text(data.name),
+    path,
+    name,
     parent: data.parent === null ? null : (identity(data.parent) as FileId),
     selected: data.selected,
     ...nodeMetadata(data),
@@ -208,7 +212,8 @@ export function readTarget(value: unknown): import("./workspace-types.js").FileT
     typeof value === "string" &&
     value.startsWith("/") &&
     !value.includes("\0") &&
-    value.length <= WORKSPACE_LIMITS.pathUnits
+    isCanonicalPath(value) &&
+    pathLogicalUnits(value) <= WORKSPACE_LIMITS.pathUnits
   )
     return value;
   try {

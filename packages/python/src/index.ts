@@ -5,7 +5,6 @@ import {
   type PythonPayloadRuntime,
 } from "./python-payload.ts";
 import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs/catalog";
-import { pythonLauncher } from "./launcher.ts";
 
 export const PYTHON_PATH = "/usr/bin/python";
 export { PYTHON_ARGV0 };
@@ -86,7 +85,6 @@ export function createPythonPackage(
         aliases: ["/usr/bin/python3", "/bin/python3"],
         argv0: program.argv0,
         source: program.source,
-        launch: (context, service, fallback) => pythonLauncher(fallback)(context, service),
       },
     ],
     dispose: program.dispose,

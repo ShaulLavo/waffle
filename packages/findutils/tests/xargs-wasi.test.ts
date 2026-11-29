@@ -24,12 +24,17 @@ const environment = {
   XARGS_TEST_ENV: "space ' quote \" =",
 };
 
-function launch(session: FamilyAcceptanceSession, args: string[], input: string): LaunchRequest {
+function launch(
+  session: FamilyAcceptanceSession,
+  args: string[],
+  input: string,
+  env: Record<string, string> = environment,
+): LaunchRequest {
   return {
     executable: "/usr/bin/xargs",
     argv: ["xargs"].concat(args),
     cwd: "/work",
-    env: environment,
+    env,
     fds: [
       { child: 0, parent: session.filledPipe(input) },
       { child: 1, parent: 1 },
@@ -38,8 +43,13 @@ function launch(session: FamilyAcceptanceSession, args: string[], input: string)
   };
 }
 
-async function execute(session: FamilyAcceptanceSession, args: string[], input = "") {
-  const request = launch(session, args, input);
+async function execute(
+  session: FamilyAcceptanceSession,
+  args: string[],
+  input = "",
+  env: Record<string, string> = environment,
+) {
+  const request = launch(session, args, input, env);
   try {
     return await session.exec(request);
   } finally {
@@ -94,12 +104,29 @@ async function argvCases(session: FamilyAcceptanceSession) {
   assert.deepEqual(child.env, environment);
   assert.equal(child.cwd, "/work");
   assert.deepEqual(child.fds, [0, 1, 2]);
+  const absentPwdEnv = {
+    PATH: environment.PATH,
+    XARGS_TEST_ENV: environment.XARGS_TEST_ENV,
+  };
+  const absentPwdContext = await execute(session, ["./child", "context"], "x", absentPwdEnv);
+  expect(absentPwdContext, 0, `/work\n${environment.XARGS_TEST_ENV}\n`);
+  const absentPwdChild = absentPwdContext.launches[1];
+  assert.ok(absentPwdChild);
+  assert.deepEqual(absentPwdChild.env, absentPwdEnv);
+  assert.equal(absentPwdChild.cwd, "/work");
+  assert.equal("PWD" in absentPwdChild.env, false);
+}
+
+function expectedChildStatus(status: number): number {
+  if (status === 0) return 0;
+  if (status === 255) return 124;
+  return 123;
 }
 
 async function outcomes(session: FamilyAcceptanceSession) {
   for (const status of [0, 1, 7, 126, 127, 255]) {
     const result = await execute(session, ["child", "status", String(status)], "x");
-    expect(result, status === 0 ? 0 : status === 255 ? 124 : 123, "");
+    expect(result, expectedChildStatus(status), "");
   }
   expect(await execute(session, ["-n1", "child", "sequence"], "1 0"), 123, "1\n0\n");
   expect(await execute(session, ["-n1", "child", "sequence"], "255 0"), 124, "255\n");
@@ -233,17 +260,23 @@ test("actual xargs WASI executes through the singular generic runtime and retire
     },
   });
   try {
-    const config = wasiBuildConfiguration({ root, waffle: resolve(root, "packages/waffle") });
+    const config = wasiBuildConfiguration(
+      { root, waffle: resolve(root, "packages/waffle") },
+      { commandCwd: true },
+    );
     const fixture = resolve(scratch, "child.wasm");
-    execFileSync(config.linker, [
-      "--target=wasm32-wasip1",
-      `--sysroot=${config.sysroot}`,
-      "-Wl,--max-memory=268435456",
-      resolve(packageRoot, "tests/fixtures/xargs-child.c"),
-      "-o",
-      fixture,
-    ]);
-    verifyWasiGuest(fixture);
+    execFileSync(
+      config.linker,
+      [
+        "--target=wasm32-wasip1",
+        `--sysroot=${config.sysroot}`,
+        "-Wl,--max-memory=268435456",
+        resolve(packageRoot, "tests/fixtures/xargs-child.c"),
+        "-o",
+        fixture,
+      ].concat(config.cLinkFlags),
+    );
+    verifyWasiGuest(fixture, { commandCwd: "shared" });
     const xargs = readFileSync(resolve(root, ".build/findutils/wasm32-wasip1/release/xargs.wasm"));
     const child = readFileSync(fixture);
     const empty: ProgramPackage = { name: "empty", programs: [] };

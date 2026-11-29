@@ -21,7 +21,7 @@ import {
   verifyNativeClearOracle,
 } from "./build-clear.ts";
 import { packageRoot, workspaceRoot } from "./build-config.ts";
-import { coreutilsNames, coreutilsPackageNames } from "./programs.ts";
+import { coreutilsNames, coreutilsPackageNames, verificationOptions } from "./programs.ts";
 import { usesProgramCatalogs } from "../../../tools/program-locales/selection.ts";
 
 function scratchBase(): string {
@@ -81,11 +81,15 @@ test("obsolete Rust clear producer is removed and clear uses the common wasi-lib
   assert.match(builder, /wasiBuildConfiguration/);
   assert.match(builder, /wasiSysrootCommand/);
   assert.match(builder, /verifyWasiGuest/);
+  assert.match(builder, /commandCwd:\s*true/);
+  assert.match(builder, /config\.cLinkFlags/);
+  assert.match(builder, /commandCwd:\s*"shared"/);
   assert.doesNotMatch(builder, /runtime_proc|set_current_dir/);
   assert.doesNotMatch(builder, /rmSync\(root\b/);
   assert.ok(coreutilsNames.includes("clear"));
   assert.equal(coreutilsPackageNames.includes("clear"), false);
   assert.equal(usesProgramCatalogs("clear"), false);
+  assert.deepEqual(verificationOptions("clear"), { commandCwd: "shared" });
 });
 
 test("native oracle publication never deletes unowned sentinel entries, symlinks, or stale metadata", async () => {

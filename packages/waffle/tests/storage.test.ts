@@ -13,6 +13,7 @@ import {
   type PersistenceBatch,
 } from "../fs/storage";
 import { IndexedDBStorage, recoverIndex, type StorageLockManager } from "../fs/indexeddb";
+import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
 import { storedTimes } from "../testing/fixtures/file-times";
 
 const index = (): PersistedIndex => ({
@@ -316,6 +317,29 @@ for (const whenBusy of ["takeover", "wait"] as const) {
   });
 }
 
+function formatReadonlyTransaction(): IDBTransaction {
+  const tx: Record<string, unknown> = {
+    oncomplete: null,
+    onabort: null,
+    abort() {},
+    objectStore: () => ({
+      get() {
+        const req: Record<string, unknown> = {
+          result: INDEXEDDB_FORMAT,
+          onsuccess: null,
+          onerror: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+          (tx.oncomplete as (() => void) | null)?.();
+        });
+        return req;
+      },
+    }),
+  };
+  return tx as unknown as IDBTransaction;
+}
+
 for (const whenBusy of ["takeover", "wait"] as const)
   for (const abortAt of ["allocation", "epoch-resolved", "publication"] as const) {
     test(`IndexedDB ${whenBusy} cancellation at ${abortAt} never publishes acquired storage`, async () => {
@@ -349,7 +373,7 @@ for (const whenBusy of ["takeover", "wait"] as const)
         put() {},
       })) as unknown as IDBTransaction["objectStore"];
       const database = {
-        version: 1,
+        version: 2,
         objectStoreNames: {
           length: 3,
           contains: (name: string) => ["metadata", "journal", "data"].includes(name),
@@ -357,7 +381,8 @@ for (const whenBusy of ["takeover", "wait"] as const)
         close() {
           closeCount++;
         },
-        transaction: () => transaction,
+        transaction: (_stores: string | string[], mode?: IDBTransactionMode) =>
+          mode === "readonly" ? formatReadonlyTransaction() : transaction,
       } as unknown as IDBDatabase;
       const factory = { open: () => opening } as unknown as IDBFactory;
       const locks: StorageLockManager = withUncontendedMaintenance({
@@ -426,9 +451,10 @@ test("IndexedDB publishes its close attempt before synchronous versionchange ree
       Object.assign(new Event("versionchange"), { oldVersion: 1, newVersion: 2 }),
     );
   const database = {
-    version: 1,
+    version: 2,
     objectStoreNames: { length: 3, contains: () => true },
     onversionchange: null,
+    transaction: () => formatReadonlyTransaction(),
     close() {
       closed++;
       if (closed === 1) change();
@@ -537,9 +563,10 @@ for (const whenBusy of ["wait", "takeover"] as const)
       },
     } as unknown as IDBTransaction;
     const database = {
-      version: 1,
+      version: 2,
       objectStoreNames: { length: 3, contains: () => true },
-      transaction: () => transaction,
+      transaction: (_stores: string | string[], mode?: IDBTransactionMode) =>
+        mode === "readonly" ? formatReadonlyTransaction() : transaction,
       close() {
         closed++;
       },

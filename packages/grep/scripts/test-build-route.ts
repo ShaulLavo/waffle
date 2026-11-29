@@ -46,14 +46,18 @@ test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", 
       assert.deepEqual(recipe, familyRecipe);
       return ["flock", ["build.lock", "prepare"]];
     },
-    buildConfig(recipe) {
+    buildConfig(recipe, options) {
       assert.deepEqual(recipe, familyRecipe);
+      assert.deepEqual(options, { commandCwd: true });
+      const commandCwdObject = "/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
       return {
         sdk: "/fake/wasi-sdk",
         builder: "/fake/build-wasi-libc.sh",
         directory: "/fake/.build/wasi-libc/id",
         sysroot: "/fake/.build/wasi-libc/id/sysroot",
         linker: "/fake/wasi-sdk/bin/clang",
+        commandCwdObject,
+        cLinkFlags: [commandCwdObject],
         rustflags: [],
         identity: "fake-identity",
       };
@@ -80,11 +84,16 @@ test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", 
       "-Wl,--max-memory=268435456",
       "-o",
       resolve(releaseDirectory, "grep.wasm"),
-    ].concat(sourceFiles),
+    ].concat(sourceFiles, [
+      "/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o",
+    ]),
     cwd: scratch,
   });
   assert.deepEqual(checks, [
-    { path: resolve(releaseDirectory, "grep.wasm"), options: { sdk: "/fake/wasi-sdk" } },
+    {
+      path: resolve(releaseDirectory, "grep.wasm"),
+      options: { sdk: "/fake/wasi-sdk", commandCwd: "shared" },
+    },
   ]);
   assert.equal(lock.upstream.revision, "16a79708d089423ec0c3d32f25e7ca97ae58e97b");
 });
@@ -118,5 +127,6 @@ test("build recipe, patch, BSD-2-Clause license, and frozen usage fixtures match
     readFileSync(resolve(packageRoot, "tests/fixtures/grep-usage-cases.json"), "utf8"),
   );
   assert.ok(Array.isArray(cases) && cases.length >= 27);
-  assert.match(readFileSync(patchPath, "utf8"), /import_module\("runtime_proc"\)/);
+  const patchText = readFileSync(patchPath, "utf8");
+  assert.doesNotMatch(patchText, /import_module\("runtime_proc"\)|waffle_init_cwd|\bchdir\s*\(/);
 });
