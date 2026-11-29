@@ -1,3 +1,4 @@
+import { serviceRequests } from "./fixtures/filesystem-service-internals.js";
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import { MemFS } from "../fs/memory.js";
@@ -172,20 +173,20 @@ function interceptReply(
   service: FilesystemService,
   completion: ReturnType<FilesystemClient["submit"]>,
 ) {
-  const original: unknown = Reflect.get(service, "writeResponse");
-  if (typeof original !== "function") throw new Error("missing reply publication method");
+  const requests = serviceRequests(service);
+  const original = requests["writeResponse"];
   let intercepted = false;
-  Reflect.set(service, "writeResponse", (...args: unknown[]) => {
+  requests["writeResponse"] = (...args) => {
     if (args[1] === completion.id) {
       intercepted = true;
       completion.cancel();
     }
-    return Reflect.apply(original, service, args);
-  });
+    return original.apply(requests, args);
+  };
   return {
     intercepted: () => intercepted,
     restore: () => {
-      Reflect.set(service, "writeResponse", original);
+      requests["writeResponse"] = original;
     },
   };
 }

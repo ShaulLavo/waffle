@@ -1,3 +1,4 @@
+import { serviceRequests } from "./fixtures/filesystem-service-internals.js";
 import { expect, test } from "bun:test";
 import { MemoryBackend } from "../fs/backend.js";
 import type { FilesystemService } from "../fs/service.js";
@@ -49,8 +50,9 @@ function countTransport(
   service: FilesystemService,
   counters: { responseCalls: number; responseBytes: number; serializedListBytes: number },
 ) {
-  const write = service["writeResponse"].bind(service);
-  service["writeResponse"] = (...args) => {
+  const requests = serviceRequests(service);
+  const write = requests["writeResponse"].bind(requests);
+  requests["writeResponse"] = (...args) => {
     const state = write(...args);
     if (Array.isArray(args[4])) counters.serializedListBytes += args[2][2]!;
     if (state === State.Complete && (Array.isArray(args[4]) || args[4] instanceof Uint8Array)) {
@@ -119,6 +121,7 @@ for (const count of [1000, 10000]) {
     // Includes EOF probes, a partial-header probe and one explicit rewind page.
     const budget = count + 2 + 256 + result.calls * 2;
     expect(counters.materialized).toBeGreaterThanOrEqual(count);
+    expect(counters.responseBytes).toBeGreaterThan(0);
     expect({
       boundedIndex: counters.indexSteps <= count * 4 + result.calls * 64,
       boundedMaterialization: counters.materialized <= budget,

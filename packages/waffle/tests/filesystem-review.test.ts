@@ -1,3 +1,4 @@
+import { serviceSessions } from "./fixtures/filesystem-service-internals.js";
 import { SLOT_WORDS } from "../fs/shared.js";
 import { expect, test } from "bun:test";
 import { statTimes } from "../testing/fixtures/file-times";
@@ -16,7 +17,7 @@ import { DATA_PAGE_BYTES as PAGE, DATA_PAGES_PER_SEGMENT } from "../fs/storage-g
 const empty = new Uint8Array();
 
 function serviceQuiescence(service: FilesystemService): Promise<void> {
-  const sessions = Reflect.get(service, "sessions");
+  const sessions = serviceSessions(service);
   if (!(sessions instanceof Set)) throw new Error("missing service sessions");
   for (const session of sessions) {
     const done = Reflect.get(session, "quiescing");
