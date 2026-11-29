@@ -65,7 +65,7 @@ function argumentSize(value: unknown, budget: number, depth = 0): number {
   if (typeof value === "string") {
     const rawLength = isCanonicalPath(value) ? pathByteLength(value) : wtf8ByteLength(value);
     if (rawLength > budget) throw new FilesystemError(6);
-    return rawLength + 16;
+    return rawLength + 4;
   }
   if (typeof value !== "object") throw new FilesystemError(28);
   if (value instanceof Map) return mapArgumentSize(value, budget, depth);

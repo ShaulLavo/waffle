@@ -61,15 +61,16 @@ import {
   PayloadCorruption,
   type PayloadRetention,
   type ReaderMetadataBudget,
+  decodeBoundedRecord,
   decodePersistedIndexRecord,
   decodePersistedNodeWire,
   decodePublicationWire,
-  decodeRecord,
   encodePersistedNodeWire,
   encodePublicationWire,
   encodeSnapshotWire,
   measurePersistedBatchWireBytes,
   measurePersistedIndexWireBytes,
+  recordJsonBytes,
   snapshotBatch,
   encodeRecord,
   validatePersistedIndex,
@@ -80,6 +81,7 @@ import {
   type PersistenceBatch,
   type PersistedIndex,
   type PersistedNode,
+  type RecordDecodeBounds,
   type StorageBackend,
 } from "./storage.js";
 
@@ -1099,14 +1101,45 @@ async function encodeSelection(selection: Journal | PersistedIndex): Promise<Che
     ...(publication ? { publication: encodePublicationWire(publication) } : {}),
   });
 }
+interface RecoveryDecodeLimits {
+  readonly bounds: RecordDecodeBounds;
+  readonly maxJournalTotalBytes: number;
+  readonly committedMode: boolean;
+}
+
+function recoveryDecodeLimits(
+  committedMode: boolean,
+  isCurrentFormat: boolean,
+): RecoveryDecodeLimits {
+  const policy = isCurrentFormat
+    ? RAW_BYTES_NAMESPACE_METADATA_POLICY
+    : LEGACY_NAMESPACE_METADATA_POLICY;
+  const maxJsonBytes = committedMode ? policy.stagingMetadataBytes : policy.recoveryRecordBytes;
+  return {
+    bounds: isCurrentFormat ? { maxJsonBytes } : { maxJsonBytes, legacyMaxJsonBytes: maxJsonBytes },
+    maxJournalTotalBytes: committedMode
+      ? policy.stagingRecoveryJournalTotalBytes
+      : policy.recoveryJournalTotalBytes,
+    committedMode,
+  };
+}
+
 async function decodeIndex(
   value: unknown,
   allowLegacy: boolean,
+  bounds: RecordDecodeBounds,
 ): Promise<PersistedIndex | undefined> {
-  const record = await decodeRecord(value);
+  const record = await decodeBoundedRecord(value, bounds);
   try {
     const decoded = decodePersistedIndexRecord(record);
     if (decoded.legacy && !allowLegacy) return undefined;
+    if (
+      decoded.legacy &&
+      bounds.legacyMaxJsonBytes !== undefined &&
+      recordJsonBytes(value) > bounds.legacyMaxJsonBytes
+    ) {
+      return undefined;
+    }
     return decoded.index;
   } catch {
     return undefined;
@@ -1133,14 +1166,22 @@ function validateLegacyPublicationShell(value: unknown): void {
 async function decodeJournalRecord(
   value: unknown,
   allowLegacy: boolean,
+  bounds: RecordDecodeBounds,
 ): Promise<Journal | undefined> {
-  const record = await decodeRecord(value);
+  const record = await decodeBoundedRecord(value, bounds);
   if (!record || typeof record !== "object" || Array.isArray(record)) return undefined;
   const raw = record as Record<string, unknown>;
   const encoding = raw.encoding;
   if (encoding !== undefined && encoding !== PERSISTED_RAW_ENCODING) return undefined;
   const legacy = encoding === undefined;
   if (legacy && !allowLegacy) return undefined;
+  if (
+    legacy &&
+    bounds.legacyMaxJsonBytes !== undefined &&
+    recordJsonBytes(value) > bounds.legacyMaxJsonBytes
+  ) {
+    return undefined;
+  }
   if (!Array.isArray(raw.upserts)) return undefined;
   try {
     const upserts = raw.upserts.map((node) => decodePersistedNodeWire(node, legacy));
@@ -1507,12 +1548,25 @@ async function decodeBasesAndJournals(
   available: ReadonlySet<string>,
   physical: Map<string, ChunkManifest> | undefined,
   allowLegacy: boolean,
+  limits: RecoveryDecodeLimits,
   signal?: AbortSignal,
   strictSizeMatch = false,
 ): Promise<{ bases: State["bases"]; journals: Map<number, Journal> }> {
+  let totalJournalBytes = 0;
+  for (const value of journalValues) {
+    totalJournalBytes += recordJsonBytes(value);
+    if (totalJournalBytes > limits.maxJournalTotalBytes) {
+      if (limits.committedMode) invalidCommit();
+      throw new VfsError(
+        "INVALID_VFS_FORMAT",
+        "indexeddb",
+        "Existing filesystem storage journal metadata exceeds recovery bound",
+      );
+    }
+  }
   const decoded = await Promise.all([
-    decodeIndex(first, allowLegacy),
-    decodeIndex(second, allowLegacy),
+    decodeIndex(first, allowLegacy, limits.bounds),
+    decodeIndex(second, allowLegacy, limits.bounds),
   ]);
   signal?.throwIfAborted();
   const bases: State["bases"] = [decoded[0], decoded[1]];
@@ -1532,7 +1586,7 @@ async function decodeBasesAndJournals(
   const journals = new Map<number, Journal>();
   await Promise.all(
     journalValues.map(async (value, i) => {
-      const entry = await decodeJournalRecord(value, allowLegacy);
+      const entry = await decodeJournalRecord(value, allowLegacy, limits.bounds);
       if (!entry || entry.generation !== journalKeys[i]) return;
       const hasAll = hasPayloads(entry.upserts, available);
       const sizeMatches = matchPayloadSizes(entry.upserts, physical);
@@ -1632,6 +1686,7 @@ async function migrateLegacyDatabase(
     available,
     physical,
     true,
+    recoveryDecodeLimits(committedMode, false),
     signal,
     preparedManifests !== undefined,
   );
@@ -1771,6 +1826,58 @@ async function ensureUpgradedAndMigrated(
     await upgrade.settled.catch(() => {});
     await releaseAll();
   }
+}
+
+async function createFreshDatabase(
+  factory: IDBFactory,
+  locks: StorageLockManager,
+  name: string,
+  options: IndexedDBStorageOptions,
+  committedMode: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const wait = options.whenBusy !== "ifAvailable";
+  const maintenance = await exclusiveMaintenanceLock(locks, name, wait, signal, options.onWaiting);
+  if (maintenance === "busy") throw new IndexedDBStorageBusyError();
+  const debts: Promise<void>[] = [];
+  const trackDebt = (debt: Promise<void>) => {
+    debts.push(debt);
+    options.retainOpeningDebt?.(debt);
+  };
+  const releaseMaintenance = (awaitDebt: boolean): Promise<void> => {
+    const retirement = Promise.allSettled(debts).then(() => maintenance.release());
+    options.retainOpeningDebt?.(retirement);
+    if (awaitDebt) return retirement;
+    void retirement.catch(() => {});
+    return Promise.resolve();
+  };
+  let recheck: NativeDatabaseOpening | undefined;
+  try {
+    recheck = new NativeDatabaseOpening(factory, name, signal, undefined, {
+      retainOpeningDebt: trackDebt,
+    });
+    const existing = await recheck.ready;
+    await recheck.retire();
+    recheck = undefined;
+    if (existing) {
+      await releaseMaintenance(true);
+      return;
+    }
+  } catch (error) {
+    await recheck?.retire().catch(() => {});
+    await releaseMaintenance(false);
+    throw error;
+  }
+  const created = new NativeUpgradeOpening(factory, name, committedMode, true, signal, trackDebt);
+  try {
+    await created.ready;
+  } catch (error) {
+    await releaseMaintenance(false);
+    throw error;
+  }
+  created.retire();
+  await created.settled.catch(() => {});
+  await releaseMaintenance(true);
 }
 
 /** Recover newest-first, copying the full tree only for a candidate with a complete chain. */
@@ -1984,8 +2091,16 @@ export class IndexedDBStorage implements StorageBackend {
     if (!Number.isSafeInteger(compactEvery) || compactEvery < 1)
       throw new Error("Invalid compaction interval");
     const preSignal = combineAbortSignals(options.preStealSignal, options.signal);
-    reportRuntimeStartup(options.onStartupStage, "indexeddb-open-requested");
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let reportedOpenRequested = false;
+    const reportOpenRequestedOnce: IndexedDBStorageOptions["onStartupStage"] =
+      options.onStartupStage
+        ? (stage, timestamp) => {
+            if (reportedOpenRequested) return;
+            reportedOpenRequested = true;
+            return options.onStartupStage?.(stage, timestamp);
+          }
+        : undefined;
+    for (let attempt = 0; attempt < 6; attempt++) {
       preSignal?.throwIfAborted();
       const maintenance = await maintenanceLock(
         locks,
@@ -2015,7 +2130,7 @@ export class IndexedDBStorage implements StorageBackend {
       try {
         opening = new NativeDatabaseOpening(factory, name, openSignal, versionChangeAbort, {
           ...options,
-          onStartupStage: undefined,
+          onStartupStage: reportOpenRequestedOnce,
           retainOpeningDebt: trackDebt,
         });
         const db = await opening.ready;
@@ -2025,25 +2140,11 @@ export class IndexedDBStorage implements StorageBackend {
         }
         if (!db) {
           await opening.retire();
+          await releaseShared(true);
           if (options.createIfMissing === false) {
-            await releaseShared(true);
             throw new IndexedDBStorageMissingError();
           }
-          const created = new NativeUpgradeOpening(
-            factory,
-            name,
-            committedMode,
-            true,
-            openSignal,
-            trackDebt,
-          );
-          try {
-            await created.ready;
-          } finally {
-            created.retire();
-          }
-          await created.settled.catch(() => {});
-          await releaseShared(true);
+          await createFreshDatabase(factory, locks, name, options, committedMode, preSignal);
           continue;
         }
         const status = await classifyExistingDatabase(db, committedMode, openSignal);
@@ -2744,6 +2845,9 @@ export class IndexedDBStorage implements StorageBackend {
     }
     const physical = manifests && validateChunks(dataKeys, manifests);
     const available = physical ? new Set(physical.keys()) : payloadKeys;
+    const isCurrentFormat = this.committedMode
+      ? format === STAGED_FORMAT
+      : format === INDEXEDDB_FORMAT;
     const { bases, journals } = await decodeBasesAndJournals(
       first,
       second,
@@ -2752,6 +2856,7 @@ export class IndexedDBStorage implements StorageBackend {
       available,
       physical,
       allowLegacy,
+      recoveryDecodeLimits(this.committedMode, isCurrentFormat),
       signal,
     );
     const newest = recoverIndex(bases, journals, available);

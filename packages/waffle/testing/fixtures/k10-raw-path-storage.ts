@@ -121,6 +121,38 @@ export async function k10RawPathStorageCase(open: () => Promise<StorageBackend>)
     const probed = await fs.asyncCall("probe", [root, ["missing", renamedName], "file", true]);
     assert(probed === 1, `probe raw pathname returned ${String(probed)}`);
 
+    // Exercise 8 KiB publication intent boundary: 4078+4078 ASCII, 4089+4089 UTF-8 Unicode, and
+    // 4078+4078 migrated raw-byte moves all fit cleanly inside argumentBytes = 8192.
+    const asciiFrom = `/${"a".repeat(4077)}`;
+    const asciiTo = `/${"b".repeat(4077)}`;
+    await fs.asyncCall("writeFile", [asciiFrom], new TextEncoder().encode("ascii-4078"));
+    await fs.asyncCall("move", [asciiFrom, asciiTo]);
+    assert(
+      new TextDecoder().decode(await fs.asyncCall("readFile", [asciiTo])) === "ascii-4078",
+      "4078+4078 ASCII move preserved content",
+    );
+    await fs.asyncCall("remove", [asciiTo]);
+
+    const unicodeFrom = `/${"中".repeat(1362)}`;
+    const unicodeTo = `/${"日".repeat(1362)}`;
+    await fs.asyncCall("writeFile", [unicodeFrom], new TextEncoder().encode("unicode-4087"));
+    await fs.asyncCall("move", [unicodeFrom, unicodeTo]);
+    assert(
+      new TextDecoder().decode(await fs.asyncCall("readFile", [unicodeTo])) === "unicode-4087",
+      "ordinary Unicode move preserved content",
+    );
+    await fs.asyncCall("remove", [unicodeTo]);
+
+    const rawFrom = `/${decodePathBytes(new Uint8Array(4077).fill(0x80))}`;
+    const rawTo = `/${decodePathBytes(new Uint8Array(4077).fill(0x81))}`;
+    await fs.asyncCall("writeFile", [rawFrom], new TextEncoder().encode("raw-4078"));
+    await fs.asyncCall("move", [rawFrom, rawTo]);
+    assert(
+      new TextDecoder().decode(await fs.asyncCall("readFile", [rawTo])) === "raw-4078",
+      "4078+4078 migrated raw-byte move preserved content",
+    );
+    await fs.asyncCall("remove", [rawTo]);
+
     await fs.asyncCall("flush");
   } finally {
     await first.close();

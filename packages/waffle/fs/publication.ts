@@ -498,125 +498,197 @@ function parseResult(bytes: Uint8Array): MutationResult {
   throw new FilesystemError(29, "invalid publication result");
 }
 
-function encodeIntentPath(value: string, rawPaths: string[]): number {
+const INTENT_BINARY_TAG = 1;
+const INTENT_CREATE_KIND: Record<"file" | "directory" | "socket", number> = {
+  file: 0,
+  directory: 1,
+  socket: 2,
+};
+
+function varintSize(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) throw new FilesystemError(28);
+  let size = 1;
+  let rest = Math.floor(value / 128);
+  while (rest > 0) {
+    size++;
+    rest = Math.floor(rest / 128);
+  }
+  return size;
+}
+
+function writeVarint(target: Uint8Array, offset: number, value: number): number {
+  let at = offset;
+  let rest = value;
+  while (rest >= 128) {
+    target[at++] = (rest % 128) | 0x80;
+    rest = Math.floor(rest / 128);
+  }
+  target[at++] = rest;
+  return at;
+}
+
+function rawPathSize(value: string): number {
   if (!isCanonicalPath(value)) throw new FilesystemError(28);
-  const index = rawPaths.length;
-  arrayAppend(rawPaths, value);
-  return index;
+  const length = pathByteLength(value);
+  return varintSize(length) + length;
 }
 
-function stripResolvedPath(resolved: ResolvedPath, rawPaths: string[]) {
-  return {
-    parent: resolved.parent,
-    node: resolved.node,
-    name: encodeIntentPath(resolved.name, rawPaths),
-    trailingSlash: resolved.trailingSlash,
-    terminalDot: resolved.terminalDot,
-  };
+function writeRawPath(target: Uint8Array, offset: number, value: string): number {
+  const length = pathByteLength(value);
+  const at = writeVarint(target, offset, length);
+  writePathBytes(value, typedArraySubarray(target, at, at + length));
+  return at + length;
 }
 
-function intentHeader(intent: MutationIntent, rawPaths: string[]): unknown {
-  switch (intent.kind) {
-    case "bindSocketPath":
-      return {
-        kind: intent.kind,
-        directory: intent.directory,
-        path: isCanonicalPath(intent.path) ? encodeIntentPath(intent.path, rawPaths) : intent.path,
-        lease: intent.lease,
-      };
-    case "bindSocket":
-      return {
-        kind: intent.kind,
-        parent: intent.parent,
-        name: encodeIntentPath(intent.name, rawPaths),
-        lease: intent.lease,
-      };
-    case "unbindSocket":
-      return {
-        kind: intent.kind,
-        binding: intent.binding,
-        name: encodeIntentPath(intent.name, rawPaths),
-        lease: intent.lease,
-        unlink: intent.unlink,
-      };
-    case "preopen":
-    case "mkdirp":
-      return { kind: intent.kind, path: encodeIntentPath(intent.path, rawPaths) };
-    case "remove":
-      return {
-        kind: intent.kind,
-        path: encodeIntentPath(intent.path, rawPaths),
-        ifContent: intent.ifContent,
-      };
-    case "writeFile":
-      return {
-        kind: intent.kind,
-        path: encodeIntentPath(intent.path, rawPaths),
-        append: intent.append,
-        exclusive: intent.exclusive,
-      };
-    case "move":
-      return {
-        kind: intent.kind,
-        from: encodeIntentPath(intent.from, rawPaths),
-        to: encodeIntentPath(intent.to, rawPaths),
-      };
-    case "create":
-      return {
-        kind: intent.kind,
-        path: stripResolvedPath(intent.path, rawPaths),
-        nodeKind: intent.nodeKind,
-        exclusive: intent.exclusive,
-      };
-    case "symlink":
-      return {
-        kind: intent.kind,
-        path: stripResolvedPath(intent.path, rawPaths),
-        target: encodeIntentPath(intent.target, rawPaths),
-      };
-    case "link":
-    case "rename":
-      return {
-        kind: intent.kind,
-        from: stripResolvedPath(intent.from, rawPaths),
-        to: stripResolvedPath(intent.to, rawPaths),
-      };
-    case "removePath":
-      return {
-        kind: intent.kind,
-        path: stripResolvedPath(intent.path, rawPaths),
-        directory: intent.directory,
-      };
-    default:
-      return intent;
-  }
+function resolvedPathSize(path: ResolvedPath): number {
+  let size = 1 + rawPathSize(path.name);
+  if (path.parent !== undefined) size += varintSize(path.parent);
+  if (path.node !== undefined) size += varintSize(path.node);
+  return size;
 }
 
-/** Compact length-delimited raw path framing keeps legacy and migrated intents within 8 KiB. */
-function encodeIntent(intent: MutationIntent, bound: number): Uint8Array {
-  const rawPaths: string[] = [];
-  const header = json(intentHeader(intent, rawPaths), bound);
-  if (!rawPaths.length) return header;
-  let tailLength = 0;
-  for (let index = 0; index < rawPaths.length; index++) {
-    tailLength += 4 + pathByteLength(rawPaths[index]!);
-  }
-  const total = 5 + typedArrayLength(header) + tailLength;
+function writeResolvedPath(target: Uint8Array, offset: number, path: ResolvedPath): number {
+  let flags = 0;
+  if (path.parent !== undefined) flags |= 1;
+  if (path.node !== undefined) flags |= 2;
+  if (path.trailingSlash) flags |= 4;
+  if (path.terminalDot) flags |= 8;
+  let at = offset;
+  target[at++] = flags;
+  if (path.parent !== undefined) at = writeVarint(target, at, path.parent);
+  if (path.node !== undefined) at = writeVarint(target, at, path.node);
+  return writeRawPath(target, at, path.name);
+}
+
+function allocIntent(opCode: number, bodySize: number, bound: number): Uint8Array {
+  const total = 2 + bodySize;
   if (total > bound) throw new FilesystemError(6, "publication record bound exceeded");
-  const framed = new Uint8ArrayConstructor(total);
-  const view = new DataViewConstructor(typedArrayBuffer(framed));
-  framed[0] = 0;
-  dataViewSetUint32(view, 1, typedArrayLength(header), true);
-  typedArraySet(framed, header, 5);
-  let at = 5 + typedArrayLength(header);
-  for (let index = 0; index < rawPaths.length; index++) {
-    const raw = rawPaths[index]!;
-    const length = pathByteLength(raw);
-    dataViewSetUint32(view, at, length, true);
-    writePathBytes(raw, typedArraySubarray(framed, at + 4, at + 4 + length));
-    at += 4 + length;
+  const bytes = new Uint8ArrayConstructor(total);
+  bytes[0] = INTENT_BINARY_TAG;
+  bytes[1] = opCode;
+  return bytes;
+}
+
+function encodePairIntent(opCode: number, from: string, to: string, bound: number): Uint8Array {
+  const bytes = allocIntent(opCode, rawPathSize(from) + rawPathSize(to), bound);
+  const afterFrom = writeRawPath(bytes, 2, from);
+  writeRawPath(bytes, afterFrom, to);
+  return bytes;
+}
+
+function encodeResolvedPairIntent(
+  opCode: number,
+  from: ResolvedPath,
+  to: ResolvedPath,
+  bound: number,
+): Uint8Array {
+  const bytes = allocIntent(opCode, resolvedPathSize(from) + resolvedPathSize(to), bound);
+  const afterFrom = writeResolvedPath(bytes, 2, from);
+  writeResolvedPath(bytes, afterFrom, to);
+  return bytes;
+}
+
+function encodeUnbindSocketIntent(
+  intent: Extract<MutationIntent, { kind: "unbindSocket" }>,
+  bound: number,
+): Uint8Array {
+  const { binding, lease, unlink, name } = intent;
+  const size =
+    varintSize(binding.node) +
+    varintSize(binding.parent) +
+    varintSize(binding.ino) +
+    varintSize(binding.parentIno) +
+    varintSize(lease) +
+    1 +
+    rawPathSize(name);
+  const bytes = allocIntent(8, size, bound);
+  let at = writeVarint(bytes, 2, binding.node);
+  at = writeVarint(bytes, at, binding.parent);
+  at = writeVarint(bytes, at, binding.ino);
+  at = writeVarint(bytes, at, binding.parentIno);
+  at = writeVarint(bytes, at, lease);
+  bytes[at++] = unlink ? 1 : 0;
+  writeRawPath(bytes, at, name);
+  return bytes;
+}
+
+function encodePathIntent(intent: MutationIntent, bound: number): Uint8Array | undefined {
+  switch (intent.kind) {
+    case "preopen":
+    case "mkdirp": {
+      const opCode = intent.kind === "preopen" ? 1 : 2;
+      const bytes = allocIntent(opCode, rawPathSize(intent.path), bound);
+      writeRawPath(bytes, 2, intent.path);
+      return bytes;
+    }
+    case "remove": {
+      const bytes = allocIntent(3, 1 + rawPathSize(intent.path), bound);
+      bytes[2] = intent.ifContent ? 1 : 0;
+      writeRawPath(bytes, 3, intent.path);
+      return bytes;
+    }
+    case "writeFile": {
+      const bytes = allocIntent(4, 1 + rawPathSize(intent.path), bound);
+      bytes[2] = (intent.append ? 1 : 0) | (intent.exclusive ? 2 : 0);
+      writeRawPath(bytes, 3, intent.path);
+      return bytes;
+    }
+    case "move":
+      return encodePairIntent(5, intent.from, intent.to, bound);
+    case "bindSocketPath": {
+      if (!isCanonicalPath(intent.path)) return undefined;
+      const size =
+        varintSize(intent.directory) + varintSize(intent.lease) + rawPathSize(intent.path);
+      const bytes = allocIntent(6, size, bound);
+      let at = writeVarint(bytes, 2, intent.directory);
+      at = writeVarint(bytes, at, intent.lease);
+      writeRawPath(bytes, at, intent.path);
+      return bytes;
+    }
+    case "bindSocket": {
+      const size = varintSize(intent.parent) + varintSize(intent.lease) + rawPathSize(intent.name);
+      const bytes = allocIntent(7, size, bound);
+      let at = writeVarint(bytes, 2, intent.parent);
+      at = writeVarint(bytes, at, intent.lease);
+      writeRawPath(bytes, at, intent.name);
+      return bytes;
+    }
+    case "unbindSocket":
+      return encodeUnbindSocketIntent(intent, bound);
+    case "create": {
+      const bytes = allocIntent(9, 1 + resolvedPathSize(intent.path), bound);
+      bytes[2] = INTENT_CREATE_KIND[intent.nodeKind] | (intent.exclusive ? 4 : 0);
+      writeResolvedPath(bytes, 3, intent.path);
+      return bytes;
+    }
+    case "symlink": {
+      const bytes = allocIntent(
+        10,
+        resolvedPathSize(intent.path) + rawPathSize(intent.target),
+        bound,
+      );
+      const afterPath = writeResolvedPath(bytes, 2, intent.path);
+      writeRawPath(bytes, afterPath, intent.target);
+      return bytes;
+    }
+    case "link":
+      return encodeResolvedPairIntent(11, intent.from, intent.to, bound);
+    case "rename":
+      return encodeResolvedPairIntent(12, intent.from, intent.to, bound);
+    case "removePath": {
+      const bytes = allocIntent(13, 1 + resolvedPathSize(intent.path), bound);
+      bytes[2] = intent.directory ? 1 : 0;
+      writeResolvedPath(bytes, 3, intent.path);
+      return bytes;
+    }
+    default:
+      return undefined;
   }
-  return framed;
+}
+
+/** Compact binary framing keeps legacy ASCII, Unicode, and migrated path intents within 8 KiB. */
+function encodeIntent(intent: MutationIntent, bound: number): Uint8Array {
+  return encodePathIntent(intent, bound) ?? json(intent, bound);
 }
 
 function checkpointObject(value: unknown): Record<string, unknown> {

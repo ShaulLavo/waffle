@@ -388,20 +388,49 @@ export async function encodeRecord(value: unknown): Promise<ChecksummedRecord> {
   return { json, checksum: await checksum(json) };
 }
 
-export async function decodeRecord(value: unknown): Promise<unknown> {
+export interface RecordDecodeBounds {
+  readonly maxJsonBytes: number;
+  readonly legacyMaxJsonBytes?: number;
+}
+
+const RAW_ENCODING_JSON_MARKER = `"encoding":"${PERSISTED_RAW_ENCODING}"`;
+
+export function recordJsonBytes(value: unknown): number {
+  if (!value || typeof value !== "object") return 0;
+  const json = (value as { json?: unknown }).json;
+  return typeof json === "string" ? json.length * 2 : 0;
+}
+
+function exceedsDecodeBounds(json: string, bounds?: RecordDecodeBounds): boolean {
+  if (!bounds) return false;
+  const bytes = json.length * 2;
+  if (bytes > bounds.maxJsonBytes) return true;
+  if (bounds.legacyMaxJsonBytes === undefined || bytes <= bounds.legacyMaxJsonBytes) return false;
+  return !json.includes(RAW_ENCODING_JSON_MARKER);
+}
+
+async function decodeRecordWithBounds(
+  value: unknown,
+  bounds?: RecordDecodeBounds,
+): Promise<unknown> {
   if (!value || typeof value !== "object") return undefined;
   const record = value as ChecksummedRecord;
-  if (
-    typeof record.json !== "string" ||
-    typeof record.checksum !== "string" ||
-    (await checksum(record.json)) !== record.checksum
-  )
-    return undefined;
+  if (typeof record.json !== "string" || typeof record.checksum !== "string") return undefined;
+  if (exceedsDecodeBounds(record.json, bounds)) return undefined;
+  if ((await checksum(record.json)) !== record.checksum) return undefined;
   try {
     return JSON.parse(record.json);
   } catch {
     return undefined;
   }
+}
+
+export function decodeBoundedRecord(value: unknown, bounds: RecordDecodeBounds): Promise<unknown> {
+  return decodeRecordWithBounds(value, bounds);
+}
+
+export function decodeRecord(value: unknown): Promise<unknown> {
+  return decodeRecordWithBounds(value);
 }
 
 export type WirePath = string | { readonly b64: string };
@@ -628,10 +657,19 @@ export async function encodeSnapshot(index: PersistedIndex): Promise<Checksummed
 
 export async function decodeSnapshotWithFormat(
   value: unknown,
+  bounds?: RecordDecodeBounds,
 ): Promise<DecodedSnapshot | undefined> {
-  const record = await decodeRecord(value);
+  const record = bounds ? await decodeBoundedRecord(value, bounds) : await decodeRecord(value);
   try {
-    return decodePersistedIndexRecord(record);
+    const decoded = decodePersistedIndexRecord(record);
+    if (
+      decoded.legacy &&
+      bounds?.legacyMaxJsonBytes !== undefined &&
+      recordJsonBytes(value) > bounds.legacyMaxJsonBytes
+    ) {
+      return undefined;
+    }
+    return decoded;
   } catch {
     return undefined;
   }
@@ -651,6 +689,11 @@ export function measurePersistedIndexWireBytes(index: PersistedIndex): number {
 export function measurePersistedBatchWireBytes(batch: PersistenceBatch): number {
   return (
     JSON.stringify({
+      version: 1,
+      previous: batch.generation,
+      generation: batch.generation,
+      root: batch.root,
+      encoding: PERSISTED_RAW_ENCODING,
       upserts: batch.upserts.map(encodePersistedNodeWire),
       removes: batch.removes,
       retainedData: batch.retainedData,

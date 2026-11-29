@@ -12,6 +12,8 @@ export const LEGACY_STAGING_METADATA_BYTES = 1024 * 1024;
 export const LEGACY_STAGING_TOTAL_BYTES = 64 * 1024 * 1024;
 const LEGACY_PUBLIC_PAGE_BYTES = 64 * 1024;
 const LEGACY_EXPORT_WINDOW_METADATA_BYTES = 64 * 1024;
+const OPFS_FILE_ENVELOPE_BYTES = 1024;
+const LEGACY_RECOVERY_JOURNAL_TOTAL_BYTES = LEGACY_CHECKPOINT_METADATA_BYTES * 4;
 
 export const PUBLIC_NAMESPACE_PAGE_BYTES = LEGACY_PUBLIC_PAGE_BYTES * MIGRATION_METADATA_MULTIPLIER;
 export const PUBLIC_EXPORT_WINDOW_METADATA_BYTES =
@@ -25,6 +27,14 @@ export interface NamespaceMetadataPolicy {
   readonly stagingEnvelopeHeadroomBytes: number;
   readonly publicPageBytes: number;
   readonly exportWindowMetadataBytes: number;
+  /** Pre-decode UTF-16 byte cap for one ordinary base snapshot or journal JSON record. */
+  readonly recoveryRecordBytes: number;
+  /** Pre-read UTF-8 byte cap for one OPFS outer checksummed snapshot file. */
+  readonly recoveryFileBytes: number;
+  /** Pre-decode cumulative UTF-16 byte cap across all ordinary IndexedDB journal records. */
+  readonly recoveryJournalTotalBytes: number;
+  /** Pre-decode cumulative UTF-16 byte cap across all staged IndexedDB journal records. */
+  readonly stagingRecoveryJournalTotalBytes: number;
 }
 
 export const LEGACY_NAMESPACE_METADATA_POLICY: NamespaceMetadataPolicy = Object.freeze({
@@ -35,6 +45,10 @@ export const LEGACY_NAMESPACE_METADATA_POLICY: NamespaceMetadataPolicy = Object.
   stagingEnvelopeHeadroomBytes: 0,
   publicPageBytes: LEGACY_PUBLIC_PAGE_BYTES,
   exportWindowMetadataBytes: LEGACY_EXPORT_WINDOW_METADATA_BYTES,
+  recoveryRecordBytes: LEGACY_CHECKPOINT_METADATA_BYTES,
+  recoveryFileBytes: Math.ceil(LEGACY_CHECKPOINT_METADATA_BYTES * 1.5) + OPFS_FILE_ENVELOPE_BYTES,
+  recoveryJournalTotalBytes: LEGACY_RECOVERY_JOURNAL_TOTAL_BYTES,
+  stagingRecoveryJournalTotalBytes: LEGACY_CHECKPOINT_METADATA_BYTES,
 });
 
 export const RAW_BYTES_NAMESPACE_METADATA_POLICY: NamespaceMetadataPolicy = Object.freeze({
@@ -48,6 +62,13 @@ export const RAW_BYTES_NAMESPACE_METADATA_POLICY: NamespaceMetadataPolicy = Obje
     32,
   publicPageBytes: PUBLIC_NAMESPACE_PAGE_BYTES,
   exportWindowMetadataBytes: PUBLIC_EXPORT_WINDOW_METADATA_BYTES,
+  recoveryRecordBytes: LEGACY_CHECKPOINT_METADATA_BYTES * MIGRATION_METADATA_MULTIPLIER,
+  recoveryFileBytes:
+    Math.ceil(LEGACY_CHECKPOINT_METADATA_BYTES * MIGRATION_METADATA_MULTIPLIER * 1.5) +
+    OPFS_FILE_ENVELOPE_BYTES,
+  recoveryJournalTotalBytes: LEGACY_RECOVERY_JOURNAL_TOTAL_BYTES * MIGRATION_METADATA_MULTIPLIER,
+  stagingRecoveryJournalTotalBytes:
+    LEGACY_CHECKPOINT_METADATA_BYTES * MIGRATION_METADATA_MULTIPLIER,
 });
 
 /**

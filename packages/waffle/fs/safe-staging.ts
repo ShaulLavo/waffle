@@ -8,7 +8,7 @@ import {
   type NamespaceMetadataPolicy,
 } from "./namespace-budget.js";
 import {
-  decodeRecord,
+  decodeBoundedRecord,
   encodeRecord,
   measurePersistedBatchWireBytes,
   measurePersistedIndexWireBytes,
@@ -297,7 +297,9 @@ export async function decodeCommit(
     encoded.json.length * 2 > policy.stagingMetadataBytes
   )
     invalidCommit();
-  const envelope = parseEnvelope(await decodeRecord(encoded));
+  const envelope = parseEnvelope(
+    await decodeBoundedRecord(encoded, { maxJsonBytes: policy.stagingMetadataBytes }),
+  );
   if (wire(envelope) !== encoded.json) invalidCommit();
   return envelope;
 }

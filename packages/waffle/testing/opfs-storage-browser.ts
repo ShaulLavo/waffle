@@ -2,7 +2,14 @@ import { withStorageCleanup, type StorageAllocationHooks } from "./storage-alloc
 import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "../fs/vfs-format.js";
 import { opfsQualificationCases } from "./opfs-qualification-browser.js";
 import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
-import { encodeRecord, type PersistenceBatch, type PersistedNode } from "../fs/storage.js";
+import { LEGACY_NAMESPACE_METADATA_POLICY } from "../fs/namespace-budget.js";
+import {
+  encodeRecord,
+  encodeSnapshot,
+  type PersistenceBatch,
+  type PersistedNode,
+} from "../fs/storage.js";
+import { VfsError } from "../fs/vfs.js";
 import { projectLegacyPath } from "../core/path-bytes.js";
 import { workspacePublication } from "../fs/workspace-protocol.js";
 import { storedTimes } from "./fixtures/file-times.js";
@@ -1131,7 +1138,91 @@ function focusedCases(filesystemWorkerURL?: string | URL): OpfsCase[] {
         }
       },
     },
+    {
+      label: "K10 OPFS pre-decode snapshot size bound and 3x migrated recovery",
+      run: (name, open) => k10OpfsRecoveryBoundsCase(name, open),
+    },
   ];
+}
+
+async function k10OpfsRecoveryBoundsCase(
+  name: string,
+  open: () => Promise<OpfsStorage>,
+): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  const ws = await root.getDirectoryHandle(`bun-wasm-${encodedTestName(name)}`, { create: true });
+  const metadata = await ws.getDirectoryHandle("metadata", { create: true });
+  await ws.getDirectoryHandle("data", { create: true });
+
+  // Part 1: Oversized legacy OPFS snapshot file (> 12 MiB + 1 KiB) must be rejected BEFORE JSON.parse.
+  await metadata.getFileHandle(`format-${LEGACY_OPFS_FORMAT}`, { create: true });
+  const oversizedBytes = new Uint8Array(LEGACY_NAMESPACE_METADATA_POLICY.recoveryFileBytes + 64);
+  oversizedBytes.fill(0x20);
+  const oversizedHandle = await metadata.getFileHandle("snapshot-1-oversized.json", {
+    create: true,
+  });
+  await writeRaw(oversizedHandle, oversizedBytes);
+
+  const nativeParse = JSON.parse;
+  let oversizedParses = 0;
+  JSON.parse = function (text: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+    if (typeof text === "string" && text.length >= 1_000_000) oversizedParses++;
+    return nativeParse.call(this, text, reviver);
+  };
+  let oversizedError: unknown;
+  try {
+    const storage = await open();
+    try {
+      await storage.load();
+    } catch (error) {
+      oversizedError = error;
+    } finally {
+      await storage.close();
+    }
+  } finally {
+    JSON.parse = nativeParse;
+  }
+  assert(
+    oversizedError instanceof VfsError && oversizedError.code === "INVALID_VFS_FORMAT",
+    `oversized OPFS snapshot must fail format check, got ${String(oversizedError)}`,
+  );
+  assert(
+    oversizedParses === 0,
+    `oversized OPFS snapshot must reject before JSON.parse (${oversizedParses})`,
+  );
+
+  // Part 2: Valid current-format (format-v2) OPFS snapshot crossing the 8 MiB legacy cap (> 8 MiB,
+  // <= 24 MiB) recovers cleanly in real browser OPFS.
+  await metadata.removeEntry("snapshot-1-oversized.json");
+  await metadata.removeEntry(`format-${LEGACY_OPFS_FORMAT}`);
+  await metadata.getFileHandle(`format-${OPFS_FORMAT}`, { create: true });
+  const entries: [string, number][] = [];
+  const nodes: PersistedNode[] = [];
+  // 4500 symlinks with 750-byte raw-byte targets -> ~9.2 MiB UTF-16 JSON (> 8 MiB legacy, < 24 MiB v2).
+  const target = projectLegacyPath("\ud800".repeat(250));
+  for (let i = 0; i < 4500; i++) {
+    const ino = i + 2;
+    entries.push([`s-${i}`, ino]);
+    nodes.push({ ino, kind: "symlink", size: target.length, ...storedTimes(20), target });
+  }
+  nodes.unshift({ ino: 1, kind: "dir", size: 0, ...storedTimes(10), children: entries });
+  const encoded = await encodeSnapshot({ version: 1, generation: 2, root: 1, nodes });
+  assert(
+    encoded.json.length * 2 > LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    `test fixture must cross legacy 8 MiB cap (${encoded.json.length * 2})`,
+  );
+  const migratedHandle = await metadata.getFileHandle("snapshot-2-migrated.json", {
+    create: true,
+  });
+  await writeRaw(migratedHandle, bytes(JSON.stringify(encoded)));
+  const migrated = await open();
+  try {
+    const loaded = await migrated.load();
+    assert(loaded?.generation === 2, "migrated >8 MiB OPFS snapshot recovered");
+    assert(loaded?.nodes.length === 4501, "all 4501 migrated nodes recovered");
+  } finally {
+    await migrated.close();
+  }
 }
 
 /** Shared contracts and OPFS faults; a consumer-owned worker URL opts in to runtime probes. */

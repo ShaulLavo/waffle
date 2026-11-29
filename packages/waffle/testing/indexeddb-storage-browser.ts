@@ -39,7 +39,17 @@ import {
   createFilesystemConnection,
 } from "../fs/index.js";
 import { existingDatabase } from "../fs/idle-database.js";
-import { INDEXEDDB_FORMAT, LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT } from "../fs/vfs-format.js";
+import {
+  INDEXEDDB_FORMAT,
+  LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+  STAGED_FORMAT,
+} from "../fs/vfs-format.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "../fs/namespace-budget.js";
+import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
+import { initialEnvelope, encodeCommit } from "../fs/safe-staging.js";
 import { CHUNK_SIZE, preparePayload } from "../fs/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
@@ -786,6 +796,10 @@ async function pendingRuntimeOpenCase(
   workerURL: string | URL,
   gatedWorkerURL: string | URL,
 ): Promise<void> {
+  // Seed an existing v2 store so the cancelled open holds shared maintenance (not exclusive
+  // fresh-database creation) while the mocked non-terminating worker keeps the gate pending.
+  const seeded = await IndexedDBStorage.open(name);
+  await seeded.close();
   const NativeWorker = globalThis.Worker;
   let worker: Worker | undefined;
   let opened!: () => void, failed!: (error: Error) => void, closed!: () => void;
@@ -2261,7 +2275,225 @@ function indexedDBCases(
     }
   });
 
+  test("K10 missing-probe legacy v1 writer race and pre-decode recovery bounds", (name) =>
+    k10MissingProbeRaceAndBoundsCase(name));
+
   return cases;
+}
+
+async function seedLegacyV1WriterDatabase(name: string): Promise<IDBDatabase> {
+  const payload = await preparePayload(new TextEncoder().encode("raced-legacy-v1"));
+  const snapshot = await encodeRecord({
+    version: 1,
+    generation: 1,
+    root: 1,
+    nodes: [
+      { ino: 1, kind: "dir", size: 0, ...storedTimes(10), children: [["race\ud800", 2]] },
+      { ino: 2, kind: "file", size: 15, ...storedTimes(11), data: "p:race" },
+    ],
+  });
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name, 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("metadata");
+      req.result.createObjectStore("journal");
+      req.result.createObjectStore("data");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(["metadata", "data"], "readwrite");
+    const meta = tx.objectStore("metadata");
+    meta.put(LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT, "format");
+    meta.put(1, "epoch");
+    meta.put(1, "active");
+    meta.put(snapshot, 0);
+    const data = tx.objectStore("data");
+    data.put(payload.manifest, "p:race");
+    payload.chunks.forEach((chunk, index) => data.put(chunk, ["p:race", index]));
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  return db;
+}
+
+async function seedOversizedIdbStore(
+  name: string,
+  version: number,
+  format: string,
+  oversizedJson: string,
+  includeCommit: boolean,
+): Promise<void> {
+  const commit = includeCommit
+    ? await encodeCommit(initialEnvelope(1), RAW_BYTES_NAMESPACE_METADATA_POLICY)
+    : undefined;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name, version);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("metadata");
+      req.result.createObjectStore("journal");
+      req.result.createObjectStore("data");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(["metadata"], "readwrite");
+      const meta = tx.objectStore("metadata");
+      meta.put(format, "format");
+      meta.put(1, "epoch");
+      meta.put(1, "active");
+      meta.put({ json: oversizedJson, checksum: "0".repeat(64) }, 0);
+      if (commit) meta.put(commit, "commit");
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function observeOversizedJsonParses(
+  minLength: number,
+  run: () => Promise<void>,
+): Promise<number> {
+  const nativeParse = JSON.parse;
+  let oversized = 0;
+  JSON.parse = function (text: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+    if (typeof text === "string" && text.length >= minLength) oversized++;
+    return nativeParse.call(this, text, reviver);
+  };
+  try {
+    await run();
+    return oversized;
+  } finally {
+    JSON.parse = nativeParse;
+  }
+}
+
+async function k10MissingProbeRaceAndBoundsCase(name: string): Promise<void> {
+  // Part 1: Legacy v1 writer appears right after the initial missing unversioned probe.
+  let versionChanges = 0;
+  let injected = false;
+  let v1Lease: Awaited<ReturnType<typeof maintenanceLock>> | undefined;
+  let v1Db: IDBDatabase | undefined;
+  const v1Started = Promise.withResolvers<void>();
+  const maintenanceLockName = `bun-wasm:filesystem:indexeddb-maintenance:${name}`;
+  const racingLocks: StorageLockManager = {
+    query: () => navigator.locks.query(),
+    async request(lockName, options, callback) {
+      if (lockName === maintenanceLockName && options.mode === "exclusive" && !injected) {
+        injected = true;
+        v1Lease = await maintenanceLock(navigator.locks, name, "shared");
+        v1Db = await seedLegacyV1WriterDatabase(name);
+        v1Db.onversionchange = () => {
+          versionChanges++;
+        };
+        v1Started.resolve();
+      }
+      return navigator.locks.request(lockName, options, callback);
+    },
+  };
+
+  const waitOpen = IndexedDBStorage.open(name, {
+    locks: racingLocks,
+    whenBusy: "wait",
+  });
+  await v1Started.promise;
+  // While the legacy v1 writer is alive, an ifAvailable opener refuses without sending versionchange.
+  let busyError: unknown;
+  try {
+    await IndexedDBStorage.open(name, { whenBusy: "ifAvailable" });
+  } catch (error) {
+    busyError = error;
+  }
+  assert(
+    busyError instanceof IndexedDBStorageBusyError,
+    `expected busy error while legacy v1 writer active, got ${String(busyError)}`,
+  );
+  assert(versionChanges === 0, `legacy v1 writer must never get versionchange (${versionChanges})`);
+
+  // Release the legacy v1 writer; waitOpen rechecks under exclusive maintenance and migrates cleanly.
+  v1Db?.close();
+  if (v1Lease && v1Lease !== "busy") await v1Lease.release();
+  const migrated = await waitOpen;
+  try {
+    const loaded = await migrated.load();
+    const root = loaded?.nodes.find((node) => node.ino === 1);
+    assert(
+      root?.children?.some(([entry]) => entry === projectLegacyPath("race\ud800")),
+      "raced legacy v1 writer file must survive and project cleanly",
+    );
+    assert(
+      new TextDecoder().decode(await migrated.read("p:race")) === "raced-legacy-v1",
+      "raced legacy v1 writer payload must survive",
+    );
+    assert(versionChanges === 0, "legacy v1 writer received zero versionchange events");
+  } finally {
+    await migrated.close();
+  }
+
+  // Part 2: Format-aware pre-decode recovery metadata bounds reject BEFORE JSON.parse.
+  const legacyOversizedName = `${name}-legacy-oversized`;
+  const stagedOversizedName = `${name}-staged-oversized`;
+  try {
+    const legacyChars = LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 16;
+    await seedOversizedIdbStore(
+      legacyOversizedName,
+      1,
+      LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+      "x".repeat(legacyChars),
+      false,
+    );
+    let legacyError: unknown;
+    const legacyParses = await observeOversizedJsonParses(legacyChars, async () => {
+      try {
+        const opened = await IndexedDBStorage.open(legacyOversizedName);
+        await opened.close();
+      } catch (error) {
+        legacyError = error;
+      }
+    });
+    assert(
+      legacyError instanceof VfsError && legacyError.code === "INVALID_VFS_FORMAT",
+      `oversized legacy IndexedDB base must fail format check, got ${String(legacyError)}`,
+    );
+    assert(
+      legacyParses === 0,
+      `oversized legacy IndexedDB base must reject before JSON.parse (${legacyParses})`,
+    );
+
+    const stagedChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.stagingMetadataBytes / 2 + 16;
+    await seedOversizedIdbStore(
+      stagedOversizedName,
+      2,
+      STAGED_FORMAT,
+      "y".repeat(stagedChars),
+      true,
+    );
+    let stagedError: unknown;
+    const stagedParses = await observeOversizedJsonParses(stagedChars, async () => {
+      try {
+        const opened = await IndexedDBStorage.openCommitted(stagedOversizedName);
+        await opened.close();
+      } catch (error) {
+        stagedError = error;
+      }
+    });
+    assert(
+      stagedError instanceof VfsError && stagedError.code === "INVALID_VFS_FORMAT",
+      `oversized staged IndexedDB base must fail format check, got ${String(stagedError)}`,
+    );
+    assert(
+      stagedParses === 0,
+      `oversized staged IndexedDB base must reject before JSON.parse (${stagedParses})`,
+    );
+  } finally {
+    await request(indexedDB.deleteDatabase(legacyOversizedName)).catch(() => {});
+    await request(indexedDB.deleteDatabase(stagedOversizedName)).catch(() => {});
+  }
 }
 
 /** Pass the consumer-owned worker URL to include runtime startup probes. Omit it for backend-only tests. */

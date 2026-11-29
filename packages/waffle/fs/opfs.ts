@@ -5,7 +5,10 @@ import {
   type StoredReservation,
 } from "./file-identity.js";
 import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "./vfs-format.js";
-import { RAW_BYTES_NAMESPACE_METADATA_POLICY } from "./namespace-budget.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "./namespace-budget.js";
 import { VfsError } from "./vfs.js";
 import { reportRuntimeStartup, type RuntimeStartupObserver } from "./startup.js";
 /*
@@ -662,14 +665,14 @@ export class OpfsStorage implements StorageBackend {
     this.handles.set(key, access);
     return access;
   }
-  private async initialize(): Promise<void> {
-    if (this.initialized) return;
-    this.identityMarkers = [];
-    let existed = false,
-      ordinarySnapshotExisted = false;
-    const snapshots: Snapshot[] = [];
+  private async collectMetadataSnapshots(): Promise<{
+    currentFormatPresent: boolean;
+    legacyFormatPresent: boolean;
+    handles: { name: string; handle: FileSystemFileHandle }[];
+  }> {
     let currentFormatPresent = false;
     let legacyFormatPresent = false;
+    const handles: { name: string; handle: FileSystemFileHandle }[] = [];
     for await (const [name, handle] of this.metadata.entries()) {
       if (this.readIdentityMarker(name, handle.kind)) continue;
       const format = classifyFormatEntry(name, handle.kind);
@@ -681,15 +684,37 @@ export class OpfsStorage implements StorageBackend {
         legacyFormatPresent = true;
         continue;
       }
-      if (handle.kind !== "file" || !name.startsWith("snapshot-"))
+      if (handle.kind !== "file" || !name.startsWith("snapshot-")) {
         throw new VfsError(
           "INVALID_VFS_FORMAT",
           "opfs-memory",
           "Incompatible OPFS metadata layout",
         );
-      existed = true;
-      if (name !== "snapshot-initial.json") ordinarySnapshotExisted = true;
-      const text = await readSnapshot(handle as FileSystemFileHandle, (file) => file.text());
+      }
+      handles.push({ name, handle: handle as FileSystemFileHandle });
+    }
+    return { currentFormatPresent, legacyFormatPresent, handles };
+  }
+  private async initialize(): Promise<void> {
+    if (this.initialized) return;
+    this.identityMarkers = [];
+    const { currentFormatPresent, legacyFormatPresent, handles } =
+      await this.collectMetadataSnapshots();
+    const filePolicy = currentFormatPresent
+      ? RAW_BYTES_NAMESPACE_METADATA_POLICY
+      : LEGACY_NAMESPACE_METADATA_POLICY;
+    const recordBounds = {
+      maxJsonBytes: filePolicy.recoveryRecordBytes,
+      legacyMaxJsonBytes: LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    };
+    const existed = handles.length > 0;
+    const ordinarySnapshotExisted = handles.some((entry) => entry.name !== "snapshot-initial.json");
+    const snapshots: Snapshot[] = [];
+    for (const { name, handle } of handles) {
+      const text = await readSnapshot(handle, (file) =>
+        file.size > filePolicy.recoveryFileBytes ? Promise.resolve(undefined) : file.text(),
+      );
+      if (text === undefined) continue;
       let record: unknown;
       try {
         record = JSON.parse(text);
@@ -698,7 +723,7 @@ export class OpfsStorage implements StorageBackend {
         if (error instanceof SyntaxError) continue;
         throw error;
       }
-      const decoded = await decodeSnapshotWithFormat(record);
+      const decoded = await decodeSnapshotWithFormat(record, recordBounds);
       if (decoded) snapshots.push({ name, index: decoded.index, legacy: decoded.legacy });
     }
     if (!existed && !currentFormatPresent && !legacyFormatPresent) await this.assertEmptyData();

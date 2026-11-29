@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { createFilesystemConnection, pack, unpack } from "../fs/protocol.js";
+import { createFilesystemConnection, FilesystemError, pack, PAGE, unpack } from "../fs/protocol.js";
+import { workspaceRequest } from "../fs/publication-workspace.js";
+import { PublicationDomain, createPublicationBuffers } from "../fs/publication.js";
 import {
   decodeBase64Url,
   decodePathBytes,
@@ -46,6 +48,7 @@ import {
   type StorageBackend,
 } from "../fs/storage.js";
 import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
   RAW_BYTES_NAMESPACE_METADATA_POLICY,
   LEGACY_STAGING_METADATA_BYTES,
 } from "../fs/namespace-budget.js";
@@ -53,6 +56,7 @@ import {
   StagedCommitDriver,
   STAGING_LIMITS,
   StagingCapacity,
+  encodeCommit,
   initialEnvelope,
   operationKey,
   prepareDurableGroup,
@@ -89,7 +93,7 @@ import {
   type BroadcastChannelLike,
   type LockManagerLike,
 } from "../fs/multitab-protocol.js";
-import { type StorageLockManager } from "../fs/storage-maintenance.js";
+import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";
 
 interface FakeKeyRange {
@@ -2068,5 +2072,512 @@ describe("K10 MultiTab mixed-version fencing and actual same-version recovery", 
       clientA.client.dispose();
       await hostA.close().catch(() => {});
     }
+  });
+});
+
+async function countOversizedJsonParses(
+  minLength: number,
+  run: () => Promise<void>,
+): Promise<number> {
+  const nativeParse = JSON.parse;
+  let count = 0;
+  JSON.parse = function (text: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+    if (typeof text === "string" && text.length >= minLength) count++;
+    return nativeParse.call(this, text, reviver);
+  };
+  try {
+    await run();
+    return count;
+  } finally {
+    JSON.parse = nativeParse;
+  }
+}
+
+describe("K10 review follow-up: missing-probe v1 writer race, 8 KiB slot, and pre-decode bounds", () => {
+  test("missing-probe -> legacy v1 writer race acquires exclusive maintenance and rechecks without firing versionchange", async () => {
+    const idb = createBehavioralIDB();
+    const broker = new TestLockBroker();
+    const name = "race-missing-probe-v1";
+    const locksV1 = broker.forClient("legacy-v1");
+    const locksV2 = broker.forClient("v2-opener");
+    const maintenanceName = maintenanceLockNameFor(name);
+    let injected = false;
+    let versionChanges = 0;
+    let v1Lease: Awaited<ReturnType<typeof maintenanceLock>> | undefined;
+    let v1Conn: IDBDatabase | undefined;
+    const v1Active = Promise.withResolvers<void>();
+
+    const racingLocks: LockManagerLike = {
+      query: () => locksV2.query(),
+      async request(lockName, optionsOrCallback, maybeCallback) {
+        const opts = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+        if (lockName === maintenanceName && opts.mode === "exclusive" && !injected) {
+          injected = true;
+          v1Lease = await maintenanceLock(locksV1, name, "shared");
+          await seedLegacyIdb(idb, name, "chunks-v2");
+          v1Conn = await new Promise<IDBDatabase>((resolve, reject) => {
+            const req = idb.factory.open(name, 1);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          v1Conn.onversionchange = () => {
+            versionChanges++;
+          };
+          v1Active.resolve();
+        }
+        if (typeof optionsOrCallback === "function") {
+          return locksV2.request(lockName, optionsOrCallback);
+        }
+        return locksV2.request(lockName, optionsOrCallback, maybeCallback!);
+      },
+    };
+
+    const waiting = IndexedDBStorage.open(name, {
+      indexedDB: idb.factory,
+      locks: racingLocks,
+      whenBusy: "wait",
+    });
+    await v1Active.promise;
+
+    // Concurrent ifAvailable refuses cleanly without sending versionchange to live v1 writer.
+    await expect(
+      IndexedDBStorage.open(name, {
+        indexedDB: idb.factory,
+        locks: broker.forClient("if-avail"),
+        whenBusy: "ifAvailable",
+      }),
+    ).rejects.toThrow(IndexedDBStorageBusyError);
+    expect(versionChanges).toBe(0);
+
+    // Once the legacy v1 writer exits, v2 opener rechecks, migrates cleanly, and preserves data.
+    v1Conn?.close();
+    if (v1Lease && v1Lease !== "busy") await v1Lease.release();
+    const migrated = await waiting;
+    try {
+      const loaded = await migrated.load();
+      const root = loaded?.nodes.find((node) => node.ino === 1);
+      expect(root?.children?.some(([entry]) => entry === projectLegacyPath("lone\ud800"))).toBe(
+        true,
+      );
+      expect(idb.dbs.get(name)?.version).toBe(2);
+      expect(versionChanges).toBe(0);
+    } finally {
+      await migrated.close();
+    }
+  });
+
+  test("preserves 4078+4078 ASCII, 1363+1363 3-byte Unicode, and 4078+4078 migrated moves inside the 8 KiB slot", async () => {
+    expect(workspacePublication.limits.argumentBytes).toBe(8192);
+    const backend = new MemoryBackend();
+    const service = new FilesystemService(backend);
+    const pair = createFilesystemConnection(undefined, workspacePublication);
+    service.connect(pair.server);
+    const client = new FilesystemClient(pair.client);
+    try {
+      const cases = [
+        {
+          label: "4078+4078 ASCII",
+          from: `/${"a".repeat(4077)}`,
+          to: `/${"b".repeat(4077)}`,
+        },
+        {
+          label: "1363+1363 3-byte Unicode (4089+4089 UTF-8 bytes)",
+          from: `/${"中".repeat(1362)}`,
+          to: `/${"日".repeat(1362)}`,
+        },
+        {
+          label: "4078+4078 migrated raw bytes",
+          from: `/${decodePathBytes(new Uint8Array(4077).fill(0x80))}`,
+          to: `/${decodePathBytes(new Uint8Array(4077).fill(0x81))}`,
+        },
+      ];
+      for (const item of cases) {
+        const parsed = workspaceRequest(
+          { operation: "move", args: [item.from, item.to], input: new Uint8Array() },
+          PAGE,
+          workspacePublication.limits.argumentBytes,
+        );
+        expect(parsed.operation).toBe("move");
+        await client.asyncCall("writeFile", [item.from], new TextEncoder().encode(item.label));
+        await client.asyncCall("move", [item.from, item.to]);
+        expect(new TextDecoder().decode(await client.asyncCall("readFile", [item.to]))).toBe(
+          item.label,
+        );
+        await client.asyncCall("remove", [item.to]);
+      }
+
+      // Just-over-8-KiB move must still fail with E2BIG (errno 6) without growing the SAB.
+      const tooLongFrom = `/${"x".repeat(4093)}`;
+      const tooLongTo = `/${"y".repeat(4093)}`;
+      let requestErr: unknown;
+      try {
+        workspaceRequest(
+          { operation: "move", args: [tooLongFrom, tooLongTo], input: new Uint8Array() },
+          PAGE,
+          workspacePublication.limits.argumentBytes,
+        );
+      } catch (error) {
+        requestErr = error;
+      }
+      expect(requestErr).toBeInstanceOf(FilesystemError);
+      expect((requestErr as FilesystemError).errno).toBe(6);
+
+      // Compact binary encodeIntent preserves exact idempotent duplicate and conflict checks.
+      const domain = new PublicationDomain(createPublicationBuffers(workspacePublication.limits));
+      const session = domain.openSession();
+      const id = domain.next(session);
+      const intent = {
+        kind: "rename" as const,
+        from: {
+          parent: 1,
+          node: 2,
+          name: decodePathBytes(new Uint8Array([0x80, 0x81])),
+          trailingSlash: false,
+          terminalDot: false,
+        },
+        to: {
+          parent: 1,
+          node: undefined,
+          name: decodePathBytes(new Uint8Array([0x82, 0x83])),
+          trailingSlash: false,
+          terminalDot: false,
+        },
+      };
+      const admitted = domain.admit(session, id, intent, new Uint8Array());
+      expect(admitted.kind).toBe("admitted");
+      if (admitted.kind !== "admitted") throw new Error("expected admitted");
+      const prepared = domain.prepare(admitted.admission, { kind: "number", value: 0 }, []);
+      domain.commit(prepared);
+      expect(domain.admit(session, id, intent, new Uint8Array()).kind).toBe("duplicate");
+      const different = { ...intent, to: { ...intent.to, trailingSlash: true } };
+      expect(() => domain.admit(session, id, different, new Uint8Array())).toThrow(FilesystemError);
+    } finally {
+      client.dispose();
+      service.dispose();
+    }
+  });
+
+  test("enforces format-aware pre-decode recovery metadata bounds for OPFS, IndexedDB, and staged namespaces", async () => {
+    const idbStore = (entries: [IDBValidKey, unknown][]) =>
+      new Map(entries.map(([key, value]) => [keyToken(key), { key, value }]));
+
+    // 1. OPFS: oversized legacy file rejected BEFORE file.text() / JSON.parse(); valid >8 MiB v2 recovers.
+    const root = new MemoryOpfsDir("root");
+    const ws = await root.getDirectoryHandle(
+      `bun-wasm-${opfsEncoded(JSON.stringify("opfs-bounds"))}`,
+      {
+        create: true,
+      },
+    );
+    const meta = await ws.getDirectoryHandle("metadata", { create: true });
+    await ws.getDirectoryHandle("data", { create: true });
+    meta.entriesMap.set(
+      `format-${LEGACY_OPFS_FORMAT}`,
+      new MemoryOpfsFile(`format-${LEGACY_OPFS_FORMAT}`),
+    );
+    const oversizedOpfs = new Uint8Array(LEGACY_NAMESPACE_METADATA_POLICY.recoveryFileBytes + 32);
+    oversizedOpfs.fill(0x20);
+    meta.entriesMap.set(
+      "snapshot-1-big.json",
+      new MemoryOpfsFile("snapshot-1-big.json", oversizedOpfs),
+    );
+
+    const opfsParses = await countOversizedJsonParses(1_000_000, async () => {
+      const storage = await OpfsStorage.open("opfs-bounds", {
+        root: root as unknown as FileSystemDirectoryHandle,
+        locks: new TestLockBroker().forClient("opfs"),
+      });
+      try {
+        await expect(storage.load()).rejects.toThrow(/INVALID_VFS_FORMAT|corrupt|incompatible/i);
+      } finally {
+        await storage.close();
+      }
+    });
+    expect(opfsParses).toBe(0);
+
+    // Replace with format-v2 and a valid >8 MiB (<= 24 MiB) migrated snapshot -> recovers cleanly!
+    meta.entriesMap.delete("snapshot-1-big.json");
+    meta.entriesMap.delete(`format-${LEGACY_OPFS_FORMAT}`);
+    meta.entriesMap.set(`format-${OPFS_FORMAT}`, new MemoryOpfsFile(`format-${OPFS_FORMAT}`));
+    const longTarget = projectLegacyPath("\ud800".repeat(250));
+    const opfsChildren: [string, number][] = [];
+    const opfsNodes: PersistedIndex["nodes"] = [];
+    for (let i = 0; i < 4500; i++) {
+      const ino = i + 2;
+      opfsChildren.push([`k-${i}`, ino]);
+      opfsNodes.push({
+        ino,
+        kind: "symlink",
+        size: longTarget.length,
+        ...storedTimes(20),
+        target: longTarget,
+      });
+    }
+    opfsNodes.unshift({ ino: 1, kind: "dir", size: 0, ...storedTimes(10), children: opfsChildren });
+    const validBigEncoded = await encodeSnapshot({
+      version: 1,
+      generation: 2,
+      root: 1,
+      nodes: opfsNodes,
+    });
+    expect(validBigEncoded.json.length * 2).toBeGreaterThan(
+      LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    );
+    expect(validBigEncoded.json.length * 2).toBeLessThan(
+      RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes,
+    );
+    meta.entriesMap.set(
+      "snapshot-2-v2.json",
+      new MemoryOpfsFile("snapshot-2-v2.json", JSON.stringify(validBigEncoded)),
+    );
+    const opfsRecovered = await OpfsStorage.open("opfs-bounds", {
+      root: root as unknown as FileSystemDirectoryHandle,
+      locks: new TestLockBroker().forClient("opfs-ok"),
+    });
+    try {
+      const loaded = await opfsRecovered.load();
+      expect(loaded?.generation).toBe(2);
+      expect(loaded?.nodes.length).toBe(4501);
+    } finally {
+      await opfsRecovered.close();
+    }
+
+    // 2. IndexedDB ordinary: oversized legacy base (> 8 MiB) & cumulative journals (> 32 MiB) reject pre-decode.
+    const idb = createBehavioralIDB();
+    const broker = new TestLockBroker();
+    const legacyBaseChars = LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 16;
+    idb.dbs.set("idb-legacy-big", {
+      version: 1,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT],
+            ["epoch", 1],
+            ["active", 1],
+            [0, { json: "z".repeat(legacyBaseChars), checksum: "0".repeat(64) }],
+          ]),
+        ],
+        ["journal", idbStore([])],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const idbLegacyParses = await countOversizedJsonParses(legacyBaseChars, async () => {
+      await expect(
+        IndexedDBStorage.open("idb-legacy-big", {
+          indexedDB: idb.factory,
+          locks: broker.forClient("idb-leg"),
+        }),
+      ).rejects.toThrow(/corrupt|INVALID_VFS_FORMAT/i);
+    });
+    expect(idbLegacyParses).toBe(0);
+
+    // Cumulative legacy journals (> 32 MiB) reject BEFORE decoding ANY journal record!
+    const perJournalChars = 3 * 1024 * 1024; // 6 MiB UTF-16 each (< 8 MiB single limit)
+    const journalChunk = "j".repeat(perJournalChars);
+    idb.dbs.set("idb-legacy-journal-flood", {
+      version: 1,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT],
+            ["epoch", 1],
+            ["active", 6],
+          ]),
+        ],
+        [
+          "journal",
+          idbStore([
+            [1, { json: journalChunk, checksum: "0".repeat(64) }],
+            [2, { json: journalChunk, checksum: "0".repeat(64) }],
+            [3, { json: journalChunk, checksum: "0".repeat(64) }],
+            [4, { json: journalChunk, checksum: "0".repeat(64) }],
+            [5, { json: journalChunk, checksum: "0".repeat(64) }],
+            [6, { json: journalChunk, checksum: "0".repeat(64) }],
+          ]),
+        ],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const journalFloodParses = await countOversizedJsonParses(perJournalChars, async () => {
+      await expect(
+        IndexedDBStorage.open("idb-legacy-journal-flood", {
+          indexedDB: idb.factory,
+          locks: broker.forClient("idb-jflood"),
+        }),
+      ).rejects.toThrow(/journal metadata exceeds recovery bound|INVALID_VFS_FORMAT/i);
+    });
+    expect(journalFloodParses).toBe(0);
+
+    // Current-format IndexedDB base (> 8 MiB, <= 24 MiB) recovers cleanly!
+    idb.dbs.set("idb-v2-big-ok", {
+      version: 2,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", INDEXEDDB_FORMAT],
+            ["epoch", 1],
+            ["active", 2],
+            [0, validBigEncoded],
+          ]),
+        ],
+        ["journal", idbStore([])],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const idbOk = await IndexedDBStorage.open("idb-v2-big-ok", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("idb-v2-ok"),
+    });
+    try {
+      expect((await idbOk.load())?.nodes.length).toBe(4501);
+    } finally {
+      await idbOk.close();
+    }
+
+    // 3. Staged namespace: legacy (> 1 MiB) and current (> 3 MiB) reject BEFORE JSON.parse,
+    // while valid migrated current staged namespace (> 1 MiB, <= 3 MiB) recovers cleanly!
+    const stagedLegacyChars = LEGACY_STAGING_METADATA_BYTES / 2 + 16;
+    const legacyCommit = await encodeCommit(initialEnvelope(1), LEGACY_NAMESPACE_METADATA_POLICY);
+    idb.dbs.set("staged-legacy-big", {
+      version: 1,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", LEGACY_STAGED_FORMAT],
+            ["epoch", 1],
+            ["active", 1],
+            ["commit", legacyCommit],
+            [0, { json: "s".repeat(stagedLegacyChars), checksum: "0".repeat(64) }],
+          ]),
+        ],
+        ["journal", idbStore([])],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const stagedLegacyParses = await countOversizedJsonParses(stagedLegacyChars, async () => {
+      await expect(
+        IndexedDBStorage.openCommitted("staged-legacy-big", {
+          indexedDB: idb.factory,
+          locks: broker.forClient("staged-leg"),
+        }),
+      ).rejects.toThrow(/commit|INVALID_VFS_FORMAT/i);
+    });
+    expect(stagedLegacyParses).toBe(0);
+
+    // Valid migrated current staged DB crossing 1 MiB (e.g. ~1.5 MiB <= 3 MiB) recovers cleanly!
+    const stagedChildren: [string, number][] = [];
+    const stagedNodes: PersistedIndex["nodes"] = [];
+    for (let i = 0; i < 750; i++) {
+      const ino = i + 2;
+      stagedChildren.push([`m-${i}`, ino]);
+      stagedNodes.push({
+        ino,
+        kind: "symlink",
+        size: longTarget.length,
+        ...storedTimes(20),
+        target: longTarget,
+      });
+    }
+    stagedNodes.unshift({
+      ino: 1,
+      kind: "dir",
+      size: 0,
+      ...storedTimes(10),
+      children: stagedChildren,
+    });
+    const stagedBigSnap = await encodeSnapshot({
+      version: 1,
+      generation: 1,
+      root: 1,
+      nodes: stagedNodes,
+    });
+    expect(stagedBigSnap.json.length * 2).toBeGreaterThan(LEGACY_STAGING_METADATA_BYTES);
+    expect(stagedBigSnap.json.length * 2).toBeLessThan(
+      RAW_BYTES_NAMESPACE_METADATA_POLICY.stagingMetadataBytes,
+    );
+    const baseEnv = initialEnvelope(1);
+    const stagedEnv = {
+      ...baseEnv,
+      head: {
+        ...baseEnv.head,
+        sequence: 1n as typeof baseEnv.head.sequence,
+        generation: 1,
+        root: 1,
+      },
+      previous: baseEnv.previous,
+    };
+    const stagedCommit = await encodeCommit(stagedEnv, RAW_BYTES_NAMESPACE_METADATA_POLICY);
+    idb.dbs.set("staged-v2-big-ok", {
+      version: 2,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", STAGED_FORMAT],
+            ["epoch", 1],
+            ["active", 1],
+            ["commit", stagedCommit],
+            [0, stagedBigSnap],
+          ]),
+        ],
+        ["journal", idbStore([])],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const stagedOk = await IndexedDBStorage.openCommitted("staged-v2-big-ok", {
+      indexedDB: idb.factory,
+      locks: broker.forClient("staged-ok"),
+    });
+    try {
+      const recovery = await stagedOk.recoverCommitted();
+      expect(recovery.index?.nodes.length).toBe(751);
+    } finally {
+      await stagedOk.close();
+    }
+
+    // Current staged DB exceeding 3 MiB rejects BEFORE JSON.parse!
+    const stagedV2TooBigChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.stagingMetadataBytes / 2 + 16;
+    idb.dbs.set("staged-v2-too-big", {
+      version: 2,
+      stores: new Map([
+        [
+          "metadata",
+          idbStore([
+            ["format", STAGED_FORMAT],
+            ["epoch", 1],
+            ["active", 1],
+            ["commit", stagedCommit],
+            [0, { json: "t".repeat(stagedV2TooBigChars), checksum: "0".repeat(64) }],
+          ]),
+        ],
+        ["journal", idbStore([])],
+        ["data", idbStore([])],
+      ]),
+      connections: new Set(),
+      pendingUpgrades: [],
+    });
+    const stagedV2Parses = await countOversizedJsonParses(stagedV2TooBigChars, async () => {
+      await expect(
+        IndexedDBStorage.openCommitted("staged-v2-too-big", {
+          indexedDB: idb.factory,
+          locks: broker.forClient("staged-big"),
+        }),
+      ).rejects.toThrow(/commit|INVALID_VFS_FORMAT/i);
+    });
+    expect(stagedV2Parses).toBe(0);
   });
 });
