@@ -1,24 +1,19 @@
 import { WorkerStartError } from "../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../link/issuance.js";
 import type { SharedLinkPlan } from "../link/image.js";
-import {
-  admitProcessObservation,
-  captureNativeReturn,
-  type ProcessObservationTransfer,
-} from "../proc/observation.js";
+import { admitProcessObservation, type ProcessObservationTransfer } from "../proc/observation.js";
 import { bindGraphicsLaunch, retainAllocationReceipts } from "./display/launch-retention.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { allocateSharedControl, type SharedControlGrant } from "../memory/control.js";
 import {
   bytes,
   type Headroom,
-  type RuntimeReservations,
   type Ticket,
   type LaunchedTicket,
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../memory/reservations.js";
-import type { ThreadAggregate, ThreadLaunchOptions } from "../thread/runtime-protocol.js";
+import type { ThreadAggregate } from "../thread/runtime-protocol.js";
 import {
   threadModuleDeclaration,
   moduleMemoryDeclarations,
@@ -26,7 +21,6 @@ import {
 } from "../memory/declarations.js";
 import type { Preview1Network } from "./preview1-network-types.js";
 import {
-  atomicsWaitAsync,
   atomicsLoad,
   BigInt64ArrayConstructor,
   reflectApply,
@@ -34,7 +28,9 @@ import {
 } from "../proc/intrinsics.js";
 import { SenderAdmission, senderRevoked } from "./process-broker/sender-admission.js";
 import { rootOutput, TerminalOutputs } from "./process-broker/terminal-outputs.js";
+import { captureSignalPolicy, CommandLaunch } from "./process-broker/command-launch.js";
 import { CommandScopes, requestSignalIfPresent } from "./process-broker/command-scopes.js";
+import { GroupAdmission } from "./process-broker/group-admission.js";
 import { WorkerImage } from "./process-broker/worker-image.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
 import { yieldTask } from "./yield-task.js";
@@ -52,10 +48,8 @@ import {
   MemoryGroups,
   type MemberLease,
   type MemoryGroupHandle,
-  type MemoryGroupPolicyOptions,
   type MemoryGroupSnapshot,
 } from "../group/state.js";
-import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
 import {
   directoryGroups,
@@ -76,17 +70,14 @@ import {
 import { type FilesystemConnection, type FilesystemIdentity, isRevoked } from "../fs/protocol.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
-import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../proc/registry.js";
-import type { ProcessIdentityAllocator } from "../proc/identity.js";
-import type { ProcessJob, ProcessRecord, ProcessTable } from "../proc/table.js";
+import type { CommandPrograms, ResolvedExecutable } from "../proc/registry.js";
+import type { ProcessJob, ProcessRecord } from "../proc/table.js";
 import {
-  type ChildExitEvent,
   type ProcessContext,
   type ProcessExit,
   type CommandProcessContext,
   type ProcessHandle,
   checkedKillSignal,
-  checkedSignal,
   checkedProcessCwd,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
@@ -107,7 +98,7 @@ import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
 } from "../proc/terminal-lifetime.js";
-import { type ProcessAdmissionEvent, type ProcessAdmissionObserver } from "../proc/admission.js";
+import { type ProcessAdmissionEvent } from "../proc/admission.js";
 import {
   confirmWorkerProcessJob,
   installWorkerBindings,
@@ -129,25 +120,15 @@ import { createRuntimeTerminalCodec } from "./runtime-terminals.js";
 import { deliveredTerminalOutput, type TerminalOutputReader } from "./terminal-output.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
-import type { SignalDelegation } from "../programs/index.js";
-import { packageIdentity } from "../programs/catalog.js";
 import { preview1Launch } from "../programs/collection.js";
-import {
-  CommandStdioError,
-  type ProcessQuery,
-  type CommandProcessRow,
-  type DelegatedSignals,
-} from "../proc/command.js";
-import type { CommandCapabilities } from "../proc/command-runner.js";
 import type { FileHandle } from "../core/filesystem.js";
 import type { OperationOwner } from "./operations/owner.js";
-import type { GuestOperationBinding, OperationBinding } from "./operations/protocol.js";
+import type { GuestOperationBinding } from "./operations/protocol.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 
 import {
   captureDescendantPreparation,
   RootDescendantPreparations,
-  type RootDescendantPreparation,
 } from "./terminal/descendant-preparation.js";
 
 export type {
@@ -156,133 +137,35 @@ export type {
   RuntimeDescendant,
 } from "./terminal/descendant-preparation.js";
 
-export interface ProcessFilesystem {
-  fork?(): FilesystemConnection;
-  connect(
-    identity: FilesystemIdentity,
-    headroom?: Headroom | null,
-    operations?: OperationBinding,
-  ): FilesystemConnection;
-  revoke(identity: FilesystemIdentity): void;
-  reap(identity: FilesystemIdentity): void;
-  quiesce(identity: FilesystemIdentity): Promise<void>;
-  sweep?(): void;
-}
-export interface ProcessController {
-  readonly signalDelegation?: SignalDelegation;
-  filesystem?: FilesystemIdentity;
-  acknowledged?(): boolean;
-  launch?(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  startFailed?(error: unknown, active: () => boolean): void | Promise<void>;
-  canConfirmExit?(): boolean;
-  quiesce?(): void | Promise<void>;
-  exited?(event: ChildExitEvent): void;
-  revoke?(): void;
-  /** Physical consumer cleanup, after its filesystem admission fence. */
-  stop?(): void | Promise<void>;
-  wake?(): void;
-  /** Release adapter ancestry after this root and its descendants no longer need it. */
-  retired?(): void;
-}
-export interface BrowserProcessBrokerOptions {
-  readonly reservations: RuntimeReservations;
-  hostIdentity?: RuntimeHostIdentity | null;
-  filesystem: ProcessFilesystem;
-  /** Injectable lazy supervisor module loader; pipe-only roots never invoke it. */
-  activate?: () => Promise<typeof import("../proc/index.js")>;
-  identities: ProcessIdentityAllocator;
-  registry: ExecutableRegistry;
-  table: ProcessTable;
-  launch(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  launchCommand?(
-    context: CommandProcessContext,
-    capabilities: CommandCapabilities,
-  ): ProcessHandle | Promise<ProcessHandle>;
-  onError?(error: unknown): void;
-  /** Opt-in metadata only; observers must not reenter process control. Exceptions are ignored. */
-  onProcessAdmission?: ProcessAdmissionObserver;
-  observeOperations?: boolean;
-  /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
-  memoryGroups?: MemoryGroupPolicyOptions;
-}
-/** "new" leads a fresh group; "inherit" joins the parent's group; a handle joins that group. */
-export type MemoryGroupLaunch = "new" | "inherit" | MemoryGroupHandle;
-/** An external root's group membership. Settle it only after the root's agent physically stopped. */
-export interface RootMemoryGroupMember {
-  readonly group: MemoryGroupHandle;
-  /** Broker-owned request field for the root worker; transfer `transfer` with it. */
-  readonly request: MemoryGroupMemberRequest;
-  readonly transfer: readonly Transferable[];
-  /** Call in finally after this root's native terminate attempt, before awaiting its end. */
-  terminating(): void;
-  /** The embedder proved its root worker physically stopped. Idempotent. */
-  stopped(): void;
-}
-export interface RuntimeRootOptions {
-  readonly memory: readonly MemoryDeclaration[] | "group";
-  readonly signalDelegation?: SignalDelegation;
-  filesystem?: FilesystemIdentity;
-  acknowledged?(): boolean;
-  /** Takes every terminal byte of this root's processes, in order. Exclusive with tryOutput. */
-  output?(fd: 1 | 2, data: Uint8Array): void;
-  /**
-   * Bounded terminal destination. Return the exact accepted prefix length, 0 to data.length.
-   * The rest stays in its writer's bounded buffer and that writer waits, like a full TTY.
-   * Call ProcessService.outputDrained(rootPid) when room returns. Exclusive with output.
-   */
-  tryOutput?(fd: 1 | 2, data: Uint8Array): number;
-  quiesce?(): void | Promise<void>;
-  stop?(): void | Promise<void>;
-  wake?(): void;
-  retired?(): void;
-  /** The kernel waits for this exact root authority before invoking run once, then enters
-   * the adapter in the same continuation. Promises from run are invalid. */
-  prepareDescendant?: RootDescendantPreparation;
-}
-export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
-  /** Module entry stays inert until its first request. A fresh worker is created on demand. */
-  workerUrl: string;
-  readonly [preview1Launch]?: true;
-  notificationWorkerUrl?: string;
-  /** Explicit internal proof profile. Source admission is still mandatory. */
-  threaded?: ThreadLaunchOptions;
-  /** Ownership moves to the broker, including all failed launch and termination paths. */
-  network?: Preview1Network;
-  graphics?: GraphicsGrant;
-  request: Omit<
-    T,
-    | "filesystem"
-    | "runtimeProcess"
-    | "startupStderr"
-    | "hostIdentity"
-    | "notifications"
-    | "memoryObservation"
-    | "observation"
-    | "terminalOutput"
-    | "memoryGroup"
-    | "controlGrant"
-    | "network"
-    | "graphics"
-  >;
-  /** Join a memory group. Admission is reserved before the Worker is constructed. */
-  memoryGroup?: MemoryGroupLaunch;
-  /** Trusted adapter-created memories in addition to the module declarations. */
-  memories?: readonly MemoryDeclaration[];
-  cleanup?(): void;
-  onMessage?(message: unknown, context: ProcessContext): void;
-  wake?(): void;
-  executableName?(name: string): string;
-}
-/** Latest sampled linear-memory bytes, retained until successful physical cleanup. */
-export interface WorkerMemoryObservation {
-  readonly pid: number;
-  readonly parentPid: number;
-  readonly rootPid: number;
-  readonly job: number;
-  readonly directory: string;
-  /** null until actual memory becomes visible; may be stale between host boundaries. */
-  readonly bytes: number | null;
-}
+import {
+  NativeObservationOwner,
+  NativeReturnFollowers,
+  nativeStopHandle,
+  observationKey,
+  ownedAdapterHandle,
+  settleStop,
+  type NativeStopHandle,
+} from "./process-broker/native-consumers.js";
+import type {
+  BrowserProcessBrokerOptions,
+  MemoryGroupLaunch,
+  ProcessController,
+  RootMemoryGroupMember,
+  RuntimeRootOptions,
+  WorkerLaunchOptions,
+  WorkerMemoryObservation,
+} from "./process-broker/contracts.js";
+export type {
+  BrowserProcessBrokerOptions,
+  MemoryGroupLaunch,
+  ProcessController,
+  ProcessFilesystem,
+  RootMemoryGroupMember,
+  RuntimeRootOptions,
+  WorkerLaunchOptions,
+  WorkerMemoryObservation,
+} from "./process-broker/contracts.js";
+
 interface PendingLaunch {
   readonly observation: ProcessObservationTransfer;
   readonly start: ProcessStartRecord;
@@ -388,19 +271,20 @@ export class BrowserProcessBroker {
   >();
   private readonly completedRoots = new Set<number>();
   private readonly commands = new CommandScopes();
+  private readonly commandLaunch: CommandLaunch;
   private readonly rootLeases = new Map<number, number>();
   private readonly controllers = new Map<number, ProcessController>();
-  private readonly signalPolicies = new Map<
-    number,
-    { controller: ProcessController; packages: ReadonlySet<object> }
-  >();
   private revokedControllers = new Set<number>();
   private quiescedControllers = new Set<number>();
   private controllerStops?: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
   private launches?: Set<number>;
   private pendingLaunches?: Map<number, PendingLaunch>;
   private readonly settledGroupAcquisitions = new Set<string>();
-  private readonly groupAdmissionWatches = new Map<SharedArrayBuffer, Int32Array>();
+  private readonly groupAdmission = new GroupAdmission(
+    (directory) => this.groupIntentsSettled(directory),
+    () => this.groups?.settleStopping(),
+    (error) => this.report(error),
+  );
   private readonly terminalOutputs: TerminalOutputs;
   private readonly registries = new Map<number, PipePublicationRegistry>();
   private readonly children = new Map<number, RuntimeChild>();
@@ -439,6 +323,13 @@ export class BrowserProcessBroker {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: WorkerProcessBroker;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
+    this.commandLaunch = new CommandLaunch(options, {
+      suspended: () => this.suspended,
+      transportFor: (pid) => this.transport.get(pid),
+      filesystem: (transport) => this.filesystem(transport),
+      controllerFor: (pid) => this.controllerFor(pid),
+      signal: (pid, signal, target) => this.publishProcessSignal(pid, signal, target),
+    });
     this.terminalOutputs = new TerminalOutputs(
       options,
       () => this.suspended,
@@ -602,7 +493,7 @@ export class BrowserProcessBroker {
       }
     };
     const invokeLauncher = (): ProcessHandle | Promise<ProcessHandle> => {
-      if ("command" in context) return this.launchCommand(context);
+      if ("command" in context) return this.commandLaunch.launch(context);
       if (command || context.execution?.kind === "host") return this.options.launch(context);
       const controller = this.controllerFor(context.pid);
       if (!controller?.launch) return this.options.launch(context);
@@ -746,106 +637,6 @@ export class BrowserProcessBroker {
       throw error;
     });
   }
-  private launchCommand(context: CommandProcessContext): ProcessHandle | Promise<ProcessHandle> {
-    const launch = this.options.launchCommand;
-    if (!launch) throw new ProcessError(45, "Host commands are unavailable");
-    const record = this.options.table.require(context.pid);
-    const rootPid = record.rootPid;
-    if (rootPid === undefined) throw new ProcessError(ProcessErrno.SRCH, "Command root is missing");
-    const root = this.options.table.require(rootPid);
-    const processes: ProcessQuery = Object.freeze({
-      snapshot: () => {
-        if (
-          this.suspended ||
-          record.revoked ||
-          root.revoked ||
-          this.options.table.get(rootPid) !== root ||
-          readOutcome(root.outcome) ||
-          readOutcome(record.outcome) ||
-          context.command.definition.admission?.aborted ||
-          this.options.table.get(record.pid) !== record
-        )
-          throw new CommandStdioError("CANCELED");
-        const rows: CommandProcessRow[] = [];
-        for (const row of this.options.table.values()) {
-          if (
-            row.rootPid !== rootPid ||
-            !row.image.request ||
-            row.revoked ||
-            row.state === "exited" ||
-            readOutcome(row.outcome)
-          )
-            continue;
-          rows.push({
-            pid: row.pid,
-            parentPid: row.parentPid,
-            executable: row.image.request.executable,
-            argv: row.image.request.argv.slice(),
-            state: row.state,
-          });
-        }
-        return rows.sort((left, right) => left.pid - right.pid);
-      },
-    });
-    const transport = this.transport.get(context.pid);
-    const identity = transport
-      ? this.filesystem(transport)
-      : this.controllerFor(context.pid)?.filesystem;
-    if (identity) context.registerRevocation(() => this.options.filesystem.revoke(identity));
-    const connectFilesystem = identity
-      ? () => {
-          if (this.suspended || record.revoked || readOutcome(record.outcome))
-            throw new CommandStdioError("CANCELED");
-          return this.options.filesystem.connect(identity);
-        }
-      : undefined;
-    return launch(context, {
-      processes,
-      signals: this.commandSignals(context, record, rootPid),
-      connectFilesystem,
-    });
-  }
-
-  private commandSignals(
-    context: CommandProcessContext,
-    holder: ProcessRecord,
-    rootPid: number,
-  ): DelegatedSignals | null {
-    const definition = context.command.definition;
-    const policy = this.signalPolicies.get(rootPid);
-    const anchor = this.options.table.get(rootPid);
-    if (
-      definition.signals !== "delegated" ||
-      !definition.owner ||
-      !policy ||
-      !anchor ||
-      !policy.packages.has(definition.owner)
-    )
-      return null;
-    const live = () =>
-      !this.suspended &&
-      !holder.revoked &&
-      !anchor.revoked &&
-      !definition.admission?.aborted &&
-      this.options.table.get(holder.pid) === holder &&
-      this.options.table.get(anchor.pid) === anchor &&
-      this.signalPolicies.get(anchor.pid) === policy &&
-      this.controllerFor(anchor.pid) === policy.controller &&
-      !readOutcome(holder.outcome) &&
-      !readOutcome(anchor.outcome);
-    return Object.freeze({
-      send: (pid: number, signal: number) => {
-        const sig = checkedSignal(signal);
-        if (!live()) return "revoked";
-        const target = this.options.table.get(pid);
-        if (!target || target.revoked || readOutcome(target.outcome)) return "missing";
-        if (target.rootPid !== anchor.pid || target === anchor) return "denied";
-        this.publishProcessSignal(pid, sig, target);
-        return "sent";
-      },
-    });
-  }
-
   /** Register an explicit adapter controller (including legacy transports), not a default adapter. */
   registerController(pid: number, controller: ProcessController): void {
     if (this.suspended) throw new Error("Process broker is disposed");
@@ -896,15 +687,12 @@ export class BrowserProcessBroker {
     const observation = admitProcessObservation(pid, reserved.outcome, root.observation);
     const admitted = { ...reserved, observation };
     this.acquireObservation(observation);
-    const packages = controller.signalDelegation?.packages;
-    const policy = packages
-      ? { controller, packages: new Set(packages.map((pkg) => packageIdentity(pkg))) }
-      : undefined;
+    const policy = captureSignalPolicy(controller);
     if (this.controllerFor(pid)) throw new Error(`Process ${pid} already has a controller`);
     this.supervisor?.createRoot(admitted);
     this.registerController(pid, controller);
     this.reservedRoots.set(pid, admitted);
-    if (policy) this.signalPolicies.set(pid, policy);
+    if (policy) this.commandLaunch.register(pid, policy);
     return pid;
   }
   /** Keep an accepted external spawn's ancestry until its asynchronous admission finishes. */
@@ -969,7 +757,7 @@ export class BrowserProcessBroker {
       this.commands.delete(pid);
       this.reservedRoots.delete(pid);
       this.preparations.removeRoot(pid);
-      this.signalPolicies.delete(pid);
+      this.commandLaunch.remove(pid);
       if (controller && this.capturedControllerStops.has(pid))
         this.retainedRootStops.set(pid, controller);
       this.controllers.delete(pid);
@@ -2225,31 +2013,8 @@ export class BrowserProcessBroker {
     if (!target) throw new ProcessError(ProcessErrno.SRCH, "parent has no memory group");
     const directory = transport.directory;
     return groups.admit(pid, workerProcessDirectoryId(transport), target, headroom, () =>
-      this.terminalGroupAdmission(directory),
+      this.groupAdmission.commit(directory),
     );
-  }
-
-  private terminalGroupAdmission(directory: SharedArrayBuffer): boolean {
-    const wake = new Int32Array(directory, 4, 1);
-    const seen = Atomics.load(wake, 0);
-    try {
-      const version = directoryAdmissionVersion(directory);
-      if (!this.groupIntentsSettled(directory)) {
-        this.deferGroupAdmission(directory, wake, seen);
-        return false;
-      }
-      commitDirectoryAdmission(directory, version);
-      this.cancelGroupAdmissionWatch(directory);
-      return true;
-    } catch (error) {
-      if (
-        !(error instanceof ProcessError) ||
-        (error.errno !== ProcessErrno.NOTSUP && !isCollectedProcess(error))
-      )
-        throw error;
-      this.deferGroupAdmission(directory, wake, seen);
-      return false;
-    }
   }
 
   private groupIntentsSettled(directory: SharedArrayBuffer): boolean {
@@ -2293,24 +2058,6 @@ export class BrowserProcessBroker {
     );
   }
 
-  private deferGroupAdmission(directory: SharedArrayBuffer, wake: Int32Array, seen: number): void {
-    if (this.groupAdmissionWatches.has(directory)) return;
-    this.groupAdmissionWatches.set(directory, wake);
-    const waiting = atomicsWaitAsync(wake, 0, seen);
-    void Promise.resolve(waiting.value)
-      .then(() => {
-        if (this.groupAdmissionWatches.get(directory) !== wake) return;
-        this.groupAdmissionWatches.delete(directory);
-        this.groups?.settleStopping();
-      })
-      .catch((error) => this.report(error));
-  }
-  private cancelGroupAdmissionWatch(directory: SharedArrayBuffer): void {
-    const wake = this.groupAdmissionWatches.get(directory);
-    if (!wake) return;
-    this.groupAdmissionWatches.delete(directory);
-    Atomics.notify(wake, 0);
-  }
   private writeStartupDiagnostic(
     pid: number,
     error: unknown,
@@ -3261,7 +3008,7 @@ export class BrowserProcessBroker {
   private clearDisposedState(): void {
     this.reservedRoots.clear();
     this.preparations.clearRoots();
-    this.signalPolicies.clear();
+    this.commandLaunch.clear();
     this.completedRoots.clear();
     this.rootLeases.clear();
     this.roots.clear();
@@ -3282,8 +3029,7 @@ export class BrowserProcessBroker {
     this.fences.clear();
     this.acquiredProcesses.clear();
     this.settledGroupAcquisitions.clear();
-    for (const directory of this.groupAdmissionWatches.keys())
-      this.cancelGroupAdmissionWatch(directory);
+    this.groupAdmission.close();
     for (const owner of this.observationOwners.values()) owner.close();
     this.terminalLifetimes.clear();
     this.stopTrackingConsumers();
@@ -3295,232 +3041,5 @@ export class BrowserProcessBroker {
     } catch {
       /* Diagnostics must not interrupt consumer fencing or cleanup. */
     }
-  }
-}
-
-async function settleStop(stop: () => void | Promise<void>, errors: unknown[]): Promise<void> {
-  try {
-    await stop();
-  } catch (error) {
-    errors.push(error);
-  }
-}
-
-/** One accepted adapter entry, including wrappers around the borrowed native Worker handle. */
-function ownedAdapterHandle(handle: ProcessHandle): ProcessHandle {
-  let stopping: Promise<void> | undefined;
-  const terminate = handle.terminate.bind(handle);
-  return {
-    terminate() {
-      if (stopping) return stopping;
-      const stopped = Promise.withResolvers<void>();
-      stopping = stopped.promise;
-      try {
-        stopped.resolve(terminate());
-      } catch (error) {
-        stopped.reject(error);
-      }
-      return stopping;
-    },
-  };
-}
-
-class NativeObservationOwner {
-  private readonly publish: () => void;
-  private readonly key: string;
-  private readonly stops = new Set<ProcessHandle>();
-  private readonly finished = Promise.withResolvers<void>();
-  private failure: { error: unknown } | undefined;
-  private consumers = 0;
-  private closed = false;
-  private admitted = false;
-  completed = false;
-  constructor(
-    transfer: ProcessObservationTransfer,
-    private readonly onComplete: () => void,
-    execution: boolean,
-  ) {
-    this.admitted = execution;
-    this.publish = captureNativeReturn(transfer);
-    this.key = observationKey(transfer);
-    void this.finished.promise.catch(() => {});
-  }
-  matches(transfer: ProcessObservationTransfer): boolean {
-    return this.key === observationKey(transfer);
-  }
-  acceptExecution(): void {
-    this.admitted = true;
-  }
-  join(): Promise<void> {
-    return this.finished.promise;
-  }
-  fail(error: unknown): void {
-    this.failure ??= { error };
-    this.finished.reject(error);
-  }
-  acquire(): () => void {
-    if (this.closed) throw new Error("Process native consumer admission is closed");
-    this.admitted = true;
-    this.consumers++;
-    let returned = false;
-    return () => {
-      if (returned) return;
-      returned = true;
-      this.consumers--;
-      this.complete();
-    };
-  }
-  addStop(handle: ProcessHandle): void {
-    this.stops.add(handle);
-  }
-  removeStop(handle: ProcessHandle): void {
-    this.stops.delete(handle);
-  }
-  async stopAll(): Promise<unknown[]> {
-    this.close();
-    const results = await Promise.allSettled(
-      Array.from(this.stops, (handle) => Promise.resolve().then(() => handle.terminate())),
-    );
-    const failures = results.filter((result) => result.status === "rejected");
-    const errors = failures.map((result) => result.reason);
-    if (this.failure && !errors.includes(this.failure.error)) errors.push(this.failure.error);
-    if (!errors.length && this.consumers !== 0)
-      errors.push(new Error("Process native consumers remain pending"));
-    return errors;
-  }
-  close(): void {
-    this.closed = true;
-    if (!this.admitted) {
-      this.finished.resolve();
-      this.onComplete();
-      return;
-    }
-    this.complete();
-  }
-  private complete(): void {
-    if (!this.closed || this.consumers !== 0 || this.completed) return;
-    this.publish();
-    this.completed = true;
-    this.finished.resolve();
-    this.onComplete();
-  }
-}
-interface NativeStopHandle extends ProcessHandle {
-  bindGroup(lease: MemberLease): void;
-  membership(): MemberLease | undefined;
-  imageReturned(): void;
-  acknowledgeReturn(): void;
-}
-type NativeStopState =
-  | { kind: "invoking"; reentrant?: ReturnType<typeof Promise.withResolvers<void>> }
-  | { kind: "returned"; result: void | Promise<void> };
-function ignoreNativeStopRejection(): void {}
-function nativeStopHandle(
-  handle: ProcessHandle,
-  terminal: TerminalProcessLifetime | undefined,
-  returned: (() => void) | undefined,
-  closeAdmission?: () => void,
-  failed?: (error: unknown) => void,
-): NativeStopHandle {
-  const terminate = handle.terminate;
-  let state: NativeStopState | undefined;
-  let group: MemberLease | undefined;
-  let groupBound = false;
-  let attempted = false;
-  const invoke = (): void | Promise<void> => {
-    try {
-      return reflectApply(terminate, handle, []) as void | Promise<void>;
-    } finally {
-      attempted = true;
-      group?.stopRequested();
-    }
-  };
-  return {
-    membership: () => group,
-    bindGroup(lease) {
-      if (groupBound) throw new Error("native consumer already has a memory group binding");
-      groupBound = true;
-      group = lease;
-      if (attempted) group.stopRequested();
-    },
-    imageReturned() {
-      if (state) return;
-      state = { kind: "returned", result: undefined };
-      returned?.();
-      group = undefined;
-    },
-    acknowledgeReturn() {
-      // A reentrant acknowledgement cannot erase a stop still invoking, pending or failed.
-      if (state) return;
-      state = { kind: "returned", result: undefined };
-      closeAdmission?.();
-      returned?.();
-      terminal?.stopped();
-      group = undefined;
-    },
-    terminate() {
-      if (state?.kind === "returned") return state.result;
-      if (state) {
-        state.reentrant ??= Promise.withResolvers<void>();
-        void state.reentrant.promise.catch(ignoreNativeStopRejection);
-        return state.reentrant.promise;
-      }
-      const invoking: Extract<NativeStopState, { kind: "invoking" }> = { kind: "invoking" };
-      state = invoking;
-      const complete = () => {
-        returned?.();
-        terminal?.stopped();
-        invoking.reentrant?.resolve();
-        group = undefined;
-      };
-      const reject = (error: unknown): never => {
-        group?.failed();
-        failed?.(error);
-        invoking.reentrant?.reject(error);
-        throw error;
-      };
-      try {
-        closeAdmission?.();
-        const result = invoke();
-        if (result)
-          return (state = {
-            kind: "returned",
-            result: result.then(complete).catch(reject),
-          }).result;
-        complete();
-        state = { kind: "returned", result: undefined };
-      } catch (error) {
-        group?.failed();
-        failed?.(error);
-        invoking.reentrant?.reject(error);
-        const result = Promise.reject(error);
-        void result.catch(ignoreNativeStopRejection);
-        state = { kind: "returned", result };
-        throw error;
-      }
-    },
-  };
-}
-
-function observationKey(transfer: ProcessObservationTransfer): string {
-  if (transfer.kind === "standalone") return `standalone:${transfer.domain}:${transfer.pid}`;
-  const domain = atomicsLoad(new BigInt64ArrayConstructor(transfer.directory, 8, 1), 0);
-  return `directory:${domain}:${transfer.slot}:${transfer.pid}`;
-}
-
-class NativeReturnFollowers {
-  private state: { kind: "pending"; callbacks: (() => void)[] } | { kind: "returned" } = {
-    kind: "pending",
-    callbacks: [],
-  };
-  follow(callback: () => void): void {
-    if (this.state.kind === "returned") return callback();
-    this.state.callbacks.push(callback);
-  }
-  returned(): void {
-    if (this.state.kind === "returned") return;
-    const callbacks = this.state.callbacks;
-    this.state = { kind: "returned" };
-    for (let index = 0; index < callbacks.length; index++) callbacks[index]!();
   }
 }
