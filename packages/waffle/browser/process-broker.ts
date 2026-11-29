@@ -12,11 +12,7 @@ import {
   captureNativeReturn,
   type ProcessObservationTransfer,
 } from "../proc/observation.js";
-import {
-  bindGraphicsLaunch,
-  graphicsLaunchRetention,
-  retainAllocationReceipts,
-} from "./display/launch-retention.js";
+import { bindGraphicsLaunch, retainAllocationReceipts } from "./display/launch-retention.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { allocateSharedControl, type SharedControlGrant } from "../memory/control.js";
 import {
@@ -42,13 +38,12 @@ import {
   reflectApply,
   isInstance,
 } from "../proc/intrinsics.js";
-import { ReadyWorkerPool } from "./worker-pool.js";
+import { WorkerImage } from "./process-broker/worker-image.js";
+import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
 import { yieldTask } from "./yield-task.js";
 import {
-  markStart,
   observeStart,
   processStartRecord,
-  startMessage,
   startSnapshot,
   type ProcessStartRecord,
   type ProcessStartState,
@@ -163,11 +158,7 @@ import {
 import type { CommandCapabilities } from "../proc/command-runner.js";
 import type { FileHandle } from "../core/filesystem.js";
 import type { OperationOwner } from "./operations/owner.js";
-import type {
-  GuestOperationBinding,
-  ObservedPreview1Bootstrap,
-  OperationBinding,
-} from "./operations/protocol.js";
+import type { GuestOperationBinding, OperationBinding } from "./operations/protocol.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 
 import {
@@ -345,12 +336,8 @@ interface RuntimeChild {
   notifications?: NotificationBridge;
   filesystem: FilesystemIdentity;
   context: ProcessContext;
-  worker?: Worker;
+  readonly workerImage?: WorkerImage;
   acknowledged: boolean;
-  /** The worker reported that its guest finished (exit, error or a worker error). */
-  guestEnded?: boolean;
-  /** Resolves a stop waiting for guestEnded (see terminateWorker). */
-  endGuest?: () => void;
   replacementAcknowledged?: boolean;
   failed: boolean;
   stopped: boolean;
@@ -369,56 +356,10 @@ interface RuntimeChild {
   output?: TerminalOutputReader;
   group?: MemberLease;
   ticket?: Ticket;
-  launched?: LaunchedTicket;
 }
 
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
-
-/**
- * How long a stop waits for a signalled guest to unwind before terminate(). A guest polling
- * runtime_proc.signal(0, 4) takes about a millisecond; this only caps one that never polls.
- */
-const STOP_UNWIND_MS = 1000;
-
-/** Messages a worker posts last, once its guest can no longer run (browser/worker.ts finish). */
-function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean {
-  return (
-    type === "exit" || type === "error" || type === "cleanup-error" || type === "observation-error"
-  );
-}
-
-function guestEnded(child: RuntimeChild): void {
-  child.guestEnded = true;
-  child.endGuest?.();
-}
-
-/** True once executable entry committed: guest code may be running on this worker. */
-function guestEntered(child: RuntimeChild): boolean {
-  try {
-    return startStatus(child.context.outcome) === 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Waits until the worker reports that its guest finished, or STOP_UNWIND_MS. No wait when no
- * guest code can be running: it never entered, already finished, or is parked in a group
- * futex wait, which SIGKILL does not wake. closeParked() closes that wait record first, so a
- * timed or sibling wake before terminate() throws instead of resuming guest code.
- */
-function guestUnwound(child: RuntimeChild): Promise<void> | undefined {
-  if (child.guestEnded || !guestEntered(child)) return;
-  if (child.group?.closeParked()) return;
-  const unwound = Promise.withResolvers<void>();
-  const cap = setTimeout(unwound.resolve, STOP_UNWIND_MS);
-  child.endGuest = unwound.resolve;
-  return unwound.promise.finally(() => {
-    clearTimeout(cap);
-    child.endGuest = undefined;
-  });
-}
 
 function senderRevoked(
   result: ReturnType<typeof readOutcome>,
@@ -2089,7 +2030,7 @@ export class BrowserProcessBroker {
   startStates(): readonly ProcessStartState[] {
     const states: ProcessStartState[] = [];
     for (const child of this.children.values()) {
-      if (child.guestEnded || child.failed || child.stopped) continue;
+      if (child.workerImage?.guestEnded || child.failed || child.stopped) continue;
       observeStart(child.start, child.memory, child.context.outcome);
       states.push(startSnapshot(child.start));
     }
@@ -2333,11 +2274,13 @@ export class BrowserProcessBroker {
     const filesystem = this.filesystem(transport);
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.launchState(context);
+    const start = launch.pending?.start ?? processStartRecord(context);
+    const workerImage = new WorkerImage(start, memory, context);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
       launch,
-      start: launch.pending?.start ?? processStartRecord(context),
+      start,
       nativeReturned: this.nativeLaunchReturns.get(context.pid),
       ticket,
       memory,
@@ -2350,6 +2293,7 @@ export class BrowserProcessBroker {
       },
       filesystem,
       context,
+      workerImage,
       acknowledged: false,
       failed: false,
       stopped: false,
@@ -2363,7 +2307,6 @@ export class BrowserProcessBroker {
     const operations = this.captureOperations(child, options, observeOperations);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
-    let worker: Worker;
     let output: TerminalOutputReader;
     try {
       this.bindPipeRegistry(transport);
@@ -2395,19 +2338,18 @@ export class BrowserProcessBroker {
       connection = this.connectWorkerFilesystem(filesystem, ticket.arena, operations);
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
-      worker = child.worker = this.workers.take(options.workerUrl);
-      markStart(child.start, "worker-constructed");
-      this.imageStops.delete(context.pid);
-      child.launched = ticket.launched();
-      if (options.graphics)
-        retainAllocationReceipts(
-          worker,
-          child.launched,
-          graphicsLaunchRetention(options.graphics),
-          (error) => this.report(error),
-        );
+      workerImage.construct(
+        this.workers,
+        options.workerUrl,
+        () => {
+          this.imageStops.delete(context.pid);
+          return ticket.launched();
+        },
+        options.graphics,
+        (error) => this.report(error),
+      );
     } catch (error) {
-      // No Worker exists yet: the group reservation returns exactly once.
+      // The group reservation has not been transferred to a Worker yet.
       child.group?.abort();
       ticket.abort();
       child.failed = true;
@@ -2434,44 +2376,17 @@ export class BrowserProcessBroker {
     const group = child.group?.launch();
     if (group) Object.assign(request, { memoryGroup: group.request });
     this.watch();
-    worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
-      startMessage(child.start, data, memory, context.outcome);
-      if (guestFinished(data?.type)) guestEnded(child);
-      this.childMessage(child, options, data);
-    };
-    worker.onerror = (event) => {
-      guestEnded(child);
-      this.childError(child, event);
-    };
-    this.postWorkerRequest(child, worker, request, group, operations);
+    workerImage.publish(request, group, operations, {
+      message: (data) => this.childMessage(child, options, data),
+      error: (event) => this.childError(child, event),
+      publicationFailed: () => {
+        child.failed = true;
+        this.disposeNotifications(child);
+        request.filesystem.port.close();
+        this.disposeNetwork(child);
+      },
+    });
     return { terminate: () => this.stopWorker(child) };
-  }
-  private postWorkerRequest(
-    child: RuntimeChild,
-    worker: Worker,
-    request: RuntimeWorkerRequest,
-    group: ReturnType<MemberLease["launch"]> | undefined,
-    operations: GuestOperationBinding | undefined,
-  ): void {
-    try {
-      if (readOutcome(child.context.outcome))
-        throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication");
-      const ports: Transferable[] = [request.filesystem.port];
-      if (request.notifications) ports.push(request.notifications.port);
-      if (request.network) ports.push(request.network.port);
-      if (request.graphics) ports.push(request.graphics.port);
-      const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
-        ? [request, operations]
-        : request;
-      worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
-      markStart(child.start, "start-posted");
-    } catch (error) {
-      child.failed = true;
-      this.disposeNotifications(child);
-      request.filesystem.port.close();
-      this.disposeNetwork(child);
-      throw error;
-    }
   }
   /** The group whose launched member runs as `pid`. Trusted embedder use only. */
   memoryGroupOf(pid: number): MemoryGroupHandle | undefined {
@@ -2557,7 +2472,7 @@ export class BrowserProcessBroker {
       return;
     }
     if (data.type === "shared-control-allocation") {
-      if (!options.graphics) child.launched?.controlAllocated(data.buffer);
+      if (!options.graphics) child.workerImage?.controlAllocated(data.buffer);
       return;
     }
     if (data.type === "observation-error") {
@@ -3058,7 +2973,7 @@ export class BrowserProcessBroker {
   private canExec(transport: WorkerProcessTransport): boolean {
     const child = this.children.get(transport.pid);
     return (
-      !!child?.worker &&
+      !!child?.workerImage?.acquired &&
       this.options.table.get(transport.pid)?.processKind === "process" &&
       this.currentChild(child) &&
       !child.threads &&
@@ -3236,7 +3151,7 @@ export class BrowserProcessBroker {
       if (errors.length) {
         // Cleanup after a failed terminate proves nothing: keep group memory and capacity.
         child.group?.failed();
-        child.launched?.failed(errors);
+        child.workerImage?.stopFailed(errors);
         throw new AggregateError(errors, "Child physical stop failed");
       }
       // The launch revocation backing stays strongly owned through physical guest stop.
@@ -3244,7 +3159,7 @@ export class BrowserProcessBroker {
       child.controllerNativeStop?.imageReturned();
       if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
       child.group?.stopped();
-      child.launched?.stopped();
+      child.workerImage?.retireAllocation();
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
@@ -3260,7 +3175,7 @@ export class BrowserProcessBroker {
     child.stopping = (fence ? fence.then(stop) : stop()).catch((error) => {
       this.observationOwners.get(child.context.pid)?.fail(error);
       child.group?.failed();
-      child.launched?.failed([error]);
+      child.workerImage?.stopFailed([error]);
       throw error;
     });
     this.imageStops.set(child.context.pid, child.stopping);
@@ -3287,40 +3202,19 @@ export class BrowserProcessBroker {
     this.disposeNetwork(child);
     if (child.graphics) await settleStop(() => child.graphics!.retired(), errors);
     if (child.notifications) await this.stopNotifications(child, errors);
-    await settleStop(() => this.terminateWorker(child), errors);
+    await settleStop(
+      () =>
+        child.workerImage?.terminate(!!child.replacing, child.group, () =>
+          this.signalStop(child.context.pid),
+        ),
+      errors,
+    );
     await settleStop(
       () => child.controllerStopping?.pending ?? child.capturedControllerStop?.(),
       errors,
     );
     await settleStop(() => child.cleanup?.(), errors);
     if (errors.length) throw new AggregateError(errors, "Child native resource stop failed");
-  }
-  private async terminateWorker(child: RuntimeChild): Promise<void> {
-    const worker = child.worker;
-    if (!worker) return;
-    let ended: void | Promise<void>;
-    // terminate() never stops a busy Wasm thread on iOS Safari and takes about 2 s on Chromium,
-    // and on WebKit it can crash the page when it lands while the guest is still calling host
-    // imports in a loop. Select SIGKILL first (no change once an outcome is settled) so a guest
-    // polling runtime_proc.signal(0, 4) or its fatal checkpoint unwinds, then give it a bounded
-    // time to report that it finished, so terminate() lands on an idle worker; a group owner
-    // can then reuse its pages (docs/host-abi.md, "Stop polling"). Exec replacement stops an
-    // old image inside its exec call and must not end the process.
-    if (!child.replacing) {
-      this.signalStop(child.context.pid);
-      // Await only a real wait: without one, terminate() stays in this synchronous step.
-      const unwinding = guestUnwound(child);
-      if (unwinding) await unwinding;
-    }
-    try {
-      ended = worker.terminate();
-    } finally {
-      child.group?.stopRequested();
-    }
-    await ended;
-    worker.onmessage = null;
-    worker.onerror = null;
-    child.worker = undefined;
   }
   private retireChildController(pid: number, child?: RuntimeChild): void {
     if (this.reservedRoots.has(pid) || this.roots.has(pid) || (!child && this.suspended)) return;
