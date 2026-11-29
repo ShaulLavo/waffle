@@ -10,7 +10,7 @@ import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-wor
 const firstPort = 32140;
 const secondPort = 32141;
 const manualPort = 32142;
-const runtime = createRuntime({ filesystem: { workerURL: "/network-fs.js", mode: "memory" } });
+const runtime = createRuntime({ workers: { fs: "/network-fs.js" } });
 const network = runtime.network();
 const guests = new Set<ReturnType<typeof networkGuest>>();
 const channel = new BroadcastChannel("listener-test");
