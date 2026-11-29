@@ -1331,20 +1331,6 @@ pub fn xargs_main(args: &[&str]) -> i32 {
 }
 
 #[cfg(target_os = "wasi")]
-pub fn initialize_cwd() -> io::Result<()> {
-    let mut bytes = vec![0; waffle_process_consumer::MAX_REQUEST_BYTES];
-    let length = waffle_process_consumer::decode_host_result("cwd", unsafe {
-        wasi_execution::cwd(bytes.as_mut_ptr(), bytes.len())
-    })
-    .map_err(io::Error::other)?;
-    let bytes = bytes
-        .get(..length as usize)
-        .ok_or_else(|| io::Error::other("invalid process cwd length"))?;
-    let path = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-    std::env::set_current_dir(path)
-}
-
-#[cfg(target_os = "wasi")]
 mod wasi_execution {
     use super::{io, Command, CommandExecutionError, CommandResult, OsStr};
     use std::collections::BTreeMap;
@@ -1354,7 +1340,6 @@ mod wasi_execution {
 
     #[link(wasm_import_module = "runtime_proc")]
     unsafe extern "C" {
-        pub(super) fn cwd(output: *mut u8, capacity: usize) -> i32;
         fn pipe(output: *mut u8) -> i32;
     }
 
