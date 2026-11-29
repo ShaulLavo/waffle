@@ -377,7 +377,7 @@ async function closedTransport(): Promise<void> {
 }
 
 async function concurrentShutdown(): Promise<void> {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/fs-worker.js" } });
+  const runtime = createRuntime({ workers: { fs: "/fs-worker.js" } });
   const asyncCall = FilesystemClient.prototype.asyncCall;
   let connection: FilesystemConnection | undefined;
   FilesystemClient.prototype.asyncCall = function (operation, ...args) {
