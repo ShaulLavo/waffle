@@ -111,7 +111,8 @@ describe("base closure", () => {
   let out = "";
   let named = "";
   let manifest: ReleaseManifest;
-  let retained: string;
+  let retained = "";
+  let receipt: ReturnType<typeof packPrograms>;
 
   beforeAll(async () => {
     named = resolve(scratch, "closure-named");
@@ -135,6 +136,8 @@ describe("base closure", () => {
       namedProgramsDirectory: named,
       out,
     });
+    retained = resolve(out, "npm");
+    receipt = packPrograms(resolve(out, "assets"), retained);
   }, 180_000);
 
   test("runtime fixture packaging preserves its explicit metadata-only network bytes", () => {
@@ -223,9 +226,6 @@ describe("base closure", () => {
   });
 
   test("the base closure retains npm archives and passes durable HTTP source readback", async () => {
-    retained = resolve(out, "npm");
-    const assets = resolve(out, "assets");
-    const receipt = packPrograms(assets, retained);
     expect(readFileSync(resolve(retained, "SHA256SUMS"), "utf8")).toBe(
       receipt.packages.map(({ sha256, filename }) => `${sha256}  ${filename}\n`).join(""),
     );
