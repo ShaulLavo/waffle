@@ -514,11 +514,12 @@ test("an owned child fence failure retains an unattempted blocker without a canc
   const sibling = f.groups().admit(90, workerProcessDirectoryId(f.root), group);
   const launched = sibling.launch();
   try {
-    const children: unknown = Reflect.get(f.broker, "children");
+    const images: object = Reflect.get(f.broker, "images");
+    const children: unknown = Reflect.get(images, "children");
     if (!(children instanceof Map)) throw new Error("missing child ownership map");
-    const stop: unknown = Reflect.get(f.broker, "stopPhysical");
+    const stop: unknown = Reflect.get(images, "stopPhysical");
     if (typeof stop !== "function") throw new Error("missing physical stop path");
-    await expect(Reflect.apply(stop, f.broker, [children.get(f.pid)])).rejects.toBeDefined();
+    await expect(Reflect.apply(stop, images, [children.get(f.pid)])).rejects.toBeDefined();
     expect(f.broker.memoryGroups()[0]?.retained).toBe(1);
     sibling.stopRequested();
     expect(Atomics.load(cells, WAIT_CLOSED)).toBe(0);
@@ -1094,7 +1095,8 @@ test("a failed captured image stop remains charged and is never retried by final
 
 test("an unclassified shared target is rejected after full module resolution", async () => {
   const f = await fixture();
-  const child = (Reflect.get(f.broker, "children") as Map<number, object>).get(f.pid)!;
+  const images: object = Reflect.get(f.broker, "images");
+  const child = (Reflect.get(images, "children") as Map<number, object>).get(f.pid)!;
   let loaded = false;
   f.registry.register("unresolved", {
     adapter: "fixture",

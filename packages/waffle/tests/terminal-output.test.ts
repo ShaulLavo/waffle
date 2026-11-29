@@ -442,7 +442,7 @@ test("the resolved terminal session path reports exact accepted prefixes to a bo
 
 /** The broker's own bookkeeping, read by the retention regression. */
 interface BrokerOutputs {
-  readonly children: Map<number, { output?: TerminalOutputReader }>;
+  readonly images: { readonly children: ReadonlyMap<number, { output?: TerminalOutputReader }> };
   readonly terminalOutputs: import("../browser/process-broker/terminal-outputs.js").TerminalOutputs;
 }
 
@@ -630,7 +630,10 @@ describe("generic preview1 Worker terminal output", () => {
     });
     try {
       const child = await shell.spawn();
-      await until(() => broker.children.get(child)?.output?.pending() === 65536, "a full budget");
+      await until(
+        () => broker.images.children.get(child)?.output?.pending() === 65536,
+        "a full budget",
+      );
       const state = shell.supervisor.get(child)!;
       setSignalDisposition(state.signalState, 15, SignalDisposition.HANDLE);
       await shell.service.kill(child, 15);
@@ -667,7 +670,7 @@ describe("generic preview1 Worker terminal output", () => {
     try {
       for (let index = 0; index < 8; index++) {
         const child = await shell.spawn();
-        const output = () => broker.children.get(child)?.output;
+        const output = () => broker.images.children.get(child)?.output;
         // The first writer fills the budget; every later one waits for credit before storing.
         await until(
           () => (index ? !!output()?.wants() : output()?.pending() === 65536),
@@ -679,8 +682,8 @@ describe("generic preview1 Worker terminal output", () => {
           code: 9,
         });
         shell.reap(child);
-        await until(() => !broker.children.has(child), "physical stop");
-        expect(broker.children.size).toBe(0);
+        await until(() => !broker.images.children.has(child), "physical stop");
+        expect(broker.images.children.size).toBe(0);
         expect(broker.terminalOutputs.snapshot(shell.pid)).toEqual({
           readers: 1,
           pending: 65536,
