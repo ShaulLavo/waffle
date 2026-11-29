@@ -17,7 +17,7 @@ const runtimeTest = {
 };
 const paths = ["/usr/bin/python", "/usr/bin/python3", "/bin/python3"];
 const nodeRoot = new URL(".", import.meta.resolve("@waffle-os/runtime"));
-const worker = new URL(import.meta.resolve("@waffle-os/runtime/workers/preview1"));
+const worker = new URL("browser/preview1-worker.js", nodeRoot);
 const files = new Map([
   ["/Lib/os.py", new TextEncoder().encode("# lifecycle fixture, not CPython\n")],
   [

@@ -86,7 +86,7 @@ test(
     const launcher: GuestLauncher = (guest, service) => {
       launches.push(guest);
       return service.launchWorker(guest, {
-        worker: import.meta.resolve("@waffle-os/runtime/workers/preview1"),
+        worker: new URL("browser/preview1-worker.js", nodeRoot),
         request: {
           module: guest.module,
           args: guest.request.argv,
