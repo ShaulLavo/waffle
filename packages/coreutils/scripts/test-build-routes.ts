@@ -11,7 +11,12 @@ import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts";
 import { buildFamilyPrograms } from "./build-family.ts";
 import { buildWc } from "./build-wc.ts";
 import type { prepareProgramLocales } from "../../../tools/program-locales/prepare.ts";
-import { coreutilsNames, coreutilsPackageNames } from "./programs.ts";
+import {
+  coreutilsNames,
+  coreutilsPackageNames,
+  utilityNames,
+  verificationOptions,
+} from "./programs.ts";
 
 function environment(recipe: WasiBuildRecipe, target: string) {
   assert.deepEqual(recipe, familyRecipe);
@@ -51,11 +56,12 @@ function verifier(calls: { path: string; options: WasiGuestVerification }[]) {
 test("coreutils Cargo route uses the singular recipe and verifies every bin", () => {
   const { calls, execute } = capture();
   const checks: { path: string; options: WasiGuestVerification }[] = [];
-  buildFamilyPrograms(
-    ["-p", "waffle-coreutils", "--bins", "--features", "cooperative-wasi"],
-    coreutilsPackageNames,
-    { execute, environment, locales, verifier: verifier(checks) },
-  );
+  buildFamilyPrograms(["-p", "waffle-coreutils", "--bins"], coreutilsPackageNames, {
+    execute,
+    environment,
+    locales,
+    verifier: verifier(checks),
+  });
   assert.equal(calls.length, coreutilsPackageNames.length);
   assert.equal(calls[0].command, "flock");
   assert.equal(calls[0].env.WAFFLE_PROGRAM_LOCALE_INPUTS, coreutilsPackageNames[0]);
@@ -70,7 +76,7 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     "-j2",
   ]);
   assert.equal(calls[0].env.CARGO_ENCODED_RUSTFLAGS, "fixture-flags");
-  assert.equal(checks.length, 15);
+  assert.equal(checks.length, 10);
   assert.deepEqual(
     calls.map((call) => call.env.WAFFLE_PROGRAM_LOCALE_INPUTS),
     coreutilsPackageNames.map((name) => (usesProgramCatalogs(name) ? name : undefined)),
@@ -81,11 +87,11 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     coreutilsPackageNames.map((name) => ["-p", "waffle-coreutils", "--bin", name]),
   );
   for (const check of checks) {
-    const cooperative = /\/(?:cat|mkdir|seq|tail)\.wasm$/.test(check.path);
-    assert.equal(
-      check.options.filesystemAdapter,
-      cooperative ? "waffle_program_support::runtime::wasi" : undefined,
-    );
+    assert.equal(check.options.filesystemAdapter, undefined);
+    assert.equal(check.options.commandCwd, undefined);
+  }
+  for (const name of utilityNames) {
+    assert.deepEqual(verificationOptions(name), { commandCwd: "shared" });
   }
 });
 
@@ -116,7 +122,7 @@ test("artifact receipts preserve names, source identity, verification and stagin
       writeFileSync(resolve(release, `${name}.wasm`), name);
       if (!usesProgramCatalogs(name)) continue;
       const sha256 = createHash("sha256").update(name).digest("hex");
-      const version = ["head", "sort", "uniq"].includes(name) ? "0.12.0" : "0.13.0";
+      const version = ["sort", "uniq"].includes(name) ? "0.12.0" : "0.13.0";
       const keys = selectCatalogs(name, version);
       const source = keys.map((key) => `"${key}" => Some(""),\n`).join("");
       const generated = createHash("sha256").update(source).digest("hex");

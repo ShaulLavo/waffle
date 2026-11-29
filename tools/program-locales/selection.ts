@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 
 const gitUtilities = new Set([
+  "cat",
   "echo",
+  "head",
   "ls",
   "env",
   "cut",
+  "mkdir",
+  "seq",
+  "tail",
   "tr",
   "wc",
   "touch",
@@ -34,18 +39,8 @@ const checksumCommon = new Set([
   "sha384sum",
   "sha512sum",
 ]);
-const registryUtilities = new Set(["head", "sort", "uniq"]);
-const commonOnly = new Set([
-  "clear",
-  "cat",
-  "mkdir",
-  "seq",
-  "tail",
-  "which",
-  "find",
-  "xargs",
-  "sed",
-]);
+const registryUtilities = new Set(["sort", "uniq"]);
+const commonOnly = new Set(["clear", "which", "find", "xargs", "sed"]);
 
 export function selectCatalogs(program: string, version: string): string[] {
   assert.ok(
