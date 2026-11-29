@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compileGlob } from "../fs/glob.js";
+import { compileGlob } from "../fs/traversal/glob.js";
 import type { GlobPattern } from "../fs/walk.js";
 
 const cases: readonly [GlobPattern["kind"], string, string, boolean][] = [

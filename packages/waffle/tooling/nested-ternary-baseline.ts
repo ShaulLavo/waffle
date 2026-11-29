@@ -22,7 +22,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
     "fe7462a9611a",
   ],
   "fs/indexeddb.ts": ["694e4b956a42", "f83036b0cea8"],
-  "fs/memory.ts": ["5e4c7c9a9b55", "5e4c7c9a9b55"],
   "fs/multitab-backend.ts": ["67af7fcfcab8"],
   "fs/namespace-projection-table.ts": [
     "3ea328cd7d1e",
