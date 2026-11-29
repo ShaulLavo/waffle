@@ -484,11 +484,9 @@ function classifyFailure(run: SampleRun, error: unknown): void {
   const controllerInterrupted =
     lifecycle.controllerInterrupted &&
     /Target page, context or browser has been closed/i.test(message);
-  sample.state = /identity table exhausted|errno 51|errno 48|ENOSPC|QuotaExceeded/i.test(message)
-    ? "deferred/not measured"
-    : controllerInterrupted
-      ? "invalid environment"
-      : "failed correctness";
+  if (/identity table exhausted|errno 51|errno 48|ENOSPC|QuotaExceeded/i.test(message))
+    sample.state = "deferred/not measured";
+  else sample.state = controllerInterrupted ? "invalid environment" : "failed correctness";
   sample.reason = controllerInterrupted ? `controller-interrupted: ${message}` : message;
   sample.observations = {
     ...sample.observations,

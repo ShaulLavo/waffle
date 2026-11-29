@@ -7,15 +7,16 @@ export const MAX_ACCESS_REQUESTS = 64;
 /** Both process adapters expose the same signed WASI result for admission errors. */
 export function executableAccessResult(error: unknown): number {
   const code = (error as { code?: string } | null)?.code;
-  return -(code === "ENOENT"
-    ? 44
-    : code === "EACCES"
-      ? 2
-      : code === "ENOTDIR"
-        ? 54
-        : code === "ELOOP"
-          ? 32
-          : error instanceof ProcessError
-            ? error.errno
-            : errno(error));
+  switch (code) {
+    case "ENOENT":
+      return -44;
+    case "EACCES":
+      return -2;
+    case "ENOTDIR":
+      return -54;
+    case "ELOOP":
+      return -32;
+    default:
+      return -(error instanceof ProcessError ? error.errno : errno(error));
+  }
 }
