@@ -79,6 +79,25 @@ type GuestReply =
     }
   | { revoked: number[]; pending: boolean };
 
+test("client disposal stops a pending watch and lets the service reap it", async () => {
+  const pair = createFilesystemConnection();
+  const backend = new MemoryBackend();
+  const service = new FilesystemService(backend);
+  service.connect(pair.server);
+  const page = hostFilesystemClient(service, pair);
+  try {
+    const root = await page.asyncCall("preopen", ["/"]);
+    const watch = await page.watch(root);
+    const read = watch.next();
+    page.dispose();
+    expect(await read).toMatchObject({ kind: "closed" });
+  } finally {
+    page.dispose();
+    await service.shutdown();
+  }
+  expect(backend.shared.watch.active).toBe(false);
+});
+
 test("a force-terminated guest's import watches return the root to zero subscriptions", async () => {
   const pair = createFilesystemConnection();
   const backend = new MemoryBackend();

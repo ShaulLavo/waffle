@@ -516,9 +516,7 @@ export class FilesystemClient implements FileSystem {
     return watcher;
   }
   private clearDisposedCaches(): void {
-    setForEach(this.watchers, (watcher) => {
-      void watcher.close();
-    });
+    setForEach(this.watchers, (watcher) => watcher.stopReads());
     this.io.clear();
     this.stats.clear();
     this.paths.clear();
