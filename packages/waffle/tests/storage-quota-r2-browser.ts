@@ -1,4 +1,4 @@
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
+import { CHUNK_SIZE } from "../fs/storage/indexeddb-chunks.js";
 import { PersistentBackend } from "../fs/persistent.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { storedTimes } from "../testing/fixtures/file-times.js";

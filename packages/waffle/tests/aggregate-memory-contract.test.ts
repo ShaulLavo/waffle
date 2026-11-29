@@ -9,7 +9,7 @@ import {
   type MemoryBackingSpec,
 } from "../fs/memory-budget";
 import { nextReservation } from "../fs/file-identity";
-import { preparePayload } from "../fs/indexeddb-chunks";
+import { preparePayload } from "../fs/storage/indexeddb-chunks";
 import {
   snapshotBatch,
   type PayloadRetention,

@@ -65,7 +65,7 @@ import {
   type PreparedDurableGroup,
   validateGroup,
 } from "../fs/safe-staging.js";
-import { preparePayload } from "../fs/indexeddb-chunks.js";
+import { preparePayload } from "../fs/storage/indexeddb-chunks.js";
 import {
   encodeWorkspaceArchive,
   importWorkspaceArchive,

@@ -55,7 +55,7 @@ import {
   initialEnvelope,
   operationKey,
 } from "../fs/safe-staging.js";
-import { CHUNK_SIZE, preparePayload } from "../fs/indexeddb-chunks.js";
+import { CHUNK_SIZE, preparePayload } from "../fs/storage/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
   IndexedDBStorageBusyError,
