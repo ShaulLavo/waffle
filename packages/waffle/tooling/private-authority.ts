@@ -899,12 +899,9 @@ function inferNode(
   else if (ast.isImportSpecifier(node)) result = inferImport(context, node);
   else if (ast.isIdentifier(node)) {
     const declared = lookupInference(context, node, node.text);
-    result =
-      declared && ast.isFunctionDeclaration(declared)
-        ? new Set(["Function"])
-        : declared
-          ? inferNode(context, declared, seen)
-          : new Set([node.text]);
+    if (!declared) result = new Set([node.text]);
+    else if (ast.isFunctionDeclaration(declared)) result = new Set(["Function"]);
+    else result = inferNode(context, declared, seen);
   } else if (node.kind === ast.SyntaxKind.ThisKeyword) result = inferThis(node);
   else if (ast.isNewExpression(node)) result = inferNew(context, node, seen);
   else if (ast.isArrayLiteralExpression(node)) result = inferArrayLiteral(context, node, seen);

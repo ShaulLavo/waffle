@@ -40,7 +40,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "fs/workspace-archive.ts": ["0ef8f043eedf", "602f3178ed22", "ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
   "tests/installer-symlinks-readlink.test.ts": ["624dd6e10e5f"],
-  "tooling/private-authority.ts": ["5469d705e413"],
 };
 
 interface OxlintConfig {
