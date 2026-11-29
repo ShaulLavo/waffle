@@ -1,3 +1,5 @@
+import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
+import { DescriptorTransport, filesystemIdentity } from "./process-broker/descriptor-transport.js";
 import { requireGroupPlan } from "../link/issuance.js";
 import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
@@ -5,16 +7,12 @@ import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
 import { bytes, type Headroom } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
-import {
-  atomicsLoad,
-  BigInt64ArrayConstructor,
-  reflectApply,
-  isInstance,
-} from "../proc/intrinsics.js";
+import { atomicsLoad, BigInt64ArrayConstructor, reflectApply } from "../proc/intrinsics.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
 import { TerminalOutputs } from "./process-broker/terminal-outputs.js";
 import { CommandLaunch } from "./process-broker/command-launch.js";
-import { CommandScopes, requestSignalIfPresent } from "./process-broker/command-scopes.js";
+import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-dispatch.js";
+import { CommandScopes } from "./process-broker/command-scopes.js";
 import { ProcessImages, type ImageControllerBindings } from "./process-broker/process-images.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupAdmission } from "./process-broker/group-admission.js";
@@ -27,7 +25,6 @@ import {
   type ProcessStartState,
 } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
-import { drainDiagnostic } from "./diagnostic.js";
 import {
   MemoryGroups,
   type MemberLease,
@@ -35,28 +32,21 @@ import {
   type MemoryGroupSnapshot,
 } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
-import {
-  directoryProcesses,
-  peekDirectoryJob,
-  peekDirectoryProcess,
-  isCollectedProcess,
-} from "../proc/directory.js";
+import { directoryProcesses } from "../proc/directory.js";
 import { controlLoad } from "../proc/control.js";
 import { type FilesystemIdentity, isRevoked } from "../fs/protocol.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
 import type { CommandPrograms } from "../proc/registry.js";
-import type { ProcessJob, ProcessRecord } from "../proc/table.js";
 import {
   type ProcessContext,
   type CommandProcessContext,
   type ProcessHandle,
-  checkedKillSignal,
   ProcessErrno,
   ProcessError,
 } from "../proc/types.js";
-import { requestSignal, type SignalTransport } from "../proc/signals.js";
-import { OutcomeCell, claimOutcome, readOutcome } from "../proc/outcome.js";
+import { type SignalTransport } from "../proc/signals.js";
+import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   captureTerminalLifetime,
@@ -67,14 +57,10 @@ import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
-  type WorkerDescriptorCodec,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
-import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes.js";
-import { createRuntimeTerminalCodec } from "./runtime-terminals.js";
-import { deliveredTerminalOutput } from "./terminal-output.js";
 import type { RuntimeWorkerRequest } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { FileHandle } from "../core/filesystem.js";
@@ -146,6 +132,7 @@ export class BrowserProcessBroker {
   private readonly pipes: WorkerPipeBroker;
   private readonly workers = new ReadyWorkerPool();
   private readonly rootDirectories: RootDirectories;
+  private readonly signals: SignalDispatch;
   private readonly commands = new CommandScopes();
   private readonly commandLaunch: CommandLaunch;
   private readonly controllers = new Map<number, ProcessController>();
@@ -166,9 +153,9 @@ export class BrowserProcessBroker {
   #operationsUnavailable = false;
   private readonly launchStates = new WeakMap<object, RuntimeLaunch>();
   private readonly fences = new Map<number, Promise<void>>();
-  private readonly startupDiagnostics = new Set<Promise<void>>();
+  private readonly diagnostics: StartupDiagnostics;
   private readonly admission: SenderAdmission;
-  private cleanupCodec?: WorkerDescriptorCodec;
+  private readonly descriptors: DescriptorTransport;
   private readonly acquiredProcesses = new Map<number, string>();
   private readonly retainedRootStops = new Map<number, ProcessController>();
   private readonly capturedControllerRevocations = new Map<number, () => void>();
@@ -178,13 +165,12 @@ export class BrowserProcessBroker {
   private readonly observationOwners = new Map<number, NativeObservationOwner>();
   private readonly neverConstructed = new WeakMap<object, number>();
   private readonly nativeLaunchReturns = new Map<number, () => void>();
-  private readonly replacementDiagnostics = new WeakSet<object>();
   private readonly terminalLifetimes = new Map<number, TerminalProcessLifetime>();
   private groups?: MemoryGroups;
   private rootGroups?: Map<number, MemberLease>;
   private readonly stopTrackingConsumers: () => void;
   private readonly accesses = new WorkerExecutableAccess({
-    active: (sender) => !this.suspended && !isRevoked(this.filesystem(sender)),
+    active: (sender) => !this.suspended && !isRevoked(filesystemIdentity(sender)),
     check: async (_sender, path, cwd, active) => {
       await this.options.registry.check(path, cwd, active);
       return 0;
@@ -196,9 +182,9 @@ export class BrowserProcessBroker {
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
       transportFor: (pid) => this.transport.get(pid),
-      filesystem: (transport) => this.filesystem(transport),
+      filesystem: (transport) => filesystemIdentity(transport),
       controllerFor: (pid) => this.controllerFor(pid),
-      signal: (pid, signal, target) => this.publishProcessSignal(pid, signal, target),
+      signal: (pid, signal, target) => this.signals.publishProcessSignal(pid, signal, target),
     });
     this.terminalOutputs = new TerminalOutputs(
       options,
@@ -214,10 +200,11 @@ export class BrowserProcessBroker {
     });
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
+    this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
-      codec: (transport) => this.descriptorCodec(transport),
-      discard: (token) => this.discardCodec().discard(token),
+      codec: (transport) => this.descriptors.forProcess(transport),
+      discard: (token) => this.descriptors.discard().discard(token),
       onPipe: (handle) =>
         this.pipes.attach(handle as import("../proc/pipes.js").PipeEndpointHandle),
       pumpPipes: () => this.pipes.pump(),
@@ -231,7 +218,7 @@ export class BrowserProcessBroker {
       retireRejected: (transport) => this.retireRejectedCommand(transport),
       canExec: (transport) => this.images.canExec(transport),
       discardExec: (transport) => {
-        const filesystem = this.filesystem(transport);
+        const filesystem = filesystemIdentity(transport);
         this.options.filesystem.revoke(filesystem);
         if (this.commands.contains(transport)) return this.options.filesystem.quiesce(filesystem);
         this.options.filesystem.reap(filesystem);
@@ -255,25 +242,32 @@ export class BrowserProcessBroker {
         acquireObservation: (observation) => this.acquireObservation(observation),
         retainObservation: (pid) => this.observationOwners.get(pid)?.acquire(),
         retireReadyRoots: () => this.retireRoots(),
-        filesystem: (transport) => this.filesystem(transport),
+        filesystem: (transport) => filesystemIdentity(transport),
         acquireProcess: (transport) => this.acquireProcess(transport),
         acquireController: (pid) => this.acquireController(pid),
         revokeController: (pid) => this.revokeController(pid),
         revokeRuntimeProcess: (pid) => this.revokeRuntimeProcess(pid),
-        descriptorCodec: (transport) => this.descriptorCodec(transport),
+        descriptorCodec: (transport) => this.descriptors.forProcess(transport),
         report: (error) => this.report(error),
       },
     );
+    this.signals = new SignalDispatch(options, this.rootDirectories, {
+      suspended: () => this.suspended,
+      supervisor: () => this.supervisor,
+      revoke: (pid) => this.revokeRuntimeProcess(pid),
+      wake: () => this.wake(),
+      report: (error) => this.report(error),
+    });
     this.admission = new SenderAdmission(this.transport, this.commands, options, {
       suspended: () => this.suspended,
-      filesystem: (sender) => this.filesystem(sender),
+      filesystem: (sender) => filesystemIdentity(sender),
       keepsDirectory: (directory) =>
         Array.from(this.rootDirectories.transports()).some(
           (root) => workerProcessDirectoryId(root) === directory,
         ),
       accessFor: (pid) => this.images.accessFor(pid) ?? this.accesses,
       revoke: (pid, directory) => this.revokeRuntimeProcess(pid, directory),
-      discardCodec: () => this.discardCodec(),
+      discardCodec: () => this.descriptors.discard(),
       quiesceUnstarted: (transport) => this.quiesceUnstarted(transport),
       retireRejectedCommand: (transport) => this.retireRejectedCommand(transport),
       report: (error) => this.report(error),
@@ -292,7 +286,7 @@ export class BrowserProcessBroker {
       },
       {
         suspended: () => this.suspended,
-        filesystem: (transport) => this.filesystem(transport),
+        filesystem: (transport) => filesystemIdentity(transport),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
@@ -311,12 +305,23 @@ export class BrowserProcessBroker {
         finalizeProcess: (pid) => this.finalizeProcess(pid),
         retireController: (pid, controller) => this.retireChildController(pid, { controller }),
         quiesceProcess: (pid) => this.quiesceProcess(pid),
-        signalStop: (pid) => this.signalStop(pid),
+        signalStop: (pid) => this.signals.signalStop(pid),
         watch: () => this.watch(),
         report: (error) => this.report(error),
         runtimeMessage: (message, pid) => this.runtimeMessage(message, pid),
         rejectRuntimeMessage: (message, pid, reason) =>
           this.rejectRuntimeMessage(message, pid, reason),
+      },
+    );
+    this.diagnostics = new StartupDiagnostics(
+      options,
+      this.admission,
+      this.transport,
+      this.images,
+      {
+        suspended: () => this.suspended,
+        controllerFor: (pid) => this.controllerFor(pid),
+        report: (error) => this.report(error),
       },
     );
     this.stopTrackingConsumers = options.table.onRemove((record) => {
@@ -347,19 +352,19 @@ export class BrowserProcessBroker {
           stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
           commitReplacement: (pid, generation, resolved) =>
             this.images.commitReplacement(pid, generation, resolved),
-          replacementFailed: (pid, error) => this.reportReplacementFailure(pid, error),
+          replacementFailed: (pid, error) => this.diagnostics.replacementFailed(pid, error),
           staleImage: (pid) => {
             const record = this.options.table.get(pid);
             if (record) this.admission.traceProcess(record, "dropped", "stale-image");
           },
-          startFailed: (pid, error, active) => this.writeStartupDiagnostic(pid, error, active),
+          startFailed: (pid, error, active) => this.diagnostics.startFailed(pid, error, active),
           onError: (error) => this.report(error),
         }));
         supervisor.onChildExit((event) => {
           this.revokeRuntimeProcess(event.pid);
           const transport = this.transport.get(event.pid);
           if (transport && !this.images.acknowledged(event.pid))
-            this.options.filesystem.revoke(this.filesystem(transport));
+            this.options.filesystem.revoke(filesystemIdentity(transport));
           void (async () => {
             try {
               this.controllerFor(event.pid)?.exited?.(event);
@@ -711,59 +716,6 @@ export class BrowserProcessBroker {
     this.pipes.pump();
   }
 
-  private filesystem(transport: WorkerProcessTransport): FilesystemIdentity {
-    const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)
-      ?.filesystem;
-    if (
-      !identity ||
-      typeof identity !== "object" ||
-      !Number.isSafeInteger(identity.owner) ||
-      identity.owner <= 0 ||
-      ![
-        identity.epoch,
-        identity.signal,
-        identity.shared,
-        identity.capabilities,
-        identity.sections,
-        identity.ownerStates,
-        identity.requestBudget,
-      ].every((buffer) => buffer instanceof SharedArrayBuffer && buffer.byteLength >= 4) ||
-      identity.ownerStates.byteLength < (identity.owner + 1) * 4 ||
-      !Array.isArray(identity.revocations) ||
-      !identity.revocations.length ||
-      !identity.revocations.every(
-        (buffer) => buffer instanceof SharedArrayBuffer && buffer.byteLength >= 4,
-      ) ||
-      !Array.isArray(identity.segments) ||
-      !identity.segments.every((buffer) => buffer instanceof SharedArrayBuffer) ||
-      !Array.isArray(identity.reservations) ||
-      !Number.isFinite(identity.maxBytes)
-    )
-      throw new TypeError("runtime process has no valid filesystem identity");
-    return identity;
-  }
-  private descriptorCodec(transport: WorkerProcessTransport) {
-    return this.pipes.codec(
-      createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(this.filesystem(transport), undefined, () =>
-          this.options.filesystem.sweep?.(),
-        ),
-        output: deliveredTerminalOutput((target, data) => {
-          const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid);
-          return destination ? destination(target, data) : data.length;
-        }),
-      }),
-    );
-  }
-  private discardCodec() {
-    return (this.cleanupCodec ??= this.pipes.codec(
-      createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(undefined, undefined, () =>
-          this.options.filesystem.sweep?.(),
-        ),
-      }),
-    ));
-  }
   private processLifetime(transport: WorkerProcessTransport): string {
     return `${workerProcessDirectoryId(transport)}:${transport.slot}:${transport.pid}`;
   }
@@ -904,7 +856,7 @@ export class BrowserProcessBroker {
     const acquired = this.acquiredProcesses.get(transport.pid) === this.processLifetime(transport);
     let filesystem: FilesystemIdentity | undefined;
     try {
-      filesystem = this.filesystem(transport);
+      filesystem = filesystemIdentity(transport);
     } catch (error) {
       // Invalid metadata proves nothing about an acquired consumer, but foreign PID
       // aliases never inherit a local lifetime's physical cleanup obligations.
@@ -1097,7 +1049,7 @@ export class BrowserProcessBroker {
     if (state.parentPid !== context.parentPid || state.job !== context.job)
       throw new Error("process context does not match its admitted transport");
     if (readOutcome(context.outcome)) throw new Error("process has already exited");
-    const filesystem = this.filesystem(transport);
+    const filesystem = filesystemIdentity(transport);
     if (isRevoked(filesystem)) throw new Error("process filesystem is revoked");
     return Object.freeze({ filesystem, directory });
   }
@@ -1234,44 +1186,6 @@ export class BrowserProcessBroker {
     );
   }
 
-  private writeStartupDiagnostic(
-    pid: number,
-    error: unknown,
-    active: () => boolean,
-  ): void | Promise<void> {
-    const record = this.options.table.get(pid);
-    if (record?.state === "starting")
-      this.admission.traceProcess(record, "rejected", "start-failed");
-    // Host spawns can also have a bookkeeping parent. Only an admitted runtime_proc child
-    // has a parent consuming START_FAILED; keep its full diagnostic on the host, not fd 2.
-    const runtimeChild =
-      record !== undefined && record.parentPid !== 0 && this.transport.get(pid) !== undefined;
-    if (runtimeChild) this.report(error);
-    const controller = this.controllerFor(pid);
-    if (controller?.startFailed) return controller.startFailed(error, active);
-    if (runtimeChild) return;
-    const stderr = this.images.diagnosticStderr(pid) ?? record?.image.descriptors.get(2)?.resource;
-    if (stderr?.kind !== "pipe" && stderr?.kind !== "terminal") return;
-    const bytes = new TextEncoder().encode(`runtime: process start failed: ${String(error)}\n`);
-    const write = stderr.tryWrite;
-    if (!write)
-      throw new ProcessError(
-        ProcessErrno.NOTSUP,
-        "startup diagnostic requires immediate stderr writes",
-      );
-    const pending = drainDiagnostic(
-      bytes,
-      (bytes) => write.call(stderr, [bytes]),
-      () => active() && !this.suspended,
-    );
-    if (pending) {
-      // Await only our cancellable drains during broker teardown, never an arbitrary adapter
-      // promise. The supervisor explicitly retires custom sink ownership on disposal.
-      this.startupDiagnostics.add(pending);
-      void pending.finally(() => this.startupDiagnostics.delete(pending)).catch(() => {});
-    }
-    return pending;
-  }
   private collectRuntimeProcess(pid: number, directory?: string): void {
     for (const [rootPid, transport] of this.rootDirectories.entries()) {
       if (directory !== undefined && workerProcessDirectoryId(transport) !== directory) continue;
@@ -1341,7 +1255,7 @@ export class BrowserProcessBroker {
     } else {
       const transport = this.transport.get(pid);
       if (transport) {
-        const filesystem = this.filesystem(transport);
+        const filesystem = filesystemIdentity(transport);
         // An adapter acknowledgement covers only its own identity, not another transport.
         if (!controller?.filesystem || filesystem.sections !== controller.filesystem.sections) {
           pending.push(this.options.filesystem.quiesce(filesystem));
@@ -1445,12 +1359,6 @@ export class BrowserProcessBroker {
     if (this.preparations.blocksReplacement(pid, directory))
       throw new ProcessError(ProcessErrno.NOTSUP, "same-directory preparation is unresolved");
   }
-  private reportReplacementFailure(pid: number, error: unknown): void {
-    const image = this.options.table.get(pid)?.image;
-    if (image && this.replacementDiagnostics.has(image)) return;
-    if (image) this.replacementDiagnostics.add(image);
-    this.report(error);
-  }
   private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
     await this.images.stopReplacing(pid, generation);
     if (!active()) return;
@@ -1535,126 +1443,25 @@ export class BrowserProcessBroker {
     await owner?.join();
   }
   private states() {
-    return Array.from(this.rootDirectories.transports()).flatMap((root) =>
-      Array.from(directoryProcesses(root.directory)),
-    );
-  }
-  private isDirectoryBackedJob(entry: ProcessJob): boolean {
-    if (entry.shared) return true;
-    const leader =
-      entry.leaderPid === undefined ? undefined : this.options.table.get(entry.leaderPid);
-    return leader !== undefined && isInstance(leader.outcome, OutcomeCell);
-  }
-  private hasProcess(pid: number): boolean {
-    for (const root of this.rootDirectories.transports())
-      if (peekDirectoryProcess(root.directory, pid)) return true;
-    const record = this.options.table.get(pid);
-    if (record && !isInstance(record.outcome, OutcomeCell)) return true;
-    const reserved = this.rootDirectories.reserved(pid);
-    return reserved !== undefined && !isInstance(reserved.outcome, OutcomeCell);
-  }
-  private hasJob(
-    job: number,
-    reserved: readonly { pid: number; signals: SignalTransport }[],
-  ): boolean {
-    if (reserved.length > 0) return true;
-    for (const root of this.rootDirectories.transports())
-      if (peekDirectoryJob(root.directory, job)) return true;
-    const entry = this.options.table.job(job);
-    if (entry && !this.isDirectoryBackedJob(entry)) return true;
-    for (const root of this.rootDirectories.reservations())
-      if (root.job === job && !isInstance(root.outcome, OutcomeCell)) return true;
-    return false;
+    return this.signals.states();
   }
   async kill(pid: number, signal: number): Promise<void> {
-    const sig = checkedKillSignal(signal);
-    if (sig === 0) {
-      if (this.suspended || this.hasProcess(pid)) return;
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-    }
-    const found = this.publishProcessSignal(pid, sig);
+    const selection = this.signals.selectProcess(pid, signal);
+    if (!selection) return;
+    const { signal: sig, found } = selection;
     const supervisor = await this.ready();
     if (this.suspended) return;
     if (supervisor.get(pid)) supervisor.observeSignal(pid, sig);
     else if (!found) supervisor.kill(pid, sig);
-  }
-  private publishProcessSignal(pid: number, signal: number, captured?: ProcessRecord): boolean {
-    const target =
-      captured ??
-      this.states().find((state) => state.pid === pid)?.signals ??
-      this.options.table.get(pid) ??
-      this.rootDirectories.reserved(pid);
-    if (!target) return false;
-    requestSignal(target, signal);
-    if (readOutcome(target.outcome)?.kind === "signaled") this.revokeRuntimeProcess(pid);
-    this.wake();
-    if (captured && this.supervisor?.get(pid) === captured)
-      this.supervisor.observeSignal(pid, signal);
-    return true;
-  }
-  /**
-   * A physical stop's SIGKILL is a courtesy to a polling guest: if publishing it throws, the
-   * stop reports that and goes on, so the worker is still fenced and terminated.
-   */
-  private signalStop(pid: number): void {
-    try {
-      this.publishStopSignal(pid);
-    } catch (error) {
-      this.report(error);
-    }
-  }
-  /** Publication only, as at disposal: no revocation, supervisor callback or wake. */
-  private publishStopSignal(pid: number): void {
-    const target =
-      this.states().find((state) => state.pid === pid)?.signals ??
-      this.options.table.get(pid) ??
-      this.rootDirectories.reserved(pid);
-    if (target) requestSignalIfPresent(target, 9);
   }
   async killJob(
     job: number,
     signal: number,
     reserved: readonly { pid: number; signals: SignalTransport }[] = [],
   ): Promise<void> {
-    const sig = checkedKillSignal(signal);
-    if (sig === 0) {
-      if (this.suspended || this.hasJob(job, reserved)) return;
-      throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`);
-    }
-    const states = this.states().filter((state) => state.job === job);
-    const seen = new Set(states.map((state) => state.pid));
-    const records = Array.from(this.options.table.values()).filter(
-      (record) => record.job === job && !seen.has(record.pid),
-    );
-    // Generic reservations and admitted legacy processes select all terminal winners before
-    // any callback can revoke capabilities. Observation never publishes the signal twice.
-    for (const state of states) requestSignalIfPresent(state.signals, sig);
-    for (const record of records) requestSignalIfPresent(record, sig);
-    const published = new Set(
-      states.map((state) => state.pid).concat(records.map((record) => record.pid)),
-    );
-    const roots = Array.from(this.rootDirectories.reservations()).filter(
-      (root) => root.job === job && !published.has(root.pid),
-    );
-    const reservations = roots
-      .map<{ pid: number; signals: SignalTransport }>((root) => ({ pid: root.pid, signals: root }))
-      .concat(reserved);
-    for (const target of reservations)
-      if (!published.has(target.pid)) {
-        requestSignalIfPresent(target.signals, sig);
-        published.add(target.pid);
-      }
-    // Directory reservations can own pipe endpoints before a spawn message reaches the
-    // supervisor. Freeze those rows too, after every member has selected its outcome.
-    for (const state of states) {
-      try {
-        if (readOutcome(state.signals.outcome)?.kind === "signaled")
-          this.revokeRuntimeProcess(state.pid);
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
-    this.wake();
+    const selection = this.signals.selectJob(job, signal, reserved);
+    if (!selection) return;
+    const { signal: sig, published } = selection;
     const supervisor = await this.ready();
     if (this.suspended) return;
     for (const pid of published) if (supervisor.get(pid)) supervisor.observeSignal(pid, sig);
@@ -1718,7 +1525,7 @@ export class BrowserProcessBroker {
     for (const state of this.states()) {
       this.revokeRuntimeProcess(state.pid);
       const transport = this.transport.get(state.pid);
-      if (transport) this.options.filesystem.revoke(this.filesystem(transport));
+      if (transport) this.options.filesystem.revoke(filesystemIdentity(transport));
     }
     for (const pid of this.controllers.keys()) {
       try {
@@ -1838,7 +1645,7 @@ export class BrowserProcessBroker {
         }
         this.supervisor?.dispose();
       }
-      await Promise.allSettled(this.startupDiagnostics);
+      await Promise.allSettled(this.diagnostics.drains());
       await Promise.all(this.preparations.settlements());
       await this.quiesce();
       // A controller stop may release a physical handle, but cannot consume authority

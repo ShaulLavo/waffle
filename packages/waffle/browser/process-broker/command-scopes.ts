@@ -1,3 +1,4 @@
+import { requestSignalIfPresent } from "./signal-dispatch.js";
 import { bytes, type RuntimeReservations } from "../../memory/reservations.js";
 import {
   commandExecTransfer,
@@ -19,7 +20,6 @@ import { atomicsWaitAsync } from "../../proc/intrinsics.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { PipePublicationRegistry } from "../../proc/pipes.js";
 import type { CommandPrograms } from "../../proc/registry.js";
-import { requestSignal, type SignalTransport } from "../../proc/signals.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import {
@@ -252,15 +252,5 @@ export class CommandScopes {
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
-  }
-}
-
-export function requestSignalIfPresent(target: SignalTransport, signal: number): void {
-  try {
-    requestSignal(target, signal);
-  } catch (error) {
-    // Captured members can be collected after enumeration. Their vanished authority
-    // must not prevent signalling/fencing the remaining consumers of a job or runtime.
-    if (!isCollectedProcess(error)) throw error;
   }
 }
