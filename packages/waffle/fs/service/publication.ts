@@ -1,4 +1,5 @@
 import { MemoryBackend, type FilesystemBackend } from "../backend.js";
+import { WRITE_FILE_DURABLE } from "../durable-write.js";
 import {
   encodeEffects,
   mutationIntent,
@@ -101,18 +102,21 @@ export class FilesystemPublication {
     data: Uint8Array,
     admission?: PublicationAdmission,
   ): unknown {
+    const durable = operation === WRITE_FILE_DURABLE;
+    const captureDurable = durable ? this.backend.captureDurableMutation : undefined;
     if (!(this.backend instanceof MemoryBackend)) throw new FilesystemError(58);
     const backend = this.backend,
       domain = backend.shared.publication!,
       connection = session.connection.publication;
     if (!connection) throw new FilesystemError(2);
+    if (durable && !captureDurable) throw new FilesystemError(58);
     backend.shared.beginServiceMutation(session.epoch);
     try {
       domain.assertLive();
       this.sessions.checkSocketTree(session, operation, args);
       if (operation.startsWith("publication"))
         return this.publicationControl(session, operation, args);
-      const intent = mutationIntent(operation, args);
+      const intent = mutationIntent(durable ? "writeFile" : operation, args);
       if (!intent) {
         const value = execution.execute(session, id, operation, args, data);
         if (value instanceof Promise)
@@ -138,7 +142,16 @@ export class FilesystemPublication {
         backend.discardPublication(plan);
         throw error;
       }
-      return this.applyPublication(execution, session, id, operation, plan, publication, args);
+      const result = this.applyPublication(
+        execution,
+        session,
+        id,
+        operation,
+        plan,
+        publication,
+        args,
+      );
+      return captureDurable ? captureDurable.call(backend) : result;
     } finally {
       backend.shared.endServiceMutation(session.epoch);
     }

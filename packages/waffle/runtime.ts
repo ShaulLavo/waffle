@@ -296,6 +296,7 @@ const filesystemCapabilities = {
   listFiles: "async",
   mkdirp: "async",
   writeFile: "async",
+  writeFileDurable: "async",
   remove: "async",
   move: "async",
   workspace: "readonly",

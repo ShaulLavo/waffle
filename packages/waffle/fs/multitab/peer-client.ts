@@ -1,5 +1,6 @@
 import type { ResolvedPath } from "../../core/index.js";
 import { isCooperativePath } from "../../core/filesystem.js";
+import { DurableWriteError, WRITE_FILE_DURABLE, durableWriteOwnerLost } from "../durable-write.js";
 import { FilesystemError, unpack } from "../protocol.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import type { WatchBatch } from "../watch.js";
@@ -343,6 +344,10 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
     }
     if (!msg.ok) {
       const code = msg.errno ?? 29;
+      if (rpc.op === WRITE_FILE_DURABLE && code === 11) {
+        rpc.reject(new DurableWriteError("OWNER_LOST"));
+        return;
+      }
       if (rpc.isWatchRead && code === 29) {
         this.wakeWatchWord();
         this.resolveWatchOverflow(rpc.localWatchId, rpc.resolve);
@@ -491,6 +496,15 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
         return this.mapPeerGuardedLookup(term, sessionId, finalValue, deliveredPins);
     } catch (error) {
       if (uploadId) this.abortPeerUpload(sessionId, term, uploadId);
+      if (
+        operation === WRITE_FILE_DURABLE &&
+        ((error instanceof DurableWriteError && error.code === "OWNER_LOST") ||
+          this.ownershipLost ||
+          this.peerSessionId !== sessionId ||
+          this.peerHostTerm !== term ||
+          !this.peerAttached)
+      )
+        return durableWriteOwnerLost;
       if (error instanceof RetryOnHostReadyError || error instanceof FailoverReplayError) {
         const queue =
           error instanceof RetryOnHostReadyError ? this.peerRetryQueue : this.peerFailoverQueue;
@@ -1081,6 +1095,10 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
   protected settleInFlightOnSessionBreak(): void {
     for (const [reqId, rpc] of Array.from(this.peerInFlightRpcs)) {
       this.peerInFlightRpcs.delete(reqId);
+      if (rpc.op === WRITE_FILE_DURABLE) {
+        rpc.reject(new DurableWriteError("OWNER_LOST"));
+        continue;
+      }
       if (rpc.isWatchRead) {
         this.resolveWatchOverflow(rpc.localWatchId, rpc.resolve);
         continue;

@@ -149,6 +149,8 @@ export default {
         "tests/memory-group-browser{,-runner}.ts",
         "tests/multitab-browser{,-runner}.ts",
         "tests/multitab-freeze-worker.ts",
+        // The multitab runner bundles the receipt page and its native checkpoint fault worker.
+        "tests/fixtures/durable-write-{page,worker}.ts",
         "tests/fixtures/memory-group-worker.ts",
       ],
       project: [

@@ -7,6 +7,7 @@ import {
   type engines,
 } from "../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import { runDurableWriteBrowser } from "./durable-write-browser.js";
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync("/work/cache/ms-playwright")) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = "/work/cache/ms-playwright";
@@ -510,9 +511,13 @@ async function runEngine(
   const context = await lifecycle.persistent(engine, profile);
   try {
     const started = performance.now();
-    await runIndexedDBSuite(engine, context, origin);
-    await runOpfsSuite(engine, context, origin);
-    await measureLegacyOpenBenchmark(engine, context, origin);
+    await runDurableWriteBrowser(context, origin);
+    console.log(`[multitab-browser] ${engine}: durable write receipts PASS`);
+    if (process.env.MULTITAB_DURABLE_WRITE_ONLY !== "1") {
+      await runIndexedDBSuite(engine, context, origin);
+      await runOpfsSuite(engine, context, origin);
+      await measureLegacyOpenBenchmark(engine, context, origin);
+    }
     console.log(
       `[multitab-browser] ${engine}: PASS (${((performance.now() - started) / 1000).toFixed(2)}s)`,
     );
@@ -529,6 +534,14 @@ async function main(): Promise<void> {
       {
         "/": '<!doctype html><meta charset="utf-8"><script type="module" src="/multitab.js"></script>',
         "/multitab.js": await browserBundle(resolve(import.meta.dir, "multitab-browser.ts")),
+        "/durable-write":
+          '<!doctype html><meta charset="utf-8"><script type="module" src="/durable-write.js"></script>',
+        "/durable-write.js": await browserBundle(
+          resolve(import.meta.dir, "fixtures/durable-write-page.ts"),
+        ),
+        "/durable-write-worker.js": await browserBundle(
+          resolve(import.meta.dir, "fixtures/durable-write-worker.ts"),
+        ),
         "/fs-worker.js": await browserBundle(resolve(import.meta.dir, "../browser/fs-worker.ts")),
         "/freeze-fs-worker.js": await browserBundle(
           resolve(import.meta.dir, "multitab-freeze-worker.ts"),
