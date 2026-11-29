@@ -2,6 +2,7 @@ import { RootWatchAccount, type WatchResourceLimits } from "./watch/watch-accoun
 import type { WalkStep } from "./traversal/walk.js";
 import { truncateBoundaryEnd } from "./shared/shared-version-pages.js";
 import type { ReaderMetadataBudget } from "./storage.js";
+import type { DurableWriteOutcome } from "./durable-write.js";
 import type { ReadBacking } from "./workspace/workspace-read.js";
 import type { InodeMetadata } from "./workspace/workspace-types.js";
 import type { MemoryBudget } from "./shared/memory-budget.js";
@@ -108,6 +109,8 @@ export interface FilesystemBackend {
   waitForDirtyCapacity?(changed: number, cancelled: () => boolean): Promise<void>;
   /** File identity/path limits explicit durability to that file; omitted flushes the workspace. */
   flush?(target?: FileHandle | string): Promise<void>;
+  /** Capture the just-applied mutation while its filesystem mutation lock is held. */
+  captureDurableMutation?(): Promise<DurableWriteOutcome>;
   /** Release startup resources when cancellation races backend creation. */
   close?(): Promise<void>;
 }

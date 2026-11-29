@@ -216,6 +216,7 @@ export function snapshotBatch(batch: PersistenceBatch): PersistenceBatch {
 
 export interface StorageBackend {
   readonly metadataPolicy?: NamespaceMetadataPolicy;
+  readonly ownershipLost?: boolean;
   reserveIdentity(workspace?: string): Promise<IdentityReservation>;
   load(): Promise<PersistedIndex | undefined>;
   read(key: string): Promise<Uint8Array>;
