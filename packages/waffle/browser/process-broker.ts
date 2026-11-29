@@ -1,13 +1,12 @@
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
 import { DescriptorTransport, filesystemIdentity } from "./process-broker/descriptor-transport.js";
-import { requireGroupPlan } from "../link/issuance.js";
 import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
-import { bytes, type Headroom } from "../memory/reservations.js";
+import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
-import { atomicsLoad, BigInt64ArrayConstructor, reflectApply } from "../proc/intrinsics.js";
+import { reflectApply } from "../proc/intrinsics.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
 import { TerminalOutputs } from "./process-broker/terminal-outputs.js";
 import { CommandLaunch } from "./process-broker/command-launch.js";
@@ -15,7 +14,7 @@ import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-
 import { CommandScopes } from "./process-broker/command-scopes.js";
 import { ProcessImages, type ImageControllerBindings } from "./process-broker/process-images.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
-import { GroupAdmission } from "./process-broker/group-admission.js";
+import { GroupMembership } from "./process-broker/group-membership.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
 import { yieldTask } from "./yield-task.js";
 import {
@@ -25,15 +24,9 @@ import {
   type ProcessStartState,
 } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
-import {
-  MemoryGroups,
-  type MemberLease,
-  type MemoryGroupHandle,
-  type MemoryGroupSnapshot,
-} from "../group/state.js";
+import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
 import { directoryProcesses } from "../proc/directory.js";
-import { controlLoad } from "../proc/control.js";
 import { type FilesystemIdentity, isRevoked } from "../fs/protocol.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
@@ -79,7 +72,6 @@ import {
   NativeObservationOwner,
   NativeReturnFollowers,
   nativeStopHandle,
-  observationKey,
   type NativeStopHandle,
 } from "./process-broker/native-consumers.js";
 import type {
@@ -122,7 +114,7 @@ export class BrowserProcessBroker {
     suspended: () => this.suspended,
     retainRoot: (pid) => this.retainRoot(pid),
     launch: (context) => this.launchAdapter(context),
-    onSettled: () => this.groups?.settleStopping(),
+    onSettled: () => this.membership.settleStopping(),
     report: (error) => this.report(error),
   });
   private readonly retirementGate = Promise.withResolvers<void>();
@@ -141,12 +133,6 @@ export class BrowserProcessBroker {
   private controllerStops?: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
   private launches?: Set<number>;
   private pendingLaunches?: Map<number, PendingLaunch>;
-  private readonly settledGroupAcquisitions = new Set<string>();
-  private readonly groupAdmission = new GroupAdmission(
-    (directory) => this.groupIntentsSettled(directory),
-    () => this.groups?.settleStopping(),
-    (error) => this.report(error),
-  );
   private readonly terminalOutputs: TerminalOutputs;
   private readonly images: ProcessImages;
   #operations?: OperationOwner;
@@ -166,8 +152,7 @@ export class BrowserProcessBroker {
   private readonly neverConstructed = new WeakMap<object, number>();
   private readonly nativeLaunchReturns = new Map<number, () => void>();
   private readonly terminalLifetimes = new Map<number, TerminalProcessLifetime>();
-  private groups?: MemoryGroups;
-  private rootGroups?: Map<number, MemberLease>;
+  private readonly membership: GroupMembership;
   private readonly stopTrackingConsumers: () => void;
   private readonly accesses = new WorkerExecutableAccess({
     active: (sender) => !this.suspended && !isRevoked(filesystemIdentity(sender)),
@@ -272,6 +257,18 @@ export class BrowserProcessBroker {
       retireRejectedCommand: (transport) => this.retireRejectedCommand(transport),
       report: (error) => this.report(error),
     });
+    this.membership = new GroupMembership(options, this.rootDirectories, this.preparations, {
+      suspended: () => this.suspended,
+      checkGuestImage: (pid) => this.checkGuestImage(pid),
+      controllerNativeStopFor: (pid) => this.controllerNativeStopFor(pid),
+      rootStopped: (pid) => this.rootStopped(pid),
+      pendingLaunches: () => this.pendingLaunches?.values() ?? [],
+      hasPendingLaunch: (pid) => this.pendingLaunches?.has(pid) ?? false,
+      groupAcquisition: (pid, key) => this.images.groupAcquisition(pid, key),
+      groupIntent: (pid) => this.images.groupIntent(pid),
+      acquiredProcess: (pid) => this.acquiredProcesses.get(pid),
+      report: (error) => this.report(error),
+    });
     this.images = new ProcessImages(
       options,
       {
@@ -294,11 +291,11 @@ export class BrowserProcessBroker {
         neverConstructed: (error, pid) => this.neverConstructed.set(error, pid),
         checkGuestImage: (pid, generation) => this.checkGuestImage(pid, generation),
         admitGroupMember: (pid, transport, join, ticket) =>
-          this.admitGroupMember(pid, transport, join, ticket),
+          this.membership.admitMember(pid, transport, join, ticket),
         acknowledgeReplacement: (pid, generation) =>
           this.supervisor?.acknowledgeReplacement(pid, generation),
         checkGroupIntents: (pid, directory, buffer) =>
-          this.checkGroupIntents(pid, directory, buffer),
+          this.membership.checkReplacement(pid, directory, buffer),
         collect: (pid) => this.collectRuntimeProcess(pid),
         closeObservation: (pid) => this.observationOwners.get(pid)?.close(),
         failObservation: (pid, error) => this.observationOwners.get(pid)?.fail(error),
@@ -326,8 +323,8 @@ export class BrowserProcessBroker {
     );
     this.stopTrackingConsumers = options.table.onRemove((record) => {
       this.releaseAcquiredProcess(record.pid);
-      this.settledGroupAcquisitions.delete(observationKey(record.observation));
-      this.groups?.settleStopping();
+      this.membership.pendingAcquisition(record.observation);
+      this.membership.settleStopping();
     });
   }
   ready(): Promise<ProcessSupervisor> {
@@ -385,7 +382,7 @@ export class BrowserProcessBroker {
         supervisor.onProcessQuiescent((event) => {
           this.fences.delete(event.pid);
           this.releaseAcquiredProcess(event.pid);
-          this.groups?.settleStopping();
+          this.membership.settleStopping();
         });
         supervisor.onJobReap(() => this.retireRoots());
         this.rootDirectories.activateExisting(supervisor);
@@ -458,18 +455,18 @@ export class BrowserProcessBroker {
       }),
     };
     launch.pending = pendingLaunch;
-    this.settledGroupAcquisitions.delete(observationKey(context.observation));
+    this.membership.pendingAcquisition(context.observation);
     (this.pendingLaunches ??= new Map()).set(context.pid, pendingLaunch);
     const settled = () => {
       pendingLaunch.acquiring = false;
-      this.settledGroupAcquisitions.add(observationKey(context.observation));
+      this.membership.acquired(context.observation);
       launch.pending = undefined;
       if (this.pendingLaunches?.get(context.pid) === pendingLaunch)
         this.pendingLaunches.delete(context.pid);
       this.releaseAcquiredProcess(context.pid);
       acquireLaunch();
       settleLaunch();
-      this.groups?.settleStopping();
+      this.membership.settleStopping();
     };
     let launched: ProcessHandle | Promise<ProcessHandle>;
     try {
@@ -483,7 +480,7 @@ export class BrowserProcessBroker {
     }
     const track = (handle: ProcessHandle): ProcessHandle => {
       pendingLaunch.acquiring = false;
-      this.settledGroupAcquisitions.add(observationKey(context.observation));
+      this.membership.acquired(context.observation);
       // Worker acquisition already clears the previous image's stop. A late handle
       // must retain the stop started while its adapter acquisition was pending.
       this.admission.traceProcess(context, "launched");
@@ -495,7 +492,7 @@ export class BrowserProcessBroker {
         settled();
         return this.images.has(context.pid)
           ? (adapter ?? handle)
-          : this.bindRootGroup(
+          : this.membership.bindRoot(
               context.pid,
               nativeStopHandle(
                 handle,
@@ -507,7 +504,7 @@ export class BrowserProcessBroker {
             );
       }
       acquireLaunch();
-      const ownedHandle = this.bindRootGroup(
+      const ownedHandle = this.membership.bindRoot(
         context.pid,
         nativeStopHandle(
           handle,
@@ -517,7 +514,7 @@ export class BrowserProcessBroker {
           (error) => observation?.fail(error),
         ),
       );
-      this.groups?.settleStopping();
+      this.membership.settleStopping();
       // External launchers own their physical handle. Keep controller authority until
       // that handle's asynchronous cleanup settles, not merely its child-exit event.
       return {
@@ -772,7 +769,7 @@ export class BrowserProcessBroker {
     else {
       this.controllerNativeReturns.set(pid, returned);
       this.controllerNativeStops.set(pid, captured);
-      this.bindRootGroup(pid, captured);
+      this.membership.bindRoot(pid, captured);
     }
   }
   private acquireObservation(transfer: ProcessObservationTransfer, execution = false): void {
@@ -948,12 +945,6 @@ export class BrowserProcessBroker {
     const captured = this.captureConsumerStop(pid, stop);
     return () => captured.terminate();
   }
-  /** Only the native root consumer is bound. Independent captureRootStop helpers are excluded. */
-  private bindRootGroup(pid: number, handle: NativeStopHandle): NativeStopHandle {
-    const group = this.rootGroups?.get(pid);
-    if (group) handle.bindGroup(group);
-    return handle;
-  }
   private captureConsumerStop(
     pid: number,
     stop: () => void | Promise<void>,
@@ -1061,131 +1052,20 @@ export class BrowserProcessBroker {
   }
   /** The group whose launched member runs as `pid`. Trusted embedder use only. */
   memoryGroupOf(pid: number): MemoryGroupHandle | undefined {
-    return this.groups?.groupOf(pid);
+    return this.membership.groupOf(pid);
   }
   /** Owner-side counters for every live group on this page. */
   memoryGroups(): readonly MemoryGroupSnapshot[] {
-    return this.groups?.snapshot() ?? [];
+    return this.membership.snapshot();
   }
-  /** Admit an adopted runtime root before posting its worker request. Successful disposal
-   * stop of a root with `stop`, or the embedder's `stopped()`, settles it once. */
+  /** Admit a runtime root before posting its worker request. */
   admitRootMemoryGroup(
     pid: number,
     program: { readonly module: WebAssembly.Module; readonly linkPlan: SharedLinkPlan },
     join: MemoryGroupLaunch = "new",
   ): RootMemoryGroupMember {
-    this.checkGuestImage(pid);
-    requireGroupPlan(program?.module, program?.linkPlan);
-    if (this.suspended) throw new Error("Process broker is disposed");
-    const transport = this.rootDirectories.transportFor(pid);
-    if (!transport) throw new Error(`Unknown runtime root ${pid}`);
-    if (this.rootGroups?.has(pid)) throw new Error(`Root ${pid} already has a memory group`);
-    const ticket = this.options.reservations.admit({
-      pid,
-      executable: "root memory group",
-      guest: { kind: "group" },
-      group:
-        join === "new"
-          ? {
-              create: this.options.reservations.sizing.groupShape(
-                this.options.memoryGroups?.maximumPages,
-              ),
-            }
-          : "join",
-      connection: false,
-      controls: false,
-    });
-    let lease: MemberLease | undefined;
-    let bootstrap: ReturnType<MemberLease["launch"]> | undefined;
-    try {
-      const admitted = (lease = this.admitGroupMember(pid, transport, join, ticket.group));
-      // Finish bootstrap preparation before committing ownership of the external member.
-      admitted.group.buffer();
-      const { request, transfer } = (bootstrap = admitted.launch());
-      ticket.launched();
-      this.controllerNativeStopFor(pid)?.bindGroup(admitted);
-      (this.rootGroups ??= new Map()).set(pid, admitted);
-      return Object.freeze({
-        group: admitted.group,
-        request,
-        transfer: Object.freeze(transfer),
-        terminating: () => admitted.stopRequested(),
-        stopped: () => this.settleRootGroup(pid, admitted),
-      });
-    } catch (error) {
-      // No bootstrap request escaped, so no external agent can hold this incarnation.
-      bootstrap?.request.port.close();
-      lease?.stopped();
-      ticket.abort();
-      throw error;
-    }
+    return this.membership.admitRoot(pid, program, join);
   }
-  /** A settled root lease must not keep its group's backing reachable; debt stays tracked. */
-  private settleRootGroup(pid: number, lease: MemberLease): void {
-    lease.stopped();
-    if (!lease.settled() || this.rootGroups?.get(pid) !== lease) return;
-    this.rootStopped(pid);
-    if (this.rootGroups?.get(pid) === lease) this.rootGroups.delete(pid);
-  }
-  private admitGroupMember(
-    pid: number,
-    transport: WorkerProcessTransport,
-    join: MemoryGroupLaunch,
-    headroom: Headroom | null = null,
-  ): MemberLease {
-    const groups = (this.groups ??= new MemoryGroups(
-      this.options.memoryGroups,
-      this.options.reservations.groups,
-      this.options.reservations.sizing,
-    ));
-    const target =
-      join === "inherit" ? groups.groupOf(workerProcessState(transport).parentPid) : join;
-    if (!target) throw new ProcessError(ProcessErrno.SRCH, "parent has no memory group");
-    const directory = transport.directory;
-    return groups.admit(pid, workerProcessDirectoryId(transport), target, headroom, () =>
-      this.groupAdmission.commit(directory),
-    );
-  }
-
-  private groupIntentsSettled(directory: SharedArrayBuffer): boolean {
-    const domain = atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0);
-    const domainWords = new Uint32Array(directory, 8, 2);
-    const lifetimeDomain = `${domainWords[0]}:${domainWords[1]}`;
-    const sameDirectory = (source: ProcessObservationTransfer) =>
-      source.kind === "directory" &&
-      atomicsLoad(new BigInt64ArrayConstructor(source.directory, 8, 1), 0) === domain;
-    for (const launch of this.pendingLaunches?.values() ?? [])
-      if (launch.acquiring && sameDirectory(launch.observation)) return false;
-    if (this.preparations.blocksAdmission(sameDirectory)) return false;
-    for (const state of directoryProcesses(directory)) {
-      const key = `directory:${domain}:${state.slot}:${state.pid}`;
-      const root = this.rootDirectories.transportFor(state.pid);
-      if (root && observationKey(root) === key) continue;
-      const acquiring = this.images.groupAcquisition(state.pid, key);
-      if (acquiring) return false;
-      if (acquiring === false) continue;
-      if (this.settledGroupAcquisitions.has(key)) continue;
-      if (this.settledGroupRecord(state.pid, key)) continue;
-      if (
-        controlLoad(state.confirmed) &&
-        this.acquiredProcesses.get(state.pid) !== `${lifetimeDomain}:${state.slot}:${state.pid}`
-      )
-        continue;
-      return false;
-    }
-    return true;
-  }
-
-  private settledGroupRecord(pid: number, key: string): boolean {
-    const record = this.options.table.get(pid);
-    if (!record || observationKey(record.observation) !== key) return false;
-    // A selected outcome prevents the not-yet-invoked adapter from ever acquiring a member.
-    return (
-      record.image.execution?.kind === "host" ||
-      (record.image.nativeAcquisition.kind === "not-invoked" && !!readOutcome(record.outcome))
-    );
-  }
-
   private collectRuntimeProcess(pid: number, directory?: string): void {
     for (const [rootPid, transport] of this.rootDirectories.entries()) {
       if (directory !== undefined && workerProcessDirectoryId(transport) !== directory) continue;
@@ -1335,30 +1215,6 @@ export class BrowserProcessBroker {
     if (generation !== undefined && image?.generation !== generation)
       throw new ProcessError(ProcessErrno.SRCH, "guest consumer image is no longer current");
   }
-  private checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void {
-    for (const state of directoryProcesses(buffer)) {
-      if (state.pid === pid) continue;
-      if (this.pendingLaunches?.has(state.pid))
-        throw new ProcessError(
-          ProcessErrno.NOTSUP,
-          "same-directory adapter acquisition is unresolved",
-        );
-      if (this.rootDirectories.transportFor(state.pid)) continue;
-      const intent = this.images.groupIntent(state.pid);
-      if (intent === "pending")
-        throw new ProcessError(
-          ProcessErrno.NOTSUP,
-          "same-directory adapter acquisition is unresolved",
-        );
-      if (intent === "current") continue;
-      const image = this.options.table.get(state.pid)?.image;
-      if (image?.execution?.kind === "host") continue;
-      if (controlLoad(state.confirmed) && !this.acquiredProcesses.has(state.pid)) continue;
-      throw new ProcessError(ProcessErrno.NOTSUP, "same-directory group intent is unresolved");
-    }
-    if (this.preparations.blocksReplacement(pid, directory))
-      throw new ProcessError(ProcessErrno.NOTSUP, "same-directory preparation is unresolved");
-  }
   private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
     await this.images.stopReplacing(pid, generation);
     if (!active()) return;
@@ -1417,7 +1273,7 @@ export class BrowserProcessBroker {
       .then(() => capturedStop?.())
       .then(() => {
         terminal?.stopped();
-        if (group) this.settleRootGroup(pid, group);
+        if (group) this.membership.settleRoot(pid, group);
         this.controllerStops?.delete(pid);
         this.retireChildController(pid);
       });
@@ -1589,7 +1445,7 @@ export class BrowserProcessBroker {
     return pending
       .then(() => {
         terminal?.stopped();
-        if (group) this.settleRootGroup(pid, group);
+        if (group) this.membership.settleRoot(pid, group);
         if (ownsConsumer) {
           this.rootStopped(pid);
         }
@@ -1692,7 +1548,7 @@ export class BrowserProcessBroker {
         for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
       }
       this.retireDisposedControllers(failedControllers, errors);
-      const unsettled = this.groups?.unsettled() ?? 0;
+      const unsettled = this.membership.unsettled();
       if (unsettled)
         errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
       if (errors.length) {
@@ -1725,8 +1581,7 @@ export class BrowserProcessBroker {
     this.pendingLaunches?.clear();
     this.fences.clear();
     this.acquiredProcesses.clear();
-    this.settledGroupAcquisitions.clear();
-    this.groupAdmission.close();
+    this.membership.closeWatches();
     for (const owner of this.observationOwners.values()) owner.close();
     this.terminalLifetimes.clear();
     this.stopTrackingConsumers();

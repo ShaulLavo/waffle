@@ -301,7 +301,8 @@ async function fixture(
     diagnostics,
     notices,
     groups() {
-      const groups: unknown = Reflect.get(broker, "groups");
+      const membership: object = Reflect.get(broker, "membership");
+      const groups: unknown = Reflect.get(membership, "groups");
       if (!(groups instanceof MemoryGroups)) throw new Error("expected admitted memory groups");
       return groups;
     },
