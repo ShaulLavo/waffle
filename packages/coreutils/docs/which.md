@@ -32,8 +32,9 @@ GNU which options beyond `-a` and `--all`, alias/function input, tilde output, n
 The current entry is [src/which.rs](../src/which.rs). Prepare this family once with
 `bun run --cwd packages/coreutils prepare:package`. The root `programs:integration`
 command checks the actual public family exports on Waffle after the required assets exist.
-Wrapped uutils guests initialize libc cwd from PWD; keep it aligned with the requested cwd
-when using their relative file operands. Env's child request preserves its own cwd policy.
+Shared `waffle-command-cwd.o` startup initializes libc cwd from the process launch cwd
+(`runtime_proc.cwd`) before `main`, leaving caller `PWD` preserved as ordinary environment. Env's
+child request inherits the resolved launch cwd (or `-C DIR`) without rewriting `PWD`.
 
 [The original transfer guide](../provenance/history/docs/which.md) is frozen historical
 source/qualification evidence, not current installation or build instructions. Its

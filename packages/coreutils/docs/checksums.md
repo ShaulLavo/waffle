@@ -35,7 +35,7 @@ The checksum-only CI job uses this same leaf producer once, then checks the name
 
 The upstream digest reader uses `io::copy` over a 32 KiB buffered reader. `sum` uses fixed 8 KiB buffers. The adapter never reads a complete input file into memory or substitutes a host hashing implementation.
 
-Each entry enters the launch cwd from Waffle's `runtime_proc.cwd` import before calling upstream. `PWD` is ordinary environment: a stale or missing value does not change which file a relative name opens.
+Working directory setup comes from Waffle's shared `waffle-command-cwd.o` startup object (`runtime_proc.cwd` before constructors), with no local cwd adapter. `PWD` is ordinary environment: a stale or missing value does not change which file a relative name opens.
 
 The dependency patch uses WASI descriptor reads and writes at the selected I/O operation, with initial descriptor errors recorded before named files can reuse a missing descriptor number. Absent descriptors fail instead of becoming empty input or discarded output. Named-file reads do not require stdin. Output-free `--status` verification does not require stdout. The patch also handles escape markers before digest parsing and decodes marked filenames once. The runtime tests generate and verify escaped records for every verification command and compare selected-descriptor and cwd controls with the pinned GNU oracle.
 

@@ -5,7 +5,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type { WasiBuildRecipe, WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import type {
+  WasiBuildOptions,
+  WasiBuildRecipe,
+  WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts";
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts";
 import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts";
 import { buildFamilyPrograms } from "./build-family.ts";
@@ -18,11 +22,12 @@ import {
   verificationOptions,
 } from "./programs.ts";
 
-function environment(recipe: WasiBuildRecipe, target: string) {
+function environment(recipe: WasiBuildRecipe, target: string, options?: WasiBuildOptions) {
   assert.deepEqual(recipe, familyRecipe);
   assert.equal(recipe.root, workspaceRoot);
   assert.equal(recipe.waffle, resolve(workspaceRoot, "packages/waffle"));
   assert.equal(target, ".build/coreutils");
+  assert.deepEqual(options, { commandCwd: true });
   return { CARGO_ENCODED_RUSTFLAGS: "fixture-flags" };
 }
 
@@ -88,7 +93,7 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
   );
   for (const check of checks) {
     assert.equal(check.options.filesystemAdapter, undefined);
-    assert.equal(check.options.commandCwd, undefined);
+    assert.equal(check.options.commandCwd, "shared");
   }
   for (const name of utilityNames) {
     assert.deepEqual(verificationOptions(name), { commandCwd: "shared" });
@@ -174,4 +179,79 @@ test("echo has a separate ordinary WASI route with no old coreutils feature unio
   assert.equal(calls[0].args.includes("cooperative-wasi"), false);
   assert.equal(checks.length, 1);
   assert.match(checks[0].path, /\/echo\.wasm$/);
+});
+
+test("build:remaining builds non-leaf commands and reuses already-staged checksums", async () => {
+  const { buildRemainingCoreutils, remainingCoreutilsNames } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames, checksumNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {
+      events.push("date");
+    },
+    buildWc: () => {
+      events.push("wc");
+    },
+    buildFamily: (_args, names) => {
+      events.push(`family:${names.join(",")}`);
+    },
+    stageRemaining: (names) => {
+      events.push(`stage:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: () => {
+      events.push("stage-checksums");
+    },
+  });
+  assert.deepEqual(events, [
+    "date",
+    "family:cut,tr",
+    "wc",
+    `family:${coreutilsPackageNames.join(",")}`,
+    `stage:${remainingCoreutilsNames.length}`,
+  ]);
+});
+
+test("build:remaining builds missing checksums and fails if prerequisite leaves are absent", async () => {
+  const { buildRemainingCoreutils } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {},
+    buildWc: () => {},
+    buildFamily: () => {},
+    stageRemaining: (names) => {
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: (names) => {
+      events.push(`stage-checksums:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+  });
+  assert.deepEqual(events, ["checksums", `stage-checksums:${checksumNames.length}`]);
+
+  prepared.delete("echo");
+  await assert.rejects(
+    () =>
+      buildRemainingCoreutils({
+        isPrepared: (name) => prepared.has(name),
+        buildDate: () => {},
+        buildWc: () => {},
+        buildFamily: () => {},
+        stageRemaining: () => {},
+        buildChecksums: () => {},
+        stageChecksums: () => {},
+      }),
+    /Missing prepared coreutils programs before pack: echo/,
+  );
 });

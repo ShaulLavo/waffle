@@ -274,7 +274,12 @@ test("spawn retains dangling and looping symlink errors", async () => {
   }
 });
 
-for (const stateChange of ["missing", "deleted", "directory", "unregistered"] as const) {
+for (const [stateChange, code, error, status, failureType] of [
+  ["missing", 2, "ENOENT", 127, ExecutableNotFound],
+  ["deleted", 2, "ENOENT", 127, ExecutableNotFound],
+  ["directory", 13, "EACCES", 126, ExecutableNotRunnable],
+  ["unregistered", 8, "ENOEXEC", 126, ExecutableFormatError],
+] as const) {
   test(`spawn checks the live filesystem before loading a ${stateChange} executable`, async () => {
     const state = fixture();
     try {
@@ -286,21 +291,15 @@ for (const stateChange of ["missing", "deleted", "directory", "unregistered"] as
       const pid = state.supervisor.reserveSpawn(state.root, request(executable));
       await state.supervisor.start(pid);
       const result = await state.supervisor.waitForExit(state.root, pid);
-      const missing = stateChange === "missing" || stateChange === "deleted";
-      const invalid = stateChange === "unregistered";
       expect(result).toEqual({
         kind: "start-failed",
-        code: invalid ? 8 : missing ? 2 : 13,
-        error: invalid ? "ENOEXEC" : missing ? "ENOENT" : "EACCES",
+        code,
+        error,
         status: null,
       });
-      expect(waitStatus(result)).toBe(invalid ? 126 : missing ? 127 : 126);
-      if (invalid) expect(state.failures[0]).toBeInstanceOf(ExecutableFormatError);
-      else if (missing) expect(state.failures[0]).toBeInstanceOf(ExecutableNotFound);
-      else expect(state.failures[0]).toBeInstanceOf(ExecutableNotRunnable);
-      expect(state.failures[0]).toMatchObject({
-        code: invalid ? "ENOEXEC" : missing ? "ENOENT" : "EACCES",
-      });
+      expect(waitStatus(result)).toBe(status);
+      expect(state.failures[0]).toBeInstanceOf(failureType);
+      expect(state.failures[0]).toMatchObject({ code: error });
       if (stateChange === "directory") expect(String(state.failures[0])).toContain("directory");
       expect(state.contexts).toEqual([]);
       expect(state.loads).toBe(0);

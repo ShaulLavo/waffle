@@ -25,30 +25,34 @@ export function addStartSection(
     } while (byte & 128);
     return value;
   };
+  const readFunctionExport = () => {
+    let index: number | undefined;
+    const count = read();
+    for (let i = 0; i < count; i++) {
+      const length = read(),
+        exportName = new TextDecoder().decode(bytes.subarray(offset, offset + length));
+      offset += length;
+      const kind = bytes[offset++]!,
+        target = read();
+      if (exportName === name && kind === 0) index = target;
+    }
+    return index;
+  };
   const sections: { id: number; data: number[] }[] = [];
   let index: number | undefined, original: number | undefined;
   const types: number[] = [];
+  const readFunctionTypes = () => {
+    const count = read();
+    for (let i = 0; i < count; i++) types.push(read());
+  };
   for (; offset < bytes.length;) {
     const id = bytes[offset++]!,
       size = read(),
       begin = offset,
       end = offset + size;
-    if (id === 3) {
-      const count = read();
-      for (let i = 0; i < count; i++) types.push(read());
-    }
+    if (id === 3) readFunctionTypes();
     if (id === 8) original = read();
-    if (id === 7) {
-      const count = read();
-      for (let i = 0; i < count; i++) {
-        const length = read(),
-          exportName = new TextDecoder().decode(bytes.subarray(offset, offset + length));
-        offset += length;
-        const kind = bytes[offset++]!,
-          target = read();
-        if (exportName === name && kind === 0) index = target;
-      }
-    }
+    if (id === 7) index = readFunctionExport() ?? index;
     sections.push({ id, data: Array.from(bytes.subarray(begin, end)) });
     offset = end;
   }

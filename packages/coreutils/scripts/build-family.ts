@@ -37,7 +37,7 @@ export interface BuildOptions {
 export function buildFamilyPackages(args: readonly string[], options: BuildOptions = {}) {
   const execute = options.execute ?? execFileSync;
   const environment = options.environment ?? wasiBuildEnvironment;
-  const env = environment(familyRecipe, targetDirectory);
+  const env = environment(familyRecipe, targetDirectory, { commandCwd: true });
   const flags = env.CARGO_ENCODED_RUSTFLAGS;
   if (!flags) throw new Error("The WASI build must supply encoded Rust flags");
   const encoded = [flags].concat(options.rustflags ?? []);
@@ -93,18 +93,20 @@ export function buildFamilyPrograms(
   }
 }
 
-export function stageFamilyPrograms(names: readonly string[]) {
+export function stageFamilyPrograms(
+  names: readonly string[],
+  options: { readonly sdk?: string } = {},
+) {
   for (const name of names) {
     const destinations = ["dist", "public/programs"].map((directory) =>
       resolve(packageRoot, directory, `${name}.wasm`),
     );
     for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-    stageProgram(
-      resolve(releaseDirectory, `${name}.wasm`),
-      destinations,
-      verificationOptions(name),
-      undefined,
-      { emitSymbols: symbolPrograms.has(name) },
-    );
+    const verification = options.sdk
+      ? { ...verificationOptions(name), sdk: options.sdk }
+      : verificationOptions(name);
+    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations, verification, undefined, {
+      emitSymbols: symbolPrograms.has(name),
+    });
   }
 }

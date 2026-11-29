@@ -21,11 +21,36 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-file-ops-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-ls-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-sort-uniq-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-which-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-env-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-checksums-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-cut-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-wc-crate-rust")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-date-crate-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command");
-  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "pending-cutover");
+  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "shared-crt");
+  assert.equal(byId.get("coreutils-stateless-crates-rust")?.status, "shared-crt");
+  assert.deepEqual(byId.get("coreutils-stateless-crates-rust")?.commands, ["echo", "tr"]);
+  for (const draftId of [
+    "coreutils-tee-crate-rust",
+    "coreutils-sleep-crate-rust",
+    "coreutils-du-crate-rust",
+    "coreutils-df-probe-rust",
+  ]) {
+    assert.equal(byId.get(draftId)?.status, "blocked-source-draft", draftId);
+  }
+  assert.deepEqual(
+    WASI_COMMAND_STARTUP_INVENTORY.filter(
+      (route) => route.packageName === "coreutils" && route.status === "pending-cutover",
+    ),
+    [],
+    "no coreutils route should remain silently pending-cutover",
+  );
   assert.equal(byId.get("jq-upstream-c")?.producer, "c-command");
   assert.equal(byId.get("jq-upstream-c")?.status, "shared-crt");
-  assert.ok(!byId.get("coreutils-stateless-crates-rust")?.commands.includes("clear"));
   assert.equal(byId.get("grep-freebsd-c")?.status, "shared-crt");
   assert.equal(byId.get("awk-onetrueawk-c")?.status, "shared-crt");
   assert.equal(byId.get("diffutils-gnu-c")?.status, "shared-crt");
@@ -178,6 +203,13 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
           { routeId: "waffle-vfs-benchmark-guest", wasmPath: forgedPath },
         ]),
       /must not import runtime_proc\.cwd/,
+    );
+    assert.throws(
+      () =>
+        verifyLinkedInventoryArtifacts([
+          { routeId: "coreutils-df-probe-rust", wasmPath: vfsPath },
+        ]),
+      /blocked source draft cannot admit a linked Wasm artifact/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

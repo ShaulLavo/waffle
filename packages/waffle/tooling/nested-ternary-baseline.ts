@@ -39,17 +39,7 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "fs/persistent.ts": ["77ec706c11e6", "91bcf83513b7", "b05d577cdbd5", "fb72c29ebddc"],
   "fs/workspace-archive.ts": ["0ef8f043eedf", "602f3178ed22", "ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
-  "tests/fixtures/nested-wasi.ts": ["1e34523230ea"],
-  "tests/fixtures/shared-caller-exec.ts": ["0958835bb2fb", "d19b181b1ea8"],
-  "tests/installer-symlinks-borrow.test.ts": ["624dd6e10e5f"],
   "tests/installer-symlinks-readlink.test.ts": ["624dd6e10e5f"],
-  "tests/link-program.test.ts": ["202ced5d666c"],
-  "tests/process-access.test.ts": ["be238fc1ecda"],
-  "tests/process-admission.test.ts": ["903fc38382f6"],
-  "tests/process-execve.test.ts": ["c264333b4b2a", "ec090a609412", "ec090a609412", "fc115c5dab8a"],
-  "tests/process-root-navigation-diagnostic.ts": ["0b2546722d0b", "f047aaa5e516"],
-  "tests/start-failure-quiet-browser.ts": ["51ecddc1cfb8", "987ac12548fd"],
-  "tooling/private-authority.ts": ["5469d705e413"],
 };
 
 interface OxlintConfig {

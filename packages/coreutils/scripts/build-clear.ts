@@ -434,7 +434,7 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
   const buildConfig = options.buildConfig ?? wasiBuildConfiguration;
   const sysrootCommand = options.sysrootCommand ?? wasiSysrootCommand;
   const verifier = options.verifier ?? verifyWasiGuest;
-  const config = buildConfig(familyRecipe);
+  const config = buildConfig(familyRecipe, { commandCwd: true });
   const [command, args] = sysrootCommand(familyRecipe);
   runCommand(command, args, { cwd: familyRecipe.root, inherit: true });
 
@@ -452,6 +452,15 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
     mkdirSync(build, { recursive: true });
 
     const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
+    const ldflags = [
+      targetFlags,
+      "--no-wasm-opt",
+      "-Wl,--max-memory=268435456",
+      "-lwasi-emulated-signal",
+      "-lwasi-emulated-getpid",
+    ]
+      .concat(config.cLinkFlags)
+      .join(" ");
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: `${oracle.binDir}:${process.env.PATH ?? ""}`,
@@ -467,7 +476,7 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
       NM: resolve(config.sdk, "bin/llvm-nm"),
       CFLAGS: `${targetFlags} -I${compatDirectory} -Oz -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -ffile-prefix-map=${source}=ncurses-6.6`,
       CPPFLAGS: `-I${compatDirectory}`,
-      LDFLAGS: `${targetFlags} --no-wasm-opt -Wl,--max-memory=268435456 -lwasi-emulated-signal -lwasi-emulated-getpid`,
+      LDFLAGS: ldflags,
       MAKEFLAGS: "",
       TMPDIR: work,
       ac_cv_header_termios_h: "yes",
@@ -511,7 +520,7 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
     const guest = resolve(releaseDirectory, "clear.wasm");
     mkdirSync(dirname(guest), { recursive: true });
     copyFileSync(resolve(build, "progs/clear"), guest);
-    verifier(guest, { sdk: config.sdk });
+    verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
     return guest;
   } finally {
     rmSync(work, { recursive: true, force: true });

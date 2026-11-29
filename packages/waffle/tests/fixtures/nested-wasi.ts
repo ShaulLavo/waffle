@@ -188,11 +188,8 @@ export function nestedWasi(shared: boolean): void {
     );
     equal(nested.call("grow", 1), 4, "one-page growth");
     equal(nested.memory.buffer.byteLength, 5 * page, "grown memory length");
-    equal(
-      oldBuffer.byteLength,
-      tracksGrowth ? 5 * page : shared ? 4 * page : 0,
-      "old buffer lifetime",
-    );
+    const fixedBufferLength = shared ? 4 * page : 0;
+    equal(oldBuffer.byteLength, tracksGrowth ? 5 * page : fixedBufferLength, "old buffer lifetime");
     const at = 4 * page + 128;
     equal(feeder.tryWrite([encoder.encode("stdin")]), 5, "feed real pipe");
     equal(nested.io("fd_read", 0, at, 5), 5, "grown stdin count");

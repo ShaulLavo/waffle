@@ -83,10 +83,13 @@ export function decodeWire(text: string): Packet[] {
   const packets: Packet[] = [];
   let time = "";
   let hex = "";
+  const appendPacket = () => {
+    if (hex) packets.push(tcpPacket(Buffer.from(hex, "hex"), time));
+  };
   for (const line of text.split("\n")) {
     const header = /^(\d+\.\d+) IP /.exec(line);
     if (header) {
-      if (hex) packets.push(tcpPacket(Buffer.from(hex, "hex"), time));
+      appendPacket();
       time = header[1]!;
       hex = "";
       continue;
@@ -99,7 +102,7 @@ export function decodeWire(text: string): Packet[] {
     if (words.length % 2 !== 0 || words.length > 32) throw new Error("Invalid packet hex row");
     hex += words;
   }
-  if (hex) packets.push(tcpPacket(Buffer.from(hex, "hex"), time));
+  appendPacket();
   return packets;
 }
 
@@ -178,17 +181,15 @@ export function correlateWire(text: string, receipt: RootReceipt): WireResult {
     const acked =
       complete &&
       outgoing.some((packet) => (packet.flags & 16) !== 0 && (packet.ack - end) >>> 0 < 0x80000000);
+    let responseStatus: Extract<WireResult, { kind: "correlated" }>["response"] = "absent";
+    if (acked) responseStatus = "acknowledged";
+    else if (complete) responseStatus = "complete";
+    else if (response.bytes.length) responseStatus = "partial";
     return {
       kind: "correlated",
       requestHex: request.toString("hex"),
       responseHex: response.bytes.toString("hex"),
-      response: acked
-        ? "acknowledged"
-        : complete
-          ? "complete"
-          : response.bytes.length
-            ? "partial"
-            : "absent",
+      response: responseStatus,
       packets: outgoing.length + incoming.length,
     };
   } catch (error) {

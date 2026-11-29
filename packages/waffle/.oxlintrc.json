@@ -46,7 +46,7 @@
   ],
   "overrides": [
     {
-      "files": ["core/wasi.ts", "proc/worker-client.ts"],
+      "files": ["core/wasi.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -82,25 +82,7 @@
       }
     },
     {
-      "files": ["tests/process-recycling-browser-runner.ts"],
-      "rules": {
-        "max-depth": ["error", 5]
-      }
-    },
-    {
-      "files": [
-        "browser/net/helper.ts",
-        "fs/indexeddb.ts",
-        "fs/memory.ts",
-        "fs/opfs.ts",
-        "fs/persistent.ts",
-        "proc/worker-client.ts",
-        "site/scripts/performance.ts",
-        "tests/fixtures/wasm-start-section.ts",
-        "tests/process-core.test.ts",
-        "tests/process-recycling-browser.ts",
-        "tests/startup-diagnostic-browser.ts"
-      ],
+      "files": ["fs/indexeddb.ts", "fs/memory.ts", "fs/opfs.ts", "fs/persistent.ts"],
       "rules": {
         "max-depth": ["error", 4]
       }
@@ -124,17 +106,7 @@
         "fs/persistent.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
-        "tests/fixtures/nested-wasi.ts",
-        "tests/fixtures/shared-caller-exec.ts",
-        "tests/installer-symlinks-borrow.test.ts",
-        "tests/installer-symlinks-readlink.test.ts",
-        "tests/link-program.test.ts",
-        "tests/process-access.test.ts",
-        "tests/process-admission.test.ts",
-        "tests/process-execve.test.ts",
-        "tests/process-root-navigation-diagnostic.ts",
-        "tests/start-failure-quiet-browser.ts",
-        "tooling/private-authority.ts"
+        "tests/installer-symlinks-readlink.test.ts"
       ],
       "rules": {
         // Legacy baseline (only shrinks; remove each file when edited): pre-existing nested ternaries.
