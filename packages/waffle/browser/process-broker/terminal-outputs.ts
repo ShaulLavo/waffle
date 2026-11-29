@@ -34,6 +34,10 @@ export class TerminalOutputs {
     return this.#budgets.get(rootPid)?.pending();
   }
 
+  get rootCount(): number {
+    return this.#destinations.size;
+  }
+
   snapshot(rootPid: number): { readers: number; pending: number; available: number } | undefined {
     const budget = this.#budgets.get(rootPid);
     if (!budget) return;

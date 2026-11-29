@@ -16,6 +16,8 @@ import {
   type ProcessController,
   type ProcessFilesystem,
 } from "../browser/process-broker.js";
+import type { RootDirectories } from "../browser/process-broker/root-directories.js";
+import type { TerminalOutputs } from "../browser/process-broker/terminal-outputs.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -737,15 +739,7 @@ for (const kind of ["direct", "runtime"] as const)
       }
       expect(activations).toBe(0);
       expect(retired).toBe(100);
-      for (const name of [
-        "reservedRoots",
-        "controllers",
-        "roots",
-        "outputs",
-        "registries",
-        "fences",
-      ])
-        expect((Reflect.get(broker, name) as Map<unknown, unknown>).size).toBe(0);
+      expectRootOwnersEmpty(broker);
       expect(Array.from(table.values())).toHaveLength(0);
       await broker.dispose();
       expect(stops).toBe(100);
@@ -821,11 +815,11 @@ test("a pending admission lease retains a completed root until released exactly 
     release = broker.retainRoot(pid);
     await broker.rootExit(pid, 0);
     expect(retired).toBe(0);
-    expect((Reflect.get(broker, "reservedRoots") as Map<number, unknown>).has(pid)).toBe(true);
+    expect(brokerRootDirectories(broker).reserved(pid)).toBeDefined();
     release();
     release();
     expect(retired).toBe(1);
-    expect((Reflect.get(broker, "reservedRoots") as Map<number, unknown>).has(pid)).toBe(false);
+    expect(brokerRootDirectories(broker).reserved(pid)).toBeUndefined();
   } finally {
     release?.();
     await broker.dispose();
@@ -1116,8 +1110,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
     expect(stops).toBe(1);
     expect(retired).toBe(1);
     expect(diagnostics).toEqual([]);
-    for (const name of ["reservedRoots", "controllers", "roots", "outputs", "registries", "fences"])
-      expect((Reflect.get(broker, name) as Map<unknown, unknown>).size).toBe(0);
+    expectRootOwnersEmpty(broker);
   } finally {
     load?.mockRestore();
     descriptors.dispose();
@@ -4170,3 +4163,19 @@ for (const cleanup of [
       consumerLive = false;
     }
   }, 30_000);
+
+function brokerRootDirectories(broker: BrowserProcessBroker): RootDirectories {
+  return Reflect.get(broker, "rootDirectories");
+}
+
+function expectRootOwnersEmpty(broker: BrowserProcessBroker): void {
+  expect(brokerRootDirectories(broker).snapshot()).toEqual({
+    reserved: 0,
+    transports: 0,
+    registries: 0,
+  });
+  const outputs: TerminalOutputs = Reflect.get(broker, "terminalOutputs");
+  expect(outputs.rootCount).toBe(0);
+  for (const name of ["controllers", "fences"])
+    expect((Reflect.get(broker, name) as Map<unknown, unknown>).size).toBe(0);
+}
