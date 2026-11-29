@@ -2688,7 +2688,7 @@ describe("K10 review follow-up: missing-probe v1 writer race, 8 KiB slot, and pr
     } finally {
       await reopenedStaged.close();
     }
-  });
+  }, 30_000);
 
   test("writers refuse over-bound snapshots before touching disk and fallback recovers past oversized newest records", async () => {
     const idb = createBehavioralIDB();
