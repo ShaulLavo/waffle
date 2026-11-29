@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { test } from "bun:test";
 import { createRuntime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/fs/client";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import type { ProgramPackage } from "@waffle-os/runtime/programs";
 import {
   runFamilyAcceptance,

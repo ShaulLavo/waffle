@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import {
-  createRuntime,
-  type ProcessService,
-  type Runtime,
-  type RuntimeProcessContext,
-} from "../index.js";
+import { createRuntime, type ProcessService, type Runtime } from "../index.js";
+import { type RuntimeProcessContext } from "../adapter/host.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
   createWorkerProcessTransport,

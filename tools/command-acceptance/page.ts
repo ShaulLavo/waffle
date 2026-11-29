@@ -4,10 +4,9 @@ import {
   createRuntime,
   declareSharedMemoryPlatform,
   type Runtime,
-  type GuestLauncher,
   type ProcessAdmissionEvent,
 } from "@waffle-os/runtime";
-import { startCommand } from "@waffle-os/runtime/command";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
 import { coreutils } from "@waffle-os/coreutils";
 
 const launcher: GuestLauncher = (context, service) =>
@@ -36,8 +35,7 @@ const runtime = createRuntime({
 
 async function copyLine(runtime: Runtime): Promise<string> {
   await runtime.programs.onDemand(coreutils.pick("cat"));
-  const command = startCommand(runtime, "/usr/bin/cat", {
-    filesystem: "runtime-root",
+  const command = runtime.spawn("/usr/bin/cat", [], {
     stdin: new TextEncoder().encode("hello from cat\n"),
     deadlineMs: 10_000,
   });

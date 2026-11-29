@@ -1,4 +1,5 @@
-import type { Runtime, GuestLauncher } from "@waffle-os/runtime";
+import type { Runtime } from "@waffle-os/runtime";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
 import assert from "../../../tools/test-assert.ts";
 import { createProgramTestRoot } from "../../../tools/program-test-root.ts";
 import { installPython } from "@waffle-os/python/install";

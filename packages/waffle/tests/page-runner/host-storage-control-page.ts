@@ -1,4 +1,4 @@
-import { createRuntime, type Runtime } from "@waffle-os/runtime/runtime";
+import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { cleanupStorage, startPage } from "@waffle-os/runtime/testing/page-runner/page";
 import { record } from "../../testing/page-runner/protocol.js";
 

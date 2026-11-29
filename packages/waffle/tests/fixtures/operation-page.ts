@@ -1,4 +1,5 @@
-import { createRuntime, createSharedControlAllocator, type Runtime } from "../../index.js";
+import { createRuntime, type Runtime } from "../../index.js";
+import { createSharedControlAllocator } from "../../adapter/host.js";
 import { DescriptorTable } from "../../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import type { OperationDiagnostics, OperationImage } from "../../browser/operations/types.js";

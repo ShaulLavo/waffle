@@ -31,13 +31,13 @@ for (const family of basePackages) {
 const runtime = createRuntime({
   filesystem: {
     mode: "memory",
-    workerURL: new URL(import.meta.resolve("@waffle-os/runtime/browser/fs-worker")),
+    workerURL: new URL(import.meta.resolve("@waffle-os/runtime/workers/fs")),
   },
 });
 try {
   const result = await runLazyBaseAcceptance(
     runtime,
-    new URL(import.meta.resolve("@waffle-os/runtime/browser/preview1-worker")),
+    new URL(import.meta.resolve("@waffle-os/runtime/workers/preview1")),
   );
   console.log(JSON.stringify({ consumer: process.cwd(), modules, result }));
 } finally {

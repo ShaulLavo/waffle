@@ -1,4 +1,4 @@
-import { openIdleWorkspace, storedWorkspaces, type IdleWorkspace } from "../index.js";
+import { openIdleWorkspace, storedWorkspaces, type IdleWorkspace } from "../workspaces.js";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { idle, request, seed } from "./idle-workspace-fixtures.js";
 import { assert, batch, rejects, type StorageContractCase } from "./storage-browser-helpers.js";

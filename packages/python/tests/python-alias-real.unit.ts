@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type { GuestLauncher } from "@waffle-os/runtime";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
 import { PYTHON_ARGV0 } from "../src/python-payload.ts";
 import { serveTestFiles } from "../test/assets-server.ts";
 import { installNodeWorkers, liveNodeWorkers, stopNodeWorkers } from "../test/node-worker-host.ts";
@@ -86,7 +86,7 @@ test(
     const launcher: GuestLauncher = (guest, service) => {
       launches.push(guest);
       return service.launchWorker(guest, {
-        workerUrl: import.meta.resolve("@waffle-os/runtime/browser/preview1-worker"),
+        workerUrl: import.meta.resolve("@waffle-os/runtime/workers/preview1"),
         request: {
           module: guest.module,
           args: guest.request.argv,

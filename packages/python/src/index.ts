@@ -4,7 +4,7 @@ import {
   type PythonPayloadOptions,
   type PythonPayloadRuntime,
 } from "./python-payload.ts";
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs/catalog";
+import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs";
 
 export const PYTHON_PATH = "/usr/bin/python";
 export { PYTHON_ARGV0 };

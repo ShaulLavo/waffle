@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { createRuntime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/fs";
-import { PipeErrno } from "@waffle-os/runtime/proc/pipes";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
+import { PipeErrno } from "@waffle-os/runtime/adapter/host";
 import type { ProgramPackage } from "@waffle-os/runtime/programs";
 import { coreutils } from "../src/index.ts";
 import { teeCases, type TeeCase } from "../fixtures/tee-cases.ts";

@@ -1,19 +1,24 @@
-import { createSharedControlAllocator } from "@waffle-os/runtime";
-import type { Runtime, GuestLauncher, RuntimeSupervisor } from "@waffle-os/runtime";
-import { DescriptorTable } from "@waffle-os/runtime/core/descriptors";
-import { FilesystemClient } from "@waffle-os/runtime/fs/client";
-import { createRuntimeTerminalCodec } from "@waffle-os/runtime/browser/runtime-terminals";
-import { createFilesystemDescriptorCodec } from "@waffle-os/runtime/proc/filesystem-codec";
-import type { DescriptorBinding, ProcessExit } from "@waffle-os/runtime/proc/types";
+import type { Runtime } from "@waffle-os/runtime";
 import {
+  createSharedControlAllocator,
+  WorkerPipeHost,
+  type DescriptorBinding,
+  type ProcessExit,
+  type RuntimeSupervisor,
+} from "@waffle-os/runtime/adapter/host";
+import {
+  DescriptorTable,
+  FilesystemClient,
+  createFilesystemDescriptorCodec,
+  createRuntimeTerminalCodec,
   createWorkerProcessTransport,
   workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
-} from "@waffle-os/runtime/proc/worker-client";
-import { WorkerPipeHost } from "@waffle-os/runtime/proc/worker-pipes";
+} from "@waffle-os/runtime/adapter/worker";
 import {
   installPrograms,
+  type GuestLauncher,
   type ProgramInstallation,
   type ProgramPackage,
 } from "@waffle-os/runtime/programs";

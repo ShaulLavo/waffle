@@ -32,6 +32,7 @@ export type ProgramLaunch = (
 ) => ReturnType<GuestLauncher>;
 
 export { defineProgramPackage, type ProgramCatalog } from "./catalog.js";
+export type { GuestLauncher, ProgramDefinition } from "../runtime.js";
 export type {
   ProgramHandle,
   ProgramMode,

@@ -6,12 +6,8 @@ import { storageQuotaControl } from "./storage-quota-control.js";
 import { storageLifecycleMarker } from "./storage-lifecycle-marker.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
-import {
-  createRuntime,
-  openIdleWorkspace,
-  storedWorkspaces,
-  type IdleWorkspace,
-} from "../index.js";
+import { createRuntime } from "../index.js";
+import { openIdleWorkspace, storedWorkspaces, type IdleWorkspace } from "../workspaces.js";
 import {
   assert,
   batch,

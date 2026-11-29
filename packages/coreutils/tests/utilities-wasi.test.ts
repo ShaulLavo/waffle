@@ -3,8 +3,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "bun:test";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import { PipeErrno, type PipeEndpoint } from "@waffle-os/runtime/proc/pipes";
-import type { DescriptorBinding } from "@waffle-os/runtime/proc/types";
+import { PipeErrno, type PipeEndpoint } from "@waffle-os/runtime/adapter/host";
+import type { DescriptorBinding } from "@waffle-os/runtime/adapter/host";
 import type { ProgramPackage } from "@waffle-os/runtime/programs";
 import {
   withProgramAcceptance,

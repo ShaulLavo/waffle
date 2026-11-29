@@ -4,7 +4,7 @@ Use `startCommand` to run a program in the page's existing Waffle runtime. It re
 for sending signals and a promise for the outcome and captured output.
 
 The example uses the packaged `cat` from `@waffle-os/coreutils`. Build
-`@waffle-os/runtime/browser/fs-worker` and `@waffle-os/runtime/browser/preview1-worker` as
+`@waffle-os/runtime/workers/fs` and `@waffle-os/runtime/workers/preview1` as
 `/fs-worker.js` and `/preview1-worker.js`. Serve the page with the isolation headers in
 [Getting started](../getting-started.md).
 

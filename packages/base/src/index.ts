@@ -1,5 +1,6 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs/catalog";
-import type { GuestLauncher, Runtime } from "@waffle-os/runtime";
+import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import type { GuestLauncher } from "@waffle-os/runtime/programs";
+import type { Runtime } from "@waffle-os/runtime";
 import {
   installPrograms,
   type InstallProgramsOptions,

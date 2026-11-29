@@ -32,7 +32,7 @@ assert.equal(error.code, "GIT_PROGRAM_CONFLICT");
 assert.equal(error.path, "/usr/bin/git");
 assert.equal(error.message, "Cannot install git: a different filesystem entry already exists at /usr/bin/git");
 assert.equal(typeof installGitProgram, "function");
-const prepared = await import("@waffle-os/runtime/programs/catalog");
+const prepared = await import("@waffle-os/runtime/programs");
 const source = await import("./source-catalog.ts");
 const family = source.defineProgramPackage({ name: "mixed", programs: [{ path: "/bin/mixed", source: async () => new Uint8Array() }] });
 const selected = family.pick("mixed");

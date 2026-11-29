@@ -5,8 +5,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spyOn, test } from "bun:test";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import type { FileHandle, FileStat, ResolvedPath } from "@waffle-os/runtime/core/filesystem";
-import { FilesystemClient } from "@waffle-os/runtime/fs/client";
+import type { FileHandle, FileStat, ResolvedPath } from "@waffle-os/runtime/adapter/worker";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import {
   runFamilyAcceptance,
   type Execution,

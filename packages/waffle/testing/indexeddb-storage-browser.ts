@@ -25,13 +25,8 @@ import { fileTimesStorageCase } from "./fixtures/file-times-storage.js";
 import { k10RawPathStorageCase } from "./fixtures/k10-raw-path-storage.js";
 import { withVfsImplementation, type VfsImplementation } from "../fs/vfs-internal.js";
 /** Real browser storage tests. Shared contract cases run unchanged against both backends. */
-import {
-  createRuntime,
-  deleteWorkspace,
-  openIdleWorkspace,
-  VfsError,
-  type RuntimeStartupStage,
-} from "../index.js";
+import { createRuntime, VfsError, type RuntimeStartupStage } from "../index.js";
+import { deleteWorkspace, openIdleWorkspace } from "../workspaces.js";
 import {
   FilesystemClient,
   FilesystemService,
