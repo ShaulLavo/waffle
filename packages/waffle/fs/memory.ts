@@ -27,7 +27,11 @@ import {
   type DirectoryEntry,
   type ResolvedPath,
 } from "../core/index.js";
-import { lookupCooperativePath, matchesVirtualMachineId } from "./traversal/virtual-paths.js";
+import {
+  lookupCooperativePath,
+  matchesVirtualMachineId,
+  type MachineIdProbeContext,
+} from "./traversal/virtual-paths.js";
 
 export { normalize, splitPath, dirname, basename } from "../core/index.js";
 
@@ -424,6 +428,7 @@ export class MemFS implements FileSystem {
   }
   private directoryParents = new WeakMap<DirNode, DirNode>();
   private removedDirectories = new WeakSet<DirNode>();
+  #virtualProbeContext?: MachineIdProbeContext;
   private rootedCache?: RootedWalk;
   private rootedWalk(): RootedWalk {
     if (this.rootedCache?.root === this.root) return this.rootedCache;
@@ -697,26 +702,26 @@ export class MemFS implements FileSystem {
     if (paths.length > PROBE_PATH_LIMIT) throw new FilesystemError(28);
     const start = this.directory(directory);
     const wanted = kind === "directory" ? "dir" : "file";
-    const virtualProbe =
-      wanted === "file"
-        ? {
-            root: () => this.root,
-            walkRootedEtc: () => this.walkNodes(this.root, "etc", false, true, undefined, true),
-            observeParent: (child: DirNode, parent: DirNode) =>
-              this.directoryParents.set(child, parent),
-            stepParent: (current: DirNode, start: DirNode, rooted: boolean) =>
-              this.stepParentForProbe(current, start, rooted),
-          }
-        : undefined;
     for (let index = 0; index < paths.length; index++) {
       const path = paths[index]!;
       if (path.startsWith("/")) continue;
       const resolved = this.walkNodes(start, path, false, true, undefined, rooted);
       if (typeof resolved !== "number" && resolved.node?.kind === wanted) return index;
-      if (virtualProbe && matchesVirtualMachineId(start, path, resolved, rooted, virtualProbe))
+      if (
+        wanted === "file" &&
+        matchesVirtualMachineId(start, path, resolved, rooted, this.#machineIdProbeContext())
+      )
         return index;
     }
     return -1;
+  }
+  #machineIdProbeContext(): MachineIdProbeContext {
+    return (this.#virtualProbeContext ??= {
+      root: () => this.root,
+      walkRootedEtc: () => this.walkNodes(this.root, "etc", false, true, undefined, true),
+      observeParent: (child, parent) => this.directoryParents.set(child, parent),
+      stepParent: (current, start, rooted) => this.stepParentForProbe(current, start, rooted),
+    });
   }
   private stepParentForProbe(current: DirNode, start: DirNode, rooted: boolean): DirNode | null {
     if (current === this.root) return rooted ? this.root : null;

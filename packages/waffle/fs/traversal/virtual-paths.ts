@@ -240,7 +240,7 @@ export function lookupCooperativePath(
   }
 }
 
-interface MachineIdProbeContext {
+export interface MachineIdProbeContext {
   root(): DirNode;
   walkRootedEtc(): TreePath;
   observeParent(child: DirNode, parent: DirNode): void;
