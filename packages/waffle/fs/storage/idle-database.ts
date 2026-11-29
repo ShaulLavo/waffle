@@ -2,7 +2,7 @@ import { INDEXEDDB_FORMAT } from "../vfs-format.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
 import { request } from "./indexeddb-open.js";
 
-export const IDLE_OPEN_TIMEOUT_MS = 1000;
+const DISCOVERY_OPEN_TIMEOUT_MS = 1000;
 
 /** An aborted upgrade rolls back the creation if the name disappeared after enumeration. */
 export function existingDatabase(name: string): Promise<IDBDatabase | undefined> {
@@ -63,7 +63,7 @@ export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
 
 async function discoverName(name: string): Promise<string | undefined> {
   const inspected = Promise.withResolvers<string | undefined>();
-  const timer = setTimeout(() => inspected.resolve(undefined), IDLE_OPEN_TIMEOUT_MS);
+  const timer = setTimeout(() => inspected.resolve(undefined), DISCOVERY_OPEN_TIMEOUT_MS);
   void identifyName(name).then(inspected.resolve, inspected.reject);
   try {
     return await inspected.promise;

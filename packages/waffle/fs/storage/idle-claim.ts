@@ -4,10 +4,12 @@ import {
   INDEXEDDB_WRITER_LOCK_PREFIX,
   OWNERSHIP_LOST_MESSAGE,
 } from "./indexeddb-open.js";
-import { existingDatabase, IDLE_OPEN_TIMEOUT_MS } from "./idle-database.js";
+import { existingDatabase } from "./idle-database.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
 import type { DeleteWorkspaceResult, QueuedWorkspaceDeletion } from "./idle-workspace.js";
 import type { OpfsStorage } from "../opfs.js";
+
+const DEFAULT_OPEN_TIMEOUT_MS = 5000;
 
 type OpfsClaim = Exclude<Awaited<ReturnType<typeof OpfsStorage.claimIdle>>, "busy">;
 type Scope = "indexeddb" | "all";
@@ -121,7 +123,7 @@ function startInspection<T>(
   options: IdleInspectionOptions,
   work: (inspection: IdleInspection) => Promise<T>,
 ) {
-  const timeout = options.openTimeoutMs ?? IDLE_OPEN_TIMEOUT_MS;
+  const timeout = options.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS;
   if (!Number.isFinite(timeout) || timeout < 0 || timeout > 2147483647)
     throw new RangeError("openTimeoutMs must be between 0 and 2147483647");
   const ready = Promise.withResolvers<T | "busy">();
