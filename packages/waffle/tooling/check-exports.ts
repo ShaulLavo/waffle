@@ -12,7 +12,6 @@ const publicExports = [
   "./search",
   "./network",
   "./vite",
-  "./support",
   "./adapter/host",
   "./adapter/worker",
   "./adapter/net",
@@ -76,6 +75,11 @@ if (missing.length || subpaths.size)
 
 const sourceTargets = new Set<string>();
 for (const [name, conditions] of Object.entries(manifest.exports)) {
+  const order = Object.keys(conditions);
+  const bun = order.indexOf("bun");
+  const node = order.indexOf("node");
+  if (bun !== -1 && node !== -1 && bun > node)
+    throw new Error(`Runtime export ${name} must select source in Bun before Node output`);
   if (sourceTargets.has(conditions.types))
     throw new Error(`Runtime export ${name} duplicates source ${conditions.types}`);
   sourceTargets.add(conditions.types);
