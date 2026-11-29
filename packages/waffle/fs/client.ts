@@ -501,6 +501,27 @@ function chunkLength(chunks: readonly Uint8Array[]): number {
   for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
   return total;
 }
+function copyWriteChunks(chunks: readonly Uint8Array[], length: number): Uint8Array {
+  const bytes = new Uint8ArrayConstructor(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return bytes;
+}
+function copyBoundedWriteChunks(chunks: readonly Uint8Array[], length: number): Uint8Array {
+  const limit = Math.min(length, 1024 * 1024);
+  const bytes = new Uint8ArrayConstructor(limit);
+  let at = 0;
+  for (let i = 0; i < chunks.length && at < limit; i++) {
+    const chunk = chunks[i]!;
+    const count = Math.min(typedArrayLength(chunk), limit - at);
+    if (count > 0) typedArraySet(bytes, typedArraySubarray(chunk, 0, count), at);
+    at += count;
+  }
+  return bytes;
+}
 /** A private copy of the first bytes of a write, at most one transport page. */
 function stagedBytes(chunks: readonly Uint8Array[]): Uint8Array {
   let length = 0;
@@ -649,13 +670,10 @@ function observeResolveWait(
   try {
     value = waitForObservedResolve(completion, cancellation);
   } catch (error) {
-    writer.settle(
-      isInstance(error, FilesystemTransportError)
-        ? "transportError"
-        : cancellation.error && error === cancellation.error
-          ? "filesystemCancelled"
-          : "resolveError",
-    );
+    if (isInstance(error, FilesystemTransportError)) writer.settle("transportError");
+    else if (cancellation.error && error === cancellation.error)
+      writer.settle("filesystemCancelled");
+    else writer.settle("resolveError");
     throw error;
   }
   writer.settle(
@@ -1771,6 +1789,18 @@ export class FilesystemClient implements FileSystem {
   get directDisabled(): boolean {
     return this.shared.isDirectDisabled();
   }
+  private submitDirectDisabledIO(
+    operation: "read" | "write" | "append",
+    handle: FileHandle,
+    bytes: Uint8Array,
+    offset: number,
+    count: number,
+  ): FilesystemCompletion {
+    if (operation === "read") return this.submit("read", [handle, count, offset]);
+    if (operation === "append")
+      return this.submit("append", [handle], typedArraySubarray(bytes, 0, count));
+    return this.submit("write", [handle, offset], typedArraySubarray(bytes, 0, count));
+  }
   /** Bounded (<= PAGE) regular-file RPC used by ProcessABI when direct shared-memory I/O is
    * disabled. Yields immediately on pending signals before dispatch, interrupts in-flight reads on
    * handled signals, and checks fatal liveness on every wait slice. */
@@ -1786,12 +1816,7 @@ export class FilesystemClient implements FileSystem {
     if (control.pending()) return -6;
     const count = mathMin(PAGE, typedArrayLength(bytes));
     if (count === 0) return operation === "append" ? { written: 0, offset } : 0;
-    const completion =
-      operation === "read"
-        ? this.submit("read", [handle, count, offset])
-        : operation === "append"
-          ? this.submit("append", [handle], typedArraySubarray(bytes, 0, count))
-          : this.submit("write", [handle, offset], typedArraySubarray(bytes, 0, count));
+    const completion = this.submitDirectDisabledIO(operation, handle, bytes, offset, count);
     let handedOff = false;
     try {
       while (!completion.ready) {
@@ -2348,10 +2373,9 @@ export class FilesystemClient implements FileSystem {
       const completion = this.submit("read", [handle, PAGE, position]);
       try {
         cached = { offset: position, bytes: completion.wait(), epoch: completion.epoch };
-        if (cacheable) {
-          if (this.reads.size >= 16) this.reads.clear();
-          this.reads.set(handle, cached);
-        }
+        if (!cacheable) return cached;
+        if (this.reads.size >= 16) this.reads.clear();
+        this.reads.set(handle, cached);
       } finally {
         completion.release();
       }
@@ -2434,27 +2458,36 @@ export class FilesystemClient implements FileSystem {
         return this.readUnloaded(handle, chunks, offset);
       }
     }
-    let total = 0;
+    const progress = { total: 0 };
     try {
       for (const chunk of chunks) {
-        let at = 0;
-        while (at < chunk.length) {
-          const position = offset + total;
-          const cached = this.cachedRead(handle, position);
-          const start = position - cached.offset;
-          const count = Math.min(chunk.length - at, cached.bytes.length - start);
-          if (this.version() !== cached.epoch) continue;
-          chunk.set(cached.bytes.subarray(start, start + count), at);
-          at += count;
-          total += count;
-          if (!count || (cached.bytes.length < PAGE && start + count === cached.bytes.length))
-            return total;
-        }
+        if (this.readCachedChunk(handle, chunk, offset, progress)) break;
       }
-      return total;
+      return progress.total;
     } catch (error) {
-      return total || -errno(error);
+      return progress.total || -errno(error);
     }
+  }
+  private readCachedChunk(
+    handle: FileHandle,
+    chunk: Uint8Array,
+    offset: number,
+    progress: { total: number },
+  ): boolean {
+    let at = 0;
+    while (at < chunk.length) {
+      const position = offset + progress.total;
+      const cached = this.cachedRead(handle, position);
+      const start = position - cached.offset;
+      const count = Math.min(chunk.length - at, cached.bytes.length - start);
+      if (this.version() !== cached.epoch) continue;
+      chunk.set(cached.bytes.subarray(start, start + count), at);
+      at += count;
+      progress.total += count;
+      if (!count || (cached.bytes.length < PAGE && start + count === cached.bytes.length))
+        return true;
+    }
+    return false;
   }
   write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
     if (this.connection.residentPublication?.kind === "file")
@@ -2465,48 +2498,14 @@ export class FilesystemClient implements FileSystem {
     chunks = fixedWriteSources(chunks);
     if (this.shared.isDirectDisabled()) {
       try {
-        const total = chunkLength(chunks);
-        const limit = Math.min(total, 1024 * 1024);
-        const data = new Uint8ArrayConstructor(limit);
-        let at = 0;
-        for (let i = 0; i < chunks.length && at < limit; i++) {
-          const chunk = chunks[i]!;
-          const count = Math.min(typedArrayLength(chunk), limit - at);
-          if (count > 0) typedArraySet(data, typedArraySubarray(chunk, 0, count), at);
-          at += count;
-        }
+        const data = copyBoundedWriteChunks(chunks, chunkLength(chunks));
         return this.call("write", [handle, offset], data);
       } catch (error) {
         return -errno(error);
       }
     }
     const slot = this.directSlot(handle);
-    if (slot) {
-      let total = 0;
-      for (let i = 0; i < chunks.length; i++) total += chunks[i]!.length;
-      try {
-        if (!total) {
-          if (this.revoked()) throw new FilesystemError(11);
-          return 0;
-        }
-        return this.blockingDirectWrite(slot, handle, chunks, offset, total);
-      } catch (error) {
-        if (error instanceof MissingSegmentError) {
-          try {
-            const data = new Uint8ArrayConstructor(total);
-            let at = 0;
-            for (const chunk of chunks) {
-              data.set(chunk, at);
-              at += chunk.length;
-            }
-            return this.call("write", [handle, offset], data);
-          } catch (failure) {
-            return -errno(failure);
-          }
-        }
-        return -this.directFailure(handle, error);
-      }
-    }
+    if (slot) return this.writeToSlot(slot, handle, chunks, offset);
     let total = 0;
     try {
       for (const chunk of chunks)
@@ -2515,6 +2514,30 @@ export class FilesystemClient implements FileSystem {
       return total;
     } catch (error) {
       return total || -errno(error);
+    }
+  }
+  private writeToSlot(
+    slot: number,
+    handle: FileHandle,
+    chunks: readonly Uint8Array[],
+    offset: number,
+  ): number {
+    let total = 0;
+    for (let i = 0; i < chunks.length; i++) total += chunks[i]!.length;
+    try {
+      if (!total) {
+        if (this.revoked()) throw new FilesystemError(11);
+        return 0;
+      }
+      return this.blockingDirectWrite(slot, handle, chunks, offset, total);
+    } catch (error) {
+      if (!(error instanceof MissingSegmentError)) return -this.directFailure(handle, error);
+      try {
+        const data = copyWriteChunks(chunks, total);
+        return this.call("write", [handle, offset], data);
+      } catch (failure) {
+        return -errno(failure);
+      }
     }
   }
   private blockingDirectWrite(
@@ -2561,27 +2584,14 @@ export class FilesystemClient implements FileSystem {
     for (let i = 0; i < chunks.length; i++) total += chunks[i]!.length;
     if (this.shared.isDirectDisabled()) {
       try {
-        const limit = Math.min(total, 1024 * 1024);
-        const data = new Uint8ArrayConstructor(limit);
-        let at = 0;
-        for (let i = 0; i < chunks.length && at < limit; i++) {
-          const chunk = chunks[i]!;
-          const count = Math.min(typedArrayLength(chunk), limit - at);
-          if (count > 0) typedArraySet(data, typedArraySubarray(chunk, 0, count), at);
-          at += count;
-        }
+        const data = copyBoundedWriteChunks(chunks, total);
         return this.call("append", [handle], data);
       } catch (error) {
         return -errno(error);
       }
     }
     const fallback = () => {
-      const data = new Uint8ArrayConstructor(total);
-      let at = 0;
-      for (const chunk of chunks) {
-        data.set(chunk, at);
-        at += chunk.length;
-      }
+      const data = copyWriteChunks(chunks, total);
       return this.call("append", [handle], data);
     };
     const slot = this.directSlot(handle);

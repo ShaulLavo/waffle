@@ -70,18 +70,6 @@
       }
     },
     {
-      "files": ["fs/service.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 41,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["fs/indexeddb.ts"],
       "rules": {
         "complexity": [
@@ -106,11 +94,7 @@
       }
     },
     {
-      "files": [
-        "browser/process-broker.ts",
-        "fs/client.ts",
-        "tests/process-recycling-browser-runner.ts"
-      ],
+      "files": ["browser/process-broker.ts", "tests/process-recycling-browser-runner.ts"],
       "rules": {
         "max-depth": ["error", 5]
       }
@@ -123,7 +107,6 @@
         "fs/memory.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/service.ts",
         "fs/shared.ts",
         "proc/worker-client.ts",
         "site/scripts/performance.ts",
@@ -149,16 +132,13 @@
         "browser/process-broker.ts",
         "core/wasi.ts",
         "fs/backend.ts",
-        "fs/client.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/multitab-backend.ts",
         "fs/namespace-projection-table.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
-        "fs/publication-attachment.ts",
         "fs/request-memory.ts",
-        "fs/service.ts",
         "fs/shared.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
