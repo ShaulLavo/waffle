@@ -94,7 +94,7 @@
       }
     },
     {
-      "files": ["fs/indexeddb.ts", "proc/supervisor.ts"],
+      "files": ["fs/indexeddb.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -118,36 +118,9 @@
       }
     },
     {
-      "files": ["proc/abi.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 36,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
-      "files": ["proc/worker-access.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 31,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": [
         "browser/process-broker.ts",
         "fs/client.ts",
-        "proc/abi.ts",
-        "proc/supervisor.ts",
-        "proc/worker-broker.ts",
         "tests/process-recycling-browser-runner.ts"
       ],
       "rules": {
@@ -158,7 +131,6 @@
       "files": [
         "browser/net/helper.ts",
         "browser/worker.ts",
-        "build.ts",
         "fs/backend.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
@@ -167,7 +139,6 @@
         "fs/service.ts",
         "fs/shared.ts",
         "proc/worker-client.ts",
-        "scripts/test-wasi-libc.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/wasm-start-section.ts",
         "tests/process-core.test.ts",
@@ -209,13 +180,6 @@
         "fs/watch-service.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
-        "proc/abi.ts",
-        "proc/access.ts",
-        "proc/node-wasi.ts",
-        "proc/registry.ts",
-        "proc/supervisor.ts",
-        "proc/worker-broker.ts",
-        "proc/worker-pipes.ts",
         "tests/fixtures/nested-wasi.ts",
         "tests/fixtures/shared-caller-exec.ts",
         "tests/installer-symlinks-borrow.test.ts",
@@ -226,12 +190,7 @@
         "tests/process-execve.test.ts",
         "tests/process-root-navigation-diagnostic.ts",
         "tests/start-failure-quiet-browser.ts",
-        "tooling/private-authority.ts",
-        "tooling/vfs-benchmark.ts",
-        "tooling/vfs-score-config.ts",
-        "tooling/vfs-score.ts",
-        "tooling/vfs-workloads.ts",
-        "tooling/workspace-safari-runner.ts"
+        "tooling/private-authority.ts"
       ],
       "rules": {
         // Legacy baseline (only shrinks; remove each file when edited): pre-existing nested ternaries.

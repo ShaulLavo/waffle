@@ -39,11 +39,14 @@ export function primaryMetrics(workload: Workload, vfs: VfsName): readonly Metri
     case "W4":
       return [rate("durableSavesPerSecond", "ops/s"), latency("saveP95Ms")];
     case "W5":
-      return vfs === "opfs-wal"
-        ? [rate("durableOpsPerSecond", "ops/s"), latency("readerP95Ms"), latency("writerP95Ms")]
-        : vfs === "indexeddb"
-          ? [latency("handoffMs"), latency("revocationMs")]
-          : [latency("handoffMs")];
+      if (vfs === "opfs-wal")
+        return [
+          rate("durableOpsPerSecond", "ops/s"),
+          latency("readerP95Ms"),
+          latency("writerP95Ms"),
+        ];
+      if (vfs === "indexeddb") return [latency("handoffMs"), latency("revocationMs")];
+      return [latency("handoffMs")];
   }
 }
 export const SAMPLING = {

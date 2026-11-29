@@ -57,13 +57,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "fs/watch-service.ts": ["220ec27a4d25", "377a8ff7b240"],
   "fs/workspace-archive.ts": ["ec34b085e5a8"],
   "fs/workspace.ts": ["98c0ba99a9c5", "e1155f847f92"],
-  "proc/abi.ts": ["4da3eaf99b09", "a4c9670b0376", "a5ccaafe43f6"],
-  "proc/access.ts": ["3f2970128f2a", "541be76a1439", "750e7b1fb77c", "78116993f921"],
-  "proc/node-wasi.ts": ["161e459946b4", "5981356ef7d7", "e26cd0ee1a55"],
-  "proc/registry.ts": ["153fe84c3ab3", "1ef7e706acec", "a5a12cb1e348"],
-  "proc/supervisor.ts": ["cc3f679f36cc"],
-  "proc/worker-broker.ts": ["5973591e7274", "6546207ddc2e"],
-  "proc/worker-pipes.ts": ["c03353f225e3"],
   "tests/fixtures/nested-wasi.ts": ["1e34523230ea"],
   "tests/fixtures/shared-caller-exec.ts": ["0958835bb2fb", "d19b181b1ea8"],
   "tests/installer-symlinks-borrow.test.ts": ["624dd6e10e5f"],
@@ -75,11 +68,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "tests/process-root-navigation-diagnostic.ts": ["0b2546722d0b", "f047aaa5e516"],
   "tests/start-failure-quiet-browser.ts": ["51ecddc1cfb8", "987ac12548fd"],
   "tooling/private-authority.ts": ["5469d705e413"],
-  "tooling/vfs-benchmark.ts": ["fe7573432b07"],
-  "tooling/vfs-score-config.ts": ["879025b549a3"],
-  "tooling/vfs-score.ts": ["eb7f8c9f6567"],
-  "tooling/vfs-workloads.ts": ["7b8fd6cd1be5", "f6de0403e483"],
-  "tooling/workspace-safari-runner.ts": ["86f54e565e58", "fa21c0004ded"],
 };
 
 interface OxlintConfig {

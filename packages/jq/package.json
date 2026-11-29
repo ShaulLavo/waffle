@@ -2,7 +2,7 @@
   "name": "@waffle-os/jq",
   "version": "0.0.0",
   "private": true,
-  "description": "jq-compatible WASI queries for Waffle runtimes.",
+  "description": "Upstream jq 1.8.2 with bundled Oniguruma for Waffle runtimes.",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -17,7 +17,7 @@
     "tests",
     "README.md",
     "LICENSE",
-    "LICENSE.jaq",
+    "LICENSE.jq",
     "sources.lock.json",
     "tsconfig.json",
     "package-artifacts.json"
@@ -27,11 +27,12 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "build": "node scripts/build-jaq.ts",
+    "build": "node scripts/build-jq.ts",
     "test": "node scripts/test-jq.ts",
+    "test:upstream": "node scripts/test-upstream.ts",
     "test:wasi": "bun test tests/jq-wasi.test.ts",
     "test:oracle": "node scripts/test-jq.ts --native jq",
-    "test:source": "node --test scripts/jaq-source.test.ts tests/command-deadline.test.ts",
+    "test:source": "node --test scripts/jq-source.test.ts tests/command-deadline.test.ts",
     "typecheck": "tsc -p .",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
