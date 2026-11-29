@@ -67,13 +67,24 @@ async function overflowingText(page: Page) {
   return page.evaluate(() => {
     const limit = document.documentElement.clientWidth + 1;
     const selector = "h1, h2, h3, p, li, a, dt, dd, span";
-    return Array.from(document.querySelectorAll<HTMLElement>(selector))
-      .filter((element) => !element.closest("pre, .term, .code, .stage, svg, [aria-hidden='true']"))
+    const items = Array.from(document.querySelectorAll<HTMLElement>(selector))
+      .filter(
+        (element) =>
+          !element.closest(
+            "pre, .term, .code, .compare-wrap, .api__install, .stage, svg, [aria-hidden='true']",
+          ),
+      )
       .filter((element) => element.getBoundingClientRect().right > limit)
       .map(
         (element) =>
           `${element.tagName.toLowerCase()}: ${element.textContent?.trim().slice(0, 40)}`,
       );
+    if (document.documentElement.scrollWidth > limit) {
+      items.push(
+        `document scrollWidth ${document.documentElement.scrollWidth} > clientWidth ${document.documentElement.clientWidth}`,
+      );
+    }
+    return items;
   });
 }
 
@@ -166,7 +177,7 @@ async function focusRings(page: Page, label: string) {
   const problems: string[] = [];
   const links = await page.evaluate(() => document.links.length);
   let stops = 0;
-  for (; stops < 60; stops++) {
+  for (; stops < 90; stops++) {
     await page.keyboard.press("Tab");
     const report = await page.evaluate(inspectFocus);
     if (!report) break;
@@ -228,13 +239,33 @@ async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
     assert.deepEqual(await overflowingText(page), [], `${label}: text spills past the right edge`);
     assert.deepEqual(await brokenLinks(page), [], `${label}: links without a target`);
     const links = await hrefs(page);
-    for (const doc of ["docs/getting-started.md", "docs/README.md#reference"]) {
+    for (const doc of [
+      "docs/getting-started.md",
+      "docs/architecture.md",
+      "docs/host-abi.md",
+      "docs/status.md",
+      "docs/README.md#deep-reference",
+    ]) {
       assert.ok(
         links.some((href) => href.endsWith(doc)),
         `${label}: missing link to ${doc}`,
       );
     }
     assert.ok(!links.some((href) => href.includes("/old")), `${label}: links to the old page`);
+    // Interactive API tabs and userland filters switch state cleanly.
+    await page.locator("#tab-vite").click();
+    assert.equal(
+      await page.locator("[data-code-file]").textContent(),
+      "vite.config.ts",
+      `${label}: clicking Vite tab did not switch filename`,
+    );
+    await page.locator("#tab-quickstart").click();
+    await page.locator('button[data-filter="base"]').click();
+    const baseVisible = await page.evaluate(
+      () => document.querySelectorAll("#bom li:not([hidden])").length,
+    );
+    assert.equal(baseVisible, 6, `${label}: base filter expected 6 rows, got ${baseVisible}`);
+    await page.locator('button[data-filter="all"]').click();
     // The session is scripted, and the page has to say so at every width.
     const note = page.locator(".term__note");
     assert.equal(await note.textContent(), "demo session", `${label}: the session is not labelled`);

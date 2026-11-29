@@ -1,64 +1,143 @@
 # Getting started
 
-Build a browser page that writes and reads a file in Waffle's in-memory filesystem.
+In this guide you install `@waffle-os/runtime`, create a single runtime on a browser page, write a file into its shared filesystem, and run a real WASI program from `@waffle-os/base`.
 
-## Install
+Waffle is a browser OS kernel library. Your application creates one runtime with `createRuntime()`. Shells, language runtimes, and Unix utilities borrow that runtime instead of bringing separate filesystems or process tables.
 
-```sh
-bun add @waffle-os/runtime
-bun add -d vite
-```
+## Prerequisites
 
-Create `vite.config.ts`:
+Waffle uses `SharedArrayBuffer` and dedicated module workers so guest WASI calls stay synchronous. Your dev server and production host must send cross-origin isolation headers over HTTPS or `localhost`:
+
+- `Cross-Origin-Opener-Policy: same-origin`
+- `Cross-Origin-Embedder-Policy: require-corp`
+- `Cross-Origin-Resource-Policy: same-origin`
+
+To check browser support before booting a runtime, call `probeRuntimeSupport()` from `@waffle-os/runtime`:
 
 ```ts
+import { probeRuntimeSupport } from "@waffle-os/runtime";
+
+const support = await probeRuntimeSupport();
+if (!support.worker || !support.sharedArrayBuffer) {
+  throw new Error("Cross-origin isolation and module workers are required");
+}
+```
+
+## Quick start with Vite (recommended)
+
+Install the runtime and the permissive base utility bundle:
+
+```sh
+bun add @waffle-os/runtime @waffle-os/base
+```
+
+Add Waffle's Vite plugin in `vite.config.ts`. It configures three things automatically:
+
+1. Injects `COOP`, `COEP`, and `CORP` headers on dev and preview responses, including `304 Not Modified` responses where static `server.headers` fails in Safari.
+2. Excludes Waffle packages from `optimizeDeps` so Vite bundles internal `new Worker(new URL(..., import.meta.url))` calls cleanly.
+3. Disables worker code splitting (`codeSplitting: false` on Vite 8 Rolldown, `inlineDynamicImports: true` on Vite < 8) to avoid WebKit's split-worker double-evaluation bug.
+
+```ts
+// vite.config.ts
 import { defineConfig } from "vite";
 import { waffle } from "@waffle-os/runtime/vite";
 
-export default defineConfig({ plugins: [waffle()] });
+export default defineConfig({
+  plugins: [waffle()],
+});
 ```
 
-## Write the page
-
-Create `index.html`:
-
-```html
-<!doctype html>
-<html lang="en">
-  <meta charset="utf-8" />
-  <title>Waffle example</title>
-  <body>
-    <script type="module" src="/app.ts"></script>
-  </body>
-</html>
-```
-
-Create `app.ts`:
+Create `app.ts`. Zero manual `?worker&url` imports are needed:
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
+import { base } from "@waffle-os/base";
 
-const runtime = createRuntime();
+const runtime = createRuntime({
+  programs: { onDemand: [base] },
+});
+
 try {
-  await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
-  const bytes = await runtime.filesystem.readFile("/hello.txt");
-  document.body.textContent = new TextDecoder().decode(bytes);
+  await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle\n");
+  const text = await runtime.filesystem.readText("/hello.txt");
+  const { stdout, exit } = await runtime.run("/usr/bin/tr", ["a-z", "A-Z"], {
+    stdin: new TextEncoder().encode(text ?? ""),
+  });
+  document.body.textContent = new TextDecoder().decode(stdout.bytes).trim();
+  console.log(exit);
 } finally {
   await runtime.dispose();
 }
 ```
 
-Start Vite with `bun run vite` and open the printed URL. The page displays `hello from Waffle`.
-The plugin bundles Waffle's workers and sets the isolation headers on Vite's dev and preview
-servers. For `bun run vite build`, serve `dist/` over HTTPS or localhost and set
-`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
-on the production page.
+Start Vite (`bunx vite`) and open the page. The page renders `HELLO FROM WAFFLE`, and the console prints `{ kind: "exited", code: 0, status: 0 }`.
+
+The runtime starts with an in-memory filesystem (`mode: "memory"`). Nothing in `@waffle-os/base` downloads or compiles until `/usr/bin/tr` runs. For persistent IndexedDB storage across reloads, pass `filesystem: { mode: "fast", name: "my-workspace" }` as shown in [Persist the filesystem](guides/persist-the-filesystem.md).
+
+## Non-Vite bundlers (`Bun.build`, `esbuild`, custom hosts)
+
+If your bundler does not automatically bundle `new Worker(new URL(..., import.meta.url))` from inside `node_modules`, build Waffle's explicit worker entry points (`@waffle-os/runtime/workers/fs`, `@waffle-os/runtime/workers/preview1`, `@waffle-os/runtime/workers/notification`) and pass their URLs through `workers`:
+
+```ts
+// fs-worker.ts
+import "@waffle-os/runtime/workers/fs";
+
+// preview1-worker.ts
+import "@waffle-os/runtime/workers/preview1";
+```
+
+```ts
+// app.ts
+import { createRuntime } from "@waffle-os/runtime";
+
+const runtime = createRuntime({
+  workers: {
+    fs: "/fs-worker.js",
+    preview1: "/preview1-worker.js",
+  },
+});
+
+try {
+  await runtime.filesystem.writeFile("/hello.txt", "hello from Waffle");
+  console.log(await runtime.filesystem.readText("/hello.txt"));
+} finally {
+  await runtime.dispose();
+}
+```
+
+Bundle the entries with Bun:
+
+```sh
+bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts --outdir ./public --target browser --splitting
+```
+
+Serve `public/` with the isolation headers:
+
+```ts
+// serve.ts
+Bun.serve({
+  port: 8080,
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    const file = Bun.file("./public" + (path === "/" ? "/index.html" : path));
+    if (!(await file.exists())) return new Response("not found", { status: 404 });
+    return new Response(file, {
+      headers: {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      },
+    });
+  },
+});
+```
+
+Opening an HTML file directly via `file://` fails because browsers cannot attach isolation headers to local file URLs. If `crossOriginIsolated` is `false`, `createRuntime()` throws `Page runtime requires SharedArrayBuffer and cross-origin isolation`. See [Troubleshooting](troubleshooting.md) for other startup errors.
 
 ## Next steps
 
-- [Run a WASI program](guides/run-a-wasi-program.md): register a program and spawn it from the page.
-- [Persist the filesystem](guides/persist-the-filesystem.md): keep files between page loads.
-- [Concepts](concepts.md): who owns what, and why a guest never creates its own runtime.
-- The [reference index](README.md#reference) covers current filesystem modes, networking, permissions, and limits.
-- [Architecture and API notes](architecture.md) and [Host ABI](host-abi.md): the full reference.
-- [Development](development.md): repository setup and checks.
+- [Run an installed Wasm command](guides/run-an-installed-command.md): stream stdin/stdout, send signals, and enforce deadlines.
+- [Persist the filesystem](guides/persist-the-filesystem.md): survive reloads, coordinate multiple tabs with `whenBusy: "attach"`, and manage idle workspaces.
+- [Programs and userland](programs.md): browse `@waffle-os/base` and opt-in packages (`jq`, `awk`, `bsdtar`, `python`, `git`, `diffutils`).
+- [How Waffle works](concepts.md): ownership model, shared memory, and why Waffle avoids CPU emulation.
+- [Architecture and package map](architecture.md) and [Host ABI](host-abi.md): full subsystem and ABI references.

@@ -2,7 +2,7 @@
 
 ## Runtime filesystem watch
 
-`runtime.filesystem.watch(path, options)` takes a path from the filesystem root and defaults to `/`. It reports committed changes from the page and guest workers. Event names are relative to the watched path. The default includes descendants. Set `recursive: false` to receive only direct children.
+`runtime.filesystem.watch(path, options)` takes a path from the filesystem root and defaults to `/`. It reports committed changes from the page and guest workers (see [Persist the filesystem](guides/persist-the-filesystem.md#watch-for-filesystem-changes) for a page-side example). Event names are relative to the watched path. The default includes descendants. Set `recursive: false` to receive only direct children.
 
 The handle's `ready` promise resolves after the service registers the subscription and the runtime captures the target inode. The runtime awaits each `onEvents` and `onResync` callback before delivering the next one. After overflow or attach host handoff, it registers a replacement before calling `onResync`. A change to the target or its ancestors triggers reconciliation, with `target-replaced` when the inode changes.
 
@@ -10,7 +10,7 @@ For a reset that keeps the same runtime, await `rebind({ reconcile: false })` be
 
 ## Filesystem client watch
 
-`FilesystemClient.watch(handle, options)` registers a watch on an authorized handle. It does not enable publication history or copy file contents. Both page operations and direct guest writes notify it.
+At the low-level adapter layer, `FilesystemClient.watch(handle, options)` registers a watch on an authorized handle without enabling publication history or copying file contents. Both page operations and direct guest writes notify it.
 
 ```ts
 const watcher = await client.watch(directory, { recursive: true, signal });

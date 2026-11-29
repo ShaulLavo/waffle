@@ -1,55 +1,69 @@
 # Install program packages
 
-A program package (coreutils, sed, ripgrep, python, …) ships WASI programs and the paths they belong at. `installPrograms` from `@waffle-os/runtime/programs` puts them on a runtime: it writes one small marker file per path and registers it. Nothing is fetched, prepared or compiled until a program first runs. The runtime provides the Preview 1 launcher.
+A program package (`@waffle-os/base`, `@waffle-os/jq`, `@waffle-os/python`, or your own WASI package) declares WASI programs and their canonical VFS paths. Installing a package writes tiny executable markers and registers metadata; nothing downloads, rewrites, or compiles until a command first runs.
 
 ## Describe a package
 
-A package exports a `ProgramPackage`. Write each `wasm` URL as `new URL("./name.wasm", import.meta.url)` in the package's own module, so bundlers emit the file and rewrite the URL:
+Export a `ProgramPackage` created with `defineProgramPackage` from `@waffle-os/runtime/programs`. Write each `wasm` URL as `new URL("./name.wasm", import.meta.url)` so bundlers emit and rewrite the asset URL automatically:
 
 ```ts
-import type { ProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs";
 
-export const coreutils: ProgramPackage = {
-  name: "coreutils",
+export const myTools = defineProgramPackage({
+  name: "my-tools",
   programs: [
     { path: "/usr/bin/ls", aliases: ["/bin/ls"], wasm: new URL("./ls.wasm", import.meta.url) },
     { path: "/usr/bin/env", aliases: ["/bin/env"], wasm: new URL("./env.wasm", import.meta.url) },
   ],
-};
+});
 ```
 
-`path` is the canonical absolute path. Each alias is another regular file that runs the same program and shares its single download and compilation. Programs are WASI Preview 1 commands. They load as source bytes, so they get the same interrupt admission as any other `source` program.
+`path` is the canonical absolute path. Each entry in `aliases` shares the same single download and compiled module. Programs declared with `wasm` or `source` run through Waffle's interrupt rewriter automatically.
 
-A program that needs more than a file download gives `source` instead of `wasm`: an async function called on its first exec (never at install, and again only after a failure) that can prepare files before returning the Wasm bytes. `argv0` replaces only `argv[0]` at launch; the rest of argv, the environment, cwd and descriptors pass through. A package's `dispose` hook releases what `source` prepared:
+A package that needs to stage extra files (such as Python's standard library) passes an async `source` loader and an optional `dispose` cleanup hook:
 
 ```ts
-const python = createPythonProgram(runtime);
-const pkg: ProgramPackage = {
+const pkg = defineProgramPackage({
   name: "python",
   programs: [{ path: "/usr/bin/python", argv0: python.argv0, source: python.source }],
   dispose: python.dispose,
-};
+});
 ```
 
-## Install
+## Install into a runtime
 
-Pass the launcher that starts a process, such as the preview1 launcher from the guide above. The installation registers its own adapters around it:
+The simplest way is passing packages directly to `createRuntime()` or `runtime.programs.onDemand()`:
+
+```ts
+import { createRuntime } from "@waffle-os/runtime";
+import { base } from "@waffle-os/base";
+import { jq } from "@waffle-os/jq";
+
+const runtime = createRuntime({
+  programs: { onDemand: [base, jq] },
+});
+
+await runtime.programs.ready;
+const env = { PATH: runtime.programs.path.join(":") };
+```
+
+You can also install packages manually with `installPrograms` from `@waffle-os/runtime/programs`. `options` and `options.launcher` are optional; when omitted, Waffle uses its built-in `preview1` worker (including interactive terminal propagation):
 
 ```ts
 import { installPrograms } from "@waffle-os/runtime/programs";
 
-const programs = await installPrograms(runtime, [coreutils, sed], { launcher });
-const env = { PATH: programs.path.join(":") };
+const installation = await installPrograms(runtime, [myTools]);
+console.log(installation.executables);
 ```
 
-The runtime has no global `PATH`. `programs.path` lists the directories that now hold programs, in manifest order. Pass them to whatever spawns processes, such as a shell's environment. `programs.executables` lists every installed path.
+`runtime.programs.path` reflects every directory currently holding registered executables (including runtimes registered via `registerProgram`), in first-registration order.
 
-## Failures
+## Failures and rollback
 
-- Two programs in one call that claim the same path: `ProgramConflictError`, before anything changes.
-- A path that is already registered on the runtime, or a file there that isn't this program's marker: the call fails, removes every registration and marker it made, and runs the packages' `dispose` hooks. A matching marker left by an earlier page on persistent storage is reused, and is never removed by this installation.
-- A download, `source` or compile failure fails only that exec (`EIO` for a failed fetch, `ENOEXEC` for bytes that aren't WebAssembly). The next exec tries again.
+- Two programs in one call claiming the same path throw `ProgramConflictError` before changing any files.
+- An already-registered path or a colliding non-marker file fails the call, rolls back every registration and marker created by that call, and runs package `dispose` hooks. Matching markers left on persistent storage by an earlier page load are reused cleanly.
+- A fetch, `source()`, or compile failure fails only that execution (`EIO` for failed fetch, `ENOEXEC` for invalid Wasm). Later runs retry cleanly.
 
 ## Uninstall
 
-`programs.dispose()` makes new execs fail at once: it refuses new loads and removes the marker files it created, each only if its bytes are still unchanged (one atomic filesystem step, so a file written there meanwhile survives). It then waits for running processes of these programs to stop physically (it doesn't stop them), runs each package's `dispose` hook once, and only then releases the paths. A reinstall of the same paths fails with "already registered" until that finishes. `runtime.dispose()` stops every process but runs no package hooks.
+`installation.dispose()` (or `handle.remove()` on a `runtime.programs` entry) stops new launches immediately, removes unchanged owned markers atomically, waits for running processes of those programs to stop physically, runs each package's `dispose` hook once, and releases the paths.

@@ -1,89 +1,125 @@
 # Persist the filesystem
 
-Keep files between page loads with `mode: "fast"`, make a write durable with `flush()`, and decide what happens when a second tab opens the same workspace. This guide assumes you finished [Getting started](../getting-started.md).
+Keep files across page reloads with `mode: "fast"`, confirm durable commits with `flush()` or `writeFileDurable()`, share a workspace across tabs with `whenBusy: "attach"`, and manage saved workspaces without booting the runtime.
 
 ## Choose a mode
 
-`mode` picks a guarantee, not a storage API.
+`mode` selects a durability guarantee, not a browser storage API.
 
-| Mode       | Behavior                                                                  | Use it for                     |
-| ---------- | ------------------------------------------------------------------------- | ------------------------------ |
-| `"memory"` | Volatile. Nothing survives the page.                                      | Tests and throwaway runtimes.  |
-| `"fast"`   | Writes return from memory. Saved to IndexedDB at checkpoints and `flush`. | Workspaces that outlive a tab. |
-| `"safe"`   | Reserved. Throws `UNSUPPORTED_VFS`.                                       | Nothing yet.                   |
+| Mode | Behavior | Use it for |
+| --- | --- | --- |
+| `"memory"` (default) | Volatile shared-memory tree. Nothing survives the page. | Tests, demos, and ephemeral runtimes. |
+| `"fast"` | Writes return from memory; checkpoints commit to IndexedDB on schedule, `flush()`, or `writeFileDurable()`. | Workspaces that survive reloads. |
+| `"safe"` | Reserved synchronous durable-ACK mode. Throws `VfsError` (`UNSUPPORTED_VFS`). | Planned. |
 
-Omitting `mode` means `"fast"`. `name` selects the saved workspace and defaults to `waffle-workspace`. See [Filesystem modes](../vfs.md) for the full contract.
+`createRuntime()` defaults to `mode: "memory"` so demos and tests never touch IndexedDB accidentally. Pass `mode: "fast"` explicitly for persistence. `name` defaults to `"waffle-workspace"`. See [Filesystem modes](../vfs.md) for format details.
 
-## Save a write
+## Save writes and confirm durability
 
-A write returns when shared memory has it, not when IndexedDB does. Await `flush()` to wait for storage. Create `persist.ts`. It counts page loads:
+Ordinary `writeFile()` calls return as soon as shared memory holds the new bytes. Call `flush()` to wait for the checkpoint, or `writeFileDurable()` to apply and commit a write in one generation-bound receipt:
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
   filesystem: { mode: "fast", name: "notes" },
-  workers: { fs: "/fs-worker.js" },
 });
+
 try {
-  let note = "";
-  try {
-    note = new TextDecoder().decode(await runtime.filesystem.readFile("/notes.txt"));
-  } catch {
-    // First visit: the file does not exist yet.
-  }
-  const visits = Number(note || "0") + 1;
-  await runtime.filesystem.writeFile("/notes.txt", String(visits));
-  await runtime.filesystem.flush();
-  document.body.textContent = `visit ${visits}`;
+  const existing = await runtime.filesystem.readText("/visits.txt");
+  const visits = Number(existing ?? "0") + 1;
+
+  // Applies the write and resolves only after IndexedDB commits that checkpoint.
+  const receipt = await runtime.filesystem.writeFileDurable("/visits.txt", String(visits));
+  document.body.textContent = `visit ${visits} (generation ${receipt.generation})`;
 } finally {
   await runtime.dispose();
 }
 ```
 
-Bundle it with `fs-worker.ts` as in Getting started and load the page three times in one browser profile. The page shows `visit 1`, then `visit 2`, then `visit 3`.
+If ownership changes before the commit confirms, `writeFileDurable()` rejects with `DurableWriteError` (`code: "OWNER_LOST"`). If browser storage quota blocks the commit, it rejects with `DurableWriteError` (`code: "QUOTA_EXCEEDED"`).
 
-If you skip `flush()` and close the tab right away, the last write can be lost. A checkpoint interval is a scheduling target, not a limit on how much you can lose. [Storage](../storage.md) lists what each failure does to saved data.
+## Coordinate multiple tabs
 
-## Handle a second tab
+`whenBusy` controls what happens when two tabs open the same `"fast"` workspace:
 
-Only one page can own a persistent workspace. `whenBusy` decides what a second page does:
-
-- `"takeover"` is the default for IndexedDB. The new page steals the Web Lock and the old page fails.
-- `"wait"` queues the new page until the owner closes.
-
-Watch the state to tell the user. Create `busy.ts`:
+- `"takeover"` (IndexedDB default): the newer tab steals the Web Lock and fences the older tab (`state.status === "failed"`, `ownershipLost === true`).
+- `"wait"`: the newer tab queues in FIFO order until the current owner closes.
+- `"attach"`: one elected Host tab owns storage while Peer tabs proxy live reads, writes, and watches over `BroadcastChannel`, with automatic failover if the Host tab closes.
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
 
-const whenBusy =
-  new URLSearchParams(location.search).get("whenBusy") === "wait" ? "wait" : "takeover";
-const statuses: string[] = [];
 const runtime = createRuntime({
-  workers: { fs: "/fs-worker.js" },
   filesystem: {
     mode: "fast",
-    name: "busy-demo",
-    whenBusy,
+    name: "shared-workspace",
+    whenBusy: "attach",
     onStateChange: (state) => {
-      statuses.push(state.status);
-      document.body.textContent = `${whenBusy}: ${statuses.join(" > ")} lost=${runtime.filesystem.ownershipLost}`;
+      console.log("filesystem state:", state.status, "lost:", runtime.filesystem.ownershipLost);
     },
   },
 });
+
+await runtime.filesystem.ready();
 ```
 
-Open the page in two tabs of one profile. With `?whenBusy=wait`, the second tab stays at:
+## Watch for filesystem changes
 
-```text
-wait: waiting lost=false
+Subscribe recursively to committed edits from both page code and guest workers with `runtime.filesystem.watch()`:
+
+```ts
+const watcher = runtime.filesystem.watch("/workspace", {
+  recursive: true,
+  resyncOnFirstOpen: true,
+  onEvents: (events) => {
+    for (const event of events) console.log(event.type, event.name);
+  },
+  onResync: (reason) => {
+    console.log("reconcile tree after:", reason);
+  },
+});
+
+await watcher.ready;
+// Later:
+watcher.dispose();
 ```
 
-and becomes `ready` after you close the first tab. Without the parameter, both tabs reach `ready`, then the first one changes to:
+`onEvents` and `onResync` execute sequentially so async UI refreshes never race. After overflow or multi-tab failover, Waffle establishes the replacement watch first and then calls `onResync("overflow" | "reconnected")`.
 
-```text
-takeover: ready > failed lost=true
+## Manage idle workspaces without booting `runtime.ts`
+
+Import `@waffle-os/runtime/workspaces` on landing pages or storage managers. It is CI-verified never to import `runtime.ts`, `process-broker`, or `shared-fs`:
+
+```ts
+import {
+  deleteUnreadableWorkspace,
+  deleteWorkspace,
+  listWorkspaceNames,
+  openIdleWorkspace,
+} from "@waffle-os/runtime/workspaces";
+
+// Non-blocking discovery: keeps busy and unreadable rows visible
+const names = await listWorkspaceNames("fast");
+
+// Seed a brand-new workspace under exclusive IndexedDB + OPFS claims
+const idle = await openIdleWorkspace(
+  { mode: "fast", name: "ws-1" },
+  { writable: true, create: "new" },
+);
+if (idle !== "busy" && idle !== "missing" && idle !== "exists" && idle.status === "open") {
+  try {
+    await idle.writeFile("/README.md", "# New workspace\n");
+    await idle.flush();
+    await idle.close();
+  } catch (error) {
+    await idle.delete();
+    throw error;
+  }
+}
+
+// Recover from an incompatible/corrupt database after user confirmation
+const outcome = await deleteUnreadableWorkspace({ mode: "fast", name: "old-ws" });
 ```
 
-A failed page must stop using the runtime and tell the user. The state values are `"opening"`, `"waiting"`, `"ready"`, `"failed"` and `"disposed"`. [Storage](../storage.md) describes waiting, takeover, cancellation and disposal in full.
+See [Storage ownership and lifecycle](../storage.md) for lock ordering, queued deletions, and disposal guarantees.

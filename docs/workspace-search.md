@@ -2,8 +2,7 @@
 
 `createWorkspaceSearch` adds pull-driven live search to an existing public
 `WorkspaceVfs`. It does not open another filesystem or close the borrowed one.
-The factory, limits, and named search types are exported from `@waffle-os/runtime/search`
-for source consumers and prepared Node consumers.
+The factory, limits, and named search types are exported from `@waffle-os/runtime/search`.
 
 ```ts
 import { createWorkspaceSearch } from "@waffle-os/runtime/search";
