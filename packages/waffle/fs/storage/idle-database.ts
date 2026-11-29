@@ -1,63 +1,24 @@
 import { INDEXEDDB_FORMAT } from "../vfs-format.js";
-import { IndexedDBStorage } from "../indexeddb.js";
-import { maintenanceLock } from "../storage-maintenance.js";
-import { VfsError } from "../vfs.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
+import { request } from "./indexeddb-open.js";
 
-function databaseRequest<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
+const DISCOVERY_OPEN_TIMEOUT_MS = 1000;
 
 /** An aborted upgrade rolls back the creation if the name disappeared after enumeration. */
-export function existingDatabase(
-  name: string,
-  signal?: AbortSignal,
-  retainDebt?: (completion: Promise<void>) => void,
-): Promise<IDBDatabase | undefined> {
-  signal?.throwIfAborted();
-  const completion = Promise.withResolvers<void>();
-  void completion.promise.catch(() => {});
-  retainDebt?.(completion.promise);
+export function existingDatabase(name: string): Promise<IDBDatabase | undefined> {
   return new Promise((resolve, reject) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(name);
-    } catch (error) {
-      completion.resolve();
-      reject(error);
-      return;
-    }
+    const opening = indexedDB.open(name);
     let missing = false;
-    const abort = () => reject(signal?.reason);
-    signal?.addEventListener("abort", abort, { once: true });
-    request.onupgradeneeded = () => {
+    opening.onupgradeneeded = () => {
       missing = true;
-      request.transaction?.abort();
+      opening.transaction?.abort();
     };
-    request.onerror = () => {
-      completion.resolve();
-      signal?.removeEventListener("abort", abort);
+    opening.onerror = () => {
       if (missing) resolve(undefined);
-      else reject(request.error);
+      else reject(opening.error);
     };
-    request.onsuccess = () => {
-      signal?.removeEventListener("abort", abort);
-      const database = request.result;
-      if (signal?.aborted) {
-        try {
-          database.close();
-          completion.resolve();
-          reject(signal.reason);
-        } catch (error) {
-          completion.reject(error);
-          reject(error);
-        }
-        return;
-      }
-      completion.resolve();
+    opening.onsuccess = () => {
+      const database = opening.result;
       database.onversionchange = () => database.close();
       resolve(database);
     };
@@ -66,12 +27,9 @@ export function existingDatabase(
 
 export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
   if (!database.objectStoreNames.contains("metadata")) return false;
-  const metadata = database.transaction("metadata", "readonly").objectStore("metadata");
-  const [format, epoch, keys] = await Promise.all([
-    databaseRequest<unknown>(metadata.get("format")),
-    databaseRequest<unknown>(metadata.get("epoch")),
-    databaseRequest(metadata.getAllKeys()),
-  ]);
+  const format = await request(
+    database.transaction("metadata").objectStore("metadata").get("format"),
+  );
   if (
     format === INDEXEDDB_FORMAT ||
     (typeof format === "string" && format.startsWith("waffle-indexeddb-"))
@@ -80,6 +38,11 @@ export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
   if ((database.version !== 1 && database.version !== 2) || database.objectStoreNames.length !== 3)
     return false;
   if (!["journal", "data"].every((name) => database.objectStoreNames.contains(name))) return false;
+  const metadata = database.transaction("metadata").objectStore("metadata");
+  const [epoch, keys] = await Promise.all([
+    request(metadata.get("epoch")),
+    request(metadata.getAllKeys(undefined, 8)),
+  ]);
   return (
     typeof epoch === "number" &&
     Number.isSafeInteger(epoch) &&
@@ -98,35 +61,33 @@ export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
   );
 }
 
-async function inspectStoredName(name: string): Promise<boolean> {
-  const maintenance = await maintenanceLock(navigator.locks, name, "shared");
-  if (maintenance === "busy") return false;
-  let database: IDBDatabase | undefined;
-  let storage: IndexedDBStorage | undefined;
-  const failures: unknown[] = [];
+async function discoverName(name: string): Promise<string | undefined> {
+  const inspected = Promise.withResolvers<string | undefined>();
+  const timer = setTimeout(() => inspected.resolve(undefined), DISCOVERY_OPEN_TIMEOUT_MS);
+  void identifyName(name).then(inspected.resolve, inspected.reject);
   try {
-    database = await existingDatabase(name);
-    if (!database || !(await isWorkspace(database))) return false;
-    const connection = IndexedDBStorage.readOnlyConnection(database, () => Promise.resolve());
-    storage = connection.storage;
-    await storage.load();
-    return true;
-  } catch (error) {
-    if (!(error instanceof VfsError)) failures.push(error);
-    return false;
+    return await inspected.promise;
   } finally {
-    const prior = failures.length;
-    await attemptCleanup(failures, () => storage?.close());
-    await attemptCleanup(failures, () => database?.close());
-    if (failures.length === prior) await attemptCleanup(failures, () => maintenance.release());
-    throwCleanupFailures(failures, "Stored workspace inspection cleanup failed");
+    clearTimeout(timer);
   }
 }
 
-export async function storedNames(): Promise<string[]> {
-  const names: string[] = [];
-  for (const { name } of await indexedDB.databases()) {
-    if (name !== undefined && (await inspectStoredName(name))) names.push(name);
+async function identifyName(name: string): Promise<string | undefined> {
+  const database = await existingDatabase(name);
+  if (!database) return;
+  const failures: unknown[] = [];
+  try {
+    if (await isWorkspace(database)) return name;
+  } catch (error) {
+    failures.push(error);
+  } finally {
+    await attemptCleanup(failures, () => database.close());
+    throwCleanupFailures(failures, "Workspace discovery failed");
   }
-  return names;
+}
+
+export async function discoverNames(): Promise<string[]> {
+  const databases = await indexedDB.databases();
+  const names = await Promise.all(databases.map(({ name }) => name && discoverName(name)));
+  return names.filter((name): name is string => Boolean(name));
 }

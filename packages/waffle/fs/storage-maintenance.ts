@@ -75,23 +75,13 @@ function requestMaintenance(
   return holdLock(locks, `bun-wasm:filesystem:indexeddb-maintenance:${name}`, options, signal);
 }
 
-/** A store's held claim to delete a workspace; nothing is removed until remove(). */
-export interface DeletionClaim {
-  remove(): Promise<"deleted" | "missing">;
-  release(): Promise<void>;
-}
-/** A store this context cannot use holds no workspace to delete. */
-export const NOTHING_TO_DELETE: DeletionClaim = {
-  remove: () => Promise.resolve("missing"),
-  release: () => Promise.resolve(),
-};
-
 /** Holds a Web Lock until release(); "busy" when an ifAvailable request finds it taken. */
 export async function holdLock(
   locks: StorageLockManager,
   lockName: string,
   options: Parameters<StorageLockManager["request"]>[1],
   signal?: AbortSignal,
+  onRequestFailure?: (error: unknown) => void,
 ): Promise<MaintenanceLease | "busy"> {
   signal?.throwIfAborted();
   const ready = Promise.withResolvers<MaintenanceLease | "busy">();
@@ -114,6 +104,9 @@ export async function holdLock(
     });
     await held.promise;
   });
-  void lifetime.catch(ready.reject);
+  void lifetime.catch((error) => {
+    onRequestFailure?.(error);
+    ready.reject(error);
+  });
   return ready.promise;
 }

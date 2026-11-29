@@ -1,14 +1,72 @@
+import type { ResolvedEntry } from "../../browser/shared-fs.js";
+import type { VfsError } from "../vfs.js";
+
 export interface StoredWorkspaceSelection {
   readonly mode: "fast";
   readonly name: string;
 }
 
+interface IdleOptions {
+  readonly signal?: AbortSignal;
+  /** Time allowed for inspection before returning "busy". Native work may still be settling. */
+  readonly openTimeoutMs?: number;
+}
+
+export type OpenIdleWorkspaceOptions = IdleOptions &
+  (
+    | { readonly writable?: false; readonly create?: false }
+    | { readonly writable: true; readonly create?: false | "new" }
+  );
+
+export type OpenIdleWorkspaceResult<W extends boolean = false> =
+  | "busy"
+  | "missing"
+  | "exists"
+  | { readonly status: "unreadable"; readonly error: VfsError }
+  | (W extends true ? WritableIdleWorkspace : IdleWorkspace);
+
+export interface DeleteWorkspaceOptions extends IdleOptions {
+  /** Runs under the exclusive claims before either store is deleted. */
+  readonly beforeDelete?: () => void | Promise<void>;
+}
+
+export interface DeleteUnreadableOptions extends IdleOptions {
+  /** Defaults to IndexedDB only. "all" also removes same-name OPFS before queuing IndexedDB. */
+  readonly scope?: "indexeddb" | "all";
+}
+
+type Removed = "deleted" | "missing";
+export interface QueuedWorkspaceDeletion<T extends Removed = Removed> {
+  readonly status: "queued";
+  /** Settles after the browser finishes deletion and Waffle releases the claims. */
+  readonly settled: Promise<T>;
+}
+export type DeleteWorkspaceResult = Removed | "busy" | QueuedWorkspaceDeletion;
+export type DeleteUnreadableResult = DeleteWorkspaceResult | "readable";
+export type IdleDeleteResult = "deleted" | QueuedWorkspaceDeletion<"deleted">;
+
 export interface IdleWorkspace {
-  walk(path?: string, options?: IdleWorkspaceWalkOptions): IdleWorkspaceWalk;
-  listFiles(path: string): Promise<string[]>;
+  readonly status: "open";
+  readonly name: string;
   readFile(path: string, options?: IdleWorkspaceReadOptions): Promise<Uint8Array | undefined>;
-  delete(): Promise<void>;
+  readText(path: string): Promise<string | undefined>;
+  list(path: string): Promise<readonly StoredWorkspaceEntry[]>;
+  listFiles(path: string): Promise<string[]>;
+  walk(path?: string, options?: IdleWorkspaceWalkOptions): IdleWorkspaceWalk;
+  /** Closes the handle and deletes IndexedDB under the existing claim. */
+  evict(): Promise<IdleDeleteResult>;
   close(): Promise<void>;
+}
+
+export interface WritableIdleWorkspace extends IdleWorkspace {
+  resolvePath(path: string): Promise<ResolvedEntry | undefined>;
+  mkdirp(path: string): Promise<void>;
+  writeFile(path: string, content: string | Uint8Array): Promise<void>;
+  writeFiles(files: Readonly<Record<string, string | Uint8Array>>): Promise<void>;
+  remove(path: string): Promise<boolean>;
+  flush(): Promise<void>;
+  /** Rolls back a create-new handle under both claims, even after the opening signal aborts. */
+  delete(options?: DeleteWorkspaceOptions): Promise<IdleDeleteResult>;
 }
 
 export interface StoredWorkspaceEntry {
@@ -38,51 +96,118 @@ export interface IdleWorkspaceWalkOptions {
   readonly ignoreRoots?: readonly string[];
 }
 
-export async function storedWorkspaces(mode: "fast"): Promise<string[]> {
-  if (mode !== "fast") throw new TypeError("Stored workspaces require fast mode");
-  const { storedNames } = await import("./idle-database.js");
-  return storedNames();
+export interface WorkspaceRecoveryOptions extends IdleOptions {
+  /** Receives structured-clone records in storage order. A sink failure aborts the export. */
+  readonly write: (record: WorkspaceRecoveryRecord) => void | Promise<void>;
 }
 
-/** Deletes the named workspace from IndexedDB and OPFS without reading its records, so a
- * workspace that no longer opens, for example one saved in an older format, can start fresh.
- * Both stores are claimed before either is touched: if another tab, opener or idle handle holds
- * the workspace in either store, the result is "busy" and nothing is deleted. */
-export async function deleteWorkspace(
-  selection: StoredWorkspaceSelection,
-  options?: { readonly signal?: AbortSignal },
-): Promise<"deleted" | "missing" | "busy"> {
-  if (selection.mode !== "fast") throw new TypeError("Stored workspaces require fast mode");
+/** @public Raw schema or value from a recovery export. */
+export type WorkspaceRecoveryRecord =
+  | { readonly kind: "database"; readonly name: string; readonly version: number }
+  | {
+      readonly kind: "store";
+      readonly name: string;
+      readonly keyPath: string | string[] | null;
+      readonly autoIncrement: boolean;
+      readonly indexes: readonly {
+        readonly name: string;
+        readonly keyPath: string | string[];
+        readonly multiEntry: boolean;
+        readonly unique: boolean;
+      }[];
+    }
+  | {
+      readonly kind: "record";
+      readonly store: string;
+      readonly key: IDBValidKey;
+      readonly value: unknown;
+    };
+
+export type WorkspaceRecoveryResult = "exported" | "missing" | "busy" | "readable";
+
+function checkMode(mode: "fast"): void {
+  if (mode !== "fast") throw new TypeError("Stored workspaces require fast mode");
+}
+
+function checkSelection(selection: StoredWorkspaceSelection): void {
+  checkMode(selection.mode);
   if (typeof selection.name !== "string" || !selection.name)
     throw new TypeError("A stored workspace needs a name");
-  const signal = options?.signal;
-  signal?.throwIfAborted();
-  const [{ claimIdleDeletion }, { OpfsStorage }] = await Promise.all([
-    import("../idle-owner.js"),
-    import("../opfs.js"),
-  ]);
-  const indexeddb = await claimIdleDeletion(selection.name, signal);
-  if (indexeddb === "busy") return "busy";
-  try {
-    const opfs = await OpfsStorage.claimIdle(selection.name, { signal });
-    if (opfs === "busy") return "busy";
-    try {
-      const removed = [await indexeddb.remove(), await opfs.remove()];
-      return removed.includes("deleted") ? "deleted" : "missing";
-    } finally {
-      await opfs.release();
-    }
-  } finally {
-    await indexeddb.release();
-  }
 }
 
+/** @public Lists saved Fast workspace names, including busy and unreadable databases. */
+export async function listWorkspaceNames(mode: "fast"): Promise<string[]> {
+  checkMode(mode);
+  const { discoverNames } = await import("./idle-database.js");
+  return discoverNames();
+}
+
+/** @public Lists readable Fast workspaces that can be inspected while idle. */
+export async function storedWorkspaces(mode: "fast"): Promise<string[]> {
+  const names: string[] = [];
+  for (const name of await listWorkspaceNames(mode)) {
+    const result = await openIdleWorkspace({ mode, name });
+    if (typeof result !== "object" || result.status !== "open") continue;
+    await result.close();
+    names.push(name);
+  }
+  return names;
+}
+
+export function openIdleWorkspace(
+  selection: StoredWorkspaceSelection,
+  options: OpenIdleWorkspaceOptions & { readonly writable: true },
+): Promise<OpenIdleWorkspaceResult<true>>;
+export function openIdleWorkspace(
+  selection: StoredWorkspaceSelection,
+  options?: OpenIdleWorkspaceOptions & { readonly writable?: false },
+): Promise<OpenIdleWorkspaceResult>;
+export function openIdleWorkspace(
+  selection: StoredWorkspaceSelection,
+  options: OpenIdleWorkspaceOptions,
+): Promise<OpenIdleWorkspaceResult<boolean>>;
 export async function openIdleWorkspace(
   selection: StoredWorkspaceSelection,
-  options?: { readonly signal?: AbortSignal },
-): Promise<IdleWorkspace | "busy" | "missing"> {
-  if (selection.mode !== "fast") throw new TypeError("Stored workspaces require fast mode");
-  options?.signal?.throwIfAborted();
+  options: OpenIdleWorkspaceOptions = {},
+): Promise<OpenIdleWorkspaceResult<boolean>> {
+  checkSelection(selection);
+  if (options.create === "new" && options.writable !== true)
+    throw new TypeError("Creating a workspace requires a writable handle");
+  options.signal?.throwIfAborted();
   const { openIdle } = await import("../idle-owner.js");
-  return openIdle(selection.name, options?.signal);
+  return openIdle(selection.name, options);
+}
+
+export async function deleteWorkspace(
+  selection: StoredWorkspaceSelection,
+  options: DeleteWorkspaceOptions = {},
+): Promise<DeleteWorkspaceResult> {
+  checkSelection(selection);
+  options.signal?.throwIfAborted();
+  const { deleteIdle } = await import("./idle-maintenance.js");
+  return deleteIdle(selection.name, { ...options, scope: "all" });
+}
+
+/** @public Resets a workspace only if validation under the claim still finds it unreadable. */
+export async function deleteUnreadableWorkspace(
+  selection: StoredWorkspaceSelection,
+  options: DeleteUnreadableOptions = {},
+): Promise<DeleteUnreadableResult> {
+  checkSelection(selection);
+  options.signal?.throwIfAborted();
+  if (options.scope !== undefined && options.scope !== "indexeddb" && options.scope !== "all")
+    throw new TypeError("Workspace reset scope must be indexeddb or all");
+  const { deleteIdle } = await import("./idle-maintenance.js");
+  return deleteIdle(selection.name, { ...options, unreadableOnly: true });
+}
+
+/** @public Exports raw IndexedDB records from an unreadable workspace without repairing or deleting them. */
+export async function exportWorkspaceRecovery(
+  selection: StoredWorkspaceSelection,
+  options: WorkspaceRecoveryOptions,
+): Promise<WorkspaceRecoveryResult> {
+  checkSelection(selection);
+  options.signal?.throwIfAborted();
+  const { exportIdleRecovery } = await import("./idle-recovery.js");
+  return exportIdleRecovery(selection.name, options);
 }

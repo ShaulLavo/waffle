@@ -1,10 +1,13 @@
-import { openIdleWorkspace, type IdleWorkspace } from "../index.js";
+import { openIdleWorkspace, type IdleWorkspace } from "@waffle-os/runtime/workspaces";
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { assert, batch } from "./storage-browser-helpers.js";
 
 export async function idle(name: string): Promise<IdleWorkspace> {
   const owner = await openIdleWorkspace({ mode: "fast", name });
-  assert(typeof owner !== "string", `Expected idle workspace, got ${owner}`);
+  assert(
+    typeof owner !== "string" && owner.status === "open",
+    `Expected idle workspace, got ${owner}`,
+  );
   return owner;
 }
 

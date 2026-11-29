@@ -55,6 +55,7 @@ import {
 } from "./storage.js";
 import {
   INDEXEDDB_ARB_LOCK_PREFIX,
+  INDEXEDDB_WRITER_LOCK_PREFIX,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
   NativeDatabaseOpening,
@@ -254,6 +255,25 @@ export class IndexedDBStorage implements StorageBackend {
       },
     };
   }
+  /** Opens a writable connection while the caller owns the exclusive maintenance and writer claims. */
+  static async claimedConnection(db: IDBDatabase, signal: AbortSignal): Promise<IndexedDBStorage> {
+    signal.throwIfAborted();
+    validateSchema(db);
+    const allocation = db.transaction("metadata", "readwrite", { durability: "strict" });
+    const { epoch, lastExclusiveEpoch } = await allocateEpoch(allocation, completed(allocation));
+    signal.throwIfAborted();
+    return new IndexedDBStorage(
+      db,
+      () => Promise.resolve(),
+      128,
+      epoch,
+      undefined,
+      false,
+      false,
+      undefined,
+      lastExclusiveEpoch,
+    );
+  }
   static async openCommitted(
     name: string,
     options: IndexedDBStorageOptions = {},
@@ -408,7 +428,7 @@ export class IndexedDBStorage implements StorageBackend {
       }
     };
     postStealSignal?.addEventListener("abort", abortAllocation, { once: true });
-    const storageLockName = `bun-wasm:filesystem:indexeddb:${name}`;
+    const storageLockName = INDEXEDDB_WRITER_LOCK_PREFIX + name;
     const arbLockName = `${INDEXEDDB_ARB_LOCK_PREFIX}${name}`;
     const lockOptions = storageLockOptions(options.whenBusy, postStealSignal);
     const startStorageRequest = () => {

@@ -35,7 +35,7 @@ import {
   type StorageBackend,
 } from "./storage.js";
 import type { StorageLockManager } from "./indexeddb.js";
-import { NOTHING_TO_DELETE, holdLock, type DeletionClaim } from "./storage-maintenance.js";
+import { holdLock } from "./storage-maintenance.js";
 
 /** OPFS is owned by the filesystem worker, never a document or guest. */
 export interface OpfsStorageOptions {
@@ -106,6 +106,14 @@ function encodeName(key: string): string {
   let binary = "";
   for (const byte of encoder.encode(JSON.stringify(key))) binary += String.fromCharCode(byte);
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+export function opfsWorkspaceDirectoryName(name: string): string {
+  return `bun-wasm-${encodeName(name)}`;
+}
+interface OpfsIdleClaim {
+  exists(): Promise<boolean>;
+  remove(): Promise<"deleted" | "missing">;
+  release(): Promise<void>;
 }
 function payloadName(key: string): string {
   return `p-${encodeName(key)}`;
@@ -209,7 +217,7 @@ export class OpfsStorage implements StorageBackend {
       const storage = options.storage ?? globalThis.navigator?.storage;
       if (!options.root && !storage) throw new Error("OPFS storage requires browser storage");
       const root = options.root ?? (await storage!.getDirectory());
-      await root.removeEntry(`bun-wasm-${encodeName(name)}`, { recursive: true });
+      await root.removeEntry(opfsWorkspaceDirectoryName(name), { recursive: true });
     } catch (error) {
       if (!missing(error)) throw translate(error, "delete");
     } finally {
@@ -221,12 +229,11 @@ export class OpfsStorage implements StorageBackend {
   static async claimIdle(
     name: string,
     options: Pick<OpfsStorageOptions, "root" | "storage" | "locks" | "signal"> = {},
-  ): Promise<DeletionClaim | "busy"> {
+  ): Promise<OpfsIdleClaim | "busy"> {
     options.signal?.throwIfAborted();
     const locks: StorageLockManager | undefined = options.locks ?? globalThis.navigator?.locks;
     const storage = options.storage ?? globalThis.navigator?.storage;
-    if (!locks || (!options.root && typeof storage?.getDirectory !== "function"))
-      return NOTHING_TO_DELETE;
+    if (!locks) throw new Error("OPFS storage requires Web Locks");
     const lease = await holdLock(
       locks,
       `bun-wasm:filesystem:${name}`,
@@ -234,13 +241,26 @@ export class OpfsStorage implements StorageBackend {
       options.signal,
     );
     if (lease === "busy") return "busy";
+    const directory = opfsWorkspaceDirectoryName(name);
+    // WebKit pages may have no OPFS access even when the storage API is present.
+    const getRoot = () => options.root ?? storage?.getDirectory?.().catch(() => undefined);
     return {
+      async exists() {
+        const root = await getRoot();
+        if (!root) return false;
+        try {
+          await root.getDirectoryHandle(directory);
+          return true;
+        } catch (error) {
+          if (missing(error)) return false;
+          throw translate(error, "inspect");
+        }
+      },
       async remove() {
-        // A context that cannot open OPFS, such as a WebKit page, cannot hold an OPFS workspace.
-        const root = options.root ?? (await storage!.getDirectory().catch(() => undefined));
+        const root = await getRoot();
         if (!root) return "missing";
         try {
-          await root.removeEntry(`bun-wasm-${encodeName(name)}`, { recursive: true });
+          await root.removeEntry(directory, { recursive: true });
           return "deleted";
         } catch (error) {
           if (missing(error)) return "missing";
@@ -290,7 +310,7 @@ export class OpfsStorage implements StorageBackend {
             options.root ??
             (await (options.storage ?? globalThis.navigator?.storage)?.getDirectory());
           if (!root) throw new Error("OPFS storage requires navigator.storage.getDirectory()");
-          const workspace = await root.getDirectoryHandle(`bun-wasm-${encodeName(name)}`, {
+          const workspace = await root.getDirectoryHandle(opfsWorkspaceDirectoryName(name), {
             create: true,
           });
           const data = await workspace.getDirectoryHandle("data", { create: true });

@@ -1,8 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
 import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance";
 import { acquirePublicationGuard } from "../fs/publication-attachment";
-import { openIdle } from "../fs/idle-owner";
-import { storedNames } from "../fs/storage/idle-database";
+import {
+  deleteWorkspace,
+  listWorkspaceNames,
+  openIdleWorkspace,
+  storedWorkspaces,
+} from "@waffle-os/runtime/workspaces";
 import { IndexedDBStorage } from "../fs/indexeddb";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
 
@@ -172,6 +176,13 @@ function idleFixture() {
   let closes = 0;
   let operationFailure: { value: unknown } | undefined;
   let closeFailure: { value: unknown } | undefined;
+  let queuedDelete:
+    | {
+        error: unknown;
+        onblocked: (() => void) | null;
+        onerror: (() => void) | null;
+      }
+    | undefined;
   function nativeRequest(result: unknown) {
     const request = {
       result,
@@ -208,6 +219,11 @@ function idleFixture() {
       open: () => nativeRequest(database),
       databases: () => Promise.resolve([{ name: "idle" }]),
       deleteDatabase() {
+        const queued = queuedDelete;
+        if (queued) {
+          queueMicrotask(() => queued.onblocked?.());
+          return queued;
+        }
         if (!operationFailure) return nativeRequest(undefined);
         const request = {
           result: undefined,
@@ -226,6 +242,11 @@ function idleFixture() {
     get closes() {
       return closes;
     },
+    deferDeletion(error: unknown) {
+      const queued = { error, onblocked: null, onerror: null };
+      queuedDelete = queued;
+      return () => queuedDelete?.onerror?.();
+    },
     failOperation(value: unknown) {
       operationFailure = { value };
     },
@@ -239,8 +260,9 @@ function idleFixture() {
   };
 }
 async function idleOwner() {
-  const owner = await openIdle("idle");
-  if (typeof owner === "string") throw new Error(`expected owner, got ${owner}`);
+  const owner = await openIdleWorkspace({ mode: "fast", name: "idle" });
+  if (typeof owner === "string" || owner.status !== "open")
+    throw new Error(`expected owner, got ${owner}`);
   return owner;
 }
 for (const failedQuery of [1, 2])
@@ -258,7 +280,7 @@ for (const failedQuery of [1, 2])
       expect(owner.close()).toBe(close);
       expect(await rejected(owner.close())).toBe(failure);
       expect(queries).toBe(2);
-      expect(fixture.closes).toBe(failedQuery === 1 ? 3 : 2);
+      expect(fixture.closes).toBe(1);
     } finally {
       fixture.restore();
     }
@@ -273,17 +295,37 @@ test("idle delete retains falsy operation first and both independent confirmatio
     fixture.failOperation(false);
     let queries = 0;
     fixture.locks.queryResult = () => Promise.reject(++queries === 1 ? maintenance : writer);
-    const failure = await rejected(owner.delete());
+    const failure = await rejected(owner.evict());
     expect(failure).toBeInstanceOf(AggregateError);
     if (!(failure instanceof AggregateError)) throw failure;
-    expect(failure.errors[0]).toBe(false);
-    combined(failure.errors[1], [maintenance, writer]);
-    expect(failure.cause).toBe(false);
+    combined(failure, [false, maintenance, writer]);
     expect(queries).toBe(2);
   } finally {
     fixture.restore();
   }
 });
+
+for (const deletion of ["standalone", "evict"] as const)
+  test(`queued ${deletion} rejects after its native error and releases every claim`, async () => {
+    const fixture = idleFixture();
+    try {
+      const fault = new DOMException("native delete failed", "UnknownError");
+      const finish = fixture.deferDeletion(fault);
+      const owner = deletion === "evict" ? await idleOwner() : undefined;
+      const selection = { mode: "fast", name: "idle" } as const;
+      const result = await (owner ? owner.evict() : deleteWorkspace(selection));
+      expect(result).toMatchObject({ status: "queued" });
+      if (typeof result === "string") throw new Error("expected native blocking");
+      expect(await openIdleWorkspace(selection)).toBe("busy");
+      finish();
+      expect(await rejected(result.settled)).toBe(fault);
+      if (owner) expect(await rejected(owner.close())).toBe(fault);
+      const reopened = await idleOwner();
+      await reopened.close();
+    } finally {
+      fixture.restore();
+    }
+  });
 
 test("idle native close failure retains ownership and exact cause", async () => {
   const fixture = idleFixture();
@@ -303,19 +345,19 @@ test("stored database operation and confirmation failures retain operation first
   try {
     fixture.failOperation("");
     fixture.locks.queryResult = () => Promise.reject(query);
-    combined(await rejected(storedNames()), ["", query]);
+    combined(await rejected(openIdleWorkspace({ mode: "fast", name: "idle" })), ["", query, query]);
     expect(fixture.closes).toBe(1);
   } finally {
     fixture.restore();
   }
 });
 
-test("stored database close failure does not release its maintenance lease", async () => {
+test("name discovery preserves inspection and close failures without acquiring locks", async () => {
   const fixture = idleFixture();
   try {
     fixture.failOperation(0);
     fixture.failClose(undefined);
-    combined(await rejected(storedNames()), [0, undefined]);
+    combined(await rejected(listWorkspaceNames("fast")), [0, undefined]);
     expect(fixture.locks.events).not.toContain("query");
   } finally {
     fixture.restore();
@@ -378,7 +420,7 @@ test("stored workspace successful inspection cannot hide failed confirmation", a
     failure = new Error("required confirmation");
   try {
     fixture.locks.queryResult = () => Promise.reject(failure);
-    expect(await rejected(storedNames())).toBe(failure);
+    combined(await rejected(storedWorkspaces("fast")), [failure, failure]);
   } finally {
     fixture.restore();
   }
@@ -389,7 +431,7 @@ for (const kind of ["throw", "reject"] as const)
     const fixture = idleFixture();
     try {
       fixture.locks.writerRequestFailure = { kind, value: 0 };
-      expect(await rejected(openIdle("idle"))).toBe(0);
+      expect(await rejected(openIdleWorkspace({ mode: "fast", name: "idle" }))).toBe(0);
       expect(fixture.locks.events.filter((value) => value === "query")).toHaveLength(1);
       expect(fixture.locks.broker.size).toBe(0);
     } finally {
@@ -403,7 +445,7 @@ test("idle rejected writer request preserves operation before failed maintenance
   try {
     fixture.locks.writerRequestFailure = { kind: "reject", value: false };
     fixture.locks.queryResult = () => Promise.reject(cleanup);
-    combined(await rejected(openIdle("idle")), [false, cleanup]);
+    combined(await rejected(openIdleWorkspace({ mode: "fast", name: "idle" })), [false, cleanup]);
     expect(fixture.locks.events.filter((value) => value === "query")).toHaveLength(1);
   } finally {
     fixture.restore();
