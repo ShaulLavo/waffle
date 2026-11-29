@@ -8,7 +8,7 @@
 +    io::{self, BufRead, BufReader, Read, Write},
      process::{Command, Stdio},
  };
-
+ 
 @@ -375,10 +375,15 @@
  enum CommandExecutionError {
      // exit code 255
@@ -24,7 +24,7 @@
 +    #[cfg(target_os = "wasi")]
 +    Interrupted(u8),
  }
-
+ 
  impl Display for CommandExecutionError {
 @@ -389,8 +394,11 @@
                  write!(f, "Command was killed with signal {signal}")
@@ -40,7 +40,7 @@
  }
 @@ -503,48 +511,67 @@
          }
-
+ 
          match &self.options.action {
 -            ExecAction::Command(_) => match command.status() {
 -                Ok(status) => {
@@ -66,7 +66,7 @@
 +            ExecAction::Echo => self.execute_echo(),
 +        }
 +    }
-
+ 
 -                        #[cfg(not(unix))]
 -                        Err(CommandExecutionError::Unknown)
 -                    }
@@ -144,7 +144,7 @@
 +        Ok(CommandResult::Success)
      }
  }
-
+ 
 @@ -742,29 +769,17 @@
      R: Read,
  {
@@ -185,7 +185,7 @@
 +        }))
      }
  }
-
+ 
 @@ -1017,7 +1032,7 @@
  fn do_xargs(args: &[&str]) -> Result<CommandResult, XargsError> {
      let matches = clap::Command::new("xargs")
@@ -198,7 +198,7 @@
 @@ -1179,6 +1194,13 @@
          },
      };
-
+ 
 +    if matches.contains_id(options::MAX_PROCS) {
 +        return Err("parallel execution is not supported".into());
 +    }
@@ -219,24 +219,10 @@
                  }
              } else {
                  1
-@@ -1305,6 +1330,122 @@
+@@ -1305,6 +1330,107 @@
      }
  }
-
-+#[cfg(target_os = "wasi")]
-+pub fn initialize_cwd() -> io::Result<()> {
-+    let mut bytes = vec![0; waffle_process_consumer::MAX_REQUEST_BYTES];
-+    let length = waffle_process_consumer::decode_host_result("cwd", unsafe {
-+        wasi_execution::cwd(bytes.as_mut_ptr(), bytes.len())
-+    })
-+    .map_err(io::Error::other)?;
-+    let bytes = bytes
-+        .get(..length as usize)
-+        .ok_or_else(|| io::Error::other("invalid process cwd length"))?;
-+    let path = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-+    std::env::set_current_dir(path)
-+}
-+
+ 
 +#[cfg(target_os = "wasi")]
 +mod wasi_execution {
 +    use super::{io, Command, CommandExecutionError, CommandResult, OsStr};
@@ -247,7 +233,6 @@
 +
 +    #[link(wasm_import_module = "runtime_proc")]
 +    unsafe extern "C" {
-+        pub(super) fn cwd(output: *mut u8, capacity: usize) -> i32;
 +        fn pipe(output: *mut u8) -> i32;
 +    }
 +
@@ -342,8 +327,8 @@
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1701,7 +1842,9 @@
-
+@@ -1701,7 +1827,9 @@
+ 
          assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("abc"));
          assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("de"));
 +        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));

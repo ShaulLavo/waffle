@@ -120,9 +120,12 @@ function sharedCommandCwdGuest(): Uint8Array {
       encodeSection(2, imports),
       encodeSection(3, encodeU32(names.length).concat(names.map(() => 0))),
       encodeSection(5, [1, 1, 1].concat(encodeU32(4096))),
-      encodeSection(7, [1].concat(encodeText("_start"), [0, 1])),
+      encodeSection(7, [2].concat(encodeText("_start"), [0, 1], encodeText("memory"), [2, 0])),
       encodeSection(10, encodeU32(bodies.length).concat(...bodies)),
-      encodeSection(0, encodeText("name").concat(encodeSection(1, encodeU32(names.length).concat(nameEntries)))),
+      encodeSection(
+        0,
+        encodeText("name").concat(encodeSection(1, encodeU32(names.length).concat(nameEntries))),
+      ),
     ),
   );
 }
@@ -145,6 +148,17 @@ esac
   );
   chmodSync(objdump, 0o755);
   return sdk;
+}
+
+function withDisassemblerStub(context: TestContext): void {
+  const current = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
+  if (existsSync(resolve(current, "bin/llvm-objdump"))) return;
+  const previous = process.env.WASI_SDK_PATH;
+  context.after(() => {
+    if (previous === undefined) delete process.env.WASI_SDK_PATH;
+    else process.env.WASI_SDK_PATH = previous;
+  });
+  process.env.WASI_SDK_PATH = createDisassemblerStub(context);
 }
 
 test("program staging removes the name custom section from final bytes", async (context) => {
@@ -260,6 +274,7 @@ function programFixture(
   root: string,
   names: readonly string[],
   symbols: readonly string[] = [],
+  inputBytes: Uint8Array = named,
 ) {
   const originals = names.map((name) => resolve(release, `${name}.wasm`));
   const staged = names.flatMap((name) =>
@@ -270,10 +285,10 @@ function programFixture(
   context.after(() => paths.forEach((path) => rmSync(path, { force: true })));
   for (const path of originals) {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, named);
+    writeFileSync(path, inputBytes);
   }
   return () => {
-    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(named));
+    for (const path of originals) assert.deepEqual(readFileSync(path), Buffer.from(inputBytes));
     for (const path of staged) {
       const bytes = readFileSync(path);
       assert.equal(
@@ -296,7 +311,7 @@ function programFixture(
         undefined,
         opted ? readFileSync(sidecar) : undefined,
       );
-      assert.deepEqual(metadata.input, programBytesIdentity(named));
+      assert.deepEqual(metadata.input, programBytesIdentity(inputBytes));
     }
   };
 }
@@ -316,6 +331,7 @@ test("coreutils staging finalizes ls and echo after retaining their compiler pro
 });
 
 test("findutils staging finalizes both find and xargs", async (context) => {
+  withDisassemblerStub(context);
   const fixture = sourceFixture(context);
   const config = await import(fixture("packages/findutils/scripts/build-findutils.ts"));
   const check = programFixture(
@@ -323,16 +339,26 @@ test("findutils staging finalizes both find and xargs", async (context) => {
     config.releaseDirectory,
     config.packageRoot,
     config.programNames,
+    [],
+    sharedCommandCwdGuest(),
   );
   config.stageFindutils();
   check();
 });
 
 test("sed staging finalizes the same bytes for package and direct URL consumers", async (context) => {
+  withDisassemblerStub(context);
   const fixture = sourceFixture(context);
   const { stageSed } = await import(fixture("packages/sed/scripts/build-sed.ts"));
   const config = await import(fixture("packages/sed/scripts/build-config.ts"));
-  const check = programFixture(context, config.releaseDirectory, config.packageRoot, ["sed"]);
+  const check = programFixture(
+    context,
+    config.releaseDirectory,
+    config.packageRoot,
+    ["sed"],
+    [],
+    sharedCommandCwdGuest(),
+  );
   stageSed();
   check();
 });
