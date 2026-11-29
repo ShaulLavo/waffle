@@ -49,6 +49,7 @@ export type {
   ProcessAdmissionObserver,
   RuntimeStartupStage,
   RuntimeStartupObserver,
+  MemoryGroupPolicyOptions,
   WorkerSource,
   SpawnCommandOptions,
   RunningCommand,
@@ -113,6 +114,7 @@ export type {
   ProgramsOptions,
 } from "./programs/collection.js";
 
+export type { CommandLeaderExit, CommandOutputOptions } from "./proc/start-command.js";
 export { CommandStdioError } from "./proc/command.js";
 export type {
   HostCommand,

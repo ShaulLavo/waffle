@@ -26,6 +26,7 @@
     "format:check": "bun run --cwd packages/waffle format:check",
     "unused": "bun run --cwd packages/waffle unused",
     "duplicates": "bun run --cwd packages/waffle duplicates",
+    "check:exports": "bun run --cwd packages/waffle check:exports",
     "pack:check": "bun run --cwd packages/waffle pack:check",
     "prepare:package": "bun run --cwd packages/waffle prepare",
     "release:version": "bun scripts/version-runtime.ts",
