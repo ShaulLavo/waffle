@@ -91,7 +91,9 @@ export class WatchRing {
       this.change(effect.file.id);
       return;
     }
-    const kind = effect.kind === "metadata" ? 2 : effect.kind === "inode" ? 3 : 4;
+    let kind = 4;
+    if (effect.kind === "metadata") kind = 2;
+    else if (effect.kind === "inode") kind = 3;
     const at = this.begin(kind);
     if (at === undefined) return;
     if (effect.kind === "entry") this.entry(at, effect);
