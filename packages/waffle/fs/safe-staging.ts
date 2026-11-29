@@ -1,8 +1,17 @@
 import type { PublicationCut } from "./publication.js";
 import { parseStoredIdentity, type StoredIdentity } from "./file-identity.js";
 import {
-  decodeRecord,
+  LEGACY_STAGING_METADATA_BYTES,
+  LEGACY_STAGING_TOTAL_BYTES,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+  stagingWithinBudget,
+  type NamespaceMetadataPolicy,
+} from "./namespace-budget.js";
+import {
+  decodeBoundedRecord,
   encodeRecord,
+  measurePersistedBatchWireBytes,
+  measurePersistedIndexWireBytes,
   validInteger,
   type ChecksummedRecord,
   type PersistedIndex,
@@ -11,13 +20,13 @@ import {
 } from "./storage.js";
 import { VfsError } from "./vfs.js";
 
-export const STAGED_FORMAT = "waffle-indexeddb-staged-v1";
+export { STAGED_FORMAT } from "./vfs-format.js";
 const PROTOCOL = "waffle-staged-commit-v1";
 const MAX_COUNTER = (1n << 128n) - 1n;
 export const STAGING_LIMITS = {
-  bytes: 64 * 1024 * 1024,
+  bytes: LEGACY_STAGING_TOTAL_BYTES,
   inputBytes: 8 * 1024 * 1024,
-  metadataBytes: 1024 * 1024,
+  metadataBytes: LEGACY_STAGING_METADATA_BYTES,
   clients: 64,
   receipts: 1024,
 };
@@ -89,7 +98,7 @@ export interface NativeCommit {
 }
 export interface CommittedStorage extends Pick<
   StorageBackend,
-  "read" | "readRange" | "retainPayload" | "close"
+  "metadataPolicy" | "read" | "readRange" | "retainPayload" | "close"
 > {
   recoverCommitted(): Promise<CommittedRecovery>;
   beginCommit(group: PreparedDurableGroup): NativeCommit;
@@ -267,22 +276,30 @@ function wire(value: unknown): string {
     typeof item === "bigint" ? item.toString(16) : item,
   );
 }
-export async function encodeCommit(envelope: CommitEnvelope): Promise<ChecksummedRecord> {
+export async function encodeCommit(
+  envelope: CommitEnvelope,
+  policy: NamespaceMetadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY,
+): Promise<ChecksummedRecord> {
   const json = wire(envelope);
-  if (json.length * 2 > STAGING_LIMITS.metadataBytes) throw new StagingCapacity();
+  if (json.length * 2 > policy.stagingMetadataBytes) throw new StagingCapacity();
   const canonical = parseEnvelope(JSON.parse(json));
   return encodeRecord(JSON.parse(wire(canonical)));
 }
-export async function decodeCommit(encoded: unknown): Promise<CommitEnvelope> {
+export async function decodeCommit(
+  encoded: unknown,
+  policy: NamespaceMetadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY,
+): Promise<CommitEnvelope> {
   if (
     !encoded ||
     typeof encoded !== "object" ||
     !("json" in encoded) ||
     typeof encoded.json !== "string" ||
-    encoded.json.length * 2 > STAGING_LIMITS.metadataBytes
+    encoded.json.length * 2 > policy.stagingMetadataBytes
   )
     invalidCommit();
-  const envelope = parseEnvelope(await decodeRecord(encoded));
+  const envelope = parseEnvelope(
+    await decodeBoundedRecord(encoded, { maxJsonBytes: policy.stagingMetadataBytes }),
+  );
   if (wire(envelope) !== encoded.json) invalidCommit();
   return envelope;
 }
@@ -358,6 +375,7 @@ export async function prepareDurableGroup(
   request: RequestFingerprint,
   stage: CompleteStage,
   receiptLimit = STAGING_LIMITS.receipts,
+  policy: NamespaceMetadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY,
 ): Promise<PreparedDurableGroup> {
   const previous = recovery.envelope;
   validateAdmission(previous, key, request);
@@ -406,7 +424,7 @@ export async function prepareDurableGroup(
   return {
     batch: stage.batch,
     expectedHead: previous.head,
-    envelope: await encodeCommit(envelope),
+    envelope: await encodeCommit(envelope, policy),
     receipt: nextReceipt,
   };
 }
@@ -444,8 +462,9 @@ function validateAdmission(
 export async function validateGroup(
   group: PreparedDurableGroup,
   recovery: CommittedRecovery,
+  policy: NamespaceMetadataPolicy = RAW_BYTES_NAMESPACE_METADATA_POLICY,
 ): Promise<CommitEnvelope> {
-  const next = await decodeCommit(group.envelope);
+  const next = await decodeCommit(group.envelope, policy);
   const expected = await prepareDurableGroup(
     recovery,
     group.receipt.key,
@@ -460,6 +479,7 @@ export async function validateGroup(
       release() {},
     },
     next.clients.reduce((sum, client) => sum + client.receipts.length, 0),
+    policy,
   );
   if (
     !sameHead(group.expectedHead, recovery.envelope.head) ||
@@ -551,6 +571,7 @@ export class StagedCommitDriver {
     private readonly storage: CommittedStorage,
     recovery: CommittedRecovery,
     private readonly limits: typeof STAGING_LIMITS,
+    private readonly policy: NamespaceMetadataPolicy,
   ) {
     this.state = { kind: "ready", recovery };
   }
@@ -558,12 +579,17 @@ export class StagedCommitDriver {
     storage: CommittedStorage,
     limits: Partial<typeof STAGING_LIMITS> = {},
   ): Promise<StagedCommitDriver> {
-    const selected = { ...STAGING_LIMITS, ...limits };
+    const policy = storage.metadataPolicy ?? RAW_BYTES_NAMESPACE_METADATA_POLICY;
+    const ceilings: typeof STAGING_LIMITS = {
+      ...STAGING_LIMITS,
+      metadataBytes: policy.stagingMetadataBytes,
+    };
+    const selected = { ...ceilings, ...limits };
     for (const key of Object.keys(STAGING_LIMITS) as (keyof typeof STAGING_LIMITS)[]) {
-      if (!validInteger(selected[key]) || !selected[key] || selected[key] > STAGING_LIMITS[key])
+      if (!validInteger(selected[key]) || !selected[key] || selected[key] > ceilings[key])
         throw new StagingCapacity();
     }
-    return new StagedCommitDriver(storage, await storage.recoverCommitted(), selected);
+    return new StagedCommitDriver(storage, await storage.recoverCommitted(), selected, policy);
   }
   resources() {
     return {
@@ -649,14 +675,21 @@ export class StagedCommitDriver {
       charge.inputBytes > this.limits.inputBytes
     )
       throw new StagingCapacity();
-    const metadata = charge.metadataBytes + wire(recovery.index ?? null).length * 2;
+    const baseBytes = recovery.index ? measurePersistedIndexWireBytes(recovery.index) : 8;
+    const metadata = charge.metadataBytes + baseBytes;
     if (metadata > this.limits.metadataBytes) throw new StagingCapacity();
-    const total =
-      charge.inputBytes +
-      charge.payloadBytes * 6 +
-      charge.publicationBytes +
-      (metadata + this.limits.metadataBytes) * 16;
-    if (!Number.isSafeInteger(total) || total > this.limits.bytes) throw new StagingCapacity();
+    const payloadCharge = charge.inputBytes + charge.payloadBytes * 6 + charge.publicationBytes;
+    if (
+      !stagingWithinBudget(
+        payloadCharge,
+        metadata,
+        this.limits.metadataBytes,
+        this.policy,
+        this.limits.bytes,
+      )
+    )
+      throw new StagingCapacity();
+    const total = payloadCharge + (metadata + this.limits.metadataBytes) * 16;
     this.debtBytes = total;
     this.peakBytes = Math.max(this.peakBytes, total);
   }
@@ -666,14 +699,14 @@ export class StagedCommitDriver {
       0,
     );
     const metadata =
+      measurePersistedBatchWireBytes(stage.batch) +
       wire({
-        ...stage.batch,
-        data: Array.from(stage.batch.data.keys()),
         cut: stage.cut,
         result: stage.result,
         retained: stage.retained,
         orphans: stage.orphans,
-      }).length * 2;
+      }).length *
+        2;
     if (bytes > submission.charge.payloadBytes || metadata > submission.charge.metadataBytes)
       throw new StagingCapacity();
   }
@@ -693,6 +726,7 @@ export class StagedCommitDriver {
         submission.request,
         stage,
         this.limits.receipts,
+        this.policy,
       );
       if (group.envelope.json.length * 2 > this.limits.metadataBytes) throw new StagingCapacity();
       submission.signal?.throwIfAborted();

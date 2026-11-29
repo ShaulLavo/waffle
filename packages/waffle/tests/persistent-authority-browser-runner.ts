@@ -365,7 +365,7 @@ async function history(
     const saved = record(await control(a, "persistentInspect", name));
     evidence.saved = saved;
     equal(saved.format, INDEXEDDB_FORMAT);
-    equal(saved.schemaVersion, 1);
+    equal(saved.schemaVersion, 2);
     validatePersistedIndex(saved.index);
     const index = saved.index;
     equal(saved.active, index.generation);

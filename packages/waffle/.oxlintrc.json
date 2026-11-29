@@ -98,7 +98,6 @@
     {
       "files": [
         "core/wasi.ts",
-        "fs/indexeddb.ts",
         "fs/multitab-backend.ts",
         "fs/namespace-projection-table.ts",
         "fs/opfs.ts",

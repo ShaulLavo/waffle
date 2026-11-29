@@ -22,6 +22,7 @@ import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
 import { permissionStorageCase } from "./fixtures/permissions-storage.js";
 import { rootedSymlinkStorageCase } from "./fixtures/rooted-symlinks-storage.js";
 import { fileTimesStorageCase } from "./fixtures/file-times-storage.js";
+import { k10RawPathStorageCase } from "./fixtures/k10-raw-path-storage.js";
 import { withVfsImplementation, type VfsImplementation } from "../fs/vfs-internal.js";
 /** Real browser storage tests. Shared contract cases run unchanged against both backends. */
 import {
@@ -38,21 +39,41 @@ import {
   createFilesystemConnection,
 } from "../fs/index.js";
 import { existingDatabase } from "../fs/idle-database.js";
-import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
+import {
+  INDEXEDDB_FORMAT,
+  LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+  STAGED_FORMAT,
+} from "../fs/vfs-format.js";
+import {
+  LEGACY_NAMESPACE_METADATA_POLICY,
+  RAW_BYTES_NAMESPACE_METADATA_POLICY,
+} from "../fs/namespace-budget.js";
+import { maintenanceLock, type StorageLockManager } from "../fs/storage-maintenance.js";
+import {
+  StagedCommitDriver,
+  encodeCommit,
+  initialEnvelope,
+  operationKey,
+} from "../fs/safe-staging.js";
+import { CHUNK_SIZE, preparePayload } from "../fs/indexeddb-chunks.js";
 import {
   IndexedDBStorage,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
+  readIndexedDBEpochMetadata,
 } from "../fs/indexeddb.js";
+import { projectLegacyPath } from "../core/path-bytes.js";
+import { workspacePublication } from "../fs/workspace-protocol.js";
 import { FilesystemError, PAGE } from "../fs/protocol.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";
 import { assertRuntimeStartupTrace } from "./runtime-startup-proof.js";
-import type {
-  ChecksummedRecord,
-  PersistenceBatch,
-  PersistedNode,
-  StorageBackend,
+import {
+  encodeRecord,
+  measurePersistedBatchWireBytes,
+  type ChecksummedRecord,
+  type PersistenceBatch,
+  type PersistedNode,
+  type StorageBackend,
 } from "../fs/storage.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import {
@@ -461,6 +482,9 @@ export function storageContractCases(): StorageContractCase[] {
   test("nanosecond file times persist across reopen", async (_name, open) => {
     await fileTimesStorageCase(open);
   });
+  test("K10 raw-byte pathnames, watches, links, modes, and v3 export persist across reopen", async (_name, open) => {
+    await k10RawPathStorageCase(open);
+  });
   test("deleteWorkspace deletes nothing while either store's writer lock is held", (name, open) =>
     busyDeletesNothingCase(name, open, batch(1)));
   test("host writeFile exclusive creation is atomic", async (_name, open) => {
@@ -589,6 +613,7 @@ export function storageContractCases(): StorageContractCase[] {
     });
     assert((await storage.load())?.nodes.length === 1, "removed inode disappears");
   });
+
   return cases;
 }
 
@@ -725,12 +750,12 @@ export async function runtimeInvalidStorageCase(
 
 async function runtimeInvalidFormatCase(name: string, workerURL: string | URL): Promise<void> {
   // An existing higher database version is incompatible, not a new empty workspace.
-  const db = await request(indexedDB.open(name, 2));
+  const db = await request(indexedDB.open(name, 3));
   db.close();
   await runtimeInvalidStorageCase(name, "indexeddb", workerURL);
   const unchanged = await request(indexedDB.open(name));
   try {
-    assert(unchanged.version === 2, "incompatible database was not reset");
+    assert(unchanged.version === 3, "incompatible database was not reset");
   } finally {
     unchanged.close();
   }
@@ -777,6 +802,10 @@ async function pendingRuntimeOpenCase(
   workerURL: string | URL,
   gatedWorkerURL: string | URL,
 ): Promise<void> {
+  // Seed an existing v2 store so the cancelled open holds shared maintenance (not exclusive
+  // fresh-database creation) while the mocked non-terminating worker keeps the gate pending.
+  const seeded = await IndexedDBStorage.open(name);
+  await seeded.close();
   const NativeWorker = globalThis.Worker;
   let worker: Worker | undefined;
   let opened!: () => void, failed!: (error: Error) => void, closed!: () => void;
@@ -986,9 +1015,19 @@ function indexedDBCases(
             tx.onabort = () => reject(tx.error);
           }),
       );
-      const reopened = await open();
-      const error = await reopened.load().catch((failure) => failure);
-      await reopened.close();
+      const error = await open().then(
+        async (reopened) => {
+          try {
+            return await reopened.load().then(
+              () => undefined,
+              (failure) => failure,
+            );
+          } finally {
+            await reopened.close();
+          }
+        },
+        (failure) => failure,
+      );
       assert(
         error instanceof VfsError && error.code === "INVALID_VFS_FORMAT",
         "malformed identity produces the typed format error",
@@ -1027,9 +1066,7 @@ function indexedDBCases(
     await storage.close();
     await change(name, "metadata", "format");
     await change(name, "metadata", "foreign-layout", "untouched");
-    const reopened = await open();
-    await rejects(reopened.load(), "metadata layout");
-    await reopened.close();
+    await rejects(open(), "metadata layout");
     if (filesystemWorkerURL !== undefined)
       await runtimeInvalidStorageCase(name, "indexeddb", filesystemWorkerURL);
     await raw(name, async (db) => {
@@ -2087,7 +2124,513 @@ function indexedDBCases(
     }
   });
 
+  test("K10 IndexedDB v1 migration, fencing, blocked probe, and read-only inspection", async (name) => {
+    // Seed a real browser version-1 IndexedDB (waffle-indexeddb-chunks-v2) with lone surrogates and legacy publication.
+    const payload = bytes("legacy-browser-bytes");
+    const prepared = await preparePayload(payload);
+    const legacySnapshot = await encodeRecord({
+      version: 1,
+      generation: 2,
+      root: 1,
+      publication: {
+        kind: "settled-publication-v1",
+        cut: { history: "old-browser-history", generation: 2 },
+        sessionSerial: 1,
+        limits: workspacePublication.limits,
+        receipts: [],
+        changes: [],
+        contentVersions: [],
+      },
+      nodes: [
+        {
+          ino: 1,
+          kind: "dir",
+          ...storedTimes(5),
+          mode: 0o700,
+          size: 0,
+          children: [
+            ["bad\ud800", 2],
+            ["\ufffd", 3],
+            ["sym", 4],
+          ],
+        },
+        { ino: 2, kind: "file", ...storedTimes(6), mode: 0o600, size: payload.length, data: "p:1" },
+        { ino: 3, kind: "file", ...storedTimes(7), mode: 0o600, size: 0 },
+        { ino: 4, kind: "symlink", ...storedTimes(8), mode: 0o600, size: 3, target: "\udc80" },
+      ],
+    });
+    const seededDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("metadata");
+        db.createObjectStore("journal");
+        db.createObjectStore("data");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = seededDb.transaction(["metadata", "data"], "readwrite", {
+          durability: "strict",
+        });
+        tx.objectStore("metadata").put(LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT, "format");
+        tx.objectStore("metadata").put(legacySnapshot, 0);
+        tx.objectStore("metadata").put(2, "active");
+        tx.objectStore("metadata").put(5, "epoch");
+        tx.objectStore("metadata").put(5, "lastExclusiveEpoch");
+        tx.objectStore("data").put(prepared.manifest, "p:1");
+        for (const [index, chunk] of prepared.chunks.entries()) {
+          tx.objectStore("data").put(chunk, ["p:1", index]);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      seededDb.close();
+    }
+
+    // Unversioned epoch probe must refuse authorization on v1 legacy storage.
+    const beforeProbe = await readIndexedDBEpochMetadata(name);
+    assert(beforeProbe === undefined, "epoch probe must return undefined on v1 legacy database");
+
+    // Read-only idle inspection projects legacy names without upgrading version 1 -> 2.
+    const roDb = await existingDatabase(name);
+    assert(roDb !== undefined && roDb.version === 1, "existing database starts at version 1");
+    const ro = IndexedDBStorage.readOnlyConnection(roDb, async () => {});
+    try {
+      const inspected = await ro.storage.load();
+      assert(
+        inspected?.publication === undefined,
+        "read-only projection strips legacy publication",
+      );
+      assert(
+        inspected?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+        "read-only projection maps lone surrogate target via WTF-8",
+      );
+      assert(
+        new TextDecoder().decode(await ro.storage.read("p:1")) === "legacy-browser-bytes",
+        "read-only inspection reads legacy chunked payload",
+      );
+    } finally {
+      await ro.storage.close();
+    }
+    const stillV1 = await existingDatabase(name);
+    assert(stillV1 !== undefined && stillV1.version === 1, "read-only inspection did not upgrade");
+    stillV1.close();
+
+    // Parked unleased v1 connection blocks v2 upgrade with bounded refusal; closing allows retry to migrate.
+    const parked = await request(indexedDB.open(name, 1));
+    parked.onversionchange = () => {
+      /* Deliberately ignore versionchange to simulate an unleased legacy probe. */
+    };
+    const debts: Promise<void>[] = [];
+    try {
+      await rejects(
+        IndexedDBStorage.open(name, {
+          retainOpeningDebt: (debt) => debts.push(debt),
+        }),
+        "blocked",
+      );
+    } finally {
+      parked.close();
+    }
+    await Promise.all(debts);
+
+    // Retry migrates atomically to version 2 + waffle-indexeddb-chunks-v3.
+    const migrated = await IndexedDBStorage.open(name);
+    try {
+      const loaded = await migrated.load();
+      assert(loaded?.generation === 2, "migrated generation preserved");
+      assert(loaded?.publication === undefined, "migrated publication stripped");
+      const root = loaded?.nodes.find((node) => node.ino === 1);
+      assert(
+        root?.children?.some(([entry]) => entry === projectLegacyPath("bad\ud800")),
+        "migrated lone surrogate filename projected",
+      );
+      assert(
+        root?.children?.some(([entry]) => entry === "\ufffd"),
+        "literal U+FFFD preserved",
+      );
+      assert(
+        loaded?.nodes.find((node) => node.ino === 4)?.target === "\udced\udcb2\udc80",
+        "migrated symlink target projected",
+      );
+      assert(
+        new TextDecoder().decode(await migrated.read("p:1")) === "legacy-browser-bytes",
+        "migrated payload preserved",
+      );
+
+      // Old v1 open is now natively fenced with VersionError.
+      const v1Error = await new Promise<DOMException | null>((resolve) => {
+        const req = indexedDB.open(name, 1);
+        req.onerror = () => resolve(req.error);
+        req.onsuccess = () => {
+          req.result.close();
+          resolve(null);
+        };
+      });
+      assert(v1Error?.name === "VersionError", `expected VersionError, got ${String(v1Error)}`);
+
+      // Unversioned epoch probe now succeeds on completed v2/chunks-v3 storage.
+      const afterProbe = await readIndexedDBEpochMetadata(name);
+      assert(afterProbe?.epoch === 6, `expected epoch 6, got ${JSON.stringify(afterProbe)}`);
+    } finally {
+      await migrated.close();
+    }
+  });
+
+  test("K10 missing-probe legacy v1 writer race and pre-decode recovery bounds", (name) =>
+    k10MissingProbeRaceAndBoundsCase(name));
+
   return cases;
+}
+
+async function seedLegacyV1WriterDatabase(name: string): Promise<IDBDatabase> {
+  const payload = await preparePayload(new TextEncoder().encode("raced-legacy-v1"));
+  const snapshot = await encodeRecord({
+    version: 1,
+    generation: 1,
+    root: 1,
+    nodes: [
+      { ino: 1, kind: "dir", size: 0, ...storedTimes(10), children: [["race\ud800", 2]] },
+      { ino: 2, kind: "file", size: 15, ...storedTimes(11), data: "p:race" },
+    ],
+  });
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name, 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("metadata");
+      req.result.createObjectStore("journal");
+      req.result.createObjectStore("data");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(["metadata", "data"], "readwrite");
+    const meta = tx.objectStore("metadata");
+    meta.put(LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT, "format");
+    meta.put(1, "epoch");
+    meta.put(1, "active");
+    meta.put(snapshot, 0);
+    const data = tx.objectStore("data");
+    data.put(payload.manifest, "p:race");
+    payload.chunks.forEach((chunk, index) => data.put(chunk, ["p:race", index]));
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  return db;
+}
+
+async function seedOversizedIdbStore(
+  name: string,
+  version: number,
+  format: string,
+  oversizedJson: string,
+  includeCommit: boolean,
+): Promise<void> {
+  const commit = includeCommit
+    ? await encodeCommit(initialEnvelope(1), RAW_BYTES_NAMESPACE_METADATA_POLICY)
+    : undefined;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name, version);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("metadata");
+      req.result.createObjectStore("journal");
+      req.result.createObjectStore("data");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(["metadata"], "readwrite");
+      const meta = tx.objectStore("metadata");
+      meta.put(format, "format");
+      meta.put(1, "epoch");
+      meta.put(1, "active");
+      meta.put({ json: oversizedJson, checksum: "0".repeat(64) }, 0);
+      if (commit) meta.put(commit, "commit");
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function observeOversizedJsonParses(
+  minLength: number,
+  run: () => Promise<void>,
+): Promise<number> {
+  const nativeParse = JSON.parse;
+  let oversized = 0;
+  JSON.parse = function (text: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+    if (typeof text === "string" && text.length >= minLength) oversized++;
+    return nativeParse.call(this, text, reviver);
+  };
+  try {
+    await run();
+    return oversized;
+  } finally {
+    JSON.parse = nativeParse;
+  }
+}
+
+function makeK10SymlinkBatch(generation: number, count: number, target: string): PersistenceBatch {
+  const children: [string, number][] = [];
+  const upserts: PersistedNode[] = [];
+  for (let i = 0; i < count; i++) {
+    const ino = i + 2;
+    children.push([`k-${ino}`, ino]);
+    upserts.push({
+      ino,
+      kind: "symlink",
+      size: target.length,
+      ...storedTimes(generation + 10),
+      target,
+    });
+  }
+  upserts.unshift({ ino: 1, kind: "dir", size: 0, ...storedTimes(generation + 10), children });
+  return { generation, root: 1, upserts, removes: [], data: new Map() };
+}
+
+async function k10SustainedBrowserDurability(baseName: string): Promise<void> {
+  const ordName = `${baseName}-sustained-ord`;
+  const stagedName = `${baseName}-sustained-staged`;
+  const target = projectLegacyPath("\ud800".repeat(300));
+  const hugeTarget = projectLegacyPath("\ud800".repeat(1200));
+  try {
+    // 1. Sustained ordinary IndexedDB checkpoints (compactEvery=128) crossing the 24 MiB journal
+    // window rotate automatically by bytes and reopen at exact generation 14.
+    const ord = await IndexedDBStorage.open(ordName, { compactEvery: 128 });
+    try {
+      for (let gen = 1; gen <= 14; gen++) {
+        await ord.persist(makeK10SymlinkBatch(gen, 750, target));
+      }
+      await ord.flush();
+      // Over-bound complete snapshot (~27 MiB > 24 MiB) rejects with ENOSPC before touching disk.
+      let capError: unknown;
+      try {
+        await ord.persist(makeK10SymlinkBatch(15, 2700, hugeTarget));
+      } catch (error) {
+        capError = error;
+      }
+      assert(
+        (capError as { code?: unknown })?.code === "ENOSPC",
+        `over-bound IndexedDB write must reject with ENOSPC, got ${String(capError)}`,
+      );
+    } finally {
+      await ord.close();
+    }
+    // Inject an oversized corrupt newest journal -> fallback recovers gen 14 with 0 oversized parses.
+    const oversizedChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 64;
+    const rawDb = await request(indexedDB.open(ordName));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = rawDb.transaction(["journal"], "readwrite");
+        tx.objectStore("journal").put(
+          { json: "z".repeat(oversizedChars), checksum: "0".repeat(64) },
+          15,
+        );
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      rawDb.close();
+    }
+    const fallbackParses = await observeOversizedJsonParses(oversizedChars, async () => {
+      const reopened = await IndexedDBStorage.open(ordName, { compactEvery: 128 });
+      try {
+        const loaded = await reopened.load();
+        assert(
+          loaded?.generation === 14,
+          `sustained IndexedDB reopen expected gen 14, got ${loaded?.generation}`,
+        );
+      } finally {
+        await reopened.close();
+      }
+    });
+    assert(
+      fallbackParses === 0,
+      `oversized journal must skip before JSON.parse (${fallbackParses})`,
+    );
+
+    // 2. Sustained staged IndexedDB checkpoints (compactEvery=128) crossing the 9 MiB staged window
+    // rotate automatically by bytes and reopen at the exact latest committed head (gen 14).
+    const staged = await IndexedDBStorage.openCommitted(stagedName, { compactEvery: 128 });
+    try {
+      const driver = await StagedCommitDriver.open(staged);
+      for (let seq = 1; seq <= 14; seq++) {
+        const next = makeK10SymlinkBatch(seq, 400, target);
+        const outcome = await driver.submit({
+          key: operationKey(1n, BigInt(seq)),
+          request: { digest: seq.toString(16).padStart(64, "0"), length: 0 },
+          charge: {
+            inputBytes: 0,
+            payloadBytes: 0,
+            metadataBytes: measurePersistedBatchWireBytes(next) + 4096,
+            publicationBytes: 0,
+          },
+          async prepare() {
+            return {
+              batch: next,
+              cut: { history: "h-browser-sustained", generation: seq },
+              result: { kind: "value", value: seq },
+              retained: [],
+              orphans: [],
+              publish() {},
+              release() {},
+            };
+          },
+        });
+        assert(outcome.kind === "committed", `staged commit ${seq} committed`);
+      }
+    } finally {
+      await staged.close();
+    }
+    const reopenedStaged = await IndexedDBStorage.openCommitted(stagedName, { compactEvery: 128 });
+    try {
+      const recovery = await reopenedStaged.recoverCommitted();
+      assert(
+        recovery.index?.generation === 14 && recovery.envelope.head.generation === 14,
+        `sustained staged reopen expected gen 14, got ${recovery.index?.generation}`,
+      );
+    } finally {
+      await reopenedStaged.close();
+    }
+  } finally {
+    await request(indexedDB.deleteDatabase(ordName)).catch(() => {});
+    await request(indexedDB.deleteDatabase(stagedName)).catch(() => {});
+  }
+}
+
+async function k10MissingProbeRaceAndBoundsCase(name: string): Promise<void> {
+  // Part 1: Legacy v1 writer appears right after the initial missing unversioned probe.
+  let versionChanges = 0;
+  let injected = false;
+  let v1Lease: Awaited<ReturnType<typeof maintenanceLock>> | undefined;
+  let v1Db: IDBDatabase | undefined;
+  const v1Started = Promise.withResolvers<void>();
+  const maintenanceLockName = `bun-wasm:filesystem:indexeddb-maintenance:${name}`;
+  const racingLocks: StorageLockManager = {
+    query: () => navigator.locks.query(),
+    async request(lockName, options, callback) {
+      if (lockName === maintenanceLockName && options.mode === "exclusive" && !injected) {
+        injected = true;
+        v1Lease = await maintenanceLock(navigator.locks, name, "shared");
+        v1Db = await seedLegacyV1WriterDatabase(name);
+        v1Db.onversionchange = () => {
+          versionChanges++;
+        };
+        v1Started.resolve();
+      }
+      return navigator.locks.request(lockName, options, callback);
+    },
+  };
+
+  const waitOpen = IndexedDBStorage.open(name, {
+    locks: racingLocks,
+    whenBusy: "wait",
+  });
+  await v1Started.promise;
+  // While the legacy v1 writer is alive, an ifAvailable opener refuses without sending versionchange.
+  let busyError: unknown;
+  try {
+    await IndexedDBStorage.open(name, { whenBusy: "ifAvailable" });
+  } catch (error) {
+    busyError = error;
+  }
+  assert(
+    busyError instanceof IndexedDBStorageBusyError,
+    `expected busy error while legacy v1 writer active, got ${String(busyError)}`,
+  );
+  assert(versionChanges === 0, `legacy v1 writer must never get versionchange (${versionChanges})`);
+
+  // Release the legacy v1 writer; waitOpen rechecks under exclusive maintenance and migrates cleanly.
+  v1Db?.close();
+  if (v1Lease && v1Lease !== "busy") await v1Lease.release();
+  const migrated = await waitOpen;
+  try {
+    const loaded = await migrated.load();
+    const root = loaded?.nodes.find((node) => node.ino === 1);
+    assert(
+      root?.children?.some(([entry]) => entry === projectLegacyPath("race\ud800")),
+      "raced legacy v1 writer file must survive and project cleanly",
+    );
+    assert(
+      new TextDecoder().decode(await migrated.read("p:race")) === "raced-legacy-v1",
+      "raced legacy v1 writer payload must survive",
+    );
+    assert(versionChanges === 0, "legacy v1 writer received zero versionchange events");
+  } finally {
+    await migrated.close();
+  }
+
+  // Part 2: Format-aware pre-decode recovery metadata bounds reject BEFORE JSON.parse.
+  const legacyOversizedName = `${name}-legacy-oversized`;
+  const stagedOversizedName = `${name}-staged-oversized`;
+  try {
+    const legacyChars = LEGACY_NAMESPACE_METADATA_POLICY.recoveryRecordBytes / 2 + 16;
+    await seedOversizedIdbStore(
+      legacyOversizedName,
+      1,
+      LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
+      "x".repeat(legacyChars),
+      false,
+    );
+    let legacyError: unknown;
+    const legacyParses = await observeOversizedJsonParses(legacyChars, async () => {
+      try {
+        const opened = await IndexedDBStorage.open(legacyOversizedName);
+        await opened.close();
+      } catch (error) {
+        legacyError = error;
+      }
+    });
+    assert(
+      legacyError instanceof VfsError && legacyError.code === "INVALID_VFS_FORMAT",
+      `oversized legacy IndexedDB base must fail format check, got ${String(legacyError)}`,
+    );
+    assert(
+      legacyParses === 0,
+      `oversized legacy IndexedDB base must reject before JSON.parse (${legacyParses})`,
+    );
+
+    const stagedChars = RAW_BYTES_NAMESPACE_METADATA_POLICY.stagingMetadataBytes / 2 + 16;
+    await seedOversizedIdbStore(
+      stagedOversizedName,
+      2,
+      STAGED_FORMAT,
+      "y".repeat(stagedChars),
+      true,
+    );
+    let stagedError: unknown;
+    const stagedParses = await observeOversizedJsonParses(stagedChars, async () => {
+      try {
+        const opened = await IndexedDBStorage.openCommitted(stagedOversizedName);
+        await opened.close();
+      } catch (error) {
+        stagedError = error;
+      }
+    });
+    assert(
+      stagedError instanceof VfsError && stagedError.code === "INVALID_VFS_FORMAT",
+      `oversized staged IndexedDB base must fail format check, got ${String(stagedError)}`,
+    );
+    assert(
+      stagedParses === 0,
+      `oversized staged IndexedDB base must reject before JSON.parse (${stagedParses})`,
+    );
+  } finally {
+    await request(indexedDB.deleteDatabase(legacyOversizedName)).catch(() => {});
+    await request(indexedDB.deleteDatabase(stagedOversizedName)).catch(() => {});
+  }
+
+  // Part 3: Sustained ordinary & staged checkpoints rotate by bytes and preserve writer/reader parity.
+  await k10SustainedBrowserDurability(name);
 }
 
 /** Pass the consumer-owned worker URL to include runtime startup probes. Omit it for backend-only tests. */

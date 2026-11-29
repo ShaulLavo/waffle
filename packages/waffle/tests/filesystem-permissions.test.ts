@@ -315,7 +315,7 @@ test("actual Wasm query distinguishes missing, denied, unsupported and capabilit
     expect(Array.from(bytes.subarray(512, 592))).toEqual(unchanged);
   }
   bytes.set([0xff], 256);
-  expect(Number(host.query(3, 256, 1, 0, 512))).toBe(28);
+  expect(Number(host.query(3, 256, 1, 0, 512))).toBe(44);
   expect(Array.from(bytes.subarray(512, 592))).toEqual(unchanged);
   const dir = fs.handleForNode(fs.lookup("/dir")!);
   expect(fs.setMode(dir, 0o600)).toBe(0);

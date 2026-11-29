@@ -940,12 +940,16 @@ for (const delivery of ["page", "read"] as const) {
   }
 }
 
-for (const path of ["/a\\b", "/a\ud800b", "/a\udfffb"]) {
-  test(`valid workspace path ${JSON.stringify(path)} is an explicit archive format limitation`, async () => {
+for (const path of ["/a\\b", "/a\udc80b", "/a\udcffb"]) {
+  test(`valid workspace path ${JSON.stringify(path)} round-trips through v3 archive export`, async () => {
     const value = fixture([path]);
     try {
       expect((await value.workspace.stat(path)).kind).toBe("ok");
-      expect(refusal(await rejected(value.workspace))).toEqual({ kind: "format-path", path });
+      const events = await consume(value.workspace);
+      expect(events.flatMap((event) => (event.kind === "entry" ? [event.entry.path] : []))).toEqual(
+        ["/", path],
+      );
+      expect(events.at(-1)?.kind).toBe("complete");
       released(value);
     } finally {
       await value.close();
@@ -1071,9 +1075,9 @@ for (const limit of ["count", "bytes"] as const) {
         const entries =
           limit === "count"
             ? Array.from({ length: 129 }, () => entry)
-            : Array.from({ length: 9 }, (_, index) => ({
+            : Array.from({ length: 25 }, (_, index) => ({
                 ...entry,
-                path: `/${index}${"x".repeat(3999)}`,
+                path: `/${String(index).padStart(2, "0")}${"x".repeat(3998)}`,
               }));
         return { kind: "entries", entries };
       },
@@ -1346,7 +1350,7 @@ test("R68 real link leaves preserve raw targets and inode metadata without pin r
     "/dangling",
     "cycle-b",
     "cycle-a",
-    "../é/😀/\ud800/\udfff/\\x",
+    "../é/😀/\u{10000}/\u{10ffff}/\\x",
   ];
   const paths = ["/a-relative", "/b-dangling", "/cycle-a", "/cycle-b", "/z-unicode"];
   const readlink = spyOn(value.backend.fs, "readlink");
@@ -1488,8 +1492,8 @@ test("R68 selection owns raw primitives rather than mutable provider objects", a
 });
 test("R68 target-inclusive successor windows drain every independent link record", async () => {
   const value = fixture([], 0);
-  const target = "x".repeat(8000);
-  const paths = Array.from({ length: 12 }, (_, i) => `/link-${String(i).padStart(2, "0")}`);
+  const target = "x".repeat(7900);
+  const paths = Array.from({ length: 24 }, (_, i) => `/link-${String(i).padStart(2, "0")}`);
   try {
     for (const path of paths.toReversed()) await addVirtualLink(value, path, target);
     const observed = observe(value.workspace);
@@ -1497,8 +1501,8 @@ test("R68 target-inclusive successor windows drain every independent link record
     expect(events.flatMap((event) => (event.kind === "entry" ? [event.entry.path] : []))).toEqual(
       ["/"].concat(paths),
     );
-    expect(events.at(-1)).toMatchObject({ kind: "complete", summary: { linkTargetBytes: 96000 } });
-    expect(observed.counts.scans).toBe(7);
+    expect(events.at(-1)).toMatchObject({ kind: "complete", summary: { linkTargetBytes: 189600 } });
+    expect(observed.counts.scans).toBe(4);
     expect(observed.counts).toMatchObject({ pins: 0, reads: 0 });
     released(value);
   } finally {
@@ -1513,14 +1517,17 @@ for (const limit of ["page", "window", "target-units"] as const) {
         if (page.kind !== "entries") return page;
         const original = page.entries.find((entry) => entry.kind === "symlink");
         if (!original) return page;
-        const path = limit === "window" ? `/${"p".repeat(4000)}` : "/link";
-        const target = "x".repeat({ page: 10855, window: 16415, "target-units": 32769 }[limit]);
+        const path = "/link";
+        const target = "x".repeat(limit === "page" ? 16000 : 16385);
         const entry = { ...original, path, kind: "symlink" as const, target, size: target.length };
         return {
           kind: "entries",
           entries:
             limit === "page"
-              ? [entry, { ...entry, path: "/othe", target: target + "x", size: target.length + 1 }]
+              ? Array.from({ length: 5 }, (_, index) => ({
+                  ...entry,
+                  path: `/l${index}`,
+                }))
               : [entry],
         };
       },
@@ -1544,10 +1551,6 @@ for (const limit of ["page", "window", "target-units"] as const) {
               }
             : { name: "WorkspaceArchiveError", code: "LIMIT" },
       });
-      if (limit === "window")
-        expect(outcome).toMatchObject({
-          error: { message: "Entry exceeds empty metadata window" },
-        });
       expect(types).not.toContain(5);
       expect(observed.counts).toMatchObject({ pins: 0, reads: 0 });
       released(value);
@@ -1610,20 +1613,24 @@ function seededLinkFixture(target: string): Fixture {
 }
 for (const limit of ["frame", "total"] as const) {
   test(`R68 real link ${limit} refusal emits no END and closes owned resources`, async () => {
-    const value = seededLinkFixture(limit === "frame" ? "\u0001".repeat(3000) : "xy");
+    const value = seededLinkFixture(limit === "frame" ? "x".repeat(16385) : "xy");
     const observed = observe(value.workspace);
     try {
       const types: number[] = [];
       const outcome = await capture(
         (async () => {
           for await (const chunk of exportWorkspaceArchive(observed.workspace, {
-            budget: { maxEntries: 2, maxFileBytes: 0, maxTotalBytes: limit === "total" ? 1 : 3000 },
+            budget: {
+              maxEntries: 2,
+              maxFileBytes: 0,
+              maxTotalBytes: limit === "total" ? 1 : 20000,
+            },
           }))
             types.push(chunk[0]!);
         })(),
       );
       expect(outcome).toMatchObject({ kind: "error", error: { code: "LIMIT" } });
-      expect(types).toContain(2);
+      if (limit === "total") expect(types).toContain(2);
       expect(types).not.toContain(5);
       expect(observed.counts).toMatchObject({ pins: 0, reads: 0 });
       released(value);

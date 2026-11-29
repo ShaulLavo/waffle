@@ -8,6 +8,7 @@ import {
 } from "../index.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { IndexedDBStorage, type StorageLockManager } from "../fs/indexeddb.js";
+import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 import { MemoryBackend } from "../fs/backend.js";
 import { installFilesystemWorker } from "../fs/service.js";
 import { reportRuntimeStartup } from "../fs/startup.js";
@@ -195,7 +196,7 @@ function indexedDBFixture() {
   let grant!: () => void;
   let closed = false;
   const db = {
-    version: 1,
+    version: 2,
     objectStoreNames: {
       length: 3,
       contains: (name: string) => ["metadata", "journal", "data"].includes(name),
@@ -203,7 +204,36 @@ function indexedDBFixture() {
     close() {
       closed = true;
     },
-    transaction() {
+    transaction(_stores: string | string[], mode?: IDBTransactionMode) {
+      if (mode === "readonly") {
+        let oncomplete: (() => void) | null = null;
+        const ro = {
+          get oncomplete() {
+            return oncomplete;
+          },
+          set oncomplete(fn: (() => void) | null) {
+            oncomplete = fn;
+          },
+          onabort: null,
+          abort() {},
+          objectStore() {
+            return {
+              get() {
+                const req: { result: string; onsuccess: (() => void) | null } = {
+                  result: INDEXEDDB_FORMAT,
+                  onsuccess: null,
+                };
+                queueMicrotask(() => {
+                  req.onsuccess?.();
+                  oncomplete?.();
+                });
+                return req;
+              },
+            };
+          },
+        };
+        return ro as unknown as IDBTransaction;
+      }
       transaction = {
         objectStore: () => ({ get: () => get, put() {} }),
       } as unknown as IDBTransaction;

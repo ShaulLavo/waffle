@@ -184,7 +184,7 @@ test("WAF-001 valid edge-aligned spans survive memory growth", () => {
 test("WAF-001 shared guest decoding snapshots fixed unshared bytes", () => {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 3, shared: true });
   const fs = new MemFS();
-  fs.writeFile("/shared", "ok");
+  fs.writeFile("/\udc80\udc81", "ok");
   const wasi = new Wasi({
     args: [],
     env: {},
@@ -201,7 +201,7 @@ test("WAF-001 shared guest decoding snapshots fixed unshared bytes", () => {
   try {
     withStrictDecoder((backings) => {
       const end = memory.buffer.byteLength;
-      const path = encoder.encode("shared");
+      const path = new Uint8Array([0x80, 0x81]);
       new Uint8Array(memory.buffer).set(path, end - path.length);
       expect(open(ROOT, 0, end - path.length, path.length, 0, READ, 0n, 0, end - 4)).toBe(0);
       const fd = new DataView(memory.buffer).getUint32(end - 4, true);

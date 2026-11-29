@@ -67,7 +67,7 @@ test("descriptors report actual ACKs, loss boundary, ownership, format and lifec
   });
   expect(idbAttach.descriptor.requirements).toContain("BroadcastChannel");
   const opfs = resolveVfs({ mode: "fast" }, "opfs-memory").descriptor;
-  expect(opfs.format?.id).toBe("waffle-opfs-snapshots-v1");
+  expect(opfs.format?.id).toBe("waffle-opfs-snapshots-v2");
   expect(opfs.supportedWhenBusy).toEqual(["wait", "attach"]);
   expect(opfs.unsupportedSettings).toEqual(["whenBusy:takeover"]);
   expect(opfs.requirements).toContain("sync-access-handles");

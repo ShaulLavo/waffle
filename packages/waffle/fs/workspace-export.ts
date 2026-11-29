@@ -5,6 +5,8 @@ import {
 } from "./workspace-stream.js";
 import { FilesystemError } from "./protocol.js";
 import { storeIdentity } from "./file-identity.js";
+import { PUBLIC_EXPORT_WINDOW_METADATA_BYTES } from "./namespace-budget.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import {
   encodeWorkspaceArchive,
   archiveTargetCharge,
@@ -31,7 +33,7 @@ export const WORKSPACE_EXPORT_LIMITS = Object.freeze({
   scanPages: WORKSPACE_LIMITS.indexEdges + 2,
   chunkBytes: WORKSPACE_ARCHIVE_LIMITS.chunkBytes,
   windowEntries: 128,
-  windowMetadataBytes: 64 * 1024,
+  windowMetadataBytes: PUBLIC_EXPORT_WINDOW_METADATA_BYTES,
 });
 type SnapshotFailure = Exclude<SnapshotPage, { kind: "entries" | "complete" }>;
 export type ExportRefusal =
@@ -115,11 +117,14 @@ class ExportScope {
 }
 function pathParts(path: string): string[] {
   if (
-    path.length > WORKSPACE_ARCHIVE_LIMITS.pathUnits ||
+    !isCanonicalPath(path) ||
+    pathLogicalUnits(path) > WORKSPACE_ARCHIVE_LIMITS.pathUnits ||
     !path.startsWith("/") ||
     path.includes("\0")
   )
     contract("Invalid snapshot path");
+  if (pathByteLength(path) > WORKSPACE_ARCHIVE_LIMITS.pathBytes)
+    refuse({ kind: "format-path", path });
   if (path === "/") return [];
   const parts = path.slice(1).split("/");
   if (
@@ -127,7 +132,6 @@ function pathParts(path: string): string[] {
     parts.some((part) => !part || part === "." || part === "..")
   )
     contract("Invalid snapshot path components");
-  if (/[\\\uD800-\uDFFF]/u.test(path)) refuse({ kind: "format-path", path });
   return parts;
 }
 function compare(first: readonly string[], second: readonly string[]): number {
@@ -379,7 +383,7 @@ export async function* exportWorkspaceArchive(
     contract("Completed snapshot has no root directory");
   yield* encodeWorkspaceArchive(
     {
-      format: "waffle-workspace-archive-v2",
+      format: "waffle-workspace-archive-v3",
       sourceFormat: null,
       sourceWorkspace: initial.cut.workspace,
     },

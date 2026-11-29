@@ -150,7 +150,7 @@ function resizableMemory() {
   return memory;
 }
 
-test("D4 copies resizable guest UTF-8 byte prefixes with bounded fixed scratch", () => {
+test("D4 writes exact byte prefixes into resizable guest memory", () => {
   const f = fixture(undefined, resizableMemory());
   const target = encoder.encode(f.target);
   const tree = snapshotNode(f.fs.root);
@@ -158,29 +158,11 @@ test("D4 copies resizable guest UTF-8 byte prefixes with bounded fixed scratch",
     const bytes = new Uint8Array(f.memory.buffer);
     bytes.fill(0xcc, 256, 260);
     bytes.fill(0xcc, 512, 544);
-    const encoding = spyOn(TextEncoder.prototype, "encode");
-    const direct = spyOn(TextEncoder.prototype, "encodeInto");
-    try {
-      expect(f.readlink(3, 128, 4, 512, capacity, 256)).toBe(0);
-      const count = Math.min(capacity, target.length);
-      expect(new DataView(f.memory.buffer).getUint32(256, true)).toBe(count);
-      expect(bytes.slice(512, 512 + count)).toEqual(target.slice(0, count));
-      expect(bytes.slice(512 + count, 544)).toEqual(new Uint8Array(32 - count).fill(0xcc));
-      expect(encoding.mock.calls.every(([input]) => (input?.length ?? 0) <= 2)).toBe(true);
-      expect(direct.mock.calls.length > 0).toBe(capacity > 0);
-      expect(
-        direct.mock.calls.every(
-          ([input, output]) =>
-            input.length <= 1025 &&
-            output instanceof Uint8Array &&
-            output.byteLength <= 1024 &&
-            !("resizable" in output.buffer && output.buffer.resizable),
-        ),
-      ).toBe(true);
-    } finally {
-      encoding.mockRestore();
-      direct.mockRestore();
-    }
+    expect(f.readlink(3, 128, 4, 512, capacity, 256)).toBe(0);
+    const count = Math.min(capacity, target.length);
+    expect(new DataView(f.memory.buffer).getUint32(256, true)).toBe(count);
+    expect(bytes.slice(512, 512 + count)).toEqual(target.slice(0, count));
+    expect(bytes.slice(512 + count, 544)).toEqual(new Uint8Array(32 - count).fill(0xcc));
   }
   expect(f.fs.stats).toBe(0);
   expect(snapshotNode(f.fs.root)).toEqual(tree);
@@ -192,16 +174,17 @@ test.each([
   { name: "two-byte then pair", target: "é".repeat(511) + "🙂".repeat(900) },
   { name: "three-byte then pair", target: "雪".repeat(341) + "🙂".repeat(1100) },
   { name: "pair at lookahead", target: "a".repeat(1024) + "🙂".repeat(1100) },
-  { name: "unpaired surrogates", target: "a".repeat(1023) + "\ud800x\udc00" + "雪".repeat(1100) },
-])("D4 preserves raw bytes across scratch boundaries: $name", ({ target }) => {
+  {
+    name: "escaped bytes",
+    target: "a".repeat(1023) + "\udc80x\udc81" + "雪".repeat(1100),
+    expected: Uint8Array.from(
+      Array(1023)
+        .fill(97)
+        .concat([0x80, 0x78, 0x81], Array.from(encoder.encode("雪".repeat(1100)))),
+    ),
+  },
+])("D4 preserves raw byte prefixes: $name", ({ target, expected = encoder.encode(target) }) => {
   const f = fixture(target, resizableMemory());
-  const expected = encoder.encode(target);
-  const encoding = spyOn(TextEncoder.prototype, "encode");
-  const direct = spyOn(TextEncoder.prototype, "encodeInto");
-  stops.push(
-    () => encoding.mockRestore(),
-    () => direct.mockRestore(),
-  );
   const capacities = [
     0,
     1,
@@ -227,29 +210,32 @@ test.each([
       new Uint8Array(capacity - count + 1).fill(0xcc),
     );
   }
-  expect(encoding.mock.calls.every(([input]) => (input?.length ?? 0) <= 2)).toBe(true);
-  expect(
-    direct.mock.calls.every(([input, output]) => input.length <= 1025 && output.byteLength <= 1024),
-  ).toBe(true);
   expect(f.diagnostics).toEqual([]);
 });
 
 test("D4 bounds encoding for a large target and tiny resizable output", () => {
-  const f = fixture("🙂é雪".repeat(20_000), resizableMemory());
+  const target = "🙂é雪".repeat(20_000);
+  const f = fixture(target, resizableMemory());
   const encoding = spyOn(TextEncoder.prototype, "encode");
-  const direct = spyOn(TextEncoder.prototype, "encodeInto");
+  const nativeCodePointAt = String.prototype.codePointAt;
+  let visited = 0;
+  const points = spyOn(String.prototype, "codePointAt").mockImplementation(function (
+    this: string,
+    at: number,
+  ) {
+    if (this === target) visited++;
+    return nativeCodePointAt.call(this, at);
+  });
   stops.push(
     () => encoding.mockRestore(),
-    () => direct.mockRestore(),
+    () => points.mockRestore(),
   );
   expect(f.readlink(3, 128, 4, 512, 3, 256)).toBe(0);
   expect(new Uint8Array(f.memory.buffer).slice(512, 515)).toEqual(
     new Uint8Array([0xf0, 0x9f, 0x99]),
   );
-  expect(encoding.mock.calls.every(([input]) => (input?.length ?? 0) <= 2)).toBe(true);
-  expect(
-    direct.mock.calls.every(([input, output]) => input.length <= 4 && output.byteLength <= 3),
-  ).toBe(true);
+  expect(encoding).not.toHaveBeenCalled();
+  expect(visited).toBe(1);
 });
 
 test("D4 zero capacity accepts the exact memory end and still validates used", () => {

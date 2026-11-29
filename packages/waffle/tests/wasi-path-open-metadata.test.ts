@@ -241,7 +241,7 @@ test("an empty path over detached memory still fails with EIO", () => {
   expect(host.pathOpen(3, 1, 0, 0, 0, RIGHT_FD_READ, 0n, 0, 128)).toBe(29);
 });
 
-test("path_permissions_get reuses its decoder across invalid UTF-8, BOM and valid paths", async () => {
+test("path_permissions_get reuses its decoder across raw bytes, BOM and valid paths", async () => {
   const { permissionsHost } = await import("./fixtures/permissions-guest.js");
   const mem = new MemFS();
   mem.writeFile("/file", "a");
@@ -262,7 +262,7 @@ test("path_permissions_get reuses its decoder across invalid UTF-8, BOM and vali
     expect(host.call("file")).toBe(0);
     expect(host.words()).toEqual([0o600, 0o777, 6, 6]);
     new Uint8Array(host.memory.buffer).set([0xff], 256);
-    expect(Number(host.query(3, 256, 1, 0, 512))).toBe(28);
+    expect(Number(host.query(3, 256, 1, 0, 512))).toBe(44);
     expect(host.call("\ufefffile")).toBe(0);
     expect(host.words()).toEqual([0o600, 0o777, 6, 6]);
     expect(host.call("file")).toBe(0);

@@ -294,8 +294,32 @@ function pendingNativeClaim(closeFailure?: { value: unknown }, setupFailure?: Er
   } as unknown as IDBTransaction;
   const opened = Promise.withResolvers<void>();
   const database = {
-    transaction: () => transaction,
-    version: 1,
+    transaction(_stores: string | string[], mode?: IDBTransactionMode) {
+      if (mode === "readonly") {
+        const formatTx: Record<string, unknown> = {
+          oncomplete: null,
+          onabort: null,
+          abort() {},
+          objectStore: () => ({
+            get() {
+              const req: Record<string, unknown> = {
+                result: INDEXEDDB_FORMAT,
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                (req.onsuccess as (() => void) | null)?.();
+                (formatTx.oncomplete as (() => void) | null)?.();
+              });
+              return req;
+            },
+          }),
+        };
+        return formatTx as unknown as IDBTransaction;
+      }
+      return transaction;
+    },
+    version: 2,
     objectStoreNames: {
       length: 3,
       contains: (name: string) => ["metadata", "journal", "data"].includes(name),

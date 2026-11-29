@@ -35,7 +35,7 @@ function nativeRequest<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 async function inspectPersistentWorkspace(name: string): Promise<unknown> {
-  const database = await nativeRequest(indexedDB.open(name, 1));
+  const database = await nativeRequest(indexedDB.open(name));
   try {
     const transaction = database.transaction(["metadata", "journal"], "readonly");
     const completed = new Promise<void>((resolve, reject) => {
@@ -693,7 +693,7 @@ async function workspaceControl(operation: string, value: unknown): Promise<unkn
 }
 
 async function inspectFactoryWorkspace(name: string): Promise<unknown> {
-  const database = await nativeRequest(indexedDB.open(name, 1));
+  const database = await nativeRequest(indexedDB.open(name));
   try {
     const transaction = database.transaction(["metadata", "journal", "data"], "readonly");
     const completed = new Promise<void>((resolve, reject) => {
@@ -750,9 +750,12 @@ async function blockNativeOpen(name: string): Promise<unknown> {
   const blocked = Promise.withResolvers<void>();
   const completed = Promise.withResolvers<void>();
   void completed.promise.catch(() => {});
-  const request = indexedDB.deleteDatabase(name);
+  const request = indexedDB.open(name, 2);
   request.onblocked = () => blocked.resolve();
-  request.onsuccess = () => completed.resolve();
+  request.onsuccess = () => {
+    request.result.close();
+    completed.resolve();
+  };
   request.onerror = () => {
     blocked.reject(request.error);
     completed.reject(request.error);

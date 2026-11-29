@@ -1,4 +1,10 @@
 import {
+  decodePathBytes,
+  encodePathBytes,
+  hasLoneSurrogate,
+  isCanonicalPath,
+} from "../core/path-bytes.js";
+import {
   beginIdentityAllocation,
   recordIdentityAllocationFailure,
   type FilesystemIdentityAllocation,
@@ -498,12 +504,75 @@ export function wakeTransport(connection: FilesystemIdentity): void {
 }
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-export function pack(value: unknown): Uint8Array {
-  return encoder.encode(JSON.stringify(value, storedTransportValue));
+export function packJsonFragment(value: unknown, rawStrings: Uint8Array[]): Uint8Array {
+  return encoder.encode(
+    JSON.stringify(value, (key, item: unknown) => storedTransportValue(key, item, rawStrings)),
+  );
 }
-function storedTransportValue(_key: string, item: unknown): unknown {
+export function packedPathWireDelta(
+  path: string,
+  rawCount: number,
+): { readonly bytes: number; readonly rawAdded: number } {
+  if (hasLoneSurrogate(path) && isCanonicalPath(path)) {
+    const raw = encodePathBytes(path);
+    const jsonBytes = 9 + String(rawCount).length; // `{"$raw":<index>}`
+    const headerDelta = rawCount === 0 ? 5 : 0;
+    return { bytes: jsonBytes + headerDelta + 4 + raw.byteLength, rawAdded: 1 };
+  }
+  return { bytes: encoder.encode(JSON.stringify(path)).byteLength, rawAdded: 0 };
+}
+export function framePackedPayload(
+  jsonChunks: readonly Uint8Array[],
+  jsonByteLength: number,
+  rawStrings: readonly Uint8Array[],
+): Uint8Array<ArrayBuffer> {
+  if (!rawStrings.length) {
+    const out = new Uint8ArrayConstructor(jsonByteLength);
+    let offset = 0;
+    for (let index = 0; index < jsonChunks.length; index++) {
+      const chunk = jsonChunks[index]!;
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
+  let tailLength = 0;
+  for (let index = 0; index < rawStrings.length; index++) {
+    tailLength += 4 + rawStrings[index]!.length;
+  }
+  const framed = new Uint8ArrayConstructor(5 + jsonByteLength + tailLength);
+  framed[0] = 0;
+  const view = new DataView(framed.buffer);
+  view.setUint32(1, jsonByteLength, true);
+  let at = 5;
+  for (let index = 0; index < jsonChunks.length; index++) {
+    const chunk = jsonChunks[index]!;
+    framed.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  for (let index = 0; index < rawStrings.length; index++) {
+    const raw = rawStrings[index]!;
+    view.setUint32(at, raw.length, true);
+    framed.set(raw, at + 4);
+    at += 4 + raw.length;
+  }
+  return framed;
+}
+export function pack(value: unknown): Uint8Array {
+  const rawStrings: Uint8Array[] = [];
+  const jsonBytes = packJsonFragment(value, rawStrings);
+  if (!rawStrings.length) return jsonBytes;
+  return framePackedPayload([jsonBytes], jsonBytes.length, rawStrings);
+}
+function storedTransportValue(_key: string, item: unknown, rawStrings: Uint8Array[]): unknown {
   if (item === undefined) return { $undefined: true };
   if (typeof item === "bigint") return { $bigint: bigintToString(item) };
+  if (typeof item === "string") {
+    if (!hasLoneSurrogate(item) || !isCanonicalPath(item)) return item;
+    const index = rawStrings.length;
+    rawStrings.push(encodePathBytes(item));
+    return { $raw: index };
+  }
   if (item instanceof Uint8ArrayConstructor) return { $bytes: Array.from(item) };
   if (item instanceof Map) return { $map: Array.from(item) };
   if (!item || typeof item !== "object" || Array.isArray(item)) return item;
@@ -514,6 +583,7 @@ function storedTransportValue(_key: string, item: unknown): unknown {
     "$bigint" in item ||
     "$bytes" in item ||
     "$map" in item ||
+    "$raw" in item ||
     "$record" in item
   )
     return { $record: Object.entries(item) };
@@ -530,34 +600,61 @@ function decodable(buffer: ArrayBufferLike): boolean {
     Object.prototype.toString.call(buffer) === "[object SharedArrayBuffer]"
   );
 }
+function decodeRawTail(tail: Uint8Array): string[] {
+  const strings: string[] = [];
+  const view = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  let at = 0;
+  while (at < tail.byteLength) {
+    if (at + 4 > tail.byteLength) throw new FilesystemError(28, "truncated raw transport tail");
+    const length = view.getUint32(at, true);
+    at += 4;
+    if (length > tail.byteLength - at)
+      throw new FilesystemError(28, "truncated raw transport string");
+    strings.push(decodePathBytes(tail.subarray(at, at + length)));
+    at += length;
+  }
+  return strings;
+}
 export function unpack(bytes: Uint8Array): any {
-  // TextDecoder rejects views over shared or resizable backing, so only those are copied.
-  const text = decoder.decode(
-    decodable(typedArrayBuffer(bytes)) ? bytes : new Uint8ArrayConstructor(bytes),
-  );
+  const safe = decodable(typedArrayBuffer(bytes)) ? bytes : new Uint8ArrayConstructor(bytes);
+  let jsonSlice = safe;
+  let rawStrings: readonly string[] | undefined;
+  if (safe.byteLength > 0 && safe[0] === 0) {
+    if (safe.byteLength < 5) throw new FilesystemError(28, "truncated transport frame");
+    const jsonLength = new DataView(safe.buffer, safe.byteOffset, 5).getUint32(1, true);
+    if (jsonLength > safe.byteLength - 5) throw new FilesystemError(28, "invalid transport frame");
+    jsonSlice = safe.subarray(5, 5 + jsonLength);
+    rawStrings = decodeRawTail(safe.subarray(5 + jsonLength));
+  }
+  const text = decoder.decode(jsonSlice);
   const value: unknown = JSON.parse(text);
   // A tag is an own object key beginning with "$", which JSON writes as `"$` or as the escape
   // for U+0024. Without either, no object is tagged and the parsed tree is already the answer.
   if (!stringIncludes(text, '"$') && !stringIncludes(text, "\\u0024")) return value;
-  return transportValue(value);
+  return transportValue(value, rawStrings);
 }
-function transportRecord(value: unknown): Record<string, unknown> {
+function transportRecord(
+  value: unknown,
+  rawStrings: readonly string[] | undefined,
+): Record<string, unknown> {
   if (!Array.isArray(value)) throw new FilesystemError(28, "invalid record transport value");
   const entries: [string, unknown][] = [];
   for (const entry of value) {
-    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string")
+    if (!Array.isArray(entry) || entry.length !== 2)
       throw new FilesystemError(28, "invalid record transport entry");
-    const decoded = transportValue(entry[1]);
-    if (decoded !== undefined) entries.push([entry[0], decoded]);
+    const rawKey = typeof entry[0] === "string" ? entry[0] : transportValue(entry[0], rawStrings);
+    if (typeof rawKey !== "string") throw new FilesystemError(28, "invalid record transport entry");
+    const decoded = transportValue(entry[1], rawStrings);
+    if (decoded !== undefined) entries.push([rawKey, decoded]);
   }
   return Object.fromEntries(entries);
 }
 // JSON.parse results are private to this call, so untagged containers are decoded in place.
-function transportArray(value: unknown[]): unknown[] {
+function transportArray(value: unknown[], rawStrings: readonly string[] | undefined): unknown[] {
   for (let index = 0; index < value.length; index++) {
     const item = value[index];
     if (!item || typeof item !== "object") continue;
-    const decoded = transportValue(item);
+    const decoded = transportValue(item, rawStrings);
     if (decoded === item) continue;
     // Match JSON reviver deletion without erasing unvalidated byte positions.
     if (decoded === undefined) delete value[index];
@@ -565,42 +662,60 @@ function transportArray(value: unknown[]): unknown[] {
   }
   return value;
 }
-function transportPlain(item: Record<string, unknown>): Record<string, unknown> {
+function transportPlain(
+  item: Record<string, unknown>,
+  rawStrings: readonly string[] | undefined,
+): Record<string, unknown> {
   // Own keys only, like the tag checks: an inherited property is never ours to rewrite.
   const keys = objectKeys(item);
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index]!;
     const child = item[key];
     if (!child || typeof child !== "object") continue;
-    const decoded = transportValue(child);
+    const decoded = transportValue(child, rawStrings);
     if (decoded === child) continue;
     if (decoded === undefined) delete item[key];
     else item[key] = decoded;
   }
   return item;
 }
-function transportMap(value: unknown): Map<unknown, unknown> {
+function transportMap(
+  value: unknown,
+  rawStrings: readonly string[] | undefined,
+): Map<unknown, unknown> {
   if (!Array.isArray(value)) throw new FilesystemError(28, "invalid map transport value");
   const entries: [unknown, unknown][] = [];
   for (const entry of value) {
     if (!Array.isArray(entry) || entry.length !== 2)
       throw new FilesystemError(28, "invalid map transport entry");
-    entries.push([transportValue(entry[0]), transportValue(entry[1])]);
+    entries.push([transportValue(entry[0], rawStrings), transportValue(entry[1], rawStrings)]);
   }
   return new Map(entries);
 }
-function transportValue(item: unknown): unknown {
+function transportValue(item: unknown, rawStrings: readonly string[] | undefined): unknown {
   if (!item || typeof item !== "object") return item;
-  if (Array.isArray(item)) return transportArray(item);
+  if (Array.isArray(item)) return transportArray(item, rawStrings);
   // Tags are own keys, so a property inherited from a polluted prototype cannot forge one.
   const record = item as Record<string, unknown>;
-  if (objectHasOwn(item, "$record")) return transportRecord(record.$record);
+  if (objectHasOwn(item, "$record")) return transportRecord(record.$record, rawStrings);
   if (objectHasOwn(item, "$undefined")) {
     if (record.$undefined !== true)
       throw new FilesystemError(28, "invalid undefined transport value");
     return undefined;
   }
-  if (objectHasOwn(item, "$map")) return transportMap(record.$map);
+  if (objectHasOwn(item, "$raw")) {
+    const index = record.$raw;
+    if (
+      !rawStrings ||
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= rawStrings.length
+    )
+      throw new FilesystemError(28, "invalid raw string transport value");
+    return rawStrings[index]!;
+  }
+  if (objectHasOwn(item, "$map")) return transportMap(record.$map, rawStrings);
   if (objectHasOwn(item, "$bigint")) {
     const digits = record.$bigint;
     if (typeof digits !== "string" || !/^(0|-?[1-9][0-9]*)$/.test(digits))
@@ -608,7 +723,7 @@ function transportValue(item: unknown): unknown {
     return BigIntConstructor(digits);
   }
   if (objectHasOwn(item, "$bytes")) return transportBytes(record.$bytes);
-  return transportPlain(record);
+  return transportPlain(record, rawStrings);
 }
 function transportBytes(value: unknown): Uint8Array {
   if (!Array.isArray(value)) throw new FilesystemError(28, "invalid byte transport value");

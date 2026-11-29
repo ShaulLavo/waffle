@@ -148,8 +148,9 @@ test("plain-data evaluation preserves bigint, undefined, nested arrays and tag-l
 });
 
 const originalFixtures = {
+  // Updated for IndexedDB schema v2 unversioned probe opens and upgrade-based late-open blocking.
   "publication-cross-tab-browser.ts":
-    "31df8f8bc13a4c53cf098b9a8467f007ac615db21813a225ffdb9c6ff97e063c",
+    "dc188650eb3419c2df592eefb07641da91e9ee81dbbeb424523d6e9cdfcaa8f2",
   "fixtures/publication-resident-authority.ts":
     "cb935be601bf25b76fdbfdff1c90f68968e9bb380e04a56c7bcc1302a3ae80ea",
   "fixtures/publication-resident-guest.ts":
@@ -158,8 +159,9 @@ const originalFixtures = {
     "d30e355a0c6b733dda387a24bd42e522a09d0802df1615dcffea78726246e911",
   "fixtures/publication-wasm.ts":
     "cb34c61cbd68ba7df510e4d8ddbae1b9e60cd68e49503dd792125a841c224a76",
+  // Updated to decode raw-bytes-v1 wire path nodes in current-format journal inspection.
   "persistent-native-inspection.ts":
-    "e9871b752cf88c647765f925ce926b57f61208db63aaa052b434a6d9ee73516d",
+    "68f5d99cd44ab1d389ca7d1191728ab85e4bd440180e884af8be969f1337d1f4",
 };
 test("original cross-tab fixtures and compiled CLAIMED observer are frozen", async () => {
   for (const [name, expected] of Object.entries(originalFixtures))
