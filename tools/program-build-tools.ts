@@ -245,6 +245,10 @@ const customSectionDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: 
 
 /** Remove only complete `name` custom sections, retaining every other encoded byte. */
 export function stripWasmNames(bytes: Uint8Array): Uint8Array {
+  return separateWasmNames(bytes).stripped;
+}
+
+export function separateWasmNames(bytes: Uint8Array) {
   const reader = new Reader(bytes);
   const header = reader.slice(8);
   assert.ok(
@@ -252,19 +256,20 @@ export function stripWasmNames(bytes: Uint8Array): Uint8Array {
     "expected a Wasm module header",
   );
   const retained = [bytes.subarray(0, 8)];
-  let removed = false;
+  let nameOffset: number | undefined;
   while (reader.offset < bytes.length) {
     const start = reader.offset;
     const kind = reader.slice(1)[0];
     const section = new Reader(reader.slice(reader.integer()));
     const name = kind === 0 ? section.slice(section.integer()) : undefined;
     if (name && customSectionDecoder.decode(name) === "name") {
-      removed = true;
+      nameOffset ??= start;
       continue;
     }
     retained.push(bytes.subarray(start, reader.offset));
   }
-  return removed ? Buffer.concat(retained) : bytes;
+  const stripped = nameOffset === undefined ? bytes : Buffer.concat(retained);
+  return { stripped, nameOffset };
 }
 
 export interface StageProgramOptions {

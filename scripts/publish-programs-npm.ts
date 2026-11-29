@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts";
 import { verifyPackedSpdxClosure } from "../tools/program-license-closure.ts";
 import {
   assertContentAddressedSourceFilename,
@@ -12,22 +19,30 @@ import {
   verifyCorrespondingSourceArchive,
   verifyCorrespondingSourceBytes,
 } from "../tools/program-source-archive.ts";
-import type { ReleasedPackage, ReleaseManifest } from "./program-release.ts";
+import {
+  assertArchive,
+  assertSamePackagePayload,
+  extractPackage,
+  npmArchiveUrl,
+  npmPack,
+  npmPublish,
+  npmReadback,
+  npmRegistry,
+  npmReleaseTimeout,
+  readObject,
+  retainPack,
+  sha256,
+} from "./npm-release-archive.ts";
+import {
+  assetFilename,
+  runtimeReleaseUrl,
+  type ReleasedPackage,
+  type ReleaseManifest,
+} from "./program-release.ts";
 
-const registry = "https://registry.npmjs.org";
-const commandTimeout = 120_000;
+export const npmProgramReceipt = "program-release-manifest.json";
 const canonicalGitHubAssetBase =
   /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\/programs-v\d+\.\d+\.\d+$/;
-
-function sha256(bytes: Uint8Array | string): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-function assertArchive(path: string, receipt: { bytes: number; sha256: string }) {
-  const bytes = readFileSync(path);
-  assert.equal(bytes.length, receipt.bytes, `${path}: archive size differs`);
-  assert.equal(sha256(bytes), receipt.sha256, `${path}: archive hash differs`);
-}
 
 function enqueuePresentDeps(
   queue: string[],
@@ -76,11 +91,49 @@ export function assertPublishableManifest(manifest: ReleaseManifest, assets: str
     canonicalGitHubAssetBase,
     `Unexpected source release assetBase: ${manifest.assetBase}`,
   );
+  assert.ok(
+    manifest.assetBase.endsWith(`/${manifest.tag}`),
+    "Source release tag and assetBase differ",
+  );
+  assert.match(manifest.sourceCommit, /^[a-f0-9]{40}$/);
+  assert.deepEqual(
+    manifest.order,
+    manifest.packages.map((pkg) => pkg.name),
+    "Package order differs",
+  );
+  assert.equal(new Set(manifest.order).size, manifest.order.length, "Duplicate program package");
   const allowCopyleft = new Set(manifest.licenseGate.allowCopyleftFamilies);
   const baseClosure = baseClosureFromPackages(manifest.packages);
   for (const pkg of manifest.packages) {
+    assert.equal(pkg.version, manifest.version, `${pkg.name}: program version differs`);
+    npmArchiveUrl(pkg.name, pkg.version);
+    assert.equal(
+      pkg.filename,
+      assetFilename(pkg.name, pkg.version),
+      `${pkg.name}: staged filename differs`,
+    );
+    assert.equal(
+      pkg.url,
+      `${manifest.assetBase}/${pkg.filename}`,
+      `${pkg.name}: staged URL differs`,
+    );
+    assert.equal(
+      pkg.waffleHostInterface,
+      manifest.runtime.waffleHostInterface,
+      `${pkg.name}: host interface differs`,
+    );
     assert.ok(pkg.spdx, `${pkg.name}: missing SPDX closure proof`);
     assert.ok(pkg.correspondingSource, `${pkg.name}: missing corresponding source receipt`);
+    assert.equal(
+      pkg.correspondingSource.sourceCommit,
+      manifest.sourceCommit,
+      `${pkg.name}: corresponding source commit differs`,
+    );
+    assert.equal(
+      pkg.correspondingSource.sourceTree,
+      pkg.sourceTree,
+      `${pkg.name}: corresponding source tree differs`,
+    );
     assertContentAddressedSourceFilename(
       pkg.name,
       pkg.correspondingSource.filename,
@@ -142,7 +195,7 @@ export async function verifyDurableSourceReadback(
   const sumsUrl = `${base}/SOURCE-SHA256SUMS`;
   const sumsResponse = await fetcher(sumsUrl, {
     redirect: "follow",
-    signal: AbortSignal.timeout(commandTimeout),
+    signal: AbortSignal.timeout(npmReleaseTimeout),
   });
   assert.equal(
     sumsResponse.status,
@@ -160,7 +213,7 @@ export async function verifyDurableSourceReadback(
     const sourceUrl = `${base}/${pkg.correspondingSource.filename}`;
     const response = await fetcher(sourceUrl, {
       redirect: "follow",
-      signal: AbortSignal.timeout(commandTimeout),
+      signal: AbortSignal.timeout(npmReleaseTimeout),
     });
     assert.equal(
       response.status,
@@ -178,90 +231,65 @@ export async function verifyDurableSourceReadback(
   }
 }
 
-export function packNpmProgram(
-  source: string,
+const dependencyFields = ["dependencies", "peerDependencies", "optionalDependencies"] as const;
+
+function npmManifest(
+  stage: string,
   pkg: ReleasedPackage,
   closure: ReadonlyMap<string, ReleasedPackage>,
-  scratch: string,
-  allowCopyleftFamilies: ReadonlySet<string> = new Set(),
-): { archive: string; receipt: ReleasedPackage } {
-  assertArchive(source, pkg);
-  assert.ok(pkg.spdx, `${pkg.name}: missing SPDX closure receipt`);
-  assert.ok(pkg.correspondingSource, `${pkg.name}: missing corresponding source receipt`);
-  assertContentAddressedSourceFilename(
-    pkg.name,
-    pkg.correspondingSource.filename,
-    pkg.correspondingSource.sha256,
-  );
-  const slug = /^@waffle-os\/([a-z0-9-]+)$/.exec(pkg.name)?.[1];
-  assert.ok(slug, `Invalid program package name ${pkg.name}`);
-  assert.match(pkg.version, /^[0-9]+\.[0-9]+\.[0-9]+$/);
-  const filename = `${slug}-${pkg.version}.tgz`;
-  const sourceDirectory = join(scratch, "source");
-  mkdirSync(sourceDirectory);
-  execFileSync("tar", ["-xzf", source, "-C", sourceDirectory], { timeout: commandTimeout });
-  const stage = join(sourceDirectory, "package");
-  const manifestPath = join(stage, "package.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  commit: string,
+) {
+  const manifest = readObject(readFileSync(join(stage, "package.json"), "utf8"), pkg.name);
   assert.equal(manifest.name, pkg.name);
   assert.equal(manifest.version, pkg.version);
+  assert.equal(assertWaffleFamilyManifest(manifest, pkg.name), pkg.waffleHostInterface);
   delete manifest.private;
+  manifest.gitHead = commit;
   manifest.license = pkg.spdx.effectiveSpdx;
-  manifest.waffleCorrespondingSource = {
-    schema: pkg.correspondingSource.schema,
-    filename: pkg.correspondingSource.filename,
-    url: pkg.correspondingSource.url,
-    bytes: pkg.correspondingSource.bytes,
-    sha256: pkg.correspondingSource.sha256,
-    manifestSha256: pkg.correspondingSource.manifestSha256,
-  };
-  manifest.publishConfig = { access: "public", provenance: true, registry };
+  const { schema, filename, url, bytes, sha256, manifestSha256 } = pkg.correspondingSource;
+  manifest.waffleCorrespondingSource = { schema, filename, url, bytes, sha256, manifestSha256 };
+  manifest.publishConfig = { access: "public", provenance: true, registry: npmRegistry };
 
   const closureDependencies: Record<string, string> = {};
-  for (const field of ["dependencies", "peerDependencies", "optionalDependencies"] as const) {
-    const dependencies = manifest[field] as Record<string, string> | undefined;
-    if (!dependencies) continue;
+  for (const field of dependencyFields) {
+    const dependencies = manifest[field];
+    if (!dependencies || typeof dependencies !== "object") continue;
     for (const [name, spec] of Object.entries(dependencies)) {
       const target = closure.get(name);
       if (!target) continue;
       assert.equal(spec, target.url, `${pkg.name}: unexpected staged edge for ${name}`);
-      dependencies[name] = target.version;
+      Reflect.set(dependencies, name, target.version);
       closureDependencies[name] = target.version;
     }
   }
-
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  const packed = execFileSync("npm", ["pack", "--ignore-scripts", "--pack-destination", scratch], {
-    cwd: stage,
-    encoding: "utf8",
-    timeout: commandTimeout,
-    stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
-  assert.equal(packed, `waffle-os-${filename}`, `${pkg.name}: unexpected npm pack filename`);
-  const archive = join(scratch, packed);
-  const bytes = readFileSync(archive);
-  const unpacked = join(scratch, "npm");
-  mkdirSync(unpacked);
-  execFileSync("tar", ["-xzf", archive, "-C", unpacked], { timeout: commandTimeout });
-  const unpackedRoot = join(unpacked, "package");
-  for (const artifact of pkg.artifacts) {
-    assertArchive(join(unpackedRoot, artifact.path), artifact);
-  }
-  const repackedManifest = JSON.parse(
-    readFileSync(join(unpackedRoot, "package.json"), "utf8"),
-  ) as Record<string, unknown>;
-  assert.equal(
-    repackedManifest.license,
-    pkg.spdx.effectiveSpdx,
-    `${pkg.name}: repacked npm manifest license differs`,
-  );
   assert.deepEqual(
-    repackedManifest.waffleCorrespondingSource,
-    manifest.waffleCorrespondingSource,
-    `${pkg.name}: repacked npm manifest corresponding source metadata differs`,
+    Object.keys(closureDependencies).sort(),
+    Object.keys(pkg.closureDependencies).sort(),
   );
+  return { manifest, closureDependencies };
+}
+
+type StagedProgram = { readonly archive: string; readonly receipt: ReleasedPackage };
+
+function inspectNpmProgram(
+  source: string,
+  archive: string,
+  expected: ReturnType<typeof npmManifest>,
+  pkg: ReleasedPackage,
+  scratch: string,
+  allowCopyleftFamilies: ReadonlySet<string>,
+): StagedProgram {
+  const unpacked = extractPackage(archive, join(scratch, "npm"));
+  assert.deepEqual(
+    readObject(readFileSync(join(unpacked, "package.json"), "utf8"), pkg.name),
+    expected.manifest,
+    `${pkg.name}: packed npm manifest differs`,
+  );
+  for (const artifact of pkg.artifacts) {
+    assertArchive(join(unpacked, artifact.path), artifact);
+  }
   verifyPackedSpdxClosure(
-    unpackedRoot,
+    unpacked,
     pkg.name,
     pkg.spdx,
     pkg.artifacts,
@@ -269,158 +297,249 @@ export function packNpmProgram(
     allowCopyleftFamilies,
     pkg.sourceDirectory.replace(/^packages\//, ""),
   );
+  assertSamePackagePayload(source, unpacked, pkg.name, (path) => path.endsWith(".orig"));
+  const bytes = readFileSync(archive);
   return {
     archive,
     receipt: {
       ...pkg,
-      filename,
-      url: `${registry}/${pkg.name}/-/${filename}`,
+      filename: basename(archive),
+      url: npmArchiveUrl(pkg.name, pkg.version),
       bytes: bytes.length,
       sha256: sha256(bytes),
-      closureDependencies,
+      closureDependencies: expected.closureDependencies,
     },
   };
 }
 
-async function alreadyPublished(
-  receipt: ReleasedPackage,
-  fetcher: typeof fetch,
-  registryBase: string,
-): Promise<boolean> {
-  const targetUrl =
-    registryBase === registry
-      ? receipt.url
-      : `${registryBase.replace(/\/+$/, "")}/${receipt.name}/-/${receipt.filename}`;
-  const response = await fetcher(targetUrl, { signal: AbortSignal.timeout(commandTimeout) });
-  if (response.status === 404) {
-    await response.body?.cancel();
-    return false;
-  }
-  assert.equal(response.status, 200, `Cannot read ${targetUrl}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  assert.equal(bytes.length, receipt.bytes, `${targetUrl}: existing npm archive size differs`);
-  assert.equal(sha256(bytes), receipt.sha256, `${targetUrl}: existing npm archive hash differs`);
-  return true;
-}
-
-export interface PublishProgramsOptions {
-  readonly dryRun?: boolean;
-  readonly existingReceipt?: { readonly path?: string; readonly sha256?: string };
-  /** Test/dry-run override for durable source readback base URL. Refused when dryRun is false unless testHooks provided. */
-  readonly sourceReadbackBase?: string;
-  /** Test-only hooks for offline registry/publish simulation. */
-  readonly testHooks?: {
-    readonly fetchImpl?: typeof fetch;
-    readonly registryBase?: string;
-    readonly publishArchive?: (archive: string, receipt: ReleasedPackage) => void;
-  };
-}
-
-function publishOneArchive(
-  archive: string,
-  pkgReceipt: ReleasedPackage,
+export function packNpmProgram(
+  source: string,
+  pkg: ReleasedPackage,
+  closure: ReadonlyMap<string, ReleasedPackage>,
   scratch: string,
-  publishArchive?: (archive: string, receipt: ReleasedPackage) => void,
-): void {
-  if (publishArchive) {
-    publishArchive(archive, pkgReceipt);
-    return;
-  }
-  execFileSync("npm", ["publish", archive, "--provenance", "--access", "public"], {
-    cwd: scratch,
-    stdio: "inherit",
-    timeout: commandTimeout,
-  });
+  allowCopyleftFamilies: ReadonlySet<string> = new Set(),
+): StagedProgram {
+  assertArchive(source, pkg);
+  const stage = extractPackage(source, join(scratch, "source"));
+  const expected = npmManifest(stage, pkg, closure, pkg.correspondingSource.sourceCommit);
+  writeFileSync(join(stage, "package.json"), json(expected.manifest));
+  const archive = npmPack(stage, scratch, assetFilename(pkg.name, pkg.version));
+  return inspectNpmProgram(stage, archive, expected, pkg, scratch, allowCopyleftFamilies);
 }
 
-async function filterPendingPackages(
-  staged: readonly { readonly archive: string; readonly receipt: ReleasedPackage }[],
-  fetcher: typeof fetch,
-  registryBase: string,
-): Promise<{ readonly archive: string; readonly receipt: ReleasedPackage }[]> {
-  const pending: { readonly archive: string; readonly receipt: ReleasedPackage }[] = [];
-  for (const item of staged) {
-    if (!(await alreadyPublished(item.receipt, fetcher, registryBase))) pending.push(item);
-  }
-  return pending;
+function json(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-export async function publishPrograms(
-  assets: string,
-  output: string,
-  options: PublishProgramsOptions = {},
-): Promise<ReleaseManifest> {
-  const dryRun = options.dryRun ?? false;
-  const existingReceipt = options.existingReceipt ?? {};
-  if (options.sourceReadbackBase !== undefined && !dryRun && !options.testHooks) {
-    throw new Error("--source-readback-base is allowed only with --dry-run");
-  }
+function readSourceManifest(assets: string): ReleaseManifest {
   const manifest = JSON.parse(
     readFileSync(join(assets, "program-release.json"), "utf8"),
   ) as ReleaseManifest;
   assertPublishableManifest(manifest, assets);
-  const allowCopyleft = new Set(manifest.licenseGate.allowCopyleftFamilies);
+  return manifest;
+}
+
+function receiptFor(source: ReleaseManifest, packages: ReleasedPackage[]): ReleaseManifest {
+  return {
+    ...source,
+    assetBase: npmRegistry,
+    runtime: { ...source.runtime, url: runtimeReleaseUrl(source.runtime.version) },
+    packages,
+  };
+}
+
+function programSums(packages: readonly ReleasedPackage[]): string {
+  return packages.map(({ filename, sha256 }) => `${sha256}  ${filename}\n`).join("");
+}
+
+function inspectPrograms<T>(
+  manifest: ReleaseManifest,
+  inspect: (
+    pkg: ReleasedPackage,
+    closure: ReadonlyMap<string, ReleasedPackage>,
+    scratch: string,
+    allowCopyleft: ReadonlySet<string>,
+  ) => T,
+): T[] {
   const closure = new Map(manifest.packages.map((pkg) => [pkg.name, pkg]));
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-npm-program-"));
-  try {
-    const staged = manifest.packages.map((pkg) => {
-      const directory = mkdtempSync(join(scratch, "package-"));
-      return packNpmProgram(join(assets, pkg.filename), pkg, closure, directory, allowCopyleft);
-    });
-    const packages = staged.map(({ receipt }) => receipt);
-    const receipt: ReleaseManifest = { ...manifest, assetBase: registry, packages };
-    const contents = `${JSON.stringify(receipt, null, 2)}\n`;
-    if (existingReceipt.path !== undefined) {
-      assert.ok(
-        readFileSync(existingReceipt.path, "utf8") === contents,
-        `Existing npm receipt differs for ${manifest.tag}`,
+  const allowCopyleft = new Set(manifest.licenseGate.allowCopyleftFamilies);
+  return manifest.packages.map((pkg) => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-npm-program-"));
+    try {
+      return inspect(pkg, closure, scratch, allowCopyleft);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+}
+
+export function packPrograms(assets: string, destination: string): ReleaseManifest {
+  const manifest = readSourceManifest(assets);
+  return retainPack(destination, (output) => {
+    const packages = inspectPrograms(manifest, (pkg, closure, scratch, allowCopyleft) => {
+      const { archive, receipt } = packNpmProgram(
+        join(assets, pkg.filename),
+        pkg,
+        closure,
+        scratch,
+        allowCopyleft,
       );
-    }
-    if (existingReceipt.sha256 !== undefined) {
-      assert.equal(
-        sha256(contents),
-        existingReceipt.sha256,
-        `Draft receipt SHA-256 differs for ${manifest.tag}`,
-      );
-    }
-    // Durable consumer readback gate runs BEFORE the first npm publish on every attempt (including retries).
-    await verifyDurableSourceReadback(manifest, {
-      sourceReadbackBase: options.sourceReadbackBase,
-      fetchImpl: options.testHooks?.fetchImpl,
+      copyFileSync(archive, join(output, receipt.filename));
+      return receipt;
     });
-    if (dryRun) return receipt;
-    const fetcher = options.testHooks?.fetchImpl ?? fetch;
-    const registryBase = options.testHooks?.registryBase ?? registry;
-    const pending = await filterPendingPackages(staged, fetcher, registryBase);
-    for (const { archive, receipt: pkgReceipt } of pending) {
-      publishOneArchive(archive, pkgReceipt, scratch, options.testHooks?.publishArchive);
-    }
-    writeFileSync(output, contents);
+    const receipt = receiptFor(manifest, packages);
+    writeFileSync(join(output, "SHA256SUMS"), programSums(packages));
+    writeFileSync(join(output, npmProgramReceipt), json(receipt));
     return receipt;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+  });
+}
+
+type ExistingReceipt = { readonly path?: string; readonly sha256?: string };
+
+export function verifyPrograms(assets: string, directory: string, existing: ExistingReceipt = {}) {
+  const manifest = readSourceManifest(assets);
+  const staged = inspectPrograms(manifest, (pkg, closure, scratch, allowCopyleft) => {
+    const source = join(assets, pkg.filename);
+    assertArchive(source, pkg);
+    const stage = extractPackage(source, join(scratch, "source"));
+    const expected = npmManifest(stage, pkg, closure, manifest.sourceCommit);
+    return inspectNpmProgram(
+      stage,
+      join(directory, pkg.filename),
+      expected,
+      pkg,
+      scratch,
+      allowCopyleft,
+    );
+  });
+  const receipt = receiptFor(
+    manifest,
+    staged.map(({ receipt }) => receipt),
+  );
+  const contents = readFileSync(join(directory, npmProgramReceipt), "utf8");
+  assert.equal(contents, json(receipt), "Retained npm receipt differs from the staged closure");
+  assert.equal(
+    readFileSync(join(directory, "SHA256SUMS"), "utf8"),
+    programSums(receipt.packages),
+    "Retained SHA256SUMS differs",
+  );
+  if (existing.path !== undefined) {
+    assert.equal(
+      readFileSync(existing.path, "utf8"),
+      contents,
+      `Existing npm receipt differs for ${manifest.tag}`,
+    );
   }
+  if (existing.sha256 !== undefined) {
+    assert.equal(
+      sha256(contents),
+      existing.sha256,
+      `Draft receipt SHA-256 differs for ${manifest.tag}`,
+    );
+  }
+  return { manifest, staged, receipt };
+}
+
+interface PublishProgramsOptions {
+  readonly existingReceipt?: ExistingReceipt;
+  readonly testHooks?: {
+    readonly sourceReadbackBase: string;
+    readonly registryBase: string;
+    readonly publishArchive: (archive: string, receipt: ReleasedPackage) => void;
+  };
+}
+
+export async function publishPrograms(
+  assets: string,
+  directory: string,
+  options: PublishProgramsOptions = {},
+): Promise<void> {
+  const { manifest, staged } = verifyPrograms(assets, directory, options.existingReceipt);
+  assert.equal(manifest.tagState, "tagged", "Publication requires a tagged release");
+  assert.equal(manifest.dirty, false, "Publication requires clean release sources");
+  assert.equal(
+    manifest.runtime.input.kind,
+    "published-release",
+    "Publication needs an npm runtime",
+  );
+  if (!options.testHooks) assertTaggedCheckout(manifest);
+  await verifyDurableSourceReadback(manifest, {
+    sourceReadbackBase: options.testHooks?.sourceReadbackBase,
+  });
+  const readback = (receipt: ReleasedPackage) =>
+    npmReadback(receipt, manifest.sourceCommit, fetch, options.testHooks?.registryBase);
+  const pending: StagedProgram[] = [];
+  for (const item of staged) {
+    if (!(await readback(item.receipt))) pending.push(item);
+  }
+  const publish = options.testHooks?.publishArchive ?? npmPublish;
+  for (const { archive, receipt } of pending) {
+    assertArchive(archive, receipt);
+    publish(archive, receipt);
+    assert.ok(await readback(receipt), `${receipt.name}: npm archive is missing after publication`);
+  }
+}
+
+function assertTaggedCheckout(manifest: ReleaseManifest): void {
+  const git = (args: string[]) =>
+    execFileSync("git", args, {
+      cwd: resolve(import.meta.dirname, ".."),
+      encoding: "utf8",
+      timeout: npmReleaseTimeout,
+    }).trim();
+  const ref = `refs/tags/${manifest.tag}`;
+  assert.equal(
+    git(["cat-file", "-t", ref]),
+    "tag",
+    "Program publication requires an annotated tag",
+  );
+  assert.equal(
+    git(["rev-parse", "HEAD"]),
+    manifest.sourceCommit,
+    "Publisher checkout differs from source commit",
+  );
+  assert.equal(
+    git(["rev-parse", `${ref}^{commit}`]),
+    manifest.sourceCommit,
+    "Program tag differs from the source commit",
+  );
 }
 
 if (import.meta.main) {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
     options: {
-      "dry-run": { type: "boolean", default: false },
+      "pack-dir": { type: "string" },
+      "verify-dir": { type: "string" },
+      "publish-dir": { type: "string" },
       "existing-receipt": { type: "string" },
       "existing-receipt-sha256": { type: "string" },
       "source-readback-base": { type: "string" },
     },
   });
-  const [assets, output] = positionals;
-  const dryRun = values["dry-run"];
-  assert.ok(assets && (output || dryRun), "Expected assets directory and npm receipt output path");
-  await publishPrograms(resolve(assets), resolve(output ?? assets), {
-    dryRun,
-    sourceReadbackBase: values["source-readback-base"],
-    existingReceipt: {
-      path: values["existing-receipt"],
-      sha256: values["existing-receipt-sha256"],
-    },
-  });
+  const [source] = positionals;
+  const pack = values["pack-dir"];
+  const verify = values["verify-dir"];
+  const publish = values["publish-dir"];
+  assert.ok(
+    source && positionals.length === 1 && [pack, verify, publish].filter(Boolean).length === 1,
+    "Usage: bun scripts/publish-programs-npm.ts ASSETS (--pack-dir DIR | --verify-dir DIR | --publish-dir DIR)",
+  );
+  const assets = resolve(source);
+  const existingReceipt = {
+    path: values["existing-receipt"],
+    sha256: values["existing-receipt-sha256"],
+  };
+  const sourceReadbackBase = values["source-readback-base"];
+  assert.ok(verify || !sourceReadbackBase, "--source-readback-base needs --verify-dir");
+  assert.ok(
+    !pack || (!existingReceipt.path && !existingReceipt.sha256),
+    "Existing receipt checks need --verify-dir or --publish-dir",
+  );
+  if (pack) packPrograms(assets, resolve(pack));
+  if (verify) {
+    const { manifest } = verifyPrograms(assets, resolve(verify), existingReceipt);
+    if (sourceReadbackBase) await verifyDurableSourceReadback(manifest, { sourceReadbackBase });
+  }
+  if (publish) await publishPrograms(assets, resolve(publish), { existingReceipt });
 }

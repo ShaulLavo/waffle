@@ -16,7 +16,13 @@ import {
   type CorrespondingSourceManifest,
 } from "../tools/program-source-archive.ts";
 import type { ReleasedPackage, ReleaseManifest } from "./program-release.ts";
-import { packNpmProgram, publishPrograms } from "./publish-programs-npm.ts";
+import {
+  npmProgramReceipt,
+  packNpmProgram,
+  packPrograms,
+  publishPrograms,
+  verifyPrograms,
+} from "./publish-programs-npm.ts";
 
 const repository = resolve(import.meta.dirname, "..");
 const requiredWasmTools = REQUIRED_WASM_BUILD_TOOLS;
@@ -217,7 +223,7 @@ test("the npm receipt records the packed archive, SPDX license, corresponding so
     expect(receipt).toMatchObject({
       ...identity(readFileSync(archive)),
       url: "https://registry.npmjs.org/@waffle-os/fixture/-/fixture-0.0.24.tgz",
-      filename: "fixture-0.0.24.tgz",
+      filename: "waffle-os-fixture-0.0.24.tgz",
       closureDependencies: { "@waffle-os/coreutils": "0.0.24" },
       artifacts: pkg.artifacts,
       spdx: pkg.spdx,
@@ -228,6 +234,7 @@ test("the npm receipt records the packed archive, SPDX license, corresponding so
       execFileSync("tar", ["-xOf", archive, "package/package.json"], { encoding: "utf8" }),
     );
     expect(manifest.private).toBeUndefined();
+    expect(manifest.gitHead).toBe(pkg.correspondingSource.sourceCommit);
     expect(manifest.license).toBe(pkg.spdx.effectiveSpdx);
     expect(manifest.waffleCorrespondingSource).toMatchObject({
       schema: "waffle-corresponding-source/1",
@@ -303,6 +310,20 @@ test("publishPrograms gates the first npm publish and retries on durable source 
       }
       if (path.startsWith("/npm/")) {
         const key = path.slice("/npm/".length);
+        const pkg = manifest.packages.find(
+          (pkg) => key === `${encodeURIComponent(pkg.name)}/${pkg.version}`,
+        );
+        if (pkg) {
+          const url = `https://registry.npmjs.org/${pkg.name}/-/${pkg.name.split("/")[1]}-${pkg.version}.tgz`;
+          if (!npmRegistry.has(new URL(url).pathname.slice(1)))
+            return new Response(null, { status: 404 });
+          return Response.json({
+            name: pkg.name,
+            version: pkg.version,
+            gitHead: manifest.sourceCommit,
+            dist: { tarball: url },
+          });
+        }
         const bytes = npmRegistry.get(key);
         if (!bytes) return new Response("not found", { status: 404 });
         return new Response(bytes);
@@ -313,7 +334,18 @@ test("publishPrograms gates the first npm publish and retries on durable source 
   try {
     const sourceBase = `http://127.0.0.1:${server.port}/sources`;
     const registryBase = `http://127.0.0.1:${server.port}/npm`;
-    const output = join(root, "npm-receipt.json");
+    const output = join(root, "npm");
+    const finalReceipt = packPrograms(assets, output);
+
+    const retainedFixture = finalReceipt.packages.at(-1)!;
+    const retained = join(output, retainedFixture.filename);
+    const original = readFileSync(retained);
+    const differentArchive = Buffer.from(original);
+    differentArchive[4] = 1;
+    writeFileSync(retained, differentArchive);
+    expect(() => verifyPrograms(assets, output)).toThrow(/Retained npm receipt differs/);
+    expect(sourceRequests).toEqual([]);
+    writeFileSync(retained, original);
 
     // 1. Missing durable source asset aborts BEFORE any npm publish.
     const firstSourceName = manifest.packages[0]!.correspondingSource.filename;
@@ -322,8 +354,8 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     const publishedOnMissing: string[] = [];
     await expect(
       publishPrograms(assets, output, {
-        sourceReadbackBase: sourceBase,
         testHooks: {
+          sourceReadbackBase: sourceBase,
           registryBase,
           publishArchive: (_archive, pkg) => publishedOnMissing.push(pkg.name),
         },
@@ -337,8 +369,8 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     remoteFiles.set(firstSourceName, tampered);
     await expect(
       publishPrograms(assets, output, {
-        sourceReadbackBase: sourceBase,
         testHooks: {
+          sourceReadbackBase: sourceBase,
           registryBase,
           publishArchive: (_archive, pkg) => publishedOnMissing.push(pkg.name),
         },
@@ -351,13 +383,13 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     const attempt1Published: string[] = [];
     await expect(
       publishPrograms(assets, output, {
-        sourceReadbackBase: sourceBase,
         testHooks: {
+          sourceReadbackBase: sourceBase,
           registryBase,
           publishArchive: (archive, pkg) => {
             if (attempt1Published.length === 1) throw new Error("simulated npm network drop");
             attempt1Published.push(pkg.name);
-            npmRegistry.set(`${pkg.name}/-/${pkg.filename}`, readFileSync(archive));
+            npmRegistry.set(new URL(pkg.url).pathname.slice(1), readFileSync(archive));
           },
         },
       }),
@@ -366,13 +398,13 @@ test("publishPrograms gates the first npm publish and retries on durable source 
 
     const requestsBeforeRetry = sourceRequests.length;
     const attempt2Published: string[] = [];
-    const finalReceipt = await publishPrograms(assets, output, {
-      sourceReadbackBase: sourceBase,
+    await publishPrograms(assets, output, {
       testHooks: {
+        sourceReadbackBase: sourceBase,
         registryBase,
         publishArchive: (archive, pkg) => {
           attempt2Published.push(pkg.name);
-          npmRegistry.set(`${pkg.name}/-/${pkg.filename}`, readFileSync(archive));
+          npmRegistry.set(new URL(pkg.url).pathname.slice(1), readFileSync(archive));
         },
       },
     });
@@ -380,7 +412,7 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     expect(attempt2Published).toEqual(["@waffle-os/fixture"]);
     expect(finalReceipt.schema).toBe("waffle-program-release/3");
     expect(finalReceipt.assetBase).toBe("https://registry.npmjs.org");
-    expect(JSON.parse(readFileSync(output, "utf8"))).toEqual(finalReceipt);
+    expect(JSON.parse(readFileSync(join(output, npmProgramReceipt), "utf8"))).toEqual(finalReceipt);
 
     // 4. Pre-gate schema-2 manifest is refused fail-closed.
     const preGateAssets = join(root, "pre-gate");
@@ -389,12 +421,9 @@ test("publishPrograms gates the first npm publish and retries on durable source 
       join(preGateAssets, "program-release.json"),
       JSON.stringify({ ...manifest, schema: "waffle-program-release/2" }),
     );
-    await expect(
-      publishPrograms(preGateAssets, join(root, "pre-gate-out.json"), {
-        sourceReadbackBase: sourceBase,
-        testHooks: { registryBase },
-      }),
-    ).rejects.toThrow(/Refusing pre-gate or unsupported manifest schema/);
+    expect(() => packPrograms(preGateAssets, join(root, "pre-gate-npm"))).toThrow(
+      /Refusing pre-gate or unsupported manifest schema/,
+    );
 
     // 5. Manifest-only archive with recomputed manifestSha256 and archiveSha256 is refused before publish.
     const fakeAssets = join(root, "manifest-only-assets");
@@ -452,8 +481,8 @@ test("publishPrograms gates the first npm publish and retries on durable source 
     const publishedOnFake: string[] = [];
     await expect(
       publishPrograms(fakeAssets, join(root, "fake-out.json"), {
-        sourceReadbackBase: sourceBase,
         testHooks: {
+          sourceReadbackBase: sourceBase,
           registryBase,
           publishArchive: (_archive, pkg) => publishedOnFake.push(pkg.name),
         },
