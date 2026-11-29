@@ -11,7 +11,7 @@ import {
 } from "./persistent-authority-report";
 import type { PublicationCut } from "../fs/publication";
 import { validatePersistedIndex } from "../fs/storage";
-import { CHUNK_SIZE, chunkChecksum } from "../fs/indexeddb-chunks";
+import { CHUNK_SIZE, chunkChecksum } from "../fs/storage/indexeddb-chunks";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format";
 
 const lifecycle = new BrowserRunnerLifecycle(180_000);

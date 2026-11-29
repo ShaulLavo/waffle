@@ -4,7 +4,7 @@ import {
   parseChunk,
   parseManifest,
   type ChunkManifest,
-} from "../fs/indexeddb-chunks";
+} from "../fs/storage/indexeddb-chunks";
 import { recoverIndex } from "../fs/indexeddb";
 import {
   decodePersistedNodeWire,

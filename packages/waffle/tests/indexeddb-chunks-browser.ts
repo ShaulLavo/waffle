@@ -1,6 +1,6 @@
 import { IndexedDBStorage } from "../fs/indexeddb.js";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
-import { CHUNK_SIZE } from "../fs/indexeddb-chunks.js";
+import { CHUNK_SIZE } from "../fs/storage/indexeddb-chunks.js";
 import { encodeRecord, encodeSnapshot, decodeSnapshot } from "../fs/storage.js";
 import { assert, batch, storageTests } from "../testing/indexeddb-storage-browser.js";
 

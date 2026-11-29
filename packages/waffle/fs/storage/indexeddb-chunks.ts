@@ -1,5 +1,5 @@
-import { VfsError } from "./vfs.js";
-import { validInteger } from "./storage.js";
+import { VfsError } from "../vfs.js";
+import { validInteger } from "../storage.js";
 
 export const CHUNK_SIZE = 64 * 1024;
 export interface ChunkManifest {
