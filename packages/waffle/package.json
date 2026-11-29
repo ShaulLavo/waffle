@@ -59,91 +59,84 @@
   "exports": {
     ".": {
       "types": "./index.ts",
-      "node": "./dist/index.js",
       "bun": "./index.ts",
+      "node": "./dist/index.js",
       "browser": "./index.ts",
       "default": "./index.ts"
     },
     "./workspaces": {
       "types": "./workspaces.ts",
-      "node": "./dist/workspaces.js",
       "bun": "./workspaces.ts",
+      "node": "./dist/workspaces.js",
       "browser": "./workspaces.ts",
       "default": "./workspaces.ts"
     },
     "./programs": {
       "types": "./programs/index.ts",
-      "node": "./dist/programs/index.js",
       "bun": "./programs/index.ts",
+      "node": "./dist/programs/index.js",
       "browser": "./programs/index.ts",
       "default": "./programs/index.ts"
     },
     "./preview": {
       "types": "./preview/index.ts",
-      "node": "./dist/preview/index.js",
       "bun": "./preview/index.ts",
+      "node": "./dist/preview/index.js",
       "browser": "./preview/index.ts",
       "default": "./preview/index.ts"
     },
     "./preview/sw": {
       "types": "./preview/sw.ts",
-      "node": "./dist/preview/sw.js",
       "bun": "./preview/sw.ts",
+      "node": "./dist/preview/sw.js",
       "browser": "./preview/sw.ts",
       "default": "./preview/sw.ts"
     },
     "./search": {
       "types": "./search/index.ts",
-      "node": "./dist/search/index.js",
       "bun": "./search/index.ts",
+      "node": "./dist/search/index.js",
       "browser": "./search/index.ts",
       "default": "./search/index.ts"
     },
     "./network": {
       "types": "./browser/net/module.ts",
-      "node": "./dist/browser/net/module.js",
       "bun": "./browser/net/module.ts",
+      "node": "./dist/browser/net/module.js",
       "browser": "./browser/net/module.ts",
       "default": "./browser/net/module.ts"
     },
     "./vite": {
       "types": "./vite.ts",
-      "node": "./dist/vite.js",
       "bun": "./vite.ts",
+      "node": "./dist/vite.js",
       "default": "./dist/vite.js"
-    },
-    "./support": {
-      "types": "./support.ts",
-      "node": "./dist/support.js",
-      "bun": "./support.ts",
-      "browser": "./support.ts",
-      "default": "./support.ts"
     },
     "./adapter/host": {
       "types": "./adapter/host.ts",
-      "node": "./dist/adapter/host.js",
       "bun": "./adapter/host.ts",
+      "node": "./dist/adapter/host.js",
       "browser": "./adapter/host.ts",
       "default": "./adapter/host.ts"
     },
     "./adapter/worker": {
       "types": "./adapter/worker.ts",
-      "node": "./dist/adapter/worker.js",
       "bun": "./adapter/worker.ts",
+      "node": "./dist/adapter/worker.js",
       "browser": "./adapter/worker.ts",
       "default": "./adapter/worker.ts"
     },
     "./adapter/net": {
       "types": "./adapter/net.ts",
-      "node": "./dist/adapter/net.js",
       "bun": "./adapter/net.ts",
+      "node": "./dist/adapter/net.js",
       "browser": "./adapter/net.ts",
       "default": "./adapter/net.ts"
     },
     "./adapter/node": {
       "types": "./adapter/node.ts",
-      "node": "./dist/adapter/node.js",
-      "bun": "./adapter/node.ts"
+      "bun": "./adapter/node.ts",
+      "node": "./dist/adapter/node.js"
     },
     "./workers/fs": {
       "types": "./browser/fs-worker.ts",
@@ -201,12 +194,13 @@
     "./testing/page-runner/framework-page": {
       "types": "./testing/page-runner/framework-page.ts",
       "bun": "./testing/page-runner/framework-page.ts",
-      "browser": "./testing/page-runner/framework-page.ts",
-      "node": "./dist/testing/page-runner/framework-page.js"
+      "node": "./dist/testing/page-runner/framework-page.js",
+      "browser": "./testing/page-runner/framework-page.ts"
     },
     "./testing/interrupt": {
       "types": "./testing/interrupt.ts",
       "bun": "./testing/interrupt.ts",
+      "node": "./dist/testing/interrupt.js",
       "browser": "./testing/interrupt.ts"
     },
     "./testing/interrupt-browser-runner-control": {

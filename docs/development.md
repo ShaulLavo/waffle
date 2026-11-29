@@ -42,6 +42,9 @@ bun run size
 
 ## Run the browser suites
 
+Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP
+on a remote host changes Safari's JIT policy and makes those timings incomparable.
+
 The browser suites need Playwright's engines. Install them once:
 
 ```sh
