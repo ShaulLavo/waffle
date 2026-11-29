@@ -106,10 +106,7 @@
       }
     },
     {
-      "files": [
-        "fs/client.ts",
-        "tests/process-recycling-browser-runner.ts"
-      ],
+      "files": ["fs/client.ts", "tests/process-recycling-browser-runner.ts"],
       "rules": {
         "max-depth": ["error", 5]
       }
