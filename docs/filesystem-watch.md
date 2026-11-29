@@ -1,5 +1,15 @@
 # Committed filesystem watches
 
+## Runtime filesystem watch
+
+`runtime.filesystem.watch(path, options)` takes a path from the filesystem root and defaults to `/`. It reports committed changes from the page and guest workers. Event names are relative to the watched path. The default includes descendants. Set `recursive: false` to receive only direct children.
+
+The handle's `ready` promise resolves after the service registers the subscription and the runtime captures the target inode. The runtime awaits each `onEvents` and `onResync` callback before delivering the next one. After overflow or attach host handoff, it registers a replacement before calling `onResync`. A change to the target or its ancestors triggers reconciliation, with `target-replaced` when the inode changes.
+
+For a reset that keeps the same runtime, await `rebind({ reconcile: false })` before starting your own refresh. Await `dispose()` to join outstanding delivery and subscription cleanup. A failed or disposed runtime stops the watch and calls `onTerminal` once.
+
+## Filesystem client watch
+
 `FilesystemClient.watch(handle, options)` registers a watch on an authorized handle. It does not enable publication history or copy file contents. Both page operations and direct guest writes notify it.
 
 ```ts
@@ -61,6 +71,6 @@ These defaults were selected against a measured post-install namespace with 18,3
 
 The internal resource report distinguishes exact retained backing, active arena spans, staged allocations, completely reusable slabs, and padding. The event-byte counter charges allocated queue-arena capacity, including free slots while other watches remain open; it is not a count of pending event payloads. The queue report counts pending records separately. An empty queue may retain bounded reusable event capacity until the last watch closes. The live index and queue reports separately count occupied records and names. Closing a watch or consuming its batch returns reusable slots and name storage. Closing the last watch releases the live index and stops ring appends. Slabs remain charged and reusable at the root's bounded high-water mark until root disposal. A pending, unconsumed response retains its batch credit until consumption, cancellation, or owner cleanup. Cancellation before publication restores the batch or reports terminal overflow if it cannot be restored completely.
 
-A slow reader, an oversized or malformed name, path expansion, exhausted allocation/work credit, or an exhausted safe-integer sequence yields an explicit terminal `overflow` batch with no partial event list. A full queue or refused event allocation overflows that watch. Lost ring information or failed common-index/routing work overflows all subscriptions. The bounded incomplete index remains only to close its existing subscriptions; it stops accepting namespace updates. A filesystem mutation still succeeds when its notification cannot fit. Failed registration returns errno 6 without enabling a partial watch. Cancellation or owner revocation rolls back staged allocation and subscription ownership.
+A full queue or refused event allocation overflows its subscription. Lost ring records or failed index updates overflow every live subscription. The next registration retires those subscriptions and rebuilds the index. A retired subscription keeps its terminal overflow batch until read, then returns a closed batch until close. Mutations can still succeed when their notification exceeds the watch limits.
 
-After overflow, close all subscriptions, reconcile the consumer's view, and register again to capture a fresh baseline. Sequence exhaustion at `Number.MAX_SAFE_INTEGER` is sticky and requires a new runtime root. Capture costs O(N + E + name bytes), with expected constant-time indexed registration afterward, apart from draining pending records and routing matching events. Hash probes and routing work remain bounded by admitted storage and work credit. This service is a notification facility, not a durable audit log.
+After overflow, close your subscription and register a replacement before reconciling your view. Sequence exhaustion at `Number.MAX_SAFE_INTEGER` requires a new runtime root. Capture costs O(N + E + name bytes), with expected constant-time indexed registration afterward, apart from draining pending records and routing events. Hash probes and routing work remain bounded by the watch account.

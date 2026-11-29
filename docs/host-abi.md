@@ -1592,7 +1592,8 @@ otherwise updates `observed` and performs one per-watch service read (never drai
 watches). `watch_next` drains ready watches in bounded batched service replies (`watchDrain`)
 when supported by the active backend role, delivers all buffered batches before starting another
 drain so per-watch guest queues stay bounded, and falls back to per-watch reads when batched
-draining is unavailable. An overflow batch becomes the single type-3 record. A false `EAGAIN`
+draining is unavailable. Delivering a type-3 overflow record closes the service subscription.
+The guest watch ID still returns end of stream until `watch_close`. A false `EAGAIN`
 would need exactly 2^32 commits between two reads of one watch.
 
 ### Delivery guarantee

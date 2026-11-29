@@ -1059,6 +1059,8 @@ test("a full guest watch queue yields one terminal overflow record, then end of 
   for (let index = 0; index <= 128; index++) h.write(`/dir/f${index}`);
   const read = h.guest.read(id);
   expect(read).toMatchObject({ errno: 0, length: 8, records: [{ type: OVERFLOW, name: null }] });
+  expect(h.calls.close).toBe(1);
+  expect(h.backend.shared.watch.active).toBe(false);
   expect(h.guest.read(id)).toMatchObject({ errno: 0, length: 0 });
   expect(h.wasi.filesystemWatches?.pending()).toBe(false);
   expect(h.wasi.filesystemWatches?.active).toBe(false);

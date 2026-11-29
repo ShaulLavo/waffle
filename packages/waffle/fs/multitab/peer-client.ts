@@ -27,6 +27,7 @@ import {
   guardedResolve,
   isHeldWatchBatch,
   returnedPinTokens,
+  watchOverflow,
   type GuardedInode,
   type LocalHandleEntry,
   type LocalWatchEntry,
@@ -86,7 +87,8 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
         accepted: item.accepted,
       });
     } else if (item.kind === "watch-close") {
-      this.peerPendingWatchCloses.add(item.hostWatchId);
+      if (!alreadyPresent)
+        this.peerPendingWatchCloses.set(item.hostWatchId, Promise.withResolvers<void>());
       this.postToPeerChannel({
         kind: "watch-close",
         hostTerm: termStr,
@@ -215,7 +217,7 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       0,
       PONG_SETTLEMENT_LIMIT,
     );
-    const pendingWatchCloses = Array.from(this.peerPendingWatchCloses).slice(
+    const pendingWatchCloses = Array.from(this.peerPendingWatchCloses.keys()).slice(
       0,
       PONG_SETTLEMENT_LIMIT,
     );
@@ -284,7 +286,10 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
   ): void {
     for (const token of unpins ?? []) this.peerPendingUnpins.delete(token);
     for (const ackId of watchAcks ?? []) this.peerPendingWatchAcks.delete(ackId);
-    for (const watchId of watchCloses ?? []) this.peerPendingWatchCloses.delete(watchId);
+    for (const watchId of watchCloses ?? []) {
+      this.peerPendingWatchCloses.get(watchId)?.resolve();
+      this.peerPendingWatchCloses.delete(watchId);
+    }
     for (const uploadId of uploadAborts ?? []) this.peerPendingUploadAborts.delete(uploadId);
   }
 
@@ -893,7 +898,6 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       recursive,
       hostTerm: term,
       hostWatchId,
-      overflowed: false,
       closed: false,
     });
     return localWatchId;
@@ -904,8 +908,8 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
     cancelled: () => boolean,
   ): Promise<HeldWatchBatch> {
     if (cancelled()) throw new FilesystemError(11);
-    if (watch.overflowed) {
-      return { batch: { kind: "overflow", events: [] }, release() {}, rollback() {} };
+    if (watch.interrupted) {
+      return { batch: watchOverflow(watch.interrupted), release() {}, rollback() {} };
     }
     const sessionId = this.peerSessionId;
     const term = this.peerHostTerm;
@@ -916,8 +920,8 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       watch.hostTerm !== term ||
       watch.hostWatchId === undefined
     ) {
-      watch.overflowed = true;
-      return { batch: { kind: "overflow", events: [] }, release() {}, rollback() {} };
+      watch.interrupted = true;
+      return { batch: watchOverflow(watch.interrupted), release() {}, rollback() {} };
     }
 
     let res: Extract<PeerMessage, { kind: "res" }> | HeldWatchBatch;
@@ -942,9 +946,9 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
         (error instanceof FilesystemError && (error.errno === 29 || error.errno === 11))
       ) {
         if (!cancelled() && !this.disposing) {
-          watch.overflowed = true;
+          watch.interrupted = true;
           this.wakeWatchWord();
-          return { batch: { kind: "overflow", events: [] }, release() {}, rollback() {} };
+          return { batch: watchOverflow(watch.interrupted), release() {}, rollback() {} };
         }
       }
       throw error;
@@ -983,8 +987,8 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
         batch = unpack(assembled) as WatchBatch;
       } catch (error) {
         sendAck(false);
-        if (watch.overflowed) {
-          return { batch: { kind: "overflow", events: [] }, release() {}, rollback() {} };
+        if (watch.interrupted) {
+          return { batch: watchOverflow(watch.interrupted), release() {}, rollback() {} };
         }
         throw error;
       }
@@ -992,12 +996,9 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       batch = res.value as WatchBatch;
     }
 
-    if (batch.kind === "overflow") {
-      watch.overflowed = true;
-    }
-
     return {
       batch,
+      ...(ackId === undefined ? {} : { needsSettlement: true }),
       release: () => sendAck(true),
       rollback: () => sendAck(false),
     };
@@ -1012,7 +1013,6 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
     this.advanceDirEpoch();
     this.peerPendingUnpins.clear();
     this.peerPendingWatchAcks.clear();
-    this.peerPendingWatchCloses.clear();
     this.peerPendingUploadAborts.clear();
     this.settleInFlightOnSessionBreak();
     this.markLocalWatchesOverflow();

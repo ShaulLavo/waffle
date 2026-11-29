@@ -7,6 +7,12 @@ import {
 } from "../fs/publication-internal.js";
 import { MemoryBudget } from "../fs/shared/memory-budget.js";
 import type { OperationBinding } from "./operations/protocol.js";
+import {
+  RuntimeFilesystemWatches,
+  noWatchCallbacks,
+  type FilesystemWatchHandle,
+  type FilesystemWatchOptions,
+} from "../fs/watch/runtime-watch.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import {
   isRevoked,
@@ -44,6 +50,7 @@ import {
   type RootedFilesystem,
   type StatOptions,
 } from "../fs/rooted-api.js";
+import { FilesystemWatch } from "../fs/watch.js";
 export type { PathStat, StatOptions } from "../fs/rooted-api.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
@@ -154,6 +161,7 @@ export class SharedFilesystem {
   private socketAttachments = new Set<(error: Error) => void>();
   private fatal: Error | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
+  private watches?: RuntimeFilesystemWatches;
   private startupComplete = false;
   private cancellableStartup = false;
   private stopped = false;
@@ -386,6 +394,7 @@ export class SharedFilesystem {
     if (this._state.status === status && this._state.error === error) return;
     const state = error === undefined ? { status } : { status, error };
     this._state = Object.freeze(state);
+    this.watches?.stateChanged(this._state);
     try {
       const pending = this.onStateChange?.(this._state);
       if (pending) void Promise.resolve(pending).catch(() => {});
@@ -781,6 +790,28 @@ export class SharedFilesystem {
       },
       (operation, args, bytes) => this.mutate(operation, args, bytes),
     );
+  }
+  watch(path = "/", options: FilesystemWatchOptions = noWatchCallbacks): FilesystemWatchHandle {
+    this.watches ??= new RuntimeFilesystemWatches(
+      { open: () => this.openRootWatch(), stat: (name) => this.stat(name) },
+      this.state,
+    );
+    return this.watches.watch(path, options);
+  }
+  private async openRootWatch(): Promise<FilesystemWatch> {
+    const root = await this.request("preopen", ["/"]);
+    const id: number = await this.request("watchOpen", [root, true]);
+    return new FilesystemWatch(
+      {
+        connection: this.client.connection,
+        shared: this.client.shared,
+        asyncCall: (operation, args) => this.request(operation, args),
+      },
+      id,
+    );
+  }
+  stopWatches(): Promise<void> | undefined {
+    return this.watches?.stop(this.fatal ?? new Error("Filesystem is disposed"));
   }
   async lookup(path: string): Promise<Entry | undefined> {
     await this.drain();

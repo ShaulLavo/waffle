@@ -13,7 +13,7 @@ const MAX_DRAIN_ITEMS = 128;
 export interface HeldWatchDrain {
   readonly entries: readonly WatchDrainEntry[];
   readonly more: boolean;
-  readonly hasEvents: boolean;
+  readonly needsSettlement: boolean;
   release(): void;
   rollback(): void;
 }
@@ -21,7 +21,6 @@ export interface HeldWatchDrain {
 interface DrainState {
   readonly entries: WatchDrainEntry[];
   readonly held: HeldWatchBatch[];
-  events: number;
   items: number;
   more: boolean;
 }
@@ -60,12 +59,14 @@ export class WatchService {
       if (cancelled()) throw new FilesystemError(11);
       const node = this.backend.fs.nodeForHandle(handle);
       if (!this.backend.fs.hasNode(node)) throw new FilesystemError(44);
+      this.drain();
+      // An incomplete index has already overflowed every active subscription.
+      if (this.incomplete) this.retireOverflowed();
       if (!this.subscriptions.size) {
         this.incomplete = false;
         captureWatchIndex(this.backend, this.index, cancelled);
         this.cursor = this.backend.shared.watch.sequence;
       }
-      this.drain();
       if (cancelled()) throw new FilesystemError(11);
       if (this.incomplete || this.cursor === Number.MAX_SAFE_INTEGER)
         throw new FilesystemError(6, "watch metadata incomplete");
@@ -92,6 +93,7 @@ export class WatchService {
   }
   readHeld(owner: number, id: number): HeldWatchBatch {
     return this.backend.shared.mutate(undefined, undefined, () => {
+      if (this.subscriptions.retired(owner, id)) return this.subscriptions.batch(owner, id);
       const root = this.subscriptions.root(owner, id);
       this.drain();
       if (!this.incomplete && !this.subscriptions.overflowed(owner, id)) this.access(root);
@@ -111,7 +113,7 @@ export class WatchService {
   }
   private collectDrain(owner: number): HeldWatchDrain {
     this.drain();
-    const state: DrainState = { entries: [], held: [], events: 0, items: 0, more: false };
+    const state: DrainState = { entries: [], held: [], items: 0, more: false };
     try {
       this.subscriptions.forReady(owner, (id) => this.collectDrainWatch(owner, id, state));
     } catch (error) {
@@ -148,14 +150,9 @@ export class WatchService {
       item.release();
       return true;
     }
-    if (item.batch.events.length) {
-      state.events += item.batch.events.length;
-      state.items += item.batch.events.length;
-      state.held.push(item);
-    } else {
-      state.items++;
-      item.release();
-    }
+    state.items += Math.max(item.batch.events.length, 1);
+    if (item.needsSettlement) state.held.push(item);
+    else item.release();
     state.entries.push({ id, batch: item.batch });
     return true;
   }
@@ -183,35 +180,32 @@ export class WatchService {
     return {
       entries: state.entries,
       more: state.more,
-      hasEvents: state.events > 0,
+      needsSettlement: state.held.length > 0,
       release: () => settle(false),
       rollback: () => settle(true),
     };
   }
   close(owner: number, id: number): void {
-    let directory = false;
-    try {
-      directory = this.index.metadata(this.subscriptions.root(owner, id)).directory;
-    } catch (error) {
-      if (!(error instanceof FilesystemError) || error.errno !== 8) throw error;
-    }
-    if (!this.subscriptions.close(owner, id)) return;
+    const root = this.subscriptions.activeRoot(owner, id);
+    const directory = root !== undefined && this.index.metadata(root).directory;
+    this.subscriptions.close(owner, id);
     if (directory) this.directories--;
-    this.backend.shared.watch.release();
+    if (root !== undefined) this.backend.shared.watch.release();
     if (!this.subscriptions.size) this.index.clear();
   }
   closeOwner(owner: number): void {
-    const count = this.subscriptions.closeOwner(owner);
-    for (let at = 0; at < count; at++) this.backend.shared.watch.release();
-    if (!this.subscriptions.size) {
-      this.index.clear();
-      this.directories = 0;
-      return;
-    }
-    this.directories = 0;
-    this.subscriptions.forEach((peer, id) => {
-      if (this.index.metadata(this.subscriptions.root(peer, id)).directory) this.directories++;
+    this.subscriptions.closeOwner(owner, (id) => {
+      this.close(owner, id);
+      return true;
     });
+  }
+  private retireOverflowed(): void {
+    this.subscriptions.forEach((owner, id) => {
+      this.subscriptions.retire(owner, id);
+      this.backend.shared.watch.release();
+    });
+    this.directories = 0;
+    this.index.clear();
   }
   private overflow(): void {
     this.incomplete = true;
