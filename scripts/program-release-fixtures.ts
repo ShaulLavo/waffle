@@ -78,13 +78,13 @@ export function preparedFixture(
   for (const family of families.concat(sharedSupportDirs)) {
     cpSync(resolve(repository, "packages", family), resolve(root, "packages", family), {
       recursive: true,
-      filter: (path) => !/\/(node_modules|dist|\.build|target|\.sources)$/.test(path),
+      filter: (path) => !/\/(node_modules|dist|public|\.build|target|\.sources)$/.test(path),
     });
   }
   for (const rel of sharedRepoFiles) {
     cpSync(resolve(repository, rel), resolve(root, rel), { recursive: true });
   }
-  writeFileSync(resolve(root, ".gitignore"), "dist/\nnode_modules/\n.build/\n.sources/\n");
+  writeFileSync(resolve(root, ".gitignore"), "dist/\npublic/\nnode_modules/\n.build/\n.sources/\n");
   git(root, ["init", "-q"]);
   git(root, ["add", "-A"]);
   git(root, [

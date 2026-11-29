@@ -381,7 +381,7 @@ export function createDeterministicTarGz(entries: readonly TarEntry[]): Buffer {
     chunks.push(...encodeTarEntry(entry));
   }
   chunks.push(Buffer.alloc(1024));
-  const gz = Buffer.from(gzipSync(Buffer.concat(chunks), { level: 9 }));
+  const gz = Buffer.from(gzipSync(Buffer.concat(chunks), { level: 6 }));
   gz[4] = 0;
   gz[5] = 0;
   gz[6] = 0;
@@ -1231,7 +1231,12 @@ function vendorCargoManifest(
     for (const dirName of crateDirs) {
       const info = crateInfo.get(dirName);
       assert.ok(info, `Unexpected vendored crate directory ${dirName} for ${manifestPath}`);
-      const bytes = packDirectoryDeterministic(resolve(vendorDir, dirName), dirName, new Set());
+      const cratePath = resolve(vendorDir, dirName);
+      const checksumFile = resolve(cratePath, ".cargo-checksum.json");
+      const crateCacheKey = existsSync(checksumFile)
+        ? `cargo|${dirName}|${sha256(readFileSync(checksumFile))}`
+        : undefined;
+      const bytes = packDirectoryDeterministic(cratePath, dirName, new Set(), crateCacheKey);
       const archivePath = `deps/cargo/${dirName}.tar.gz`;
       records.push({
         ecosystem: "cargo",

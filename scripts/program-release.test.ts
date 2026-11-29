@@ -694,6 +694,37 @@ async function waitForFile(path: string, ms: number) {
   return Number(readFileSync(path, "utf8"));
 }
 
+async function waitForChildFile(
+  path: string,
+  cli: Bun.Subprocess<"ignore", "ignore", "pipe">,
+  stderrPromise: Promise<string>,
+  ms: number,
+) {
+  let exitCode: number | undefined;
+  void cli.exited.then((code) => {
+    exitCode = code;
+  });
+  const deadline = Date.now() + ms;
+  while (!existsSync(path) || !readFileSync(path, "utf8")) {
+    if (exitCode !== undefined) {
+      const stderr = await stderrPromise;
+      throw new Error(
+        `CLI exited with code ${exitCode} before writing ${path}${stderr ? `:\n${stderr}` : ""}`,
+      );
+    }
+    if (Date.now() > deadline) {
+      cli.kill("SIGKILL");
+      const code = await cli.exited;
+      const stderr = await stderrPromise;
+      throw new Error(
+        `timed out waiting for ${path} (CLI exited ${code} after SIGKILL)${stderr ? `:\n${stderr}` : ""}`,
+      );
+    }
+    await Bun.sleep(50);
+  }
+  return Number(readFileSync(path, "utf8"));
+}
+
 describe("review r621 refusals", () => {
   test("a family whose exports reach none of its admitted guests", async () => {
     const root = preparedFixture("zero-guests");
@@ -809,11 +840,12 @@ describe("review r621 refusals", () => {
           stderr: "pipe",
         },
       );
+      const stderrPromise = new Response(cli.stderr).text();
       try {
-        const pid = await waitForFile(pidFile, 30_000);
+        const pid = await waitForChildFile(pidFile, cli, stderrPromise, 30_000);
         cli.kill(signal);
         expect(await cli.exited).toBe(signal === "SIGTERM" ? 143 : 130);
-        expect(await new Response(cli.stderr).text()).toContain(`Interrupted by ${signal}`);
+        expect(await stderrPromise).toContain(`Interrupted by ${signal}`);
         expect(alive(pid)).toBe(false);
         expect(leftoverWork(out)).toEqual([]);
       } finally {
