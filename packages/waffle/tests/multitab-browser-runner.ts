@@ -495,6 +495,10 @@ async function closeTabDuringQueuedDelete(context: BrowserContext, origin: strin
     openWorkspaceDeletePage(context, origin),
   ]);
   try {
+    await initiator.evaluate(
+      (name) => workspaceDeleteTest.preserveOpfsCollision(name),
+      `${name}-collision`,
+    );
     await initiator.evaluate((name) => workspaceDeleteTest.seed(name), name);
     await blocker.evaluate((name) => workspaceDeleteTest.block(name), name);
     const queued = await initiator.evaluate((name) => workspaceDeleteTest.queue(name), name);

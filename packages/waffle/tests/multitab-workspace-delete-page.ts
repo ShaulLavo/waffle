@@ -3,7 +3,41 @@ import { opfsWorkspaceDirectoryName } from "../fs/opfs.js";
 
 let blocker: IDBDatabase | undefined;
 
+async function populateOpfs(root: FileSystemDirectoryHandle, directory: string) {
+  const dir = await root.getDirectoryHandle(directory, { create: true });
+  const file = await dir.getFileHandle("saved", { create: true });
+  const writable = await file.createWritable();
+  try {
+    await writable.write("OPFS data");
+    await writable.close();
+  } catch (error) {
+    await writable.abort().catch(() => {});
+    throw error;
+  }
+  return file;
+}
+
 const workspaceDelete = {
+  async preserveOpfsCollision(name: string) {
+    const root = await navigator.storage.getDirectory();
+    const directory = opfsWorkspaceDirectoryName(name);
+    try {
+      const file = await populateOpfs(root, directory);
+      const opened = await openIdleWorkspace(
+        { mode: "fast", name },
+        { writable: true, create: "new" },
+      );
+      if (typeof opened === "object" && opened.status === "open") await opened.close();
+      if (opened !== "exists") throw new Error(`Expected an OPFS collision, got ${opened}`);
+      if ((await (await file.getFile()).text()) !== "OPFS data")
+        throw new Error("OPFS content changed on collision");
+      if ((await indexedDB.databases()).some((db) => db.name === name))
+        throw new Error("OPFS collision created an IndexedDB database");
+    } finally {
+      await root.removeEntry(directory, { recursive: true });
+    }
+  },
+
   async seed(name: string) {
     const opened = await openIdleWorkspace(
       { name, mode: "fast" },
@@ -18,8 +52,7 @@ const workspaceDelete = {
       await opened.close();
     }
     const root = await navigator.storage.getDirectory();
-    const dir = await root.getDirectoryHandle(opfsWorkspaceDirectoryName(name), { create: true });
-    await dir.getFileHandle("saved", { create: true });
+    await populateOpfs(root, opfsWorkspaceDirectoryName(name));
   },
 
   async block(name: string) {

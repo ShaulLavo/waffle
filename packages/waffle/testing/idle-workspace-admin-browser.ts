@@ -8,7 +8,6 @@ import {
   type WorkspaceRecoveryRecord,
   type WritableIdleWorkspace,
 } from "@waffle-os/runtime/workspaces";
-import { OpfsStorage, opfsWorkspaceDirectoryName } from "../fs/opfs.js";
 import { assert, batch, rejects, type StorageContractCase } from "./storage-browser-helpers.js";
 import type { StorageAllocationHooks } from "./storage-allocation.js";
 import { idle, request, seed } from "./idle-workspace-fixtures.js";
@@ -392,47 +391,6 @@ async function recovery(name: string): Promise<void> {
   assert((await openIdleWorkspace(selected(name))) === "missing", "storage missing after reset");
 }
 
-async function opfsCollision(name: string, allocation?: StorageAllocationHooks): Promise<void> {
-  const root = await navigator.storage.getDirectory().catch(() => undefined);
-  if (!root) return;
-  const directory = opfsWorkspaceDirectoryName(name);
-  await allocation?.allocate({ kind: "opfs-directory", name: directory });
-  const opfs = await OpfsStorage.open(name, { root });
-  try {
-    await opfs.persist(batch(1, "opfs data"));
-  } finally {
-    await opfs.close();
-  }
-  try {
-    assert(
-      (await openIdleWorkspace(selected(name), { writable: true, create: "new" })) === "exists",
-      "populated same-name OPFS prevents creation",
-    );
-    assert(
-      (await openIdleWorkspace(selected(name))) === "missing",
-      "OPFS collision did not create IndexedDB",
-    );
-    await seed(name);
-    const blocker = await request(indexedDB.open(name));
-    try {
-      const result = await deleteWorkspace(selected(name));
-      assert(
-        typeof result === "object" && result.status === "queued",
-        "raw connection blocks IndexedDB",
-      );
-      // Inspect the OPFS directory directly while Waffle still holds the OPFS claim.
-      const dirs = await Array.fromAsync(root.keys());
-      assert(!dirs.includes(directory), "OPFS removed before native IndexedDB blocked");
-      blocker.close();
-      await result.settled;
-    } finally {
-      blocker.close();
-    }
-  } finally {
-    await OpfsStorage.delete(name, { root });
-  }
-}
-
 export function idleWorkspaceAdminCases(
   allocation?: StorageAllocationHooks,
 ): StorageContractCase[] {
@@ -465,10 +423,6 @@ export function idleWorkspaceAdminCases(
     {
       label: "failed deletion hook preserves data and releases claims",
       run: (name) => failedDeleteHook(name, allocation),
-    },
-    {
-      label: "OPFS collision and OPFS-first deletion",
-      run: (name) => opfsCollision(name, allocation),
     },
   ).map(({ label, run }) => ({ label: `workspace admin ${label}`, run }));
 }
