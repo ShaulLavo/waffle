@@ -24,6 +24,13 @@ export {
   type DurableWriteReceipt,
 } from "./fs/durable-write.js";
 export type {
+  FilesystemWatchEvent,
+  FilesystemWatchHandle,
+  FilesystemWatchOptions,
+  WatchRebindOptions,
+  WatchResyncReason,
+} from "./fs/watch/runtime-watch.js";
+export type {
   Runtime,
   RuntimeDisplay,
   DisplaySurface,
@@ -72,6 +79,16 @@ export type {
   StatOptions,
   PathStat,
 } from "./browser/shared-fs.js";
+
+export {
+  RootedFilesystemError,
+  type FilesystemVersion,
+  type RootedFilesystem,
+  type RootedFilesystemErrorCode,
+  type RootedPathStat,
+  type RootedWriteOptions,
+} from "./fs/rooted-api.js";
+export type { RootedFileSnapshot } from "./fs/rooted.js";
 
 export { getVfsDescriptor, VfsError } from "./fs/vfs.js";
 export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./fs/vfs.js";

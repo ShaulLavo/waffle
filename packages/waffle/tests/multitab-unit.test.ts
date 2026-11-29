@@ -1085,10 +1085,26 @@ describe("multitab 2-tab & 3-tab live operations", () => {
         true,
       );
 
-      // Watch close cleans up cleanly
-      await tabB.client.asyncCall("watchClose", [watchId]);
+      const hostClosed = Promise.withResolvers<void>();
+      hub.interceptor = (_channel, _sender, message) => {
+        if (!message || typeof message !== "object" || Reflect.get(message, "kind") !== "settled")
+          return;
+        const closes: unknown = Reflect.get(message, "watchCloses");
+        if (!Array.isArray(closes) || !closes.length) return;
+        hostClosed.resolve();
+        return false;
+      };
+      let acknowledged = false;
+      const closing = tabB.client.asyncCall("watchClose", [watchId]).then(() => {
+        acknowledged = true;
+      });
+      await hostClosed.promise;
+      expect(acknowledged).toBe(false);
+      hub.interceptor = undefined;
+      await closing;
       expect(tabA.backend.resources().multitabHostPeers).toBe(1);
     } finally {
+      hub.interceptor = undefined;
       await tabB.close();
       await tabA.close();
     }

@@ -1,5 +1,5 @@
 import type { ResolvedPath } from "../../core/index.js";
-import type { CooperativePathLease } from "../../core/filesystem.js";
+import type { CooperativePathLease, WatchBatch } from "../../core/filesystem.js";
 import type { MemoryBackendSharedRoot } from "../backend.js";
 import { IndexedDBStorage } from "../indexeddb.js";
 import type { MemoryBudget } from "../shared/memory-budget.js";
@@ -39,6 +39,15 @@ export const MUTATION_OPS = new Set([
   "move",
   "grow",
 ]);
+
+export type PeerFileRead =
+  | { readonly operation: "readFile"; readonly path: string }
+  | {
+      readonly operation: "rootedReadFile";
+      readonly path: string;
+      readonly binding: import("../rooted.js").RootedFilesystemBinding;
+      readonly follow: boolean;
+    };
 
 export function guardedResolve(operation: string, args: readonly unknown[]): boolean {
   return operation === "resolve" && typeof args[3] === "object";
@@ -158,8 +167,14 @@ export interface LocalWatchEntry {
   readonly recursive: boolean;
   hostTerm: bigint;
   hostWatchId?: number;
-  overflowed: boolean;
+  interrupted?: true;
   closed: boolean;
+}
+
+export function watchOverflow(interrupted?: true): WatchBatch {
+  return interrupted
+    ? { kind: "overflow", events: [], interrupted: true }
+    : { kind: "overflow", events: [] };
 }
 
 export interface PeerCreditSlot {

@@ -34,6 +34,13 @@ import {
   type SocketBinding,
 } from "../../core/filesystem.js";
 import type { PublicationLimits } from "../publication-internal.js";
+import {
+  isFilesystemVersion,
+  rootedBinding,
+  rootedPath,
+  type FilesystemVersion,
+  type RootedFilesystemBinding,
+} from "../rooted.js";
 
 export interface MutationId {
   readonly session: number;
@@ -83,16 +90,33 @@ export type MutationIntent =
       readonly atime: FileTime | null;
       readonly mtime: FileTime | null;
     }
-  | { readonly kind: "preopen" | "mkdirp"; readonly path: string }
+  | { readonly kind: "preopen"; readonly path: string }
+  | { readonly kind: "mkdirp"; readonly path: string; readonly root?: RootedFilesystemBinding }
   /** With ifContent, the mutation input holds the expected bytes. */
-  | { readonly kind: "remove"; readonly path: string; readonly ifContent: boolean }
+  | {
+      readonly kind: "remove";
+      readonly path: string;
+      readonly ifContent: boolean;
+      readonly root?: RootedFilesystemBinding;
+      readonly ifVersion?: FilesystemVersion;
+    }
   | {
       readonly kind: "writeFile";
       readonly path: string;
       readonly append: boolean;
       readonly exclusive: boolean;
+      readonly root?: RootedFilesystemBinding;
+      readonly follow?: boolean;
+      readonly ifVersion?: FilesystemVersion;
+      readonly ifSize?: number;
+      readonly ifSingleLink?: boolean;
     }
-  | { readonly kind: "move"; readonly from: string; readonly to: string }
+  | {
+      readonly kind: "move";
+      readonly from: string;
+      readonly to: string;
+      readonly root?: RootedFilesystemBinding;
+    }
   | {
       readonly kind: "create";
       readonly path: ResolvedPath;
@@ -107,6 +131,7 @@ export type MutationResult =
   | { readonly kind: "socket-binding"; readonly binding: SocketBinding }
   | { readonly kind: "void" }
   | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "file-version"; readonly value: FilesystemVersion }
   | { readonly kind: "boolean"; readonly value: boolean }
   | { readonly kind: "append"; readonly written: number; readonly offset: number }
   | { readonly kind: "error"; readonly errno: number }
@@ -332,6 +357,8 @@ export function parseResult(bytes: Uint8Array): MutationResult {
   if (value.kind === "void") return { kind: "void" };
   if (value.kind === "number" && "value" in value && typeof value.value === "number")
     return { kind: "number", value: value.value };
+  if (value.kind === "file-version" && "value" in value && isFilesystemVersion(value.value))
+    return { kind: "file-version", value: value.value };
   if (value.kind === "boolean" && "value" in value && typeof value.value === "boolean")
     return { kind: "boolean", value: value.value };
   if (
@@ -541,7 +568,37 @@ function encodePathIntent(intent: MutationIntent, bound: number): Uint8Array | u
 
 /** Compact binary framing keeps legacy ASCII, Unicode, and migrated path intents within 8 KiB. */
 export function encodeIntent(intent: MutationIntent, bound: number): Uint8Array {
-  return encodePathIntent(intent, bound) ?? json(intent, bound);
+  const path = encodePathIntent(intent, bound);
+  if (!path) return json(intent, bound);
+  if (!("root" in intent) || !intent.root) return path;
+  const { root } = intent;
+  const id = bigintToString(root.id, 16);
+  const version = "ifVersion" in intent ? (intent.ifVersion ?? "") : "";
+  const size = intent.kind === "writeFile" ? intent.ifSize : undefined;
+  const bytes = allocIntent(
+    14,
+    1 +
+      rawPathSize(root.path) +
+      rawPathSize(root.workspace) +
+      rawPathSize(id) +
+      rawPathSize(version) +
+      (size === undefined ? 0 : varintSize(size)) +
+      typedArrayLength(path),
+    bound,
+  );
+  let flags = size === undefined ? 0 : 4;
+  if (intent.kind === "writeFile") {
+    if (intent.follow) flags |= 1;
+    if (intent.ifSingleLink) flags |= 2;
+  }
+  bytes[2] = flags;
+  let at = writeRawPath(bytes, 3, root.path);
+  at = writeRawPath(bytes, at, root.workspace);
+  at = writeRawPath(bytes, at, id);
+  at = writeRawPath(bytes, at, version);
+  if (size !== undefined) at = writeVarint(bytes, at, size);
+  typedArraySet(bytes, path, at);
+  return bytes;
 }
 
 function checkpointObject(value: unknown): Record<string, unknown> {
@@ -1027,6 +1084,37 @@ function path(value: unknown): ResolvedPath {
     terminalDot: "terminalDot" in value && value.terminalDot === true,
   };
 }
+function hostWriteIntent(args: readonly unknown[]): Extract<MutationIntent, { kind: "writeFile" }> {
+  const [path, append, exclusive, scope, follow, version, size, singleLink] = args;
+  if (scope === undefined)
+    return {
+      kind: "writeFile",
+      path: pathText(path),
+      append: append === true,
+      exclusive: exclusive === true,
+    };
+  if (
+    append === true ||
+    (exclusive === true && (version !== undefined || size !== undefined || singleLink === true))
+  )
+    throw new FilesystemError(28);
+  return {
+    kind: "writeFile",
+    path: rootedPath(path),
+    append: false,
+    exclusive: exclusive === true,
+    root: rootedBinding(scope),
+    follow: follow === true,
+    ifVersion: optionalVersion(version),
+    ifSize: size === undefined ? undefined : integer(size),
+    ifSingleLink: singleLink === true,
+  };
+}
+function optionalVersion(value: unknown): FilesystemVersion | undefined {
+  if (value === undefined) return;
+  if (!isFilesystemVersion(value)) throw new FilesystemError(28);
+  return value;
+}
 /** Normalize the legacy string boundary once, before admission or asynchronous preparation. */
 export function mutationIntent(
   operation: string,
@@ -1062,15 +1150,28 @@ export function mutationIntent(
     case "setTimes":
       return { kind: "setTimes", handle: integer(a), atime: fileTime(b), mtime: fileTime(c) };
     case "preopen":
-    case "mkdirp":
       return { kind: operation, path: pathText(a) };
+    case "mkdirp":
+      return b === undefined
+        ? { kind: operation, path: pathText(a) }
+        : { kind: operation, path: rootedPath(a, true), root: rootedBinding(b) };
     case "remove":
       if (b !== undefined && typeof b !== "boolean") throw new FilesystemError(28);
-      return { kind: "remove", path: pathText(a), ifContent: b === true };
+      return c === undefined
+        ? { kind: operation, path: pathText(a), ifContent: b === true }
+        : {
+            kind: operation,
+            path: rootedPath(a),
+            ifContent: b === true,
+            root: rootedBinding(c),
+            ifVersion: optionalVersion(args[3]),
+          };
     case "writeFile":
-      return { kind: "writeFile", path: pathText(a), append: b === true, exclusive: c === true };
+      return hostWriteIntent(args);
     case "move":
-      return { kind: "move", from: pathText(a), to: pathText(b) };
+      return c === undefined
+        ? { kind: operation, from: pathText(a), to: pathText(b) }
+        : { kind: operation, from: rootedPath(a), to: rootedPath(b), root: rootedBinding(c) };
     case "create":
       if (b !== "file" && b !== "directory" && b !== "socket") throw new FilesystemError(28);
       return { kind: "create", path: path(a), nodeKind: b, exclusive: c !== false };
@@ -1130,6 +1231,7 @@ export function mutationValue(
 ):
   | number
   | boolean
+  | FilesystemVersion
   | SocketBinding
   | { binding: SocketBinding; name: string }
   | { written: number; offset: number }
@@ -1143,6 +1245,7 @@ export function mutationValue(
     case "void":
       return;
     case "number":
+    case "file-version":
       return result.value;
     case "boolean":
       return result.value;

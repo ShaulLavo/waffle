@@ -27,6 +27,7 @@ const runners = [
   "tests/multitab-browser-runner.ts",
   "tests/search-executor-browser-runner.ts",
   "tests/guest-watch-browser-runner.ts",
+  "tests/rooted-watch-browser-runner.ts",
   "tests/filesystem-transport-browser-runner.ts",
   "tests/running-member-reuse-browser-runner.ts",
   "tests/stop-order-browser-runner.ts",

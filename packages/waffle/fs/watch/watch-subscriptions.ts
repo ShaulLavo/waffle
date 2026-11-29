@@ -17,9 +17,11 @@ const READY_PREV = 52;
 const OVERFLOW = 2;
 const READY = 4;
 const INACCESSIBLE = 8;
+const RETIRED = 16;
 const NULL_NAME = 0xffffffff;
 export interface HeldWatchBatch {
   readonly batch: WatchBatch;
+  readonly needsSettlement?: true;
   release(): void;
   rollback(): void;
 }
@@ -37,6 +39,7 @@ export class WatchSubscriptions {
   private freeEvent = 0;
   private serial = 0;
   private count = 0;
+  private active = 0;
   private queued = 0;
   constructor(
     private readonly account: RootWatchAccount,
@@ -50,11 +53,11 @@ export class WatchSubscriptions {
     this.names = new WatchNames(account, 12288, "events");
   }
   get size(): number {
-    return this.count;
+    return this.active;
   }
   resources() {
     return {
-      subscriptions: this.count,
+      subscriptions: this.active,
       queuedEvents: this.queued,
       subscriptionCapacityBytes: this.records.capacity,
       subscriptionBuckets: this.ids.resources().buckets,
@@ -113,6 +116,7 @@ export class WatchSubscriptions {
     this.attach(slot, root, owner);
     this.ids.add(BigInt(id), slot);
     this.count++;
+    this.active++;
     return id;
   }
   private attach(slot: number, root: bigint, owner: number): void {
@@ -232,12 +236,25 @@ export class WatchSubscriptions {
     for (let slot = 1; slot <= this.tail; slot++) {
       const at = (slot - 1) * WIDTH;
       const id = this.records.view.getFloat64(at, true);
-      if (id) visit(this.records.view.getUint32(at + 8, true), id);
+      if (id && !(this.records.view.getUint32(at + 16, true) & RETIRED))
+        visit(this.records.view.getUint32(at + 8, true), id);
     }
   }
   overflowed(owner: number, id: number): boolean {
     const at = this.at(owner, id);
     return !!(this.records.view.getUint32(at + 16, true) & OVERFLOW);
+  }
+  retired(owner: number, id: number): boolean {
+    return !!(this.records.view.getUint32(this.at(owner, id) + 16, true) & RETIRED);
+  }
+  activeRoot(owner: number, id: number): bigint | undefined {
+    if (this.slot(id) && !this.retired(owner, id)) return this.root(owner, id);
+  }
+  retire(owner: number, id: number): void {
+    const at = this.at(owner, id);
+    this.detachRoot(at, this.root(owner, id));
+    this.records.view.setUint32(at + 16, RETIRED | OVERFLOW | READY, true);
+    if (!this.active && !this.queued) this.resetEvents();
   }
   enqueue(owner: number, id: number, event: WatchEvent): void {
     const at = this.at(owner, id);
@@ -338,7 +355,9 @@ export class WatchSubscriptions {
   batch(owner: number, id: number, deferOnBudget: boolean): HeldWatchBatch | undefined;
   batch(owner: number, id: number, deferOnBudget = false): HeldWatchBatch | undefined {
     const at = this.at(owner, id);
-    if (this.records.view.getUint32(at + 16, true) & OVERFLOW)
+    const flags = this.records.view.getUint32(at + 16, true);
+    if (flags & RETIRED) return this.retiredBatch(owner, id, at, flags);
+    if (flags & OVERFLOW)
       return { batch: { kind: "overflow", events: [] }, release() {}, rollback() {} };
     const first = this.records.view.getUint32(at + HEAD, true);
     if (!first) return { batch: { kind: "events", events: [] }, release() {}, rollback() {} };
@@ -378,19 +397,41 @@ export class WatchSubscriptions {
       control.release();
       if (rollback && this.restore(owner, id, first, last, count)) return;
       this.releaseEvents(first);
-      if (!this.count && !this.queued) this.resetEvents();
+      if (!this.active && !this.queued) this.resetEvents();
     };
     return {
       batch: { kind: "events", events },
+      needsSettlement: true,
       release: () => settle(false),
       rollback: () => settle(true),
+    };
+  }
+  private retiredBatch(owner: number, id: number, at: number, flags: number): HeldWatchBatch {
+    if (!(flags & OVERFLOW))
+      return { batch: { kind: "closed", events: [] }, release() {}, rollback() {} };
+    const slot = at / WIDTH + 1;
+    this.records.view.setUint32(at + 16, RETIRED | READY, true);
+    this.unmarkReady(slot, owner);
+    let pending = true;
+    return {
+      batch: { kind: "overflow", events: [] },
+      needsSettlement: true,
+      release: () => {
+        pending = false;
+      },
+      rollback: () => {
+        if (!pending || this.slot(id) !== slot) return;
+        pending = false;
+        this.records.view.setUint32(at + 16, RETIRED | OVERFLOW, true);
+        this.markReady(slot, owner);
+      },
     };
   }
   private restore(owner: number, id: number, first: number, last: number, count: number): boolean {
     if (!this.slot(id)) return false;
     const at = this.at(owner, id);
     const current = this.records.view.getUint32(at + COUNT, true);
-    if (this.records.view.getUint32(at + 16, true) & OVERFLOW) return false;
+    if (this.records.view.getUint32(at + 16, true) & (OVERFLOW | RETIRED)) return false;
     if (current + count > WATCH_CAPACITY) {
       this.overflow(owner, id);
       return false;
@@ -437,14 +478,15 @@ export class WatchSubscriptions {
     if (!this.slot(id)) return false;
     const at = this.at(owner, id);
     const slot = at / WIDTH + 1;
-    const root = this.root(owner, id);
-    this.overflow(owner, id);
-    this.detach(slot, root, owner);
+    if (!this.retired(owner, id)) {
+      this.releaseEvents(this.records.view.getUint32(at + HEAD, true));
+      this.detachRoot(at, this.root(owner, id));
+    }
+    this.detachOwner(slot, owner);
     this.ids.delete(BigInt(id));
     this.records.bytes.fill(0, at, at + WIDTH);
     this.records.view.setUint32(at + 8, this.free, true);
     this.free = slot;
-    this.index.unpin(root);
     this.count--;
     if (!this.count) {
       this.records.close();
@@ -452,17 +494,15 @@ export class WatchSubscriptions {
       this.owners.close();
       this.readyOwners.close();
       this.tail = this.free = 0;
-      if (!this.queued) this.resetEvents();
     }
+    if (!this.active && !this.queued) this.resetEvents();
     return true;
   }
-  private detach(slot: number, root: bigint, owner: number): void {
+  private detachOwner(slot: number, owner: number): void {
     this.unmarkReady(slot, owner);
     const at = (slot - 1) * WIDTH;
     const ownerNext = this.records.view.getUint32(at + 32, true);
     const ownerPrevious = this.records.view.getUint32(at + 36, true);
-    const rootNext = this.records.view.getUint32(at + 40, true);
-    const rootPrevious = this.records.view.getUint32(at + 44, true);
     if (ownerPrevious)
       this.records.view.setUint32((ownerPrevious - 1) * WIDTH + 32, ownerNext, true);
     else if (ownerNext) this.owners.set(BigInt(owner), ownerNext);
@@ -471,16 +511,22 @@ export class WatchSubscriptions {
       this.readyOwners.delete(BigInt(owner));
     }
     if (ownerNext) this.records.view.setUint32((ownerNext - 1) * WIDTH + 36, ownerPrevious, true);
+  }
+  private detachRoot(at: number, root: bigint): void {
+    const rootNext = this.records.view.getUint32(at + 40, true);
+    const rootPrevious = this.records.view.getUint32(at + 44, true);
     if (rootPrevious) this.records.view.setUint32((rootPrevious - 1) * WIDTH + 40, rootNext, true);
     else this.index.setWatchHead(root, rootNext);
     if (rootNext) this.records.view.setUint32((rootNext - 1) * WIDTH + 44, rootPrevious, true);
+    this.index.unpin(root);
+    this.active--;
   }
-  closeOwner(owner: number): number {
+  closeOwner(owner: number, close = (id: number) => this.close(owner, id)): number {
     let removed = 0;
     for (;;) {
       const slot = this.owners.get(BigInt(owner));
       if (!slot) return removed;
-      this.close(owner, this.records.view.getFloat64((slot - 1) * WIDTH, true));
+      close(this.records.view.getFloat64((slot - 1) * WIDTH, true));
       removed++;
     }
   }

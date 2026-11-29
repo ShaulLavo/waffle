@@ -8,6 +8,7 @@ import {
   type engines,
 } from "../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import type {} from "./multitab-browser.js";
 import { runDurableWriteBrowser } from "./durable-write-browser.js";
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync("/work/cache/ms-playwright")) {
@@ -30,6 +31,36 @@ async function openTabPage(context: BrowserContext, origin: string): Promise<Pag
     timeout: 30000,
   });
   return page;
+}
+
+async function verifyRootedPeerEdits(host: Page, peer: Page, owner: number, attached: number) {
+  await host.evaluate(
+    (id) => window.multitabTest.writeFile(id, "/root/nested/file.txt", "first"),
+    owner,
+  );
+  const initial = await peer.evaluate(
+    (id) => window.multitabTest.readRooted(id, "nested/file.txt"),
+    attached,
+  );
+  assert(initial.text === "first", `attached tab read ${initial.text}`);
+  const [, edit] = await Promise.all([
+    host.evaluate((id) => window.multitabTest.runRootedGuestEdit(id), owner),
+    peer.evaluate(({ id, version }) => window.multitabTest.compareRooted(id, version), {
+      id: attached,
+      version: initial.version,
+    }),
+  ]);
+  assert(edit === "written" || edit === "conflict", `unexpected attached edit outcome ${edit}`);
+  const final = await peer.evaluate((id) => window.multitabTest.readRooted(id, "inside"), attached);
+  assert(final.text === "guest", `guest edit did not survive the race: ${final.text}`);
+  const stale = await peer.evaluate(
+    ({ id, version }) => window.multitabTest.compareRooted(id, version),
+    {
+      id: attached,
+      version: initial.version,
+    },
+  );
+  assert(stale === "conflict", `attached tab did not reject an obsolete revision: ${stale}`);
 }
 
 async function runIndexedDBSuite(
@@ -59,6 +90,7 @@ async function runIndexedDBSuite(
         pC.evaluate((n) => (globalThis as any).multitabTest.open({ name: n }), name),
       ]);
       assert(b.status === "ready" && c.status === "ready", `${engine}: B/C ready`);
+      await verifyRootedPeerEdits(pA, pB, a.id, b.id);
 
       // Live R/W across all 3 tabs without flush!
       await pA.evaluate(
@@ -78,16 +110,28 @@ async function runIndexedDBSuite(
       // Peer B writes >1 MiB (1.5 MiB) chunked payload; Peer C reads it back!
       const size = 1572864;
       await pB.evaluate(
-        ({ id, sz }) => (globalThis as any).multitabTest.writeBinary(id, "/big.bin", sz, 7),
+        ({ id, sz }) => window.multitabTest.writeBinary(id, "/root/big.bin", sz, 7),
         { id: b.id, sz: size },
       );
       const bigC = await pC.evaluate(
-        ({ id }) => (globalThis as any).multitabTest.readBinarySummary(id, "/big.bin"),
+        ({ id }) => window.multitabTest.readBinarySummary(id, "/root/big.bin"),
         c,
       );
       assert(
         bigC && bigC.byteLength === size && bigC.first === 7 && bigC.mid === 8 && bigC.last === 7,
         `${engine}: chunked binary mismatch ${JSON.stringify(bigC)}`,
+      );
+      const rootedBig = await pC.evaluate(
+        ({ id }) => window.multitabTest.readRootedBinary(id, "big.bin"),
+        c,
+      );
+      assert(
+        rootedBig?.version &&
+          rootedBig.byteLength === size &&
+          rootedBig.first === 7 &&
+          rootedBig.mid === 8 &&
+          rootedBig.last === 7,
+        `${engine}: rooted chunked binary mismatch ${JSON.stringify(rootedBig)}`,
       );
 
       // Conditional remove + mkdirp + move + listFiles
@@ -109,7 +153,7 @@ async function runIndexedDBSuite(
 
       // Uniform -58 (-ENOTSUP) on direct-memory tryRead/tryWrite/tryAppend!
       const nb = await pB.evaluate(
-        ({ id }) => (globalThis as any).multitabTest.checkNonBlocking(id, "/big.bin"),
+        ({ id }) => window.multitabTest.checkNonBlocking(id, "/root/big.bin"),
         b,
       );
       assert(

@@ -39,6 +39,7 @@ import {
 import {
   BarrierGate,
   raceWithAbort,
+  watchOverflow,
   type LeaseRenewalBudget,
   MUTATION_OPS,
   UNSUPPORTED_ATTACH_OPS,
@@ -172,7 +173,10 @@ export abstract class MultiTabCore implements FilesystemBackend {
   protected readonly failoverReadyWaiters = new Set<() => void>();
   protected peerPendingUnpins = new Set<number>();
   protected peerPendingWatchAcks = new Map<number, boolean>();
-  protected peerPendingWatchCloses = new Set<number>();
+  protected peerPendingWatchCloses = new Map<
+    number,
+    ReturnType<typeof Promise.withResolvers<void>>
+  >();
   protected peerPendingUploadAborts = new Set<string>();
   readonly supportsSockets = false;
   readonly supportsLocks = false;
@@ -692,7 +696,6 @@ export abstract class MultiTabCore implements FilesystemBackend {
         recursive,
         hostTerm: admittedTerm,
         hostWatchId,
-        overflowed: false,
         closed: false,
       };
       this.localWatches.set(localWatchId, localEntry);
@@ -728,17 +731,10 @@ export abstract class MultiTabCore implements FilesystemBackend {
   ): HeldWatchBatch | Promise<HeldWatchBatch> {
     const watch = this.localWatches.get(localWatchId);
     if (!watch || watch.closed || watch.localOwner !== owner) throw new FilesystemError(8);
-    if (watch.overflowed) {
+    if (watch.interrupted || this.terminalFailure) {
+      watch.interrupted = true;
       return {
-        batch: { kind: "overflow", events: [] },
-        release() {},
-        rollback() {},
-      };
-    }
-    if (this.terminalFailure) {
-      watch.overflowed = true;
-      return {
-        batch: { kind: "overflow", events: [] },
+        batch: watchOverflow(watch.interrupted),
         release() {},
         rollback() {},
       };
@@ -749,9 +745,9 @@ export abstract class MultiTabCore implements FilesystemBackend {
         watch.hostWatchId === undefined ||
         !this.watchService
       ) {
-        watch.overflowed = true;
+        watch.interrupted = true;
         return {
-          batch: { kind: "overflow", events: [] },
+          batch: watchOverflow(watch.interrupted),
           release() {},
           rollback() {},
         };
@@ -799,9 +795,9 @@ export abstract class MultiTabCore implements FilesystemBackend {
         this.role !== "host" ||
         this.ownershipLost ||
         this.leaseClosed;
-      if (watch.overflowed || termEnded || !this.watchService) {
-        watch.overflowed = true;
-        return overflow;
+      if (watch.interrupted || termEnded || !this.watchService) {
+        watch.interrupted = true;
+        return { ...overflow, batch: watchOverflow(watch.interrupted) };
       }
       if (this.isLeaseValid()) return this.watchService.readHeld(owner, watch.hostWatchId!);
       if (!(await this.renewWatchLease(watch.hostTerm, cancelled, budget))) return overflow;
@@ -860,10 +856,10 @@ export abstract class MultiTabCore implements FilesystemBackend {
     const entries: import("../../core/filesystem.js").WatchDrainEntry[] = [];
     for (const watch of this.localWatches.values()) {
       if (watch.closed || watch.localOwner !== owner) continue;
-      if (permanent || watch.hostTerm !== this.hostTerm) watch.overflowed = true;
-      entries.push({ id: watch.localWatchId, batch: { kind: "overflow", events: [] } });
+      if (permanent || watch.hostTerm !== this.hostTerm) watch.interrupted = true;
+      entries.push({ id: watch.localWatchId, batch: watchOverflow(watch.interrupted) });
     }
-    return { entries, more: false, hasEvents: false, release() {}, rollback() {} };
+    return { entries, more: false, needsSettlement: false, release() {}, rollback() {} };
   }
 
   protected async watchDrainHostAfterRenew(
@@ -899,10 +895,10 @@ export abstract class MultiTabCore implements FilesystemBackend {
     for (const entry of held.entries) {
       const local = this.hostWatchToLocal.get(entry.id);
       if (!local || local.closed || local.localOwner !== owner) continue;
-      if (local.overflowed || local.hostTerm !== this.hostTerm) {
-        local.overflowed = true;
+      if (local.interrupted || local.hostTerm !== this.hostTerm) {
+        local.interrupted = true;
         seen.add(local.localWatchId);
-        entries.push({ id: local.localWatchId, batch: { kind: "overflow", events: [] } });
+        entries.push({ id: local.localWatchId, batch: watchOverflow(local.interrupted) });
         continue;
       }
       seen.add(local.localWatchId);
@@ -917,25 +913,25 @@ export abstract class MultiTabCore implements FilesystemBackend {
       for (const watch of this.localWatches.values()) {
         if (watch.closed || watch.localOwner !== owner || seen.has(watch.localWatchId)) continue;
         if (
-          watch.overflowed ||
+          watch.interrupted ||
           watch.hostTerm !== this.hostTerm ||
           watch.hostWatchId === undefined
         ) {
-          watch.overflowed = true;
-          entries.push({ id: watch.localWatchId, batch: { kind: "overflow", events: [] } });
+          watch.interrupted = true;
+          entries.push({ id: watch.localWatchId, batch: watchOverflow(watch.interrupted) });
         }
       }
     }
     return {
       entries,
       more: held.more,
-      hasEvents: held.hasEvents,
+      needsSettlement: held.needsSettlement,
       release: held.release,
       rollback: held.rollback,
     };
   }
 
-  watchClose(owner: number, localWatchId: number): void {
+  watchClose(owner: number, localWatchId: number): void | Promise<void> {
     const watch = this.localWatches.get(localWatchId);
     if (!watch || watch.localOwner !== owner) return;
     watch.closed = true;
@@ -959,6 +955,7 @@ export abstract class MultiTabCore implements FilesystemBackend {
         kind: "watch-close",
         hostWatchId: watch.hostWatchId,
       });
+      return this.peerPendingWatchCloses.get(watch.hostWatchId)?.promise;
     }
   }
 

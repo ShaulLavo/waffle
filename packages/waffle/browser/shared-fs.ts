@@ -7,6 +7,12 @@ import {
 } from "../fs/publication-internal.js";
 import { MemoryBudget } from "../fs/shared/memory-budget.js";
 import type { OperationBinding } from "./operations/protocol.js";
+import {
+  RuntimeFilesystemWatches,
+  noWatchCallbacks,
+  type FilesystemWatchHandle,
+  type FilesystemWatchOptions,
+} from "../fs/watch/runtime-watch.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import {
   isRevoked,
@@ -36,6 +42,16 @@ import {
 import { createWorkspaceVfs } from "../fs/workspace/workspace.js";
 import type { WorkspaceVfs } from "../fs/workspace/workspace-types.js";
 import { FilesystemClient, resolveWriteFileMode, type WriteFileMode } from "../fs/client.js";
+import { rootedBinding } from "../fs/rooted.js";
+import {
+  rootedFilesystem,
+  rootedResult,
+  type PathStat,
+  type RootedFilesystem,
+  type StatOptions,
+} from "../fs/rooted-api.js";
+import { FilesystemWatch } from "../fs/watch.js";
+export type { PathStat, StatOptions } from "../fs/rooted-api.js";
 import {
   DurableWriteError,
   WRITE_FILE_DURABLE,
@@ -112,23 +128,6 @@ export interface RemoveCondition {
   /** Remove only a regular file whose bytes equal these. */
   readonly ifContent: Uint8Array;
 }
-export interface StatOptions {
-  /** Follow a final symbolic link. Defaults to true, matching POSIX `stat`; false matches `lstat`. */
-  readonly follow?: boolean;
-}
-/** Metadata for a single path without reading file bytes or enumerating directory children. */
-export interface PathStat {
-  readonly kind: "file" | "dir" | "socket" | "symlink";
-  readonly size: number;
-  readonly ino: number;
-  /** Times in whole milliseconds since 1970. */
-  readonly mtime: number;
-  readonly ctime: number;
-  readonly atime: number;
-  readonly mode: number;
-  readonly nlink: number;
-  readonly target?: string;
-}
 export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
 export const WORKSPACE_TAKEN_OVER =
@@ -182,6 +181,7 @@ export class SharedFilesystem {
   private socketAttachments = new Set<(error: Error) => void>();
   private fatal: Error | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
+  private watches?: RuntimeFilesystemWatches;
   private readonly readyWaiters = new Set<(state: SharedFilesystemState) => void>();
   private startupComplete = false;
   private cancellableStartup = false;
@@ -447,6 +447,7 @@ export class SharedFilesystem {
       ...(lockGrantedAt === undefined ? {} : { lockGrantedAt }),
     });
     this._state = state;
+    this.watches?.stateChanged(state);
     for (const notify of this.readyWaiters) notify(state);
     try {
       const pending = this.onStateChange?.(state);
@@ -832,6 +833,43 @@ export class SharedFilesystem {
   async stat(path: string, options?: StatOptions): Promise<PathStat | undefined> {
     await this.drain();
     return this.request("statPath", [path, options?.follow !== false]);
+  }
+  /** Bind the named directory and its filesystem incarnation in the owner. */
+  async bindRoot(path: string): Promise<RootedFilesystem> {
+    await this.drain();
+    const binding = await rootedResult(async () =>
+      rootedBinding(await this.request("bindRoot", [path])),
+    );
+    return rootedFilesystem(
+      binding,
+      async (operation, args) => {
+        await this.drain();
+        return this.request(operation, args);
+      },
+      (operation, args, bytes) => this.mutate(operation, args, bytes),
+    );
+  }
+  watch(path = "/", options: FilesystemWatchOptions = noWatchCallbacks): FilesystemWatchHandle {
+    this.watches ??= new RuntimeFilesystemWatches(
+      { open: () => this.openRootWatch(), stat: (name) => this.stat(name) },
+      this.state,
+    );
+    return this.watches.watch(path, options);
+  }
+  private async openRootWatch(): Promise<FilesystemWatch> {
+    const root = await this.request("preopen", ["/"]);
+    const id: number = await this.request("watchOpen", [root, true]);
+    return new FilesystemWatch(
+      {
+        connection: this.client.connection,
+        shared: this.client.shared,
+        asyncCall: (operation, args) => this.request(operation, args),
+      },
+      id,
+    );
+  }
+  stopWatches(): Promise<void> | undefined {
+    return this.watches?.stop(this.fatal ?? new Error("Filesystem is disposed"));
   }
   async lookup(path: string): Promise<Entry | undefined> {
     await this.drain();

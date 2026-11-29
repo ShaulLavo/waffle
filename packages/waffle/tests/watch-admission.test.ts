@@ -24,10 +24,6 @@ function fixture(fs = new MemFS()) {
   return { backend, service, handle, open, close };
 }
 
-function refusal(action: () => unknown, message: string): void {
-  expect(action).toThrow(expect.objectContaining({ errno: 6, message }));
-}
-
 function write(backend: MemoryBackend, path: string): void {
   backend.execute("writeFile", [path, false], empty);
 }
@@ -139,7 +135,7 @@ test("queue overflow affects only its slow watch while ring records remain compl
   }
 });
 
-test("129 unread ring records overflow every watch and last close permits a fresh baseline", () => {
+test("129 unread ring records allow a fresh baseline while old watches retain terminal reads", () => {
   const fs = new MemFS();
   fs.writeFile("/target", empty);
   const f = fixture(fs);
@@ -150,13 +146,19 @@ test("129 unread ring records overflow every watch and last close permits a fres
     f.backend.shared.mutate(undefined, undefined, () => {
       for (let index = 0; index < 129; index++) f.backend.shared.watch.change(identity);
     });
-    expect(f.service.read(1, first)).toEqual({ kind: "overflow", events: [] });
-    expect(f.service.read(2, second)).toEqual({ kind: "overflow", events: [] });
-    refusal(() => f.open("/target"), "watch metadata incomplete");
-    f.service.closeOwner(1);
-    f.service.closeOwner(2);
     const fresh = f.open("/target");
     expect(f.service.read(1, fresh)).toEqual({ kind: "events", events: [] });
+    expect(f.service.resources().subscriptions).toBe(1);
+    const held = f.service.drainHeld(1);
+    expect(held.entries).toEqual([{ id: first, batch: { kind: "overflow", events: [] } }]);
+    held.rollback();
+    expect(f.service.read(1, first)).toEqual({ kind: "overflow", events: [] });
+    expect(f.service.read(1, first)).toEqual({ kind: "closed", events: [] });
+    expect(f.service.read(2, second)).toEqual({ kind: "overflow", events: [] });
+    f.service.close(1, first);
+    f.service.close(1, first);
+    f.service.closeOwner(2);
+    expect(f.service.resources().subscriptions).toBe(1);
   } finally {
     f.close();
   }

@@ -1,8 +1,9 @@
 import type { ResolvedPath } from "../../core/index.js";
 import { fileTimeMs, isCooperativePath, retainCooperativePath } from "../../core/filesystem.js";
-import type { Node } from "../memory.js";
+import type { FileNode, Node } from "../memory.js";
 import { PersistentBackend } from "../persistent.js";
 import { FilesystemError, packedPathWireDelta } from "../protocol.js";
+import { ROOTED_READ_HEADER_BYTES } from "../rooted.js";
 import {
   BoundedWireBuilder,
   MAX_CONCURRENT_DOWNLOADS_PER_PEER,
@@ -20,6 +21,7 @@ import {
   guardedResolve,
   type GuardedLookup,
   type HostPeerSession,
+  type PeerFileRead,
 } from "./types.js";
 import { MultiTabHostSessions } from "./host-sessions.js";
 
@@ -432,7 +434,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
   protected async handleHostPeerReadFile(
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     reqId: number,
     reply: (
       partial: Omit<
@@ -465,22 +467,22 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
           persistent,
           session,
           admittedTerm,
-          path,
+          target,
           attempt,
           budget,
         );
         if (!admitted) {
-          await this.hooks.beforeHostReplyPublish?.("readFile", reqId);
+          await this.hooks.beforeHostReplyPublish?.(target.operation, reqId);
           await this.publishHostPeerMissingFile(session, admittedTerm, budget, reply);
           return;
         }
 
-        await this.hooks.beforeReadFileHydrate?.(path, attempt.fileId);
+        await this.hooks.beforeReadFileHydrate?.(target.path, attempt.fileId);
         const stillSame = await this.revalidatePeerReadFileBeforeHydrate(
           persistent,
           session,
           admittedTerm,
-          path,
+          target,
           attempt,
           budget,
         );
@@ -490,13 +492,13 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         }
 
         await persistent.ensureLoadedHandle(attempt.handle!);
-        await this.hooks.afterReadFilePrepare?.(path, attempt.fileId);
+        await this.hooks.afterReadFilePrepare?.(target.path, attempt.fileId);
 
         const outcome = await this.readHydratedPeerFile(
           persistent,
           session,
           admittedTerm,
-          path,
+          target,
           attempt,
           budget,
         );
@@ -506,14 +508,14 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         }
         if (outcome.kind === "missing") {
           releaseAttempt();
-          await this.hooks.beforeHostReplyPublish?.("readFile", reqId);
+          await this.hooks.beforeHostReplyPublish?.(target.operation, reqId);
           await this.publishHostPeerMissingFile(session, admittedTerm, budget, reply);
           return;
         }
 
         persistent.release(attempt.handle!);
         attempt.handle = undefined;
-        await this.hooks.beforeHostReplyPublish?.("readFile", reqId);
+        await this.hooks.beforeHostReplyPublish?.(target.operation, reqId);
         await this.publishHostPeerStagedBytes(
           session,
           admittedTerm,
@@ -528,6 +530,25 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         throw error;
       }
     }
+  }
+
+  private lookupPeerFile(
+    persistent: PersistentBackend,
+    target: PeerFileRead,
+  ): FileNode | undefined {
+    if (target.operation === "readFile") {
+      const node = persistent.resolveNodePublic(target.path);
+      return node?.kind === "file" ? node : undefined;
+    }
+    const handle = persistent.rootedFile(target.binding, target.path, target.follow);
+    if (handle === undefined) return;
+    const node = persistent.fs.nodeForHandle(handle);
+    if (node.kind !== "file") throw new FilesystemError(31);
+    return node;
+  }
+
+  private peerReadSize(target: PeerFileRead, size: number): number {
+    return target.operation === "rootedReadFile" ? size + ROOTED_READ_HEADER_BYTES : size;
   }
 
   protected publishHostPeerMissingFile(
@@ -570,7 +591,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     persistent: PersistentBackend,
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     attempt: { handle: number | undefined; reservedBytes: number; fileId: bigint },
     budget: LeaseRenewalBudget,
   ): Promise<boolean> {
@@ -578,14 +599,20 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
       this.enqueueHostSerial(() => {
         this.assertPeerAttempt(session, admittedTerm);
-        const node = persistent.resolveNodePublic(path);
-        if (!node || node.kind !== "file") return;
+        const node = this.lookupPeerFile(persistent, target);
+        if (!node) return;
         const h = persistent.fs.handleForNode(node);
+        if (target.operation === "rootedReadFile") persistent.evictCleanWhenCrowded(h);
         persistent.retain(h);
         attempt.handle = h;
         attempt.fileId = persistent.ensureIdentity(node).id;
         const estimatedSize = persistent.shared.info(h)?.size ?? node.size ?? node.data.byteLength;
-        attempt.reservedBytes = this.adjustPeerDownloadBudget(session, 0, estimatedSize, false);
+        attempt.reservedBytes = this.adjustPeerDownloadBudget(
+          session,
+          0,
+          this.peerReadSize(target, estimatedSize),
+          false,
+        );
         found = true;
       }),
     );
@@ -596,7 +623,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     persistent: PersistentBackend,
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     attempt: { handle: number | undefined; reservedBytes: number; fileId: bigint },
     budget: LeaseRenewalBudget,
   ): Promise<boolean> {
@@ -604,15 +631,15 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
       this.enqueueHostSerial(() => {
         this.assertPeerAttempt(session, admittedTerm);
-        const current = persistent.resolveNodePublic(path);
-        if (!current || current.kind !== "file") return;
+        const current = this.lookupPeerFile(persistent, target);
+        if (!current) return;
         if (persistent.ensureIdentity(current).id !== attempt.fileId) return;
         const currentSize =
           persistent.shared.info(attempt.handle!)?.size ?? current.size ?? current.data.byteLength;
         attempt.reservedBytes = this.adjustPeerDownloadBudget(
           session,
           attempt.reservedBytes,
-          currentSize,
+          this.peerReadSize(target, currentSize),
           false,
         );
         valid = true;
@@ -625,7 +652,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     persistent: PersistentBackend,
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     attempt: { handle: number | undefined; reservedBytes: number; fileId: bigint },
     budget: LeaseRenewalBudget,
   ): Promise<{ kind: "restart" } | { kind: "missing" } | { kind: "bytes"; bytes: Uint8Array }> {
@@ -636,8 +663,8 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
       this.enqueueHostSerial(() => {
         this.assertPeerAttempt(session, admittedTerm);
-        const current = persistent.resolveNodePublic(path);
-        if (!current || current.kind !== "file") {
+        const current = this.lookupPeerFile(persistent, target);
+        if (!current) {
           outcome = { kind: "missing" };
           return;
         }
@@ -649,9 +676,13 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         attempt.reservedBytes = this.adjustPeerDownloadBudget(
           session,
           attempt.reservedBytes,
-          actualSize,
+          this.peerReadSize(target, actualSize),
           true,
         );
+        if (target.operation === "rootedReadFile") {
+          outcome = { kind: "bytes", bytes: persistent.readVersionedFile(attempt.handle!) };
+          return;
+        }
         const out = new Uint8Array(actualSize);
         const bytes = out.subarray(0, persistent.shared.read(attempt.handle!, [out], 0));
         outcome = { kind: "bytes", bytes };

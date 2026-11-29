@@ -22,12 +22,25 @@ interface WatchClient {
 export class FilesystemWatch {
   private readonly client: WatchClient;
   private closed = false;
+  private closing?: Promise<void>;
   private waiting = false;
   private readonly abort = () => {
     void this.close().catch(() => {});
   };
   constructor(
+    client: WatchClient,
+    id: number,
+    signal?: AbortSignal,
+    onClose?: (watcher: FilesystemWatch) => void,
+  );
+  constructor(
     client: FilesystemClient,
+    id: number,
+    signal?: AbortSignal,
+    onClose?: (watcher: FilesystemWatch) => void,
+  );
+  constructor(
+    client: WatchClient,
     private readonly id: number,
     private readonly signal?: AbortSignal,
     private readonly onClose: (watcher: FilesystemWatch) => void = () => {},
@@ -39,7 +52,7 @@ export class FilesystemWatch {
   async read(): Promise<WatchBatch> {
     if (this.closed) return { kind: "closed", events: [] };
     if (isRevoked(this.client.connection)) {
-      await this.close();
+      this.stopReads();
       throw new FilesystemError(11);
     }
     try {
@@ -47,7 +60,7 @@ export class FilesystemWatch {
       return this.closed ? { kind: "closed", events: [] } : batch;
     } catch (error) {
       if (isRevoked(this.client.connection) && !this.closed) {
-        await this.close();
+        this.stopReads();
         throw error;
       }
       if (this.closed) return { kind: "closed", events: [] };
@@ -74,12 +87,22 @@ export class FilesystemWatch {
       if (waiting.async) await waiting.value;
     }
   }
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closing ??= this.closeSubscription().catch((error) => {
+      this.closing = undefined;
+      throw error;
+    }));
+  }
+  /** End the local wait before the owner starts the acknowledged close. */
+  stopReads(): void {
     if (this.closed) return;
     this.closed = true;
     this.signal?.removeEventListener("abort", this.abort);
     this.client.shared.watch.wake();
     this.onClose(this);
-    if (!isRevoked(this.client.connection)) await this.client.asyncCall("watchClose", [this.id]);
+  }
+  private async closeSubscription(): Promise<void> {
+    this.stopReads();
+    await this.client.asyncCall("watchClose", [this.id]);
   }
 }

@@ -1,4 +1,5 @@
 import { PersistentBackend } from "../persistent.js";
+import { rootedBinding, rootedPath } from "../rooted.js";
 import { FilesystemError, errno as errorToErrno, pack } from "../protocol.js";
 import { WatchService } from "../watch/watch-service.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
@@ -30,6 +31,7 @@ import {
   type LeaseRenewalBudget,
   watchLockRelease,
   type HostPeerSession,
+  type PeerFileRead,
   type PeerCreditSlot,
 } from "./types.js";
 import { MultiTabHostLocal } from "./host-local.js";
@@ -500,6 +502,10 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
   ): void {
     if (session.watchIds.delete(hostWatchId)) {
       this.watchService?.close(session.ownerId, hostWatchId);
+      for (const [ackId, entry] of session.heldWatches) {
+        if (entry.hostWatchId === hostWatchId)
+          this.hostProcessWatchAck(session, ackId, true, false);
+      }
     }
     if (batch) {
       session.pendingSettledWatchCloses.push(hostWatchId);
@@ -983,15 +989,17 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
 
     const { data, reservedUploadBytes } = this.consumeHostStagedUpload(session, msg);
     try {
-      if (msg.op === "readFile") {
-        await this.handleHostPeerReadFile(
-          session,
-          admittedTerm,
-          msg.args[0] as string,
-          msg.reqId,
-          reply,
-          budget,
-        );
+      if (msg.op === "readFile" || msg.op === "rootedReadFile") {
+        const target: PeerFileRead =
+          msg.op === "readFile"
+            ? { operation: msg.op, path: msg.args[0] as string }
+            : {
+                operation: msg.op,
+                binding: rootedBinding(msg.args[0]),
+                path: rootedPath(msg.args[1], true),
+                follow: msg.args[2] !== false,
+              };
+        await this.handleHostPeerReadFile(session, admittedTerm, target, msg.reqId, reply, budget);
         return;
       }
       if (msg.op === "readdir" || msg.op === "lookup" || msg.op === "listFiles") {
@@ -1209,10 +1217,15 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
       >,
     ) => void,
   ): void {
+    if (!session.watchIds.has(hostWatchId)) {
+      held.release();
+      reply({ ok: true, value: { kind: "closed", events: [] } });
+      return;
+    }
     const batch = held.batch;
     const encoded = pack(batch);
     let ackId: number | undefined;
-    if (batch.events.length > 0) {
+    if (held.needsSettlement) {
       ackId = this.nextWatchAckId++;
       session.heldWatches.set(ackId, { held, hostWatchId });
     } else {
@@ -1294,7 +1307,7 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
   protected abstract handleHostPeerReadFile(
     session: HostPeerSession,
     admittedTerm: bigint,
-    path: string,
+    target: PeerFileRead,
     reqId: number,
     reply: (
       partial: Omit<

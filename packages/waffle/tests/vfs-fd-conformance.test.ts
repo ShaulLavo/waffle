@@ -5,6 +5,8 @@ import { claimFileOffset, shareFileResource } from "../core/open-file.js";
 import { FilesystemClient, FilesystemCompletion } from "../fs/client.js";
 import { PAGE } from "../fs/protocol.js";
 import { CommandStdio } from "../proc/command-stdio.js";
+import { rootedFilesystem } from "../fs/rooted-api.js";
+import { rootedBinding } from "../fs/rooted.js";
 import { openVfsBackend, VFS_BACKEND_KINDS, type VfsBackendKind } from "./fixtures/vfs-backends.js";
 
 const encoder = new TextEncoder();
@@ -93,6 +95,120 @@ async function completeTryAppend(
 }
 
 describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKind) => {
+  test("rooted edits preserve guest changes, symlink policy, and exclusive names", async () => {
+    const env = await openVfsBackend(kind);
+    try {
+      const request = (op: string, args: unknown[], bytes?: Uint8Array) =>
+        env.client.asyncCall(op, args, bytes);
+      await request("writeFile", ["/outside.txt"], encoder.encode("untouched"));
+      await request("mkdirp", ["/root"]);
+      const root = rootedFilesystem(
+        rootedBinding(await request("bindRoot", ["/root"])),
+        request,
+        request,
+      );
+      const version = await root.writeFile("nested/file.txt", "first", { exclusive: true });
+      const initial = await root.readFile("nested/file.txt");
+      expect(initial?.version).toBe(version);
+      expect(initial?.bytes).toEqual(encoder.encode("first"));
+      await runInWorker({ scenario: "rooted-edit", connection: env.forkConnection() });
+      await expect(
+        root.writeFile("nested/file.txt", "editor", { ifVersion: version }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(root.move("nested/file.txt", "taken")).rejects.toMatchObject({ code: "exists" });
+      await expect(root.writeFile("outside", "edit")).rejects.toMatchObject({
+        code: "symbolic-link",
+      });
+      await expect(root.writeFile("outside", "edit", { follow: true })).rejects.toMatchObject({
+        code: "outside-root",
+      });
+      await expect(root.writeFile("../outside.txt", "edit")).rejects.toMatchObject({
+        code: "invalid-path",
+      });
+      const afterGuest = await root.readFile("inside");
+      expect(afterGuest?.bytes).toEqual(encoder.encode("guest"));
+      const edited = await root.writeFile("inside", "editor", {
+        follow: true,
+        ifVersion: afterGuest?.version,
+      });
+      const malformed = await Reflect.apply(root.remove, undefined, ["nested/file.txt", {}]).catch(
+        (error: unknown) => error,
+      );
+      expect(malformed).toMatchObject({ code: "invalid-path" });
+      let versionReads = 0;
+      const staleCondition = {
+        get ifVersion() {
+          return versionReads++ === 0 ? version : undefined;
+        },
+      };
+      expect(await Reflect.apply(root.remove, undefined, ["nested/file.txt", staleCondition])).toBe(
+        false,
+      );
+      expect(versionReads).toBe(1);
+      expect(await root.readFile("dangling/entry")).toBeUndefined();
+      const conflict = await root
+        .writeFile("dangling/entry", "editor", { ifVersion: edited })
+        .catch((error: unknown) => error);
+      expect(conflict).toMatchObject({ code: "conflict" });
+      expect(await root.remove("dangling/entry", { ifVersion: edited })).toBe(false);
+      expect(await root.stat("nested/file.txt")).toMatchObject({
+        kind: "file",
+        size: 6,
+        version: edited,
+      });
+      expect(await root.stat("outside", { follow: false })).toMatchObject({
+        kind: "symlink",
+        target: "../outside.txt",
+      });
+      expect(await root.remove("outside")).toBe(true);
+      expect(await request("readFile", ["/outside.txt"])).toEqual(encoder.encode("untouched"));
+      const upgrade = { ifSize: 0, ifSingleLink: true };
+      const linked = await root
+        .writeFile("linked", "marker", upgrade)
+        .catch((error: unknown) => error);
+      expect(linked).toMatchObject({ code: "conflict" });
+      expect((await root.readFile("alias"))?.bytes).toEqual(new Uint8Array());
+      expect(await root.remove("alias")).toBe(true);
+      const marker = await root.writeFile("linked", "marker", upgrade);
+      const reverted = await root.writeFile("linked", "", {
+        ifVersion: marker,
+        ifSingleLink: true,
+      });
+      expect(await root.remove("linked", { ifVersion: marker })).toBe(false);
+      expect(await root.remove("linked", { ifVersion: reverted })).toBe(true);
+      await root.writeFile("linked", "", { exclusive: true });
+      expect(await root.remove("linked", { ifVersion: reverted })).toBe(false);
+      await root.move("nested/file.txt", "renamed.txt");
+      expect(await root.readFile("nested/file.txt")).toBeUndefined();
+      expect((await root.readFile("renamed.txt"))?.bytes).toEqual(encoder.encode("editor"));
+    } finally {
+      await env.close();
+    }
+  });
+
+  test("a rooted handle cannot mutate a replacement directory", async () => {
+    const env = await openVfsBackend(kind);
+    try {
+      const request = (op: string, args: unknown[], bytes?: Uint8Array) =>
+        env.client.asyncCall(op, args, bytes);
+      await request("mkdirp", ["/root"]);
+      const root = rootedFilesystem(
+        rootedBinding(await request("bindRoot", ["/root"])),
+        request,
+        request,
+      );
+      await root.mkdirp("nested/path");
+      expect(await request("move", ["/root", "/detached"])).toBe(0);
+      await request("mkdirp", ["/root"]);
+      const failure = await root.writeFile("wrong.txt", "wrong").catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "stale-root" });
+      expect(await request("statPath", ["/root/wrong.txt"])).toBeUndefined();
+      expect(await request("statPath", ["/detached/nested/path"])).toMatchObject({ kind: "dir" });
+    } finally {
+      await env.close();
+    }
+  });
+
   test("WASI regular-file FD contract (open/read/empty-iovec/write/pread/pwrite/seek/allocate/times/links/unlink-open/large)", async () => {
     const env = await openVfsBackend(kind);
     try {
@@ -273,6 +389,29 @@ describe.each(VFS_BACKEND_KINDS)("VFS/FD conformance (%s)", (kind: VfsBackendKin
       await env.close();
     }
   });
+});
+
+test("persistent rooted reads reclaim committed file slots before registering cold entries", async () => {
+  const env = await openVfsBackend("persistent");
+  try {
+    const request = (operation: string, args: unknown[], data?: Uint8Array) =>
+      env.client.asyncCall(operation, args, data);
+    const empty = new Uint8Array();
+    for (let index = 0; index < 1030; index++) {
+      await env.backend.execute("writeFile", [`/root/file-${index}`], empty);
+    }
+    await request("flush", []);
+    expect(env.backend.resources?.().files).toBeGreaterThan(1024);
+    const root = rootedFilesystem(
+      rootedBinding(await request("bindRoot", ["/root"])),
+      request,
+      request,
+    );
+    expect((await root.readFile("file-1029"))?.bytes).toEqual(empty);
+    expect(env.backend.resources?.().files).toBeLessThan(1024);
+  } finally {
+    await env.close();
+  }
 });
 
 describe("MultiTabBackend cross-tab live freshness, failover, and diagnostic safety", () => {
