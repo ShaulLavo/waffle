@@ -83,7 +83,13 @@ export async function qualifyPython(
       assert.equal(JSON.stringify(env), expectedEnv, "Launcher mutated caller environment");
       const launched = launches.at(-1);
       check(launched, "Missing actual Python launch record");
-      assert.equal(launched.env.PWD, "/home/guest");
+      assert.equal(launched.cwd, "/home/guest");
+      assert.equal(
+        launched.env.PWD,
+        example.pwd === "stale" ? "/stale-directory" : undefined,
+        `${example.script}: caller PWD must be preserved`,
+      );
+      assert.equal("PWD" in launched.env, example.pwd === "stale");
       assert.equal(launched.env.TOKEN, "preserved");
       assert.deepEqual(launched.argv, [PYTHON_ARGV0].concat(argv.slice(1)));
       cold ||= requests.length;

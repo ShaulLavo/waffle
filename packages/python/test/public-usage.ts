@@ -73,7 +73,7 @@ export async function qualifyPublicUsage(
     const launched = launches.at(-1);
     if (!launched) throw new Error("Missing Python launch");
     assert.equal(launched.cwd, cwd, `${example.name}: cwd`);
-    assert.equal(launched.env.PWD, cwd, `${example.name}: PWD`);
+    assert.equal(launched.env.PWD, "/stale-directory", `${example.name}: PWD preserved`);
     assert.equal(launched.env.TOKEN, "preserved", `${example.name}: caller env`);
     assert.deepEqual(launched.argv, [PYTHON_ARGV0].concat(argv.slice(1)), `${example.name}: argv`);
     results.push({ name: example.name, ...actual });

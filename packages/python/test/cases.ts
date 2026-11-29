@@ -16,8 +16,22 @@ export const cases = [
     pwd: "stale",
   },
   { script: "exit.py", args: [], status: 7, stdout: "out\n", stderr: "err\n", pwd: "absent" },
-  { script: "cwd.py", args: [], status: 0, stdout: "/home/guest\n", stderr: "", pwd: "absent" },
-  { script: "cwd.py", args: [], status: 0, stdout: "/home/guest\n", stderr: "", pwd: "stale" },
+  {
+    script: "cwd.py",
+    args: [],
+    status: 0,
+    stdout: "/home/guest\nNone\n",
+    stderr: "",
+    pwd: "absent",
+  },
+  {
+    script: "cwd.py",
+    args: [],
+    status: 0,
+    stdout: "/home/guest\n/stale-directory\n",
+    stderr: "",
+    pwd: "stale",
+  },
 ] as const;
 
 export const sources: Record<string, string> = {
@@ -26,7 +40,7 @@ export const sources: Record<string, string> = {
   "stdlib.py":
     "import json, math\nfrom pathlib import Path\nPath('created.json').write_text(json.dumps({'answer': 42, 'square': math.isqrt(2401)}))\nprint(Path('created.json').read_text())\nprint('stdlib file written')\n",
   "exit.py": "import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(7)\n",
-  "cwd.py": "import os\nprint(os.getcwd())\n",
+  "cwd.py": "import os\nprint(os.getcwd())\nprint(os.environ.get('PWD'))\n",
 };
 
 export type PublicUsageCase =

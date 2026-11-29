@@ -31,23 +31,35 @@ import {
   verifyWasiGuest,
   wasiBuildConfiguration,
   wasiSysrootCommand,
+  wasiTarget,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
+import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 
 const root = resolve(import.meta.dirname, "..");
 export const repositoryRoot = resolve(root, "../..");
 export const familyTargetRoot = resolve(root, ".build/python");
 const waffleSourceRoot = resolve(repositoryRoot, "packages/waffle");
+export const pythonStartupRouteId = "python-cpython-c" as const;
+export const commandHarness = resolve(repositoryRoot, "tools/program-wasi-command.ts");
 export const familyRecipe = {
   root: repositoryRoot,
   waffle: waffleSourceRoot,
 } satisfies WasiBuildRecipe;
 const buildPrefix = "cross-build/wasm32-wasip1";
 
+export function pythonHostRunnerTemplate(
+  nodeExecutable = process.execPath,
+  harness = commandHarness,
+): string {
+  return `${nodeExecutable} --disable-warning=ExperimentalWarning ${harness} --cwd / --argv0 {ARGV0} --dir /={CHECKOUT} --`;
+}
+
 export function pythonBuildRecipe(
   sdk: string,
   sysroot: string,
   env: NodeJS.ProcessEnv = process.env,
+  cLinkFlags: readonly string[] = [resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o")],
 ) {
   const nativeEnv: NodeJS.ProcessEnv = {
     ...env,
@@ -62,13 +74,24 @@ export function pythonBuildRecipe(
     ...nativeEnv,
     CFLAGS: `${flags} ${programCOptimizationFlags.join(" ")}`,
     CPPFLAGS: flags,
-    LDFLAGS: `${flags} ${programCOptimizationFlags.join(" ")} -Wl,--max-memory=268435456`,
+    LDFLAGS: [flags]
+      .concat(programCOptimizationFlags, ["-Wl,--max-memory=268435456"], cLinkFlags)
+      .join(" "),
   };
   return [
     { args: ["configure-build-python", "--", "--config-cache"], env: nativeEnv },
     { args: ["make-build-python"], env: nativeEnv },
     { args: ["pythoninfo-build"], env: nativeEnv },
-    { args: ["configure-host", "--", "--config-cache"], env: hostEnv },
+    {
+      args: [
+        "configure-host",
+        "--host-runner",
+        pythonHostRunnerTemplate(),
+        "--",
+        "--config-cache",
+      ],
+      env: hostEnv,
+    },
     { args: ["make-host"], env: nativeEnv },
     { args: ["pythoninfo-host"], env: nativeEnv },
   ];
@@ -209,12 +232,28 @@ export function validatePythonPayload(directory: string): PythonPayloadManifest 
   return { format: 1, cpython: pythonSource.revision, argv0: pythonSource.argv0, files };
 }
 
+function assertPythonProducerReceipt(receipt: Record<string, unknown>) {
+  assert.equal(receipt.cpython, pythonSource.revision);
+  assert.equal(receipt.startupRouteId, pythonStartupRouteId, "Python startup route identity");
+  assert.equal(receipt.commandCwd, "shared", "Python shared command-cwd startup provenance");
+  assert.deepEqual(receipt.appliedPatches, [], "Python upstream source patch provenance");
+  assert.equal(receipt.sourcePatch, undefined, "Legacy Python PWD startup patch must be absent");
+}
+
+function guestVerification(sdk?: string) {
+  return sdk === undefined
+    ? { commandCwd: "shared" as const }
+    : { sdk, commandCwd: "shared" as const };
+}
+
 export function stagePythonArtifact(source: string, output: string, sdk?: string) {
   const manifest = validatePythonPayload(source);
-  verifyWasiGuest(resolve(source, "python.wasm"), sdk === undefined ? {} : { sdk });
+  const wasmPath = resolve(source, "python.wasm");
+  const verification = guestVerification(sdk);
+  verifyWasiGuest(wasmPath, verification);
+  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], sdk ? { sdk } : {});
   const receipt = object(JSON.parse(readFileSync(resolve(source, "python-build.json"), "utf8")));
-  assert.equal(receipt.cpython, pythonSource.revision);
-  assert.deepEqual(receipt.sourcePatch, pythonSource.patch, "Python startup patch provenance");
+  assertPythonProducerReceipt(receipt);
   const assets = object(receipt.assets);
   assert.deepEqual(Object.keys(assets).sort(), [
     "python-licenses.json",
@@ -234,9 +273,9 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
     .concat(["python-build.json"]))
     copyFileSync(resolve(source, name), resolve(output, name));
   stageProgram(
-    resolve(source, "python.wasm"),
+    wasmPath,
     resolve(output, "python.wasm"),
-    sdk === undefined ? {} : { sdk },
+    verification,
     resolve(source, "python-build.json"),
   );
   cpSync(resolve(source, "python-files"), tree, {
@@ -256,6 +295,7 @@ import assert from "node:assert/strict";
 import {dirname,resolve} from "node:path";
 import {readFileSync} from "node:fs";
 import {Wasi,MemFS} from ${JSON.stringify(pathToFileURL(api).href)};
+import {commandCwdImport} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
 const output=process.argv[1];
 const module=new WebAssembly.Module(readFileSync(resolve(output,"python.wasm")));
 const fs=new MemFS();
@@ -269,22 +309,27 @@ for(const [path,text] of Object.entries(${JSON.stringify(pythonGuestFiles)})) {
 function run(fixture) {
   const out=[],err=[];
   let input=Buffer.from(fixture.input??"");
-  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env:{PYTHONDONTWRITEBYTECODE:"1",PWD:"/"},fs,preopens:{"/":"/"},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
+  let memory;
+  const cwd=fixture.cwd??"/";
+  const env={PYTHONDONTWRITEBYTECODE:"1",...(fixture.env??{})};
+  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:{cwd:commandCwdImport(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc.cwd");return memory;},cwd)}},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
   try {
     const imports=wasi.imports(module);
     for(const entry of WebAssembly.Module.imports(module)) {
       assert.equal(entry.kind,"function");
+      assert.ok(entry.module==="wasi_snapshot_preview1"||(entry.module==="runtime_proc"&&entry.name==="cwd"),entry.module+"."+entry.name);
       assert.equal(typeof imports[entry.module]?.[entry.name],"function",entry.module+"."+entry.name);
     }
     const instance=new WebAssembly.Instance(module,imports);
     assert.ok(instance.exports.memory instanceof WebAssembly.Memory);
-    const initialMemoryBytes=instance.exports.memory.buffer.byteLength;
+    memory=instance.exports.memory;
+    const initialMemoryBytes=memory.buffer.byteLength;
     const status=wasi.start(instance);
     const stdout=Buffer.concat(out).toString(),stderr=Buffer.concat(err).toString();
     assert.equal(status,fixture.status,stderr);
     assert.equal(stdout,fixture.stdout);
     assert.equal(stderr,fixture.stderr??"");
-    return {argv:fixture.args,status,stdout,stderr,initialMemoryBytes,finalMemoryBytes:instance.exports.memory.buffer.byteLength};
+    return {argv:fixture.args,cwd,env,status,stdout,stderr,initialMemoryBytes,finalMemoryBytes:memory.buffer.byteLength};
   } finally {wasi.descriptors.dispose();}
 }
 const qualification=${JSON.stringify(pythonUsageCases())}.map(run);
@@ -311,30 +356,48 @@ async function auditWaffle(work: string, output: string) {
   const script = pythonAuditScript(api, runtimeIdentity);
   return object(
     JSON.parse(
-      execFileSync(process.execPath, ["--input-type=module", "-e", script, output], {
-        encoding: "utf8",
-      }),
+      execFileSync(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script, output],
+        {
+          encoding: "utf8",
+        },
+      ),
     ),
   );
 }
 
+interface PythonUsageCase {
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly input?: string;
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr?: string;
+}
+
 const pythonGuestFiles = {
+  "/input.txt": "wrong root decoy\n",
   "/home/guest/input.txt": "payload input\n",
   "/home/guest/python-case.py":
     'import pathlib,sys\nprint(sys.argv)\ndata=pathlib.Path("/home/guest/input.txt").read_text()\nprint(data,end="")\npathlib.Path("/home/guest/result.txt").write_text(data.upper())\nprint("script-stderr",file=sys.stderr)\nsys.exit(7)\n',
+  "/home/guest/資料 cwd/input file.txt": "utf8 payload\n",
+  "/home/guest/資料 cwd/資料 dir/relative-case.py":
+    'import os,pathlib\nprint(os.getcwd())\nprint(os.environ.get("PWD"))\nprint(pathlib.Path("input file.txt").read_text(),end="")\n',
 };
 
-function pythonUsageCases() {
+function pythonUsageCases(): readonly PythonUsageCase[] {
   return [
     { args: ["--version"], status: 0, stdout: "Python 3.15.2\n" },
     {
       args: [
         "-c",
-        'import json,os,sys,sysconfig; print(sys.version.split()[0]); print(json.dumps({"ok":True})); print(os.getcwd()); print(sysconfig.get_python_version()); print(sysconfig.get_config_var("HOST_GNU_TYPE")); print(sysconfig.get_config_var("MACHDEP")); print(sys.executable); print(sys.argv)',
+        'import json,os,sys,sysconfig; print(sys.version.split()[0]); print(json.dumps({"ok":True})); print(os.getcwd()); print(os.environ.get("PWD")); print(sysconfig.get_python_version()); print(sysconfig.get_config_var("HOST_GNU_TYPE")); print(sysconfig.get_config_var("MACHDEP")); print(sys.executable); print(sys.argv)',
         "alpha",
       ],
       status: 0,
-      stdout: `3.15.2\n{"ok": true}\n/\n3.15\nwasm32-unknown-wasip1\nwasi\n${pythonSource.argv0}\n['-c', 'alpha']\n`,
+      stdout: `3.15.2\n{"ok": true}\n/\nNone\n3.15\nwasm32-unknown-wasip1\nwasi\n${pythonSource.argv0}\n['-c', 'alpha']\n`,
     },
     {
       args: [
@@ -352,10 +415,26 @@ function pythonUsageCases() {
       stdout: "['/home/guest/python-case.py', 'alpha']\npayload input\n",
       stderr: "script-stderr\n",
     },
+    {
+      cwd: "/home/guest",
+      args: [
+        "-c",
+        'import os,pathlib; print(os.getcwd()); print(os.environ.get("PWD")); print(pathlib.Path("input.txt").read_text(),end="")',
+      ],
+      status: 0,
+      stdout: "/home/guest\nNone\npayload input\n",
+    },
+    {
+      cwd: "/home/guest/資料 cwd",
+      env: { PWD: "/stale-directory" },
+      args: ["資料 dir/relative-case.py"],
+      status: 0,
+      stdout: "/home/guest/資料 cwd\n/stale-directory\nutf8 payload\n",
+    },
   ];
 }
 
-function qualifyPythonWasmtime(output: string) {
+function qualifyPythonCommand(output: string) {
   const scratchParent = resolve(root, ".build");
   mkdirSync(scratchParent, { recursive: true });
   const scratch = mkdtempSync(resolve(scratchParent, "python-qualification-"));
@@ -366,20 +445,21 @@ function qualifyPythonWasmtime(output: string) {
       mkdirSync(dirname(destination), { recursive: true });
       writeFileSync(destination, text);
     }
-    const args = [
-      "run",
-      "--argv0",
-      pythonSource.argv0,
-      "--dir",
-      `${scratch}::/`,
-      "--env",
-      "PYTHONDONTWRITEBYTECODE=1",
-      "--env",
-      "PWD=/",
-      resolve(output, "python.wasm"),
-    ];
     const results = pythonUsageCases().map((fixture) => {
-      const result = spawnSync("wasmtime", args.concat(fixture.args), {
+      const cwd = fixture.cwd ?? "/";
+      const env = { PYTHONDONTWRITEBYTECODE: "1", ...(fixture.env ?? {}) };
+      const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+      const args = [
+        "--disable-warning=ExperimentalWarning",
+        commandHarness,
+        "--cwd",
+        cwd,
+        "--argv0",
+        pythonSource.argv0,
+        "--dir",
+        `/=${scratch}`,
+      ].concat(envArgs, ["--", resolve(output, "python.wasm")], fixture.args);
+      const result = spawnSync(process.execPath, args, {
         input: fixture.input,
         encoding: "utf8",
       });
@@ -389,6 +469,8 @@ function qualifyPythonWasmtime(output: string) {
       assert.equal(result.stderr, fixture.stderr ?? "");
       return {
         argv: fixture.args,
+        cwd,
+        env,
         status: result.status,
         stdout: result.stdout,
         stderr: result.stderr,
@@ -476,16 +558,17 @@ async function runPythonBuild(output: string, work: string) {
   const { source, initialLib } = await preparePythonSource(root, work);
   const [command, args] = wasiSysrootCommand(familyRecipe);
   execFileSync(command, args, { cwd: repositoryRoot, env, stdio: "inherit" });
-  const config = wasiBuildConfiguration({ ...familyRecipe, env });
+  const config = wasiBuildConfiguration({ ...familyRecipe, env }, { commandCwd: true });
   for (const library of [
     "libc.a",
+    "waffle-command-cwd.o",
     "libwasi-emulated-signal.a",
     "libwasi-emulated-getpid.a",
     "libwasi-emulated-process-clocks.a",
   ]) {
     assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1", library)), library);
   }
-  const recipe = pythonBuildRecipe(config.sdk, config.sysroot, env);
+  const recipe = pythonBuildRecipe(config.sdk, config.sysroot, env, config.cLinkFlags);
   for (const step of recipe) {
     execFileSync("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {
       cwd: source,
@@ -495,7 +578,10 @@ async function runPythonBuild(output: string, work: string) {
   }
   const host = resolve(source, buildPrefix);
   const guest = resolve(host, "python.wasm");
-  verifyWasiGuest(guest, { sdk: config.sdk });
+  verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });
+  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath: guest }], {
+    sdk: config.sdk,
+  });
   mkdirSync(output, { recursive: true });
   copyFileSync(guest, resolve(output, "python.wasm"));
   stagePythonPayload(initialLib, host, output);
@@ -507,12 +593,16 @@ async function runPythonBuild(output: string, work: string) {
 
 async function qualifyPythonArtifact(output: string, work: string, nativeOracle: unknown = null) {
   auditWaffleSource(repositoryRoot);
-  const config = wasiBuildConfiguration(familyRecipe);
-  const recipe = pythonBuildRecipe(config.sdk, config.sysroot);
-  verifyWasiGuest(resolve(output, "python.wasm"), { sdk: config.sdk });
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
+  const recipe = pythonBuildRecipe(config.sdk, config.sysroot, process.env, config.cLinkFlags);
+  const wasmPath = resolve(output, "python.wasm");
+  verifyWasiGuest(wasmPath, { sdk: config.sdk, commandCwd: "shared" });
+  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], {
+    sdk: config.sdk,
+  });
   const manifest = validatePythonPayload(output);
   const audit = await auditWaffle(work, output);
-  const qualification = qualifyPythonWasmtime(output);
+  const qualification = qualifyPythonCommand(output);
   const assets = Object.fromEntries(
     ["python.wasm", "python-stdlib.json", "python.NOTICES.txt", "python-licenses.json"].map(
       (name) => [name, sha256(readFileSync(resolve(output, name)))],
@@ -521,7 +611,9 @@ async function qualifyPythonArtifact(output: string, work: string, nativeOracle:
   const receipt = {
     cpython: pythonSource.revision,
     source: pythonSource,
-    sourcePatch: pythonSource.patch,
+    appliedPatches: [],
+    startupRouteId: pythonStartupRouteId,
+    commandCwd: "shared",
     waffle: audit.waffle,
     sdk: readFileSync(resolve(config.sdk, "VERSION"), "utf8"),
     sysrootRecipe: config.identity,
@@ -541,7 +633,7 @@ async function qualifyPythonArtifact(output: string, work: string, nativeOracle:
     nativeOracle,
     qualificationTools: {
       node: process.version,
-      wasmtime: execFileSync("wasmtime", ["--version"], { encoding: "utf8" }).trim(),
+      commandHarness: "tools/program-wasi-command.ts",
       buildDriverPython: execFileSync("python3", ["--version"], { encoding: "utf8" }).trim(),
     },
     transfer: {
@@ -569,8 +661,7 @@ export async function qualifyExistingPythonArtifact(options: {
 }) {
   const original = readFileSync(resolve(options.artifact, "python-build.json"));
   const producer = object(JSON.parse(original.toString()));
-  assert.equal(producer.cpython, pythonSource.revision);
-  assert.deepEqual(producer.sourcePatch, pythonSource.patch);
+  assertPythonProducerReceipt(producer);
   for (const [name, hash] of Object.entries(object(producer.assets)))
     assert.equal(sha256(readFileSync(resolve(options.artifact, name))), hash, name);
   const qualification = await qualifyPythonArtifact(

@@ -6,7 +6,6 @@ import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-too
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
   | "legacy-pwd-adapter"
-  | "legacy-pwd-adapter-and-launcher-override"
   | "legacy-pwd-adapter-cooperative"
   | "missing-cwd-startup";
 
@@ -277,22 +276,15 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     producer: "c-command",
     commands: ["python"],
     buildRoute: "packages/python/scripts/build-python.ts",
-    status: "pending-cutover",
-    legacyAdapter: "legacy-pwd-adapter-and-launcher-override",
-    legacyEvidence: [
-      {
-        file: "packages/python/patches/cpython-wasi-cwd.patch",
-        pattern: /getenv\("PWD"\)/,
-        description: "CPython patch still sets cwd from PWD",
-      },
-      {
-        file: "packages/python/src/launcher.ts",
-        pattern: /PWD:\s*context\.request\.cwd/,
-        description: "Python launcher still overrides env.PWD with request.cwd",
-      },
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/python/scripts/build-python.ts",
+      "packages/python/scripts/python-source.ts",
+      "packages/python/src/index.ts",
+      "packages/python/src/install.ts",
     ],
-    cutoverNote:
-      "Cut over CPython to waffle-command-cwd.o where its executor provides runtime_proc.cwd, deleting cpython-wasi-cwd.patch PWD logic and launcher.ts PWD override.",
+    note: "Unmodified upstream CPython 3.15.2 links shared waffle-command-cwd.o; private PWD chdir startup patch and launcher.ts PWD override were removed, and host-runner/standalone checks run through tools/program-wasi-command.ts.",
   },
 
   // Maintained Rust Preview 1 command producers (subsequent cutover PRs dependent on this foundation)

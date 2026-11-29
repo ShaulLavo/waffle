@@ -29,6 +29,7 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("grep-freebsd-c")?.status, "shared-crt");
   assert.equal(byId.get("awk-onetrueawk-c")?.status, "shared-crt");
   assert.equal(byId.get("diffutils-gnu-c")?.status, "shared-crt");
+  assert.equal(byId.get("python-cpython-c")?.status, "shared-crt");
   assert.equal(byId.get("findutils-find-rust")?.status, "shared-crt");
   assert.equal(byId.get("findutils-xargs-rust")?.status, "shared-crt");
   assert.equal(byId.get("sed-uutils-rust")?.status, "shared-crt");
