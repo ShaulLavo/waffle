@@ -1,7 +1,7 @@
 import { allocateSharedControl } from "../memory/control.js";
 import type { OperationWriter } from "../browser/operations/writer.js";
 import type { WalkPlan, WalkCursor, WalkPage, WalkPageOptions } from "./walk.js";
-import { FilesystemWatch, type WatchOptions } from "./watch.js";
+import { FilesystemWatch, detachFilesystemWatch, type WatchOptions } from "./watch.js";
 import { checkDirectoryPage } from "./directory-pages.js";
 import { DirtyCapacityError } from "./dirty-admission.js";
 import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachment.js";
@@ -1360,7 +1360,7 @@ export class FilesystemClient implements FileSystem {
   async watch(handle: FileHandle, options: WatchOptions = {}): Promise<FilesystemWatch> {
     if (options.signal?.aborted) throw new FilesystemError(11);
     const id: number = await this.asyncCall("watchOpen", [handle, options.recursive ?? false]);
-    if (isRevoked(this.connection)) throw new FilesystemError(11);
+    if (this.disposed || isRevoked(this.connection)) throw new FilesystemError(11);
     const watcher = new FilesystemWatch(this, id, options.signal, (closed) =>
       setDelete(this.watchers, closed),
     );
@@ -1368,9 +1368,7 @@ export class FilesystemClient implements FileSystem {
     return watcher;
   }
   private clearDisposedCaches(): void {
-    setForEach(this.watchers, (watcher) => {
-      void watcher.close();
-    });
+    setForEach(this.watchers, detachFilesystemWatch);
     mapClear(this.ioPreparations);
     mapClear(this.stagedWrites);
     this.stagedHandles = new SetConstructor();
