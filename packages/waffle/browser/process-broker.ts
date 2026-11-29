@@ -36,22 +36,11 @@ import {
 } from "../memory/declarations.js";
 import type { Preview1Network } from "./preview1-network-types.js";
 import {
-  prepareTerminalDescendant,
-  terminalPreparationReceipt,
-  type TerminalAuthority,
-  type TerminalControlTurn,
-  type TerminalControlReceipt,
-  type TerminalResult,
-  type TerminalFailure,
-} from "./terminal-session.js";
-import {
   atomicsWaitAsync,
   atomicsLoad,
   BigInt64ArrayConstructor,
   reflectApply,
-  observeRejectedPromise,
   isInstance,
-  PromiseConstructor,
 } from "../proc/intrinsics.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import { yieldTask } from "./yield-task.js";
@@ -78,6 +67,7 @@ import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import { WorkerExecutableAccess, rejectWorkerAccess } from "../proc/worker-access.js";
 import {
   directoryGroups,
+  type directoryJob,
   directoryCapacity,
   collectDirectoryJob,
   idleDirectoryAdmission,
@@ -87,7 +77,6 @@ import {
   peekDirectoryJob,
   peekDirectoryProcess,
   isCollectedProcess,
-  wakeDirectory,
 } from "../proc/directory.js";
 import {
   type ControlCells,
@@ -181,6 +170,18 @@ import type {
 } from "./operations/protocol.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 
+import {
+  captureDescendantPreparation,
+  RootDescendantPreparations,
+  type RootDescendantPreparation,
+} from "./terminal/descendant-preparation.js";
+
+export type {
+  RootDescendantPreparation,
+  RootPreparationCompletion,
+  RuntimeDescendant,
+} from "./terminal/descendant-preparation.js";
+
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   connect(
@@ -243,29 +244,6 @@ export interface RootMemoryGroupMember {
   /** The embedder proved its root worker physically stopped. Idempotent. */
   stopped(): void;
 }
-/** A reserved, admitted descendant of a runtime root whose adapter has not launched. */
-export interface RuntimeDescendant {
-  readonly pid: number;
-  readonly parentPid: number;
-  readonly job: number;
-  /** A frozen structured clone of the spawn's metadata without the runtime-owned `filesystem`
-   * and `pipeRegistry` fields. Inherited fields are the parent's claims, not membership. */
-  readonly data: Readonly<Record<string, unknown>>;
-}
-export type RootPreparationCompletion =
-  | { readonly kind: "rolled-back"; readonly receipt: TerminalControlReceipt }
-  | {
-      readonly kind: "committed";
-      readonly entry: "not-entered" | "adapter-invoked";
-      readonly receipt: TerminalControlReceipt;
-    };
-export interface RootDescendantPreparation {
-  readonly terminal: TerminalAuthority;
-  /** Synchronous, once under a granted root turn; publish local maps with turn.publish. */
-  run(descendant: RuntimeDescendant, turn: TerminalControlTurn): TerminalResult<void>;
-  /** Once before onChildExit/retirement can run. Committed means exit cleanup owns membership. */
-  settled?(descendant: RuntimeDescendant, completion: RootPreparationCompletion): undefined;
-}
 export interface RuntimeRootOptions {
   readonly memory: readonly MemoryDeclaration[] | "group";
   readonly signalDelegation?: SignalDelegation;
@@ -321,22 +299,6 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
   wake?(): void;
   executableName?(name: string): string;
 }
-interface DescendantHook {
-  readonly prepare: NonNullable<RuntimeRootOptions["prepareDescendant"]>;
-  readonly directory: string;
-}
-interface PendingPreparation {
-  readonly pid: number;
-  readonly rootPid: number;
-  readonly observation: ProcessObservationTransfer;
-  readonly controller: AbortController;
-  readonly settled: Promise<void>;
-  phase: "preparing" | "handed-off" | "settling" | "settled";
-  receipt: TerminalControlReceipt;
-  entry: "not-entered" | "adapter-invoked";
-  finish(): void;
-}
-const reservedDescendantData = ["filesystem", "pipeRegistry"];
 /** Latest sampled linear-memory bytes, retained until successful physical cleanup. */
 export interface WorkerMemoryObservation {
   readonly pid: number;
@@ -465,6 +427,32 @@ function senderRevoked(
   return result?.kind === "signaled" || (!result && filesystemRevoked);
 }
 
+function senderRejection(
+  suspended: boolean,
+  sender: WorkerProcessTransport | undefined,
+  result: ProcessExit | null,
+  stopping: boolean,
+): ProcessAdmissionEvent["reason"] {
+  if (suspended) return "broker-disposed";
+  if (!sender) return "unknown-sender";
+  if (result?.kind === "signaled") return "sender-signaled";
+  if (stopping) return "external-rejection";
+  return "sender-revoked";
+}
+
+function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
+  if (value instanceof TaggedCells) return value;
+  if (value instanceof Int32Array) return value;
+  return new Int32Array(value ?? allocateSharedControl(4));
+}
+
+function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
+  const memories = moduleMemoryDeclarations(options.request.module);
+  if (options.memoryGroup) return { kind: "declared", memories: options.memories ?? [] };
+  if (memories) return { kind: "declared", memories: memories.concat(options.memories ?? []) };
+  return { kind: "undeclared" };
+}
+
 interface CommandRootState {
   readonly root: WorkerProcessTransport;
   readonly programs: CommandPrograms;
@@ -476,7 +464,15 @@ interface CommandRootState {
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
   private suspended = false;
-  private readonly pendingPreparations = new Set<PendingPreparation>();
+  private readonly preparations = new RootDescendantPreparations({
+    root: (pid) => this.roots.get(pid),
+    generation: (pid) => this.options.table.get(pid)?.image.generation,
+    suspended: () => this.suspended,
+    retainRoot: (pid) => this.retainRoot(pid),
+    launch: (context) => this.launchAdapter(context),
+    onSettled: () => this.groups?.settleStopping(),
+    report: (error) => this.report(error),
+  });
   private readonly retirementGate = Promise.withResolvers<void>();
   private disposing?: Promise<void>;
   private activation?: Promise<ProcessSupervisor>;
@@ -509,7 +505,6 @@ export class BrowserProcessBroker {
   private pendingLaunches?: Map<number, PendingLaunch>;
   private readonly settledGroupAcquisitions = new Set<string>();
   private readonly groupAdmissionWatches = new Map<SharedArrayBuffer, Int32Array>();
-  private readonly descendantHooks = new Map<number, DescendantHook>();
   private readonly outputs = new Map<number, TerminalOutputDelivery | undefined>();
   /** Each root's terminal output: live writers and stopped writers' accepted bytes. */
   private readonly terminalOutputs = new Map<number, TerminalOutputBudget>();
@@ -663,165 +658,7 @@ export class BrowserProcessBroker {
   private async launchPrepared(
     context: ProcessContext | CommandProcessContext,
   ): Promise<ProcessHandle> {
-    const descendant = this.descendant(context.pid);
-    if (!descendant) return this.launchAdapter(context);
-    return this.prepareDescendant(context, descendant.hook, descendant.transport);
-  }
-  /** Required preparation is captured before any asynchronous acquisition. */
-  private descendant(pid: number) {
-    const transport = this.transport.get(pid);
-    if (!transport) return undefined;
-    const { rootPid } = workerProcessState(transport);
-    const hook = rootPid === pid ? undefined : this.descendantHooks.get(rootPid);
-    if (!hook || hook.directory !== workerProcessDirectoryId(transport)) return undefined;
-    return { hook, transport };
-  }
-  private preparationFailure(
-    context: ProcessContext | CommandProcessContext,
-    hook: DescendantHook,
-    rootPid: number,
-  ): TerminalFailure | undefined {
-    if (this.suspended || this.descendantHooks.get(rootPid) !== hook) return "CANCELED";
-    if (
-      this.options.table.get(context.pid)?.image.generation !== context.generation ||
-      readOutcome(context.outcome)
-    )
-      return "CANCELED";
-    const root = this.roots.get(rootPid);
-    if (!root || readOutcome(workerProcessState(root).signals.outcome)) return "PROCESS_GONE";
-    return undefined;
-  }
-  private beginPreparation(
-    context: ProcessContext | CommandProcessContext,
-    rootPid: number,
-    initial: TerminalControlReceipt,
-    hook: DescendantHook,
-    descendant: RuntimeDescendant,
-  ): PendingPreparation {
-    const controller = new AbortController();
-    const release = this.retainRoot(rootPid);
-    let settle!: () => void;
-    const settled = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
-    const record: PendingPreparation = {
-      pid: context.pid,
-      rootPid,
-      observation: context.observation,
-      controller,
-      settled,
-      phase: "preparing",
-      receipt: initial,
-      entry: "not-entered",
-      finish: () => {
-        if (record.phase === "settled" || record.phase === "settling") return;
-        record.phase = "settling";
-        const completion: RootPreparationCompletion =
-          record.receipt.phase === "committed"
-            ? { kind: "committed", entry: record.entry, receipt: record.receipt }
-            : { kind: "rolled-back", receipt: record.receipt };
-        try {
-          const notification: unknown = hook.prepare.settled?.(descendant, completion);
-          if (notification !== undefined) {
-            if (isInstance(notification, PromiseConstructor)) observeRejectedPromise(notification);
-            throw new TypeError("preparation settlement must return undefined synchronously");
-          }
-        } catch (error) {
-          this.report(error);
-        } finally {
-          this.pendingPreparations.delete(record);
-          record.phase = "settled";
-          settle();
-          release();
-          this.groups?.settleStopping();
-        }
-      },
-    };
-    this.pendingPreparations.add(record);
-    context.registerRevocation(() => {
-      if (record.phase === "preparing") controller.abort();
-    });
-    return record;
-  }
-  private async watchPreparation(
-    context: ProcessContext | CommandProcessContext,
-    hook: DescendantHook,
-    transport: WorkerProcessTransport,
-    record: PendingPreparation,
-  ): Promise<void> {
-    const wake = new Int32Array(transport.directory, 4, 1);
-    while (this.pendingPreparations.has(record) && record.phase === "preparing") {
-      const seen = Atomics.load(wake, 0);
-      if (this.preparationFailure(context, hook, record.rootPid)) {
-        record.controller.abort();
-        return;
-      }
-      const waiting = atomicsWaitAsync(wake, 0, seen);
-      if (waiting.async) await waiting.value;
-    }
-  }
-  private async prepareDescendant(
-    context: ProcessContext | CommandProcessContext,
-    hook: DescendantHook,
-    transport: WorkerProcessTransport,
-  ): Promise<ProcessHandle> {
-    const state = workerProcessState(transport);
-    const root = this.roots.get(state.rootPid);
-    if (!root) throw new ProcessError(ProcessErrno.CANCELED, "preparation root is gone");
-    const claims = { ...(transport.data as Record<string, unknown>) };
-    for (const key of reservedDescendantData) delete claims[key];
-    const descendant = Object.freeze({
-      pid: state.pid,
-      parentPid: state.parentPid,
-      job: state.job,
-      data: Object.freeze(structuredClone(claims)),
-    });
-    const initial = terminalPreparationReceipt(hook.prepare.terminal, root);
-    const record = this.beginPreparation(context, state.rootPid, initial, hook, descendant);
-    void this.watchPreparation(context, hook, transport, record).catch((error) => {
-      record.controller.abort();
-      this.report(error);
-    });
-    try {
-      const result = await prepareTerminalDescendant({
-        terminal: hook.prepare.terminal,
-        root,
-        signal: record.controller.signal,
-        check: () => this.preparationFailure(context, hook, state.rootPid),
-        settled: (receipt) => {
-          record.receipt = receipt;
-        },
-        work: (turn) => hook.prepare.run(descendant, turn),
-        finish: (result, receipt) => {
-          record.receipt = receipt;
-          try {
-            if (result.kind === "error") throw terminalPreparationError(result.code);
-            const failure = this.preparationFailure(context, hook, state.rootPid);
-            if (failure) throw terminalPreparationError(failure);
-            record.phase = "handed-off";
-            record.entry = "adapter-invoked";
-            wakeDirectory(transport.directory);
-            return this.launchAdapter(context);
-          } finally {
-            record.finish();
-            wakeDirectory(transport.directory);
-          }
-        },
-      });
-      if (result.kind === "error") throw terminalPreparationError(result.code);
-      return result.value;
-    } finally {
-      record.finish();
-      wakeDirectory(transport.directory);
-    }
-  }
-  private cancelPreparations(pid?: number): void {
-    for (const record of this.pendingPreparations)
-      if (
-        record.phase === "preparing" &&
-        (pid === undefined || record.pid === pid || record.rootPid === pid)
-      )
-        record.controller.abort();
+    return this.preparations.launch(context, this.transport.get(context.pid));
   }
   private launchAdapter(
     context: ProcessContext | CommandProcessContext,
@@ -1133,12 +970,6 @@ export class BrowserProcessBroker {
       job = root.job ?? this.options.identities.job();
     this.options.identities.observePid(pid);
     this.options.identities.observeJob(job);
-    const word = (value?: ControlCells | SharedArrayBuffer) =>
-      value instanceof TaggedCells
-        ? value
-        : value instanceof Int32Array
-          ? value
-          : new Int32Array(value ?? allocateSharedControl(4));
     const reserved = {
       ...root,
       pid,
@@ -1146,8 +977,8 @@ export class BrowserProcessBroker {
       cwd,
       signalState: createSignalState(root.signalState),
       outcome: outcomeWord(root.outcome),
-      interrupt: word(root.interrupt),
-      requestedSignal: word(root.requestedSignal),
+      interrupt: rootControlWord(root.interrupt),
+      requestedSignal: rootControlWord(root.requestedSignal),
       processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
     };
     const observation = admitProcessObservation(pid, reserved.outcome, root.observation);
@@ -1225,7 +1056,7 @@ export class BrowserProcessBroker {
       this.completedRoots.delete(pid);
       this.commandRoots?.delete(pid);
       this.reservedRoots.delete(pid);
-      this.descendantHooks.delete(pid);
+      this.preparations.removeRoot(pid);
       this.signalPolicies.delete(pid);
       if (controller && this.capturedControllerStops.has(pid))
         this.retainedRootStops.set(pid, controller);
@@ -1328,16 +1159,7 @@ export class BrowserProcessBroker {
       const output = rootOutput(options);
       // Capture fallible embedding getters before publishing this root.
       const prepare = options.prepareDescendant;
-      const descendant = prepare
-        ? {
-            prepare: Object.freeze({
-              terminal: prepare.terminal,
-              run: prepare.run,
-              settled: prepare.settled,
-            }),
-            directory: workerProcessDirectoryId(transport),
-          }
-        : undefined;
+      const descendant = prepare ? captureDescendantPreparation(prepare, transport) : undefined;
       const registry = data.pipeRegistry
         ? attachPipePublicationRegistry(data.pipeRegistry)
         : new PipePublicationRegistry({
@@ -1365,7 +1187,7 @@ export class BrowserProcessBroker {
       this.acquireController(state.pid);
       this.outputs.set(state.pid, output);
       this.registries.set(state.pid, registry);
-      if (descendant) this.descendantHooks.set(state.pid, descendant);
+      if (descendant) this.preparations.registerRoot(state.pid, descendant);
       this.rootAdmissions.set(state.pid, ticket);
       this.rootTickets.set(state.pid, ticket.launched());
       if (guestControls) this.rootGrants.set(state.pid, ticket.control);
@@ -1557,17 +1379,7 @@ export class BrowserProcessBroker {
     if (!mayCollect) return false;
     const ownJob = workerProcessState(root).job;
     for (const group of directoryGroups(root.directory)) {
-      if (group.id === ownJob) continue;
-      try {
-        if (supervisor.job(group.id)) {
-          if (supervisor.jobCleanupReady(root.pid, group.id))
-            supervisor.reapJob(root.pid, group.id);
-        } else if (controlLoad(group.pending) === 0) {
-          collectDirectoryJob(root.directory, group.slot, group.id);
-        }
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
+      if (group.id !== ownJob) this.collectCommandJob(root, supervisor, group);
     }
     return (
       retired &&
@@ -1577,6 +1389,22 @@ export class BrowserProcessBroker {
       version !== undefined &&
       idleDirectoryAdmission(root.directory) === version
     );
+  }
+  private collectCommandJob(
+    root: WorkerProcessTransport,
+    supervisor: ProcessSupervisor,
+    group: ReturnType<typeof directoryJob>,
+  ): void {
+    try {
+      if (!supervisor.job(group.id)) {
+        if (controlLoad(group.pending) === 0)
+          collectDirectoryJob(root.directory, group.slot, group.id);
+        return;
+      }
+      if (supervisor.jobCleanupReady(root.pid, group.id)) supervisor.reapJob(root.pid, group.id);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
   }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);
@@ -1904,57 +1732,16 @@ export class BrowserProcessBroker {
     try {
       if (sender) result = readOutcome(workerProcessState(sender).signals.outcome);
     } catch (error) {
-      if (
-        !(error instanceof ProcessError) ||
-        (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-      )
-        throw error;
+      if (!isCollectedProcess(error)) throw error;
     }
-    // A published spawn or consuming receipt can arrive after its original sender's
-    // process row was collected. The still-live directory and captured PID authenticate
-    // the notice, never the process now occupying its old slot.
-    let retainedNotice = false;
-    if (
-      !sender &&
-      (message.operation === "spawn" ||
-        message.operation === "reap-job" ||
-        message.operation === "reap-process")
-    ) {
-      const directory = workerProcessDirectoryId(message.transport);
-      const root = Array.from(this.roots.values()).find(
-        (root) => workerProcessDirectoryId(root) === directory,
-      );
-      if (root) {
-        if (message.operation === "reap-job" || message.operation === "reap-process")
-          retainedNotice = message.transport.pid === senderPid;
-        else {
-          try {
-            retainedNotice = workerProcessState(message.transport).parentPid === senderPid;
-          } catch (error) {
-            if (
-              !(error instanceof ProcessError) ||
-              (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-            )
-              throw error;
-          }
-        }
-      }
-    }
+    const retainedNotice = !sender && this.retainedSenderNotice(message, senderPid);
     const revoked = !consumingReceipt && senderRevoked(result, filesystemRevoked);
     const stopping = this.commandMessageStopped(message);
     if ((!sender && !retainedNotice) || this.suspended || revoked || stopping) {
       this.rejectMessage(
         message,
         senderPid,
-        this.suspended
-          ? "broker-disposed"
-          : !sender
-            ? "unknown-sender"
-            : result?.kind === "signaled"
-              ? "sender-signaled"
-              : stopping
-                ? "external-rejection"
-                : "sender-revoked",
+        senderRejection(this.suspended, sender, result, stopping),
       );
       return;
     }
@@ -1965,6 +1752,28 @@ export class BrowserProcessBroker {
     await this.transport.handle(message, senderPid);
     this.retireRoots();
     if (message.operation !== "pipe") this.watch();
+  }
+  private retainedSenderNotice(message: WorkerProcessMessage, senderPid: number): boolean {
+    // A notice can outlive its sender's row. The adopted directory and captured PID
+    // authenticate the notice even if another process now occupies the sender's old slot.
+    if (
+      message.operation !== "spawn" &&
+      message.operation !== "reap-job" &&
+      message.operation !== "reap-process"
+    )
+      return false;
+    const directory = workerProcessDirectoryId(message.transport);
+    const root = Array.from(this.roots.values()).find(
+      (root) => workerProcessDirectoryId(root) === directory,
+    );
+    if (!root) return false;
+    if (message.operation !== "spawn") return message.transport.pid === senderPid;
+    try {
+      return workerProcessState(message.transport).parentPid === senderPid;
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      return false;
+    }
   }
   private commandMessageStopped(message: WorkerProcessMessage): boolean {
     if (message.operation !== "spawn" && message.operation !== "exec") return false;
@@ -2312,22 +2121,8 @@ export class BrowserProcessBroker {
     return Object.freeze({ filesystem, directory });
   }
   private workerPlan(context: ProcessContext, options: WorkerLaunchOptions): ProcessPlan {
-    const memories = moduleMemoryDeclarations(options.request.module);
-    const guest: ProcessGuestPlan = options.memoryGroup
-      ? { kind: "declared", memories: options.memories ?? [] }
-      : memories
-        ? { kind: "declared", memories: memories.concat(options.memories ?? []) }
-        : { kind: "undeclared" };
-    const group =
-      options.memoryGroup === "new"
-        ? {
-            create: this.options.reservations.sizing.groupShape(
-              this.options.memoryGroups?.maximumPages,
-            ),
-          }
-        : options.memoryGroup
-          ? "join"
-          : "none";
+    const guest = workerGuestPlan(options);
+    const group = this.workerGroupPlan(options);
     return {
       pid: context.pid,
       executable: context.request.executable,
@@ -2335,6 +2130,12 @@ export class BrowserProcessBroker {
       group,
       connection: true,
       controls: true,
+    };
+  }
+  private workerGroupPlan(options: WorkerLaunchOptions): ProcessPlan["group"] {
+    if (options.memoryGroup !== "new") return options.memoryGroup ? "join" : "none";
+    return {
+      create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
     };
   }
   launchWorker<T extends RuntimeWorkerRequest>(
@@ -2642,8 +2443,18 @@ export class BrowserProcessBroker {
       guestEnded(child);
       this.childError(child, event);
     };
+    this.postWorkerRequest(child, worker, request, group, operations);
+    return { terminate: () => this.stopWorker(child) };
+  }
+  private postWorkerRequest(
+    child: RuntimeChild,
+    worker: Worker,
+    request: RuntimeWorkerRequest,
+    group: ReturnType<MemberLease["launch"]> | undefined,
+    operations: GuestOperationBinding | undefined,
+  ): void {
     try {
-      if (readOutcome(context.outcome))
+      if (readOutcome(child.context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication");
       const ports: Transferable[] = [request.filesystem.port];
       if (request.notifications) ports.push(request.notifications.port);
@@ -2661,7 +2472,6 @@ export class BrowserProcessBroker {
       this.disposeNetwork(child);
       throw error;
     }
-    return { terminate: () => this.stopWorker(child) };
   }
   /** The group whose launched member runs as `pid`. Trusted embedder use only. */
   memoryGroupOf(pid: number): MemoryGroupHandle | undefined {
@@ -2737,7 +2547,6 @@ export class BrowserProcessBroker {
     data: RuntimeWorkerMessage,
   ): void {
     const context = child.context;
-    const transport = child.transport;
     const filesystem = child.filesystem;
     if (!this.currentChild(child)) {
       this.traceProcess(child.identity, "dropped", "stale-image");
@@ -2767,26 +2576,12 @@ export class BrowserProcessBroker {
       selected = readOutcome(context.outcome);
       if (data.type === "error") entered = startStatus(context.outcome) === 0;
     } catch (error) {
-      if (
-        !(error instanceof ProcessError) ||
-        (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-      )
-        throw error;
+      if (!isCollectedProcess(error)) throw error;
       if (data.type !== "runtime-proc") return;
       selected = null;
     }
     if (data.type === "runtime-proc") {
-      if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(transport)) return;
-      if (senderRevoked(selected, filesystemRevoked))
-        this.rejectRuntimeMessage(
-          data,
-          context.pid,
-          selected?.kind === "signaled" ? "sender-signaled" : "sender-revoked",
-        );
-      else {
-        const message = this.executableMessage(data, options.executableName);
-        void this.runtimeMessage(message, context.pid).catch((error) => this.report(error));
-      }
+      this.childProcessMessage(child, data, options, selected, filesystemRevoked);
       return;
     }
     if (data.type === "cleanup-error") {
@@ -2810,6 +2605,34 @@ export class BrowserProcessBroker {
       options.onMessage?.(data, context);
       return;
     }
+    this.finishWorkerMessage(child, data, entered);
+  }
+  private childProcessMessage(
+    child: RuntimeChild,
+    data: WorkerProcessMessage,
+    options: WorkerLaunchOptions,
+    selected: ProcessExit | null,
+    filesystemRevoked: boolean,
+  ): void {
+    if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(child.transport))
+      return;
+    if (senderRevoked(selected, filesystemRevoked)) {
+      this.rejectRuntimeMessage(
+        data,
+        child.context.pid,
+        selected?.kind === "signaled" ? "sender-signaled" : "sender-revoked",
+      );
+      return;
+    }
+    const message = this.executableMessage(data, options.executableName);
+    void this.runtimeMessage(message, child.context.pid).catch((error) => this.report(error));
+  }
+  private finishWorkerMessage(
+    child: RuntimeChild,
+    data: Extract<RuntimeWorkerMessage, { type: "exit" | "error" }>,
+    entered: boolean,
+  ): void {
+    const { context, filesystem } = child;
     this.disposeNotifications(child);
     this.disposeNetwork(child);
     child.acknowledged = true;
@@ -2932,8 +2755,7 @@ export class BrowserProcessBroker {
       atomicsLoad(new BigInt64ArrayConstructor(source.directory, 8, 1), 0) === domain;
     for (const launch of this.pendingLaunches?.values() ?? [])
       if (launch.acquiring && sameDirectory(launch.observation)) return false;
-    for (const preparation of this.pendingPreparations)
-      if (sameDirectory(preparation.observation)) return false;
+    if (this.preparations.blocksAdmission(sameDirectory)) return false;
     for (const state of directoryProcesses(directory)) {
       const key = `directory:${domain}:${state.slot}:${state.pid}`;
       const root = this.roots.get(state.pid);
@@ -3030,7 +2852,7 @@ export class BrowserProcessBroker {
     }
   }
   private quiesceProcess(pid: number): void | Promise<void> {
-    this.cancelPreparations(pid);
+    this.preparations.cancel(pid);
     const child = this.children.get(pid);
     if (child && !this.roots.has(pid) && !this.reservedRoots.has(pid)) {
       if (child.finalQuiet) return;
@@ -3084,8 +2906,8 @@ export class BrowserProcessBroker {
   }
   private processFence(pid: number): void | Promise<void> {
     const pending: Promise<void>[] = [];
-    const preparation = Array.from(this.pendingPreparations).find((entry) => entry.pid === pid);
-    if (preparation) pending.push(preparation.settled);
+    const preparation = this.preparations.settlement(pid);
+    if (preparation) pending.push(preparation);
     const terminal = this.terminalLifetimes.get(pid)?.quiesce();
     if (terminal) pending.push(terminal);
     // Lazy/external roots may have no supervisor record to invoke their revocation hook.
@@ -3329,12 +3151,8 @@ export class BrowserProcessBroker {
       if (controlLoad(state.confirmed) && !this.acquiredProcesses.has(state.pid)) continue;
       throw new ProcessError(ProcessErrno.NOTSUP, "same-directory group intent is unresolved");
     }
-    for (const preparation of this.pendingPreparations) {
-      if (preparation.pid === source.context.pid) continue;
-      const root = this.roots.get(preparation.rootPid);
-      if (root && workerProcessDirectoryId(root) === directory)
-        throw new ProcessError(ProcessErrno.NOTSUP, "same-directory preparation is unresolved");
-    }
+    if (this.preparations.blocksReplacement(source.context.pid, directory))
+      throw new ProcessError(ProcessErrno.NOTSUP, "same-directory preparation is unresolved");
   }
   private reportReplacementFailure(pid: number, error: unknown): void {
     const image = this.options.table.get(pid)?.image;
@@ -3760,7 +3578,7 @@ export class BrowserProcessBroker {
   suspend(): void {
     if (this.suspended) return;
     this.suspended = true;
-    this.cancelPreparations();
+    this.preparations.cancel();
     this.workers.dispose();
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
@@ -3901,9 +3719,7 @@ export class BrowserProcessBroker {
         this.supervisor?.dispose();
       }
       await Promise.allSettled(this.startupDiagnostics);
-      await Promise.all(
-        Array.from(this.pendingPreparations.values(), (preparation) => preparation.settled),
-      );
+      await Promise.all(this.preparations.settlements());
       await this.quiesce();
       // A controller stop may release a physical handle, but cannot consume authority
       // before a pending launcher acquires it. Then settle both stops before retirement.
@@ -3960,38 +3776,41 @@ export class BrowserProcessBroker {
         throw failure;
       }
       this.retirementGate.resolve();
-      this.reservedRoots.clear();
-      this.descendantHooks.clear();
-      this.signalPolicies.clear();
-      this.completedRoots.clear();
-      this.rootLeases.clear();
-      this.roots.clear();
-      this.commandRoots?.clear();
-      this.outputs.clear();
-      this.terminalOutputs.clear();
-      this.registries.clear();
-      this.controllers.clear();
-      this.capturedControllerRevocations.clear();
-      this.retainedRootStops.clear();
-      this.controllerNativeStops.clear();
-      this.capturedControllerStops.clear();
-      this.controllerNativeReturns.clear();
-      this.quiescedControllers.clear();
-      this.revokedControllers.clear();
-      this.controllerStops?.clear();
-      this.launches?.clear();
-      this.pendingLaunches?.clear();
-      this.fences.clear();
-      this.acquiredProcesses.clear();
-      this.settledGroupAcquisitions.clear();
-      for (const directory of this.groupAdmissionWatches.keys())
-        this.cancelGroupAdmissionWatch(directory);
-      for (const owner of this.observationOwners.values()) owner.close();
-      this.terminalLifetimes.clear();
-      this.stopTrackingConsumers();
+      this.clearDisposedState();
       if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
     })().then(resolve, reject);
     return disposal;
+  }
+  private clearDisposedState(): void {
+    this.reservedRoots.clear();
+    this.preparations.clearRoots();
+    this.signalPolicies.clear();
+    this.completedRoots.clear();
+    this.rootLeases.clear();
+    this.roots.clear();
+    this.commandRoots?.clear();
+    this.outputs.clear();
+    this.terminalOutputs.clear();
+    this.registries.clear();
+    this.controllers.clear();
+    this.capturedControllerRevocations.clear();
+    this.retainedRootStops.clear();
+    this.controllerNativeStops.clear();
+    this.capturedControllerStops.clear();
+    this.controllerNativeReturns.clear();
+    this.quiescedControllers.clear();
+    this.revokedControllers.clear();
+    this.controllerStops?.clear();
+    this.launches?.clear();
+    this.pendingLaunches?.clear();
+    this.fences.clear();
+    this.acquiredProcesses.clear();
+    this.settledGroupAcquisitions.clear();
+    for (const directory of this.groupAdmissionWatches.keys())
+      this.cancelGroupAdmissionWatch(directory);
+    for (const owner of this.observationOwners.values()) owner.close();
+    this.terminalLifetimes.clear();
+    this.stopTrackingConsumers();
   }
   private report(error: unknown): void {
     try {
@@ -4028,18 +3847,6 @@ function ownedAdapterHandle(handle: ProcessHandle): ProcessHandle {
       return stopping;
     },
   };
-}
-
-function terminalPreparationError(code: TerminalFailure): ProcessError {
-  const errno =
-    code === "CAPACITY"
-      ? ProcessErrno.AGAIN
-      : code === "CANCELED" || code === "PROCESS_GONE"
-        ? ProcessErrno.CANCELED
-        : code === "CLOSED" || code === "EXHAUSTED"
-          ? 29
-          : ProcessErrno.INVAL;
-  return new ProcessError(errno, `terminal preparation failed: ${code}`);
 }
 
 function rootOutput(options: RuntimeRootOptions): TerminalOutputDelivery | undefined {

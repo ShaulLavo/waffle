@@ -11,16 +11,6 @@ export type NestedTernaryBaseline = Readonly<Record<string, readonly string[]>>;
  * violation requires removing its fingerprint (and deleting the file from both this map and
  * .oxlintrc.json overrides once empty). */
 export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
-  "browser/process-broker.ts": [
-    "0022dee2bc77",
-    "451f0530bc08",
-    "55625b20b7c6",
-    "7498a99ecb10",
-    "d4437c5244b7",
-    "daa798f35230",
-    "e35f9267ee19",
-    "f41c59f60a44",
-  ],
   "core/wasi.ts": [
     "0fc75e5038fb",
     "70148179c619",

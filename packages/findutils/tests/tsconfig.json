@@ -1,4 +1,9 @@
 {
   "extends": "../../../tools/tsconfig.programs.json",
-  "include": ["find-wasi.test.ts", "xargs-wasi.test.ts", "../scripts/**/*.ts"]
+  "include": [
+    "find-wasi.test.ts",
+    "xargs-wasi.test.ts",
+    "findutils-packed-cwd.test.ts",
+    "../scripts/**/*.ts"
+  ]
 }

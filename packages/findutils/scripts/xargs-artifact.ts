@@ -62,15 +62,19 @@ export function sourceInputs(paths: string[]) {
 }
 
 function environment() {
-  const config = wasiBuildConfiguration({
-    root: workspaceRoot,
-    waffle: resolve(workspaceRoot, "packages/waffle"),
-  });
+  const config = wasiBuildConfiguration(
+    {
+      root: workspaceRoot,
+      waffle: resolve(workspaceRoot, "packages/waffle"),
+    },
+    { commandCwd: true },
+  );
   return {
     sdkVersion: readFileSync(resolve(config.sdk, "VERSION"), "utf8"),
     rustcVersion: execFileSync("rustc", ["--version"], { encoding: "utf8" }).trim(),
     sysrootRecipe: config.identity,
     libcSha256: sha256(readFileSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a"))),
+    commandCwdObjectSha256: sha256(readFileSync(config.commandCwdObject)),
   };
 }
 
@@ -87,7 +91,7 @@ function receipt(bytes: Uint8Array, locales: unknown) {
 
 export function writeXargsArtifact(directory: string) {
   const guest = resolve(workspaceRoot, ".build/findutils/wasm32-wasip1/release/xargs.wasm");
-  verifyWasiGuest(guest);
+  verifyWasiGuest(guest, { commandCwd: "shared" });
   const bytes = readFileSync(guest);
   const proof = receipt(bytes, readProgramLocaleProof(guest, "xargs"));
   mkdirSync(directory, { recursive: true });
@@ -103,7 +107,7 @@ export function verifyXargsArtifact(directory: string) {
   const actual: unknown = JSON.parse(readFileSync(resolve(directory, "receipt.json"), "utf8"));
   const expected = receipt(bytes, readProgramLocaleProof(path, "xargs"));
   assert.deepEqual(actual, expected, "xargs artifact source/run/input/checksum identity mismatch");
-  verifyWasiGuest(path);
+  verifyWasiGuest(path, { commandCwd: "shared" });
   return { bytes, receipt: expected };
 }
 

@@ -34,7 +34,7 @@
     },
     "xargs": {
       "path": "vendor/uutils-xargs/wasi.patch",
-      "sha256": "a58314750c5af17a2f3215d26432f5866e4277ecf71523581e939657eebaa47e"
+      "sha256": "7fe298be2a6e1d3fd13c0dacdc0a74c0549873dfb247e0c8490a21d1d4fd1954"
     }
   },
   "nativeQualification": "Bounded native find and xargs contract tests only; no WASI artifact or browser qualification is claimed."

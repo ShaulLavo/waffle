@@ -5,7 +5,7 @@
   "archiveSha256": "6b2426289c34e78256c2e3de7ac9486d08227faf11b46ea004cf3cd1ae52a545",
   "crate": "findutils",
   "entry": "findutils::find::find_main",
-  "localChanges": "Find-only vendoring with upstream dependencies; wrapper sets libc cwd from PWD. NUL starting-path input reports invalid records with a failing exit status, continues valid records, and stops after a read error. The WASI-only parser guard rejects unsupported execution, user, group, and mount-type predicates before matching or traversal begins. Literal predicate operands remain valid.",
+  "localChanges": "Find-only vendoring with upstream dependencies; shared Waffle Preview 1 CRT startup initializes libc cwd. NUL starting-path input reports invalid records with a failing exit status, continues valid records, and stops after a read error. The WASI-only parser guard rejects unsupported execution, user, group, and mount-type predicates before matching or traversal begins. Literal predicate operands remain valid.",
   "supportedScope": "Traversal, logical expressions, name/path/regex matching, type, size, empty, min/max depth, prune, quit, print/print0, portable printf fields, file output and -files0-from.",
   "excludedScope": "-exec, -execdir, -ok, -okdir, -xdev, access predicates, and Unix ownership/group/mount/permission predicates.",
   "license": {

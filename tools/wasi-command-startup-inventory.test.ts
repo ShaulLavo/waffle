@@ -29,6 +29,10 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("grep-freebsd-c")?.status, "shared-crt");
   assert.equal(byId.get("awk-onetrueawk-c")?.status, "shared-crt");
   assert.equal(byId.get("diffutils-gnu-c")?.status, "shared-crt");
+  assert.equal(byId.get("findutils-find-rust")?.status, "shared-crt");
+  assert.equal(byId.get("findutils-xargs-rust")?.status, "shared-crt");
+  assert.equal(byId.get("sed-uutils-rust")?.status, "shared-crt");
+  assert.equal(byId.get("ripgrep-rust")?.status, "shared-crt");
 });
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {
@@ -59,6 +63,40 @@ test("inventory rejects a shared-crt route that retains a redundant per-program 
       () => verifyWasiCommandStartupInventory(root, routes),
       /redundant per-program C runtime_proc\.cwd import/,
     );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      '#[link(wasm_import_module = "runtime_proc")]\nunsafe extern "C" { fn cwd(p: *mut u8, n: usize) -> i32; }\n',
+    );
+    const rustCwdRoutes: readonly WasiCommandStartupRoute[] = [
+      {
+        id: "sample-rust-cwd",
+        packageName: "sample",
+        producer: "rust-command",
+        commands: ["sample"],
+        buildRoute: "packages/sample/build.ts",
+        status: "shared-crt",
+        linkedAdmission: "waffle-command-cwd.o",
+        sourceFiles: ["packages/sample/main.rs"],
+        note: "negative control",
+      },
+    ];
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, rustCwdRoutes),
+      /redundant per-program Rust runtime_proc\.cwd import/,
+    );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      'fn main() { if let Ok(p) = std::env::var("PWD") { let _ = std::env::set_current_dir(p); } }\n',
+    );
+    assert.throws(
+      () => verifyWasiCommandStartupInventory(root, rustCwdRoutes),
+      /redundant per-program Rust PWD set_current_dir adapter/,
+    );
+    writeFileSync(
+      resolve(root, "packages/sample/main.rs"),
+      '#[link(wasm_import_module = "runtime_proc")]\nunsafe extern "C" { fn pipe(output: *mut u8) -> i32; }\n',
+    );
+    verifyWasiCommandStartupInventory(root, rustCwdRoutes);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

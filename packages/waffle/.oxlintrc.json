@@ -70,7 +70,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "fs/opfs.ts"],
+      "files": ["fs/opfs.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -82,7 +82,7 @@
       }
     },
     {
-      "files": ["browser/process-broker.ts", "tests/process-recycling-browser-runner.ts"],
+      "files": ["tests/process-recycling-browser-runner.ts"],
       "rules": {
         "max-depth": ["error", 5]
       }
@@ -115,7 +115,6 @@
     },
     {
       "files": [
-        "browser/process-broker.ts",
         "core/wasi.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
