@@ -5,6 +5,8 @@ import {
   INDEXEDDB_WORKSPACE_OWNER_KEY,
   LEGACY_INDEXEDDB_CHUNKS_V2_FORMAT,
   LEGACY_INDEXEDDB_V1_FORMAT,
+  LEGACY_STAGED_FORMAT,
+  STAGED_FORMAT,
 } from "../vfs-format.js";
 import { attemptCleanup, throwCleanupFailures } from "./cleanup.js";
 import { hasExpectedStores, INDEXEDDB_SCHEMA_VERSION, request } from "./indexeddb-open.js";
@@ -43,6 +45,7 @@ export async function isWorkspace(database: IDBDatabase): Promise<boolean> {
     request<unknown>(metadata.get(INDEXEDDB_WORKSPACE_OWNER_KEY)),
     request<unknown>(metadata.get("format")),
   ]);
+  if (format === STAGED_FORMAT || format === LEGACY_STAGED_FORMAT) return false;
   if (
     owner === INDEXEDDB_WORKSPACE_OWNER ||
     format === INDEXEDDB_FORMAT ||
