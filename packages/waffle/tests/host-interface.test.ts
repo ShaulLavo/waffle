@@ -99,7 +99,7 @@ test("source families keep a workspace development edge and exact runtime metada
 });
 
 test("the repository source metadata gate covers every Waffle family", () => {
-  assert.equal(assertSourceWaffleMetadata(repository), 3);
+  assert.equal(assertSourceWaffleMetadata(repository), 4);
 });
 
 test("source discovery includes missing peers and dev-only runtime references", () => {
