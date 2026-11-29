@@ -434,7 +434,10 @@ async function pageRunnerConsumer(directory: string): Promise<void> {
     .map((key) => `@waffle-os/runtime${key.slice(1)}`);
   consumerCommand(directory, "bun", [
     "--eval",
-    `for (const specifier of ${JSON.stringify(helperSpecifiers)}) await import(specifier);`,
+    `
+    Bun.env.PLAYWRIGHT_BROWSERS_PATH = ${JSON.stringify(join(directory, "no-browser-binaries"))};
+    for (const specifier of ${JSON.stringify(helperSpecifiers)}) await import(specifier);
+    `,
   ]);
   await writeFile(
     join(directory, "cleanup-errors.ts"),

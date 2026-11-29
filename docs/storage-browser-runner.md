@@ -36,8 +36,16 @@ The native command exits with these codes:
 - `3`: the native platform, UDID, or command arguments failed a precondition.
 - `4`: a filtered run completed without a host failure.
 
-Desktop Playwright commands remain unchanged. To run the page reporter's local
-failure and real-storage controls, use the cached Playwright engines:
+From a project with `@waffle-os/runtime` and Playwright installed, resolve the runner
+through the package export and execute it with Bun:
+
+```sh
+runner=$(bun -p 'Bun.resolveSync("@waffle-os/runtime/testing/storage-runner", process.cwd())')
+bun "$runner" chromium firefox webkit
+```
+
+To run the page reporter's local failure and real-storage controls from the Waffle
+checkout, use the cached Playwright engines:
 
 ```sh
 bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium webkit --result /absolute/controls.json
