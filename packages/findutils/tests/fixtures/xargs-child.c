@@ -8,23 +8,11 @@
 #endif
 
 #ifdef __wasm__
-__attribute__((import_module("runtime_proc"), import_name("cwd")))
-extern int process_cwd(char *, int);
 __attribute__((import_module("runtime_proc"), import_name("getpid")))
 extern int process_pid(void);
 __attribute__((import_module("runtime_proc"), import_name("kill")))
 extern int process_kill(int, int);
 #endif
-
-static void initialize_cwd(void) {
-#ifdef __wasm__
-    char path[4096];
-    int length = process_cwd(path, sizeof(path) - 1);
-    if (length < 0 || length >= sizeof(path)) exit(90);
-    path[length] = 0;
-    if (chdir(path)) exit(91);
-#endif
-}
 
 static int dump(int argc, char **argv) {
     fwrite("CALL", 1, 5, stdout);
@@ -40,7 +28,6 @@ static int copy_fd(int fd) {
 }
 
 int main(int argc, char **argv) {
-    initialize_cwd();
     if (argc < 2) return 0;
     if (!strcmp(argv[1], "dump")) return dump(argc, argv);
     if (!strcmp(argv[1], "stdin")) return copy_fd(0);
