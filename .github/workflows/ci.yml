@@ -158,6 +158,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
@@ -186,6 +187,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
@@ -851,8 +853,9 @@ jobs:
           bun run programs:grep
           bun run --cwd packages/ripgrep build
           bun run --cwd packages/ripgrep test:wasi
-          bun run --cwd packages/ripgrep pack
-          bun test packages/ripgrep/tests/rg-wasi.test.ts
+          pack_output=$(bun run --cwd packages/ripgrep pack)
+          printf '%s\n' "$pack_output"
+          RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts
           bun test tools/search-wasi.test.ts
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -880,8 +883,9 @@ jobs:
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
           bun run --cwd packages/sed prepare:package
-          bun run --cwd packages/sed pack
-          bun run --cwd packages/sed test:wasi
+          pack_output=$(bun run --cwd packages/sed pack)
+          printf '%s\n' "$pack_output"
+          SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi
 
       # awk
       - uses: ./.github/actions/ubuntu-main-archive
@@ -1070,8 +1074,9 @@ jobs:
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
           bun run --cwd packages/findutils prepare:package
-          bun run --cwd packages/findutils pack
-          bun test packages/findutils/tests/findutils-packed-cwd.test.ts
+          pack_output=$(bun run --cwd packages/findutils pack)
+          printf '%s\n' "$pack_output"
+          FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts
       - name: Build and qualify coreutils echo with the same-run xargs artifact
         if: steps.select.outputs.coreutils == 'true'
         env:

@@ -171,18 +171,21 @@ async function verifyPackedSedCases(session: FamilyAcceptanceSession) {
 test("packed sed performs relative worker reads, scripts and writes with absent and forged PWD", async () => {
   const archive = process.env.SED_PACKAGE_ARCHIVE ?? packProgramPackage(packageRoot);
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-sed-packed-cwd-"));
-  const runtime = createRuntime({
-    filesystem: {
-      mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
-    },
-  });
   try {
-    const packed = loadPackedSed(archive, scratch);
-    await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedSedCases);
+    const runtime = createRuntime({
+      filesystem: {
+        mode: "memory",
+        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
+      },
+    });
+    try {
+      const packed = loadPackedSed(archive, scratch);
+      await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedSedCases);
+    } finally {
+      await runtime.dispose();
+    }
+    assert.equal(runtime.disposed, true);
   } finally {
-    await runtime.dispose();
     rmSync(scratch, { recursive: true, force: true });
   }
-  assert.equal(runtime.disposed, true);
 }, 90_000);

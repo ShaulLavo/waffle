@@ -892,8 +892,10 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   }
   expect(selected("sed", "packages/sed/src/main.rs")).toBe(true);
   expect(selected("sed", "tools/program-wasi-command.ts")).toBe(true);
+  expect(selected("sed", "tools/program-notices.ts")).toBe(true);
   expect(selected("findutils", "tools/program-wasi-command.ts")).toBe(true);
   expect(selected("findutils", "tools/program-package.ts")).toBe(true);
+  expect(selected("findutils", "tools/program-notices.ts")).toBe(true);
 
   const step = coreSteps.find((item) => item.name === "Build and qualify grep and ripgrep");
   expect(step?.if).toBe("steps.select.outputs.search == 'true'");
@@ -901,8 +903,9 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
     "bun run programs:grep",
     "bun run --cwd packages/ripgrep build",
     "bun run --cwd packages/ripgrep test:wasi",
-    "bun run --cwd packages/ripgrep pack",
-    "bun test packages/ripgrep/tests/rg-wasi.test.ts",
+    "pack_output=$(bun run --cwd packages/ripgrep pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts',
     "bun test tools/search-wasi.test.ts",
   ]);
 
@@ -910,8 +913,9 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(sedStep?.if).toBe("steps.select.outputs.sed == 'true'");
   expect(String(sedStep?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/sed prepare:package",
-    "bun run --cwd packages/sed pack",
-    "bun run --cwd packages/sed test:wasi",
+    "pack_output=$(bun run --cwd packages/sed pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi',
   ]);
 
   const findutilsPackedStep = coreSteps.find(
@@ -920,8 +924,9 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(findutilsPackedStep?.if).toBe("steps.select.outputs.findutils == 'true'");
   expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/findutils prepare:package",
-    "bun run --cwd packages/findutils pack",
-    "bun test packages/findutils/tests/findutils-packed-cwd.test.ts",
+    "pack_output=$(bun run --cwd packages/findutils pack)",
+    "printf '%s\\n' \"$pack_output\"",
+    'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts',
   ]);
 });
 

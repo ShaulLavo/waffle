@@ -94,18 +94,21 @@ async function verifyPackedRgCases(session: FamilyAcceptanceSession) {
 test("packed ripgrep performs relative worker searches with absent and forged PWD", async () => {
   const archive = process.env.RIPGREP_PACKAGE_ARCHIVE ?? packProgramPackage(packageRoot);
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-rg-packed-cwd-"));
-  const runtime = createRuntime({
-    filesystem: {
-      mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
-    },
-  });
   try {
-    const packed = loadPackedRipgrep(archive, scratch);
-    await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedRgCases);
+    const runtime = createRuntime({
+      filesystem: {
+        mode: "memory",
+        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
+      },
+    });
+    try {
+      const packed = loadPackedRipgrep(archive, scratch);
+      await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedRgCases);
+    } finally {
+      await runtime.dispose();
+    }
+    assert.equal(runtime.disposed, true);
   } finally {
-    await runtime.dispose();
     rmSync(scratch, { recursive: true, force: true });
   }
-  assert.equal(runtime.disposed, true);
 }, 90_000);

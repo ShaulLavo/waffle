@@ -127,21 +127,24 @@ async function verifyPackedFindutilsCases(session: FamilyAcceptanceSession) {
 test("packed find and xargs perform relative worker operations with absent and forged PWD", async () => {
   const archive = process.env.FINDUTILS_PACKAGE_ARCHIVE ?? packProgramPackage(packageRoot);
   const scratch = mkdtempSync(resolve(scratchBase(), "waffle-findutils-packed-cwd-"));
-  const runtime = createRuntime({
-    filesystem: {
-      mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
-    },
-  });
   try {
-    const packed = loadPackedFindutils(archive, scratch);
-    await withProgramAcceptance(
-      { runtime, workerUrl, packages: [packed] },
-      verifyPackedFindutilsCases,
-    );
+    const runtime = createRuntime({
+      filesystem: {
+        mode: "memory",
+        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
+      },
+    });
+    try {
+      const packed = loadPackedFindutils(archive, scratch);
+      await withProgramAcceptance(
+        { runtime, workerUrl, packages: [packed] },
+        verifyPackedFindutilsCases,
+      );
+    } finally {
+      await runtime.dispose();
+    }
+    assert.equal(runtime.disposed, true);
   } finally {
-    await runtime.dispose();
     rmSync(scratch, { recursive: true, force: true });
   }
-  assert.equal(runtime.disposed, true);
 }, 90_000);
