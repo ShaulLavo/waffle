@@ -11,8 +11,8 @@ import {
 } from "../../../tools/wasi-command-startup-inventory.ts";
 import { MemFS } from "../fs/memory.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
-import { GuestIO, guestFixture } from "../tooling/vfs-guest.ts";
-import { CommandCleanupError, runOwned } from "./owned-command.ts";
+import { GuestIO, guestFixture } from "./vfs-guest.ts";
+import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const monorepoRoot = resolve(repo, "../..");
@@ -44,6 +44,13 @@ async function run(command: string[], env: NodeJS.ProcessEnv = process.env): Pro
     throw error;
   }
 }
+const preopenVariants = [
+  ["patched", false],
+  ["patched", true],
+  ["stock", false],
+  ["stock", true],
+] as const;
+
 async function buildFixtures(): Promise<void> {
   const sysroot = process.env.WASI_LIBC_SYSROOT_CACHE ?? join(root, "sysroot");
   if (!existsSync(sysroot)) await run(["bash", join(repo, "scripts/build-wasi-libc.sh"), sysroot]);
@@ -62,26 +69,24 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "socket.wasm"),
   ]);
-  for (const flavor of ["patched", "stock"]) {
-    for (const start of [false, true]) {
-      const file = join(root, `${flavor}${start ? "-start" : ""}.wasm`);
-      const args = [
-        join(sdk, "bin/clang"),
-        "--target=wasm32-wasip1",
-        "-O2",
-        "-Wl,--initial-memory=262144",
-        "-Wl,--max-memory=16777216",
-        "-Wl,--export-memory",
-      ];
-      if (flavor === "patched") args.push(`--sysroot=${sysroot}`);
-      if (start) args.push("-Wl,--import-memory");
-      await run(args.concat([join(repo, "tests/fixtures/preopen-guest.c"), "-o", file]));
-      if (start)
-        writeFileSync(
-          file,
-          addStartSection(new Uint8Array(await Bun.file(file).arrayBuffer()), "early_preopens"),
-        );
-    }
+  for (const [flavor, start] of preopenVariants) {
+    const file = join(root, `${flavor}${start ? "-start" : ""}.wasm`);
+    const args = [
+      join(sdk, "bin/clang"),
+      "--target=wasm32-wasip1",
+      "-O2",
+      "-Wl,--initial-memory=262144",
+      "-Wl,--max-memory=16777216",
+      "-Wl,--export-memory",
+    ];
+    if (flavor === "patched") args.push(`--sysroot=${sysroot}`);
+    if (start) args.push("-Wl,--import-memory");
+    await run(args.concat([join(repo, "tests/fixtures/preopen-guest.c"), "-o", file]));
+    if (start)
+      writeFileSync(
+        file,
+        addStartSection(new Uint8Array(await Bun.file(file).arrayBuffer()), "early_preopens"),
+      );
   }
   await run([
     join(sdk, "bin/clang"),
