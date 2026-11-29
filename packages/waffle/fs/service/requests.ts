@@ -1,6 +1,7 @@
 import { LockContentionError } from "../locks.js";
 import { typedArrayBuffer } from "../../proc/intrinsics/core.js";
 import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
+import { WRITE_FILE_DURABLE } from "../durable-write.js";
 import type { ResolvedPath } from "../../core/filesystem.js";
 import {
   requestBudgetBytes,
@@ -68,6 +69,9 @@ const mutations = new Set([
   "remove",
   "move",
 ]);
+function isFlush(operation: string | undefined): boolean {
+  return operation === "flush" || operation === "sync";
+}
 /** Largest request, in encoded bytes, whose decoded form stays with it while it is queued. */
 const RETAINED_DECODE_BYTES = 512;
 function isCommittedScalarWrite(operation: string, state: State): boolean {
@@ -278,7 +282,7 @@ export class FilesystemRequests {
     try {
       const length = requestCells(buffer)[1]!;
       const decoded = unpack(requestInput(session, id, requestBytes(buffer)).subarray(0, length));
-      barrier = decoded?.operation === "flush" || decoded?.operation === "sync";
+      barrier = isFlush(decoded?.operation) || decoded?.operation === WRITE_FILE_DURABLE;
       if (length <= RETAINED_DECODE_BYTES) input = decoded;
     } catch {
       /* request() reports malformed input through its completion */
@@ -595,10 +599,12 @@ export class FilesystemRequests {
       );
     };
     const result = this.backend.execute(operation, args, data, isCancelled);
-    if (result instanceof Promise)
-      return this.trackRequestWork(session, result).then((value) =>
-        this.finishResult(session, id, operation, value, args),
-      );
+    if (result instanceof Promise) {
+      // The durable write completes through this tracked request, including its own failure.
+      const work =
+        operation === WRITE_FILE_DURABLE ? result : this.trackRequestWork(session, result);
+      return work.then((value) => this.finishResult(session, id, operation, value, args));
+    }
     return this.finishResult(session, id, operation, result, args);
   }
   finishResult(
@@ -624,7 +630,8 @@ export class FilesystemRequests {
       // to a hard-linked node that was previously the oldest transient capability.
       if (operation === "resolve" && typeof result !== "number")
         this.holdResolvedResponse(session, id, result);
-      if (mutations.has(operation)) this.sessions.trimLiveSessions();
+      if (mutations.has(operation) || operation === WRITE_FILE_DURABLE)
+        this.sessions.trimLiveSessions();
       else this.sessions.trim(session);
       return result;
     } finally {
@@ -723,9 +730,10 @@ export class FilesystemRequests {
       if (operation === "write" || operation === "append") session.inFlightWrites.add(id);
       let value: unknown;
       if (preparedRead) value = this.finishResult(session, id, operation, preparedRead.value);
-      else if (local && operation !== "flush" && operation !== "sync")
+      else if (local && !isFlush(operation)) {
         value = this.publication.execute(this, session, id, operation, args, payload, admission);
-      else value = await this.execute(session, id, operation, args, payload);
+        if (value instanceof Promise) value = await value;
+      } else value = await this.execute(session, id, operation, args, payload);
       this.host.announceSegments(this.backend.takeSharedSegments?.() ?? []);
       state = this.writeResponse(session, id, cells, response, value, bytes);
       staging = operation === "stageWrite";

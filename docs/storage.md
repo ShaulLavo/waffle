@@ -13,9 +13,9 @@ defaults to `"wait"` and also supports `"attach"`: stealing a Web Lock cannot di
 another worker's exclusive sync-access handles, so OPFS uses cooperative step-down for
 responsive Hosts and cancellable waiting while a hard-frozen Host holds native handles.
 With `"takeover"` or `"wait"`, both are exclusive-owner implementations; with `"attach"`,
-one elected Host serves all attached tabs with linearizable live state within each Host
-term while preserving FAST's memory-acknowledgement durability contract (`flush()` / `sync()`
-required for durability across abrupt failover).
+one elected Host serves all attached tabs with linearizable live state within each Host term.
+Ordinary writes acknowledge in memory. A completed `flush()` or `sync()` makes the
+selected checkpoint durable across abrupt failover.
 
 A wait-policy instance queues one exclusive Web Lock request, with no stealing or repeated
 attempts. `runtime.filesystem.state.status` is `"opening"`, `"waiting"`, `"ready"`, `"failed"`
@@ -48,6 +48,27 @@ browser profile. An embedding page may request `navigator.storage.persist()` aft
 startup and report granted, denied or unavailable; Waffle does not request it on the
 startup path. A grant is browser policy, not universal protection against data loss.
 [Internal OPFS qualification](opfs-qualification.md) records backend-specific controls.
+
+## Durable file writes
+
+`await runtime.filesystem.writeFileDurable(path, bytes, options)` accepts the same arguments
+as `writeFile`. The persistent filesystem applies the write and captures its checkpoint in
+one mutation turn. The call resolves after storage commits that checkpoint. Its receipt
+contains the owner incarnation (`ownerId`), the write's sequence within that owner
+(`operation`, a bigint), and the committed checkpoint number (`generation`). A later write
+can supersede the file in memory or in a later checkpoint.
+
+If the owner changes before it can confirm the write, the promise rejects with
+`DurableWriteError` code `OWNER_LOST`. The write may have committed before the reply was
+lost. A replacement owner's flush cannot confirm it. Waffle never replays an applied
+write across handoff. A storage quota failure rejects with
+`DurableWriteError` code `QUOTA_EXCEEDED`. The write can remain visible in memory after
+a failed commit. Keep a recovery copy until the write's own promise resolves. Filesystem
+validation errors, such as `EEXIST` on an exclusive write, still reject that call with the
+corresponding filesystem errno.
+
+Memory mode rejects durable writes with `ENOTSUP`. Browser storage and eviction guarantees
+apply to both receipts and flushes.
 
 ## Ordinary ready shutdown
 
