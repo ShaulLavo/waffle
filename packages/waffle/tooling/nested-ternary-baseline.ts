@@ -79,11 +79,6 @@ export const LEGACY_NESTED_TERNARY_BASELINE: NestedTernaryBaseline = {
   "tests/process-root-navigation-diagnostic.ts": ["0b2546722d0b", "f047aaa5e516"],
   "tests/start-failure-quiet-browser.ts": ["51ecddc1cfb8", "987ac12548fd"],
   "tooling/private-authority.ts": ["5469d705e413"],
-  "tooling/vfs-benchmark.ts": ["fe7573432b07"],
-  "tooling/vfs-score-config.ts": ["879025b549a3"],
-  "tooling/vfs-score.ts": ["eb7f8c9f6567"],
-  "tooling/vfs-workloads.ts": ["7b8fd6cd1be5", "f6de0403e483"],
-  "tooling/workspace-safari-runner.ts": ["86f54e565e58", "fa21c0004ded"],
 };
 
 interface OxlintConfig {

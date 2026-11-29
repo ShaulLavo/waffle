@@ -131,7 +131,6 @@
       "files": [
         "browser/net/helper.ts",
         "browser/worker.ts",
-        "build.ts",
         "fs/backend.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
@@ -192,12 +191,7 @@
         "tests/process-execve.test.ts",
         "tests/process-root-navigation-diagnostic.ts",
         "tests/start-failure-quiet-browser.ts",
-        "tooling/private-authority.ts",
-        "tooling/vfs-benchmark.ts",
-        "tooling/vfs-score-config.ts",
-        "tooling/vfs-score.ts",
-        "tooling/vfs-workloads.ts",
-        "tooling/workspace-safari-runner.ts"
+        "tooling/private-authority.ts"
       ],
       "rules": {
         // Legacy baseline (only shrinks; remove each file when edited): pre-existing nested ternaries.
