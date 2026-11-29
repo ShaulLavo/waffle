@@ -119,10 +119,11 @@ function readDirectorySource(
     if ((encoded & ~4n) !== BigIntConstructor(pid) << 3n) return invalid();
     return { kind: "pending" };
   }
+  const nonExitKind = tag === 2n ? "signaled" : "start-failed";
   return {
     kind: "selected",
     result: processOutcome({
-      kind: tag === 1n ? "exited" : tag === 2n ? "signaled" : "start-failed",
+      kind: tag === 1n ? "exited" : nonExitKind,
       code: Number(encoded >> 3n),
     }),
   };

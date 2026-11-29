@@ -42,7 +42,7 @@ import {
   type DescriptorPath,
 } from "./fd-reopen.js";
 import { ExecutionUnwind } from "./unwind.js";
-import { type ControlCells, controlLoad, controlWait } from "../proc/control.js";
+import { type ControlCells, controlLoad, controlWait } from "./control/cells.js";
 import {
   markResourceOfdLocked,
   releaseOriginOfd,
@@ -88,7 +88,7 @@ import {
   type Stream,
 } from "./descriptors.js";
 import { memoryViews, type MemoryViews } from "./memory-views.js";
-import { GuestWatchTable, type GuestWatchReadiness } from "../fs/guest-watch.js";
+import { GuestWatchTable, type GuestWatchReadiness } from "./guest-watch.js";
 import {
   createMachineIdFile,
   createNullDevice,

@@ -7,7 +7,7 @@ import { ProcessSignalExit } from "../proc/abi.js";
 import { TaggedCells } from "../proc/control.js";
 import { collectDirectoryProcess, confirmDirectoryProcess } from "../proc/directory.js";
 import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";
-import { ProcessError } from "../proc/errors.js";
+import { ProcessError } from "../core/control/errors.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,

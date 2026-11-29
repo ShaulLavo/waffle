@@ -5,7 +5,7 @@ import {
   consumedControlBytes,
   type SharedControlGrant,
 } from "./control.js";
-import { ProcessError, ProcessErrno } from "../proc/errors.js";
+import { ProcessError, ProcessErrno } from "../core/control/errors.js";
 import type { ProcessExit } from "../proc/types.js";
 import type { MemoryDeclaration } from "./declarations.js";
 

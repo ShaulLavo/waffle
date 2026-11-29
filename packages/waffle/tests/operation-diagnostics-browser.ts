@@ -101,6 +101,7 @@ async function run(
   audit = false,
 ) {
   const requested = new Set<string>();
+  const preview1Asset = audit ? "operation-observer-worker.js" : "preview1-worker.js";
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -115,12 +116,7 @@ async function run(
         );
       if (path === "/cat.wasm")
         return new Response(cat, { headers: { ...headers, "Content-Type": "application/wasm" } });
-      const name =
-        path === "/browser/preview1-worker.ts"
-          ? audit
-            ? "operation-observer-worker.js"
-            : "preview1-worker.js"
-          : basename(path);
+      const name = path === "/browser/preview1-worker.ts" ? preview1Asset : basename(path);
       const output = outputs.get(name);
       if (!output) return new Response("missing", { status: 404, headers });
       requested.add(name);

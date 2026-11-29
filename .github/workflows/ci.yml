@@ -236,7 +236,6 @@ jobs:
               - "packages/git/**"
               - "packages/tar/**"
             diffutils:
-              - ".github/actions/setup-wasmtime/**"
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -250,6 +249,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
@@ -300,7 +300,6 @@ jobs:
               - "tools/tsconfig.programs.json"
               - "packages/curl/**"
             awk:
-              - ".github/actions/setup-wasmtime/**"
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -315,6 +314,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/program-notices.ts"
+              - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
@@ -480,7 +480,7 @@ jobs:
           libc_or_browser=$(any "$libc" "$browser")
           xargs_or_echo=$(any "$findutils" "$coreutils")
           need_wasi_sdk=$(any "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
-          need_wasmtime=$(any "$awk" "$diffutils" "$jq" "$tar")
+          need_wasmtime=$(any "$jq" "$tar")
           need_optimizer=$(any "$programs" "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           need_rust_wasip1=$(any "$programs" "$search" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           need_wasi_libc=$(any "$awk" "$search" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
@@ -888,8 +888,8 @@ jobs:
           path: |
             packages/diffutils/.build
             packages/diffutils/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v2-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/patches/**', 'packages/diffutils/scripts/**', 'packages/diffutils/src/**', 'packages/diffutils/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v2-
+          key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/patches/**', 'packages/diffutils/scripts/**', 'packages/diffutils/src/**', 'packages/diffutils/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-
       - name: Check program types before diffutils when programs did not run
         if: steps.select.outputs.diffutils == 'true' && steps.select.outputs.programs != 'true'
         run: bun run programs:check

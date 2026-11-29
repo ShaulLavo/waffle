@@ -4,7 +4,7 @@ This package compiles the GNU diffutils 3.12 `diff` and `cmp` implementations. I
 
 The 24-case corpus in `tests/cases.ts` runs against native GNU diffutils 3.12 and the staged Wasm guests with identical files, arguments, stdin, locale, and timezone. It compares exit status, stdout, and stderr exactly. Covered workflows include unified and context output, custom context widths, `-q`, `-r`, `-N`, `-w`, `-b`, ordinary and silent `cmp`, `cmp -l`, stdin, missing files, and exit statuses 0, 1, and 2.
 
-The Waffle acceptance test runs the same corpus through the optional on-demand catalog. Unified and context file headers are excluded there because the in-memory filesystem assigns different timestamps. Wasmtime still checks those headers exactly.
+The Waffle acceptance test runs the same corpus through the optional on-demand catalog. Unified and context file headers are excluded there because the in-memory filesystem assigns different timestamps. The Node WASI command harness (`tools/program-wasi-command.ts`) still checks those headers byte for byte against native GNU diffutils 3.12, and verifies non-root relative `diff` and `cmp` runs with `PWD` absent or forged.
 
 ## Scope and known differences
 
@@ -22,4 +22,4 @@ node packages/diffutils/scripts/test-diffutils.ts
 bun test packages/diffutils/tests/diffutils-wasi.test.ts
 ```
 
-Set `WASMTIME` if Wasmtime is not on `PATH`. `GNU_DIFF` and `GNU_CMP` can select the native 3.12 oracle executables. Every subprocess has a 15-second deadline. `dist/diffutils.sizes.json` records raw, name-stripped, and Brotli sizes for each guest.
+`GNU_DIFF` and `GNU_CMP` can select the native 3.12 oracle executables. Every subprocess has a 15-second deadline. `dist/diffutils.sizes.json` records raw, name-stripped, and Brotli sizes for each guest.

@@ -206,14 +206,16 @@ async function controlledInterruption(
     );
     expect(snapshot.diagnostics.evictedBytes).toBe(0);
     expect(readFileSync(collected, "utf8")).toBe(JSON.stringify(saved));
-    if (process.env.WAFFLE_WIRE_TEST_REPORT)
+    if (process.env.WAFFLE_WIRE_TEST_REPORT) {
+      let scenario = "exact";
+      if (fill) scenario = "bounded";
+      else if (quiet) scenario = "quiet";
+      else if (breakSink) scenario = "sink-error";
       writeFileSync(
-        join(
-          process.env.WAFFLE_WIRE_TEST_REPORT,
-          `${signal}-${fill ? "bounded" : quiet ? "quiet" : breakSink ? "sink-error" : "exact"}.json`,
-        ),
+        join(process.env.WAFFLE_WIRE_TEST_REPORT, `${signal}-${scenario}.json`),
         saved[0]!,
       );
+    }
     if (signal === "SIGKILL") return;
     expect(status).toBe(23);
     const outcome = JSON.parse(readFileSync(result, "utf8"));

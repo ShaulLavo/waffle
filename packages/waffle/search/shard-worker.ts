@@ -1,4 +1,4 @@
-import { FilesystemSection, isRevoked } from "../fs/section.js";
+import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
 import { SharedFilesystemState } from "../fs/shared.js";
 import type { FilesystemIdentity } from "../fs/protocol.js";
 import {

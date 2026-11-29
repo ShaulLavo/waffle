@@ -30,7 +30,7 @@
   },
   "patch": {
     "path": "patches/freebsd-grep-wasi.patch",
-    "sha256": "9af9690ec70352edfdcef8e05411d33da7e028e65725e9c41a43d9f8b1407ab1"
+    "sha256": "aac37e71324ceb7512b820d244d3e87ac8eb39dcaa693372f49742af77b97745"
   },
   "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, and stages derivation and compression receipts.",
   "optimizationPolicy": "waffle-program-size-v2"
