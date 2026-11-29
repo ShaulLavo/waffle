@@ -147,3 +147,4 @@ export {
   type WatchEvent,
 } from "../fs/watch.js";
 export { resolvePreview1Executor } from "../browser/worker/preview1.js";
+export { createWorkspaceVfs } from "../fs/workspace/workspace.js";

@@ -151,7 +151,7 @@ export class FilesystemPublication {
         publication,
         args,
       );
-      return captureDurable ? captureDurable.call(backend) : result;
+      return captureDurable ? captureDurable.call(backend, result) : result;
     } finally {
       backend.shared.endServiceMutation(session.epoch);
     }

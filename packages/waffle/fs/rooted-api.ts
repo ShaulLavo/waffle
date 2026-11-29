@@ -1,4 +1,5 @@
 import { FilesystemError } from "../core/filesystem.js";
+import type { DurableWriteReceipt } from "./durable-write.js";
 import {
   decodeRootedRead,
   isFilesystemVersion,
@@ -57,11 +58,22 @@ export interface RootedFilesystem {
     data: string | Uint8Array,
     options?: RootedWriteOptions,
   ): Promise<FilesystemVersion>;
+  /** Commit the exact rooted mutation to persistent storage and return its revision. */
+  writeFileDurable(
+    path: string,
+    data: string | Uint8Array,
+    options?: RootedWriteOptions,
+  ): Promise<RootedDurableWriteReceipt>;
   /** Unlink the final name itself. Recursively remove directories. */
   remove(path: string, condition?: { readonly ifVersion: FilesystemVersion }): Promise<boolean>;
   /** Rename the final name itself and reject an occupied destination. */
   move(from: string, to: string): Promise<void>;
 }
+
+/** @public Proof of the durable generation and the file revision it committed. */
+export type RootedDurableWriteReceipt = DurableWriteReceipt & {
+  readonly version: FilesystemVersion;
+};
 
 const rootedErrors = {
   2: "permission-denied",
@@ -103,10 +115,32 @@ export async function rootedResult<T>(action: () => Promise<T>): Promise<T> {
 
 type Request = <T>(operation: string, args: unknown[], bytes?: Uint8Array) => Promise<T>;
 
+function writeArguments(
+  path: string,
+  binding: RootedFilesystemBinding,
+  options?: RootedWriteOptions,
+): unknown[] {
+  return [
+    path,
+    false,
+    options?.exclusive === true,
+    binding,
+    options?.follow === true,
+    options?.ifVersion,
+    options?.ifSize,
+    options?.ifSingleLink === true,
+  ];
+}
+
+function writeBytes(data: string | Uint8Array): Uint8Array {
+  return typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+}
+
 export function rootedFilesystem(
   binding: RootedFilesystemBinding,
   request: Request,
   mutate: Request,
+  durable: (args: unknown[], bytes: Uint8Array) => Promise<DurableWriteReceipt>,
 ): RootedFilesystem {
   const filesystem: RootedFilesystem = {
     path: binding.path,
@@ -127,21 +161,15 @@ export function rootedFilesystem(
       }),
     writeFile: (path, data, options) =>
       rootedResult(() =>
-        mutate(
-          "writeFile",
-          [
-            path,
-            false,
-            options?.exclusive === true,
-            binding,
-            options?.follow === true,
-            options?.ifVersion,
-            options?.ifSize,
-            options?.ifSingleLink === true,
-          ],
-          typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data),
-        ),
+        mutate("writeFile", writeArguments(path, binding, options), writeBytes(data)),
       ),
+    writeFileDurable: (path, data, options) =>
+      rootedResult(async () => {
+        const receipt = await durable(writeArguments(path, binding, options), writeBytes(data));
+        if (receipt.version === undefined)
+          throw new FilesystemError(29, "missing durable file version");
+        return { ...receipt, version: receipt.version };
+      }),
     remove: (path, condition) =>
       rootedResult(() => {
         const version = condition?.ifVersion;

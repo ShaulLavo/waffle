@@ -118,7 +118,7 @@ export interface FilesystemBackend {
   /** File identity/path limits explicit durability to that file; omitted flushes the workspace. */
   flush?(target?: FileHandle | string): Promise<void>;
   /** Capture the just-applied mutation while its filesystem mutation lock is held. */
-  captureDurableMutation?(): Promise<DurableWriteOutcome>;
+  captureDurableMutation?(writeResult: unknown): Promise<DurableWriteOutcome>;
   /** Release startup resources when cancellation races backend creation. */
   close?(): Promise<void>;
 }
