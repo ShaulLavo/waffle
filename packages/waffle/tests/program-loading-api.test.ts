@@ -17,7 +17,8 @@ let tables: DescriptorTable[] = [];
 let releases: Array<() => void> = [];
 function create(options: RuntimeOptions = {}): Runtime {
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
     ...options,
   });
   return runtime;

@@ -100,15 +100,14 @@ class ShutdownDebtPage {
     this.name = database;
     const fault = next.includes("close");
     const reason = next.endsWith("undefined") ? "undefined" : "error";
-    const options = withVfsImplementation("opfs-memory", {
-      name: this.name,
-      workerURL: `/debt-worker.js?role=storage&fault=${fault}&reason=${reason}`,
-    });
+    const worker = `/debt-worker.js?role=storage&fault=${fault}&reason=${reason}`;
+    const options = withVfsImplementation("opfs-memory", { mode: "fast", name: this.name });
     const nativeWorker = globalThis.Worker;
     globalThis.Worker = this.RecordedWorker;
     try {
-      if (next.startsWith("filesystem")) this.filesystem = new SharedFilesystem(options);
-      else this.runtime = createRuntime({ filesystem: options });
+      if (next.startsWith("filesystem"))
+        this.filesystem = new SharedFilesystem({ ...options, worker });
+      else this.runtime = createRuntime({ filesystem: options, workers: { fs: worker } });
     } finally {
       globalThis.Worker = nativeWorker;
     }

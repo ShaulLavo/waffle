@@ -82,7 +82,7 @@ async function admissionFixture() {
     },
     launch: (context) =>
       broker.launchWorker(context, {
-        workerUrl: "http://localhost/admission-fixture.js",
+        worker: "http://localhost/admission-fixture.js",
         request: { module: context.module, args: [], env: {} },
       }),
   });

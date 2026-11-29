@@ -12,9 +12,10 @@ import { publicationAdapter } from "./publication-suite.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const originalHashes = {
-  // Updated for ../fs/storage/storage-geometry.js import relocation (body unchanged).
-  "publication-browser.ts": "879dc7ed2f6fca40539d25328cc50fa1c498e175c1d6f79a2c7f4d71643d0ebe",
-  "workspace-browser.ts": "efd231caac240a656454f8bce4c16c466bd12f9f211b797bba9d308229c27e18",
+  // Updated for the storage-geometry import relocation and filesystem worker option rename.
+  "publication-browser.ts": "6dd0001d8e520ad4060a5571ed811ce039cfcf839c6709c43da262847b52f7fb",
+  // Updated for the runtime's top-level worker options.
+  "workspace-browser.ts": "993b0512da8091db8ec6a7cf58efb2f98a08d133cfe1024245f5e55b8eb8c0a9",
   // Updated for ../../fs/storage/file-identity import relocation (publication body unchanged).
   "fixtures/publication-guest.ts":
     "3d70e6db1990448527aa33fc1be1e9cfd1ccbd1338e6d461a3a1f447f0817327",

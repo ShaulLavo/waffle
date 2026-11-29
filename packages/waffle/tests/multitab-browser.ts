@@ -53,7 +53,7 @@ const api = {
       mode: "fast" as const,
       name: options.name,
       whenBusy: options.whenBusy ?? ("attach" as const),
-      workerURL: options.workerURL ?? "/fs-worker.js",
+      worker: options.workerURL ?? "/fs-worker.js",
       onStateChange: (s: { status: string }) => {
         states.push(s.status);
       },
@@ -248,7 +248,7 @@ const api = {
       mode: "fast",
       name,
       whenBusy: "takeover",
-      workerURL: "/fs-worker.js",
+      worker: "/fs-worker.js",
     });
     const h: TabHandle = {
       fs,

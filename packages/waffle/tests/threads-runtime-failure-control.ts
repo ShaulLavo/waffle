@@ -80,7 +80,8 @@ const runtime = createRuntime({
     budgetBytes: bytes(3 * 1024 ** 3),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   }),
-  filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
   processHost: (options) => {
     filesystem = options.filesystem;
     return new BrowserProcessBroker({ ...options, onError: (error) => errors.push(String(error)) });
@@ -156,7 +157,7 @@ try {
   const helperBeforeLaunch = helperState();
   runtime.registerAdapter("failure", (context, service) =>
     service.launchWorker(context, {
-      workerUrl: new URL("../browser/preview1-worker.ts", import.meta.url).href,
+      worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
       threaded: {
         serviceWorkerUrl:
           selected === "late-read"

@@ -1069,9 +1069,9 @@ async function assertRemoved(runtime: Runtime, name: string) {
 test("upstream cat, mkdir, seq, tail and head pass real Waffle worker qualification", async () => {
   const loaded: string[] = [];
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [utilitiesPackage(loaded)] },
   });

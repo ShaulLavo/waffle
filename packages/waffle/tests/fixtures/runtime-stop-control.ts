@@ -122,7 +122,8 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   const siblingFailure = new Error("sibling stop failed");
   const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve();
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: "https://example.test/fs.js" },
+    workers: { fs: "https://example.test/fs.js" },
+    filesystem: { mode: "memory" },
     processHost: hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
   });
   const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"));
@@ -194,7 +195,8 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   let next: Runtime | undefined;
   try {
     next = createRuntime({
-      filesystem: { mode: "memory", workerURL: "https://example.test/fs.js" },
+      workers: { fs: "https://example.test/fs.js" },
+      filesystem: { mode: "memory" },
     });
   } catch (error) {
     guardHeld = error instanceof Error && /live page runtime/.test(error.message);

@@ -174,7 +174,8 @@ const runtime = createRuntime({
     budgetBytes: bytes(3 * 1024 ** 3),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   }),
-  filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
   processHost: (options) =>
     new BrowserProcessBroker({
       ...options,
@@ -211,7 +212,7 @@ function assertRetained() {
 try {
   runtime.registerAdapter("fault", (context, service) =>
     service.launchWorker(context, {
-      workerUrl: new URL("../browser/preview1-worker.ts", import.meta.url).href,
+      worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
       threaded: {
         serviceWorkerUrl: new URL("./threads-runtime-fault-service.ts", import.meta.url).href,
         guestWorkerUrl: new URL("../thread/guest-bootstrap.ts", import.meta.url).href,

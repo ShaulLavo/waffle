@@ -1,42 +1,30 @@
 # Run an installed Wasm command
 
-Use `startCommand` to run a program in the page's existing Waffle runtime. It returns a handle
-for sending signals and a promise for the outcome and captured output.
+Call `runtime.run` to run an installed program and collect its output.
+Use `runtime.spawn` when you need a handle for sending signals while the command runs.
 
-The example uses the packaged `cat` from `@waffle-os/coreutils`. Build
-`@waffle-os/runtime/browser/fs-worker` and `@waffle-os/runtime/browser/preview1-worker` as
-`/fs-worker.js` and `/preview1-worker.js`. Serve the page with the isolation headers in
-[Getting started](../getting-started.md).
+The example uses `cat` from `@waffle-os/coreutils`. Add Waffle's plugin to your Vite config.
+It configures the worker build and sends the isolation headers in dev and preview.
+
+```ts
+import { defineConfig } from "vite";
+import { waffle } from "@waffle-os/runtime/vite";
+
+export default defineConfig({ plugins: [waffle()] });
+```
 
 ```ts
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import { startCommand } from "@waffle-os/runtime/command";
 import { coreutils } from "@waffle-os/coreutils";
 
-const runtime = createRuntime({
-  filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
-  programs: {
-    launcher: (context, service) =>
-      service.launchWorker(context, {
-        workerUrl: "/preview1-worker.js",
-        request: {
-          module: context.module,
-          args: context.request.argv,
-          env: context.request.env,
-          interruptible: context.interruptible,
-        },
-      }),
-  },
-});
+const runtime = createRuntime();
 
 async function copyLine(runtime: Runtime): Promise<string> {
   await runtime.programs.onDemand(coreutils.pick("cat"));
-  const command = startCommand(runtime, "/usr/bin/cat", {
-    filesystem: "runtime-root",
+  const { exit, stdout } = await runtime.run("/usr/bin/cat", [], {
     stdin: new TextEncoder().encode("hello from cat\n"),
     deadlineMs: 10_000,
   });
-  const { exit, stdout } = await command.result;
   if (exit?.kind !== "exited" || exit.code !== 0 || stdout.truncated)
     throw new Error("cat did not copy the full line");
   return new TextDecoder().decode(stdout.bytes);
@@ -54,14 +42,12 @@ Pass an absolute executable path. Waffle prepends it to `args` and applies any r
 argument override. `cwd` defaults to `/`, and `env` defaults to an empty record. Waffle snapshots
 the arguments, environment, and input bytes at the call.
 
-The explicit `filesystem: "runtime-root"` option grants the generic worker its usual root
-preopen. The command inherits only the selected standard descriptors. Omitted stdin reads as
+The command gets a root preopen on the runtime filesystem and inherits the selected standard descriptors. Omitted stdin reads as
 EOF. To leave a descriptor unbound, pass `"closed"` for that descriptor.
 
 The command and its descendants can start and replace images only through registrations that
 provide Wasm bytes and a guest adapter. The same rule applies through filesystem aliases.
-Waffle loads and admits the bytes on demand. Importing the command entry and registering the
-package leave process activation and the guest's Wasm load until execution.
+The first command activates the process service and loads its Wasm bytes.
 
 ### Compiled modules
 
@@ -71,10 +57,8 @@ the first process, its descendants and every `exec`. Host commands and registere
 refused, so the tree still runs only guest code.
 
 ```ts
-const command = startCommand(runtime, "/bin/interpreter", {
-  filesystem: "runtime-root",
+const command = runtime.spawn("/bin/interpreter", ["/srv/main.js"], {
   programs: "guest",
-  args: ["/srv/main.js"],
   stdin: input.readable,
   stdout: { limitBytes: 0, onChunk: (bytes) => void received.push(bytes) },
 });

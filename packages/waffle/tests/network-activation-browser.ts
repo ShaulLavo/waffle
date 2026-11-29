@@ -20,7 +20,10 @@ export async function bufferNetworkActivation(): Promise<string> {
       instances++;
     }
   };
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "/network-fs.js" } });
+  const runtime = createRuntime({
+    workers: { fs: "/network-fs.js" },
+    filesystem: { mode: "memory" },
+  });
   let host: NetHost | undefined;
   try {
     const network = await runtime.network(),

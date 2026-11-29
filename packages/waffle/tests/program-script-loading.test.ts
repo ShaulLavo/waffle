@@ -18,7 +18,8 @@ afterEach(async () => {
 async function create(launcher?: GuestLauncher) {
   const owner = createRuntime({
     programs: { launcher },
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
   runtime = owner;
   let loads = 0;

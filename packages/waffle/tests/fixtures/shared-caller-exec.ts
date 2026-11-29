@@ -144,9 +144,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     assert(WebAssembly.Module.imports(plan.module).some((entry) => entry.kind === "memory"));
     assert(!WebAssembly.Module.exports(plan.module).some((entry) => entry.kind === "memory"));
     runtime = createRuntime({
+      workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../browser/fs-worker.ts", import.meta.url),
       },
       memoryGroups: { maximumPages: 65536, stackBytes: 65536 },
       processHost: (options) =>
@@ -192,7 +192,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
         });
       }
       const handle = service.launchWorker<LinkedWorkerRequest>(context, {
-        workerUrl: new URL("./shared-caller-exec-worker.ts", import.meta.url).href,
+        worker: new URL("./shared-caller-exec-worker.ts", import.meta.url).href,
         memoryGroup: "new",
         request: {
           module: context.module,
@@ -252,7 +252,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       assert.throws(
         () =>
           service.launchWorker(context, {
-            workerUrl: "forbidden",
+            worker: "forbidden",
             request: { module: context.module, args: [], env: {} },
           }),
         /host-only image/,

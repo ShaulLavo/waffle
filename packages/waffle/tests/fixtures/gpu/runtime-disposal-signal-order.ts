@@ -79,9 +79,9 @@ globalThis.Worker = new Proxy(NativeWorker, {
   },
 });
 const runtime = createRuntime({
+  workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../../../browser/fs-worker.ts", import.meta.url),
   },
   processHost(options) {
     broker = new BrowserProcessBroker(options);
@@ -178,9 +178,9 @@ try {
     }),
   );
   const successor = createRuntime({
+    workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../../browser/fs-worker.ts", import.meta.url),
     },
   });
   await successor.dispose();

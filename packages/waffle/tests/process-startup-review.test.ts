@@ -115,7 +115,7 @@ async function fixture(
             context.startFailed(error);
           },
         },
-        { workerUrl: "http://localhost/fixture.js", request: { module, args: [], env: {} } },
+        { worker: "http://localhost/fixture.js", request: { module, args: [], env: {} } },
       );
     },
   });

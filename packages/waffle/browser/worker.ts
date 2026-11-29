@@ -1,3 +1,6 @@
+import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
+export { preview1Executor } from "./worker/preview1.js";
+
 import {
   captureProcessObserver,
   validateObservationOutcome,
@@ -498,11 +501,30 @@ export function bootstrap<R extends RuntimeWorkerRequest>(
   return bootstrapWorker(req, executor, host);
 }
 
+export async function bootstrapPreview1(request: RuntimeWorkerRequest): Promise<void> {
+  return bootstrap(request, await preview1BootstrapExecutor(request));
+}
+
+async function preview1BootstrapExecutor(request: RuntimeWorkerRequest): Promise<WorkerExecutor> {
+  try {
+    return await resolvePreview1Executor(request);
+  } catch (error) {
+    return {
+      ...preview1Executor,
+      setup() {
+        throw error;
+      },
+    };
+  }
+}
+
 /** Internal entry point for the broker envelope. Executor requests never contain the binding. */
-export function bootstrapObservedPreview1(envelope: ObservedPreview1Bootstrap): Promise<void> {
+export async function bootstrapObservedPreview1(
+  envelope: ObservedPreview1Bootstrap,
+): Promise<void> {
   return bootstrapWorker(
     envelope[0],
-    preview1Executor,
+    await preview1BootstrapExecutor(envelope[0]),
     globalThis as unknown as RuntimeWorkerHost,
     envelope[1],
   );
@@ -1583,7 +1605,6 @@ function entryMemory(
 }
 
 /** Plain preview1 commands have no engine, native slots or module-cache policy. */
-export const preview1Executor: WorkerExecutor = { run: (_context, exited) => exited ?? 0 };
 
 async function prepareGraphics(
   connection: GraphicsConnection | undefined,

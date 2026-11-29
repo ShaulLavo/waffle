@@ -632,10 +632,10 @@ export async function runtimeStartupCase(
   });
   const implementation = storage === "opfs" ? "opfs-memory" : "indexeddb";
   const runtime = createRuntime({
+    workers: { fs: new URL(workerURL, location.href) },
     filesystem: withVfsImplementation(storage === false ? "memory" : implementation, {
       name,
       mode: storage === false ? "memory" : "fast",
-      workerURL: new URL(workerURL, location.href),
     }),
     onStartupStage(stage, timestamp) {
       seen.push([stage, timestamp]);
@@ -686,10 +686,10 @@ export async function runtimeVfsCase(
     await storage.close();
   }
   const runtime = createRuntime({
+    workers: { fs: new URL(workerURL, location.href) },
     filesystem: withVfsImplementation(vfs, {
       name,
       mode: vfs === "memory" ? "memory" : "fast",
-      workerURL: new URL(workerURL, location.href),
     }),
   });
   try {
@@ -729,10 +729,10 @@ export async function runtimeInvalidStorageCase(
   workerURL: string | URL,
 ): Promise<void> {
   const runtime = createRuntime({
+    workers: { fs: new URL(workerURL, location.href) },
     filesystem: withVfsImplementation(vfs, {
       name,
       mode: vfs === "memory" ? "memory" : "fast",
-      workerURL: new URL(workerURL, location.href),
     }),
   });
   const error = await runtime.filesystem.listFiles().catch((failure) => failure);
@@ -848,7 +848,8 @@ async function pendingRuntimeOpenCase(
   let restarted: ReturnType<typeof createRuntime> | undefined;
   try {
     runtime = createRuntime({
-      filesystem: { name, whenBusy, workerURL: new URL(gatedWorkerURL, location.href) },
+      workers: { fs: new URL(gatedWorkerURL, location.href) },
+      filesystem: { name, whenBusy, mode: "fast" },
     });
     globalThis.Worker = NativeWorker;
     const operation = runtime.filesystem.mkdirp("/cancelled").catch((error) => error);
@@ -871,7 +872,8 @@ async function pendingRuntimeOpenCase(
     );
     // Restart before the first open is released: neither a lock nor an epoch may escape.
     restarted = createRuntime({
-      filesystem: { name, whenBusy, workerURL: new URL(workerURL, location.href) },
+      workers: { fs: new URL(workerURL, location.href) },
+      filesystem: { name, whenBusy, mode: "fast" },
     });
     await promptly(restarted.filesystem.writeFile("/restarted", "new owner"));
     await restarted.filesystem.flush();
@@ -1106,10 +1108,10 @@ function indexedDBCases(
     test("pending IndexedDB constructor failure restores the native Worker", async (name) => {
       const NativeWorker = globalThis.Worker;
       const owner = createRuntime({
+        workers: { fs: new URL(filesystemWorkerURL, location.href) },
         filesystem: {
           name,
           mode: "memory",
-          workerURL: new URL(filesystemWorkerURL, location.href),
         },
       });
       try {

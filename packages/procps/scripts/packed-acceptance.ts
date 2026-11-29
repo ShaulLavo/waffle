@@ -11,9 +11,9 @@ const entry = createRequire(consumer).resolve("@waffle-os/procps/programs");
 assert.equal(entry, join(dirname(consumer), "package", "src", "catalog.ts"));
 const { procps }: typeof import("../src/catalog.ts") = await import(entry);
 const runtime = createRuntime({
+  workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     mode: "memory",
-    workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
   },
 });
 const cleanup: Array<() => void | Promise<void>> = [];

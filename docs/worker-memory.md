@@ -12,7 +12,7 @@ import type { GuestLauncher, Runtime } from "waffle";
 function genericLauncher(workerUrl: string): GuestLauncher {
   return (context, service) =>
     service.launchWorker(context, {
-      workerUrl,
+      worker: workerUrl,
       request: {
         module: context.module,
         args: context.request.argv,

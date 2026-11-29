@@ -144,7 +144,8 @@ test("a repeated listener handle cannot lose the first lease", async () => {
 
 test("real FS repeated listener handle leaves no stale socket after helper disposal", async () => {
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    filesystem: { mode: "memory" },
   });
   const identity = runtime.filesystem.createIdentity();
   const client = new FilesystemClient(runtime.filesystem.connect(identity));
@@ -240,9 +241,9 @@ test("close during a delayed connect cancels it and allocates no stream", async 
 
 test("runtime disposal racing a first path request's scope attach leaves nothing behind", async () => {
   const options = {
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory" as const,
-      workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
     },
   };
   for (const disposeHelperFirst of [true, false]) {

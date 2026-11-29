@@ -168,7 +168,8 @@ afterEach(async () => {
 
 function page(hostIdentity?: RuntimeHostIdentity) {
   runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: "https://fixture.test/filesystem.js" },
+    workers: { fs: "https://fixture.test/filesystem.js" },
+    filesystem: { mode: "memory" },
     hostIdentity,
   });
   return runtime;
@@ -190,7 +191,7 @@ async function runChild(
       hostIdentity: { uid: 0, euid: 0, hostname: "adapter-forgery" },
     };
     return service.launchWorker(context, {
-      workerUrl: "https://fixture.test/identity-guest.js",
+      worker: "https://fixture.test/identity-guest.js",
       request,
     });
   });

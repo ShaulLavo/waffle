@@ -29,7 +29,7 @@ test("no module compilation before network(), and exactly one instance belongs t
     const { createRing } = await import(${JSON.stringify(ring)});
     assert.equal(compiled, 0); assert.equal(instances, 0);
     for (let index = 0; index < 2; index++) {
-      const runtime = createRuntime({ sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }), filesystem: { mode: "memory", workerURL: new URL(${JSON.stringify(worker)}) } });
+      const runtime = createRuntime({ sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }), workers: { fs: new URL(${JSON.stringify(worker)}) } });
       try {
         await runtime.filesystem.listFiles("/");
         const unregisterAdapter = runtime.registerAdapter("unused", () => { throw Error("must stay inactive"); });
@@ -109,7 +109,7 @@ test("disposal during a held module load creates no orphan instance", () => {
       } };
     } }));
     const { createRuntime, declareSharedMemoryPlatform } = await import(${JSON.stringify(root)});
-    const options = { filesystem: { mode: "memory", workerURL: new URL(${JSON.stringify(worker)}) } };
+    const options = { workers: { fs: new URL(${JSON.stringify(worker)}) } };
     const runtime = createRuntime({ sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }), ...options });
     const outcome = runtime.network().then(() => "unexpected", error => error.message);
     await started.promise;
@@ -222,7 +222,7 @@ for (const failure of ["undefined", "null", "false", "0", '""', "accessorError"]
         throw failure;
       } }));
       const { createRuntime, declareSharedMemoryPlatform } = await import(${JSON.stringify(root)});
-      const runtime = createRuntime({ sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }), filesystem: { mode: "memory", workerURL: new URL(${JSON.stringify(worker)}) } });
+      const runtime = createRuntime({ sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }), workers: { fs: new URL(${JSON.stringify(worker)}) } });
       const outcome = runtime.network().then(() => ({ resolved: true }), reason => ({ resolved: false, reason }));
       await started.promise;
       const disposal = runtime.dispose().then(() => ({ resolved: true }), reason => ({ resolved: false, reason }));

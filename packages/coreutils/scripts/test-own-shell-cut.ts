@@ -32,7 +32,8 @@ async function fixture(context: TestContext) {
   const admitted = Promise.withResolvers<number>();
   const admissions: string[] = [];
   const runtime = api.createRuntime({
-    filesystem: { workerURL: new URL("fs.mjs", nodeDirectory), mode: "memory" },
+    workers: { fs: new URL("fs.mjs", nodeDirectory) },
+    filesystem: { mode: "memory" },
     onProcessAdmission(event) {
       admissions.push(event.stage);
       if (event.stage === "launched") admitted.resolve(event.pid);

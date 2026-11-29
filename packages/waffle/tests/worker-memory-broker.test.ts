@@ -106,7 +106,7 @@ async function fixture(
       }
     >(context, {
       ...workerOptions,
-      workerUrl: "generic",
+      worker: "generic",
       memoryGroup: launchOptions.inheritGroup
         ? (broker.memoryGroupOf(context.parentPid) ?? "new")
         : launchOptions.memoryGroup,

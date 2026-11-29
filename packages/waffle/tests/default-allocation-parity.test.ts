@@ -84,6 +84,18 @@ function withoutIdleWorkers(expected: string[]) {
   }
   return expected;
 }
+function withPublisherFilesystemWorker(expected: string[]) {
+  const previous = '"url":"filesystem-worker","options":{"type":"module"}';
+  expect(expected.filter((event) => event.includes(previous))).toHaveLength(2);
+  return expected
+    .map((event) =>
+      event.replace(
+        previous,
+        '"url":"filesystem-worker","options":{"type":"module","name":"waffle-fs"}',
+      ),
+    )
+    .sort();
+}
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
@@ -174,6 +186,7 @@ for (const [mode, agent] of [
         baselineFixture,
         fixtureSource
           .replace("groupPlan.shared", "groupInput")
+          .replace("worker: pathToFileURL(", "workerUrl: pathToFileURL(")
           .replace(
             '"./memory-group-pie.js"',
             JSON.stringify(new URL("./fixtures/memory-group-pie.ts", import.meta.url).href),
@@ -194,13 +207,15 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(withoutStorageRoot(current, 33_813_544)).toEqual(
-        withTransportSignal(
-          withReusableRegistryCells(
-            withGroupMemberCells(
-              withExecutionObservation(
-                withPrivateInputArena(
-                  withoutIdleWorkers(
-                    withoutEagerSegments(withoutStorageRoot(baseline, 64 * 1024 * 1024)),
+        withPublisherFilesystemWorker(
+          withTransportSignal(
+            withReusableRegistryCells(
+              withGroupMemberCells(
+                withExecutionObservation(
+                  withPrivateInputArena(
+                    withoutIdleWorkers(
+                      withoutEagerSegments(withoutStorageRoot(baseline, 64 * 1024 * 1024)),
+                    ),
                   ),
                 ),
               ),

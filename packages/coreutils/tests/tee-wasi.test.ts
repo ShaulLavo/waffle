@@ -287,9 +287,9 @@ test("pinned tee streams through actual Waffle workers, matches GNU fixtures, an
     },
   });
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [selection] },
   });

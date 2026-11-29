@@ -30,9 +30,12 @@ stages, but no IndexedDB-open or epoch stages. A failure or hang leaves the sequ
 at the last milestone reached; completion stages are never synthesized for failures.
 Later filesystem identities, forks and connections emit no startup milestones.
 
-Lifecycle is separate from optional measurement: `SharedFilesystem.state` exposes the typed
-statuses `opening`, `waiting`, `ready`, `failed` and `disposed`, and
-`SharedFilesystem.onStateChange` observes transitions even without `onStartupStage`.
+The filesystem state reports `opening`, `waiting`, `ready`, `failed` or `disposed`.
+`runtime.filesystem.ready(signal)` waits for readiness. It rejects on failure, disposal
+or abort. When the worker acquires a workspace lock, Waffle records the grant time
+as `state.lockGrantedAt` in the page's `performance.now()` time origin. The grant also
+calls `onStateChange`, even while the status is still `waiting`. The timestamp stays
+available after recovery and does not require `onStartupStage`.
 A `whenBusy: "wait"` request may stay in `waiting` until another tab releases ownership.
 OPFS defaults to waiting; IndexedDB defaults to takeover and supports opting into waiting.
 Operations issued before readiness remain pending until ownership and recovery. Await
@@ -46,9 +49,8 @@ service owner, or readiness promise. Callbacks are invoked synchronously at thei
 milestones but never awaited; throws and rejected promise-like returns are ignored.
 Observers must not reenter runtime control. Slow synchronous callbacks can delay the
 emitting realm, so keep them small. Installing an observer opts the initial worker
-connection into fixed-stage diagnostic messages. Without one there are no diagnostic
-clock reads, messages, event objects or history allocations. The small, typed filesystem
-lifecycle messages are independent of diagnostics. The page validates worker
+connection into fixed-stage diagnostic messages. Without one, only the lock grant
+and filesystem lifecycle messages are sent. The page validates worker
 stage names and finite numeric timestamps before delivering the two scalar arguments.
 
 This is measurement, not a fix for startup stalls. Application leases, shell worker

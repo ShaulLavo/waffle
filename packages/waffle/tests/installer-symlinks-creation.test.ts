@@ -337,7 +337,7 @@ test("D3 ordinary Wasm may create only a final file referent in its authorized e
 test("D3 real page memory worker preserves creation policy and queued writes after refusal", async () => {
   const page = new SharedFilesystem({
     mode: "memory",
-    workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
   cleanup.push(() => page.dispose());
   await page.writeFile("/a/b/note.txt", "ordinary text");
