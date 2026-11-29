@@ -38,6 +38,10 @@ async function eagerInputs(entry: string): Promise<Set<string>> {
 // loads them statically so no module fetch starts after the worker has booted.
 const filesystemWorkerOnly = [
   "fs/service.ts",
+  "fs/service/requests.ts",
+  "fs/service/sessions.ts",
+  "fs/service/publication.ts",
+  "fs/service/namespace.ts",
   "fs/backend.ts",
   "fs/memory.ts",
   "fs/persistent.ts",
