@@ -41,6 +41,7 @@ Waffle owns the reusable browser runtime extracted from bun-wasm. This ledger re
 | `packages/coreutils/src/bin/nl.rs`, `packages/coreutils/src/bin/nl_bre/`                                                                                 | Original adapter      | Calls unchanged uutils/coreutils `src/uu/nl` and `src/uucore` at `07763857f6b9a547742a994b58aef0ccd036198b`. Links shared `waffle-command-cwd.o` startup and translates bounded common BRE styles into upstream's byte regex grammar; no command algorithm copied. See [External nl entry](#external-nl-entry).                                                                                                                                                                                                                                                                   |
 | `packages/coreutils/crates/checksums/`                                                                                                                   | Original adapter      | Calls uutils/coreutils checksum packages, `checksum_common` and `uucore` at `07763857f6b9a547742a994b58aef0ccd036198b` through an owned, receipt-sealed dependency patch for selected WASI I/O and escaped checksum records. Isolated workspace, pinned lockfile, and shared `waffle-command-cwd.o` startup; no hashing algorithm copied. See [Checksum entries](#checksum-entries).                                                                                                                                                                                              |
 | `packages/coreutils/crates/utilities/`                                                                                                                   | Adaptation            | Builds `cat`, `head`, `mkdir`, `seq`, and `tail` from uutils/coreutils 0.13.0 at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. `patches/wasi-utilities.patch` adapts `uu_cat`, `uu_head`, `uu_mkdir`, and `uu_tail` for WASI descriptors, seekable stdin, and pre-checked directory modes while keeping `uu_seq` and `uucore` unchanged. Thin entries, `stdio.rs`, build scripts, and tests are original Waffle adapters using shared `waffle-command-cwd.o`. See [Upstream coreutils utilities](#upstream-coreutils-utilities).                                               |
+| `packages/coreutils/vendor/uutils-env/{Cargo.toml,wasi.patch,src/env.rs,src/wasi_support.rs}`                                                            | Adaptation            | uutils/coreutils 0.13.0 `src/uu/env` at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. Keeps upstream parser, `-S` splitting, environment edits, and `-C` chdir; `wasi.patch` rejects unsupported signal options with status `125`, enables `-a`/`--argv0`, and delegates child execution to `src/wasi_support.rs` (`waffle_process_consumer`) using `std::env::current_dir()` initialized by shared `waffle-command-cwd.o`. See [Upstream uutils env](#upstream-uutils-env).                                                                                                   |
 | `packages/coreutils/clear/{compat/termios.h,patches/clear-wasi.patch,LICENSE.ncurses}`                                                                   | Adaptation            | ncurses 6.6 (`20251230`, `MIT-open-group`), archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`. Compiles unmodified `libtinfo` and `progs/tty_settings.c` with a WASI non-tty `<termios.h>` shim, adds the `xterm-ghostty` alias in `misc/terminfo.src`, flushes stdout in `progs/clear.c` before evaluating `clear_cmd` return status, and links Waffle's shared `waffle-command-cwd.o` startup object. See [Upstream ncurses clear](#upstream-ncurses-clear).                                                                                   |
 | `packages/jq/scripts/`                                                                                                                                   | Original adapter      | Upstream jqlang/jq 1.8.2 (`34f7186b86743a083a589741b6cea95293524108`) with bundled Oniguruma 6.9.10; zero upstream C patches. Links Waffle's shared `waffle-command-cwd.o` startup, deterministic `src/config_opts.inc`, bounded 512 depth macros, `-D_WASI_EMULATED_SIGNAL`, packaging, notices, native jq oracle, upstream `--run-tests` and runtime tests. See [jq WASI packaging](#jq-wasi-packaging).                                                                                                                                                                        |
 | `tools/program-build-tools.ts`                                                                                                                           | Original adapter      | WASI build/verifier helper extracted from bash-web `9ef027d7` scripts `wasi-build.ts` and `verify-wasi-guests.ts`. Waffle adds verified optimization and bounded final-program name stripping with original optimizer/derivation adapters; no external Wasm parser is copied.                                                                                                                                                                                                                                                                                                     |
@@ -623,6 +624,44 @@ to a broken stdout pipe (`EPIPE`) exit silently with status `141`. Working direc
 from Waffle's shared `waffle-command-cwd.o` startup object, with no local cwd hook. Each binary
 embeds only its own English catalog and the two common `uucore` catalogs through
 `tools/program-locales`.
+
+## Upstream uutils env
+
+`packages/coreutils/vendor/uutils-env` vendors `src/uu/env` from
+[`uutils/coreutils`](https://github.com/uutils/coreutils/tree/07763857f6b9a547742a994b58aef0ccd036198b)
+`0.13.0` at revision `07763857f6b9a547742a994b58aef0ccd036198b` under the MIT license (root
+`LICENSE` SHA-256 `29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c`).
+`packages/coreutils/vendor/uutils-env/provenance.json` pins every upstream source digest
+(`upstreamManifestSha256` `02d68cd6c9ea4380294e61fa7c67a5fbfb4ee45853eed63a65497db988099b46`) and
+local file digest, and `packages/coreutils/scripts/notices.ts` verifies those digests before
+emitting `dist/THIRD_PARTY_NOTICES.txt`. `src/diagnostics.rs`, `src/native_int_str.rs`,
+`src/split_iterator.rs`, `src/string_expander.rs`, `src/string_parser.rs`,
+`src/variable_parser.rs`, and `locales/{en-US,fr-FR}.ftl` remain unmodified upstream files.
+
+Local changes are recorded in `packages/coreutils/vendor/uutils-env/wasi.patch` (SHA-256
+`52ba71b2c33aaff64c65e67f57989ef0c1af455d75b50c8a29500efe72823017`):
+
+- `src/env.rs` (upstream SHA-256
+  `fc6a2c309165889137e53342ce721aced87280b5db6c375cbb9383ae2f9a2880`): gates Unix-only and non-WASI
+  execution imports and `make_error_no_such_file_or_dir` off WASI, calls
+  `wasi_support::validate_options(matches)` during option parsing, enables `-a`/`--argv0` on WASI,
+  and dispatches child execution to `wasi_support::run_program(&prog, &arg0, args)`. Upstream
+  argument parsing, `-S` string splitting, environment mutation, printing, and `-C`/`--chdir`
+  handling stay intact with no per-program `runtime_proc.cwd` bootstrap.
+- `Cargo.toml` (SHA-256 `80d39c18ce42589e936b114e40422771d8acbab243503b5238e23fe27946a52f`): adds
+  `waffle-process-consumer` for `target_os = "wasi"` and resolves `uucore` from the pinned
+  workspace source.
+
+Original Waffle adapters are `packages/coreutils/vendor/uutils-env/src/wasi_support.rs` (SHA-256
+`e14da8d468a6fb91ebc9a96a2c17b4bf6dce5a51c4f0dc58d2af809d27cb5e23`) and
+`packages/coreutils/src/bin/env.rs`. `wasi_support.rs` rejects unsupported signal options
+(`--ignore-signal`, `--default-signal`, `--block-signal`, `--list-signal-handling`) with status
+`125`, reads `std::env::current_dir()` (initialized from the process launch cwd by Waffle's shared
+`waffle-command-cwd.o` startup object and updated by upstream `-C`/`--chdir` when passed), resolves
+the target executable against `PATH`, launches the child through `waffle_process_consumer::run`
+with `inherited_descriptors()`, and maps host and interrupt errors to POSIX `env` exit codes
+(`125`, `126`, `127`, or `128 + signal`). `src/bin/env.rs` is a thin entry linking shared
+`waffle-command-cwd.o` with no local cwd hook.
 
 ## Pipe slot lifetimes
 

@@ -110,7 +110,7 @@ async function stageOne(
   });
 }
 
-async function stageChecksumsInParallel(names: readonly string[]): Promise<void> {
+export async function stageChecksumsInParallel(names: readonly string[]): Promise<void> {
   const limit = Math.max(1, Math.min(4, availableParallelism(), names.length));
   const active = new Set<ReturnType<typeof spawn>>();
   const controller = new AbortController();

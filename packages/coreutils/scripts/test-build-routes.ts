@@ -180,3 +180,78 @@ test("echo has a separate ordinary WASI route with no old coreutils feature unio
   assert.equal(checks.length, 1);
   assert.match(checks[0].path, /\/echo\.wasm$/);
 });
+
+test("build:remaining builds non-leaf commands and reuses already-staged checksums", async () => {
+  const { buildRemainingCoreutils, remainingCoreutilsNames } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames, checksumNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {
+      events.push("date");
+    },
+    buildWc: () => {
+      events.push("wc");
+    },
+    buildFamily: (_args, names) => {
+      events.push(`family:${names.join(",")}`);
+    },
+    stageRemaining: (names) => {
+      events.push(`stage:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: () => {
+      events.push("stage-checksums");
+    },
+  });
+  assert.deepEqual(events, [
+    "date",
+    "family:cut,tr",
+    "wc",
+    `family:${coreutilsPackageNames.join(",")}`,
+    `stage:${remainingCoreutilsNames.length}`,
+  ]);
+});
+
+test("build:remaining builds missing checksums and fails if prerequisite leaves are absent", async () => {
+  const { buildRemainingCoreutils } = await import("./build-remaining.ts");
+  const { checksumNames } = await import("./programs.ts");
+  const prepared = new Set<string>(["echo", "clear"].concat(utilityNames));
+  const events: string[] = [];
+  await buildRemainingCoreutils({
+    isPrepared: (name) => prepared.has(name),
+    buildDate: () => {},
+    buildWc: () => {},
+    buildFamily: () => {},
+    stageRemaining: (names) => {
+      for (const name of names) prepared.add(name);
+    },
+    buildChecksums: () => {
+      events.push("checksums");
+    },
+    stageChecksums: (names) => {
+      events.push(`stage-checksums:${names.length}`);
+      for (const name of names) prepared.add(name);
+    },
+  });
+  assert.deepEqual(events, ["checksums", `stage-checksums:${checksumNames.length}`]);
+
+  prepared.delete("echo");
+  await assert.rejects(
+    () =>
+      buildRemainingCoreutils({
+        isPrepared: (name) => prepared.has(name),
+        buildDate: () => {},
+        buildWc: () => {},
+        buildFamily: () => {},
+        stageRemaining: () => {},
+        buildChecksums: () => {},
+        stageChecksums: () => {},
+      }),
+    /Missing prepared coreutils programs before pack: echo/,
+  );
+});

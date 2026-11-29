@@ -19,7 +19,7 @@ family with the other everyday programs. See [installing program packages](../..
 
 The qualified C-locale cases cover default listing, `-a`, `-1`, `-d`, absolute and relative paths, files before directory operands, sorted multiple directories with headers, empty directories, and missing-path status 2. Captured nonterminal output matches GNU coreutils 9.12 byte for byte, including spaces in names. Terminal output uses upstream columns and quoting instead.
 
-The wrapper sets libc's working directory from the shell's `PWD` before upstream entry. Without that step, WASI starts in `/` and `ls` without an operand ignores `cd`.
+Waffle's shared `waffle-command-cwd.o` startup object initializes libc's working directory from the process launch cwd (`runtime_proc.cwd`) before constructors and `main`. Caller `PWD` is preserved as ordinary environment, so `ls` without an operand or with relative paths follows the launch cwd even when `PWD` is absent or points elsewhere.
 
 Symlink targets, hard-link counts, ACLs, ownership lookup, security contexts, terminal-width parity, non-C locale collation, and recursive large-tree behavior are not qualified. Waffle capabilities remain Waffle's responsibility. No link or permissions substitute is included here.
 
@@ -28,8 +28,9 @@ Symlink targets, hard-link counts, ACLs, ownership lookup, security contexts, te
 The current entry is [src/bin/ls.rs](../src/bin/ls.rs). Prepare this family once with
 `bun run --cwd packages/coreutils prepare:package`. The root `programs:integration`
 command checks the actual public family exports on Waffle after the required assets exist.
-Wrapped uutils guests initialize libc cwd from PWD; keep it aligned with the requested cwd
-when using their relative file operands. Env's child request preserves its own cwd policy.
+Shared `waffle-command-cwd.o` startup initializes libc cwd from the process launch cwd
+(`runtime_proc.cwd`) before `main`, leaving caller `PWD` preserved as ordinary environment. Env's
+child request inherits the resolved launch cwd (or `-C DIR`) without rewriting `PWD`.
 
 [The original transfer guide](../provenance/history/docs/ls.md) is frozen historical
 source/qualification evidence, not current installation or build instructions. Its
