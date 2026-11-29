@@ -15,7 +15,12 @@ import {
   type CheckpointLimits,
   type CheckpointCost,
 } from "./storage/checkpoint-pressure.js";
-import { FilesystemError, PAGE } from "./protocol.js";
+import { FilesystemError, PAGE, errno } from "./protocol.js";
+import {
+  WRITE_FILE_DURABLE,
+  durableWriteOwnerLost,
+  type DurableWriteOutcome,
+} from "./durable-write.js";
 import type { FileHandle, FileStat } from "../core/index.js";
 import { MemoryBackend, type LocalMutationPlan, type MemoryBackendSharedRoot } from "./backend.js";
 import {
@@ -85,17 +90,18 @@ export class PersistentBackend extends MemoryBackend {
   private revisions = new Map<number, number>();
   private registeredNodes = new Map<number, Node>();
   private loading = new Map<FileHandle, Promise<void>>();
-  private lastCommit: Promise<void> = Promise.resolve();
+  private lastCommit: Promise<number>;
   private tail: Promise<void> = Promise.resolve();
   private generation = 0;
   private sequence = 0;
   private checkpointEpoch: CheckpointEpoch = {};
   private pendingCheckpoints = 0;
-  private admittedWork = new Set<Promise<void>>();
+  private admittedWork = new Set<Promise<unknown>>();
   private closing?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
-  private nonce = crypto.randomUUID();
+  private readonly nonce = crypto.randomUUID();
+  private durableOperation = 0n;
   private renewing?: Promise<void>;
   private readonly coldReads = new ColdReadCache();
   private constructor(
@@ -137,6 +143,7 @@ export class PersistentBackend extends MemoryBackend {
       }
       this.committedKeys = new Map(this.keys);
     } else this.dirty.add(fs.root);
+    this.lastCommit = Promise.resolve(this.generation);
     fs.onDirEntryDelta = (dir, delta) => {
       const existing = this.dirEntryBytes.get(dir);
       if (existing !== undefined) this.dirEntryBytes.set(dir, existing + delta);
@@ -639,10 +646,43 @@ export class PersistentBackend extends MemoryBackend {
     operation: string,
     args: Parameters<MemoryBackend["execute"]>[1],
     data: Uint8Array,
+    cancelled?: () => boolean,
   ): unknown {
     this.assertAdmitting();
     if (operation === "dirtyWait") return;
+    if (operation === WRITE_FILE_DURABLE) {
+      if (this.shared.publication) throw new FilesystemError(58);
+      return this.shared.mutate(undefined, cancelled, () => {
+        super.execute("writeFile", args, data);
+        return this.captureDurableMutation();
+      });
+    }
     return super.execute(operation, args, data);
+  }
+  /** Called under the same mutation lock that applied the write. A failed cut must never
+   * send the already-applied mutation through admission again. */
+  captureDurableMutation(): Promise<DurableWriteOutcome> {
+    const operation = ++this.durableOperation;
+    let cut: Promise<number>;
+    try {
+      cut = this.reserveCheckpoint({ durable: true, target: undefined, selected: undefined });
+    } catch (error) {
+      return Promise.resolve(this.durableWriteFailure(error));
+    }
+    // A later checkpoint may supersede the saved payload. Complete this cut's storage flush
+    // before that checkpoint writes, including on adapters where persist alone is insufficient.
+    this.tail = Promise.allSettled([this.tail, cut]).then(() => {});
+    return this.ownWork(
+      cut.then<DurableWriteOutcome, DurableWriteOutcome>(
+        (generation) => ({ ownerId: this.nonce, operation, generation }),
+        (error) => this.durableWriteFailure(error),
+      ),
+    );
+  }
+  private durableWriteFailure(error: unknown): DurableWriteOutcome {
+    if (this.stopped || this.storage.ownershipLost) return durableWriteOwnerLost;
+    const code = errno(error);
+    return code === 51 ? { code: "QUOTA_EXCEEDED" } : { errno: code };
   }
   dirtyPressure() {
     return this.shared.dirtyAdmission.diagnostics(this.shared.resources().usedBytes);
@@ -680,6 +720,7 @@ export class PersistentBackend extends MemoryBackend {
   }
   prepare(operation: string, args: any[]): void | Promise<void> {
     this.assertAdmitting();
+    if (operation === WRITE_FILE_DURABLE) operation = "writeFile";
     if (this.shared.identities.available < 8192n)
       return this.renewIdentityReservation().then(() => this.prepareOperation(operation, args));
     return this.prepareOperation(operation, args);
@@ -751,7 +792,7 @@ export class PersistentBackend extends MemoryBackend {
     if (this.closing) throw new Error("filesystem persistence backend is closed");
     this.assertOpen();
   }
-  private ownWork(work: Promise<void>): Promise<void> {
+  private ownWork<T>(work: Promise<T>): Promise<T> {
     this.admittedWork.add(work);
     void work.then(
       () => this.admittedWork.delete(work),
@@ -776,7 +817,7 @@ export class PersistentBackend extends MemoryBackend {
     if (signal?.aborted) return Promise.reject(signal.reason);
     let work: Promise<void>;
     try {
-      work = this.ownWork(this.captureCheckpoint(durable, target));
+      work = this.ownWork(this.captureCheckpoint(durable, target).then(() => {}));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -840,7 +881,7 @@ export class PersistentBackend extends MemoryBackend {
     if (target === undefined) return undefined;
     return this.fs.nodeForHandle(target);
   }
-  private captureCheckpoint(durable = false, target?: FileHandle | string): Promise<void> {
+  private captureCheckpoint(durable = false, target?: FileHandle | string): Promise<number> {
     this.assertOpen();
     // Reserve and copy in one synchronous mutation section. No storage wait holds this lock.
     return this.shared.mutate(undefined, undefined, () => {
@@ -889,7 +930,7 @@ export class PersistentBackend extends MemoryBackend {
       },
     );
   }
-  private reserveCheckpoint(request: CheckpointRequest): Promise<void> {
+  private reserveCheckpoint(request: CheckpointRequest): Promise<number> {
     const cost = { ...this.captureCost(request) };
     this.shared.dirtyAdmission.reserveCopy(cost, this.shared.resources().usedBytes);
     let reservation: number;
@@ -905,8 +946,8 @@ export class PersistentBackend extends MemoryBackend {
     const capturedChangeSeq = this.shared.changeSequence;
     try {
       return this.captureReserved(request, reservation, cost)
-        .then(() => {
-          if (this.stopped) return;
+        .then((generation) => {
+          if (this.stopped) return generation;
           this.shared.mutate(undefined, undefined, () => {
             if (
               !this.pendingCheckpoints &&
@@ -917,6 +958,7 @@ export class PersistentBackend extends MemoryBackend {
               this.idleChangeSequence = capturedChangeSeq;
             if (revision !== undefined) this.reconcileDirtyAfterCommit(revision);
           });
+          return generation;
         })
         .finally(() => {
           this.pressure.release(reservation);
@@ -999,7 +1041,7 @@ export class PersistentBackend extends MemoryBackend {
     request: CheckpointRequest,
     reservation: number,
     cost: CheckpointCaptureCost,
-  ): Promise<void> {
+  ): Promise<number> {
     const metadataBytes = cost.metadataBytes;
     const start = (metadata: number) => {
       this.pressure.start(reservation, metadata);
@@ -1033,10 +1075,10 @@ export class PersistentBackend extends MemoryBackend {
     let flushKeys: string[] | undefined;
     if (target !== undefined) flushKeys = key ? [key] : [];
     if (!publication && !upserts.length && !removes.length && !data.size)
-      return this.lastCommit.then(() => {
+      return this.lastCommit.then((generation) => {
         this.assertOpen();
         start(metadataBytes);
-        return durable ? this.flushOpen(flushKeys) : undefined;
+        return durable ? this.flushOpen(flushKeys).then(() => generation) : generation;
       });
     const epoch = this.checkpointEpoch;
     const batch: PersistenceBatch = {
@@ -1088,24 +1130,28 @@ export class PersistentBackend extends MemoryBackend {
             this.revisions.set(snapshot.handle, snapshot.revision);
           }
         }
+        return batch.generation;
       })
       .finally(() => {
         this.pendingCheckpoints--;
       });
     this.lastCommit = commit;
-    this.tail = commit.catch((cause: unknown) => {
-      if (this.stopped) return;
-      this.checkpointEpoch.failure ??= { cause };
-      this.checkpointEpoch = {};
-      for (const node of changed) if (!this.detached.has(node)) this.dirty.add(node);
-      // A later request may have linked an open inode back into the namespace while
-      // this commit waited. Retry the current tree, not the failed checkpoint's removals.
-      for (const ino of removes) if (!this.nodes.has(ino)) this.removed.add(ino);
-      this.invalidateCapturedState();
-    });
-    return commit.then(() => {
+    this.tail = commit.then(
+      () => {},
+      (cause: unknown) => {
+        if (this.stopped) return;
+        this.checkpointEpoch.failure ??= { cause };
+        this.checkpointEpoch = {};
+        for (const node of changed) if (!this.detached.has(node)) this.dirty.add(node);
+        // A later request may have linked an open inode back into the namespace while
+        // this commit waited. Retry the current tree, not the failed checkpoint's removals.
+        for (const ino of removes) if (!this.nodes.has(ino)) this.removed.add(ino);
+        this.invalidateCapturedState();
+      },
+    );
+    return commit.then((generation) => {
       this.assertOpen();
-      return durable ? this.flushOpen(flushKeys) : undefined;
+      return durable ? this.flushOpen(flushKeys).then(() => generation) : generation;
     });
   }
   private cancelTimer(): void {
@@ -1122,7 +1168,7 @@ export class PersistentBackend extends MemoryBackend {
     if (this.closing) return;
     this.stopPersistence();
   }
-  private async finishClose(work: readonly Promise<void>[]): Promise<void> {
+  private async finishClose(work: readonly Promise<unknown>[]): Promise<void> {
     try {
       const outcomes = await Promise.allSettled(work);
       for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;

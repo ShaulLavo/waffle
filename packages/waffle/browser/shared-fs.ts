@@ -52,8 +52,19 @@ import {
 } from "../fs/rooted-api.js";
 import { FilesystemWatch } from "../fs/watch.js";
 export type { PathStat, StatOptions } from "../fs/rooted-api.js";
+import {
+  DurableWriteError,
+  WRITE_FILE_DURABLE,
+  type DurableWriteOutcome,
+  type DurableWriteReceipt,
+} from "../fs/durable-write.js";
 
 export type { WriteFileOptions, WriteFileMode } from "../fs/client.js";
+export {
+  DurableWriteError,
+  type DurableWriteErrorCode,
+  type DurableWriteReceipt,
+} from "../fs/durable-write.js";
 
 import { vfsImplementation } from "../fs/vfs-internal.js";
 import {
@@ -739,7 +750,11 @@ export class SharedFilesystem {
   }
   private mutate(operation: string, args: unknown[], bytes?: Uint8Array): Promise<any> {
     const admission = this.client.shared.publication
-      ? this.client[localPublication](operation, args, bytes ?? new Uint8Array())
+      ? this.client[localPublication](
+          operation === WRITE_FILE_DURABLE ? "writeFile" : operation,
+          args,
+          bytes ?? new Uint8Array(),
+        )
       : undefined;
     const owned = admission?.kind === "admitted" ? admission.input : bytes;
     const publication = admission?.kind === "admitted" ? admission.admission : undefined;
@@ -835,6 +850,26 @@ export class SharedFilesystem {
       [path, append, exclusive],
       typeof text === "string" ? new TextEncoder().encode(text) : text,
     );
+  }
+  /** Write and wait for the owning filesystem to durably commit this exact mutation. */
+  async writeFileDurable(
+    path: string,
+    text: string | Uint8Array,
+    mode: WriteFileMode = false,
+  ): Promise<DurableWriteReceipt> {
+    if (!this.vfs.persistent) throw new FilesystemError(58);
+    const { append, exclusive } = resolveWriteFileMode(mode);
+    const bytes = typeof text === "string" ? new TextEncoder().encode(text) : new Uint8Array(text);
+    let result: DurableWriteOutcome;
+    try {
+      result = await this.mutate(WRITE_FILE_DURABLE, [path, append, exclusive], bytes);
+    } catch (error) {
+      if (this.ownershipLost) throw new DurableWriteError("OWNER_LOST");
+      throw error;
+    }
+    if ("code" in result) throw new DurableWriteError(result.code);
+    if ("errno" in result) throw new FilesystemError(result.errno);
+    return result;
   }
   /** Removes the entry at `path` (recursively for a directory), without following a final
    * symlink. With `ifContent`, it removes only a regular file whose bytes equal it, checked and

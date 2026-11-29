@@ -18,6 +18,11 @@ export type {
   NetOutboundTarget,
 } from "./browser/net/outbound.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
+export {
+  DurableWriteError,
+  type DurableWriteErrorCode,
+  type DurableWriteReceipt,
+} from "./fs/durable-write.js";
 export type {
   FilesystemWatchEvent,
   FilesystemWatchHandle,
