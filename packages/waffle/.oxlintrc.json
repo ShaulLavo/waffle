@@ -58,18 +58,6 @@
       }
     },
     {
-      "files": ["fs/backend.ts"],
-      "rules": {
-        "complexity": [
-          "error",
-          {
-            "max": 55,
-            "variant": "modified"
-          }
-        ]
-      }
-    },
-    {
       "files": ["core/wasi.ts", "proc/worker-client.ts"],
       "rules": {
         "complexity": [
@@ -131,13 +119,11 @@
       "files": [
         "browser/net/helper.ts",
         "browser/worker.ts",
-        "fs/backend.ts",
         "fs/indexeddb.ts",
         "fs/memory.ts",
         "fs/opfs.ts",
         "fs/persistent.ts",
         "fs/service.ts",
-        "fs/shared.ts",
         "proc/worker-client.ts",
         "site/scripts/performance.ts",
         "tests/fixtures/wasm-start-section.ts",
@@ -162,7 +148,6 @@
         "browser/process-broker.ts",
         "browser/worker.ts",
         "core/wasi.ts",
-        "fs/backend.ts",
         "fs/client.ts",
         "fs/directory-pages.ts",
         "fs/identity-allocation.ts",
@@ -174,9 +159,7 @@
         "fs/opfs.ts",
         "fs/persistent.ts",
         "fs/publication-attachment.ts",
-        "fs/request-memory.ts",
         "fs/service.ts",
-        "fs/shared.ts",
         "fs/watch-ring.ts",
         "fs/watch-service.ts",
         "fs/workspace-archive.ts",
