@@ -46,7 +46,7 @@
   ],
   "overrides": [
     {
-      "files": ["core/wasi.ts", "proc/worker-client.ts"],
+      "files": ["core/wasi.ts"],
       "rules": {
         "complexity": [
           "error",
@@ -82,16 +82,7 @@
       }
     },
     {
-      "files": [
-        "browser/net/helper.ts",
-        "fs/indexeddb.ts",
-        "fs/memory.ts",
-        "fs/opfs.ts",
-        "fs/persistent.ts",
-        "proc/worker-client.ts",
-        "site/scripts/performance.ts",
-        "tests/startup-diagnostic-browser.ts"
-      ],
+      "files": ["fs/indexeddb.ts", "fs/memory.ts", "fs/opfs.ts", "fs/persistent.ts"],
       "rules": {
         "max-depth": ["error", 4]
       }
@@ -115,8 +106,7 @@
         "fs/persistent.ts",
         "fs/workspace-archive.ts",
         "fs/workspace.ts",
-        "tests/installer-symlinks-readlink.test.ts",
-        "tooling/private-authority.ts"
+        "tests/installer-symlinks-readlink.test.ts"
       ],
       "rules": {
         // Legacy baseline (only shrinks; remove each file when edited): pre-existing nested ternaries.
