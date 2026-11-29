@@ -7,6 +7,7 @@ import {
   type engines,
 } from "../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import type {} from "./multitab-workspace-delete-page.js";
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync("/work/cache/ms-playwright")) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = "/work/cache/ms-playwright";
@@ -35,6 +36,8 @@ async function runIndexedDBSuite(
   context: BrowserContext,
   origin: string,
 ): Promise<void> {
+  if (engine === "chromium") await closeTabDuringQueuedDelete(context, origin);
+
   // 1. 3-tab simultaneous attach: live R/W, >1 MiB chunking, conditional remove, nonblocking try*, cross-tab watch!
   {
     const name = `mt-idb-3tab-${engine}-${crypto.randomUUID()}`;
@@ -476,6 +479,48 @@ async function runOpfsSuite(
   }
 }
 
+async function openWorkspaceDeletePage(context: BrowserContext, origin: string): Promise<Page> {
+  const page = await context.newPage();
+  await navigateTestPage(page, new URL("/workspace-delete", origin).href, {
+    waitUntil: "domcontentloaded",
+  });
+  return page;
+}
+
+async function closeTabDuringQueuedDelete(context: BrowserContext, origin: string): Promise<void> {
+  const name = `mt-closed-delete-${crypto.randomUUID()}`;
+  const [initiator, blocker, observer] = await Promise.all([
+    openWorkspaceDeletePage(context, origin),
+    openWorkspaceDeletePage(context, origin),
+    openWorkspaceDeletePage(context, origin),
+  ]);
+  try {
+    await initiator.evaluate((name) => workspaceDeleteTest.seed(name), name);
+    await blocker.evaluate((name) => workspaceDeleteTest.block(name), name);
+    const queued = await initiator.evaluate((name) => workspaceDeleteTest.queue(name), name);
+    assert(queued === "queued", `raw connection must block native deletion: ${queued}`);
+    assert(
+      !(await observer.evaluate((name) => workspaceDeleteTest.opfsPresent(name), name)),
+      "OPFS is gone while the raw IndexedDB connection still blocks deletion",
+    );
+    await initiator.close();
+    await blocker.evaluate(() => workspaceDeleteTest.unblock());
+    const recreated = await observer.evaluate(async (name) => {
+      const deadline = performance.now() + 30000;
+      while (performance.now() < deadline) {
+        const outcome = await workspaceDeleteTest.recreate(name);
+        if (outcome !== "busy") return outcome;
+        await new Promise((resolve) => setTimeout(resolve, 16));
+      }
+      return "busy";
+    }, name);
+    assert(recreated === "deleted", `a third tab can create the same name: ${recreated}`);
+    console.log("[multitab-browser] queued delete survives initiating-tab closure");
+  } finally {
+    await Promise.allSettled([initiator.close(), blocker.close(), observer.close()]);
+  }
+}
+
 async function measureLegacyOpenBenchmark(
   engine: EngineName,
   context: BrowserContext,
@@ -535,6 +580,11 @@ async function main(): Promise<void> {
         ),
         "/fd-conformance-worker.js": await browserBundle(
           resolve(import.meta.dir, "fixtures/vfs-fd-conformance-worker.ts"),
+        ),
+        "/workspace-delete":
+          '<!doctype html><script type="module" src="/workspace-delete.js"></script>',
+        "/workspace-delete.js": await browserBundle(
+          resolve(import.meta.dir, "multitab-workspace-delete-page.ts"),
         ),
       },
       Number(process.env.MULTITAB_TEST_PORT ?? 0),

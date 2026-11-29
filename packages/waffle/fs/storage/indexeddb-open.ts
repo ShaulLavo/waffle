@@ -20,6 +20,7 @@ export const INDEXEDDB_SCHEMA_VERSION = 2;
 
 export const OWNERSHIP_LOST_MESSAGE =
   "This workspace was opened in another tab. Reload to continue here.";
+export const INDEXEDDB_WRITER_LOCK_PREFIX = "bun-wasm:filesystem:indexeddb:";
 export const INDEXEDDB_ARB_LOCK_PREFIX = "bun-wasm:filesystem:indexeddb-arb:";
 
 /** @public */
@@ -227,6 +228,11 @@ export class NativeUpgradeOpening {
   private settledNative = false;
   private cancelled = false;
   private retryExisting = false;
+  private createdSchema = false;
+  private committedCreation = false;
+  get created(): boolean {
+    return this.committedCreation;
+  }
   private schemaError: Error | undefined;
   private readonly onAbort = () => {
     this.cancelled = true;
@@ -284,6 +290,7 @@ export class NativeUpgradeOpening {
       return;
     }
     if (oldVersion === 0) {
+      this.createdSchema = true;
       createStores(request.result);
       if (!committedMode) {
         request.transaction?.objectStore("metadata").put(INDEXEDDB_FORMAT, "format");
@@ -310,6 +317,7 @@ export class NativeUpgradeOpening {
   }
 
   private handleSuccess(database: IDBDatabase): void {
+    this.committedCreation = this.createdSchema;
     this.settledNative = true;
     this.stopObserving();
     this.database = database;

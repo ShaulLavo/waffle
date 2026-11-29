@@ -39,6 +39,7 @@
     "!browser/gpu/method-coverage.json",
     "index.ts",
     "runtime.ts",
+    "workspaces.ts",
     "build.ts",
     "prepare.ts",
     "package.json",
@@ -58,6 +59,13 @@
       "bun": "./index.ts",
       "browser": "./index.ts",
       "default": "./index.ts"
+    },
+    "./workspaces": {
+      "types": "./workspaces.ts",
+      "bun": "./workspaces.ts",
+      "node": "./dist/workspaces.js",
+      "browser": "./workspaces.ts",
+      "default": "./workspaces.ts"
     },
     "./program-build-tools": {
       "types": "./tooling/program/program-build-tools.ts",

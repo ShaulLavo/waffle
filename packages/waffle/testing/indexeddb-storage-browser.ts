@@ -16,6 +16,7 @@ export {
   type StorageContractCase,
 } from "./storage-browser-helpers.js";
 import { withStorageCleanup, type StorageAllocationHooks } from "./storage-allocation.js";
+import { idleWorkspaceAdminCases } from "./idle-workspace-admin-browser.js";
 import { idleWorkspaceCases } from "./idle-workspace-browser.js";
 import { checkpointFailureCases } from "./checkpoint-failure-browser.js";
 import { hostFilesystemClient } from "./fixtures/filesystem-host.js";
@@ -2062,14 +2063,17 @@ function indexedDBCases(
     await seed.close();
 
     const idle = await openIdleWorkspace({ mode: "fast", name });
-    assert(typeof idle !== "string", `expected idle handle, got ${String(idle)}`);
+    assert(
+      typeof idle !== "string" && idle.status === "open",
+      `expected idle handle, got ${String(idle)}`,
+    );
     const waiting = Promise.withResolvers<void>();
     const queuedOpen = IndexedDBStorage.open(name, {
       createIfMissing: false,
       onWaiting: () => waiting.resolve(),
     });
     await waiting.promise;
-    await idle.delete();
+    await idle.evict();
     let queuedError: unknown;
     try {
       const storage = await queuedOpen;
@@ -2079,7 +2083,7 @@ function indexedDBCases(
     }
     assert(
       queuedError instanceof IndexedDBStorageMissingError,
-      `queued existing-only open after idle.delete() must throw IndexedDBStorageMissingError, got ${String(queuedError)}`,
+      `queued existing-only open after idle.evict() must throw IndexedDBStorageMissingError, got ${String(queuedError)}`,
     );
     const afterIdleDelete = await existingDatabase(name);
     afterIdleDelete?.close();
@@ -2643,6 +2647,7 @@ export function storageTests(
     .concat(
       indexedDBCases(filesystemWorkerURL, gatedWorkerURL, allocation),
       idleWorkspaceCases(filesystemWorkerURL, allocation),
+      idleWorkspaceAdminCases(allocation),
       storageReleaseCases(allocation),
       checkpointFailureCases(),
     )

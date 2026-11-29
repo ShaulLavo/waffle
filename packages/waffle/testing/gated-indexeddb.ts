@@ -8,6 +8,7 @@ export function gatedIndexedDB(factory: IDBFactory, onOpened?: () => void, onClo
     opened = resolve;
     failed = reject;
   });
+  const open = factory.open.bind(factory);
   const gated = new Proxy(factory, {
     get(target, key) {
       if (key !== "open") {
@@ -15,7 +16,7 @@ export function gatedIndexedDB(factory: IDBFactory, onOpened?: () => void, onClo
         return typeof value === "function" ? value.bind(target) : value;
       }
       return (...args: Parameters<IDBFactory["open"]>) => {
-        const request = target.open(...args);
+        const request = open(...args);
         let success: IDBOpenDBRequest["onsuccess"] = null;
         request.addEventListener(
           "error",
