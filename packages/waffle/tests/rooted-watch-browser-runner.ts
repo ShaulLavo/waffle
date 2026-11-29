@@ -41,6 +41,7 @@ async function prove(engine: Engine, origin: string): Promise<void> {
       "runtimeDisposal",
       "reentrantBarriers",
       "closedTransport",
+      "concurrentShutdown",
     ] as const) {
       await invoke(page, test);
     }
