@@ -108,12 +108,8 @@ import {
 
 export type { IndexedDBStorageOptions, StorageLockManager } from "./storage/indexeddb-open.js";
 export {
-  ExpectedEpochMismatchError,
-  INDEXEDDB_ARB_LOCK_PREFIX,
   IndexedDBStorageBusyError,
   IndexedDBStorageMissingError,
-  OWNERSHIP_LOST_MESSAGE,
-  StealTargetMismatchError,
   readIndexedDBEpochMetadata,
 } from "./storage/indexeddb-open.js";
 export { recoverIndex } from "./storage/indexeddb-migration.js";

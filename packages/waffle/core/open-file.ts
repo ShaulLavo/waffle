@@ -150,12 +150,12 @@ export function markResourceOfdLocked(resource: LockableResource, sessionOwner =
   return id;
 }
 
-export function markOriginOfdClosed(resource: LockableResource): void {
+function markOriginOfdClosed(resource: LockableResource): void {
   const shared = getSharedOfd(resource);
   if (shared) atomicsOr(shared.cells, 7, OFD_FLAG_ORIGIN_CLOSED);
 }
 
-export function resourceOfdLockState(
+function resourceOfdLockState(
   resource: LockableResource,
 ): { readonly id: string; readonly shared: boolean; readonly inFlight: boolean } | undefined {
   const shared = getSharedOfd(resource);

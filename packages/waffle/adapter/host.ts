@@ -34,7 +34,8 @@ export {
   createNotificationBridge,
   type NotificationBridge,
 } from "../browser/notification-relay.js";
-export { createPreview1Network, type Preview1SocketBinding } from "../browser/preview1-network.js";
+export { createPreview1Network } from "../browser/preview1-network.js";
+export type { Preview1SocketBinding } from "../browser/preview1-network-types.js";
 export {
   claimOutcome,
   readOutcome,
@@ -171,11 +172,8 @@ export {
   pushTerminalInput,
   terminalControls,
 } from "../browser/runtime-terminals.js";
-export {
-  SharedFilesystem,
-  type WriteFileMode,
-  type WriteFileOptions,
-} from "../browser/shared-fs.js";
+export { SharedFilesystem } from "../browser/shared-fs.js";
+export type { WriteFileMode, WriteFileOptions } from "../fs/client.js";
 export { FilesystemWatch, type WatchBatch } from "../fs/watch.js";
 export { DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 export { fileTimeMs } from "../core/filesystem.js";

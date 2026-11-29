@@ -37,7 +37,7 @@ export function permissionsFor(kind: FileStat["kind"], mode: number): FilePermis
 /** File times are unsigned nanoseconds since 1970, as WASI Preview 1 carries them. A number
  * cannot hold them exactly, so the guest-facing filesystem keeps them as bigint. */
 export type FileTime = bigint;
-export const NS_PER_MS = 1_000_000n;
+const NS_PER_MS = 1_000_000n;
 export const MAX_FILE_TIME: FileTime = 0xffff_ffff_ffff_ffffn;
 // Captured at load: guest code shares this realm and may replace the global later.
 const bigint = BigInt;

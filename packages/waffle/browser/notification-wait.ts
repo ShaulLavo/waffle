@@ -26,14 +26,14 @@ const minimum = Math.min;
 const post = MessagePort.prototype.postMessage;
 const close = MessagePort.prototype.close;
 
-export interface NotificationSample {
+interface NotificationSample {
   readonly sequence: number;
   readonly filesystem: number;
   readonly network: number | undefined;
   readonly process: number | undefined;
 }
 
-export type NotificationWaitResult = "ok" | "not-equal" | "timed-out" | "closed";
+type NotificationWaitResult = "ok" | "not-equal" | "timed-out" | "closed";
 
 export interface NotificationWaitSet {
   readonly covered: boolean;
