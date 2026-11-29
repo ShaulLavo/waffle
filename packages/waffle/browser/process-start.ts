@@ -1,5 +1,5 @@
 import { startStatus, type OutcomeWord } from "../proc/outcome.js";
-import { readStartProgress, type StartProgressStep } from "./worker-memory.js";
+import { readStartProgress, type StartProgressStep } from "./worker/memory.js";
 import type { ProcessLifecycle } from "../proc/types.js";
 
 /**

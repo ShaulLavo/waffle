@@ -8,7 +8,7 @@ import {
   sharedArrayBufferByteLength,
   wasmMemoryByteLengthReader,
   wasmModuleImports,
-} from "../proc/intrinsics.js";
+} from "../../proc/intrinsics.js";
 
 function sampledCall(call: Function, sample: () => void): Function {
   return function (this: unknown, ...args: unknown[]) {

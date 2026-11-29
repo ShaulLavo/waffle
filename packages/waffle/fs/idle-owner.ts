@@ -366,11 +366,8 @@ export async function openIdle(
   });
   void lifetime.catch((error: unknown) => {
     const stolen = ownershipLost(error, signal);
-    failure = stolen
-      ? new Error(OWNERSHIP_LOST_MESSAGE)
-      : error instanceof Error
-        ? error
-        : new Error(String(error));
+    if (stolen) failure = new Error(OWNERSHIP_LOST_MESSAGE);
+    else failure = error instanceof Error ? error : new Error(String(error));
     revoke?.();
     ready.reject(stolen ? failure : error);
   });

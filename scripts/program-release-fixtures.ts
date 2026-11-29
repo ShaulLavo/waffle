@@ -47,6 +47,14 @@ function prepareFixtureProducerSources(root: string, families: readonly string[]
       cwd: root,
       stdio: "pipe",
     });
+    execFileSync(
+      "node",
+      [resolve(root, "packages/coreutils/scripts/prepare-utilities-source.ts")],
+      {
+        cwd: root,
+        stdio: "pipe",
+      },
+    );
   }
   if (!families.includes("ripgrep")) return;
   const cachedRipgrep = resolve(

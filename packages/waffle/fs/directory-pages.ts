@@ -116,10 +116,11 @@ function encodeEntry(
   headerView.setBigUint64(start, wireCookie, true);
   headerView.setBigUint64(start + 8, BigInt(entry.ino), true);
   headerView.setUint32(start + 16, bytes.length, true);
-  headerView.setUint8(
-    start + 20,
-    entry.kind === "directory" ? 3 : entry.kind === "symlink" ? 7 : entry.kind === "socket" ? 6 : 4,
-  );
+  let fileType = 4;
+  if (entry.kind === "directory") fileType = 3;
+  else if (entry.kind === "symlink") fileType = 7;
+  else if (entry.kind === "socket") fileType = 6;
+  headerView.setUint8(start + 20, fileType);
   if (remaining < 24) {
     output.set(header.subarray(0, remaining), offset);
     return output.length;

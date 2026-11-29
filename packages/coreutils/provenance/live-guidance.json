@@ -24,13 +24,13 @@
       "livePath": "packages/coreutils/docs/head.md",
       "historicalPath": "packages/coreutils/provenance/history/docs/head.md",
       "historicalSha256": "339ed43a6f0802a2d9df0db45f3ab31e603ba7f9168d57002c31b743802320c1",
-      "liveSha256": "201b31e64c9b8c4ee6b35f218c6acc0616cffd42ca0c3ea6153f3b32a4ef0f2c"
+      "liveSha256": "261ba5d50a56a2306c383d2545d39dcae7aa17cced9a3ea738f1383c2d6c5656"
     },
     {
       "livePath": "packages/coreutils/docs/tail.md",
       "historicalPath": "packages/coreutils/provenance/history/docs/tail.md",
       "historicalSha256": "339f6612cd15a0da50a0275b33698ae20a62a6c1dd47e6c2a3aaf43dfa85f135",
-      "liveSha256": "23ee30d6fe45998a2b80851ee92c4fe126af543dc5006cbe67ce7d73408c86bc"
+      "liveSha256": "feb1c6d23962413d9e4e436915e6b89c588f25183047a289e689776371fd0156"
     },
     {
       "livePath": "packages/coreutils/docs/sort.md",

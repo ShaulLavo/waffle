@@ -69,6 +69,10 @@
     "../packages/coreutils/scripts/checksum-source.test.ts",
     "../packages/coreutils/scripts/checksum-parser.test.ts",
     "../packages/coreutils/tests/checksums-wasi.test.ts",
-    "../packages/coreutils/tests/helpers/checksum-regressions.ts"
+    "../packages/coreutils/tests/helpers/checksum-regressions.ts",
+    "../packages/coreutils/scripts/prepare-utilities-source.ts",
+    "../packages/coreutils/scripts/build-utilities.ts",
+    "../packages/coreutils/scripts/utilities-source.test.ts",
+    "../packages/coreutils/tests/utilities-wasi.test.ts"
   ]
 }

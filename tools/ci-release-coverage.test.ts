@@ -105,6 +105,12 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   const preTestFetchChecksums = fetchScript.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  const preTestPrepareUtilities = fetchScript.indexOf(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  const preTestFetchUtilities = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
   const preTestPrepareRipgrep = fetchScript.indexOf(
     "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
   );
@@ -115,6 +121,8 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml");
   expect(preTestPrepareChecksums).toBeGreaterThanOrEqual(0);
   expect(preTestFetchChecksums).toBeGreaterThan(preTestPrepareChecksums);
+  expect(preTestPrepareUtilities).toBeGreaterThan(preTestFetchChecksums);
+  expect(preTestFetchUtilities).toBeGreaterThan(preTestPrepareUtilities);
   expect(preTestPrepareRipgrep).toBeGreaterThanOrEqual(0);
   expect(preTestFetchRipgrep).toBeGreaterThan(preTestPrepareRipgrep);
   expect(String(build[preflight]?.run)).toContain("bun run programs:prepare");
@@ -125,21 +133,32 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   const fetchChecksums = script.indexOf(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
+  const prepareUtilities = script.indexOf(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  const fetchUtilities = script.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
+  );
   const prepareRipgrep = script.indexOf("node packages/ripgrep/scripts/build-rg.ts --prepare-only");
   const fetchRipgrep = script.indexOf(
     "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
   );
   expect(prepareChecksums).toBeGreaterThanOrEqual(0);
   expect(fetchChecksums).toBeGreaterThan(prepareChecksums);
+  expect(prepareUtilities).toBeGreaterThan(fetchChecksums);
+  expect(fetchUtilities).toBeGreaterThan(prepareUtilities);
   expect(prepareRipgrep).toBeGreaterThanOrEqual(0);
   expect(fetchRipgrep).toBeGreaterThan(prepareRipgrep);
-  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchChecksums);
+  expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchUtilities);
   expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchRipgrep);
 
   const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
   const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
   const ciFetch = coreSteps.find(
     (step) => step.name === "Fetch locked Cargo sources for selected program checks",
+  );
+  const ciUtilitiesFetch = coreSteps.find(
+    (step) => step.name === "Fetch locked Cargo sources for coreutils utilities",
   );
   expect(String(ciFetch?.run)).toContain("cargo fetch --locked");
   expect(String(ciFetch?.run)).toContain(
@@ -156,6 +175,12 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   );
   expect(String(ciFetch?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
+  expect(String(ciUtilitiesFetch?.run)).toContain(
+    "node packages/coreutils/scripts/prepare-utilities-source.ts",
+  );
+  expect(String(ciUtilitiesFetch?.run)).toContain(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
   );
 });
 

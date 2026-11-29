@@ -137,6 +137,8 @@ jobs:
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+          node packages/coreutils/scripts/prepare-utilities-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
           node packages/ripgrep/scripts/build-rg.ts --prepare-only
           cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - run: bun install --frozen-lockfile --ignore-scripts
@@ -165,6 +167,8 @@ jobs:
             if [ "$directory" = coreutils ]; then
               node packages/coreutils/scripts/prepare-checksum-source.ts
               cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+              node packages/coreutils/scripts/prepare-utilities-source.ts
+              cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
             fi
             if [ "$directory" = ripgrep ]; then
               node packages/ripgrep/scripts/build-rg.ts --prepare-only
