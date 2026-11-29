@@ -14,7 +14,7 @@ import {
   type BroadcastChannelLike,
   type LockManagerLike,
   type MultiTabTimings,
-} from "../../fs/multitab-protocol.js";
+} from "../../fs/multitab/protocol.js";
 import type { PersistedIndex, PersistenceBatch, StorageBackend } from "../../fs/storage.js";
 
 export type VfsBackendKind = "memory" | "persistent" | "multitab-host" | "multitab-peer";
