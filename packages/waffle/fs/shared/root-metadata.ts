@@ -89,7 +89,7 @@ export function readSlotTime(times: BigUint64Array, slot: number, field: number)
 }
 
 function modeField(slots: Int32Array, slot: number): Pick<FileStat, "mode"> {
-  const mode = slots[slotWord(slot, MODE)]!;
+  const mode = Atomics.load(slots, slotWord(slot, MODE));
   return mode < 0 ? {} : { mode };
 }
 
