@@ -387,4 +387,42 @@ describe("artifact-level SPDX license closure", () => {
       }),
     ).toThrow(/Missing required license text: COPYING/);
   });
+
+  test("real tar package resolves multi-upstream libarchive + zlib SPDX closure", () => {
+    const tarDir = resolve(repository, "packages/tar");
+    const packed = resolve(scratch, "tar-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(tarDir, "LICENSE"), resolve(packed, "LICENSE"));
+    cpSync(resolve(tarDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "dist/tar.wasm"), wasmBytes);
+    const artifacts = [{ path: "dist/tar.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
+    const manifest = JSON.parse(readFileSync(resolve(tarDir, "package.json"), "utf8"));
+    const closure = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/tar",
+      packageDirectory: "tar",
+      sourceRoot: tarDir,
+      packedRoot: packed,
+      manifest,
+      artifacts,
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    expect(closure.category).toBe("permissive");
+    expect(closure.selectedBranches).toEqual([
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC0-1.0",
+      "MIT",
+      "Zlib",
+    ]);
+    const libarchive = closure.components.find(
+      (c) => c.role === "upstream" && c.name === "libarchive (bsdtar)",
+    );
+    const zlib = closure.components.find((c) => c.role === "upstream" && c.name === "zlib");
+    expect(libarchive?.version).toBe("3.8.11");
+    expect(zlib?.version).toBe("1.4");
+    verifyPackedSpdxClosure(packed, "@waffle-os/tar", closure, artifacts, false, new Set(), "tar");
+  });
 });

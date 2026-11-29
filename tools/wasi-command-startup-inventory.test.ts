@@ -20,6 +20,12 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi");
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt");
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt");
+  const tarRoute = byId.get("tar-libarchive-c");
+  assert.equal(tarRoute?.producer, "c-command");
+  assert.equal(tarRoute?.status, "shared-crt");
+  if (tarRoute?.status === "shared-crt") {
+    assert.equal(tarRoute.linkedAdmission, "waffle-command-cwd.o");
+  }
   assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-file-ops-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-ls-rust")?.status, "shared-crt");

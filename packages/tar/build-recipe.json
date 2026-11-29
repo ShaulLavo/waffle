@@ -1,0 +1,45 @@
+{
+  "schema": "waffle-program-build-recipe/v1",
+  "status": "optional package implementation",
+  "sharedTools": "../../../tools/program-build-tools.ts",
+  "copiedHelpers": false,
+  "familyRecipe": {
+    "root": "monorepo root",
+    "waffle": "packages/waffle",
+    "targetDirectory": ".build/tar",
+    "releaseDirectory": ".build/tar/wasm32-wasip1/release"
+  },
+  "wasiSdk": "34.0",
+  "wasiLibc": "2e6fb9d8ee0c",
+  "maxMemoryBytes": 268435456,
+  "toolRecipe": "scripts/build-tar.ts",
+  "generatedOutputs": [
+    "tar.wasm",
+    "tar-program.json",
+    "tar.wasm.gz",
+    "tar.wasm.br",
+    "tar.sizes.json",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "upstream": {
+    "libarchive": {
+      "version": "3.8.11",
+      "repository": "https://github.com/libarchive/libarchive",
+      "archiveSha256": "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2",
+      "licenseSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229"
+    },
+    "zlib": {
+      "version": "1.4",
+      "repository": "https://github.com/madler/zlib",
+      "archiveSha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "licenseSha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    }
+  },
+  "patch": {
+    "path": "patches/wasi.patch",
+    "sha256": "405c8378e377c33eaf7e783f94b209ddf52e9a92b8fe9ac9227392a877889a54"
+  },
+  "nativeOracle": "The native executable is compiled from the same pinned libarchive 3.8.11 and zlib 1.4 sources and patch with WASI guards inactive.",
+  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, and stages derivation and compression receipts.",
+  "optimizationPolicy": "waffle-program-size-v2"
+}

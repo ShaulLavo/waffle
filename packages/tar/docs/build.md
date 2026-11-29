@@ -1,50 +1,23 @@
 # Build and verify tar
 
-Use Node for the producer and Bun only for Waffle's runtime tests. No Bun guest
-is built. The package has a standalone Cargo workspace and lockfile, so it does
-not alter the repository Cargo workspace or build unrelated guests.
+The producer downloads pinned `libarchive` 3.8.11 and `zlib` 1.4 archives through `tools/ci-release-download.ts`, verifies their byte lengths, SHA-256 digests, license files, `patches/wasi.patch`, and `wasi/waffle_wasi_shim.{c,h}`, and compiles both the matching native `bsdtar` oracle and the `wasm32-wasip1` guest with CMake and Ninja.
 
-The producer verifies the official source archive and local patch hashes before
-extraction, then builds offline from exact locked dependencies. It uses Waffle's
-shared wasi-sdk 34.0, patched wasi-libc and 256 MiB memory-cap contracts. Supply a
-verified shared libc cache and exact-input network asset. Never rebuild the
-network just to qualify tar.
+The WASI guest links against Waffle's shared `wasi-sdk` 34.0 and patched `wasi-libc` sysroot with `waffle-command-cwd.o` (shared Preview 1 command-cwd startup), `-Wl,--max-memory=268435456`, and `-Wl,--wrap={chmod,fchmod,fchmodat}`. All `libarchive` external dependencies other than pinned `zlib` are disabled, and `statvfs`/`statfs` `ENOSYS` stubs in `wasi-libc` are disabled via CMake cache flags.
 
-Run compilation and quality-11 compression through the execution host's shared
-heavy queue. Nuxt and Next have priority. Set `TAR_TARGET_DIR` and `TMPDIR` to a
-run-owned data-drive directory. Install teardown before setup and keep fixtures
-off the host filesystem exposed to guests.
+Run substantial builds and test runs through the execution host's shared heavy queue with `TAR_SCRATCH_ROOT` and `WASI_LIBC_SCRATCH_ROOT` pointed at a verified scratch volume:
 
 ```sh
 node packages/tar/scripts/build-tar.ts --prepare
-# Source preparation only. Fetch the exact producer lock with Cargo if needed.
 node packages/tar/scripts/build-tar.ts --native
 node packages/tar/scripts/build-tar.ts
 node packages/tar/scripts/test-native.ts
 TAR_CHECK_ARTIFACTS=1 node --test packages/tar/tests/source.test.ts
+bun run --cwd packages/tar typecheck
 node tools/program-package.ts pack packages/tar
-TAR_PACKAGE_ARCHIVE="$PWD/packages/tar/.build/waffle-tar-0.0.0.tgz" \
+TAR_PACKAGE_ARCHIVE="$PWD/packages/tar/.build/waffle-os-tar-0.0.0.tgz" \
   bun test packages/tar/tests/tar-wasi.test.ts
 ```
 
-The native corpus checks GNU tar 1.35's version and records its executable hash.
-It separately verifies the matching native uutils build and records its hash.
-Every native command has a 15-second deadline. Guest tests use the real Waffle
-worker, owned VFS, actual on-demand registration and alias identity, file and pipe
-I/O, negative metadata controls, package-archive listing, and removal/disposal.
-These negative controls do not claim that extraction succeeded.
+`stageProgram` runs pinned Binaryen `wasm-opt` (`waffle-program-size-v2`), checks the patched preopen scanner, shared command-cwd startup (`commandCwd: "shared"`), and 256 MiB memory cap before and after optimization, strips the `name` section, and writes `dist/tar.wasm`, `dist/tar-program.json`, `dist/tar.wasm.br`, and `dist/tar.wasm.gz`. `scripts/notices.ts` writes `dist/THIRD_PARTY_NOTICES.txt` from the verified `libarchive`, `zlib`, and `wasi-libc` license texts, recording the selected `CC0-1.0` branch for `archive_blake2*`.
 
-The source-side guest verifier runs before the pinned optimizer and name stripping.
-`dist/tar-program.json` records the transformation from the raw guest to the
-published bytes. Brotli is a measured package artifact; the current public
-catalog downloads the final `.wasm` lazily.
-
-`dist/tar.sizes.json` records raw, stripped and Brotli bytes plus source, producer
-lock and output hashes. Notices include upstream tar and the actual WASI
-transitive dependency license texts. The package archive must pass shared
-admission and exact asset readback; the actual tar guest lists that same archive.
-
-After consumers stop, remove task source extraction, Cargo targets, fixture
-directories, temporary package copies and dependency links. Preserve shared SDK,
-libc, network inputs and active caches. The parent retains only the clean review
-worktree, small evidence and verified `dist` until review finishes.
+Every build step creates a temporary scratch directory under `TAR_SCRATCH_ROOT` and deletes it in a `finally` block.

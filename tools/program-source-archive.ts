@@ -698,17 +698,14 @@ function parseUpstreamFileDigests(value: unknown): Record<string, string> | unde
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-function lockUpstreamReference(
-  fileBytes: ReadonlyMap<string, Buffer>,
-  sourceDirectory: string,
-): UpstreamSourceReference | undefined {
-  const lock = parseJsonEntry(fileBytes, sourceDirectory, "sources.lock.json");
-  if (!lock || !isRecord(lock.upstream)) return undefined;
-  const up = lock.upstream;
-  const patch = isRecord(lock.patch) ? lock.patch : undefined;
+function buildLockUpstreamRef(
+  up: Record<string, unknown>,
+  fallbackId: string,
+  patch: Record<string, unknown> | undefined,
+): UpstreamSourceReference {
   const files = parseUpstreamFileDigests(up.files);
   return {
-    id: firstString(up.name) ?? `${sourceDirectory}:sources.lock`,
+    id: firstString(up.name) ?? fallbackId,
     repository: firstString(up.repository),
     revision: firstString(up.revision),
     version: firstString(up.version),
@@ -716,10 +713,37 @@ function lockUpstreamReference(
     archiveSha256: firstString(up.archiveSha256),
     baseUrl: firstString(up.baseUrl),
     ...(files ? { files } : {}),
-    license: firstString(up.license),
+    license: firstString(up.license, up.spdx),
     patchPath: firstString(patch?.path),
     patchSha256: firstString(patch?.sha256),
   };
+}
+
+function lockUpstreamReferences(
+  fileBytes: ReadonlyMap<string, Buffer>,
+  sourceDirectory: string,
+): UpstreamSourceReference[] {
+  const lock = parseJsonEntry(fileBytes, sourceDirectory, "sources.lock.json");
+  if (!lock || !isRecord(lock.upstream)) return [];
+  const up = lock.upstream;
+  const patch = isRecord(lock.patch) ? lock.patch : undefined;
+  const isDirectEntry =
+    typeof up.archive === "string" ||
+    typeof up.archiveSha256 === "string" ||
+    typeof up.repository === "string" ||
+    typeof up.license === "string" ||
+    typeof up.spdx === "string" ||
+    isRecord(up.files);
+  if (isDirectEntry) {
+    return [buildLockUpstreamRef(up, `${sourceDirectory}:sources.lock`, patch)];
+  }
+  const refs: UpstreamSourceReference[] = [];
+  for (const key of Object.keys(up).toSorted()) {
+    const entry = up[key];
+    if (!isRecord(entry)) continue;
+    refs.push(buildLockUpstreamRef(entry, `${sourceDirectory}:sources.lock:${key}`, patch));
+  }
+  return refs;
 }
 
 function deriveRecipeArchiveUrl(
@@ -807,8 +831,9 @@ function collectUpstreamReferences(
   sourceDirectory: string,
 ): UpstreamSourceReference[] {
   const refs: UpstreamSourceReference[] = [];
-  const lockRef = lockUpstreamReference(fileBytes, sourceDirectory);
-  if (lockRef) refs.push(compactUpstreamRef(lockRef));
+  for (const lockRef of lockUpstreamReferences(fileBytes, sourceDirectory)) {
+    refs.push(compactUpstreamRef(lockRef));
+  }
   const recipeRef = recipeUpstreamReference(fileBytes, sourceDirectory);
   if (recipeRef) refs.push(compactUpstreamRef(recipeRef));
   for (const prov of provenanceUpstreamReferences(fileBytes, sourceDirectory)) {

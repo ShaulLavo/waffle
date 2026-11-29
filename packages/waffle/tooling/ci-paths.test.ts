@@ -353,7 +353,7 @@ test("shared workflow inputs select the gates that consume them", () => {
     ])
       expect(selected(name, path), `${name}: ${path}`).toBe(true);
   }
-  for (const name of ["tar", "libc"])
+  for (const name of ["libc"])
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(true);
   for (const name of [
     "network",
@@ -365,6 +365,7 @@ test("shared workflow inputs select the gates that consume them", () => {
     "gh",
     "jq",
     "curl",
+    "tar",
     "procps",
     "browser",
   ])

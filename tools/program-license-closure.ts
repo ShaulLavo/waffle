@@ -270,6 +270,12 @@ function upstreamVersion(upstream: Record<string, unknown>): string {
   return "pinned";
 }
 
+function upstreamLicenseString(entry: Record<string, unknown>): string | undefined {
+  if (typeof entry.license === "string") return entry.license;
+  if (typeof entry.spdx === "string") return entry.spdx;
+  return undefined;
+}
+
 function collectSourcesLockEntry(
   entry: Record<string, unknown>,
   defaultName: string,
@@ -278,7 +284,8 @@ function collectSourcesLockEntry(
   rootTexts: readonly LicenseTextRecord[],
   packedTexts: readonly LicenseTextRecord[],
 ): { readonly component?: SpdxComponentRecord; readonly extraTexts: LicenseTextRecord[] } {
-  if (typeof entry.license !== "string") return { extraTexts: [] };
+  const rawLicense = upstreamLicenseString(entry);
+  if (rawLicense === undefined) return { extraTexts: [] };
   const name = typeof entry.name === "string" ? entry.name : defaultName;
   const version = upstreamVersion(entry);
   const pinnedText = assertExpectedLicenseFile(
@@ -295,7 +302,7 @@ function collectSourcesLockEntry(
     name,
     version,
     "upstream",
-    entry.license,
+    rawLicense,
     policy,
     refs,
     `${options.packageName} upstream ${name}`,
@@ -304,6 +311,24 @@ function collectSourcesLockEntry(
     assertCopyleftTextPacked(options.packedRoot, options.packageName, component.effectiveSpdx);
   }
   return { component, extraTexts: pinnedText ? [pinnedText] : [] };
+}
+
+function collectNestedSourcesLockEntries(
+  container: Record<string, unknown>,
+  options: CollectSpdxOptions,
+  policy: LicensePolicy,
+  rootTexts: readonly LicenseTextRecord[],
+  packedTexts: readonly LicenseTextRecord[],
+  components: SpdxComponentRecord[],
+  extraTexts: LicenseTextRecord[],
+): void {
+  for (const key of Object.keys(container).toSorted()) {
+    const entry = container[key];
+    if (!isRecord(entry)) continue;
+    const collected = collectSourcesLockEntry(entry, key, options, policy, rootTexts, packedTexts);
+    if (collected.component) components.push(collected.component);
+    extraTexts.push(...collected.extraTexts);
+  }
 }
 
 function collectSourcesLockComponents(
@@ -324,16 +349,31 @@ function collectSourcesLockComponents(
     rootTexts,
     packedTexts,
   );
-  if (primary.component) components.push(primary.component);
-  extraTexts.push(...primary.extraTexts);
-  if (!isRecord(lock.upstream.bundled)) return { components, extraTexts };
-  for (const key of Object.keys(lock.upstream.bundled).toSorted()) {
-    const entry = lock.upstream.bundled[key];
-    if (!isRecord(entry)) continue;
-    const bundled = collectSourcesLockEntry(entry, key, options, policy, rootTexts, packedTexts);
-    if (bundled.component) components.push(bundled.component);
-    extraTexts.push(...bundled.extraTexts);
+  if (primary.component) {
+    components.push(primary.component);
+    extraTexts.push(...primary.extraTexts);
+    if (isRecord(lock.upstream.bundled)) {
+      collectNestedSourcesLockEntries(
+        lock.upstream.bundled,
+        options,
+        policy,
+        rootTexts,
+        packedTexts,
+        components,
+        extraTexts,
+      );
+    }
+    return { components, extraTexts };
   }
+  collectNestedSourcesLockEntries(
+    lock.upstream,
+    options,
+    policy,
+    rootTexts,
+    packedTexts,
+    components,
+    extraTexts,
+  );
   return { components, extraTexts };
 }
 
