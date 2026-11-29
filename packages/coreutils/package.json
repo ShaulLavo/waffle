@@ -36,6 +36,7 @@
     "test:native": "cargo test --offline --locked -p waffle-program-support -p waffle-coreutils -p waffle-echo && node scripts/prepare-utilities-source.ts && cargo test --offline --locked --manifest-path crates/utilities/Cargo.toml",
     "build:utilities": "node scripts/build-utilities.ts",
     "test:utilities:wasi": "bun test tests/utilities-wasi.test.ts",
+    "test:cwd:wasi": "bun test tests/coreutils-cwd-wasi.test.ts",
     "test:utilities:source": "node --test scripts/utilities-source.test.ts",
     "test:utilities:native": "node scripts/prepare-utilities-source.ts && cargo test --offline --locked --manifest-path crates/utilities/Cargo.toml",
     "verify:transfer": "node scripts/verify-transfer.ts",
