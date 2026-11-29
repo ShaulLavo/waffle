@@ -8,4 +8,4 @@ The Waffle gh package is an original TypeScript compatibility adapter. Its behav
 
 No cli/cli or go-gh source code is copied or bundled. The bundled script has no third-party JavaScript runtime dependencies.
 
-The optional jq package supplies the real jaq evaluator as a separate installed program. Its Wasm and license notices are not part of this package.
+The optional jq package supplies the real jq 1.8.2 evaluator as a separate installed program. Its Wasm and license notices are not part of this package.
