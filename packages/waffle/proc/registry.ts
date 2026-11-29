@@ -112,21 +112,24 @@ export class ExecutableNotFound extends Error {
     this.name = "ExecutableNotFound";
   }
 }
+function notRunnableMessage(
+  name: string,
+  directory: boolean,
+  code: ExecutableNotRunnable["code"],
+): string {
+  if (code === "ENOTDIR") return `not a directory in executable path: ${name}`;
+  if (code === "ELOOP") return `too many interpreter levels: ${name}`;
+  return directory
+    ? `cannot execute directory: ${name}`
+    : `file is not a registered executable: ${name}`;
+}
 export class ExecutableNotRunnable extends Error {
   constructor(
     name: string,
     directory: boolean,
     readonly code: "EACCES" | "ENOTDIR" | "ELOOP" = "EACCES",
   ) {
-    super(
-      code === "ENOTDIR"
-        ? `not a directory in executable path: ${name}`
-        : code === "ELOOP"
-          ? `too many interpreter levels: ${name}`
-          : directory
-            ? `cannot execute directory: ${name}`
-            : `file is not a registered executable: ${name}`,
-    );
+    super(notRunnableMessage(name, directory, code));
     this.name = "ExecutableNotRunnable";
   }
 }
@@ -366,11 +369,7 @@ export class ExecutableRegistry {
     if (!bytes) throw new ExecutableNotFound(absolute);
     const shebang = parseShebang(bytes);
     if (!shebang) throw this.notRunnable(file.path, mode, true);
-    const nextArgv = argv
-      ? shebang.argument
-        ? [shebang.interpreter, shebang.argument, scriptName].concat(argv.slice(1))
-        : [shebang.interpreter, scriptName].concat(argv.slice(1))
-      : undefined;
+    const nextArgv = argv ? scriptArguments(shebang, scriptName, argv) : undefined;
     return this.admitScript(
       shebang.interpreter,
       cwd,
@@ -511,6 +510,13 @@ export class ExecutableRegistry {
 interface Shebang {
   readonly interpreter: string;
   readonly argument?: string;
+}
+
+function scriptArguments(shebang: Shebang, scriptName: string, argv: readonly string[]): string[] {
+  const prefix = shebang.argument
+    ? [shebang.interpreter, shebang.argument, scriptName]
+    : [shebang.interpreter, scriptName];
+  return prefix.concat(argv.slice(1));
 }
 
 function parseShebang(bytes: Uint8Array): Shebang | undefined {

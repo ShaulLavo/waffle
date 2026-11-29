@@ -5,7 +5,7 @@ import {
   withCellCleanup,
   causedBy,
 } from "./storage-crash-r2-scheduler.js";
-import { crashMatrixBundle } from "../tooling/storage-crash-r2.js";
+import { crashMatrixBundle } from "../tooling/storage-crash/storage-crash-r2.js";
 import { closeCells } from "./storage-crash-r2-state.js";
 import { opfsCrashMatrix } from "./storage-crash-r2-opfs.js";
 

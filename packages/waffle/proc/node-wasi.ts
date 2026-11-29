@@ -62,6 +62,14 @@ function translateDescriptorArguments(
   }
 }
 
+function descriptorArgumentIndices(name: string): readonly number[] {
+  if (name === "path_link") return [0, 4];
+  if (name === "path_rename") return [0, 3];
+  if (name === "path_symlink") return [2];
+  if (name.startsWith("fd_") || name.startsWith("path_") || name.startsWith("sock_")) return [0];
+  return [];
+}
+
 /** One guest namespace owns both process capabilities and private Node WASI handles. Native
  * numbers never escape path_open or enter fd_renumber: even a reused native handle cannot alias
  * a pipe, and closing/replacing a guest binding releases only its own open description. */
@@ -106,16 +114,7 @@ export function installNodeWasiDescriptors(
     });
   }
   for (const [name, call] of Object.entries(original)) {
-    const indices =
-      name === "path_link"
-        ? [0, 4]
-        : name === "path_rename"
-          ? [0, 3]
-          : name === "path_symlink"
-            ? [2]
-            : name.startsWith("fd_") || name.startsWith("path_") || name.startsWith("sock_")
-              ? [0]
-              : [];
+    const indices = descriptorArgumentIndices(name);
     if (!indices.length) continue;
     wasi[name] = guard((...args) => {
       const error = translateDescriptorArguments(args, indices, descriptors);

@@ -2,6 +2,11 @@
   "schemaVersion": 1,
   "nativeVersion": "jq-1.8.2",
   "cases": {
+    "version flag": {
+      "exit": 0,
+      "stdout": "jq-1.8.2\n",
+      "stderr": ""
+    },
     "identity compact": {
       "exit": 0,
       "stdout": "{\"b\":[2,1],\"a\":true}\n",
@@ -140,6 +145,21 @@
     "regular expression capture": {
       "exit": 0,
       "stdout": "{\"word\":\"hello\"}\n",
+      "stderr": ""
+    },
+    "oniguruma unicode scan and splits": {
+      "exit": 0,
+      "stdout": "{\"words\":[\"שלום\",\"café\"],\"parts\":[\"שלום\",\"café\",\"42\"]}\n",
+      "stderr": ""
+    },
+    "decNumber literal preservation": {
+      "exit": 0,
+      "stdout": "{\"big\":123456789012345678901234567890,\"small\":1E-300}\n",
+      "stderr": ""
+    },
+    "datetime builtins": {
+      "exit": 0,
+      "stdout": "[\"2026-06-20T14:11:27Z\",\"2026-06-20 14:11:27\"]\n",
       "stderr": ""
     },
     "string conversions": {

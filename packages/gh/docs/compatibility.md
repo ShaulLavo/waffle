@@ -14,9 +14,9 @@ The TypeScript implementation is original. No upstream implementation is adapted
 
 ## jq
 
-`--jq` executes `/usr/bin/jq -c -r`. The application installs the separate Waffle jq package, which runs the real jaq evaluator. There is no field picker or translated query subset. Top-level strings remain unquoted and structured output remains compact.
+`--jq` executes `/usr/bin/jq -c -r`. The application installs the separate Waffle jq package, which runs upstream jq 1.8.2 with bundled Oniguruma. There is no field picker or translated query subset. Top-level strings remain unquoted and structured output remains compact.
 
-Jaq and gojq diagnostics differ. This adapter maps evaluator failure to gh exit 1 and preserves the evaluator diagnostic. Invalid expressions fail explicitly rather than returning approximate data.
+jq and gojq diagnostics differ. This adapter maps evaluator failure to gh exit 1 and preserves the evaluator diagnostic. Invalid expressions fail explicitly rather than returning approximate data.
 
 ## Limits
 

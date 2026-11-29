@@ -125,12 +125,9 @@ export function serveWorkspaceSafari(directory: string) {
     fetch(request) {
       const path = new URL(request.url).pathname;
       const allowed = ["/browser.js", "/guest.js", "/fs-worker.js"];
-      const body =
-        path === "/"
-          ? "<!doctype html><title>Workspace Safari verification</title>"
-          : allowed.includes(path)
-            ? Bun.file(resolve(directory, path.slice(1)))
-            : undefined;
+      let body: string | ReturnType<typeof Bun.file> | undefined;
+      if (path === "/") body = "<!doctype html><title>Workspace Safari verification</title>";
+      else if (allowed.includes(path)) body = Bun.file(resolve(directory, path.slice(1)));
       return new Response(body ?? "Not found", {
         status: body === undefined ? 404 : 200,
         headers: {
@@ -214,15 +211,14 @@ export function serveNetworkRelaySafari(
       const path = new URL(request.url).pathname;
       if (path === "/relay-config") return Response.json(config());
       if (path === "/relay-idle") return fixture.idle();
+      let contentType = "text/html";
+      if (path.endsWith(".wasm")) contentType = "application/wasm";
+      else if (path.endsWith(".js")) contentType = "text/javascript";
       const headers = {
         "Cross-Origin-Opener-Policy": "same-origin",
         "Cross-Origin-Embedder-Policy": "require-corp",
         "cache-control": "no-store",
-        "content-type": path.endsWith(".wasm")
-          ? "application/wasm"
-          : path.endsWith(".js")
-            ? "text/javascript"
-            : "text/html",
+        "content-type": contentType,
       };
       if (path === "/")
         return new Response("<!doctype html><title>Local relay Safari verification</title>", {

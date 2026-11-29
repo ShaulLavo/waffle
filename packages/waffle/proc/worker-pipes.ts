@@ -128,11 +128,9 @@ export class WorkerPipeHost {
       throw new TypeError("tracked pipe allocation requires a supplied registry");
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
-    this.registry = isInstance(options.registry, PipePublicationRegistry)
-      ? options.registry
-      : options.registry
-        ? attachPipePublicationRegistry(options.registry)
-        : new PipePublicationRegistry({ wake: state.wake });
+    if (isInstance(options.registry, PipePublicationRegistry)) this.registry = options.registry;
+    else if (options.registry) this.registry = attachPipePublicationRegistry(options.registry);
+    else this.registry = new PipePublicationRegistry({ wake: state.wake });
     if (!options.registry) this.registry.registerProcess(this.pid);
     else if (this.registry.isRevoked(this.pid)) throw new Error("pipe process is revoked");
   }
