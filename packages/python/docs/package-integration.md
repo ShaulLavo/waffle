@@ -1,11 +1,11 @@
 # Install Python on the caller's runtime
 
-`installPython` from `@waffle/python/install` installs the package through the public
+`installPython` from `@waffle-os/python/install` installs the package through the public
 `waffle/programs` installer. The caller supplies its existing `Runtime` and generic
 preview1 launcher. The family creates no runtime, worker or process service.
 
 ```ts
-import { installPython } from "@waffle/python/install";
+import { installPython } from "@waffle-os/python/install";
 const python = await installPython(runtime, { launcher });
 // Spawn /usr/bin/python through the caller's existing process controller.
 await python.dispose();

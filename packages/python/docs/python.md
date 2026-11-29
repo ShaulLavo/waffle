@@ -1,9 +1,9 @@
 # Python
 
-`@waffle/python` prepares the official CPython 3.15.2 `wasm32-wasip1` interpreter for the Waffle runtime the page already owns. The public installer is `installPython`; it borrows the caller's runtime and generic launcher.
+`@waffle-os/python` prepares the official CPython 3.15.2 `wasm32-wasip1` interpreter for the Waffle runtime the page already owns. The public installer is `installPython`; it borrows the caller's runtime and generic launcher.
 
 ```ts
-import { installPython } from "@waffle/python/install";
+import { installPython } from "@waffle-os/python/install";
 const python = await installPython(runtime, { launcher });
 // Spawn /usr/bin/python or /usr/bin/python3 with the existing process controller.
 await python.dispose();
