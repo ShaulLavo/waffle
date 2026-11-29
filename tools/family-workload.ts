@@ -5,7 +5,7 @@ import {
   type ProcessStartState,
   type Runtime,
 } from "@waffle-os/runtime";
-import type { ProcessExit } from "@waffle-os/runtime/proc/types";
+import type { ProcessExit } from "@waffle-os/runtime/adapter/host";
 import { withProgramAcceptance, type FamilyAcceptanceSession } from "./family-acceptance.ts";
 import assert, { ok } from "./test-assert.ts";
 

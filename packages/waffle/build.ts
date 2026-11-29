@@ -327,6 +327,7 @@ export async function buildNodeModules(
     }
   }
   for (const directory of [
+    "adapter",
     "core",
     "fs",
     "proc",
@@ -338,9 +339,10 @@ export async function buildNodeModules(
     "thread",
     "search",
     "programs",
+    "preview",
   ])
     await visit(directory);
-  for (const file of ["index.ts", "runtime.ts", "support.ts", "vite.ts", "workspaces.ts"])
+  for (const file of ["index.ts", "runtime.ts", "workspaces.ts", "vite.ts", "support.ts"])
     if (existsSync(join(root, file))) await emit(file);
   if (existsSync(join(root, "tooling/program"))) {
     await visit("tooling/program");

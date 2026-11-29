@@ -1,6 +1,5 @@
-import { FilesystemClient } from "@waffle-os/runtime/fs";
-import type { Runtime } from "@waffle-os/runtime";
-import { startCommand, type CommandOptions } from "@waffle-os/runtime/command";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
+import type { CommandResult, Runtime, SpawnCommandOptions } from "@waffle-os/runtime";
 import assert from "../test-assert.ts";
 
 const encoder = new TextEncoder();
@@ -15,12 +14,12 @@ async function register(runtime: Runtime, name: string) {
   });
 }
 
-function expectExit(result: Awaited<ReturnType<typeof startCommand>["result"]>, code = 0) {
+function expectExit(result: CommandResult, code = 0) {
   assert.deepEqual(result.exit, { kind: "exited", code, status: code });
 }
 
-function run(runtime: Runtime, name: string, options: Omit<CommandOptions, "filesystem"> = {}) {
-  return startCommand(runtime, path(name), { filesystem: "runtime-root", ...options });
+function run(runtime: Runtime, name: string, options: SpawnCommandOptions = {}) {
+  return runtime.spawn(path(name), [], options);
 }
 
 async function output(runtime: Runtime) {

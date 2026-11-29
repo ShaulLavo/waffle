@@ -1,5 +1,5 @@
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/fs/client";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import { installGitProgram } from "../../src/program";
 
 /** Dev-only: dispose removes only the script it created, never a caller's replacement. */

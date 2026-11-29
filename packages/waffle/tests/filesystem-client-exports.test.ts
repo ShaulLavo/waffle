@@ -4,13 +4,13 @@ import type {
   FilesystemClient,
   FilesystemClientOptions,
   FilesystemCompletion,
-} from "@waffle-os/runtime/fs/client";
-import type { FilesystemWatch } from "@waffle-os/runtime/fs/watch";
-import type { FilesystemConnection } from "@waffle-os/runtime/fs";
+  FilesystemConnection,
+  FilesystemWatch,
+} from "@waffle-os/runtime/adapter/worker";
 import type { PublicationAdmission } from "../fs/publication.js";
 import type { FilesystemRequestBuffer } from "../fs/request-memory.js";
 
-test("filesystem subpaths preserve the exact public constructor parameters", () => {
+test("filesystem adapters preserve the exact public constructor parameters", () => {
   expectTypeOf<ConstructorParameters<typeof FilesystemClient>>().toEqualTypeOf<
     [connection: FilesystemConnection, options?: FilesystemClientOptions]
   >();
@@ -36,14 +36,11 @@ for (const [command, condition] of [
   [process.execPath, "bun"],
   ["node", "node"],
 ] as const) {
-  test(`${condition} filesystem subpaths share the barrel's classes and support direct construction`, () => {
+  test(`${condition} filesystem adapters share classes and support direct construction`, () => {
     const script = `
       import assert from "node:assert/strict";
-      import * as fs from "@waffle-os/runtime/fs";
-      import { FilesystemClient, FilesystemCompletion } from "@waffle-os/runtime/fs/client";
-      import * as watch from "@waffle-os/runtime/fs/watch";
-      assert.deepEqual(Object.keys(watch), ["FilesystemWatch"]);
-      const { FilesystemWatch } = watch;
+      import * as fs from "@waffle-os/runtime/adapter/host";
+      import { FilesystemClient, FilesystemCompletion, FilesystemWatch } from "@waffle-os/runtime/adapter/worker";
       assert.equal(FilesystemClient, fs.FilesystemClient);
       assert.equal(FilesystemCompletion, fs.FilesystemCompletion);
       assert.equal(FilesystemWatch, fs.FilesystemWatch);

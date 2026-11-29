@@ -17,7 +17,7 @@ bun add @waffle-os/runtime
 Create `fs-worker.ts`. It makes your build include Waffle's filesystem service:
 
 ```ts
-import "@waffle-os/runtime/browser/fs-worker";
+import "@waffle-os/runtime/workers/fs";
 ```
 
 Create `app.ts`:
