@@ -42,7 +42,8 @@ export async function browserStartupPool(): Promise<void> {
     }
   };
   const runtime = createRuntime({
-    filesystem: { workerURL: "/cell-fs-worker.js", mode: "memory" },
+    workers: { fs: "/cell-fs-worker.js" },
+    filesystem: { mode: "memory" },
   });
   const reports: string[] = [],
     modules: WebAssembly.Module[] = [];
@@ -53,7 +54,7 @@ export async function browserStartupPool(): Promise<void> {
     modules.push(context.module);
     const before = created.length;
     const handle = service.launchWorker(context, {
-      workerUrl: "/startup-pool-worker.js",
+      worker: "/startup-pool-worker.js",
       request: {
         module: context.module,
         args: context.request.argv,

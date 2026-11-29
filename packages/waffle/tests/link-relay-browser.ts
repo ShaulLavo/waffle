@@ -15,7 +15,8 @@ export async function linkedRelayBrowser() {
   const plan = await prepareLinkPlan(relayProgram());
   const diagnostics: unknown[] = [];
   const runtime = createRuntime({
-    filesystem: { workerURL: "/fs-worker.js", mode: "memory" },
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory" },
     processHost: (options) =>
       new BrowserProcessBroker({ ...options, onError: (error) => diagnostics.push(error) }),
   });
@@ -48,7 +49,7 @@ export async function linkedRelayBrowser() {
   try {
     runtime.registerAdapter("relay", (context, service) =>
       service.launchWorker<LinkedWorkerRequest>(context, {
-        workerUrl: "/relay-worker.js",
+        worker: "/relay-worker.js",
         request: {
           module: context.module,
           linkPlan: plan.shared,

@@ -5,7 +5,8 @@ import { createRuntime } from "../../runtime.js";
 import { compileCommandGuests } from "./command-guests.js";
 
 const runtime = createRuntime({
-  filesystem: { mode: "memory", workerURL: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  filesystem: { mode: "memory" },
   sharedMemory: declareSharedMemoryPlatform({
     kind: "bounded",
     budgetBytes: bytes(1780 * 1024 * 1024),
@@ -18,7 +19,7 @@ try {
   assert.ok(source, "Missing exit fixture");
   runtime.registerAdapter("generic", (context, service) =>
     service.launchWorker(context, {
-      workerUrl,
+      worker: workerUrl,
       request: { module: context.module, args: context.request.argv, env: context.request.env },
     }),
   );

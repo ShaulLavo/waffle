@@ -229,9 +229,9 @@ async function proveStopFence(session: FamilyAcceptanceSession): Promise<void> {
 test("optional awk registration does not fetch and removal preserves caller files", async () => {
   const fetching = spyOn(globalThis, "fetch");
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [awk] },
   });
@@ -273,9 +273,9 @@ test("real optional awk shares one lazy payload, borrows its runtime, and retire
   assert.throws(() => awk.pick("not-awk"), /Unknown program/);
   const fetching = spyOn(globalThis, "fetch");
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
     programs: { onDemand: [awk.pick("awk")] },
   });

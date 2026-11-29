@@ -254,9 +254,9 @@ const cases: readonly FamilyAcceptanceCase[] = [
 test("actual xargs WASI executes through the singular generic runtime and retires children", async () => {
   const scratch = mkdtempSync(resolve(root, ".build/xargs-process-"));
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
   });
   try {

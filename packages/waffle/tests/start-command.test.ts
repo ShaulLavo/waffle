@@ -20,7 +20,8 @@ test("kill drops an awaiting activation before it reserves any process", async (
   const deferred = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<BrowserProcessBrokerOptions>();
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: fsWorker },
+    workers: { fs: fsWorker },
+    filesystem: { mode: "memory" },
     async processHost(options) {
       entered.resolve(options);
       await deferred.promise;
@@ -48,7 +49,7 @@ test("kill joins a late adapter handle and its physical stop", async () => {
   const releaseLaunch = Promise.withResolvers<void>();
   const stopEntered = Promise.withResolvers<void>();
   const releaseStop = Promise.withResolvers<void>();
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: fsWorker } });
+  const runtime = createRuntime({ workers: { fs: fsWorker }, filesystem: { mode: "memory" } });
   try {
     await install(runtime, async (context) => {
       context.started();
@@ -109,7 +110,7 @@ test("guest programs and leader exit follow the command's policies in real Worke
 }, 65_000);
 
 test("command policies reject unknown values before any process is reserved", async () => {
-  const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: fsWorker } });
+  const runtime = createRuntime({ workers: { fs: fsWorker }, filesystem: { mode: "memory" } });
   try {
     expect(() =>
       startCommand(runtime, "/fixture", { ...options, programs: "registered" as "guest" }),

@@ -1,4 +1,11 @@
 import { commandDisposals, commandOwners } from "./browser/command-owner.js";
+import type { WorkerSource } from "./browser/worker/source.js";
+import { snapshotCommand } from "./proc/command-options.js";
+import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
+import { preview1Workers } from "./programs/preview1.js";
+
+export type { WorkerSource } from "./browser/worker/source.js";
+export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
 import { installSharedControlAllocator } from "./memory/control.js";
 import { defaultSharedMemoryPlatform, validateDeclaration } from "./memory/platform.js";
 import {
@@ -201,7 +208,15 @@ export interface RuntimeOptions {
   readonly programs?: ProgramsOptions;
   /** Explicit runtime host identity. Omission leaves host identity unsupported. */
   hostIdentity?: RuntimeHostIdentity;
-  filesystem?: SharedFilesystemOptions;
+  filesystem?: Omit<SharedFilesystemOptions, "worker" | "mode"> & {
+    readonly mode?: "memory" | "fast";
+  };
+  readonly workers?: {
+    readonly fs?: WorkerSource;
+    readonly preview1?: WorkerSource;
+    readonly notification?: WorkerSource;
+    readonly gpu?: WorkerSource;
+  };
   /** Inject a host, not a second runtime. The factory receives this runtime's exact owners. */
   processHost?: (
     options: BrowserProcessBrokerOptions,
@@ -224,6 +239,18 @@ export interface Runtime {
   /** Shared before process activation so synchronous worker stubs can reserve identities. */
   readonly identities: ProcessIdentityAllocator;
   readonly disposed: boolean;
+  spawn(
+    executable: string,
+    args?: readonly string[],
+    options?: SpawnCommandOptions,
+  ): RunningCommand;
+  run(
+    executable: string,
+    args?: readonly string[],
+    options?: SpawnCommandOptions,
+  ): Promise<CommandResult>;
+  /** Registers cleanup after owned processes stop. The returned function unregisters it. */
+  onDispose(cleanup: () => void | Promise<void>): () => void;
   /** Register an absolute canonical path; the caller creates its regular file before spawn.
    * Paths registered with the same source loader function share one compiled module.
    * Releasing the lease removes only this registration, never files or running processes. */
@@ -264,6 +291,8 @@ const filesystemCapabilities = {
   stat: "async",
   lookup: "async",
   readFile: "async",
+  readText: "async",
+  ready: "async",
   listFiles: "async",
   mkdirp: "async",
   writeFile: "async",
@@ -491,7 +520,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (typeof SharedArrayBuffer !== "function")
       throw new Error("Page runtime requires SharedArrayBuffer and cross-origin isolation");
     identities = new ProcessIdentityAllocator();
-    filesystem = new SharedFilesystem(options.filesystem, options.onStartupStage, reservations);
+    const settings: SharedFilesystemOptions = {
+      ...options.filesystem,
+      mode: options.filesystem?.mode === undefined ? "memory" : options.filesystem.mode,
+      worker: options.workers?.fs,
+    };
+    filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
     reservations.dispose();
     restoreControlAllocator();
@@ -516,6 +550,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const physicalStops = new Map<object, PhysicalStop>();
   const cleanupDebt = new Map<object, Promise<void>>();
   const consumers = new Set<RuntimeConsumer>();
+  const disposalHooks = new Set<() => void | Promise<void>>();
   let disposed = false;
   let host: BrowserProcessBroker | undefined;
   let ownedActivation: Promise<BrowserProcessBroker> | undefined;
@@ -689,6 +724,46 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     get disposed() {
       return disposed;
     },
+    spawn(executable, args, options) {
+      assertLive();
+      const started = performance.now();
+      const input = snapshotCommand(executable, { ...options, args, filesystem: "runtime-root" });
+      let active: RunningCommand | undefined;
+      let killedAt: number | undefined;
+      const pending = import("./proc/start-command.js").then(
+        ({ startPreparedCommand }) =>
+          (active = startPreparedCommand(runtime, executable, input, started, killedAt)),
+      );
+      const result = pending.then((command) => command.result);
+      function kill() {
+        if (active) void active.signal(9);
+        else killedAt ??= performance.now();
+        return result;
+      }
+      return {
+        result,
+        kill,
+        async signal(signal) {
+          if (signal === 9) {
+            kill();
+            return;
+          }
+          await (await pending).signal(signal);
+        },
+      };
+    },
+    async run(executable, args, options) {
+      return runtime.spawn(executable, args, options).result;
+    },
+    onDispose(cleanup) {
+      assertLive();
+      if (typeof cleanup !== "function") throw new TypeError("Runtime cleanup must be a function");
+      const hook = () => cleanup();
+      disposalHooks.add(hook);
+      return () => {
+        disposalHooks.delete(hook);
+      };
+    },
     operationDiagnostics() {
       assertLive();
       if (!observeOperations) return { status: "disabled" };
@@ -810,7 +885,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (disposed) return Promise.reject(new Error("Runtime is disposed"));
       ownedDisplay ??= import("./browser/display/owner.js").then(({ createDisplayOwner }) => {
         if (disposed) return undefined;
-        displayOwner = createDisplayOwner(assertLive);
+        displayOwner = createDisplayOwner(assertLive, { worker: options.workers?.gpu });
         return displayOwner;
       });
       token.display = ownedDisplay;
@@ -877,6 +952,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           table,
           onProcessAdmission: options.onProcessAdmission,
           observeOperations,
+          notificationWorker: options.workers?.notification,
           memoryGroups: options.memoryGroups,
           launchCommand: (context, capabilities) =>
             ownLaunch(async () => {
@@ -1013,6 +1089,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           );
         if (networkFailed || cleanupDebt.size) throwFailures();
         await attempt(() => programRemoval);
+        const hooks = Array.from(disposalHooks);
+        disposalHooks.clear();
+        await Promise.all(hooks.map(attempt));
         consumers.clear();
         const failuresBeforeFilesystemClose = failures.length;
         await attempt(() => filesystem.dispose());
@@ -1062,9 +1141,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return disposal;
     },
   };
+  if (options.workers?.preview1 !== undefined)
+    preview1Workers.set(runtime, options.workers.preview1);
   const programCollection = new ProgramCollection(
     runtime,
     {
+      path: () =>
+        Array.from(
+          new Set(
+            Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/"),
+          ),
+        ),
       load: async (path) => {
         assertLive();
         return (await getRegistry()).resolve(path, "/", assertLive);

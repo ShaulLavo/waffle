@@ -8,9 +8,9 @@ import { processRows } from "../src/index.ts";
 // These controls distinguish incomplete Wasm definitions from the supported command contract.
 test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host commands", async () => {
   const runtime = createRuntime({
+    workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       mode: "memory",
-      workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
     },
   });
   let launched = 0;

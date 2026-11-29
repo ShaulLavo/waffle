@@ -29,9 +29,9 @@ test("successful default-owned runtime disposal releases service-retired child a
   let releaseRetiredReference: (() => void) | undefined;
   try {
     runtime = createRuntime({
+      workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../browser/fs-worker.ts", import.meta.url),
       },
     });
     const filesystem = runtime.filesystem;

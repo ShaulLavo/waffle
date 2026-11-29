@@ -181,7 +181,8 @@ test("env unsupported command modes reject before process imports or input", () 
 async function installedFixture(context: TestContext, cwd = "/tmp/spec") {
   installNodeWorkers();
   const runtime = api.createRuntime({
-    filesystem: { workerURL: new URL("fs.mjs", nodeDirectory), mode: "memory" },
+    workers: { fs: new URL("fs.mjs", nodeDirectory) },
+    filesystem: { mode: "memory" },
   });
   const stops: (() => void)[] = [];
   context.after(async () => {

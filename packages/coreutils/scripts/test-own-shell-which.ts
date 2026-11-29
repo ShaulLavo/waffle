@@ -22,7 +22,8 @@ async function fixture(context: TestContext) {
   });
   installNodeWorkers();
   const owner = api.createRuntime({
-    filesystem: { workerURL: new URL("fs.mjs", nodeDirectory), mode: "memory" },
+    workers: { fs: new URL("fs.mjs", nodeDirectory) },
+    filesystem: { mode: "memory" },
   });
   runtime = owner;
   for (const path of ["/tmp/spec/local", "/bin", "/first", "/second", "/bin/directory"])

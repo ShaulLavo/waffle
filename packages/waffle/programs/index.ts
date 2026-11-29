@@ -7,6 +7,7 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
+import { programLauncher } from "./preview1.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -92,7 +93,7 @@ export interface InstallProgramsOptions {
   readonly signal?: AbortSignal;
   /** Starts a process for each exec, for example a launcher using Waffle's preview1 worker.
    * The installation registers its own adapters around it. */
-  readonly launcher: GuestLauncher;
+  readonly launcher?: GuestLauncher;
   readonly onLoad?: (program: PackageProgram, state: ProgramLoadState) => void;
   readonly launchInterpreter?: (
     interpreter: string,
@@ -182,7 +183,7 @@ let installs = 0;
 export async function installPrograms(
   runtime: Runtime,
   packages: readonly ProgramPackage[],
-  options: InstallProgramsOptions,
+  options: InstallProgramsOptions = {},
 ): Promise<ProgramInstallation> {
   if (runtime.disposed) throw new Error("Runtime is disposed");
   const activity = new Activity();
@@ -360,7 +361,8 @@ function registerAdapters(
   entries: readonly Entry[],
   options: InstallProgramsOptions,
 ) {
-  const launch = options.launcher;
+  const launch =
+    options.launcher === undefined ? programLauncher(installed.runtime) : options.launcher;
   if (typeof launch !== "function") throw new TypeError("Program launcher is required");
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();

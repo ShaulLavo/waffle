@@ -9,7 +9,7 @@ test("native Bun embedders use lookup through prepared Node package exports", ()
     assert.match(import.meta.resolve("@waffle-os/runtime"), /\\/dist\\/index\\.js$/);
     const runtime = createRuntime({
       sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }),
-      filesystem: { mode: "memory", workerURL: new URL("./dist/browser/fs-worker.js", import.meta.url) },
+      workers: { fs: new URL("./dist/browser/fs-worker.js", import.meta.url) },
       processHost() { throw Error("Lookup activated processes"); },
     });
     const network = await runtime.network();

@@ -399,10 +399,7 @@ async function qualifyCwdRelativeTerminfo(
   });
   for (const [label, env] of [
     ["absent PWD", { TERM: "waffle-cwd-term", TERMINFO: "rel-terminfo" }],
-    [
-      "forged PWD",
-      { TERM: "waffle-cwd-term", TERMINFO: "rel-terminfo", PWD: "/cwd-clear/decoy" },
-    ],
+    ["forged PWD", { TERM: "waffle-cwd-term", TERMINFO: "rel-terminfo", PWD: "/cwd-clear/decoy" }],
   ] as const) {
     const actual = await execClear(session, [], { ...env }, { cwd: "/cwd-clear/work" });
     assertMatchesOracle(actual, expected, `VFS relative TERMINFO (${label})`);
@@ -482,9 +479,9 @@ test("packed upstream ncurses 6.6 clear qualifies in a real Waffle worker agains
     assert.equal(realpathSync(fileURLToPath(clearProgram.wasm)), packed.wasmPath);
 
     runtime = createRuntime({
+      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
         mode: "memory",
-        workerURL: new URL("../../waffle/browser/fs-worker.ts", import.meta.url),
       },
       programs: { onDemand: [selection] },
     });

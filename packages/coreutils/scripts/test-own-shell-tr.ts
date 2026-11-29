@@ -26,7 +26,8 @@ test("tr ordinary-source qualification", { timeout: 60000 }, async (context) => 
   installNodeWorkers();
   const launched: number[] = [];
   const runtime = api.createRuntime({
-    filesystem: { workerURL: new URL("fs.mjs", workerRoot), mode: "memory" },
+    workers: { fs: new URL("fs.mjs", workerRoot) },
+    filesystem: { mode: "memory" },
     onProcessAdmission(event) {
       if (event.stage === "launched") launched.push(event.pid);
     },

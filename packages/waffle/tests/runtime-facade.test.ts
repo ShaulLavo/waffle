@@ -73,7 +73,8 @@ afterEach(async () => {
 });
 function create(options: RuntimeOptions = {}): Runtime {
   const runtime = createRuntime({
-    filesystem: { workerURL: "https://example.test/filesystem.js", mode: "memory" },
+    workers: { fs: "https://example.test/filesystem.js" },
+    filesystem: { mode: "memory" },
     ...options,
   });
   runtimes.push(runtime);
@@ -144,7 +145,8 @@ test("page guard uses the global stable symbol and remains held until disposal c
 
 test("runtime ownership is held while host option getters run", () => {
   const runtime = createRuntime({
-    filesystem: { workerURL: "fixture", mode: "memory" },
+    workers: { fs: "fixture" },
+    filesystem: { mode: "memory" },
     get hostIdentity() {
       expect(() => create()).toThrow(/live page runtime/);
       return undefined;
@@ -904,11 +906,11 @@ test("borrowed filesystem forwards its allowlisted ownership callback and preser
 
 test("Runtime.dispose resolves cleanly after shared-host ownership loss and frees the workspace owner", async () => {
   const runtime = create({
+    workers: { fs: "https://example.test/fs.js" },
     filesystem: {
       mode: "fast",
       name: "shared-host-takeover-dispose",
       whenBusy: "attach",
-      workerURL: "https://example.test/fs.js",
     },
   });
   for (const listener of workerListeners.get("message") ?? []) {
@@ -922,11 +924,11 @@ test("Runtime.dispose resolves cleanly after shared-host ownership loss and free
   expect(runtime.disposed).toBe(true);
   // A fresh Runtime for the same workspace is no longer blocked by the taken-over owner.
   const replacement = create({
+    workers: { fs: "https://example.test/fs.js" },
     filesystem: {
       mode: "fast",
       name: "shared-host-takeover-dispose",
       whenBusy: "attach",
-      workerURL: "https://example.test/fs.js",
     },
   });
   expect(replacement.disposed).toBe(false);
@@ -1146,7 +1148,7 @@ test("a rejected disposal fence retains consumers, relays, filesystem ownership,
     const filesystem = new FilesystemService(backend);
     let filesystemStops = 0, consumerStops = 0, relayStops = 0, networkStops = 0;
     globalThis.Worker = class { addEventListener() {} postMessage(message) { filesystem.connect(message.connect); } terminate() { filesystem.dispose(); filesystemStops++; } };
-    const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "https://example.test/fs.js" }, processHost: options => {
+    const runtime = createRuntime({ workers: { fs: "https://example.test/fs.js" }, processHost: options => {
       const supervisor = new ProcessSupervisor({ registry: options.registry, table: options.table, launch: options.launch });
       return { ready: async () => supervisor, suspend: () => supervisor.dispose(),
         quiesce: async () => { throw new Error("fence failed"); }, dispose: async () => { relayStops++; } };
@@ -1438,7 +1440,7 @@ test("a rejected retained-consumer fence fails closed even without process activ
     let filesystemStops = 0, consumerStops = 0, cancels = 0;
     const ports = [];
     globalThis.Worker = class { addEventListener() {} postMessage(message) { ports.push(message.connect.port); } terminate() { filesystemStops++; } };
-    const runtime = createRuntime({ filesystem: { mode: "memory", workerURL: "https://example.test/fs.js" } });
+    const runtime = createRuntime({ workers: { fs: "https://example.test/fs.js" } });
     const release = runtime.retainConsumer({ filesystem: { ...runtime.filesystem.createIdentity(), sections: new SharedArrayBuffer(0) },
       revoke() { cancels++; }, stop() { consumerStops++; } });
     const disposal = runtime.dispose();
@@ -1508,7 +1510,9 @@ test("facade initial browser graph keeps process services and interrupt compilat
   const processInputs = inputs.filter(
     (path) =>
       /(?:^|\/)proc\//.test(path) &&
-      !/(?:^|\/)proc\/(?:errors|command|intrinsics\/(?:core|host))\.ts$/.test(path) &&
+      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host))\.ts$/.test(
+        path,
+      ) &&
       !/(?:^|\/)(identity|stub|outcome|signals|control|types|intrinsics)\.ts$/.test(path),
   );
   expect(processInputs).toEqual([]);

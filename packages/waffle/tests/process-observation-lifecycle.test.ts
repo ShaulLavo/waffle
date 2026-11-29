@@ -124,7 +124,7 @@ for (const mode of [
         return broker.launchWorker<
           RuntimeWorkerRequest & { gate: SharedArrayBuffer; boundary: "initial" | "runtime" }
         >(context, {
-          workerUrl: acquisition
+          worker: acquisition
             ? new URL("./fixtures/process-observation-acquisition-worker.ts", import.meta.url).href
             : new URL("./fixtures/process-observation-worker.ts", import.meta.url).href,
           request: {

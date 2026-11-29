@@ -43,7 +43,7 @@ function setup(): SharedFilesystem {
   const filesystem = new SharedFilesystem(
     withVfsImplementation("opfs-memory", {
       mode: "fast",
-      workerURL: "https://example.test/fs.js",
+      worker: "https://example.test/fs.js",
     }),
   );
   filesystems.push(filesystem);
@@ -141,7 +141,8 @@ for (const filesystemOptions of [
   test(`runtime cancels pending ${filesystemOptions.mode} ${"whenBusy" in filesystemOptions ? filesystemOptions.whenBusy : "default"} startup before draining queued mutations`, async () => {
     globalThis.Worker = TestWorker as unknown as typeof Worker;
     const runtime = createRuntime({
-      filesystem: { ...filesystemOptions, workerURL: "https://example.test/fs.js" },
+      workers: { fs: "https://example.test/fs.js" },
+      filesystem: filesystemOptions,
     });
     const worker = workers[0]!;
     const operation = runtime.filesystem.mkdirp("/pending").catch((error) => error);
@@ -168,9 +169,10 @@ test("a disposed state observer reenters the same runtime disposal", async () =>
   globalThis.Worker = TestWorker as unknown as typeof Worker;
   let reentered: Promise<void> | undefined;
   const runtime = createRuntime({
+    workers: { fs: "https://example.test/fs.js" },
     filesystem: withVfsImplementation("opfs-memory", {
       mode: "fast",
-      workerURL: "https://example.test/fs.js",
+
       onStateChange(state: SharedFilesystem["state"]) {
         if (state.status === "disposed") reentered = runtime.dispose();
       },
@@ -202,7 +204,8 @@ for (const whenBusy of ["takeover", "wait"] as const) {
   test(`pending IndexedDB ${whenBusy} disposal fences admitted consumers before aborting storage`, async () => {
     globalThis.Worker = TestWorker as unknown as typeof Worker;
     const runtime = createRuntime({
-      filesystem: { whenBusy, workerURL: "https://example.test/fs.js" },
+      workers: { fs: "https://example.test/fs.js" },
+      filesystem: { whenBusy, mode: "fast" },
     });
     const worker = workers[0]!;
     const identity = runtime.filesystem.fork();
@@ -239,7 +242,10 @@ for (const whenBusy of ["takeover", "wait"] as const) {
 
 test("runtime disposal preserves a fatal IndexedDB startup error", async () => {
   globalThis.Worker = TestWorker as unknown as typeof Worker;
-  const runtime = createRuntime({ filesystem: { workerURL: "https://example.test/fs.js" } });
+  const runtime = createRuntime({
+    workers: { fs: "https://example.test/fs.js" },
+    filesystem: { mode: "fast" },
+  });
   const worker = workers[0]!;
   worker.emit("message", { data: { type: "filesystem-error", message: "IndexedDB open failed" } });
   await expect(runtime.dispose()).rejects.toThrow("IndexedDB open failed");

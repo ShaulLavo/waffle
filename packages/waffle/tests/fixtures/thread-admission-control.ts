@@ -165,7 +165,7 @@ export async function admissionControl(capacity = 16) {
       let handle: ProcessHandle;
       try {
         handle = broker.launchWorker<RuntimeWorkerRequest & { gate: SharedArrayBuffer }>(context, {
-          workerUrl: new URL("./process-observation-worker.ts", import.meta.url).href,
+          worker: new URL("./process-observation-worker.ts", import.meta.url).href,
           request: { module: context.module, args: [], env: {}, gate: entry.gate.buffer },
         });
       } finally {

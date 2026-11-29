@@ -30,6 +30,35 @@ function parsedNode(text: string): Node | undefined {
   const node = source(text)[0];
   return node?.type === "ExpressionStatement" && object(node.expression) ? node.expression : node;
 }
+function workerOptions(text: string): unknown[] {
+  const args = parsedNode(`createRuntime({${text}})`)?.arguments;
+  const options: unknown = Array.isArray(args) ? args[0] : undefined;
+  if (!object(options) || !Array.isArray(options.properties))
+    throw new Error("Invalid filesystem worker options");
+  return options.properties;
+}
+// The fixture still opens the same in-memory filesystem using the same script.
+const workerBootOptions = [
+  {
+    current: canonical(
+      workerOptions('workers: { fs: "/network-fs.js" }, filesystem: { mode: "memory" }'),
+    ),
+    older: workerOptions('filesystem: { workerURL: "/network-fs.js", mode: "memory" }'),
+  },
+  {
+    current: canonical(
+      workerOptions('workers: { fs: "/relay-fs.js" }, filesystem: { mode: "memory" }'),
+    ),
+    older: workerOptions('filesystem: { mode: "memory", workerURL: "/relay-fs.js" }'),
+  },
+];
+
+function normalizeWorkerBoot(properties: unknown): unknown {
+  if (!Array.isArray(properties)) return properties;
+  const prefix = canonical(properties.slice(0, 2));
+  const rule = workerBootOptions.find(({ current }) => current === prefix);
+  return rule ? rule.older.concat(properties.slice(2)) : properties;
+}
 const substitutions = [
   ['import type { OwnedServiceWorker } from "@waffle-os/runtime/testing/page-runner/page";', ""],
   ['import { finishNetworkCase } from "./network-finalizer.js";', ""],
@@ -158,7 +187,9 @@ export function networkParity(text: string, adapted: boolean): Record<string, st
         result[field] = clean(parameters(signature[1]));
         continue;
       }
-      result[field] = normalize(child);
+      result[field] = normalize(
+        adapted && field === "properties" ? normalizeWorkerBoot(child) : child,
+      );
     }
     return clean(result);
   }

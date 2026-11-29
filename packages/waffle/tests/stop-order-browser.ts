@@ -81,12 +81,15 @@ function observeWorkers(): { byPid: Map<number, Observed>; restore(): void } {
  */
 export async function stopOrder(options: StopOrderOptions): Promise<StopOrderReport> {
   const workers = observeWorkers();
-  const runtime = createRuntime({ filesystem: { workerURL: "/fs-worker.js", mode: "memory" } });
+  const runtime = createRuntime({
+    workers: { fs: "/fs-worker.js" },
+    filesystem: { mode: "memory" },
+  });
   const memories = new Map<number, WebAssembly.Memory>();
   const handles = new Map<number, { terminate(): void | Promise<void> }>();
   runtime.registerAdapter("stop-order", (context, service) => {
     const handle = service.launchWorker(context, {
-      workerUrl: "/worker.js",
+      worker: "/worker.js",
       request: { module: context.module, args: context.request.argv, env: {} },
       onMessage(message) {
         const data = message as { type?: string; memory?: WebAssembly.Memory };

@@ -52,7 +52,7 @@ function deferred() {
 }
 const launchWorker: GuestLauncher = (context, service) =>
   service.launchWorker(context, {
-    workerUrl: worker.href,
+    worker: worker.href,
     request: {
       module: context.module,
       args: context.request.argv,
@@ -92,7 +92,8 @@ async function fixture(context: TestContext, launcher = launchWorker) {
   const { installPython } = await import("../src/install.ts");
   const { createProgramTestRoot } = await import("../../../tools/program-test-root.ts");
   const runtime = createRuntime({
-    filesystem: { mode: "memory", workerURL: new URL("browser/fs-worker.js", nodeRoot) },
+    workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
+    filesystem: { mode: "memory" },
     programs: { launcher },
   });
   const releases: Array<() => void> = [];

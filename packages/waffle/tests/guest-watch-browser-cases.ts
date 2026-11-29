@@ -150,8 +150,8 @@ export async function guestWatchCase(
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {
-        workerUrl,
-        notificationWorkerUrl: helperUrl,
+        worker: workerUrl,
+        notificationWorker: helperUrl,
         request: { module: context.module, args: [], env: {}, ring, port, quiet, iterations },
         onMessage: (data) => guest.push(data as GuestWatchNotice),
       });

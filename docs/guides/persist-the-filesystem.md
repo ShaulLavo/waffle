@@ -22,7 +22,8 @@ A write returns when shared memory has it, not when IndexedDB does. Await `flush
 import { createRuntime } from "waffle";
 
 const runtime = createRuntime({
-  filesystem: { workerURL: "/fs-worker.js", mode: "fast", name: "notes" },
+  filesystem: { mode: "fast", name: "notes" },
+  workers: { fs: "/fs-worker.js" },
 });
 try {
   let note = "";
@@ -60,8 +61,8 @@ const whenBusy =
   new URLSearchParams(location.search).get("whenBusy") === "wait" ? "wait" : "takeover";
 const statuses: string[] = [];
 const runtime = createRuntime({
+  workers: { fs: "/fs-worker.js" },
   filesystem: {
-    workerURL: "/fs-worker.js",
     mode: "fast",
     name: "busy-demo",
     whenBusy,

@@ -19,7 +19,8 @@ assert.ok(realpathSync(GIT_CLI_URL).startsWith(expected));
 const pythonEntry = new URL(import.meta.resolve("@waffle-os/python"));
 const nodeRoot = new URL(".", import.meta.resolve("@waffle-os/runtime"));
 const runtime = createRuntime({
-  filesystem: { mode: "memory", workerURL: new URL("browser/fs-worker.js", nodeRoot) },
+  workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
+  filesystem: { mode: "memory" },
 });
 try {
   const python = await qualifyPython(runtime, {
