@@ -45,14 +45,10 @@ for (const [error, code, wasi] of failures) {
         throw new Error("loader or host failed");
       },
     });
-    const executable =
-      error === "ENOENT"
-        ? "/bin/missing"
-        : error === "ENOTDIR"
-          ? "/bin/fixture/child"
-          : error === "EACCES"
-            ? "/bin"
-            : "/bin/fixture";
+    let executable = "/bin/fixture";
+    if (error === "ENOENT") executable = "/bin/missing";
+    else if (error === "ENOTDIR") executable = "/bin/fixture/child";
+    else if (error === "EACCES") executable = "/bin";
     const supervisor = new ProcessSupervisor({
       registry,
       launch() {

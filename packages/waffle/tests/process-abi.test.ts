@@ -1159,7 +1159,13 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
 
 function guestModule(): WebAssembly.Module {
   // Import/re-export the ABI through a real WASM boundary, plus the same linear memory.
-  const names = ["read", "write", "poll", "dup", "getpid"];
+  const functionImports = [
+    ["read", 0],
+    ["write", 0],
+    ["poll", 1],
+    ["dup", 2],
+    ["getpid", 3],
+  ] as const;
   const text = (value: string) => Array.from(encoder.encode(value));
   const str = (value: string) => [text(value).length].concat(text(value));
   const section = (id: number, payload: number[]) => [id, payload.length].concat(payload);
@@ -1171,15 +1177,12 @@ function guestModule(): WebAssembly.Module {
     str("env"),
     str("memory"),
     [2, 0, 1],
-    names.flatMap((name, index) =>
-      str("runtime_proc").concat(str(name), [
-        0,
-        index === 4 ? 3 : index === 3 ? 2 : index === 2 ? 1 : 0,
-      ]),
+    functionImports.flatMap(([name, typeIndex]) =>
+      str("runtime_proc").concat(str(name), [0, typeIndex]),
     ),
   );
   const exports = [5].concat(
-    names.flatMap((name, index) => str(name).concat([0, index === 3 ? 5 : index])),
+    functionImports.flatMap(([name], index) => str(name).concat([0, index === 3 ? 5 : index])),
   );
   // dup goes through a defined WASM function so its host result crosses the actual i32 boundary.
   const functions = [1, 2],
@@ -1661,9 +1664,10 @@ test("poll parks on fs.signal only for pure fs waits and keeps mixed or service-
       signals: f.signals,
       wake: processWake,
       wait(_ms, word) {
-        waitWords.push(
-          word === fsSignal ? "fs.signal" : word === processWake ? "process.wake" : "other",
-        );
+        let source = "other";
+        if (word === fsSignal) source = "fs.signal";
+        else if (word === processWake) source = "process.wake";
+        waitWords.push(source);
         fileReady = true;
         serviceFsReady = true;
       },
