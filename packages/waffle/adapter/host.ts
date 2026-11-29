@@ -34,7 +34,15 @@ export {
   createNotificationBridge,
   type NotificationBridge,
 } from "../browser/notification-relay.js";
-export { createPreview1Network } from "../browser/preview1-network.js";
+export {
+  createPreview1Network,
+  type Preview1Network,
+  type Preview1NetworkOptions,
+} from "../browser/preview1-network.js";
+export type {
+  Preview1NetworkConnection,
+  Preview1SocketBinding,
+} from "../browser/preview1-network-types.js";
 export type { Preview1SocketBinding } from "../browser/preview1-network-types.js";
 export {
   claimOutcome,

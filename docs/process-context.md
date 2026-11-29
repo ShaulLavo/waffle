@@ -126,7 +126,7 @@ After commit/publication, a final entry check can still cancel launch. That comp
 
 ## Identity helpers
 
-`waffle/browser/process-context` exports the identity types, `snapshotHostIdentity`, and `createProcessIdentity`. These dependency-free helpers support custom adapters without loading the process supervisor. The page facade still loads process implementation only when its process service is requested.
+`@waffle-os/runtime/adapter/host` exports the identity types and `createProcessIdentity`. These dependency-free helpers support custom adapters without loading the process supervisor. The page facade still loads process implementation only when its process service is requested.
 
 ## Verification scope
 

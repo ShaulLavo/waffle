@@ -69,6 +69,7 @@ export {
   controlWait,
 } from "../proc/control.js";
 export type { ProcessExit } from "../proc/types.js";
+export type { NodeWasiGuard } from "../proc/node-wasi.js";
 export {
   TaggedCells,
   reviveTaggedCells,

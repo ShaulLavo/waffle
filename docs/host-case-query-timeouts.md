@@ -1,6 +1,6 @@
 # Host case queries and body timeouts
 
-The public `waffle/testing/page-runner` entry exports `SuiteCase` and `HostCase`.
+The public `@waffle-os/runtime/testing/page-runner` entry exports `SuiteCase` and `HostCase`.
 These options use the existing owned document, command queue, and page task receiver.
 
 ## Initial case query
@@ -88,7 +88,7 @@ and leaves containment unconfirmed. Holds do not change any original case clock.
 ## Press one native key
 
 `host.press(key: HostKey): Promise<void>` accepts only `Home`, `ArrowUp`, `ArrowRight`,
-and ordinary `Enter`. `HostKey` is exported from `waffle/testing/page-runner`.
+and ordinary `Enter`. `HostKey` is exported from `@waffle-os/runtime/testing/page-runner`.
 The action targets the bound page's current focus. It does not look up an element,
 refocus a textarea, insert text, parse shortcuts, or accept modifiers. Peers have no
 press capability. Consumers can reject known wrong focus using a guarded script.

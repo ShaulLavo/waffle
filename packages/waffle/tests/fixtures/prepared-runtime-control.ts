@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import manifest from "../../package.json" with { type: "json" };
 const mode = process.argv[2]!;
 // Neither the omission default nor an explicit declaration may inspect the host.
 Object.defineProperty(globalThis, "navigator", {
@@ -26,14 +27,11 @@ globalThis.Worker = new Proxy(nativeWorker, {
     return worker;
   },
 });
-const api: typeof import("../../index.js") = await import("@waffle-os/runtime");
-assert(
-  import.meta.resolve("@waffle-os/runtime").includes("/dist/"),
-  "must exercise the prepared package root",
-);
+const prepared = new URL(manifest.exports["."].node, new URL("../../", import.meta.url));
+const api: typeof import("../../index.js") = await import(prepared.href);
 const { testSharedMemory } = await import("./shared-memory-platform.js");
 const options = {
-  workers: { fs: new URL("browser/fs-worker.js", import.meta.resolve("@waffle-os/runtime")) },
+  workers: { fs: new URL("browser/fs-worker.js", prepared) },
   filesystem: {
     mode: "memory" as const,
   },

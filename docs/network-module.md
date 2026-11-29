@@ -1,6 +1,6 @@
 # Network module ABI
 
-`waffle/network` exposes `loadNetworkModule(url?)`. The default URL is `network.wasm` beside the loader. Loading compiles bytes. `create(io?)` creates an independent owner; the default OS import returns `Unsupported`. `dispose()` is terminal and idempotent for that owner.
+`@waffle-os/runtime/network` exposes `loadNetworkModule(url?)`. The default URL is `network.wasm` beside the loader. Loading compiles bytes. `create(io?)` creates an independent owner; the default OS import returns `Unsupported`. `dispose()` is terminal and idempotent for that owner.
 
 The runtime uses the lazy translated form instead. The public loader and native OS adapter retain their real `WebAssembly.Memory` contract. Both forms run the same virtual commands and share the [virtual resource policy](adr/005-lazy-rust-wasm-network.md#virtual-resource-policy-and-failure).
 

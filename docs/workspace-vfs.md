@@ -8,7 +8,7 @@ WASI. Enable it before the filesystem worker starts with
 `runtime.filesystem.workspace`. Without the option, that property is `undefined`.
 
 Low-level owners can import `createFilesystemConnection`, `FilesystemService`,
-`FilesystemClient`, and `createWorkspaceVfs` from `waffle/fs`. A root connection
+`FilesystemClient`, and `createWorkspaceVfs` from `@waffle-os/runtime/adapter/host`. A root connection
 created with `createFilesystemConnection(undefined, { workspace: true })` grants
 observer access. Guest forks do not inherit that grant. Low-level `client.fork()`
 also requires the trusted `FilesystemClientOptions.connect` capability and fails
@@ -74,7 +74,7 @@ retains neither historical bytes nor historical stat.
 ## Streaming reads
 
 `openWorkspaceRead(workspace, target, range?, atVersion?, signal?)` is exported from
-`waffle` and `waffle/fs`. It returns a `ReadOutcome<WorkspaceReadStream>`. Opening
+`@waffle-os/runtime/workspaces`. It returns a `ReadOutcome<WorkspaceReadStream>`. Opening
 pins one complete version with the same permission, identity, and quota checks as
 `workspace.pin`. Even a small selected range retains that complete version.
 
@@ -254,7 +254,7 @@ writes after the last saved checkpoint. This API does not provide SAFE semantics
 
 ## Bounds and cleanup
 
-`WORKSPACE_LIMITS` is exported from `waffle/fs`.
+`WORKSPACE_LIMITS` is exported from `@waffle-os/runtime/workspaces`.
 
 | Resource                |                                  Bound |
 | ----------------------- | -------------------------------------: |

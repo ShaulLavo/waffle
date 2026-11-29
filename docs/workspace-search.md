@@ -2,11 +2,11 @@
 
 `createWorkspaceSearch` adds pull-driven live search to an existing public
 `WorkspaceVfs`. It does not open another filesystem or close the borrowed one.
-The factory, limits, and named search types are exported from `waffle/fs`
+The factory, limits, and named search types are exported from `@waffle-os/runtime/search`
 for source consumers and prepared Node consumers.
 
 ```ts
-import { createWorkspaceSearch } from "waffle/fs";
+import { createWorkspaceSearch } from "@waffle-os/runtime/search";
 
 const search = createWorkspaceSearch(runtime.filesystem);
 const cursor = search.search({ kind: "text", prefix: "/src", text: "TODO" }, signal);

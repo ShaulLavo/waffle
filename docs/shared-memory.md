@@ -3,7 +3,7 @@
 Every page runtime records its shared backing in one page-wide reservation ledger. The default policy records each holder without enforcing a page-wide budget. Individual allocations remain subject to runtime and browser limits. Startup does not probe, read `navigator`, create a measurement Worker or await classification.
 
 ```ts
-import { createRuntime } from "waffle";
+import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime();
 ```
@@ -21,7 +21,7 @@ The filesystem follows it. A new tree holds only its fixed root. The filesystem 
 An application that knows its capacity passes an issued declaration:
 
 ```ts
-import { bytes, createRuntime, declareSharedMemoryPlatform } from "waffle";
+import { bytes, createRuntime, declareSharedMemoryPlatform } from "@waffle-os/runtime";
 
 const sharedMemory = declareSharedMemoryPlatform({
   kind: "bounded",
@@ -80,4 +80,4 @@ Page-held backing stays charged until a finalization receipt, which proves local
 
 ## Runtime network owner
 
-The runtime's private Rust network executes as a nonshared ArrayBuffer factory. It constructs no WebAssembly.Memory or Instance and is never posted into a guest. This avoids WebKit's large fast-memory reservation for this small owner. It does not change guest descriptors, platform caps or memory-group accounting. The public `waffle/network` native adapter still loads real Wasm. See [virtual network allocation](network-memory.md) for resource counts and conditional linear-length bounds; no physical memory or native workload claim follows.
+The runtime's private Rust network executes as a nonshared ArrayBuffer factory. It constructs no WebAssembly.Memory or Instance and is never posted into a guest. This avoids WebKit's large fast-memory reservation for this small owner. It does not change guest descriptors, platform caps or memory-group accounting. The public `@waffle-os/runtime/network` native adapter still loads real Wasm. See [virtual network allocation](network-memory.md) for resource counts and conditional linear-length bounds; no physical memory or native workload claim follows.
