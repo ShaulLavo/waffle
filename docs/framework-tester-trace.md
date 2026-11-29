@@ -36,7 +36,7 @@ release an original framework RPC.
 ## Page contract
 
 `getFrameworkTraceDocument()` comes from
-`waffle/testing/page-runner/framework-page`. The source bootstrap installs it only
+`@waffle-os/runtime/testing/page-runner/framework-page`. The source bootstrap installs it only
 when capture is armed. The actual tester binds once, before paired admission:
 
 ```ts
