@@ -675,19 +675,31 @@ export class PersistentBackend extends MemoryBackend {
       return this.renewIdentityReservation().then(() => this.prepareOperation(operation, args));
     return this.prepareOperation(operation, args);
   }
+  private prepareHandle(operation: string, args: any[]): FileHandle | undefined {
+    if (["read", "write", "append", "grow", "resize"].includes(operation)) {
+      return typeof args[0] === "number" ? args[0] : undefined;
+    }
+    if (operation !== "readFile" && operation !== "writeFile") return undefined;
+    const node = this.resolveNode(args[0]);
+    return node?.kind === "file" ? this.fs.handleForNode(node) : undefined;
+  }
+  private preparePathFile(operation: string, args: any[]): void | Promise<void> {
+    const node = this.resolveNode(args[0]);
+    if (node?.kind !== "file") return;
+    const handle = this.fs.handleForNode(node);
+    if (operation !== "writeFile") return this.ensureLoaded(handle);
+    // Exclusive creation only needs the namespace entry. Avoid hydrating or registering
+    // an existing cold payload before execute can return EEXIST.
+    if (args[2]) return;
+    if (!args[1]) {
+      this.sync(handle);
+      return;
+    }
+    return this.ensureLoaded(handle);
+  }
   private prepareOperation(operation: string, args: any[]): void | Promise<void> {
     this.assertAdmitting();
-    const target = ["read", "write", "append", "grow", "resize"].includes(operation)
-      ? args[0]
-      : operation === "readFile" || operation === "writeFile"
-        ? this.resolveNode(args[0])
-        : undefined;
-    const handle =
-      typeof target === "number"
-        ? target
-        : target?.kind === "file"
-          ? this.fs.handleForNode(target)
-          : undefined;
+    const handle = this.prepareHandle(operation, args);
     if (handle !== undefined && operation !== "writeFile") {
       const access = operation === "read" || operation === "readFile" ? 4 : 2;
       if ((this.fs.permissions(handle).access & access) !== access) throw new FilesystemError(2);
@@ -704,17 +716,7 @@ export class PersistentBackend extends MemoryBackend {
     }
     if (operation === "remove") return this.prepareRemove(args);
     if (operation === "readFile" || operation === "writeFile") {
-      const node = this.resolveNode(args[0]);
-      if (node?.kind === "file") {
-        const handle = this.fs.handleForNode(node);
-        if (operation === "writeFile") {
-          // Exclusive creation only needs the namespace entry. Avoid hydrating or registering
-          // an existing cold payload before execute can return EEXIST.
-          if (args[2]) return;
-          if (!args[1]) this.sync(handle);
-          else return this.ensureLoaded(handle);
-        } else return this.ensureLoaded(handle);
-      }
+      return this.preparePathFile(operation, args);
     }
   }
   /** A conditional remove compares the current bytes, so load a cold payload first. */
@@ -816,16 +818,16 @@ export class PersistentBackend extends MemoryBackend {
     // Metadata units cover capture containers, adapter cloning and runtime pin lists.
     return { bytes, metadataBytes: metadataBytes * 4, publicationMetadataLimit };
   }
+  private resolveCheckpointTarget(target?: FileHandle | string) {
+    if (typeof target === "string") return this.resolveNode(target);
+    if (target === undefined) return undefined;
+    return this.fs.nodeForHandle(target);
+  }
   private captureCheckpoint(durable = false, target?: FileHandle | string): Promise<void> {
     this.assertOpen();
     // Reserve and copy in one synchronous mutation section. No storage wait holds this lock.
     return this.shared.mutate(undefined, undefined, () => {
-      const selected =
-        typeof target === "string"
-          ? this.resolveNode(target)
-          : target === undefined
-            ? undefined
-            : this.fs.nodeForHandle(target);
+      const selected = this.resolveCheckpointTarget(target);
       return this.reserveCheckpoint({ durable, target, selected });
     });
   }
@@ -1011,7 +1013,8 @@ export class PersistentBackend extends MemoryBackend {
           this.keys.get(selected.ino) ??
           this.detachedKeys.get(selected.ino))
         : undefined;
-    const flushKeys = target === undefined ? undefined : key ? [key] : [];
+    let flushKeys: string[] | undefined;
+    if (target !== undefined) flushKeys = key ? [key] : [];
     if (!publication && !upserts.length && !removes.length && !data.size)
       return this.lastCommit.then(() => {
         this.assertOpen();

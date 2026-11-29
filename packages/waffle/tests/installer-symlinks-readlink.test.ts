@@ -38,6 +38,11 @@ function resolve(fs: MemFS, path: string) {
 function link(fs: MemFS, path: string, target: string) {
   expect(fs.symlink(resolve(fs, path), target)).toBe(0);
 }
+function snapshotNodeValue(node: Exclude<Node, { kind: "dir" }>): unknown {
+  if (node.kind === "file") return Array.from(node.data);
+  if (node.kind === "symlink") return node.target;
+  return undefined;
+}
 function snapshotNode(node: Node): unknown {
   if (node.kind === "dir")
     return {
@@ -48,12 +53,7 @@ function snapshotNode(node: Node): unknown {
   return {
     ino: node.ino,
     mtime: node.mtime,
-    value:
-      node.kind === "file"
-        ? Array.from(node.data)
-        : node.kind === "symlink"
-          ? node.target
-          : undefined,
+    value: snapshotNodeValue(node),
   };
 }
 function fixture(target = "../raw//é/雪/🙂", memory = new WebAssembly.Memory({ initial: 4 })) {

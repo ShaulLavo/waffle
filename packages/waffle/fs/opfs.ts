@@ -82,6 +82,11 @@ const LOCKED = new Set(["NotReadableError", "NoModificationAllowedError", "Inval
 function missing(error: unknown): boolean {
   return (error as { name?: unknown })?.name === "NotFoundError";
 }
+function errorCodeForOpfs(name: string, error: unknown): string {
+  if (name === "QuotaExceededError") return "ENOSPC";
+  if (missing(error)) return "ENOENT";
+  return "EIO";
+}
 function translate(error: unknown, operation: string): Error {
   if (typeof (error as { code?: unknown })?.code === "string") return error as Error;
   const name = (error as { name?: string })?.name ?? "Error";
@@ -90,7 +95,7 @@ function translate(error: unknown, operation: string): Error {
       `OPFS ${operation}: ${name}: ${error instanceof Error ? error.message : String(error)}`,
     ),
     {
-      code: name === "QuotaExceededError" ? "ENOSPC" : missing(error) ? "ENOENT" : "EIO",
+      code: errorCodeForOpfs(name, error),
       cause: error,
     },
   );
@@ -369,7 +374,8 @@ export class OpfsStorage implements StorageBackend {
       this.identityMarkers.sort((a, b) => {
         const left = BigInt(`0x${a.value.era}`),
           right = BigInt(`0x${b.value.era}`);
-        return left === right ? 0 : left > right ? -1 : 1;
+        if (left === right) return 0;
+        return left > right ? -1 : 1;
       });
       const latest = this.identityMarkers[0];
       const reservation = nextReservation(latest?.value, workspace);
@@ -821,9 +827,11 @@ export class OpfsStorage implements StorageBackend {
       "Unrecognized OPFS workspace without a snapshot",
     );
   }
-  private async commit(batch: PersistenceBatch): Promise<void> {
-    const old = this.snapshots[0]?.index;
-    const initial = this.snapshots[0]?.name === "snapshot-initial.json";
+  private buildNextCommitIndex(
+    old: PersistedIndex | undefined,
+    initial: boolean,
+    batch: PersistenceBatch,
+  ): { readonly index: PersistedIndex; readonly nodes: Map<number, PersistedNode> } {
     if (
       !validInteger(batch.generation) ||
       (old &&
@@ -851,14 +859,17 @@ export class OpfsStorage implements StorageBackend {
       nodes: Array.from(nodes.values()),
     };
     validatePersistedIndex(index);
+    return { index, nodes };
+  }
+  private verifyCommitPayloads(index: PersistedIndex, batch: PersistenceBatch): void {
     const expected = new Map<string, number>();
-    for (const node of index.nodes)
-      if (node.data !== undefined) {
-        const size = expected.get(node.data);
-        if (size !== undefined && size !== node.size)
-          throw new Error(`Invalid filesystem payload size: ${node.data}`);
-        expected.set(node.data, node.size);
-      }
+    for (const node of index.nodes) {
+      if (node.data === undefined) continue;
+      const size = expected.get(node.data);
+      if (size !== undefined && size !== node.size)
+        throw new Error(`Invalid filesystem payload size: ${node.data}`);
+      expected.set(node.data, node.size);
+    }
     for (const [key, size] of expected) {
       const supplied = batch.data.get(key),
         known = this.known.get(key);
@@ -867,9 +878,38 @@ export class OpfsStorage implements StorageBackend {
       if ((supplied?.length ?? known) !== size)
         throw new Error(`Invalid filesystem payload size: ${key}`);
     }
-    for (const key of batch.retainedData ?? [])
+    for (const key of batch.retainedData ?? []) {
       if (!this.known.has(key) && !batch.data.has(key))
         throw new Error(`Missing filesystem payload: ${key}`);
+    }
+  }
+  private async writeOrVerifyPayload(
+    key: string,
+    bytes: Uint8Array,
+    created: string[],
+  ): Promise<void> {
+    if (this.known.has(key)) {
+      this.drop(key); // A second exclusive handle must not conflict with our own read cache.
+      const access = await this.access(await this.data.getFileHandle(payloadName(key)));
+      try {
+        if (access.getSize() !== bytes.length)
+          throw new Error(`Cannot overwrite immutable filesystem payload: ${key}`);
+        this.verifyPayload(access, bytes, key);
+      } finally {
+        this.closeAccess(access);
+      }
+      return;
+    }
+    // Any same-key file left by an interrupted *uncommitted* attempt is an orphan.
+    created.push(key);
+    const handle = await this.data.getFileHandle(payloadName(key), { create: true });
+    await this.write(handle, bytes, false);
+  }
+  private async commit(batch: PersistenceBatch): Promise<void> {
+    const old = this.snapshots[0]?.index;
+    const initial = this.snapshots[0]?.name === "snapshot-initial.json";
+    const { index, nodes } = this.buildNextCommitIndex(old, initial, batch);
+    this.verifyCommitPayloads(index, batch);
     const encoded = await encodeSnapshot(index);
     const record = encoder.encode(JSON.stringify(encoded));
     if (
@@ -897,24 +937,9 @@ export class OpfsStorage implements StorageBackend {
         );
         this.snapshots = [{ name: "snapshot-initial.json", index: empty, legacy: false }];
       }
-      await parallel(Array.from(batch.data), this.concurrency, async ([key, bytes]) => {
-        if (this.known.has(key)) {
-          this.drop(key); // A second exclusive handle must not conflict with our own read cache.
-          const access = await this.access(await this.data.getFileHandle(payloadName(key)));
-          try {
-            if (access.getSize() !== bytes.length)
-              throw new Error(`Cannot overwrite immutable filesystem payload: ${key}`);
-            this.verifyPayload(access, bytes, key);
-          } finally {
-            this.closeAccess(access);
-          }
-          return;
-        }
-        // Any same-key file left by an interrupted *uncommitted* attempt is an orphan.
-        created.push(key);
-        const handle = await this.data.getFileHandle(payloadName(key), { create: true });
-        await this.write(handle, bytes, false);
-      });
+      await parallel(Array.from(batch.data), this.concurrency, ([key, bytes]) =>
+        this.writeOrVerifyPayload(key, bytes, created),
+      );
       await this.write(await this.metadata.getFileHandle(name, { create: true }), record, true);
     } catch (error) {
       await Promise.all(
@@ -980,19 +1005,21 @@ export class OpfsStorage implements StorageBackend {
       this.closeAccess(access);
     }
   }
+  private async sweepOrphanPayloads(): Promise<void> {
+    try {
+      const retained = new Set(Array.from(this.known.keys(), payloadName));
+      for await (const [name, handle] of this.data.entries()) {
+        if (handle.kind === "file" && !retained.has(name)) this.garbage.add(name);
+      }
+      this.needsOrphanSweep = false;
+    } catch {
+      /* Retry after the next checkpoint; ownership is still this worker's. */
+    }
+  }
   private async collect(): Promise<void> {
     // Garbage collection is after publication. A cleanup failure cannot uncommit a save.
     // Sweep unknown crash remnants once at the first checkpoint, never during lazy startup.
-    if (this.needsOrphanSweep) {
-      try {
-        const retained = new Set(Array.from(this.known.keys(), payloadName));
-        for await (const [name, handle] of this.data.entries())
-          if (handle.kind === "file" && !retained.has(name)) this.garbage.add(name);
-        this.needsOrphanSweep = false;
-      } catch {
-        /* Retry after the next checkpoint; ownership is still this worker's. */
-      }
-    }
+    if (this.needsOrphanSweep) await this.sweepOrphanPayloads();
     for (const name of this.garbage) {
       const key = this.garbagePayloads.get(name);
       if (key && this.readers.has(key)) continue;

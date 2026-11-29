@@ -140,8 +140,12 @@ const FT_CHAR = 2;
 const FT_DIR = 3;
 const FT_FILE = 4;
 const FT_SOCKET = 6;
-const filetype = (kind: FileStat["kind"]) =>
-  kind === "directory" ? FT_DIR : kind === "symlink" ? 7 : kind === "socket" ? 6 : FT_FILE;
+const FILETYPES: Readonly<Partial<Record<FileStat["kind"], number>>> = {
+  directory: FT_DIR,
+  symlink: 7,
+  socket: FT_SOCKET,
+};
+const filetype = (kind: FileStat["kind"]) => FILETYPES[kind] ?? FT_FILE;
 
 // oflags / fdflags
 const O_CREAT = 1;
@@ -276,6 +280,18 @@ function nowNs(clock: SupportedClock): bigint {
   return BigInt(Math.round(perfNow() * 1e6));
 }
 
+function resolveRequestedTime(
+  value: bigint,
+  flags: number,
+  setMask: number,
+  nowMask: number,
+  now: FileTime,
+): FileTime | null {
+  if (flags & setMask) return BigInt.asUintN(64, value);
+  if (flags & nowMask) return now;
+  return null;
+}
+
 /** WASI fst_flags: ATIM 1, ATIM_NOW 2, MTIM 4, MTIM_NOW 8. A time and its NOW flag together are
  * EINVAL, as in wasmtime. Null leaves that time alone; an i64 argument carries an unsigned time. */
 function requestedTimes(
@@ -286,8 +302,8 @@ function requestedTimes(
   if (flags & ~15 || (flags & 3) === 3 || (flags & 12) === 12) return EINVAL;
   const now = flags & 10 ? fileTimeNow() : 0n;
   return [
-    flags & 1 ? BigInt.asUintN(64, atim) : flags & 2 ? now : null,
-    flags & 4 ? BigInt.asUintN(64, mtim) : flags & 8 ? now : null,
+    resolveRequestedTime(atim, flags, 1, 2, now),
+    resolveRequestedTime(mtim, flags, 4, 8, now),
   ];
 }
 
@@ -653,28 +669,35 @@ export class Wasi {
       fd_flock: this.fdFlock.bind(this),
       fd_lock: this.fdLock.bind(this),
     };
+    const resolveSuppliedNamespace = (moduleName: string) => {
+      if (
+        (moduleName === "env" || moduleName === "GOT.mem" || moduleName === "GOT.func") &&
+        bindings
+      ) {
+        return bindings[moduleName];
+      }
+      if (this.opts.namespaces && Object.hasOwn(this.opts.namespaces, moduleName)) {
+        return this.opts.namespaces[moduleName];
+      }
+      return undefined;
+    };
+    const resolveImport = (imp: WebAssembly.ModuleImportDescriptor) => {
+      if (imp.module === "runtime_fs" && imp.kind === "function") {
+        return Object.hasOwn(filesystem, imp.name)
+          ? this.wrap(imp.name, filesystem[imp.name]!)
+          : undefined;
+      }
+      if (imp.module === "wasi_snapshot_preview1" && imp.kind === "function") {
+        return Object.hasOwn(impl, imp.name) ? this.wrap(imp.name, impl[imp.name]!) : undefined;
+      }
+      const supplied = resolveSuppliedNamespace(imp.module);
+      return supplied && Object.hasOwn(supplied, imp.name) ? supplied[imp.name] : undefined;
+    };
     const out: WebAssembly.Imports = Object.create(null);
     this.importedMemory = undefined;
     for (const imp of WebAssembly.Module.imports(module)) {
       const ns = (out[imp.module] ??= Object.create(null));
-      const supplied =
-        (imp.module === "env" || imp.module === "GOT.mem" || imp.module === "GOT.func") && bindings
-          ? bindings[imp.module]
-          : this.opts.namespaces && Object.hasOwn(this.opts.namespaces, imp.module)
-            ? this.opts.namespaces[imp.module]
-            : undefined;
-      const value =
-        imp.module === "runtime_fs" && imp.kind === "function"
-          ? Object.hasOwn(filesystem, imp.name)
-            ? this.wrap(imp.name, filesystem[imp.name]!)
-            : undefined
-          : imp.module === "wasi_snapshot_preview1" && imp.kind === "function"
-            ? Object.hasOwn(impl, imp.name)
-              ? this.wrap(imp.name, impl[imp.name]!)
-              : undefined
-            : supplied && Object.hasOwn(supplied, imp.name)
-              ? supplied[imp.name]
-              : undefined;
+      const value = resolveImport(imp);
       if (value === undefined)
         throw new TypeError(`unsupported import ${imp.module}.${imp.name} (${imp.kind})`);
       if (imp.kind === "memory") {
@@ -989,6 +1012,37 @@ export class Wasi {
     return err;
   }
 
+  private writeLockConflict(
+    out: number,
+    conflict: {
+      readonly type: number;
+      readonly pid: number;
+      readonly start: number;
+      readonly len: number;
+    },
+  ): number {
+    const view = this.view();
+    if (out + 24 > view.byteLength) return EFAULT;
+    view.setUint32(out, conflict.type, true);
+    view.setInt32(out + 4, conflict.pid, true);
+    view.setBigInt64(out + 8, BigInt(conflict.start), true);
+    view.setBigInt64(out + 16, BigInt(conflict.len), true);
+    return SUCCESS;
+  }
+
+  private validateLockDescriptor(
+    fd: number,
+    isGet: boolean,
+    type: number,
+  ): Extract<Resource, { kind: "file" | "directory" }> | number {
+    const entry = this.descriptors.get(fd >>> 0);
+    if (!entry) return EBADF;
+    if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
+    if (!isGet && type === F_RDLCK && !(entry.rightsBase & RIGHT_FD_READ)) return EBADF;
+    if (!isGet && type === F_WRLCK && !(entry.rightsBase & RIGHT_FD_WRITE)) return EBADF;
+    return entry.resource;
+  }
+
   /** runtime_fs.fd_lock: POSIX (F_GETLK/F_SETLK/F_SETLKW) and OFD byte-range advisory locks. */
   private fdLock(
     fd: number,
@@ -1005,34 +1059,24 @@ export class Wasi {
     const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
     const out = outPtr >>> 0;
     if (isGet && out + 24 > this.bytes().length) return EFAULT;
-    const entry = this.descriptors.get(fd >>> 0);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
-    if (!isGet && type === F_RDLCK && !(entry.rightsBase & RIGHT_FD_READ)) return EBADF;
-    if (!isGet && type === F_WRLCK && !(entry.rightsBase & RIGHT_FD_WRITE)) return EBADF;
+    const resource = this.validateLockDescriptor(fd, isGet, type);
+    if (typeof resource === "number") return resource;
     const locks = this.opts.fs.locks;
     if (!locks) return ENOTSUP;
-    const resolved = this.resolveRange(entry.resource, whence, start, len);
+    const resolved = this.resolveRange(resource, whence, start, len);
     if (typeof resolved === "number") return resolved;
     const owner = locks.owner ?? 0;
     const isOfd = cmd === F_OFD_GETLK || cmd === F_OFD_SETLK || cmd === F_OFD_SETLKW;
-    const ofdId = isOfd ? resourceOfdId(entry.resource, owner) : undefined;
+    const ofdId = isOfd ? resourceOfdId(resource, owner) : undefined;
     const range = { type, start: resolved.start, len: resolved.len } as const;
     const pid = this.opts.pid ?? 1;
     if (isGet) {
-      const conflict = locks.getRangeLock(entry.resource.handle, ofdId, range, pid);
-      if (typeof conflict === "number") return conflict;
-      const view = this.view();
-      if (out + 24 > view.byteLength) return EFAULT;
-      view.setUint32(out, conflict.type, true);
-      view.setInt32(out + 4, conflict.pid, true);
-      view.setBigInt64(out + 8, BigInt(conflict.start), true);
-      view.setBigInt64(out + 16, BigInt(conflict.len), true);
-      return SUCCESS;
+      const conflict = locks.getRangeLock(resource.handle, ofdId, range, pid);
+      return typeof conflict === "number" ? conflict : this.writeLockConflict(out, conflict);
     }
     const blocking = (cmd === F_SETLKW || cmd === F_OFD_SETLKW) && type !== F_UNLCK;
     const err = locks.setRangeLock(
-      entry.resource.handle,
+      resource.handle,
       ofdId,
       pid,
       range,
@@ -1041,11 +1085,151 @@ export class Wasi {
     );
     if (err !== SUCCESS || type === F_UNLCK) return err;
     if (isOfd) {
-      markResourceOfdLocked(entry.resource, owner);
+      markResourceOfdLocked(resource, owner);
       return err;
     }
-    (this.posixLockedHandles ??= new Set()).add(entry.resource.handle);
+    (this.posixLockedHandles ??= new Set()).add(resource.handle);
     return err;
+  }
+
+  private isInterruptPending(): boolean {
+    if (this.opts.interruptPending) return this.opts.interruptPending();
+    return this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0;
+  }
+
+  private pollFdEvent(sub: { userdata: bigint; type: number; fd: number }) {
+    const entry = this.descriptors.get(sub.fd);
+    if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
+    if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
+      return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 };
+    const resource = entry.resource;
+    const state =
+      resource.kind === "file" || resource.kind === "directory"
+        ? {
+            readable: true,
+            writable: true,
+            hangup: false,
+            nbytes:
+              resource.kind === "file"
+                ? Math.max(0, this.opts.fs.stat(resource.handle).size - resource.offset)
+                : 0,
+          }
+        : resource.readiness();
+    const hangup = pollHangup(resource.kind, sub.type, state);
+    if (!(sub.type === EVENTTYPE_FD_READ ? state.readable : state.writable) && !hangup) return;
+    return {
+      ...sub,
+      error: state.error ?? SUCCESS,
+      nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (state.nbytes ?? 0) : 0),
+      flags: hangup ? EVENTRWFLAGS_HANGUP : 0,
+    };
+  }
+
+  private observePollNotifications(
+    subscriptions: readonly { userdata: bigint; type: number; fd: number }[],
+  ): { notification?: ControlCells; observed: number; mixedSources: boolean } {
+    let notification: ControlCells | undefined;
+    let observed = 0;
+    let mixedSources = false;
+    const observe = (word?: ControlCells) => {
+      if (
+        !word ||
+        typeof SharedArrayBuffer === "undefined" ||
+        !(word.buffer instanceof SharedArrayBuffer) ||
+        word.length !== 1
+      ) {
+        mixedSources = true;
+        return;
+      }
+      if (!notification) {
+        notification = word;
+        observed = controlLoad(word, 0);
+        return;
+      }
+      if (notification.buffer !== word.buffer || notification.byteOffset !== word.byteOffset)
+        mixedSources = true;
+    };
+    for (const sub of subscriptions) {
+      const resource = this.descriptors.get(sub.fd)?.resource;
+      observe(
+        resource && resource.kind !== "file" && resource.kind !== "directory"
+          ? resource.notification
+          : undefined,
+      );
+    }
+    if (this.opts.interrupt) observe(this.opts.interrupt);
+    return { notification, observed, mixedSources };
+  }
+
+  private pollOneoff(inPtr: number, outPtr: number, nsubs: number, neventsPtr: number): number {
+    const view = this.view();
+    const memoryError = pollMemoryError(view.byteLength, inPtr, outPtr, nsubs, neventsPtr);
+    if (memoryError) return memoryError;
+    type Event = { userdata: bigint; type: number; error: number; nbytes: bigint; flags: number };
+    const ready: Event[] = [];
+    const clocks: { userdata: bigint; deadline: bigint; clock: SupportedClock }[] = [];
+    const subscriptions: { userdata: bigint; type: number; fd: number }[] = [];
+    for (let i = 0; i < nsubs; i++) {
+      const sub = inPtr + i * 48;
+      const userdata = view.getBigUint64(sub, true);
+      const type = view.getUint8(sub + 8);
+      if (type === EVENTTYPE_CLOCK) {
+        const clock = view.getUint32(sub + 16, true);
+        if (!isSupportedClock(clock)) {
+          ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
+          continue;
+        }
+        const timeout = view.getBigUint64(sub + 24, true);
+        const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0;
+        clocks.push({ userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout });
+      } else if (type === EVENTTYPE_FD_READ || type === 2) {
+        subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
+      } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
+    }
+    for (;;) {
+      // Snapshot before checking readiness. A publisher racing the scan makes wait return
+      // not-equal instead of sleeping after its only notification has already happened.
+      const { notification, observed, mixedSources } = this.observePollNotifications(subscriptions);
+      if (this.isInterruptPending()) return EINTR;
+      let waitMs = Infinity;
+      for (const c of clocks) {
+        const remaining = c.deadline - nowNs(c.clock);
+        if (remaining <= 0n)
+          ready.push({
+            userdata: c.userdata,
+            type: EVENTTYPE_CLOCK,
+            error: SUCCESS,
+            nbytes: 0n,
+            flags: 0,
+          });
+        else waitMs = Math.min(waitMs, Number(remaining) / 1e6);
+      }
+      for (const sub of subscriptions) {
+        const event = this.pollFdEvent(sub);
+        if (event) ready.push(event);
+      }
+      if (ready.length > 0) break;
+      if (this.isInterruptPending()) return EINTR;
+      // Advisory signal hints can repeat the same value after the readiness scan, losing
+      // a notify before wait. Bound rescans for those as well as independent sources.
+      if (mixedSources || this.opts.interruptPending) waitMs = Math.min(waitMs, 10);
+      if (notification) {
+        if (this.opts.wait) this.opts.wait(notification, observed, waitMs);
+        else controlWait(notification, 0, observed, waitMs);
+      } else this.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
+    }
+    // A service may have reentered or grown memory while waiting.
+    const output = this.view();
+    ready.forEach((ev, i) => {
+      const at = outPtr + i * 32;
+      output.setBigUint64(at, ev.userdata, true);
+      output.setUint16(at + 8, ev.error, true);
+      output.setUint8(at + 10, ev.type);
+      output.setBigUint64(at + 16, ev.nbytes, true);
+      output.setUint16(at + 24, ev.flags, true);
+    });
+    output.setUint32(neventsPtr, ready.length, true);
+    return SUCCESS;
   }
 
   /** runtime_fs.path_realpath: realpath(3) of `path` from `fd` in one filesystem request. Writes
@@ -1927,152 +2111,8 @@ export class Wasi {
         return this.opts.fs.removePath(path, false);
       },
 
-      poll_oneoff: (inPtr: number, outPtr: number, nsubs: number, neventsPtr: number) => {
-        nsubs >>>= 0;
-        inPtr >>>= 0;
-        outPtr >>>= 0;
-        neventsPtr >>>= 0;
-        const view = this.view();
-        const memoryError = pollMemoryError(view.byteLength, inPtr, outPtr, nsubs, neventsPtr);
-        if (memoryError) return memoryError;
-        type Event = {
-          userdata: bigint;
-          type: number;
-          error: number;
-          nbytes: bigint;
-          flags: number;
-        };
-        const ready: Event[] = [];
-        const clocks: { userdata: bigint; deadline: bigint; clock: SupportedClock }[] = [];
-        const subscriptions: { userdata: bigint; type: number; fd: number }[] = [];
-        for (let i = 0; i < nsubs; i++) {
-          const sub = inPtr + i * 48;
-          const userdata = view.getBigUint64(sub, true);
-          const type = view.getUint8(sub + 8);
-          if (type === EVENTTYPE_CLOCK) {
-            const clock = view.getUint32(sub + 16, true);
-            if (!isSupportedClock(clock)) {
-              ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
-              continue;
-            }
-            const timeout = view.getBigUint64(sub + 24, true);
-            const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0;
-            clocks.push({ userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout });
-          } else if (type === EVENTTYPE_FD_READ || type === 2) {
-            subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
-          } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
-        }
-        for (;;) {
-          let notification: ControlCells | undefined;
-          let observed = 0;
-          let mixedSources = false;
-          const observe = (word?: ControlCells) => {
-            if (
-              !word ||
-              typeof SharedArrayBuffer === "undefined" ||
-              !(word.buffer instanceof SharedArrayBuffer) ||
-              word.length !== 1
-            ) {
-              mixedSources = true;
-            } else if (!notification) {
-              notification = word;
-              observed = controlLoad(word, 0);
-            } else if (
-              notification.buffer !== word.buffer ||
-              notification.byteOffset !== word.byteOffset
-            )
-              mixedSources = true;
-          };
-          // Snapshot before checking readiness. A publisher racing the scan makes wait return
-          // not-equal instead of sleeping after its only notification has already happened.
-          for (const sub of subscriptions) {
-            const resource = this.descriptors.get(sub.fd)?.resource;
-            observe(
-              resource && resource.kind !== "file" && resource.kind !== "directory"
-                ? resource.notification
-                : undefined,
-            );
-          }
-          if (this.opts.interrupt) observe(this.opts.interrupt);
-          if (
-            this.opts.interruptPending?.() ??
-            (this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0)
-          )
-            return EINTR;
-          let waitMs = Infinity;
-          for (const c of clocks) {
-            const remaining = c.deadline - nowNs(c.clock);
-            if (remaining <= 0n)
-              ready.push({
-                userdata: c.userdata,
-                type: EVENTTYPE_CLOCK,
-                error: SUCCESS,
-                nbytes: 0n,
-                flags: 0,
-              });
-            else waitMs = Math.min(waitMs, Number(remaining) / 1e6);
-          }
-          for (const sub of subscriptions) {
-            const entry = this.descriptors.get(sub.fd);
-            const error = !entry
-              ? EBADF
-              : !(entry.rightsBase & RIGHT_POLL_FD_READWRITE)
-                ? ENOTCAPABLE
-                : SUCCESS;
-            if (error) {
-              ready.push({ ...sub, error, nbytes: 0n, flags: 0 });
-              continue;
-            }
-            const resource = entry!.resource;
-            const state =
-              resource.kind === "file" || resource.kind === "directory"
-                ? {
-                    readable: true,
-                    writable: true,
-                    hangup: false,
-                    nbytes:
-                      resource.kind === "file"
-                        ? Math.max(0, this.opts.fs.stat(resource.handle).size - resource.offset)
-                        : 0,
-                  }
-                : resource.readiness();
-            const hangup = pollHangup(resource.kind, sub.type, state);
-            if ((sub.type === EVENTTYPE_FD_READ ? state.readable : state.writable) || hangup) {
-              ready.push({
-                ...sub,
-                error: state.error ?? SUCCESS,
-                nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (state.nbytes ?? 0) : 0),
-                flags: hangup ? EVENTRWFLAGS_HANGUP : 0,
-              });
-            }
-          }
-          if (ready.length > 0) break;
-          if (
-            this.opts.interruptPending?.() ??
-            (this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0)
-          )
-            return EINTR;
-          // Advisory signal hints can repeat the same value after the readiness scan, losing
-          // a notify before wait. Bound rescans for those as well as independent sources.
-          if (mixedSources || this.opts.interruptPending) waitMs = Math.min(waitMs, 10);
-          if (notification) {
-            if (this.opts.wait) this.opts.wait(notification, observed, waitMs);
-            else controlWait(notification, 0, observed, waitMs);
-          } else this.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
-        }
-        // A service may have reentered or grown memory while waiting.
-        const output = this.view();
-        ready.forEach((ev, i) => {
-          const at = outPtr + i * 32;
-          output.setBigUint64(at, ev.userdata, true);
-          output.setUint16(at + 8, ev.error, true);
-          output.setUint8(at + 10, ev.type);
-          output.setBigUint64(at + 16, ev.nbytes, true);
-          output.setUint16(at + 24, ev.flags, true);
-        });
-        output.setUint32(neventsPtr, ready.length, true);
-        return SUCCESS;
-      },
+      poll_oneoff: (inPtr: number, outPtr: number, nsubs: number, neventsPtr: number) =>
+        this.pollOneoff(inPtr >>> 0, outPtr >>> 0, nsubs >>> 0, neventsPtr >>> 0),
 
       proc_exit: (code: number) => {
         this.dropWatches();

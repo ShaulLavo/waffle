@@ -819,9 +819,10 @@ export class MultiTabBackend implements FilesystemBackend {
 
   resources(): Record<string, number> {
     const base = this.persistent?.resources() ?? {};
+    const multitabRole = ({ host: 1, peer: 2 } as const)[this.role as "host" | "peer"] ?? 0;
     return {
       ...base,
-      multitabRole: this.role === "host" ? 1 : this.role === "peer" ? 2 : 0,
+      multitabRole,
       multitabLocalHandles: this.byLocalHandle.size,
       multitabLocalWatches: this.localWatches.size,
       multitabHostPeers: this.hostPeers.size,
