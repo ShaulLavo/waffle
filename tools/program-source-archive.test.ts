@@ -18,12 +18,14 @@ import {
   ensurePinnedUpstreamPayloads,
   prepareExtractedOfflineBuild,
   readDeterministicTarGz,
+  readDeterministicTarGzEntries,
   reconstructFromSourceArchive,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   verifyCorrespondingSourceBytes,
   type CorrespondingSourceManifest,
   type CorrespondingSourceReceipt,
+  type TarEntry,
 } from "./program-source-archive.ts";
 
 const repository = resolve(import.meta.dirname, "..");
@@ -649,6 +651,42 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(/missing Cargo workspace member packages\/findutils\/Cargo\.toml/);
 
+    // Negative gate: tampering manifest.toolchain.wasiSdk.commandCwdPatchSha256 fails closed even with recomputed hashes.
+    const tamperedSdkEntries = readDeterministicTarGz(readFileSync(archivePath));
+    const tamperedSdkManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      toolchain: {
+        ...manifest.toolchain,
+        wasiSdk: {
+          ...manifest.toolchain.wasiSdk!,
+          commandCwdPatchSha256: "0".repeat(64),
+        },
+      },
+    };
+    const tamperedSdkBytes = Buffer.from(`${JSON.stringify(tamperedSdkManifest, null, 2)}\n`);
+    tamperedSdkEntries.set("source-manifest.json", tamperedSdkBytes);
+    const tamperedSdkOuter = createDeterministicTarGz(
+      Array.from(tamperedSdkEntries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const tamperedSdkSha = sha256(tamperedSdkOuter);
+    const tamperedSdkReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha)}`,
+      bytes: tamperedSdkOuter.length,
+      sha256: tamperedSdkSha,
+      manifestSha256: sha256(tamperedSdkBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        tamperedSdkOuter,
+        "@waffle-os/coreutils",
+        tamperedSdkReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/wasiSdk\.commandCwdPatchSha256 differs from archived command-cwd-startup\.patch/);
+
     // Prove offline root-workspace Cargo metadata succeeds with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "coreutils-empty-cargo");
     mkdirSync(emptyCargoHome, { recursive: true });
@@ -952,6 +990,65 @@ describe("content-addressed corresponding source archive", () => {
       /missing prepared source archive prepared\/packages\/coreutils\/\.sources\/checksums\.tar\.gz/,
     );
 
+    // Negative gate: removing checksums/waffle-source.json from the prepared checksums tarball fails closed.
+    const unsealedEntries = readDeterministicTarGz(readFileSync(archivePath));
+    const preparedChecksumsPath = "prepared/packages/coreutils/.sources/checksums.tar.gz";
+    const nestedChecksums = readDeterministicTarGzEntries(
+      unsealedEntries.get(preparedChecksumsPath)!,
+      preparedChecksumsPath,
+      true,
+    );
+    expect(nestedChecksums.files.delete("checksums/waffle-source.json")).toBe(true);
+    const unsealedTarEntries: TarEntry[] = Array.from(nestedChecksums.files, ([path, bytes]) => ({
+      path,
+      bytes,
+      mode: 0o644,
+    })).concat(
+      Array.from(nestedChecksums.symlinks, ([path, linkname]) => ({
+        path,
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        linkname,
+      })),
+    );
+    const unsealedChecksumsTar = createDeterministicTarGz(unsealedTarEntries);
+    unsealedEntries.set(preparedChecksumsPath, unsealedChecksumsTar);
+    const unsealedManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      preparedArchives: manifest.preparedArchives?.map((item) =>
+        item.path === preparedChecksumsPath
+          ? {
+              path: item.path,
+              bytes: unsealedChecksumsTar.length,
+              sha256: sha256(unsealedChecksumsTar),
+            }
+          : item,
+      ),
+    };
+    const unsealedManifestBytes = Buffer.from(`${JSON.stringify(unsealedManifest, null, 2)}\n`);
+    unsealedEntries.set("source-manifest.json", unsealedManifestBytes);
+    const unsealedOuter = createDeterministicTarGz(
+      Array.from(unsealedEntries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const unsealedSha = sha256(unsealedOuter);
+    const unsealedReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/coreutils", unsealedSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", unsealedSha)}`,
+      bytes: unsealedOuter.length,
+      sha256: unsealedSha,
+      manifestSha256: sha256(unsealedManifestBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        unsealedOuter,
+        "@waffle-os/coreutils",
+        unsealedReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/prepared checksums is missing required waffle-source\.json seal/);
+
     // Offline verification with empty CARGO_HOME: sealed checksum source + cargo metadata + locale prep.
     const emptyCargoHome = resolve(scratch, "coreutils-checksums-empty-cargo");
     mkdirSync(emptyCargoHome, { recursive: true });
@@ -1161,6 +1258,43 @@ describe("content-addressed corresponding source archive", () => {
         spdx,
       ),
     ).toThrow(/prepared lockfile .* differs from pinned upstream archive/);
+
+    // Negative gate: omitting a lock-only vendored crate absent from wasm32-wasip1 spdx.components fails closed.
+    expect(spdx.components.some((c) => c.name === "arbitrary")).toBe(false);
+    const missingLockCratePath = "deps/cargo/arbitrary-1.4.2.tar.gz";
+    const missingCrateEntries = readDeterministicTarGz(readFileSync(archivePath));
+    expect(missingCrateEntries.delete(missingLockCratePath)).toBe(true);
+    const missingCrateManifest: CorrespondingSourceManifest = {
+      ...manifest,
+      dependencyArchives: manifest.dependencyArchives.filter(
+        (item) => item.path !== missingLockCratePath,
+      ),
+    };
+    const missingCrateManifestBytes = Buffer.from(
+      `${JSON.stringify(missingCrateManifest, null, 2)}\n`,
+    );
+    missingCrateEntries.set("source-manifest.json", missingCrateManifestBytes);
+    const missingCrateOuter = createDeterministicTarGz(
+      Array.from(missingCrateEntries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const missingCrateSha = sha256(missingCrateOuter);
+    const missingCrateReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha),
+      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha)}`,
+      bytes: missingCrateOuter.length,
+      sha256: missingCrateSha,
+      manifestSha256: sha256(missingCrateManifestBytes),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        missingCrateOuter,
+        "@waffle-os/ripgrep",
+        missingCrateReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/missing lockfile Cargo crate source arbitrary@1\.4\.2/);
 
     // Offline verification with empty CARGO_HOME: prepare from upstream tarball + cargo metadata.
     const emptyCargoHome = resolve(scratch, "ripgrep-empty-cargo");

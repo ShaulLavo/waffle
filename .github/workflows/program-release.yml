@@ -135,6 +135,10 @@ jobs:
         run: |
           cargo fetch --locked
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
+          node packages/coreutils/scripts/prepare-checksum-source.ts
+          cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
+          node packages/ripgrep/scripts/build-rg.ts --prepare-only
+          cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Preflight JS program preparation before release-gate tests
         run: bun run programs:prepare

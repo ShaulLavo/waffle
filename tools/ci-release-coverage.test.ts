@@ -99,8 +99,24 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(gateTests).toBeGreaterThan(preflight);
   expect(prepare).toBeGreaterThan(gateTests);
   const fetchScript = String(build[fetch]?.run);
+  const preTestPrepareChecksums = fetchScript.indexOf(
+    "node packages/coreutils/scripts/prepare-checksum-source.ts",
+  );
+  const preTestFetchChecksums = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
+  );
+  const preTestPrepareRipgrep = fetchScript.indexOf(
+    "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
+  );
+  const preTestFetchRipgrep = fetchScript.indexOf(
+    "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
+  );
   expect(fetchScript).toContain("cargo fetch --locked");
   expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml");
+  expect(preTestPrepareChecksums).toBeGreaterThanOrEqual(0);
+  expect(preTestFetchChecksums).toBeGreaterThan(preTestPrepareChecksums);
+  expect(preTestPrepareRipgrep).toBeGreaterThanOrEqual(0);
+  expect(preTestFetchRipgrep).toBeGreaterThan(preTestPrepareRipgrep);
   expect(String(build[preflight]?.run)).toContain("bun run programs:prepare");
   const script = String(build[prepare]?.run);
   const prepareChecksums = script.indexOf(

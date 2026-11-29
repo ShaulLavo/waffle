@@ -205,7 +205,7 @@ export interface VerifySourceContext {
   readonly sourceDirectory?: string;
 }
 
-interface TarEntry {
+export interface TarEntry {
   readonly path: string;
   readonly bytes: Uint8Array;
   readonly mode: number;
@@ -457,12 +457,12 @@ function assertInternalRelativeSymlink(entryPath: string, linkname: string, labe
   );
 }
 
-interface ParsedTarArchive {
+export interface ParsedTarArchive {
   readonly files: Map<string, Buffer>;
   readonly symlinks: Map<string, string>;
 }
 
-function readDeterministicTarGzEntries(
+export function readDeterministicTarGzEntries(
   bytes: Uint8Array,
   label = "archive",
   allowInternalSymlinks = false,
@@ -1817,6 +1817,21 @@ function expandDirectorySymlinkFiles(
   }
 }
 
+function preparedSourceRequiresSeal(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  dirName: string,
+): boolean {
+  const scriptPrefix = `${manifest.sourceDirectory}/scripts/`;
+  const dotSourceRef = `.sources/${dirName}`;
+  for (const input of manifest.buildInputs) {
+    if (!input.path.startsWith(scriptPrefix) || !input.path.endsWith(".ts")) continue;
+    const text = entries.get(`repo/${input.path}`)?.toString("utf8") ?? "";
+    if (text.includes(dotSourceRef) && text.includes("waffle-source.json")) return true;
+  }
+  return false;
+}
+
 function verifySealedOwnedLocaleSource(
   entries: ReadonlyMap<string, Buffer>,
   nested: ParsedTarArchive,
@@ -1825,7 +1840,13 @@ function verifySealedOwnedLocaleSource(
   packageName: string,
 ): void {
   const receiptBytes = nested.files.get(`${dirName}/waffle-source.json`);
-  if (!receiptBytes) return;
+  if (!receiptBytes) {
+    assert.ok(
+      !preparedSourceRequiresSeal(entries, manifest, dirName),
+      `${packageName}: prepared ${dirName} is missing required waffle-source.json seal`,
+    );
+    return;
+  }
   const parsed: unknown = JSON.parse(receiptBytes.toString("utf8"));
   assert.ok(
     isRecord(parsed) && typeof parsed.revision === "string" && isRecord(parsed.files),
@@ -2006,6 +2027,73 @@ function assertPreparedProducerCompleteness(
   );
 }
 
+function assertToolchainIdentityMatchesArchive(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+  hasWasm: boolean,
+): void {
+  if (hasWasm || manifest.toolchain.wasiSdk !== undefined) {
+    const sdk = manifest.toolchain.wasiSdk;
+    assert.ok(
+      sdk,
+      `${packageName}: corresponding source missing wasiSdk toolchain identity for Wasm artifact`,
+    );
+    const builderBytes = entries.get("repo/packages/waffle/scripts/build-wasi-libc.sh");
+    const patchBytes = entries.get("repo/packages/waffle/patches/wasi-libc/preopen-scan.patch");
+    const commandCwdBytes = entries.get(
+      "repo/packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
+    );
+    assert.ok(builderBytes, `${packageName}: missing archived build-wasi-libc.sh`);
+    assert.ok(patchBytes, `${packageName}: missing archived preopen-scan.patch`);
+    assert.ok(commandCwdBytes, `${packageName}: missing archived command-cwd-startup.patch`);
+    assert.equal(
+      sdk.builderSha256,
+      sha256(builderBytes),
+      `${packageName}: wasiSdk.builderSha256 differs from archived build-wasi-libc.sh`,
+    );
+    assert.equal(
+      sdk.patchSha256,
+      sha256(patchBytes),
+      `${packageName}: wasiSdk.patchSha256 differs from archived preopen-scan.patch`,
+    );
+    assert.equal(
+      sdk.commandCwdPatchSha256,
+      sha256(commandCwdBytes),
+      `${packageName}: wasiSdk.commandCwdPatchSha256 differs from archived command-cwd-startup.patch`,
+    );
+  }
+  const rustBytes = entries.get("repo/rust-toolchain.toml");
+  if (rustBytes || manifest.toolchain.rustToolchain !== undefined) {
+    assert.ok(rustBytes, `${packageName}: missing archived rust-toolchain.toml`);
+    assert.ok(
+      manifest.toolchain.rustToolchain,
+      `${packageName}: corresponding source missing rustToolchain identity`,
+    );
+    assert.equal(
+      manifest.toolchain.rustToolchain.sha256,
+      sha256(rustBytes),
+      `${packageName}: rustToolchain.sha256 differs from archived rust-toolchain.toml`,
+    );
+  }
+  const buildToolsBytes = entries.get("repo/tools/program-build-tools.ts");
+  if (buildToolsBytes) {
+    assert.equal(
+      manifest.toolchain.transformer.buildToolsSha256,
+      sha256(buildToolsBytes),
+      `${packageName}: transformer.buildToolsSha256 differs from archived tools/program-build-tools.ts`,
+    );
+  }
+  const optimizerBytes = entries.get("repo/tools/program-optimize.ts");
+  if (optimizerBytes) {
+    assert.equal(
+      manifest.toolchain.transformer.optimizerSourceSha256,
+      sha256(optimizerBytes),
+      `${packageName}: transformer.optimizerSourceSha256 differs from archived tools/program-optimize.ts`,
+    );
+  }
+}
+
 function assertBuildInputCompleteness(
   entries: ReadonlyMap<string, Buffer>,
   manifest: CorrespondingSourceManifest,
@@ -2024,10 +2112,6 @@ function assertBuildInputCompleteness(
   );
   const hasWasm = expectedArtifacts.some((item) => item.path.endsWith(".wasm"));
   if (hasWasm) {
-    assert.ok(
-      manifest.toolchain.wasiSdk,
-      `${packageName}: corresponding source missing wasiSdk toolchain identity for Wasm artifact`,
-    );
     for (const required of REQUIRED_WASM_BUILD_TOOLS) {
       assert.ok(
         inputPaths.has(required),
@@ -2035,6 +2119,7 @@ function assertBuildInputCompleteness(
       );
     }
   }
+  assertToolchainIdentityMatchesArchive(entries, manifest, packageName, hasWasm);
   if (packageReferencesProgramLocales(entries, manifest)) {
     for (const required of REQUIRED_LOCALE_FILES) {
       assert.ok(
@@ -2204,6 +2289,84 @@ function verifyNestedNpmArchive(
   }
 }
 
+function parseExternalLockPackages(
+  content: string,
+): { readonly name: string; readonly version: string; readonly source: string }[] {
+  const packages: { readonly name: string; readonly version: string; readonly source: string }[] =
+    [];
+  const blocks = content.split(/^\[\[package\]\]\s*$/m).slice(1);
+  for (const block of blocks) {
+    const name = block.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
+    const version = block.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+    const source = block.match(/^\s*source\s*=\s*"([^"]+)"/m)?.[1];
+    if (name && version && source) packages.push({ name, version, source });
+  }
+  return packages;
+}
+
+function isActiveCargoLockForArchive(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  lockPath: string,
+  builtWasms: ReadonlySet<string>,
+  repoPaths: readonly string[],
+  rootInWorkspace: boolean,
+): boolean {
+  if (lockPath.startsWith("prepared/")) return true;
+  if (lockPath === "Cargo.lock") return rootInWorkspace;
+  const prefix = `${manifest.sourceDirectory}/`;
+  if (!lockPath.startsWith(prefix)) return false;
+  if (lockPath === `${prefix}Cargo.lock`) return true;
+  if (lockPath === `${prefix}producer/Cargo.lock`) return builtWasms.size > 0;
+  const manifestRel = lockPath.replace(/Cargo\.lock$/, "Cargo.toml");
+  const text = entries.get(`repo/${manifestRel}`)?.toString("utf8");
+  if (!text) return false;
+  const bins = cargoManifestBinNamesFromFiles(text, manifestRel, repoPaths);
+  return bins.some((bin) => builtWasms.has(`${bin}.wasm`));
+}
+
+function assertActiveCargoLocksVendored(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  depArchiveKeys: ReadonlySet<string>,
+  packageName: string,
+): void {
+  if (!manifest.cargoVendorConfig) return;
+  const rootCargoText = entries.get("repo/Cargo.toml")?.toString("utf8");
+  const rootInWorkspace = rootCargoText
+    ? packageInRootCargoWorkspace(
+        manifest.sourceDirectory,
+        parseCargoWorkspacePaths(rootCargoText).members,
+      )
+    : false;
+  const builtWasms = new Set(
+    manifest.artifacts
+      .filter((item) => item.path.endsWith(".wasm"))
+      .map((item) => basename(item.path)),
+  );
+  const repoPaths = manifest.buildInputs.map((item) => item.path);
+  for (const lock of manifest.lockedDependencies.cargoLocks) {
+    const active = isActiveCargoLockForArchive(
+      entries,
+      manifest,
+      lock.path,
+      builtWasms,
+      repoPaths,
+      rootInWorkspace,
+    );
+    if (!active) continue;
+    const lockEntryPath = lock.path.startsWith("prepared/") ? lock.path : `repo/${lock.path}`;
+    const lockBytes = entries.get(lockEntryPath);
+    if (!lockBytes) continue;
+    for (const pkg of parseExternalLockPackages(lockBytes.toString("utf8"))) {
+      assert.ok(
+        depArchiveKeys.has(`cargo:${pkg.name}@${pkg.version}`),
+        `${packageName}: corresponding source missing lockfile Cargo crate source ${pkg.name}@${pkg.version} from ${lock.path}`,
+      );
+    }
+  }
+}
+
 function assertLicenseAndDependencyCompleteness(
   entries: ReadonlyMap<string, Buffer>,
   manifest: CorrespondingSourceManifest,
@@ -2284,6 +2447,7 @@ function assertLicenseAndDependencyCompleteness(
       );
     }
   }
+  assertActiveCargoLocksVendored(entries, manifest, depArchiveKeys, packageName);
 
   for (const pkg of npmComponents.values()) {
     assert.ok(
