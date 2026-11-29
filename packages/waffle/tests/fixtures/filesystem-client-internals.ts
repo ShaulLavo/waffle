@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { ExecutionUnwind } from "../../core/unwind.js";
 import type { FilesystemClient } from "../../fs/client.js";
 import type { FilesystemRequestAllocator } from "../../fs/request-memory.js";
 import { detachFilesystemWatch, FilesystemWatch } from "../../fs/watch.js";
@@ -32,10 +33,15 @@ export function isolatedFilesystemClient(
     bindings,
   );
   const io = evaluate("../../fs/client/file-io.ts", "FilesystemFileIO", bindings);
+  const locks = evaluate("../../fs/client/locks.ts", "FilesystemLocks", {
+    ...bindings,
+    ExecutionUnwind,
+  });
   return evaluate("../../fs/client.ts", "FilesystemClient", {
     ...bindings,
     ...request,
     ...io,
+    ...locks,
     FilesystemWatch,
     detachFilesystemWatch,
   }).FilesystemClient as typeof FilesystemClient;

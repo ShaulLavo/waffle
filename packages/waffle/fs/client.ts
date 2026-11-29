@@ -8,6 +8,7 @@ import { ResidentAttachment, stopWorkspaceBridge } from "./publication-attachmen
 import { localPublication } from "./publication-internal.js";
 import { EpochCache } from "./client/epoch-cache.js";
 import { FilesystemFileIO, type DirectDisabledIOControl } from "./client/file-io.js";
+import { FilesystemLocks } from "./client/locks.js";
 import { takeResolveObservation, type ResolveObservation } from "./resolve-observation.js";
 import {
   FilesystemRequestAllocator,
@@ -29,17 +30,14 @@ import {
   retainCooperativePath,
   type CooperativePathLease,
   type CooperativeResolveOptions,
-  type FileLockConflict,
-  type FileLockRange,
   type FileLockSystem,
   type FileTime,
-  type LockWaitControl,
   type ProbeKind,
   type WatchFileSystem,
 } from "../core/filesystem.js";
-import { ExecutionUnwind } from "../core/unwind.js";
 import {
   Int32ArrayConstructor,
+  arrayAppend,
   atomicsLoad,
   atomicsStore,
   atomicsAdd,
@@ -52,13 +50,10 @@ import {
   mapDelete,
   mapSize,
   mapForEach,
-  arrayAppend,
   isInstance,
 } from "../proc/intrinsics/core.ts";
 import {
   Uint8ArrayConstructor,
-  scheduleTimeout,
-  cancelTimeout,
   SetConstructor,
   mapClear,
   setAdd,
@@ -148,69 +143,6 @@ function clientWatches(
   };
 }
 
-function isTerminalLockReleaseErrno(code: number): boolean {
-  // Non-retryable release outcomes (already gone, bad fd, unsupported, revoked/cancelled/reset).
-  return (
-    code === 2 ||
-    code === 8 ||
-    code === 11 ||
-    code === 15 ||
-    code === 28 ||
-    code === 44 ||
-    code === 58
-  );
-}
-
-function clientLocks(
-  owner: number,
-  call: (operation: string, args: unknown[], control?: LockWaitControl) => any,
-  release: (operation: "lockReleaseOfd" | "lockReleasePosix", args: unknown[]) => void,
-  hasActivePosixLocks: () => boolean,
-): FileLockSystem {
-  return {
-    owner,
-    flock: (handle, ofdId, operation, control) => {
-      try {
-        return call("lockFlock", [handle, ofdId, operation], control);
-      } catch (error) {
-        if (isInstance(error, ExecutionUnwind)) throw error;
-        return errno(error);
-      }
-    },
-    setRangeLock: (handle, ofdId, pid, range: FileLockRange, blocking, control) => {
-      try {
-        return call(
-          "lockRange",
-          [handle, ofdId ?? null, pid, range.type, range.start, range.len, blocking],
-          blocking ? control : undefined,
-        );
-      } catch (error) {
-        if (isInstance(error, ExecutionUnwind)) throw error;
-        return errno(error);
-      }
-    },
-    getRangeLock: (handle, ofdId, range: FileLockRange): FileLockConflict | number => {
-      try {
-        return call("lockGetRange", [handle, ofdId ?? null, range.type, range.start, range.len]);
-      } catch (error) {
-        return errno(error);
-      }
-    },
-    releaseOfd: (handle, ofdId, inFlight = false) => {
-      release("lockReleaseOfd", [handle, ofdId, inFlight]);
-    },
-    releasePosix: (handle) => {
-      release("lockReleasePosix", [handle]);
-    },
-    handoffPosix: (successorOwner) => {
-      try {
-        call("lockHandoffPosix", [successorOwner]);
-      } catch {}
-    },
-    hasActivePosixLocks,
-  };
-}
-
 /** Blocking preview1 adapter and non-blocking request/completion API for the async host.
  * Read/stat caches are validated by the service's global seqlock. A concurrent mutation invalidates
  * before changing data; a cached read that overlaps it is discarded, never returned as fresh.
@@ -237,6 +169,7 @@ export class FilesystemClient implements FileSystem {
   readonly completions = new MapConstructor<number, FilesystemCompletion>();
   private readonly requests: FilesystemRequests;
   private readonly io: FilesystemFileIO;
+  private readonly lockOwner: FilesystemLocks;
   // A missing-path probe adds no handle, so module resolution can hold thousands of valid
   // answers within one epoch. Bound each epoch's set; the epoch itself invalidates them.
   private stats = new EpochCache<number, FileStat>(4096);
@@ -257,13 +190,6 @@ export class FilesystemClient implements FileSystem {
   get machineId(): string | undefined {
     return this.shared.getMachineId();
   }
-  private pendingLockReleases: {
-    readonly operation: "lockReleaseOfd" | "lockReleasePosix";
-    readonly args: unknown[];
-    readonly retainedHandle?: number;
-  }[] = [];
-  private lockReleaseTimer?: ReturnType<typeof scheduleTimeout>;
-  private flushingLockReleases = false;
   private resident: ResidentAttachment | undefined;
   private workspaceStop: Promise<void> | undefined;
   readonly #resolveCold: (key: string, args: unknown[]) => ResolvedPath | number;
@@ -317,20 +243,8 @@ export class FilesystemClient implements FileSystem {
       () => !this.shared.isWatchDrainDisabled(),
       (operation, args) => this.call(operation, args),
     );
-    this.locks = clientLocks(
-      connection.owner,
-      (operation, args, control) => {
-        if (this.pendingLockReleases.length > 0) this.flushPendingLockReleases();
-        const completion = this.submit(operation, args);
-        try {
-          return control ? completion.waitInterruptible(control) : completion.wait();
-        } finally {
-          completion.release();
-        }
-      },
-      (operation, args) => this.enqueueLockRelease(operation, args),
-      () => this.shared.posixLockCount() > 0,
-    );
+    this.lockOwner = new FilesystemLocks(this, this.revoked);
+    this.locks = this.lockOwner.system;
     this.requests.start((index, buffer) => this.attachSegment(index, buffer));
   }
   #resolveObserved(
@@ -565,102 +479,8 @@ export class FilesystemClient implements FileSystem {
   readiness(id: number): { kind: 3; id: number; ready: boolean } | undefined {
     return this.requests.readiness(id);
   }
-  private retainLockReleaseHandle(handle: number): number | undefined {
-    if (!Number.isInteger(handle) || handle < 0) return undefined;
-    try {
-      this.retain(handle);
-      return handle;
-    } catch {
-      return undefined;
-    }
-  }
-  private releaseLockReleaseHandle(retainedHandle: number | undefined): void {
-    if (retainedHandle === undefined) return;
-    try {
-      this.release(retainedHandle);
-    } catch {
-      // Session already revoked or disposed; server teardown drops locks.
-    }
-  }
-  private finishNextLockRelease(): void {
-    const removed = this.pendingLockReleases.splice(0, 1);
-    if (removed.length > 0) this.releaseLockReleaseHandle(removed[0]!.retainedHandle);
-  }
-  private enqueueLockRelease(
-    operation: "lockReleaseOfd" | "lockReleasePosix",
-    args: unknown[],
-  ): void {
-    if (this.disposed || this.revoked()) return;
-    const handle = typeof args[0] === "number" ? args[0] : -1;
-    const retainedHandle = this.retainLockReleaseHandle(handle);
-    arrayAppend(this.pendingLockReleases, { operation, args, retainedHandle });
-    this.flushPendingLockReleases();
-  }
-  private scheduleLockReleaseRetry(): void {
-    if (this.lockReleaseTimer !== undefined || this.disposed || this.revoked()) return;
-    this.lockReleaseTimer = scheduleTimeout(() => {
-      this.lockReleaseTimer = undefined;
-      this.flushPendingLockReleases();
-    }, 1);
-  }
-  private clearLockReleaseQueue(): void {
-    const pending = this.pendingLockReleases.splice(0);
-    for (let i = 0; i < pending.length; i++)
-      this.releaseLockReleaseHandle(pending[i]!.retainedHandle);
-    if (this.lockReleaseTimer !== undefined) {
-      cancelTimeout(this.lockReleaseTimer);
-      this.lockReleaseTimer = undefined;
-    }
-  }
-  private deliverNextLockRelease(): boolean {
-    const next = this.pendingLockReleases[0]!;
-    let completion: FilesystemCompletion;
-    try {
-      completion = this.submit(next.operation, next.args);
-    } catch (error) {
-      if (this.revoked() || isTerminalLockReleaseErrno(errno(error))) {
-        this.finishNextLockRelease();
-        return true;
-      }
-      this.scheduleLockReleaseRetry();
-      return false;
-    }
-    try {
-      completion.wait();
-      this.finishNextLockRelease();
-      return true;
-    } catch (error) {
-      if (this.revoked() || isTerminalLockReleaseErrno(errno(error))) {
-        this.finishNextLockRelease();
-        return true;
-      }
-      this.scheduleLockReleaseRetry();
-      return false;
-    } finally {
-      completion.release();
-    }
-  }
-  private flushPendingLockReleases(): void {
-    if (this.flushingLockReleases || this.pendingLockReleases.length === 0) return;
-    if (this.disposed || this.revoked()) {
-      this.clearLockReleaseQueue();
-      return;
-    }
-    this.flushingLockReleases = true;
-    try {
-      while (this.pendingLockReleases.length > 0) {
-        if (this.disposed || this.revoked()) {
-          this.clearLockReleaseQueue();
-          return;
-        }
-        if (!this.deliverNextLockRelease()) return;
-      }
-    } finally {
-      this.flushingLockReleases = false;
-    }
-  }
   call(operation: string, args: unknown[] = [], data?: Uint8Array): any {
-    if (this.pendingLockReleases.length > 0) this.flushPendingLockReleases();
+    this.lockOwner.flush();
     const completion = this.submit(operation, args, data);
     try {
       return completion.wait();
@@ -714,8 +534,8 @@ export class FilesystemClient implements FileSystem {
   }
   dispose(): void {
     if (this.finishedDispose) return;
-    this.flushPendingLockReleases();
-    this.clearLockReleaseQueue();
+    this.lockOwner.flush();
+    this.lockOwner.clear();
     this.disposed = true;
     this.resident?.invalidate();
     this.beginWorkspaceStop();
