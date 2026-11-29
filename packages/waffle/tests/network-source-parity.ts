@@ -100,6 +100,10 @@ const substitutions = [
     'await waitFor(() => sockets.size === 0 && (relay?.tcp?.active ?? 0) === 0, "relay and target disposal", signal)',
     'await waitFor(() => sockets.size === 0 && (relay?.tcp?.active ?? 0) === 0, "relay and target disposal")',
   ],
+  [
+    "const isolatedNetwork: RuntimeNetwork = { ...network, lookup: network.lookup, createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace) };",
+    "const isolatedNetwork: RuntimeNetwork = { lookup: network.lookup, createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace) };",
+  ],
 ] as const;
 const finalizer =
   '{ await finishNetworkCase(primary, guests.map((item) => () => item.retire()).concat([async () => { if (registration) await serviceWorker.unregister(registration); }, () => navigator.serviceWorker.removeEventListener("message", route), () => isolatedNamespace.dispose(), () => runtime.dispose()])); }';

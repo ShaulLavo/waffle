@@ -1,9 +1,28 @@
 import { expect, test } from "bun:test";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
-import type { RuntimeNetwork } from "../browser/net/runtime.js";
-import { lookupAddress } from "../browser/net/address.js";
+import { createRuntimeNetwork, type RuntimeNetwork } from "../browser/net/runtime.js";
 import { networkPeer } from "./network-worker-peer.js";
 import { socketGuest, uint, type SocketGuest } from "./preview1-socket-support.js";
+
+test("a Preview 1 listener appears in the runtime snapshot until its owner closes", async () => {
+  const owner = await createRuntimeNetwork(() => {});
+  let guest: SocketGuest | undefined;
+  try {
+    guest = await socketGuest({
+      network: owner.network,
+      bindings: [{ fd: 3, socket: { listen: { host: "localhost", port: 32163 } } }],
+    });
+    const listener = owner.network.getListenerSnapshot()[0];
+    expect(listener?.route.port).toBe(32163);
+    expect(listener?.owner).toEqual({ kind: "manual" });
+    expect(owner.network.resolveListener(listener!.route)).toBeDefined();
+    guest.network.dispose();
+    expect(owner.network.resolveListener(listener!.route)).toBeUndefined();
+  } finally {
+    await guest?.close();
+    await owner.dispose();
+  }
+});
 
 function ownedHandles(helper: NetHelper): number {
   let count = 0;
@@ -19,8 +38,7 @@ for (const accept of [false, true])
   test(`listener owner teardown releases every actual helper handle, accepted=${accept}`, async () => {
     const namespace = await NetNamespace.create();
     const helpers: NetHelper[] = [];
-    const network: RuntimeNetwork = {
-      lookup: lookupAddress,
+    const network: Pick<RuntimeNetwork, "createHelper"> = {
       createHelper(options) {
         const helper = new NetHelper(options.ring, options.fetch, options.hooks, namespace);
         helpers.push(helper);

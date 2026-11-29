@@ -92,7 +92,7 @@ export async function socketGuest(options: {
   hostCallFd?: number;
   sockets?: number[];
   bindings?: readonly Preview1SocketBinding[];
-  network?: RuntimeNetwork;
+  network?: Pick<RuntimeNetwork, "createHelper">;
 }) {
   const owner = options.network ? undefined : await createRuntimeNetwork(() => {});
   const runtimeNetwork = options.network ?? owner?.network;

@@ -270,12 +270,17 @@ async function runtimeFailure(initial: boolean, metadata = false): Promise<void>
     host = new NetHost(ring, (request) => helper.handle(request), undefined, { shared: true });
     const listener = host.listen("127.0.0.1", 12345),
       client = host.connect("localhost", 12345);
+    const published = network.getListenerSnapshot()[0];
+    assert.ok(published);
+    assert.ok(network.resolveListener(published.route));
     const server = await until(
       () => host?.accept(listener) ?? -2,
       (id) => id > 0,
     );
     refuse = true;
     assert.equal(host.write(client, new Uint8Array([1])), -1);
+    assert.deepEqual(network.getListenerSnapshot(), []);
+    assert.equal(network.resolveListener(published.route), undefined);
     refuse = false;
     const stoppedAt = entries;
     assert.equal(

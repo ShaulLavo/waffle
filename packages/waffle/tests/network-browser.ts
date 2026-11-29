@@ -495,6 +495,7 @@ export async function networkBrowserCases(
   );
   const isolatedNamespace = await NetNamespace.create();
   const isolatedNetwork: RuntimeNetwork = {
+    ...network,
     lookup: network.lookup,
     createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace),
   };
