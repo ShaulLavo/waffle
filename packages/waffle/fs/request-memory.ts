@@ -126,17 +126,15 @@ interface Arena {
   stranded: boolean;
   formerServiceSender?: { readonly port: MessagePort; transferred: boolean };
 }
+function transportErrorMessage(reason: FilesystemTransportError["reason"]): string {
+  if (reason === "messageerror") return "Filesystem connection could not deserialize a message";
+  if (reason === "protocol") return "Filesystem connection received an invalid control message";
+  return "Filesystem connection incarnation is closed";
+}
 export class FilesystemTransportError extends FilesystemError {
   readonly code = "CLOSED";
   constructor(readonly reason: "messageerror" | "stale" | "protocol") {
-    super(
-      29,
-      reason === "messageerror"
-        ? "Filesystem connection could not deserialize a message"
-        : reason === "protocol"
-          ? "Filesystem connection received an invalid control message"
-          : "Filesystem connection incarnation is closed",
-    );
+    super(29, transportErrorMessage(reason));
     this.name = "FilesystemTransportError";
   }
 }
@@ -255,11 +253,9 @@ export function requestTransportError(
   if (atomicsLoad(words, C.generation) >> 32n !== generation)
     return new FilesystemTransportError("stale");
   const closed = readWord(words, generation, C.closed);
-  return closed
-    ? new FilesystemTransportError(
-        closed === 2 ? "stale" : closed === 3 ? "protocol" : "messageerror",
-      )
-    : undefined;
+  if (!closed) return undefined;
+  if (closed === 2) return new FilesystemTransportError("stale");
+  return new FilesystemTransportError(closed === 3 ? "protocol" : "messageerror");
 }
 export function closeRequestMemory(
   memory: FilesystemRequestMemory,
@@ -562,11 +558,10 @@ export class FilesystemRequestPool {
       ? (bytes, maximum) => construction.allocateShared(bytes, maximum)
       : (this.allocate ?? ((bytes, maximum) => createGrowableSharedArrayBuffer(bytes, maximum)));
     const control = this.createControl(construction);
-    const data = this.source
-      ? this.source.create(headroom)
-      : this.connectionBytes === REQUEST_ARENA_BYTES
-        ? createRequestArenaData(allocate)
-        : allocate(0, this.connectionBytes);
+    let data: SharedArrayBuffer;
+    if (this.source) data = this.source.create(headroom);
+    else if (this.connectionBytes === REQUEST_ARENA_BYTES) data = createRequestArenaData(allocate);
+    else data = allocate(0, this.connectionBytes);
     const arena = { control, data, revocation, generation: 0, stranded: false };
     this.arenas[this.arenas.length] = arena;
     return arena;
