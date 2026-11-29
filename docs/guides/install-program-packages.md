@@ -47,7 +47,7 @@ await runtime.programs.ready;
 const env = { PATH: runtime.programs.path.join(":") };
 ```
 
-Program packages must match the runtime's host interface: `@waffle-os/runtime` on host interface 4 (`>= 0.0.161`) requires matching host-interface-4 program builds (staged via [Program release](../program-release.md) until published on npm; `0.0.24` tarballs on npm target host interface 3).
+Program packages must match the runtime's host interface: `@waffle-os/runtime` on host interface 4 (expected published version `0.0.161` on npm) requires matching host-interface-4 program builds (staged via [Preparing program packages](../program-package-builds.md) and [Program release](../program-release.md) until published on npm; published `0.0.24` tarballs on npm target host interface 3).
 
 You can also install packages manually with `installPrograms` from `@waffle-os/runtime/programs`. `options` and `options.launcher` are optional; when omitted, Waffle uses its built-in `preview1` worker (including interactive terminal propagation):
 
