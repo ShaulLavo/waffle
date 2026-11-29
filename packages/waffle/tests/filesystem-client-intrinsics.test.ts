@@ -4,7 +4,7 @@ import { isolatedFilesystemClient } from "./fixtures/filesystem-client-internals
 import type { FilesystemCompletion } from "../fs/client.ts";
 import * as protocol from "../fs/protocol.ts";
 import * as native from "../proc/intrinsics.ts";
-import { EpochCache } from "../fs/epoch-cache.ts";
+import { EpochCache } from "../fs/client/epoch-cache.ts";
 import { localPublication } from "../fs/publication-internal.ts";
 import { mutationIntent } from "../fs/publication.ts";
 import { takeResolveObservation } from "../fs/resolve-observation.ts";
@@ -225,6 +225,49 @@ test("a failed private copy rolls back without posting", () => {
     },
     { message: "simulated copy fault" },
   );
+});
+
+test("direct-disabled reads cross the file I/O owner through captured byte copies", () => {
+  const destination = new native.Uint8ArrayConstructor(2);
+  const payload = new native.Uint8ArrayConstructor([65, 66]);
+  let copies = 0;
+  const { client, buffers } = fixture({
+    typedArraySet: ((target: Uint8Array, source: Uint8Array, offset?: number) => {
+      if (target === destination) copies++;
+      native.typedArraySet(target, source, offset);
+    }) as typeof native.typedArraySet,
+  });
+  const submit = client.submit.bind(client);
+  let reply: FilesystemCompletion | undefined;
+  client.submit = (...args) => {
+    reply = submit(...args);
+    reply.cells[0] = protocol.State.Complete;
+    reply.cells[2] = payload.length;
+    reply.cells[4] = 1;
+    native.typedArraySet(requests.requestBytes(reply.buffer), payload);
+    return reply;
+  };
+  const control = {
+    checkFatal() {},
+    pending: () => false,
+    wait() {
+      throw new Error("ready reply unexpectedly waited");
+    },
+  };
+  const observer = poisonProcessIntrinsics(buffers);
+  let result: unknown;
+  let report: IntrinsicsReport;
+  try {
+    result = client.directDisabledIO("read", 7, destination, 0, control);
+  } finally {
+    report = observer.restore();
+    if (reply) requests.releaseRequestBuffer(reply.buffer, requests.REQUEST_SERVICE);
+    client.dispose();
+  }
+  expect(report.leaks).toEqual([]);
+  expect(result).toBe(2);
+  expect(copies).toBe(1);
+  expect(destination).toEqual(payload);
 });
 
 test("filesystem client keeps completion, capability, and revocation views out of guest intrinsics", async () => {

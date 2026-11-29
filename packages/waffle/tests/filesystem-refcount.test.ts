@@ -5,7 +5,7 @@ import { isolatedFilesystemClient } from "./fixtures/filesystem-client-internals
 import * as protocol from "../fs/protocol.ts";
 import * as shared from "../fs/shared.ts";
 import * as native from "../proc/intrinsics.ts";
-import { EpochCache } from "../fs/epoch-cache.ts";
+import { EpochCache } from "../fs/client/epoch-cache.ts";
 import { localPublication } from "../fs/publication-internal.ts";
 import { mutationIntent } from "../fs/publication.ts";
 import { takeResolveObservation } from "../fs/resolve-observation.ts";

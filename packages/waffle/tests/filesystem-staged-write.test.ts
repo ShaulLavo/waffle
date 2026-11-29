@@ -462,17 +462,17 @@ test("an interrupted commit is settled without resetting counts or reusing its a
     const { fs, node } = await unattachedClient(rig, "target", cleanups);
     const bytes = new Uint8Array(PAGE).fill(fill);
     await stage(fs, node, bytes, offset);
-    const internals = fs as unknown as {
+    const io = Reflect.get(fs, "io") as {
       stagedWrites: Map<number, { completion: { cells: Int32Array } }>;
       section: { enter(): void; exit(): void };
     };
     // The agent dies inside its counted section, mid-commit.
-    internals.section.enter();
-    boundary(internals.stagedWrites.get(node)!.completion.cells, fs);
+    io.section.enter();
+    boundary(io.stagedWrites.get(node)!.completion.cells, fs);
     fs.connection.port.postMessage = () => {};
     reapFilesystem(fs.connection);
     rig.service.sweep();
-    return { fs, node, bytes, section: internals.section };
+    return { fs, node, bytes, section: io.section };
   };
   const before = owner.revision(reader.node)!;
   // Never reached its commit point: the owner withdraws the stage and nothing changed.

@@ -82,7 +82,7 @@ test("guest iovec subclasses cannot reenter the filesystem while a file lock is 
 
 test("retained read, write and append check revocation once each, after locking", () => {
   const { client, cleanup } = retainedClientFixture();
-  const internal = client as unknown as { revoked: () => boolean };
+  const internal = Reflect.get(client, "io") as { revoked: () => boolean };
   const guard = internal.revoked;
   let checks = 0;
   internal.revoked = () => {
@@ -127,7 +127,7 @@ test("retained I/O looks up its shared file slot once per open handle", () => {
 
 test("a revocation seen under the locks fails I/O, releases both locks and leaves the epoch even", () => {
   const { client, cleanup } = retainedClientFixture();
-  const internal = client as unknown as { revoked: () => boolean };
+  const internal = Reflect.get(client, "io") as { revoked: () => boolean };
   const guard = internal.revoked;
   internal.revoked = () => true;
   try {

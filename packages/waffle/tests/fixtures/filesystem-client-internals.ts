@@ -31,9 +31,11 @@ export function isolatedFilesystemClient(
     "FilesystemCompletion, FilesystemRequests, observeResolveWait",
     bindings,
   );
+  const io = evaluate("../../fs/client/file-io.ts", "FilesystemFileIO", bindings);
   return evaluate("../../fs/client.ts", "FilesystemClient", {
     ...bindings,
     ...request,
+    ...io,
     FilesystemWatch,
     detachFilesystemWatch,
   }).FilesystemClient as typeof FilesystemClient;
