@@ -1,6 +1,6 @@
 import { Int32ArrayConstructor } from "../proc/intrinsics/core.js";
 import { cooperativeResolveOptions } from "../core/filesystem.js";
-import { isCanonicalPath, pathByteLength, wtf8ByteLength } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, wtf8ByteLength } from "../core/path-bytes.js";
 import { FilesystemClient, type FilesystemCompletion } from "./client.js";
 import { localPublication } from "./publication-internal.js";
 import { mutationIntent, mutationValue, type MutationId } from "./publication.js";

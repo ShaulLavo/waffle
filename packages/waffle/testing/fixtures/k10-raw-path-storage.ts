@@ -5,7 +5,7 @@ import {
   createFilesystemConnection,
   createWorkspaceVfs,
 } from "../../fs/index.js";
-import { decodePathBytes, encodePathBytes, projectLegacyPath } from "../../fs/path-bytes.js";
+import { decodePathBytes, encodePathBytes, projectLegacyPath } from "../../core/path-bytes.js";
 import type { StorageBackend } from "../../fs/storage.js";
 import { workspacePublication } from "../../fs/workspace-protocol.js";
 import { exportWorkspaceArchive } from "../../fs/workspace-export.js";

@@ -1,6 +1,6 @@
 import type { FilesystemClient } from "./client.js";
 import type { MemoryBudget } from "./memory-budget.js";
-import { isCanonicalPath } from "./path-bytes.js";
+import { isCanonicalPath } from "../core/path-bytes.js";
 import { FilesystemError, isRevoked } from "./protocol.js";
 import {
   namespacePage,

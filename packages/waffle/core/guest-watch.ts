@@ -5,7 +5,7 @@ import {
   type WatchDrainResult,
   type WatchFileSystem,
 } from "./filesystem.js";
-import { pathByteLength, writePathBytes } from "../fs/path-bytes.js";
+import { pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
   arrayAppend,
   atomicsLoad,

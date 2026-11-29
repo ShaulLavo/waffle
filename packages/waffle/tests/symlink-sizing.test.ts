@@ -9,7 +9,7 @@ import {
   nodeMetadata,
   type NamespacePage,
 } from "../fs/workspace-protocol.js";
-import { pathByteLength } from "../fs/path-bytes.js";
+import { pathByteLength } from "../core/path-bytes.js";
 import { WORKSPACE_LIMITS } from "../fs/workspace-types.js";
 
 const encoder = new TextEncoder();

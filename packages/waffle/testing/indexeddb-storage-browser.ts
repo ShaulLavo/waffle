@@ -47,7 +47,7 @@ import {
   IndexedDBStorageMissingError,
   readIndexedDBEpochMetadata,
 } from "../fs/indexeddb.js";
-import { projectLegacyPath } from "../fs/path-bytes.js";
+import { projectLegacyPath } from "../core/path-bytes.js";
 import { workspacePublication } from "../fs/workspace-protocol.js";
 import { FilesystemError, PAGE } from "../fs/protocol.js";
 import { gatedIndexedDB } from "./gated-indexeddb.js";

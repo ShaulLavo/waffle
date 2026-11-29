@@ -6,7 +6,7 @@ import {
   NamespaceProjectionTable,
   NamespaceProjectionPressure,
 } from "../fs/namespace-projection-table.js";
-import { pathByteLength, projectLegacyPath } from "../fs/path-bytes.js";
+import { pathByteLength, projectLegacyPath } from "../core/path-bytes.js";
 import type { PublicationEffect } from "../fs/publication.js";
 import { ChangeBudget, NamespaceIndex, ProjectionPressure } from "../fs/workspace-index.js";
 import { workspacePublication, type NamespaceRecord } from "../fs/workspace-protocol.js";

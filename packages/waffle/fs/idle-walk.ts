@@ -5,7 +5,7 @@ import type {
   IdleWorkspaceWalkOptions,
 } from "./idle-workspace.js";
 import { type Node, type MemFS, nodeSize, normalize } from "./memory.js";
-import { isCanonicalPath } from "./path-bytes.js";
+import { isCanonicalPath } from "../core/path-bytes.js";
 import { FilesystemError } from "./protocol.js";
 import { fileTimeMs } from "../core/filesystem.js";
 

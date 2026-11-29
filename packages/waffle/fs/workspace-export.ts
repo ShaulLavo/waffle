@@ -6,7 +6,7 @@ import {
 import { FilesystemError } from "./protocol.js";
 import { storeIdentity } from "./file-identity.js";
 import { PUBLIC_EXPORT_WINDOW_METADATA_BYTES } from "./namespace-budget.js";
-import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import {
   encodeWorkspaceArchive,
   archiveTargetCharge,

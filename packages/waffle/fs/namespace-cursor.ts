@@ -1,4 +1,4 @@
-import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { nodeMetadata, walkTree, type DirNode, type Node } from "./memory.js";
 import type { NamespacePage, NamespaceRecord } from "./workspace-protocol.js";

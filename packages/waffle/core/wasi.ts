@@ -95,7 +95,7 @@ import {
   pathByteLength,
   snapshotPathBytes,
   writePathBytes,
-} from "../fs/path-bytes.js";
+} from "./path-bytes.js";
 import {
   createMachineIdFile,
   createNullDevice,

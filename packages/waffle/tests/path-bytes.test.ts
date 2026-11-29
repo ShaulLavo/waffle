@@ -6,7 +6,7 @@ import {
   isCanonicalPath,
   pathByteLength,
   writePathBytes,
-} from "../fs/path-bytes.js";
+} from "../core/path-bytes.js";
 
 test("path bytes distinguish invalid bytes, valid scalars, BOM and UTF-8 boundary sequences", () => {
   const examples = [

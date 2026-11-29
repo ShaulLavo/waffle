@@ -1,5 +1,5 @@
 import { FilesystemError, type DirectoryEntry } from "../core/filesystem.js";
-import { encodePathBytes } from "./path-bytes.js";
+import { encodePathBytes } from "../core/path-bytes.js";
 
 export const MAX_DIRECTORY_PAGE_BYTES = 0xffffffff;
 const MAX_COOKIE = (1n << 64n) - 1n;

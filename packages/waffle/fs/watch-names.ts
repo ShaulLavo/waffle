@@ -1,5 +1,5 @@
 import { FilesystemError } from "../core/filesystem.js";
-import { decodePathBytes, writePathBytes } from "./path-bytes.js";
+import { decodePathBytes, writePathBytes } from "../core/path-bytes.js";
 import { watchNameByteLength } from "./watch-ring.js";
 import { RootWatchAccount, type WatchAllocationKind } from "./watch-account.js";
 import { WatchArena } from "./watch-arena.js";

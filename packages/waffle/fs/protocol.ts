@@ -3,7 +3,7 @@ import {
   encodePathBytes,
   hasLoneSurrogate,
   isCanonicalPath,
-} from "./path-bytes.js";
+} from "../core/path-bytes.js";
 import {
   beginIdentityAllocation,
   recordIdentityAllocationFailure,

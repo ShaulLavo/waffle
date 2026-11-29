@@ -1,4 +1,4 @@
-import { isCanonicalPath, pathLogicalUnits } from "./path-bytes.js";
+import { isCanonicalPath, pathLogicalUnits } from "../core/path-bytes.js";
 import type { PersistedIndex } from "./storage.js";
 import type { VfsDescriptor } from "./vfs.js";
 import {

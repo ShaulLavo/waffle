@@ -19,7 +19,7 @@ import {
   pathByteLength,
   projectLegacyPath,
   wtf8ByteLength,
-} from "./path-bytes.js";
+} from "../core/path-bytes.js";
 
 /** Explicit checksummed encoding discriminator for raw-byte persisted snapshots and journals. */
 export const PERSISTED_RAW_ENCODING = "raw-bytes-v1";

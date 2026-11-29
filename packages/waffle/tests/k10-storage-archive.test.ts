@@ -11,7 +11,7 @@ import {
   pathLogicalUnits,
   projectLegacyPath,
   wtf8ByteLength,
-} from "../fs/path-bytes.js";
+} from "../core/path-bytes.js";
 import {
   FilesystemClient,
   FilesystemService,

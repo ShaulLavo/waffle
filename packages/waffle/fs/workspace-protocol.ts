@@ -1,4 +1,4 @@
-import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "./path-bytes.js";
+import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
 import { BigIntConstructor } from "../proc/intrinsics/host.js";
 import { FilesystemError } from "../core/filesystem.js";
 import type { PublicationConfiguration, PublicationConnection } from "./publication-internal.js";

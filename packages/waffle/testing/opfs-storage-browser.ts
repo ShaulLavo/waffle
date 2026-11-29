@@ -3,7 +3,7 @@ import { LEGACY_OPFS_FORMAT, OPFS_FORMAT } from "../fs/vfs-format.js";
 import { opfsQualificationCases } from "./opfs-qualification-browser.js";
 import { OpfsStorage, type OpfsStorageOptions } from "../fs/opfs.js";
 import { encodeRecord, type PersistenceBatch, type PersistedNode } from "../fs/storage.js";
-import { projectLegacyPath } from "../fs/path-bytes.js";
+import { projectLegacyPath } from "../core/path-bytes.js";
 import { workspacePublication } from "../fs/workspace-protocol.js";
 import { storedTimes } from "./fixtures/file-times.js";
 import { oldFormatRecord, startFreshCase } from "./fixtures/workspace-recovery.js";

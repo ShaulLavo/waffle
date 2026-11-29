@@ -7,7 +7,7 @@ import {
   pathByteLength,
   pathLogicalUnits,
   writePathBytes,
-} from "./path-bytes.js";
+} from "../core/path-bytes.js";
 import type { PublicationEffect, PublicationFile } from "./publication.js";
 import type { NamespaceRecord } from "./workspace-protocol.js";
 import { WORKSPACE_LIMITS, type WorkspaceChange } from "./workspace-types.js";

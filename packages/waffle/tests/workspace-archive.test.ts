@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { encodePathBase64Url, isCanonicalPath, pathByteLength } from "../fs/path-bytes.js";
+import { encodePathBase64Url, isCanonicalPath, pathByteLength } from "../core/path-bytes.js";
 import {
   encodeWorkspaceArchive,
   importWorkspaceArchive,

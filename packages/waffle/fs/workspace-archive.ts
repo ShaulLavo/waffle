@@ -9,7 +9,7 @@ import {
   pathLogicalUnits,
   projectLegacyPath,
   wtf8ByteLength,
-} from "./path-bytes.js";
+} from "../core/path-bytes.js";
 import type { NamespaceEntry } from "./workspace-types.js";
 
 const MAGIC = new TextEncoder().encode("WAFLAR03");

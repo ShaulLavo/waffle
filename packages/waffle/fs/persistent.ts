@@ -1,6 +1,6 @@
 import { restoreTree } from "./persisted-tree.js";
 import { ColdReadCache } from "./cold-read-cache.js";
-import { pathByteLength } from "./path-bytes.js";
+import { pathByteLength } from "../core/path-bytes.js";
 import { LEGACY_NAMESPACE_METADATA_POLICY } from "./namespace-budget.js";
 import type { ReadBacking } from "./workspace-read.js";
 import type { MemoryBudget } from "./memory-budget.js";

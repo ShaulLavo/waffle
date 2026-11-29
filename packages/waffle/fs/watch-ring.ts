@@ -1,5 +1,5 @@
 import { readIdentityWords, writeIdentityWords } from "./file-identity.js";
-import { decodePathBytes, isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
+import { decodePathBytes, isCanonicalPath, pathByteLength, writePathBytes } from "../core/path-bytes.js";
 import type { PublicationEffect } from "./publication.js";
 
 import { WATCH_CAPACITY, WATCH_RECORD_WORDS as RECORD_WORDS } from "./storage-geometry.js";
