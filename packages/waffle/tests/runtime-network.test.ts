@@ -74,7 +74,8 @@ test("listener snapshots follow process revocation, explicit close, and port reu
     expect(bind(restarted, first.port)).toBe(0);
     const replacement = network.getListenerSnapshot()[1]!.route;
     expect(replacement).not.toEqual(first);
-    expect(network.resolveListener(replacement)).toBeDefined();
+    const liveRoute = network.resolveListener(replacement);
+    expect(liveRoute).toBeDefined();
     expect(previous?.connect(sink)).toBeNull();
     expect(
       previous?.request(
@@ -87,8 +88,17 @@ test("listener snapshots follow process revocation, explicit close, and port reu
     ).toBe(false);
     await Promise.resolve();
     expect(snapshots).toEqual([[32140, 32141, 32142], [32140], [32140, 32141]]);
-    await runtime.dispose();
+    const stopping = runtime.dispose();
     expect(network.getListenerSnapshot()).toEqual([]);
+    expect(network.resolveListener(replacement)).toBeUndefined();
+    expect(liveRoute?.connect(sink)).toBeNull();
+    expect(
+      liveRoute?.request(
+        { method: "GET", target: "/", headers: [], body: null },
+        { ...sink, head() {} },
+      ),
+    ).toBe(false);
+    await stopping;
     expect(snapshots.at(-1)).toEqual([]);
     unsubscribe();
     unsubscribe();

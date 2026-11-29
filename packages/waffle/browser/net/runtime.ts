@@ -301,11 +301,11 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
       if (!(owner instanceof NetHelper)) return undefined;
       const route: RuntimeNetworkListenerRoute = {
         request(req, sink, options) {
-          if (namespace.address(port) !== local) return false;
+          if (namespace.activeListener(port)?.local !== local) return false;
           return owner.request(port, req, sink, options, local);
         },
         connect(sink) {
-          if (namespace.address(port) !== local) return null;
+          if (namespace.activeListener(port)?.local !== local) return null;
           return owner.connect(port, sink, undefined, local);
         },
       };
@@ -314,11 +314,13 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
   });
   return {
     network,
+    fenceListeners: () => namespace.stopListenerObservation(),
     /** Socket cleanup still needs the filesystem after a failed dispose. */
     retained: () => cleanup.retained(),
     /** Rejects while socket cleanup is unsettled; the caller must keep the filesystem alive.
      * Retained cleanup is retried by the next call. */
     async dispose(): Promise<void> {
+      namespace.stopListenerObservation();
       const failures: unknown[] = [];
       try {
         releaseHelpers(helpers);

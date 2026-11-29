@@ -358,10 +358,12 @@ export class NetNamespace {
     return true;
   }
   activeListener(port: number) {
+    if (this.listenerObservationStopped) return;
     const listener = this.listeners.get(port);
     return listener?.generation === undefined ? undefined : listener;
   }
   *activeListeners() {
+    if (this.listenerObservationStopped) return;
     for (const { owner, local, generation } of this.listeners.values())
       if (generation !== undefined) yield { owner, local, generation };
   }
@@ -375,6 +377,16 @@ export class NetNamespace {
     return () => events.removeEventListener("change", listener);
   }
   private listenersChanged(): void {
+    if (!this.listenerObservationStopped) this.publishListenerChange();
+  }
+  private listenerObservationStopped = false;
+  stopListenerObservation(): void {
+    if (this.listenerObservationStopped) return;
+    const published = !this.activeListeners().next().done;
+    this.listenerObservationStopped = true;
+    if (published) this.publishListenerChange();
+  }
+  private publishListenerChange(): void {
     this.listenerRevision++;
     const events = this.listenerEvents;
     if (!events || this.listenerUpdateQueued) return;
