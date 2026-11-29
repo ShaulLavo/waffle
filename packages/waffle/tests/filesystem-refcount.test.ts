@@ -1,7 +1,7 @@
 import * as requests from "../fs/request-memory.js";
 import { filesystemHostConnector } from "../testing/fixtures/filesystem-host.js";
 import { SLOT_WORDS } from "../fs/shared.js";
-import { readFileSync } from "node:fs";
+import { isolatedFilesystemClient } from "./fixtures/filesystem-client-internals.js";
 import * as protocol from "../fs/protocol.ts";
 import * as shared from "../fs/shared.ts";
 import * as native from "../proc/intrinsics.ts";
@@ -60,16 +60,7 @@ function isolatedClient() {
         args,
       )) as typeof native.atomicsCompareExchange,
   };
-  const source = new Bun.Transpiler({ loader: "ts" }).transformSync(
-    readFileSync(new URL("../fs/client.ts", import.meta.url), "utf8")
-      .replace(/^import\b[^;]*;\n/gm, "")
-      .replace(/^export /gm, "")
-      .concat("\nreturn FilesystemClient;\n"),
-  );
-  const names = Object.keys(bindings);
-  const Client = new Function(...names.concat([source]))(
-    ...names.map((name) => bindings[name as keyof typeof bindings]),
-  ) as typeof FilesystemClient;
+  const Client = isolatedFilesystemClient(bindings);
   return { hooks, Client };
 }
 function fixture(Client = FilesystemClient) {

@@ -1,3 +1,4 @@
+import { clientAllocator } from "./fixtures/filesystem-client-internals.js";
 import { expect, test } from "bun:test";
 import {
   connectFilesystemIdentity,
@@ -22,7 +23,6 @@ import {
   requestBytes,
   releaseRequestBuffer,
   REQUEST_CLIENT,
-  type FilesystemRequestAllocator,
 } from "../fs/request-memory";
 import { installFilesystemWorker } from "../fs/service";
 import type { FilesystemBackend } from "../fs/backend";
@@ -321,7 +321,7 @@ test("late request traffic cancels and wakes without new backend work", async ()
     const signal = Atomics.load(new Int32Array(owned.root.client.signal), 0);
     owned.root.client.port.postMessage({ trim: true });
     owned.root.client.port.postMessage({ sweep: true });
-    const allocator = Reflect.get(client, "requests") as FilesystemRequestAllocator;
+    const allocator = clientAllocator(client);
     const input = pack({ operation: "listFiles", args: ["/"] });
     const buffer = allocator.allocate(1024);
     const cells = requestCells(buffer);
