@@ -500,6 +500,10 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
   ): void {
     if (session.watchIds.delete(hostWatchId)) {
       this.watchService?.close(session.ownerId, hostWatchId);
+      for (const [ackId, entry] of session.heldWatches) {
+        if (entry.hostWatchId === hostWatchId)
+          this.hostProcessWatchAck(session, ackId, true, false);
+      }
     }
     if (batch) {
       session.pendingSettledWatchCloses.push(hostWatchId);
@@ -1209,10 +1213,15 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
       >,
     ) => void,
   ): void {
+    if (!session.watchIds.has(hostWatchId)) {
+      held.release();
+      reply({ ok: true, value: { kind: "closed", events: [] } });
+      return;
+    }
     const batch = held.batch;
     const encoded = pack(batch);
     let ackId: number | undefined;
-    if (batch.events.length > 0) {
+    if (held.needsSettlement) {
       ackId = this.nextWatchAckId++;
       session.heldWatches.set(ackId, { held, hostWatchId });
     } else {

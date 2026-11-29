@@ -691,7 +691,7 @@ export abstract class MultiTabHostLocal extends MultiTabCore {
   protected markLocalWatchesOverflow(): void {
     this.hostWatchToLocal.clear();
     for (const watch of this.localWatches.values()) {
-      watch.overflowed = true;
+      watch.interrupted = true;
     }
     this.wakeWatchWord();
   }
@@ -759,6 +759,8 @@ export abstract class MultiTabHostLocal extends MultiTabCore {
     this.peerChannel = undefined;
     this.peerAttached = false;
     this.peerSessionId = undefined;
+    for (const closed of this.peerPendingWatchCloses.values()) closed.resolve();
+    this.peerPendingWatchCloses.clear();
     if (ch) {
       if (sid && term !== undefined) {
         try {

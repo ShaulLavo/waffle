@@ -20,6 +20,7 @@ import {
   isAbortLike,
   linkAbortSignals,
   watchLockRelease,
+  watchOverflow,
   type HeldLock,
   type QueuedPeerOp,
 } from "./types.js";
@@ -307,7 +308,6 @@ export abstract class MultiTabRecovery extends MultiTabPeerClient {
     this.peerLatestSeenWakeSeq = 0;
     this.peerPendingUnpins.clear();
     this.peerPendingWatchAcks.clear();
-    this.peerPendingWatchCloses.clear();
     this.peerPendingUploadAborts.clear();
 
     const attachedGate = Promise.withResolvers<PeerCreditLimit | "failed" | "rejected">();
@@ -1169,18 +1169,13 @@ export abstract class MultiTabRecovery extends MultiTabPeerClient {
     }
   }
 
-  protected markWatchOverflowById(localWatchId: number | undefined): void {
-    if (localWatchId === undefined) return;
-    const watch = this.localWatches.get(localWatchId);
-    if (watch) watch.overflowed = true;
-  }
-
   protected resolveWatchOverflow(
     localWatchId: number | undefined,
     resolve: (value: any) => void,
   ): void {
-    this.markWatchOverflowById(localWatchId);
-    resolve({ batch: { kind: "overflow", events: [] }, release() {}, rollback() {} });
+    const watch = localWatchId === undefined ? undefined : this.localWatches.get(localWatchId);
+    if (watch) watch.interrupted = true;
+    resolve({ batch: watchOverflow(true), release() {}, rollback() {} });
   }
 
   protected handleObservedHostFailed(

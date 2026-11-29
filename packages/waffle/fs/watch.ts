@@ -22,12 +22,25 @@ interface WatchClient {
 export class FilesystemWatch {
   private readonly client: WatchClient;
   private closed = false;
+  private closing?: Promise<void>;
   private waiting = false;
   private readonly abort = () => {
     void this.close().catch(() => {});
   };
   constructor(
+    client: WatchClient,
+    id: number,
+    signal?: AbortSignal,
+    onClose?: (watcher: FilesystemWatch) => void,
+  );
+  constructor(
     client: FilesystemClient,
+    id: number,
+    signal?: AbortSignal,
+    onClose?: (watcher: FilesystemWatch) => void,
+  );
+  constructor(
+    client: WatchClient,
     private readonly id: number,
     private readonly signal?: AbortSignal,
     private readonly onClose: (watcher: FilesystemWatch) => void = () => {},
@@ -74,7 +87,10 @@ export class FilesystemWatch {
       if (waiting.async) await waiting.value;
     }
   }
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closing ??= this.closeSubscription());
+  }
+  private async closeSubscription(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.signal?.removeEventListener("abort", this.abort);

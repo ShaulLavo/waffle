@@ -245,7 +245,7 @@ export class FilesystemService {
             held.rollback();
             throw new FilesystemError(11);
           }
-          if (held.batch.events.length)
+          if (held.needsSettlement)
             session.watchTransactions.set(requestId, {
               cancel: held.rollback,
               release: held.release,
@@ -260,7 +260,7 @@ export class FilesystemService {
       }
       if (!this.watchService) throw new FilesystemError(8);
       const held = this.watchService.readHeld(session.connection.owner, a);
-      if (held.batch.events.length)
+      if (held.needsSettlement)
         session.watchTransactions.set(requestId, { cancel: held.rollback, release: held.release });
       else held.release();
       return held.batch;
@@ -272,7 +272,7 @@ export class FilesystemService {
             held.rollback();
             throw new FilesystemError(11);
           }
-          if (held.hasEvents)
+          if (held.needsSettlement)
             session.watchTransactions.set(requestId, {
               cancel: held.rollback,
               release: held.release,
@@ -287,15 +287,16 @@ export class FilesystemService {
       }
       if (!this.watchService) return { entries: [], more: false };
       const held = this.watchService.drainHeld(session.connection.owner);
-      if (held.hasEvents)
+      if (held.needsSettlement)
         session.watchTransactions.set(requestId, { cancel: held.rollback, release: held.release });
       else held.release();
       return { entries: held.entries, more: held.more };
     }
     if (operation === "watchClose") {
       if (this.backend.watchClose) {
-        this.backend.watchClose(session.connection.owner, a);
-        return;
+        const closing = this.backend.watchClose(session.connection.owner, a);
+        if (closing) return this.requests.trackRequestWork(session, closing);
+        return undefined;
       }
       this.watchService?.close(session.connection.owner, a);
       return;

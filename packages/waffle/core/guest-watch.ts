@@ -169,10 +169,12 @@ export class GuestWatchTable implements GuestWatchReadiness {
 
   #markEnded(watch: Watch): void {
     if (watch.ended) return;
+    this.#closeService(watch);
     watch.ended = true;
     this.#activeCount--;
     if (watch.observed === this.#observedGen) this.#observedCount--;
     watch.errno = 0;
+    mapDelete(this.#byService, watch.service);
     mapDelete(this.#buffered, watch.id);
     mapDelete(this.#errored, watch.id);
     mapSet(this.#ended, watch.id, watch);
@@ -273,14 +275,9 @@ export class GuestWatchTable implements GuestWatchReadiness {
   close(id: number): number {
     const watch = mapGet(this.#watches, id);
     if (!watch) return EBADF;
-    if (!this.#fs.revoked) {
-      try {
-        this.#fs.close(watch.service);
-      } catch (error) {
-        if (!(error instanceof FilesystemError) || error.errno !== ECANCELED) throw error;
-      }
-    }
     if (!watch.ended) {
+      this.#closeService(watch);
+      mapDelete(this.#byService, watch.service);
       this.#activeCount--;
       if (watch.observed === this.#observedGen) this.#observedCount--;
     }
@@ -288,12 +285,20 @@ export class GuestWatchTable implements GuestWatchReadiness {
     mapDelete(this.#errored, id);
     mapDelete(this.#ended, id);
     mapDelete(this.#watches, id);
-    mapDelete(this.#byService, watch.service);
     if (!mapSize(this.#watches)) {
       this.#tableObserved = undefined;
       this.#drainMore = false;
     }
     return 0;
+  }
+
+  #closeService(watch: Watch): void {
+    if (this.#fs.revoked) return;
+    try {
+      this.#fs.close(watch.service);
+    } catch (error) {
+      if (!(error instanceof FilesystemError) || error.errno !== ECANCELED) throw error;
+    }
   }
 
   /** Forget every id without service calls; the session's close releases subscriptions. */
@@ -377,10 +382,10 @@ export class GuestWatchTable implements GuestWatchReadiness {
     while (watch.head < watch.queue.length) {
       const record = watch.queue[watch.head]!;
       if (length + record.length > capacity) break;
+      if (record[0] === OVERFLOW) this.#markEnded(watch);
       arrayAppend(records, record);
       length += record.length;
       watch.head++;
-      if (record[0] === OVERFLOW) this.#markEnded(watch);
     }
     if (!length) return { kind: "short", needed: watch.queue[watch.head]!.length };
     if (watch.head === watch.queue.length) {

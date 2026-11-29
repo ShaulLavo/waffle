@@ -335,7 +335,8 @@ export interface WatchEvent {
 }
 export type WatchBatch =
   | { readonly kind: "events"; readonly events: readonly WatchEvent[] }
-  | { readonly kind: "overflow" | "closed"; readonly events: readonly [] };
+  | { readonly kind: "overflow"; readonly interrupted?: true; readonly events: readonly [] }
+  | { readonly kind: "closed"; readonly events: readonly [] };
 
 /** One ready subscription returned by a batched owner drain. */
 export type WatchDrainEntry =

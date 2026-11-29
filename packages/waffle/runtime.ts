@@ -111,6 +111,7 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "beginRuntimeDispose"
   | "ownershipRetained"
+  | "stopWatches"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -262,6 +263,7 @@ const filesystemCapabilities = {
   flush: "async",
   resolvePath: "async",
   stat: "async",
+  watch: "method",
   lookup: "async",
   readFile: "async",
   listFiles: "async",
@@ -926,6 +928,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     dispose() {
       if (disposal) return disposal;
       disposed = true;
+      const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
       void programRemoval.catch(() => {});
       let releaseTermination!: () => void;
@@ -958,6 +961,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         // A controller may be awaiting an adapter's launch handle when suspension wins.
         // Its late handle and asynchronous stop still belong to this page, not the next owner.
         while (launching.size) await Promise.allSettled(Array.from(launching));
+        await attempt(() => watchRetirement);
         if (!pendingStartup && !filesystem.ownershipLost) {
           filesystem.beginRuntimeDispose();
           await attempt(async () => {

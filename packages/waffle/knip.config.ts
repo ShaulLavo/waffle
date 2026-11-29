@@ -108,6 +108,8 @@ export default {
         "tests/c-threads-packet-runner.ts",
         "tooling/check-network-rust.ts",
         "tests/{browser-navigation,storage,storage-lock,process-recycling,network,notification,notification-race,notification-fairness,publication,publication-cross-tab,filesystem-transport,search-executor,guest-watch}-browser-runner.ts",
+        "tests/rooted-watch-browser{,-runner}.ts",
+        "tests/fixtures/rooted-watch-{guest,fatal}-worker.ts",
         // The fairness runner bundles real traffic and relay-probe Worker entries.
         "tests/fixtures/notification-{traffic,probed,deadline}-worker.ts",
         "tests/search-executor-browser.ts",

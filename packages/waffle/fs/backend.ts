@@ -75,7 +75,7 @@ export interface FilesystemBackend {
   ):
     | import("./watch/watch-service.js").HeldWatchDrain
     | Promise<import("./watch/watch-service.js").HeldWatchDrain>;
-  watchClose?(owner: number, watchId: number): void;
+  watchClose?(owner: number, watchId: number): void | Promise<void>;
   closeWatchOwner?(owner: number): void;
   /** Drops provisional pins even when request result finalization throws. */
   settleResult?(operation: string, value: unknown): void;

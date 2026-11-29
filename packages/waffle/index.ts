@@ -19,6 +19,13 @@ export type {
 } from "./browser/net/outbound.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
 export type {
+  FilesystemWatchEvent,
+  FilesystemWatchHandle,
+  FilesystemWatchOptions,
+  WatchRebindOptions,
+  WatchResyncReason,
+} from "./fs/watch/runtime-watch.js";
+export type {
   Runtime,
   RuntimeDisplay,
   DisplaySurface,
