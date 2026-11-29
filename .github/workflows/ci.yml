@@ -121,6 +121,7 @@ jobs:
               - "packages/waffle/link/**"
               - "packages/waffle/programs/**"
               - "packages/waffle/browser/*.ts"
+              - "packages/waffle/browser/worker/**"
               - "packages/waffle/package.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/patches/wasi-libc/**"
