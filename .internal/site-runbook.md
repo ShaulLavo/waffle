@@ -3,7 +3,7 @@
 These instructions run from the repository’s `site/` directory.
 
 A static Astro landing page configured for Cloudflare Workers Static Assets at
-<https://waffle.shaulavo.dev/> (`waffle-site`, configured in `wrangler.jsonc`).
+<https://waffleos.dev/> (`waffle-site`, configured in `wrangler.jsonc`).
 There is no server-side application, React hydration, or DC runtime in the
 candidate build.
 

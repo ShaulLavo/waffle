@@ -3,7 +3,7 @@
 <p align="center"><b>A POSIX and WASI operating-system kernel built natively for WebAssembly in the browser.</b></p>
 
 <p align="center">
-  <a href="https://waffle.shaulavo.dev/"><b>Website</b></a> ·
+  <a href="https://waffleos.dev/"><b>Website</b></a> ·
   <a href="docs/getting-started.md">Getting started</a> ·
   <a href="#performance-and-footprint">Performance</a> ·
   <a href="#kernel-subsystems">Subsystems</a> ·
