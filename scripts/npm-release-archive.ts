@@ -11,9 +11,12 @@ import {
   rmSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 export const npmRegistry = "https://registry.npmjs.org";
 export const npmReleaseTimeout = 120_000;
+const npmPublicationTimeout = 12 * 60_000;
+const npmPublicationRetries = 27;
 
 export function sha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -130,21 +133,51 @@ export function assertArchive(
   assertArchiveBytes(readFileSync(path), receipt, path);
 }
 
+type NpmFetcher = (url: string, options: RequestInit) => Promise<Response>;
+type NpmWait = (milliseconds: number, signal: AbortSignal) => Promise<void>;
+
+interface NpmReadbackOptions {
+  readonly fetcher?: NpmFetcher;
+  readonly base?: string;
+  readonly afterPublish?: boolean;
+  readonly wait?: NpmWait;
+}
+
+async function fetchVisibleNpmResource(
+  url: string,
+  fetcher: NpmFetcher,
+  signal: AbortSignal,
+  wait?: NpmWait,
+): Promise<Response | undefined> {
+  const options = { signal, cache: "no-store" } as const;
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetcher(url, options);
+    if (response.status === 200) return response;
+    await response.body?.cancel();
+    assert.equal(response.status, 404, `Cannot read ${url}: HTTP ${response.status}`);
+    if (!wait || attempt === npmPublicationRetries) return undefined;
+    await wait(Math.min(1_000 * 2 ** attempt, 30_000), signal);
+  }
+}
+
 export async function npmReadback(
   receipt: NpmArchiveIdentity,
   gitHead: string,
-  fetcher = fetch,
-  base = npmRegistry,
+  { fetcher = fetch, base = npmRegistry, afterPublish = false, wait }: NpmReadbackOptions = {},
 ): Promise<boolean> {
   const registry = base.replace(/\/+$/, "");
   const metadataUrl = `${registry}/${encodeURIComponent(receipt.name)}/${receipt.version}`;
-  const options = { signal: AbortSignal.timeout(npmReleaseTimeout), cache: "no-store" } as const;
-  const response = await fetcher(metadataUrl, options);
-  if (response.status === 404) {
-    await response.body?.cancel();
-    return false;
-  }
-  assert.equal(response.status, 200, `Cannot read ${metadataUrl}`);
+  const metadataSignal = AbortSignal.timeout(
+    afterPublish ? npmPublicationTimeout : npmReleaseTimeout,
+  );
+  const pause = wait ?? ((milliseconds, signal) => sleep(milliseconds, undefined, { signal }));
+  const response = await fetchVisibleNpmResource(
+    metadataUrl,
+    fetcher,
+    metadataSignal,
+    afterPublish ? pause : undefined,
+  );
+  if (!response) return false;
   const metadata = readObject(await response.text(), metadataUrl);
   assert.equal(metadata.name, receipt.name, metadataUrl);
   assert.equal(metadata.version, receipt.version, metadataUrl);
@@ -154,10 +187,11 @@ export async function npmReadback(
     metadataUrl,
   );
   assert.equal(metadata.dist.tarball, receipt.url, `${metadataUrl}: npm tarball URL differs`);
-  const url = new URL(receipt.url);
-  const archiveUrl = `${registry}${url.pathname}`;
-  const archive = await fetcher(archiveUrl, options);
-  assert.equal(archive.status, 200, `Cannot read ${archiveUrl}`);
+  const archiveUrl = `${registry}${new URL(receipt.url).pathname}`;
+  const archiveSignal = afterPublish ? metadataSignal : AbortSignal.timeout(npmPublicationTimeout);
+  const archive = await fetchVisibleNpmResource(archiveUrl, fetcher, archiveSignal, pause);
+  if (!archive && afterPublish) return false;
+  assert.ok(archive, `Cannot read ${archiveUrl}: npm tarball is missing`);
   assertArchiveBytes(new Uint8Array(await archive.arrayBuffer()), receipt, archiveUrl);
   return true;
 }

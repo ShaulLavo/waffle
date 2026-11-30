@@ -466,17 +466,19 @@ export async function publishPrograms(
   await verifyDurableSourceReadback(manifest, {
     sourceReadbackBase: options.testHooks?.sourceReadbackBase,
   });
-  const readback = (receipt: ReleasedPackage) =>
-    npmReadback(receipt, manifest.sourceCommit, fetch, options.testHooks?.registryBase);
+  const base = options.testHooks?.registryBase;
   const pending: StagedProgram[] = [];
   for (const item of staged) {
-    if (!(await readback(item.receipt))) pending.push(item);
+    if (!(await npmReadback(item.receipt, manifest.sourceCommit, { base }))) pending.push(item);
   }
   const publish = options.testHooks?.publishArchive ?? npmPublish;
   for (const { archive, receipt } of pending) {
     assertArchive(archive, receipt);
     publish(archive, receipt);
-    assert.ok(await readback(receipt), `${receipt.name}: npm archive is missing after publication`);
+    assert.ok(
+      await npmReadback(receipt, manifest.sourceCommit, { base, afterPublish: true }),
+      `${receipt.name}: npm archive is missing after publication`,
+    );
   }
 }
 
