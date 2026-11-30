@@ -1,5 +1,13 @@
 # @waffle-os/relay
 
+## 0.0.162
+
+### Patch Changes
+
+- e6eb36b: Wait for npm to serve the host-interface-4 runtime and relay archives before creating their GitHub releases.
+- Updated dependencies [e6eb36b]
+  - @waffle-os/runtime@0.0.162
+
 ## 0.0.161
 
 ### Patch Changes
