@@ -6,7 +6,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 
 ## Start here
 
-- [Getting started](getting-started.md): install `@waffle-os/runtime`, enable the Vite plugin or manual workers, write files, and run a WASI command.
+- [Getting started](getting-started.md): install `@waffle-os/runtime` and `@waffle-os/base`, add the Vite plugin, write a file, and run a WASI command.
 - [How Waffle works](concepts.md): why Waffle targets native WebAssembly instead of CPU emulation, ownership rules, spawn lifecycle, and two-step process kills.
 - [Status and roadmap](status.md): what ships today, measured footprint and latency numbers, browser test matrix, known limits, and planned work (Wafflify `fork()`, JSPI, SAFE storage).
 - [Troubleshooting](troubleshooting.md): exact error messages and their fixes.
@@ -28,6 +28,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Configure program loading](guides/configure-program-loading.md): mix `preload` and `onDemand`, bound URL downloads, inspect handles, and install trusted host commands.
 - [Run a WASI program](guides/run-a-wasi-program.md): compile a custom WAT/WASI module, register it on a runtime, bind launch sockets, and run it.
 - [Keep program session state](guides/keep-program-session-state.md): bind workspace reopen, program loading, and startup observers to one page session.
+- [Bundlers and production headers](guides/bundlers.md): configure cross-origin isolation headers for production hosts, Vite plugin options, and explicit worker entries for `Bun.build` or `esbuild`.
 
 ## Reference
 
