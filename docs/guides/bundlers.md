@@ -12,7 +12,9 @@ Waffle runs guest WASI calls synchronously inside module workers using `SharedAr
 
 Opening a page over `file://` fails because local file URLs carry no HTTP headers. When `crossOriginIsolated` is `false`, `createRuntime()` throws `Page runtime requires SharedArrayBuffer and cross-origin isolation`.
 
-Call `probeRuntimeSupport()` before booting if you want to check worker and `SharedArrayBuffer` support first:
+### Checking browser support before booting
+
+In Vite or another bundler that rewrites `new Worker(new URL(..., import.meta.url))` inside `node_modules`, call `probeRuntimeSupport()` to run a live module-worker and `SharedArrayBuffer` check:
 
 ```ts
 import { probeRuntimeSupport } from "@waffle-os/runtime";
@@ -23,6 +25,18 @@ if (!support.worker || !support.sharedArrayBuffer) {
 }
 ```
 
+In manual non-Vite builds such as `Bun.build` or `esbuild`, `probeRuntimeSupport()` cannot load its internal probe worker and returns `{ worker: false, sharedArrayBuffer: false }` even on an isolated page. Check isolation directly on the page instead:
+
+```ts
+if (
+  !globalThis.crossOriginIsolated ||
+  typeof SharedArrayBuffer !== "function" ||
+  typeof Worker !== "function"
+) {
+  throw new Error("Cross-origin isolation, SharedArrayBuffer, and Worker are required");
+}
+```
+
 ## Non-Vite bundlers
 
 When your bundler does not rewrite internal `new Worker(new URL(..., import.meta.url))` calls inside `@waffle-os/runtime`, build Waffle's worker entry points separately and pass their served URLs through `createRuntime({ workers })`.
@@ -30,15 +44,15 @@ When your bundler does not rewrite internal `new Worker(new URL(..., import.meta
 | `workers` key | Entry point | When you need it |
 | --- | --- | --- |
 | `fs` | `@waffle-os/runtime/workers/fs` | Always. Owns the shared-memory filesystem. |
-| `preview1` | `@waffle-os/runtime/workers/preview1` | When calling `runtime.run()` or `runtime.spawn()` for WASI commands. |
-| `notification` | `@waffle-os/runtime/workers/notification` | When guest processes park on multi-source readiness waits such as `poll_oneoff`. |
+| `preview1` | `@waffle-os/runtime/workers/preview1` | Whenever calling `runtime.run()` or `runtime.spawn()` for WASI commands. |
+| `notification` | `@waffle-os/runtime/workers/notification` | Required alongside `preview1` for every built-in Preview 1 launch. Relays readiness wakeups such as `poll_oneoff`. |
 | `gpu` | `@waffle-os/runtime/workers/gpu` | When calling `runtime.display()` for WebGPU surfaces. |
 
 Each `workers` field accepts a URL string, a `URL`, or a `() => Worker` factory.
 
 ### Example with `Bun.build`
 
-Create thin worker entry files for the services you use:
+Create thin worker entry files for the services you use. Running WASI commands requires `fs`, `preview1`, and `notification`:
 
 ```ts
 // fs-worker.ts
@@ -48,6 +62,11 @@ import "@waffle-os/runtime/workers/fs";
 ```ts
 // preview1-worker.ts
 import "@waffle-os/runtime/workers/preview1";
+```
+
+```ts
+// notification-worker.ts
+import "@waffle-os/runtime/workers/notification";
 ```
 
 Pass their served URLs to `createRuntime()`:
@@ -62,6 +81,7 @@ const runtime = createRuntime({
   workers: {
     fs: "/fs-worker.js",
     preview1: "/preview1-worker.js",
+    notification: "/notification-worker.js",
   },
 });
 ```
@@ -69,7 +89,7 @@ const runtime = createRuntime({
 Bundle the app and worker entries into your static output directory:
 
 ```sh
-bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts --outdir ./public --target browser --splitting
+bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts ./notification-worker.ts --outdir ./public --target browser --splitting
 ```
 
 Serve the output directory and attach the three isolation headers to every response:

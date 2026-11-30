@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiGrep } from "./fixtures/wasi-grep.ts";
 
 function tsBlocks(docs: string): string[] {
   return Array.from(docs.matchAll(/```ts\n([\s\S]*?)\n```/g), (match) => match[1] ?? "");
@@ -13,6 +14,22 @@ function viteConfigFromDocs(docs: string): string {
   const block = tsBlocks(docs).find((code) => code.includes("@waffle-os/runtime/vite"));
   if (!block) throw new Error("Missing documented vite.config.ts");
   return block;
+}
+
+function quickstartAppFromDocs(docs: string): string {
+  const block = tsBlocks(docs).find((code) => code.includes("createRuntime("));
+  if (!block) throw new Error("Missing documented quickstart app.ts");
+  return block;
+}
+
+function wrapStartup(source: string): string {
+  if (!source.includes("try {")) throw new Error("Expected try block in documented app.ts");
+  return (
+    source.replace(
+      "try {",
+      "globalThis.documentedPlatform = runtime.sharedMemory.snapshot().platform;\nglobalThis.documentedStartup = (async () => {\ntry {",
+    ) + "\n})();\n"
+  );
 }
 
 const minimalHtml = '<!doctype html><script type="module" src="/app.ts"></script>\n';
@@ -31,23 +48,48 @@ globalThis.documentedStartup = (async () => {
 })();
 `;
 
-test("the documented Vite build starts the default runtime with its real filesystem Worker", async () => {
+async function runViteDocumentedBuild(options: {
+  viteConfig: string;
+  appSource: string;
+  mode: "filesystem" | "quickstart";
+  baseFixture?: boolean;
+}): Promise<void> {
   const waffle = resolve(import.meta.dir, "..");
-  const docs = await Bun.file(resolve(waffle, "../../docs/getting-started.md")).text();
-  expect(tsBlocks(docs).some((code) => code.includes("createRuntime("))).toBe(true);
   const scratch = await mkdtemp(join(tmpdir(), "waffle-default-package-"));
   try {
     const modules = join(scratch, "node_modules");
     const vite = join(waffle, "node_modules/vite");
     await mkdir(join(modules, "@waffle-os"), { recursive: true });
-    await Promise.all([
+    const writes: Promise<unknown>[] = [
       symlink(waffle, join(modules, "@waffle-os/runtime"), "dir"),
       symlink(vite, join(modules, "vite"), "dir"),
       writeFile(join(scratch, "package.json"), '{"type":"module","private":true}'),
       writeFile(join(scratch, "index.html"), minimalHtml),
-      writeFile(join(scratch, "vite.config.ts"), viteConfigFromDocs(docs)),
-      writeFile(join(scratch, "app.ts"), defaultRuntimeApp),
-    ]);
+      writeFile(join(scratch, "vite.config.ts"), options.viteConfig),
+      writeFile(join(scratch, "app.ts"), options.appSource),
+    ];
+    if (options.baseFixture) {
+      const baseDir = join(modules, "@waffle-os/base");
+      const grepWasm = await wasiGrep();
+      await mkdir(baseDir, { recursive: true });
+      writes.push(
+        writeFile(
+          join(baseDir, "package.json"),
+          '{"name":"@waffle-os/base","type":"module","exports":{".":"./index.js"}}',
+        ),
+        writeFile(join(baseDir, "grep.wasm"), grepWasm),
+        writeFile(
+          join(baseDir, "index.js"),
+          `import { defineProgramPackage } from "@waffle-os/runtime/programs";
+export const base = defineProgramPackage({
+  name: "base",
+  programs: [{ path: "/usr/bin/grep", aliases: ["/bin/grep"], wasm: new URL("./grep.wasm", import.meta.url) }],
+});
+`,
+        ),
+      );
+    }
+    await Promise.all(writes);
     execFileSync(process.execPath, [join(vite, "bin/vite.js"), "build", "--base", "./"], {
       cwd: scratch,
       timeout: 30_000,
@@ -58,11 +100,32 @@ test("the documented Vite build starts the default runtime with its real filesys
     const control = new URL("./fixtures/documented-startup-control.ts", import.meta.url).pathname;
     const output = execFileSync(
       process.execPath,
-      [control, pathToFileURL(join(scratch, "dist", entry)).href],
+      [control, pathToFileURL(join(scratch, "dist", entry)).href, options.mode],
       { encoding: "utf8", timeout: 20_000 },
     );
     expect(output).toBe("");
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+}
+
+test("the documented Vite build starts the default runtime with its real filesystem Worker", async () => {
+  const waffle = resolve(import.meta.dir, "..");
+  const docs = await Bun.file(resolve(waffle, "../../docs/getting-started.md")).text();
+  await runViteDocumentedBuild({
+    viteConfig: viteConfigFromDocs(docs),
+    appSource: defaultRuntimeApp,
+    mode: "filesystem",
+  });
+}, 60_000);
+
+test("the documented Vite quickstart runs its extracted app and WASI command", async () => {
+  const waffle = resolve(import.meta.dir, "..");
+  const docs = await Bun.file(resolve(waffle, "../../docs/getting-started.md")).text();
+  await runViteDocumentedBuild({
+    viteConfig: viteConfigFromDocs(docs),
+    appSource: wrapStartup(quickstartAppFromDocs(docs)),
+    mode: "quickstart",
+    baseFixture: true,
+  });
 }, 60_000);
