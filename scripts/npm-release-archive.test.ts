@@ -36,11 +36,11 @@ function registry(...responses: Response[]) {
 }
 
 test("post-publish readback waits for npm metadata and the tarball", async () => {
-  const npm = registry(missing(), metadata(), missing(), metadata(), new Response(payload));
+  const npm = registry(missing(), metadata(), missing(), new Response(payload));
   const { fetcher, wait } = npm;
   expect(await npmReadback(receipt, gitHead, { fetcher, wait, afterPublish: true })).toBe(true);
-  expect(npm.requests).toEqual([metadataUrl, metadataUrl, url, metadataUrl, url]);
-  expect(npm.delays).toEqual([1_000, 2_000]);
+  expect(npm.requests).toEqual([metadataUrl, metadataUrl, url, url]);
+  expect(npm.delays).toEqual([1_000, 1_000]);
 });
 
 test("post-publish readback stops after the bounded backoff", async () => {
@@ -52,16 +52,24 @@ test("post-publish readback stops after the bounded backoff", async () => {
   expect(npm.delays.slice(5)).toEqual(Array(22).fill(30_000));
 });
 
-test("preflight checks once and only considers missing metadata unpublished", async () => {
+test("preflight checks once for an unpublished version", async () => {
   const unpublished = registry(missing());
   expect(await npmReadback(receipt, gitHead, unpublished)).toBe(false);
   expect(unpublished.requests).toEqual([metadataUrl]);
   expect(unpublished.delays).toEqual([]);
+});
 
-  const published = registry(metadata(), missing());
-  await expect(npmReadback(receipt, gitHead, published)).rejects.toThrow(/Cannot read/);
-  expect(published.requests).toEqual([metadataUrl, url]);
-  expect(published.delays).toEqual([]);
+test("preflight waits for the tarball when the version already exists", async () => {
+  const npm = registry(metadata(), missing(), new Response(payload));
+  expect(await npmReadback(receipt, gitHead, npm)).toBe(true);
+  expect(npm.requests).toEqual([metadataUrl, url, url]);
+  expect(npm.delays).toEqual([1_000]);
+});
+
+test("preflight refuses to republish a version whose tarball never appears", async () => {
+  const npm = registry(metadata(), ...Array.from({ length: 28 }, missing));
+  await expect(npmReadback(receipt, gitHead, npm)).rejects.toThrow(/npm tarball is missing/);
+  expect(npm.requests).toEqual([metadataUrl].concat(Array(28).fill(url)));
 });
 
 test("post-publish readback fails immediately on other HTTP errors", async () => {
