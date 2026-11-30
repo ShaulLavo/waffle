@@ -210,7 +210,7 @@
     },
     "packages/waffle": {
       "name": "@waffle-os/runtime",
-      "version": "0.0.161",
+      "version": "0.0.162",
       "devDependencies": {
         "@astrojs/compiler-rs": "0.5.2",
         "@types/bun": "^1.4.3",
@@ -235,7 +235,7 @@
     },
     "packages/waffle-relay": {
       "name": "@waffle-os/relay",
-      "version": "0.0.161",
+      "version": "0.0.162",
       "bin": {
         "waffle-relay": "./dist/cli.js",
       },
