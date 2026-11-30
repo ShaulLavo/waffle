@@ -21,99 +21,105 @@ const grepWat = `(module
         (br $next)))
     (local.get $len))
 
+  (func $skipSlashes (param $ptr i32) (result i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ne (i32.load8_u (local.get $ptr)) (i32.const 47)))
+        (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))
+        (br $next)))
+    (local.get $ptr))
+
+  (func $matchesAt (param $hay i32) (param $needle i32) (param $len i32) (result i32)
+    (local $j i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $j) (local.get $len)))
+        (if (i32.ne
+              (i32.load8_u (i32.add (local.get $hay) (local.get $j)))
+              (i32.load8_u (i32.add (local.get $needle) (local.get $j))))
+          (then (return (i32.const 0))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br $next)))
+    (i32.const 1))
+
   (func $contains (param $hay i32) (param $hayLen i32) (param $needle i32) (param $needleLen i32) (result i32)
     (local $i i32)
-    (local $j i32)
     (local $limit i32)
-    (local $ok i32)
     (if (i32.eqz (local.get $needleLen)) (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $needleLen) (local.get $hayLen)) (then (return (i32.const 0))))
     (local.set $limit (i32.sub (local.get $hayLen) (local.get $needleLen)))
-    (block $outerDone
-      (loop $outer
-        (br_if $outerDone (i32.gt_u (local.get $i) (local.get $limit)))
-        (local.set $j (i32.const 0))
-        (local.set $ok (i32.const 1))
-        (block $innerDone
-          (loop $inner
-            (br_if $innerDone (i32.ge_u (local.get $j) (local.get $needleLen)))
-            (if (i32.ne
-                  (i32.load8_u (i32.add (local.get $hay) (i32.add (local.get $i) (local.get $j))))
-                  (i32.load8_u (i32.add (local.get $needle) (local.get $j))))
-              (then
-                (local.set $ok (i32.const 0))
-                (br $innerDone)))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $inner)))
-        (if (local.get $ok) (then (return (i32.const 1))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.gt_u (local.get $i) (local.get $limit)))
+        (if (call $matchesAt (i32.add (local.get $hay) (local.get $i)) (local.get $needle) (local.get $needleLen))
+          (then (return (i32.const 1))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $outer)))
+        (br $next)))
     (i32.const 0))
+
+  (func $readAll (param $fd i32) (result i32)
+    (local $total i32)
+    (local $nread i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $total) (i32.const 4096)))
+        (i32.store (i32.const 128) (i32.add (i32.const 4096) (local.get $total)))
+        (i32.store (i32.const 132) (i32.sub (i32.const 4096) (local.get $total)))
+        (if (call $fd_read (local.get $fd) (i32.const 128) (i32.const 1) (i32.const 136))
+          (then (call $proc_exit (i32.const 2))))
+        (local.set $nread (i32.load (i32.const 136)))
+        (br_if $done (i32.eqz (local.get $nread)))
+        (local.set $total (i32.add (local.get $total) (local.get $nread)))
+        (br $next)))
+    (local.get $total))
+
+  (func $lineEnd (param $pos i32) (param $end i32) (result i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $pos) (local.get $end)))
+        (if (i32.eq (i32.load8_u (local.get $pos)) (i32.const 10))
+          (then (return (i32.add (local.get $pos) (i32.const 1)))))
+        (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+        (br $next)))
+    (local.get $end))
+
+  (func $writeLine (param $ptr i32) (param $len i32)
+    (i32.store (i32.const 144) (local.get $ptr))
+    (i32.store (i32.const 148) (local.get $len))
+    (if (call $fd_write (i32.const 1) (i32.const 144) (i32.const 1) (i32.const 152))
+      (then (call $proc_exit (i32.const 2)))))
 
   (func (export "_start")
     (local $pat i32)
     (local $patLen i32)
     (local $path i32)
-    (local $pathLen i32)
-    (local $fd i32)
-    (local $total i32)
-    (local $nread i32)
     (local $pos i32)
     (local $end i32)
-    (local $lineStart i32)
-    (local $lineLen i32)
+    (local $nextPos i32)
     (local $matched i32)
     (if (call $args_sizes_get (i32.const 0) (i32.const 4)) (then (call $proc_exit (i32.const 2))))
     (if (call $args_get (i32.const 16) (i32.const 1024)) (then (call $proc_exit (i32.const 2))))
     (if (i32.ne (i32.load (i32.const 0)) (i32.const 3)) (then (call $proc_exit (i32.const 2))))
     (local.set $pat (i32.load (i32.const 20)))
     (local.set $patLen (call $cstrlen (local.get $pat)))
-    (local.set $path (i32.load (i32.const 24)))
-    (block $slashDone
-      (loop $slash
-        (br_if $slashDone (i32.ne (i32.load8_u (local.get $path)) (i32.const 47)))
-        (local.set $path (i32.add (local.get $path) (i32.const 1)))
-        (br $slash)))
-    (local.set $pathLen (call $cstrlen (local.get $path)))
+    (local.set $path (call $skipSlashes (i32.load (i32.const 24))))
     (if (call $path_open
-          (i32.const 3) (i32.const 0) (local.get $path) (local.get $pathLen)
+          (i32.const 3) (i32.const 0) (local.get $path) (call $cstrlen (local.get $path))
           (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8))
       (then (call $proc_exit (i32.const 2))))
-    (local.set $fd (i32.load (i32.const 8)))
-    (block $readDone
-      (loop $readLoop
-        (br_if $readDone (i32.ge_u (local.get $total) (i32.const 4096)))
-        (i32.store (i32.const 128) (i32.add (i32.const 4096) (local.get $total)))
-        (i32.store (i32.const 132) (i32.sub (i32.const 4096) (local.get $total)))
-        (if (call $fd_read (local.get $fd) (i32.const 128) (i32.const 1) (i32.const 136))
-          (then (call $proc_exit (i32.const 2))))
-        (local.set $nread (i32.load (i32.const 136)))
-        (br_if $readDone (i32.eqz (local.get $nread)))
-        (local.set $total (i32.add (local.get $total) (local.get $nread)))
-        (br $readLoop)))
     (local.set $pos (i32.const 4096))
-    (local.set $end (i32.add (i32.const 4096) (local.get $total)))
-    (block $linesDone
+    (local.set $end (i32.add (i32.const 4096) (call $readAll (i32.load (i32.const 8)))))
+    (block $done
       (loop $lines
-        (br_if $linesDone (i32.ge_u (local.get $pos) (local.get $end)))
-        (local.set $lineStart (local.get $pos))
-        (block $eol
-          (loop $scan
-            (br_if $eol (i32.ge_u (local.get $pos) (local.get $end)))
-            (if (i32.eq (i32.load8_u (local.get $pos)) (i32.const 10))
-              (then
-                (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
-                (br $eol)))
-            (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
-            (br $scan)))
-        (local.set $lineLen (i32.sub (local.get $pos) (local.get $lineStart)))
-        (if (call $contains (local.get $lineStart) (local.get $lineLen) (local.get $pat) (local.get $patLen))
+        (br_if $done (i32.ge_u (local.get $pos) (local.get $end)))
+        (local.set $nextPos (call $lineEnd (local.get $pos) (local.get $end)))
+        (if (call $contains
+              (local.get $pos) (i32.sub (local.get $nextPos) (local.get $pos))
+              (local.get $pat) (local.get $patLen))
           (then
-            (i32.store (i32.const 144) (local.get $lineStart))
-            (i32.store (i32.const 148) (local.get $lineLen))
-            (if (call $fd_write (i32.const 1) (i32.const 144) (i32.const 1) (i32.const 152))
-              (then (call $proc_exit (i32.const 2))))
+            (call $writeLine (local.get $pos) (i32.sub (local.get $nextPos) (local.get $pos)))
             (local.set $matched (i32.const 1))))
+        (local.set $pos (local.get $nextPos))
         (br $lines)))
     (if (i32.eqz (local.get $matched)) (then (call $proc_exit (i32.const 1))))))
 `;

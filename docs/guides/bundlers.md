@@ -86,11 +86,14 @@ const runtime = createRuntime({
 });
 ```
 
-Bundle the app and worker entries into your static output directory:
+Bundle the app and worker entries into your static output directory, then copy the program `.wasm` binaries into `./public/dist/`:
 
 ```sh
 bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts ./notification-worker.ts --outdir ./public --target browser --splitting
+mkdir -p ./public/dist && cp node_modules/@waffle-os/*/dist/*.wasm ./public/dist/
 ```
+
+`Bun.build` leaves each package's `new URL("../dist/<name>.wasm", import.meta.url)` expression in the bundle and does not emit the `.wasm` files. Copying `node_modules/@waffle-os/*/dist/*.wasm` into `./public/dist/` makes `/dist/<name>.wasm` resolve under `./public` with the same isolation headers.
 
 Serve the output directory and attach the three isolation headers to every response:
 
