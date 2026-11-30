@@ -34,28 +34,37 @@ const grepWat = `(module
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $j) (local.get $len)))
-        (if (i32.ne
-              (i32.load8_u (i32.add (local.get $hay) (local.get $j)))
-              (i32.load8_u (i32.add (local.get $needle) (local.get $j))))
-          (then (return (i32.const 0))))
+        (br_if $done
+          (i32.ne
+            (i32.load8_u (i32.add (local.get $hay) (local.get $j)))
+            (i32.load8_u (i32.add (local.get $needle) (local.get $j)))))
         (local.set $j (i32.add (local.get $j) (i32.const 1)))
         (br $next)))
-    (i32.const 1))
+    (i32.eq (local.get $j) (local.get $len)))
 
   (func $contains (param $hay i32) (param $hayLen i32) (param $needle i32) (param $needleLen i32) (result i32)
     (local $i i32)
     (local $limit i32)
+    (local $found i32)
     (if (i32.eqz (local.get $needleLen)) (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $needleLen) (local.get $hayLen)) (then (return (i32.const 0))))
     (local.set $limit (i32.sub (local.get $hayLen) (local.get $needleLen)))
     (block $done
       (loop $next
         (br_if $done (i32.gt_u (local.get $i) (local.get $limit)))
-        (if (call $matchesAt (i32.add (local.get $hay) (local.get $i)) (local.get $needle) (local.get $needleLen))
-          (then (return (i32.const 1))))
+        (local.set $found
+          (call $matchesAt (i32.add (local.get $hay) (local.get $i)) (local.get $needle) (local.get $needleLen)))
+        (br_if $done (local.get $found))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (i32.const 0))
+    (local.get $found))
+
+  (func $readChunk (param $fd i32) (param $total i32) (result i32)
+    (i32.store (i32.const 128) (i32.add (i32.const 4096) (local.get $total)))
+    (i32.store (i32.const 132) (i32.sub (i32.const 4096) (local.get $total)))
+    (if (call $fd_read (local.get $fd) (i32.const 128) (i32.const 1) (i32.const 136))
+      (then (call $proc_exit (i32.const 2))))
+    (i32.load (i32.const 136)))
 
   (func $readAll (param $fd i32) (result i32)
     (local $total i32)
@@ -63,11 +72,7 @@ const grepWat = `(module
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $total) (i32.const 4096)))
-        (i32.store (i32.const 128) (i32.add (i32.const 4096) (local.get $total)))
-        (i32.store (i32.const 132) (i32.sub (i32.const 4096) (local.get $total)))
-        (if (call $fd_read (local.get $fd) (i32.const 128) (i32.const 1) (i32.const 136))
-          (then (call $proc_exit (i32.const 2))))
-        (local.set $nread (i32.load (i32.const 136)))
+        (local.set $nread (call $readChunk (local.get $fd) (local.get $total)))
         (br_if $done (i32.eqz (local.get $nread)))
         (local.set $total (i32.add (local.get $total) (local.get $nread)))
         (br $next)))
@@ -77,17 +82,22 @@ const grepWat = `(module
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $pos) (local.get $end)))
-        (if (i32.eq (i32.load8_u (local.get $pos)) (i32.const 10))
-          (then (return (i32.add (local.get $pos) (i32.const 1)))))
+        (br_if $done (i32.eq (i32.load8_u (local.get $pos)) (i32.const 10)))
         (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
         (br $next)))
-    (local.get $end))
+    (i32.add (local.get $pos) (i32.lt_u (local.get $pos) (local.get $end))))
 
   (func $writeLine (param $ptr i32) (param $len i32)
     (i32.store (i32.const 144) (local.get $ptr))
     (i32.store (i32.const 148) (local.get $len))
     (if (call $fd_write (i32.const 1) (i32.const 144) (i32.const 1) (i32.const 152))
       (then (call $proc_exit (i32.const 2)))))
+
+  (func $emitIfMatch (param $ptr i32) (param $len i32) (param $pat i32) (param $patLen i32) (result i32)
+    (if (i32.eqz (call $contains (local.get $ptr) (local.get $len) (local.get $pat) (local.get $patLen)))
+      (then (return (i32.const 0))))
+    (call $writeLine (local.get $ptr) (local.get $len))
+    (i32.const 1))
 
   (func (export "_start")
     (local $pat i32)
@@ -113,12 +123,11 @@ const grepWat = `(module
       (loop $lines
         (br_if $done (i32.ge_u (local.get $pos) (local.get $end)))
         (local.set $nextPos (call $lineEnd (local.get $pos) (local.get $end)))
-        (if (call $contains
+        (local.set $matched
+          (i32.or (local.get $matched)
+            (call $emitIfMatch
               (local.get $pos) (i32.sub (local.get $nextPos) (local.get $pos))
-              (local.get $pat) (local.get $patLen))
-          (then
-            (call $writeLine (local.get $pos) (i32.sub (local.get $nextPos) (local.get $pos)))
-            (local.set $matched (i32.const 1))))
+              (local.get $pat) (local.get $patLen))))
         (local.set $pos (local.get $nextPos))
         (br $lines)))
     (if (i32.eqz (local.get $matched)) (then (call $proc_exit (i32.const 1))))))

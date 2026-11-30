@@ -86,14 +86,26 @@ const runtime = createRuntime({
 });
 ```
 
-Bundle the app and worker entries into your static output directory, then copy the program `.wasm` binaries into `./public/dist/`:
+Bundle the app and worker entries into your static output directory, then copy each program `.wasm` binary from `@waffle-os/base` into `./public/dist/`:
 
 ```sh
 bun build ./app.ts ./fs-worker.ts ./preview1-worker.ts ./notification-worker.ts --outdir ./public --target browser --splitting
-mkdir -p ./public/dist && cp node_modules/@waffle-os/*/dist/*.wasm ./public/dist/
+bun -e '
+import { copyFileSync, mkdirSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { base } from "@waffle-os/base";
+
+mkdirSync("./public/dist", { recursive: true });
+for (const program of base.programs) {
+  if (!("wasm" in program) || !program.wasm) continue;
+  const source = fileURLToPath(program.wasm);
+  copyFileSync(source, join("./public/dist", basename(source)));
+}
+'
 ```
 
-`Bun.build` leaves each package's `new URL("../dist/<name>.wasm", import.meta.url)` expression in the bundle and does not emit the `.wasm` files. Copying `node_modules/@waffle-os/*/dist/*.wasm` into `./public/dist/` makes `/dist/<name>.wasm` resolve under `./public` with the same isolation headers.
+`Bun.build` leaves each package's `new URL("../dist/<name>.wasm", import.meta.url)` expression in the bundle and does not emit the `.wasm` files. Reading `base.programs` resolves each transitive family's `.wasm` file under both hoisted and isolated `node_modules` linkers and copies it into `./public/dist/` so `/dist/<name>.wasm` serves under `./public` with the same isolation headers.
 
 Serve the output directory and attach the three isolation headers to every response:
 
