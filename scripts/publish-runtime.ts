@@ -10,7 +10,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -245,7 +244,7 @@ async function publish(directory: string): Promise<void> {
     assertArchive(archive, pkg);
     npmPublish(archive);
     assert.ok(
-      await npmReadback(pkg, sourceCommit),
+      await npmReadback(pkg, sourceCommit, { afterPublish: true }),
       `${pkg.name}: npm archive is missing after publication`,
     );
   }

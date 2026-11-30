@@ -11,9 +11,12 @@ import {
   rmSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 export const npmRegistry = "https://registry.npmjs.org";
 export const npmReleaseTimeout = 120_000;
+const npmPublicationTimeout = 12 * 60_000;
+const npmPublicationRetries = 27;
 
 export function sha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -130,15 +133,25 @@ export function assertArchive(
   assertArchiveBytes(readFileSync(path), receipt, path);
 }
 
-export async function npmReadback(
+type NpmFetcher = (url: string, options: RequestInit) => Promise<Response>;
+
+interface NpmReadbackOptions {
+  readonly fetcher?: NpmFetcher;
+  readonly base?: string;
+  readonly afterPublish?: boolean;
+  readonly wait?: (milliseconds: number) => Promise<void>;
+}
+
+async function readNpmArchive(
   receipt: NpmArchiveIdentity,
   gitHead: string,
-  fetcher = fetch,
-  base = npmRegistry,
+  registry: string,
+  fetcher: NpmFetcher,
+  signal: AbortSignal,
+  allowMissingTarball: boolean,
 ): Promise<boolean> {
-  const registry = base.replace(/\/+$/, "");
   const metadataUrl = `${registry}/${encodeURIComponent(receipt.name)}/${receipt.version}`;
-  const options = { signal: AbortSignal.timeout(npmReleaseTimeout), cache: "no-store" } as const;
+  const options = { signal, cache: "no-store" } as const;
   const response = await fetcher(metadataUrl, options);
   if (response.status === 404) {
     await response.body?.cancel();
@@ -157,9 +170,30 @@ export async function npmReadback(
   const url = new URL(receipt.url);
   const archiveUrl = `${registry}${url.pathname}`;
   const archive = await fetcher(archiveUrl, options);
+  if (archive.status === 404 && allowMissingTarball) {
+    await archive.body?.cancel();
+    return false;
+  }
   assert.equal(archive.status, 200, `Cannot read ${archiveUrl}`);
   assertArchiveBytes(new Uint8Array(await archive.arrayBuffer()), receipt, archiveUrl);
   return true;
+}
+
+export async function npmReadback(
+  receipt: NpmArchiveIdentity,
+  gitHead: string,
+  { fetcher = fetch, base = npmRegistry, afterPublish = false, wait }: NpmReadbackOptions = {},
+): Promise<boolean> {
+  const registry = base.replace(/\/+$/, "");
+  const signal = AbortSignal.timeout(afterPublish ? npmPublicationTimeout : npmReleaseTimeout);
+  const retries = afterPublish ? npmPublicationRetries : 0;
+  const pause = wait ?? ((milliseconds) => sleep(milliseconds, undefined, { signal }));
+  for (let attempt = 0; ; attempt++) {
+    if (await readNpmArchive(receipt, gitHead, registry, fetcher, signal, afterPublish))
+      return true;
+    if (attempt === retries) return false;
+    await pause(Math.min(1_000 * 2 ** attempt, 30_000));
+  }
 }
 
 export function npmPublish(archive: string): void {
