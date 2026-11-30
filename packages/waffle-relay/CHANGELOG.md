@@ -1,5 +1,16 @@
 # @waffle-os/relay
 
+## 0.0.161
+
+### Patch Changes
+
+- 9e0fd5b: Adopt host interface 4 and the scoped runtime exports. Waffle supplies browser workers by
+  default and provides a Vite plugin for worker bundling and cross-origin isolation. Applications
+  can use rooted filesystem operations, durable save receipts, rooted watches, idle workspace
+  recovery, and runtime-owned listener snapshots.
+- Updated dependencies [9e0fd5b]
+  - @waffle-os/runtime@0.0.161
+
 ## 0.0.160
 
 ### Patch Changes
