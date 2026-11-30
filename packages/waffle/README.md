@@ -55,4 +55,4 @@ try {
 
 ## Links
 
-[Getting started](https://github.com/ShaulLavo/waffle/blob/main/docs/getting-started.md) · [Docs](https://github.com/ShaulLavo/waffle/blob/main/docs/README.md) · [Status & roadmap](https://github.com/ShaulLavo/waffle/blob/main/docs/status.md) · [Website](https://waffle.shaulavo.dev/)
+[Getting started](https://github.com/ShaulLavo/waffle/blob/main/docs/getting-started.md) · [Docs](https://github.com/ShaulLavo/waffle/blob/main/docs/README.md) · [Status & roadmap](https://github.com/ShaulLavo/waffle/blob/main/docs/status.md) · [Website](https://waffleos.dev/)

@@ -1,6 +1,6 @@
 # Waffle landing site
 
-The static Astro landing page for Waffle runs on Cloudflare Workers at [waffle.shaulavo.dev](https://waffle.shaulavo.dev/). The previous design stays at `/old/`.
+The static Astro landing page for Waffle runs on Cloudflare Workers at [waffleos.dev](https://waffleos.dev/). The previous design stays at `/old/`.
 
 ## Run
 
