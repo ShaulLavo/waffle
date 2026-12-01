@@ -12,7 +12,6 @@ import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
-import { reflectApply } from "../proc/intrinsics.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
 import { TerminalOutputs } from "./process-broker/terminal-outputs.js";
 import { CommandLaunch } from "./process-broker/command-launch.js";
@@ -356,6 +355,7 @@ export class BrowserProcessBroker {
           },
           startFailed: (pid, error, active) => this.diagnostics.startFailed(pid, error, active),
           onError: (error) => this.report(error),
+          assertProgramsCoherent: this.rootDirectories.assertCoherent,
         }));
         supervisor.onChildExit((event) => {
           this.revokeRuntimeProcess(event.pid);
@@ -574,7 +574,7 @@ export class BrowserProcessBroker {
     if (observation) this.acquireObservation(observation);
     const stop = controller.stop;
     const capturedStop = stop
-      ? () => reflectApply(stop, controller, []) as void | Promise<void>
+      ? () => Reflect.apply(stop, controller, []) as void | Promise<void>
       : undefined;
     const revoke = this.controllerRevocation(controller);
     if (!this.images.registerController(pid, controller, revoke, capturedStop)) {
@@ -654,6 +654,7 @@ export class BrowserProcessBroker {
     programs: CommandPrograms,
   ): Promise<void> {
     if (this.suspended || !this.supervisor) throw new Error("Process broker is unavailable");
+    this.options.assertProgramsCoherent?.();
     this.commands.register(transport, options, programs, this.options);
     try {
       await this.adoptRuntimeRoot(transport, options);

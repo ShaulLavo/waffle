@@ -1,6 +1,5 @@
 import { controlLoad } from "./control.js";
 import { directoryHasProcessSibling } from "./directory.js";
-import { atomicsAdd, atomicsNotify, objectFreeze } from "./intrinsics.ts";
 import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
 import { requestSignal } from "./signals.js";
@@ -52,8 +51,8 @@ function addWakeListener(
   let listeners = registry.get(id);
   if (!listeners) registry.set(id, (listeners = new Set()));
   const listener = () => {
-    atomicsAdd(wake, 0, 1);
-    atomicsNotify(wake, 0);
+    Atomics.add(wake, 0, 1);
+    Atomics.notify(wake, 0);
   };
   listeners.add(listener);
   return () => {
@@ -355,7 +354,7 @@ export class ProcessRetirement {
       this.failRetirementFence(record, error);
     }
     const publish = () => {
-      const event = objectFreeze({
+      const event = Object.freeze({
         pid,
         parentPid: record.parentPid,
         job: record.job,

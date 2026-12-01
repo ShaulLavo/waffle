@@ -8,16 +8,7 @@ import {
   probeDirectoryProcess,
 } from "./directory.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import {
-  isInstance,
-  isSharedArrayBuffer,
-  isInt32Array,
-  Int32ArrayConstructor,
-  atomicsAdd,
-  atomicsNotify,
-  typedArrayBuffer,
-  typedArrayLength,
-} from "./intrinsics.ts";
+import { isNativeInt32Array, isSharedBuffer } from "../memory/wait-async.js";
 import {
   ExecutableFormatError,
   spawnError,
@@ -111,6 +102,8 @@ export interface SupervisorOptions extends ProcessRetirementOptions {
   staleImage?(pid: number, generation: number): void;
   /** Cleanup failures are diagnostics, never a reason to leave peers blocked or skip teardown. */
   onError?(error: unknown): void;
+  /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */
+  assertProgramsCoherent?(): void;
 }
 export interface RootProcessOptions extends SpawnReservation {
   /** Initial root cwd; omitted roots explicitly start at /. */
@@ -120,13 +113,10 @@ export interface RootProcessOptions extends SpawnReservation {
 }
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
-    isInstance(source, TaggedCells) || isInt32Array(source)
+    source instanceof TaggedCells || isNativeInt32Array(source)
       ? source
-      : new Int32ArrayConstructor(source ?? allocateSharedControl(4));
-  if (
-    !isSharedArrayBuffer(isInstance(word, TaggedCells) ? word.buffer : typedArrayBuffer(word)) ||
-    (isInstance(word, TaggedCells) ? word.length : typedArrayLength(word)) !== 1
-  )
+      : new Int32Array(source ?? allocateSharedControl(4));
+  if (!isSharedBuffer(word.buffer) || word.length !== 1)
     throw new TypeError("signal word must be one shared int32");
   return word;
 }
@@ -284,7 +274,7 @@ export class ProcessSupervisor {
     const image = record.image;
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1))
+    if (wake && (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1))
       throw new TypeError("access wake must be one shared int32");
     let owner = this.accesses.get(image);
     if (!owner) {
@@ -335,8 +325,8 @@ export class ProcessSupervisor {
     }
     request.result = result;
     if (request.wake) {
-      atomicsAdd(request.wake, 0, 1);
-      atomicsNotify(request.wake, 0);
+      Atomics.add(request.wake, 0, 1);
+      Atomics.notify(request.wake, 0);
     }
   }
   private access(pid: number, id: number): { owner: ProcessAccesses; request: AccessRequest } {
@@ -366,11 +356,11 @@ export class ProcessSupervisor {
     return caller;
   }
   private callerDirectory(caller: ProcessRecord): SharedArrayBuffer | undefined {
-    return isInstance(caller.outcome, OutcomeCell) ? caller.outcome.validity.buffer : undefined;
+    return caller.outcome instanceof OutcomeCell ? caller.outcome.validity.buffer : undefined;
   }
   private isLiveDirectoryRecord(record: ProcessRecord): boolean {
     return (
-      !isInstance(record.outcome, OutcomeCell) ||
+      !(record.outcome instanceof OutcomeCell) ||
       peekDirectoryProcess(record.outcome.validity.buffer, record.pid) !== undefined
     );
   }
@@ -401,7 +391,7 @@ export class ProcessSupervisor {
     if (target) {
       if (caller.rootPid === undefined || target.rootPid !== caller.rootPid)
         throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-      if (isInstance(target.outcome, OutcomeCell)) {
+      if (target.outcome instanceof OutcomeCell) {
         if (!peekDirectoryProcess(target.outcome.validity.buffer, pid))
           throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
         return (
@@ -558,19 +548,20 @@ export class ProcessSupervisor {
     return this.jobIsEmpty(job);
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("job wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerJobWake(jobId, wake);
   }
   registerJobCleanupWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("cleanup wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerCleanupWake(jobId, wake);
   }
   createRoot(options: RootProcessOptions = {}): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
+    this.options.assertProgramsCoherent?.();
     if (options.job !== undefined && this.table.job(options.job)?.jobLifetime === "caller-fatal")
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
     const initialCwd = options.cwd;
@@ -590,7 +581,7 @@ export class ProcessSupervisor {
             pid,
             options.foreground ?? true,
             options.job,
-            isInstance(options.outcome, OutcomeCell)
+            options.outcome instanceof OutcomeCell
               ? {
                   ownerPid: pid,
                   rootPid: pid,
@@ -623,12 +614,13 @@ export class ProcessSupervisor {
         revocations: new Set(),
         waiters: new Set(),
       },
-      isInstance(options.outcome, OutcomeCell),
+      options.outcome instanceof OutcomeCell,
     );
     this.retirement.trackConsumer(this.table.require(pid));
     return pid;
   }
   reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
+    this.options.assertProgramsCoherent?.();
     try {
       return this.reserveProcess(parentPid, spec, reservation, false);
     } catch (error) {
@@ -646,6 +638,7 @@ export class ProcessSupervisor {
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
   ): number {
+    this.options.assertProgramsCoherent?.();
     return this.reserveProcess(
       parentPid,
       spec,
@@ -884,6 +877,12 @@ export class ProcessSupervisor {
       this.retirement.finish(pid, settled);
       return Promise.resolve();
     }
+    try {
+      this.options.assertProgramsCoherent?.();
+    } catch (error) {
+      this.failStart(pid, error);
+      return Promise.resolve();
+    }
     record.state = "starting";
     record.image.starting = this.launch(record);
     return record.image.starting;
@@ -891,10 +890,12 @@ export class ProcessSupervisor {
   private async launch(record: ProcessRecord): Promise<void> {
     const image = record.image;
     try {
+      this.options.assertProgramsCoherent?.();
       const executable = await this.options.registry.resolve(
         image.request!.executable,
         image.request!.cwd,
         () => {
+          this.options.assertProgramsCoherent?.();
           if (record.result || record.revoked || readOutcome(record.outcome))
             throw new Error("process exited before executable admission completed");
         },
@@ -907,6 +908,7 @@ export class ProcessSupervisor {
         this.retirement.finish(record.pid, settled);
         return;
       }
+      this.options.assertProgramsCoherent?.();
       await this.launchResolved(record, image, executable);
     } catch (error) {
       if (this.imageActive(record, image)) this.imageFailure(record, image, error);
@@ -999,6 +1001,7 @@ export class ProcessSupervisor {
       discard(descriptors: DescriptorTable): void | Promise<void>;
     },
   ): ProcessReplacement {
+    this.options.assertProgramsCoherent?.();
     const record = this.accessOwner(pid);
     if (record.processKind === "thread" || this.retirement.hasProcessSibling(pid))
       throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
@@ -1243,7 +1246,7 @@ export class ProcessSupervisor {
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
-    if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("startup wake must be one shared int32");
     this.child(parentPid, pid);
     return this.retirement.registerStartWake(pid, wake);

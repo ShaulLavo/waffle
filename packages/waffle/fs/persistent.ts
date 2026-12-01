@@ -16,6 +16,7 @@ import {
   type CheckpointCost,
 } from "./storage/checkpoint-pressure.js";
 import { FilesystemError, PAGE, errno } from "./protocol.js";
+import { FileSizeLimitError, parseOptionalMaxBytes } from "./read-file.js";
 import {
   WRITE_FILE_DURABLE,
   durableWriteOwnerLost,
@@ -753,6 +754,17 @@ export class PersistentBackend extends MemoryBackend {
     }
     return this.ensureLoaded(handle);
   }
+  private assertPrepareReadFileLimit(
+    handle: FileHandle | undefined,
+    args: readonly unknown[],
+  ): void {
+    const maxBytes = parseOptionalMaxBytes(args[1]);
+    if (handle === undefined || maxBytes === undefined) return;
+    const node = this.fs.nodeForHandle(handle);
+    if (node.kind !== "file") return;
+    const size = this.shared.info(handle)?.size ?? node.size ?? node.data.byteLength;
+    if (size > maxBytes) throw new FileSizeLimitError(String(args[0]), maxBytes);
+  }
   private prepareOperation(operation: string, args: any[]): void | Promise<void> {
     this.assertAdmitting();
     if (operation === "rootedReadFile") {
@@ -770,6 +782,7 @@ export class PersistentBackend extends MemoryBackend {
       const access = operation === "read" || operation === "readFile" ? 4 : 2;
       if ((this.fs.permissions(handle).access & access) !== access) throw new FilesystemError(2);
     }
+    if (operation === "readFile") this.assertPrepareReadFileLimit(handle, args);
     if (handle !== undefined && operation === "writeFile" && !args[2]) {
       if (!(this.fs.permissions(handle).access & 2)) throw new FilesystemError(2);
     }

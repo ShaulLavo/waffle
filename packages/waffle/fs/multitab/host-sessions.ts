@@ -1,6 +1,7 @@
 import { PersistentBackend } from "../persistent.js";
 import { rootedBinding, rootedPath } from "../rooted.js";
 import { FilesystemError, errno as errorToErrno, pack } from "../protocol.js";
+import { parseOptionalMaxBytes } from "../read-file.js";
 import { WatchService } from "../watch/watch-service.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import {
@@ -992,7 +993,11 @@ export abstract class MultiTabHostSessions extends MultiTabHostLocal {
       if (msg.op === "readFile" || msg.op === "rootedReadFile") {
         const target: PeerFileRead =
           msg.op === "readFile"
-            ? { operation: msg.op, path: msg.args[0] as string }
+            ? {
+                operation: msg.op,
+                path: msg.args[0] as string,
+                maxBytes: parseOptionalMaxBytes(msg.args[1]),
+              }
             : {
                 operation: msg.op,
                 binding: rootedBinding(msg.args[0]),

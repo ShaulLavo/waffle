@@ -10,7 +10,6 @@ import type { SharedLinkPlan } from "../../link/image.js";
 import type { Headroom } from "../../memory/reservations.js";
 import { controlLoad } from "../../proc/control.js";
 import { directoryProcesses } from "../../proc/directory.js";
-import { atomicsLoad, BigInt64ArrayConstructor } from "../../proc/intrinsics.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
@@ -181,12 +180,12 @@ export class GroupMembership {
   }
 
   private groupIntentsSettled(directory: SharedArrayBuffer): boolean {
-    const domain = atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0);
+    const domain = Atomics.load(new BigInt64Array(directory, 8, 1), 0);
     const domainWords = new Uint32Array(directory, 8, 2);
     const lifetimeDomain = `${domainWords[0]}:${domainWords[1]}`;
     const sameDirectory = (source: ProcessObservationTransfer) =>
       source.kind === "directory" &&
-      atomicsLoad(new BigInt64ArrayConstructor(source.directory, 8, 1), 0) === domain;
+      Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;
     if (this.preparations.blocksAdmission(sameDirectory)) return false;

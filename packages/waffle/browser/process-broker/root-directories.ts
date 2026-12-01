@@ -1,6 +1,7 @@
 import { filesystemIdentity } from "./descriptor-transport.js";
 import type { FilesystemIdentity } from "../../fs/protocol.js";
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
+import { isNativeInt32Array } from "../../memory/wait-async.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
 import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
@@ -75,6 +76,10 @@ interface RootHost {
 
 /** Owns root reservations, adopted directories, and their bootstrap allocations. */
 export class RootDirectories {
+  #attachingRoot = false;
+  readonly assertCoherent = (): void => {
+    if (!this.#attachingRoot) this.options.assertProgramsCoherent?.();
+  };
   readonly #roots = new Map<number, WorkerProcessTransport>();
   readonly #reservedRoots = new Map<number, ReservedRoot>();
   readonly #completedRoots = new Set<number>();
@@ -87,7 +92,7 @@ export class RootDirectories {
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "reservations" | "table" | "identities"
+      "reservations" | "table" | "identities" | "assertProgramsCoherent"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -178,10 +183,19 @@ export class RootDirectories {
     };
   }
 
+  private attachAdmittedRoot(supervisor: ProcessSupervisor, options: RootProcessOptions): number {
+    this.#attachingRoot = true;
+    try {
+      return supervisor.createRoot(options);
+    } finally {
+      this.#attachingRoot = false;
+    }
+  }
+
   activateExisting(supervisor: ProcessSupervisor): void {
     for (const root of this.#reservedRoots.values())
       if (!supervisor.get(root.pid)) {
-        supervisor.createRoot(root);
+        this.attachAdmittedRoot(supervisor, root);
         supervisor.registerRevocation(root.pid, () => this.host.revokeController(root.pid));
       }
     for (const transport of this.#roots.values()) this.activateRuntime(supervisor, transport);
@@ -209,6 +223,7 @@ export class RootDirectories {
   /** Reserve an externally executed root without activating the optional supervisor. */
   reserve(root: RootProcessOptions, controller: ProcessController = {}): number {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
+    this.options.assertProgramsCoherent?.();
     const initialCwd = root.cwd;
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
     const pid = root.pid ?? this.options.identities.pid(),
@@ -278,6 +293,7 @@ export class RootDirectories {
     root: RootProcessOptions & { readonly memory: readonly MemoryDeclaration[] },
     controller: ProcessController = {},
   ): number {
+    this.options.assertProgramsCoherent?.();
     const ticket = this.options.reservations.admit({
       pid: root.pid ?? 0,
       executable: "external root",
@@ -301,6 +317,7 @@ export class RootDirectories {
 
   adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
+    this.options.assertProgramsCoherent?.();
     const cwd = checkedProcessCwd(transport.cwd);
     const state = workerProcessState(transport);
     if (this.host.controllerFor(state.pid))
@@ -402,7 +419,7 @@ export class RootDirectories {
   activateRuntime(supervisor: ProcessSupervisor, transport: WorkerProcessTransport): void {
     const state = workerProcessState(transport);
     if (!supervisor.get(state.pid))
-      supervisor.createRoot({
+      this.attachAdmittedRoot(supervisor, {
         observation: transport,
         pid: state.pid,
         job: state.job,
@@ -449,6 +466,6 @@ export class RootDirectories {
 
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value;
-  if (value instanceof Int32Array) return value;
+  if (isNativeInt32Array(value)) return value;
   return new Int32Array(value ?? allocateSharedControl(4));
 }

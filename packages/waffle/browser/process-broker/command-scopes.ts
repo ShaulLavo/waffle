@@ -16,7 +16,7 @@ import {
   isCollectedProcess,
   type directoryJob,
 } from "../../proc/directory.js";
-import { atomicsWaitAsync } from "../../proc/intrinsics.js";
+import { waitAsync } from "../../memory/wait-async.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { PipePublicationRegistry } from "../../proc/pipes.js";
 import type { CommandPrograms } from "../../proc/registry.js";
@@ -175,7 +175,7 @@ export class CommandScopes {
         if (transfer.pid === transport.pid && transfer.generation === staged)
           throw new Error("Exec transfer cleanup failed", { cause });
       }
-      await atomicsWaitAsync(state.wake, 0, expected).value;
+      await waitAsync(state.wake, 0, expected).value;
     }
   }
 

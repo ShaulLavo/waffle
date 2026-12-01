@@ -2,15 +2,7 @@ import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import {
-  Int32ArrayConstructor,
-  atomicsAdd,
-  atomicsLoad,
-  atomicsNotify,
-  atomicsWaitAsync,
-  isSharedArrayBuffer,
-  sharedArrayBufferByteLength,
-} from "./intrinsics.ts";
+import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
 import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
@@ -132,7 +124,7 @@ export class WorkerProcessBroker {
     check: async (sender, path, cwd, active, onCancel) => {
       const supervisor = await this.ready();
       active();
-      const wake = new Int32ArrayConstructor(allocateSharedControl(4));
+      const wake = new Int32Array(allocateSharedControl(4));
       const id = supervisor.accessStart(sender.pid, path, cwd, wake);
       if (id < 0) return id;
       let cancelled = false,
@@ -152,8 +144,8 @@ export class WorkerProcessBroker {
           )
             throw error;
         } finally {
-          atomicsAdd(wake, 0, 1);
-          atomicsNotify(wake, 0);
+          Atomics.add(wake, 0, 1);
+          Atomics.notify(wake, 0);
         }
       };
       onCancel(() => {
@@ -162,7 +154,7 @@ export class WorkerProcessBroker {
       });
       try {
         for (;;) {
-          const expected = atomicsLoad(wake, 0);
+          const expected = Atomics.load(wake, 0);
           if (cancelled) return -ProcessErrno.BADF;
           active();
           if (supervisor.accessReady(sender.pid, id)) {
@@ -171,7 +163,7 @@ export class WorkerProcessBroker {
             return result;
           }
           // No timeout: completion, cancellation and revocation all notify this word.
-          await atomicsWaitAsync(wake, 0, expected).value;
+          await waitAsync(wake, 0, expected).value;
         }
       } finally {
         stop();
@@ -475,8 +467,8 @@ export class WorkerProcessBroker {
     error?: unknown,
   ): void {
     if (
-      !isSharedArrayBuffer(message.completion) ||
-      sharedArrayBufferByteLength(message.completion) !== EXEC_COMPLETION_BYTES
+      !isSharedBuffer(message.completion) ||
+      message.completion.byteLength !== EXEC_COMPLETION_BYTES
     )
       return;
     publishExecCompletion(message.completion, result, error);
@@ -856,16 +848,16 @@ export class WorkerProcessBroker {
     root: WorkerProcessTransport,
     group: NonNullable<ReturnType<typeof findDirectoryJob>>,
   ): Promise<boolean> {
-    const wake = new Int32ArrayConstructor(root.directory, 4, 1);
+    const wake = new Int32Array(root.directory, 4, 1);
     for (;;) {
-      const expected = atomicsLoad(wake, 0);
+      const expected = Atomics.load(wake, 0);
       this.pump();
       if (this.supervisor!.jobRetired(group.id)) {
         const pending = loadUnlessCollected(group.pending);
         if (pending === undefined) return false;
         if (pending === 0) return true;
       }
-      await atomicsWaitAsync(wake, 0, expected).value;
+      await waitAsync(wake, 0, expected).value;
     }
   }
   private async rejectSpawn(

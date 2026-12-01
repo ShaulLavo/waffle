@@ -1,5 +1,4 @@
 import type { MemberLease } from "../../group/state.js";
-import { atomicsLoad, BigInt64ArrayConstructor, reflectApply } from "../../proc/intrinsics.js";
 import { captureNativeReturn, type ProcessObservationTransfer } from "../../proc/observation.js";
 import type { TerminalProcessLifetime } from "../../proc/terminal-lifetime.js";
 import type { ProcessHandle } from "../../proc/types.js";
@@ -141,7 +140,7 @@ export function nativeStopHandle(
   let attempted = false;
   const invoke = (): void | Promise<void> => {
     try {
-      return reflectApply(terminate, handle, []) as void | Promise<void>;
+      return Reflect.apply(terminate, handle, []) as void | Promise<void>;
     } finally {
       attempted = true;
       group?.stopRequested();
@@ -216,7 +215,7 @@ export function nativeStopHandle(
 
 export function observationKey(transfer: ProcessObservationTransfer): string {
   if (transfer.kind === "standalone") return `standalone:${transfer.domain}:${transfer.pid}`;
-  const domain = atomicsLoad(new BigInt64ArrayConstructor(transfer.directory, 8, 1), 0);
+  const domain = Atomics.load(new BigInt64Array(transfer.directory, 8, 1), 0);
   return `directory:${domain}:${transfer.slot}:${transfer.pid}`;
 }
 

@@ -1,10 +1,5 @@
 import { wakeDirectory } from "../../proc/directory.js";
-import {
-  atomicsWaitAsync,
-  isInstance,
-  observeRejectedPromise,
-  PromiseConstructor,
-} from "../../proc/intrinsics.js";
+import { waitAsync } from "../../memory/wait-async.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import {
@@ -220,7 +215,7 @@ export class RootDescendantPreparations {
         record.controller.abort();
         return;
       }
-      const waiting = atomicsWaitAsync(wake, 0, seen);
+      const waiting = waitAsync(wake, 0, seen);
       if (waiting.async) await waiting.value;
     }
   }
@@ -305,7 +300,7 @@ function notifyPreparationSettlement(
 ): void {
   const notification: unknown = hook.prepare.settled?.(descendant, completion);
   if (notification === undefined) return;
-  if (isInstance(notification, PromiseConstructor)) observeRejectedPromise(notification);
+  if (notification instanceof Promise) void notification.catch(() => {});
   throw new TypeError("preparation settlement must return undefined synchronously");
 }
 

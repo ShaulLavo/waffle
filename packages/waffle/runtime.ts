@@ -87,11 +87,13 @@ import type { FilesystemIdentity } from "./fs/protocol.js";
 import type { ProcessAdmissionObserver } from "./proc/admission.js";
 import type { RuntimeStartupObserver } from "./fs/startup.js";
 export type { RuntimeStartupStage, RuntimeStartupObserver } from "./fs/startup.js";
+export { FileSizeLimitError } from "./browser/shared-fs.js";
 export type {
   SharedFilesystemOptions,
   SharedFilesystemState,
   SharedFilesystemStatus,
   SharedFilesystemStateObserver,
+  ReadFileOptions,
   RemoveCondition,
   StatOptions,
   PathStat,
@@ -730,6 +732,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     spawn(executable, args, options) {
       assertLive();
+      programCollection.assertCoherent();
       const started = performance.now();
       const input = snapshotCommand(executable, { ...options, args, filesystem: "runtime-root" });
       let active: RunningCommand | undefined;
@@ -932,7 +935,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (disposed) return Promise.reject(new Error("Runtime is disposed"));
       if (activation) return activation;
       const pendingHost = Promise.resolve().then(async (): Promise<BrowserProcessBroker> => {
-        await programCollection.startup();
+        await programCollection.awaitStartupSettled();
+        programCollection.assertCoherent();
         const [activeRegistry, { ProcessTable }] = await Promise.all([
           getRegistry(),
           import("./proc/table.js"),
@@ -958,6 +962,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           observeOperations,
           notificationWorker: options.workers?.notification,
           memoryGroups: options.memoryGroups,
+          assertProgramsCoherent: () => programCollection.assertCoherent(),
           launchCommand: (context, capabilities) =>
             ownLaunch(async () => {
               const { runCommand } = await import("./proc/command-runner.js");
@@ -975,34 +980,51 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           : import("./browser/process-broker.js").then(
               ({ BrowserProcessBroker }) => new BrowserProcessBroker(hostOptions),
             ));
-        if (observeOperations) await created.prepareOperationDiagnostics();
         host = created;
+        if (observeOperations && !disposed) {
+          await prepareOperationDiagnostics(
+            created,
+            () => disposed,
+            () => {
+              if (host === created) host = undefined;
+            },
+          );
+        }
         return created;
       });
       ownedActivation = pendingHost;
-      activation = pendingHost.then((owner) => {
-        assertLive();
-        const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
-        const ready = async () => {
+      const pendingActivation = pendingHost.then(
+        (owner) => {
           assertLive();
-          const supervisor = await owner.ready();
-          assertLive();
-          let borrowed = supervisors.get(supervisor);
-          if (!borrowed) {
-            borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
-            supervisors.set(supervisor, borrowed);
+          const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
+          const ready = async () => {
+            assertLive();
+            const supervisor = await owner.ready();
+            assertLive();
+            let borrowed = supervisors.get(supervisor);
+            if (!borrowed) {
+              borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
+              supervisors.set(supervisor, borrowed);
+            }
+            return borrowed;
+          };
+          service = borrow<ProcessService>(
+            owner,
+            processCapabilities,
+            assertLive,
+            new Map([["ready", ready]]),
+          );
+          commandOwners.set(service, owner);
+          return service;
+        },
+        (error: unknown) => {
+          if (!host && !disposed && activation === pendingActivation) {
+            activation = undefined;
           }
-          return borrowed;
-        };
-        service = borrow<ProcessService>(
-          owner,
-          processCapabilities,
-          assertLive,
-          new Map([["ready", ready]]),
-        );
-        commandOwners.set(service, owner);
-        return service;
-      });
+          throw error;
+        },
+      );
+      activation = pendingActivation;
       return activation;
     },
     dispose() {
@@ -1183,6 +1205,29 @@ export type {
   RootDescendantPreparation,
   RootPreparationCompletion,
 } from "./browser/process-broker.js";
+
+async function prepareOperationDiagnostics(
+  created: BrowserProcessBroker,
+  isDisposed: () => boolean,
+  clearHost: () => void,
+): Promise<void> {
+  try {
+    await created.prepareOperationDiagnostics();
+  } catch (error) {
+    if (isDisposed()) throw error;
+    await disposeFailedBroker(created, error);
+    if (!isDisposed()) clearHost();
+    throw error;
+  }
+}
+
+async function disposeFailedBroker(created: BrowserProcessBroker, error: unknown): Promise<void> {
+  try {
+    await created.dispose();
+  } catch (cleanupError) {
+    throw new AggregateError([error, cleanupError], "Process activation cleanup failed");
+  }
+}
 
 function sharedPreparation(
   prepare: () => Promise<void>,

@@ -14,6 +14,19 @@ export function packageIdentity(pkg: ProgramPackage): object {
   return pkg;
 }
 
+/** Internal single-program package view preserving package identity while leaving
+ * shared package disposal to ProgramCollection's PackageOwner. */
+export function selectProgramPackage(pkg: ProgramPackage, program: PackageProgram): ProgramPackage {
+  const selected = {
+    ...pkg,
+    [identityKey]: packageIdentity(pkg),
+    programs: [program],
+    packages: undefined,
+    dispose: undefined,
+  };
+  return selected;
+}
+
 /** A selection retains each definition and its package's payload ownership. */
 export function defineProgramPackage<Package extends ProgramPackage>(
   pkg: Package,

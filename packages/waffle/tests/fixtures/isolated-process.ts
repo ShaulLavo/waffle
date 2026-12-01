@@ -6,6 +6,8 @@ import * as native from "../../proc/intrinsics.ts";
 
 const processRoot = fileURLToPath(new URL("../../proc/", import.meta.url));
 const controlCells = resolve(processRoot, "../core/control/cells.ts");
+const waitAsyncModule = resolve(processRoot, "../memory/wait-async.ts");
+const waitAsyncJsModule = resolve(processRoot, "../memory/wait-async.js");
 const require = createRequire(import.meta.url);
 const modules = readdirSync(processRoot).filter(
   (name) => name.endsWith(".ts") && name !== "intrinsics.ts",
@@ -68,10 +70,18 @@ export async function isolatedProcess() {
           }));
           build.onResolve({ filter: /^(?:\.\.?\/|\/)/ }, (args) => {
             const path = resolve(args.resolveDir || dirname(args.importer), args.path);
-            return path.startsWith(processRoot) || path === controlCells
+            return path.startsWith(processRoot) ||
+              path === controlCells ||
+              path === waitAsyncModule ||
+              path === waitAsyncJsModule
               ? undefined
               : { path, external: true };
           });
+          build.onLoad({ filter: /\/memory\/wait-async\.ts$/ }, () => ({
+            loader: "ts",
+            contents:
+              "export const waitAsync = __processIntrinsics.atomicsWaitAsync;\nexport const waitAsyncBigInt = __processIntrinsics.atomicsWaitAsyncBigInt;\nexport const isSharedBuffer = __processIntrinsics.isSharedArrayBuffer;\nexport const isNativeInt32Array = __processIntrinsics.isInt32Array;\n",
+          }));
           build.onLoad(
             { filter: /\/proc\/(?:intrinsics\.ts|intrinsics\/core\.ts|intrinsics\/host\.ts)$/ },
             () => ({

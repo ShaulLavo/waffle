@@ -2,12 +2,13 @@ import type { GuestLauncher, ProgramLoadState, Runtime } from "../runtime.js";
 import {
   installPrograms,
   ProgramConflictError,
+  ProgramRollbackError,
   type PackageProgram,
   type ProgramInstallation,
   type InstallProgramsOptions,
   type ProgramPackage,
 } from "./index.js";
-import { matchesProgram, packageIdentity, defineProgramPackage } from "./catalog.js";
+import { packageIdentity, selectProgramPackage } from "./catalog.js";
 
 export type ProgramMode = "onDemand" | "preload";
 export type ProgramState = ProgramLoadState | { readonly kind: "removed" };
@@ -57,6 +58,18 @@ interface ProgramHost {
   launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>;
 }
 
+interface LookupNode {
+  readonly member: Member;
+  prev?: LookupNode;
+  next?: LookupNode;
+}
+
+interface LookupBucket {
+  head?: LookupNode;
+  tail?: LookupNode;
+  readonly nodes: Map<Member, LookupNode>;
+}
+
 /** Page-owned metadata and installation lifetimes. Module promises remain in the registry. */
 export class ProgramCollection implements RuntimePrograms {
   readonly view: RuntimePrograms;
@@ -64,7 +77,9 @@ export class ProgramCollection implements RuntimePrograms {
   private registration: Promise<void> = Promise.resolve();
   private startupRegistration: Promise<void> = Promise.resolve();
   private readonly members = new Map<string, Member>();
+  private readonly byAliasOrBareName = new Map<string, LookupBucket>();
   private readonly owners = new Map<string, PackageOwner>();
+  private dirtyFailure: { readonly error: unknown } | undefined;
   private closed = false;
 
   constructor(
@@ -88,8 +103,12 @@ export class ProgramCollection implements RuntimePrograms {
     void this.ready.catch(() => {});
   }
 
-  startup(): Promise<void> {
-    return this.startupRegistration;
+  async awaitStartupSettled(): Promise<void> {
+    await this.startupRegistration.catch(() => {});
+  }
+
+  assertCoherent(): void {
+    if (this.dirtyFailure) throw this.dirtyFailure.error;
   }
   get path(): readonly string[] {
     return this.host.path();
@@ -142,8 +161,17 @@ export class ProgramCollection implements RuntimePrograms {
     if (this.closed || this.runtime.disposed) throw new Error("Runtime is disposed");
   }
 
+  private latchDirty(error: unknown): void {
+    const rollbackError =
+      error instanceof ProgramRollbackError
+        ? error
+        : new ProgramRollbackError([error], "Program rollback failed");
+    this.dirtyFailure ??= { error: rollbackError };
+  }
+
   private enqueue(packages: readonly ProgramPackage[]): Promise<void> {
     this.assertLive();
+    this.assertCoherent();
     const pending = this.registration.then(() => this.add(packages));
     this.registration = pending.catch(() => {});
     return pending;
@@ -152,9 +180,47 @@ export class ProgramCollection implements RuntimePrograms {
   private find(name: string): Member | undefined {
     const direct = this.members.get(name);
     if (direct) return direct;
-    for (const member of this.members.values())
-      if (matchesProgram(member.program, name)) return member;
-    return undefined;
+    return this.byAliasOrBareName.get(name)?.head?.member;
+  }
+
+  private indexMember(member: Member): void {
+    this.members.set(member.program.path, member);
+    this.addLookupKey(bareName(member.program.path), member);
+    for (const alias of member.program.aliases ?? []) this.addLookupKey(alias, member);
+  }
+
+  private unindexMember(member: Member): void {
+    if (this.members.get(member.program.path) === member) this.members.delete(member.program.path);
+    this.removeLookupKey(bareName(member.program.path), member);
+    for (const alias of member.program.aliases ?? []) this.removeLookupKey(alias, member);
+  }
+
+  private addLookupKey(key: string, member: Member): void {
+    let bucket = this.byAliasOrBareName.get(key);
+    if (!bucket) {
+      bucket = { nodes: new Map() };
+      this.byAliasOrBareName.set(key, bucket);
+    }
+    if (bucket.nodes.has(member)) return;
+    const node: LookupNode = { member, prev: bucket.tail };
+    if (bucket.tail) bucket.tail.next = node;
+    else bucket.head = node;
+    bucket.tail = node;
+    bucket.nodes.set(member, node);
+  }
+
+  private removeLookupKey(key: string, member: Member): void {
+    const bucket = this.byAliasOrBareName.get(key);
+    const node = bucket?.nodes.get(member);
+    if (!bucket || !node) return;
+    if (node.prev) node.prev.next = node.next;
+    else bucket.head = node.next;
+    if (node.next) node.next.prev = node.prev;
+    else bucket.tail = node.prev;
+    node.prev = undefined;
+    node.next = undefined;
+    bucket.nodes.delete(member);
+    if (bucket.nodes.size === 0) this.byAliasOrBareName.delete(key);
   }
 
   private select(target: ProgramPackage | string, selected: Set<Member>): void {
@@ -172,23 +238,39 @@ export class ProgramCollection implements RuntimePrograms {
 
   private async add(packages: readonly ProgramPackage[]): Promise<void> {
     this.assertLive();
+    this.assertCoherent();
     const fresh = this.plan(packages);
     try {
       for (const member of fresh) {
         await this.install(member);
       }
     } catch (error) {
-      await Promise.allSettled(fresh.map((member) => this.remove(member)));
-      throw error;
+      await this.rollbackMembers(fresh, error);
     }
+  }
+
+  private async rollbackMembers(fresh: readonly Member[], error: unknown): Promise<never> {
+    const settled = await Promise.allSettled(fresh.map((member) => this.remove(member)));
+    const cleanupErrors = settled.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (!cleanupErrors.length) throw error;
+    const extra = cleanupErrors.filter((other) => other !== error);
+    const rollbackError =
+      error instanceof ProgramRollbackError && !extra.length
+        ? error
+        : new ProgramRollbackError([error].concat(extra), "Program collection rollback failed");
+    this.latchDirty(rollbackError);
+    throw rollbackError;
   }
 
   private plan(packages: readonly ProgramPackage[]): Member[] {
     const fresh: Member[] = [];
     const claimed = new Map<string, Member>();
-    for (const pkg of packages) this.planPackage(pkg, fresh, claimed);
+    const stagedPackages = new Map<string, object>();
+    for (const pkg of packages) this.planPackage(pkg, fresh, claimed, stagedPackages);
     for (const member of fresh) {
-      this.members.set(member.program.path, member);
+      this.indexMember(member);
       const owner = this.owners.get(member.package.name) ?? {
         identity: packageIdentity(member.package),
         kind: "active",
@@ -205,25 +287,26 @@ export class ProgramCollection implements RuntimePrograms {
     pkg: ProgramPackage,
     fresh: Member[],
     claimed: Map<string, Member>,
-    selection = pkg.programs,
+    stagedPackages: Map<string, object>,
+    selection: readonly PackageProgram[] = pkg.programs,
   ): void {
     if (!selection.length) return;
     if (pkg.packages) {
-      for (const family of pkg.packages)
-        this.planPackage(
-          family,
-          fresh,
-          claimed,
-          family.programs.filter((program) => selection.includes(program)),
-        );
+      const selected = new Set(selection);
+      for (const family of pkg.packages) {
+        const matched = family.programs.filter((program) => selected.has(program));
+        this.planPackage(family, fresh, claimed, stagedPackages, matched);
+      }
       return;
     }
-    const staged = fresh.find((member) => member.package.name === pkg.name);
-    if (staged && packageIdentity(staged.package) !== packageIdentity(pkg))
+    const identity = packageIdentity(pkg);
+    const staged = stagedPackages.get(pkg.name);
+    if (staged !== undefined && staged !== identity)
       throw new ProgramConflictError(pkg.name, "different package identity");
     const owner = this.owners.get(pkg.name);
-    if (owner && (owner.identity !== packageIdentity(pkg) || owner.kind === "retiring"))
+    if (owner && (owner.identity !== identity || owner.kind === "retiring"))
       throw new ProgramConflictError(pkg.name, "different package owner");
+    stagedPackages.set(pkg.name, identity);
     for (const program of selection) this.planProgram(pkg, program, fresh, claimed);
   }
 
@@ -254,7 +337,7 @@ export class ProgramCollection implements RuntimePrograms {
       mode: "onDemand",
       state: { kind: "registered" },
       handle: Object.freeze({
-        name: program.path.slice(program.path.lastIndexOf("/") + 1),
+        name: bareName(program.path),
         path: program.path,
         aliases: Object.freeze((program.aliases ?? []).slice()),
         get mode() {
@@ -275,7 +358,7 @@ export class ProgramCollection implements RuntimePrograms {
     if (member.removal) return;
     member.installing = installPrograms(
       this.runtime,
-      [{ ...defineProgramPackage(member.package).pick(member.program.path), dispose: undefined }],
+      [selectProgramPackage(member.package, member.program)],
       {
         signal: member.admission.signal,
         launcher: this.options.launcher,
@@ -291,6 +374,7 @@ export class ProgramCollection implements RuntimePrograms {
 
   private async load(member: Member): Promise<void> {
     this.assertLive();
+    this.assertCoherent();
     if (member.removal || this.members.get(member.program.path) !== member)
       throw new Error("Program was removed");
     member.mode = "preload";
@@ -313,20 +397,40 @@ export class ProgramCollection implements RuntimePrograms {
   }
 
   private async retire(member: Member): Promise<void> {
+    try {
+      await this.disposeMemberInstallation(member);
+      const owner = this.owners.get(member.package.name);
+      owner?.members.delete(member);
+      if (owner && !owner.members.size) {
+        owner.kind = "retiring";
+        await owner.dispose?.();
+        this.owners.delete(member.package.name);
+      }
+      this.unindexMember(member);
+    } catch (error) {
+      this.latchDirty(error);
+      throw error;
+    }
+  }
+
+  private async disposeMemberInstallation(member: Member): Promise<void> {
     // Calling dispose before yielding closes admission synchronously for installed members.
     const disposal = member.installation?.dispose();
     await disposal;
-    const installation = await member.installing?.catch(() => undefined);
-    await installation?.dispose();
-    const owner = this.owners.get(member.package.name);
-    owner?.members.delete(member);
-    if (owner && !owner.members.size) {
-      owner.kind = "retiring";
-      await owner.dispose?.();
-      this.owners.delete(member.package.name);
+    if (!member.installing) return;
+    let installation: ProgramInstallation | undefined;
+    try {
+      installation = await member.installing;
+    } catch (error) {
+      if (error instanceof ProgramRollbackError) throw error;
+      return;
     }
-    if (this.members.get(member.program.path) === member) this.members.delete(member.program.path);
+    if (installation !== member.installation) await installation.dispose();
   }
+}
+
+function bareName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
 }
 
 function programView(owner: ProgramCollection): RuntimePrograms {
