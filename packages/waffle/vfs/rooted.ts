@@ -495,7 +495,7 @@ async function readFileAtomically(
           file: target.inode.fileIdentity,
           entry: target.entryVersion,
           content: rev.contentVersion,
-          metadata: target.inode.metadataVersion,
+          metadata: rev.metadataVersion,
         },
       };
     } finally {

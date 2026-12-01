@@ -213,13 +213,14 @@ const MAX_RETAINED_DIR_CURSORS = 256;
 interface RetainedCursorEntry {
   readonly inode: bigint;
   readonly entries: readonly DirectoryEntry[];
+  readonly onRelease: (() => void) | undefined;
   offset: number;
 }
 
 /**
  * Bounded retained directory snapshot cursor table shared by in-memory and virtual drivers.
- * Captures the directory listing once on first page, clones returned names, caps active
- * cursors, and releases entries automatically on exhaustion or explicit close.
+ * Captures (or borrows) the directory listing once on first page, clones returned names,
+ * caps active cursors, and invokes optional release hooks on exhaustion or explicit close.
  */
 export class RetainedDirCursorTable {
   private readonly cursors = new Map<number, RetainedCursorEntry>();
@@ -229,7 +230,10 @@ export class RetainedDirCursorTable {
     inode: bigint,
     cursor: DirectoryCursor,
     limit: number,
-    captureSnapshot: () => readonly DirectoryEntry[],
+    captureSnapshot: () => {
+      readonly entries: readonly DirectoryEntry[];
+      readonly onRelease?: () => void;
+    },
   ): DirectoryPage {
     const maxItems = clampDirPageLimit(limit);
     let handleId = cursor.handleId;
@@ -241,11 +245,14 @@ export class RetainedDirCursorTable {
       if (this.cursors.size >= MAX_RETAINED_DIR_CURSORS) {
         throw new VfsErrnoError(Errno.EMFILE, "Too many open directory cursors");
       }
-      const snapshot = captureSnapshot();
-      const start = findFirstIndexAfter(snapshot, (e) => e.name, cursor.afterName);
-      if (start >= snapshot.length) return { entries: [], nextCursor: undefined, done: true };
+      const captured = captureSnapshot();
+      const start = findFirstIndexAfter(captured.entries, (e) => e.name, cursor.afterName);
+      if (start >= captured.entries.length) {
+        captured.onRelease?.();
+        return { entries: [], nextCursor: undefined, done: true };
+      }
       handleId = this.nextId++;
-      state = { inode, entries: snapshot, offset: start };
+      state = { inode, entries: captured.entries, onRelease: captured.onRelease, offset: start };
       this.cursors.set(handleId, state);
     } else if (state.inode !== inode) {
       throw new VfsErrnoError(Errno.EINVAL, "Directory cursor belongs to a different directory");
@@ -261,6 +268,7 @@ export class RetainedDirCursorTable {
     const done = end >= state.entries.length;
     if (done) {
       this.cursors.delete(handleId!);
+      state.onRelease?.();
       return { entries, nextCursor: undefined, done: true };
     }
     const last = entries[entries.length - 1]!;
@@ -272,10 +280,95 @@ export class RetainedDirCursorTable {
   }
 
   close(cursor: DirectoryCursor): void {
-    if (cursor.handleId !== undefined) this.cursors.delete(cursor.handleId);
+    if (cursor.handleId === undefined) return;
+    const state = this.cursors.get(cursor.handleId);
+    if (!state) return;
+    this.cursors.delete(cursor.handleId);
+    state.onRelease?.();
   }
 
   clear(): void {
+    for (const state of this.cursors.values()) {
+      state.onRelease?.();
+    }
     this.cursors.clear();
+  }
+}
+
+interface BindingRecord<T> {
+  readonly key: string;
+  readonly value: T;
+  openRefs: number;
+}
+
+/** Refcounted, bounded inode binding table for virtual drivers (procfs/devfs). */
+export class BoundedBindingTable<T> {
+  private readonly keyToIno = new Map<string, bigint>();
+  private readonly inoToRecord = new Map<bigint, BindingRecord<T>>();
+  private nextIno: bigint;
+
+  constructor(
+    firstIno: bigint,
+    private readonly maxIdle = 256,
+  ) {
+    this.nextIno = firstIno;
+  }
+
+  intern(key: string, value: T): bigint {
+    const existing = this.keyToIno.get(key);
+    if (existing !== undefined) {
+      const rec = this.inoToRecord.get(existing)!;
+      this.inoToRecord.delete(existing);
+      this.inoToRecord.set(existing, rec);
+      return existing;
+    }
+    const ino = this.nextIno++;
+    this.keyToIno.set(key, ino);
+    this.inoToRecord.set(ino, { key, value, openRefs: 0 });
+    this.pruneIdle();
+    return ino;
+  }
+
+  get(ino: bigint): T | undefined {
+    return this.inoToRecord.get(ino)?.value;
+  }
+
+  retain(ino: bigint): void {
+    const rec = this.inoToRecord.get(ino);
+    if (rec) rec.openRefs++;
+  }
+
+  release(ino: bigint, isAlive: (value: T) => boolean): void {
+    const rec = this.inoToRecord.get(ino);
+    if (!rec) return;
+    rec.openRefs = Math.max(0, rec.openRefs - 1);
+    if (rec.openRefs > 0) return;
+    if (!isAlive(rec.value)) {
+      this.inoToRecord.delete(ino);
+      this.keyToIno.delete(rec.key);
+      return;
+    }
+    this.pruneIdle();
+  }
+
+  clear(): void {
+    this.keyToIno.clear();
+    this.inoToRecord.clear();
+  }
+
+  private pruneIdle(): void {
+    if (this.inoToRecord.size <= this.maxIdle) return;
+    let idleCount = 0;
+    for (const rec of this.inoToRecord.values()) {
+      if (rec.openRefs === 0) idleCount++;
+    }
+    if (idleCount <= this.maxIdle) return;
+    for (const [ino, rec] of this.inoToRecord) {
+      if (idleCount <= this.maxIdle) break;
+      if (rec.openRefs > 0) continue;
+      this.inoToRecord.delete(ino);
+      this.keyToIno.delete(rec.key);
+      idleCount--;
+    }
   }
 }

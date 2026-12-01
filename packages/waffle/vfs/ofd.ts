@@ -288,13 +288,16 @@ export function createOpenFileHandle(
       if (shared.refs > 0) return;
       host.locks.releaseAllForOfd(lockTarget(), shared.id);
       shared.closingFinal = true;
-      // Close PTY endpoint immediately so any parked PTY read settles and releases refs.
+      // Hold an in-flight pin across ptyHandle.close() so a parked read settling mid-close
+      // cannot release the mount/driver before endpoint shutdown completes.
+      shared.inFlightOps++;
       let closeError: unknown;
       try {
         await closePtyOnce(shared);
       } catch (err) {
         closeError = err;
       } finally {
+        shared.inFlightOps--;
         await finishFinalOfdRelease(host, shared);
       }
       if (closeError !== undefined) throw closeError;

@@ -165,6 +165,7 @@ export type WatchBatch =
 export interface ContentRoot {
   readonly inode: InodeId;
   readonly contentVersion: ContentVersion;
+  readonly metadataVersion: MetadataVersion;
   readonly size: bigint;
   readonly revisionToken: bigint;
 }

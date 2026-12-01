@@ -1,4 +1,10 @@
-import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
+import {
+  BoundedBindingTable,
+  RetainedDirCursorTable,
+  bytesEqual,
+  compareBytes,
+  parseDecimalUint,
+} from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
@@ -33,7 +39,7 @@ export interface ProcfsProcessSnapshot {
   readonly uid: number;
   readonly gid: number;
   readonly alive: boolean;
-  readonly generation?: bigint;
+  readonly generation: bigint;
   readonly comm: string;
   readonly cmdline: Uint8Array;
   readonly exePath: Uint8Array;
@@ -61,6 +67,13 @@ interface ProcBinding {
   readonly fd: number;
 }
 
+function requireProcGeneration(proc: ProcfsProcessSnapshot): bigint {
+  if (typeof proc.generation !== "bigint") {
+    throw new VfsErrnoError(Errno.EINVAL, "Procfs process snapshot requires bigint generation");
+  }
+  return proc.generation;
+}
+
 let nextProcfsId = 1;
 
 /** Read-only virtual /proc filesystem with generation-bound process identity (Spec Section 4.3). */
@@ -73,9 +86,7 @@ export class ProcfsDriver implements FilesystemDriver {
 
   private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly dirCursors = new RetainedDirCursorTable();
-  private readonly keyToIno = new Map<string, InodeId>();
-  private readonly inoToBinding = new Map<InodeId, ProcBinding>();
-  private nextIno = 100n;
+  private readonly bindings = new BoundedBindingTable<ProcBinding>(100n);
 
   constructor(
     private readonly hooks: ProcfsHooks,
@@ -161,37 +172,43 @@ export class ProcfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     if (inode === INO_ROOT) {
-      return this.dirCursors.readPage(inode, cursor, limit, () => this.snapshotRootEntries());
+      return this.dirCursors.readPage(inode, cursor, limit, () => ({
+        entries: this.snapshotRootEntries(),
+      }));
     }
     const binding = this.requireBinding(inode);
     const proc = this.requireLiveProcess(binding.pid, binding.generation);
-    const gen = proc.generation ?? 1n;
+    const gen = requireProcGeneration(proc);
     if (binding.tag === "dir") {
-      return this.dirCursors.readPage(inode, cursor, limit, () => [
-        {
-          name: new Uint8Array(NAME_CMDLINE),
-          ino: this.internIno(proc.pid, gen, "cmdline", 0),
-          kind: "file",
-        },
-        {
-          name: new Uint8Array(NAME_EXE),
-          ino: this.internIno(proc.pid, gen, "exe", 0),
-          kind: "symlink",
-        },
-        {
-          name: new Uint8Array(NAME_FD),
-          ino: this.internIno(proc.pid, gen, "fd_dir", 0),
-          kind: "directory",
-        },
-        {
-          name: new Uint8Array(NAME_STATUS),
-          ino: this.internIno(proc.pid, gen, "status", 0),
-          kind: "file",
-        },
-      ]);
+      return this.dirCursors.readPage(inode, cursor, limit, () => ({
+        entries: [
+          {
+            name: new Uint8Array(NAME_CMDLINE),
+            ino: this.internIno(proc.pid, gen, "cmdline", 0),
+            kind: "file",
+          },
+          {
+            name: new Uint8Array(NAME_EXE),
+            ino: this.internIno(proc.pid, gen, "exe", 0),
+            kind: "symlink",
+          },
+          {
+            name: new Uint8Array(NAME_FD),
+            ino: this.internIno(proc.pid, gen, "fd_dir", 0),
+            kind: "directory",
+          },
+          {
+            name: new Uint8Array(NAME_STATUS),
+            ino: this.internIno(proc.pid, gen, "status", 0),
+            kind: "file",
+          },
+        ],
+      }));
     }
     if (binding.tag === "fd_dir") {
-      return this.dirCursors.readPage(inode, cursor, limit, () => this.snapshotFdEntries(proc));
+      return this.dirCursors.readPage(inode, cursor, limit, () => ({
+        entries: this.snapshotFdEntries(proc),
+      }));
     }
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
@@ -213,12 +230,21 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   releaseRevision(): void {}
-  retainOpen(): void {}
-  releaseOpen(): void {}
+
+  retainOpen(inode: InodeId): void {
+    this.bindings.retain(inode);
+  }
+
+  releaseOpen(inode: InodeId): void {
+    this.bindings.release(inode, (binding) => {
+      const proc = this.hooks.getProcess(binding.pid);
+      return Boolean(proc && proc.alive && proc.generation === binding.generation);
+    });
+  }
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
     if (inode === INO_ROOT) return undefined;
-    const binding = this.inoToBinding.get(inode);
+    const binding = this.bindings.get(inode);
     if (!binding) return undefined;
     if (binding.tag === "dir") {
       return { parent: INO_ROOT, name: utf8Encoder.encode(String(binding.pid)) };
@@ -241,21 +267,16 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async release(): Promise<void> {
     this.dirCursors.clear();
+    this.bindings.clear();
   }
 
   private internIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
     const key = `${pid}:${generation.toString(16)}:${tag}:${fd}`;
-    let ino = this.keyToIno.get(key);
-    if (ino === undefined) {
-      ino = this.nextIno++;
-      this.keyToIno.set(key, ino);
-      this.inoToBinding.set(ino, { pid, generation, tag, fd });
-    }
-    return ino;
+    return this.bindings.intern(key, { pid, generation, tag, fd });
   }
 
   private requireBinding(ino: InodeId): ProcBinding {
-    const binding = this.inoToBinding.get(ino);
+    const binding = this.bindings.get(ino);
     if (!binding) throw new VfsErrnoError(Errno.ENOENT, "Unknown procfs inode");
     return binding;
   }
@@ -272,7 +293,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (pid === undefined || pid <= 0 || pid > MAX_PROC_PID) return undefined;
     const proc = this.hooks.getProcess(pid);
     if (!proc || !proc.alive) return undefined;
-    const gen = proc.generation ?? 1n;
+    const gen = requireProcGeneration(proc);
     const ino = this.internIno(pid, gen, "dir", 0);
     return {
       inode: this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, gen),
@@ -281,7 +302,7 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   private lookupPidDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
-    const gen = proc.generation ?? 1n;
+    const gen = requireProcGeneration(proc);
     let tag: ProcTag | undefined;
     if (bytesEqual(name, NAME_EXE)) tag = "exe";
     else if (bytesEqual(name, NAME_STATUS)) tag = "status";
@@ -300,7 +321,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (fdNum === undefined || fdNum > MAX_PROC_FD) return undefined;
     const entry = proc.fds.find((item) => item.fd === fdNum);
     if (!entry) return undefined;
-    const gen = proc.generation ?? 1n;
+    const gen = requireProcGeneration(proc);
     const ino = this.internIno(proc.pid, gen, "fd_entry", fdNum);
     return {
       inode: this.makeRecord(
@@ -381,7 +402,7 @@ export class ProcfsDriver implements FilesystemDriver {
       if (!proc || !proc.alive) continue;
       items.push({
         name: utf8Encoder.encode(String(pid)),
-        ino: this.internIno(pid, proc.generation ?? 1n, "dir", 0),
+        ino: this.internIno(pid, requireProcGeneration(proc), "dir", 0),
         kind: "directory",
       });
     }
@@ -389,7 +410,7 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   private snapshotFdEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
-    const gen = proc.generation ?? 1n;
+    const gen = requireProcGeneration(proc);
     const items: DirectoryEntry[] = [];
     for (const entry of proc.fds) {
       if (!Number.isInteger(entry.fd) || entry.fd < 0 || entry.fd > MAX_PROC_FD) continue;
@@ -418,7 +439,7 @@ export class ProcfsDriver implements FilesystemDriver {
 
   private requireLiveProcess(pid: number, generation: bigint): ProcfsProcessSnapshot {
     const proc = this.hooks.getProcess(pid);
-    if (!proc || !proc.alive || (proc.generation ?? 1n) !== generation) {
+    if (!proc || !proc.alive || requireProcGeneration(proc) !== generation) {
       throw new VfsErrnoError(Errno.ENOENT, "Process does not exist");
     }
     return proc;

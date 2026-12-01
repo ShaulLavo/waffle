@@ -309,6 +309,9 @@ export class VfsWatchManager {
     event: MutationWatchEvent,
     snapshot: { readonly parentLinks: readonly ParentLink[] | undefined },
   ): Promise<WatchChange[] | "overflow"> {
+    if (event.inode !== sub.rootInode && sub.isCoveredInView?.(event.inode)) {
+      return [];
+    }
     if (event.kind === "rename") {
       return this.projectRename(sub, event);
     }

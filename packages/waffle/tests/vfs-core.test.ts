@@ -1234,6 +1234,158 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await d2Cap.close();
     await vfs.unmount(dm2.id);
 
+    // R3 #1: Parked PTY read settling during ptyHandle.close() must NOT release mount early!
+    let ptyReleaseGuard = false;
+    let finishClose!: () => void;
+    let driverReleasedEarly = false;
+    let parkedResolve2!: (n: number) => void;
+    const shutdownDev = new DevfsDriver({
+      hooks: {
+        openPtmx: async () => ({
+          id: 2,
+          read: () =>
+            new Promise<number>((resolve) => {
+              parkedResolve2 = resolve;
+            }),
+          write: async (b) => b.byteLength,
+          close: async () => {
+            parkedResolve2(0); // settle parked read BEFORE close finishes!
+            await new Promise<void>((resolve) => {
+              finishClose = resolve;
+            });
+            ptyReleaseGuard = true;
+          },
+        }),
+      },
+    });
+    const origShutdownRel = shutdownDev.release.bind(shutdownDev);
+    shutdownDev.release = async () => {
+      if (!ptyReleaseGuard) driverReleasedEarly = true;
+      await origShutdownRel();
+    };
+    const sdMnt = await vfs.mount({ at: "/sddev", driver: shutdownDev, createMountPoint: true });
+    const sdFd = await vfs.openPath("/sddev/ptmx", { access: "readwrite" });
+    const sdRead = sdFd.read(new Uint8Array(8));
+    await vfs.unmount(sdMnt.id, { detach: true });
+    const sdClose = sdFd.close();
+    await sdRead;
+    expect(driverReleasedEarly).toBe(false);
+    finishClose();
+    await sdClose;
+    expect(ptyReleaseGuard).toBe(true);
+    expect(driverReleasedEarly).toBe(false);
+
+    // R3 #2: Bind watcher does NOT receive metadata changes on a covered directory itself!
+    await root.mkdir("mview/covered", { recursive: true });
+    const mvSrc = await vfs.openRoot("/mview");
+    const mvBind = await vfs.bindMount(mvSrc, "/mvbind", {
+      readOnly: false,
+      createMountPoint: true,
+    });
+    const mvNested = await vfs.mount({
+      at: "/mvbind/covered",
+      driver: new TmpfsDriver({ budget: vfs.tmpfsBudget }),
+    });
+    const mvBindCap = await vfs.openRoot("/mvbind");
+    const mvIter = mvBindCap.watch({ recursive: true })[Symbol.asyncIterator]();
+    await mvSrc.chmod("covered", 0o700); // hidden by mvNested -> must NOT appear on mvBindCap!
+    const visFile = await mvSrc.open("seen.txt", { access: "write", create: true });
+    await visFile.close();
+    const mvFirst = await mvIter.next();
+    expect(mvFirst.done).toBe(false);
+    if (!mvFirst.done && mvFirst.value.kind === "changes") {
+      expect(dec.decode(mvFirst.value.changes[0]!.path)).toBe("seen.txt");
+    }
+    await vfs.unmount(mvNested.id);
+    await mvBindCap.close();
+    await vfs.unmount(mvBind.id);
+    await mvSrc.close();
+
+    // R3 #3: 32 cursors over a shared tmpfs directory reuse one CoW snapshot within budget!
+    await root.mkdir("shared-snap");
+    for (let i = 0; i < 64; i++) {
+      const f = await root.open(`shared-snap/f-${String(i).padStart(3, "0")}`, {
+        access: "write",
+        create: true,
+      });
+      await f.close();
+    }
+    const usedBeforeCursors = vfs.tmpfsBudget.used;
+    const iters = Array.from({ length: 32 }, () =>
+      root.readdir("shared-snap", { pageEntries: 1 })[Symbol.asyncIterator](),
+    );
+    for (const it of iters) {
+      const first = await it.next();
+      expect(first.done).toBe(false);
+    }
+    // Single shared snapshot charged ONCE (64 * (32 + 5) = 2368 B), NOT 32x!
+    expect(vfs.tmpfsBudget.used - usedBeforeCursors).toBe(64 * (32 + 5));
+    for (const it of iters) await it.return?.();
+    expect(vfs.tmpfsBudget.used).toBe(usedBeforeCursors);
+
+    // R3 #4: readFile captures contentVersion and metadataVersion from the same revision!
+    const raceDriver = new TmpfsDriver({ budget: vfs.tmpfsBudget });
+    const raceMnt = await vfs.mount({ at: "/vrace", driver: raceDriver, createMountPoint: true });
+    const raceRoot = await vfs.openRoot("/vrace");
+    const initFd = await raceRoot.open("f.txt", { access: "write", create: true, truncate: true });
+    await initFd.write(enc.encode("before"));
+    await initFd.close();
+    const origCap = raceDriver.captureRevision.bind(raceDriver);
+    let injected = false;
+    raceDriver.captureRevision = async (ctx, ino) => {
+      if (!injected) {
+        injected = true;
+        const wfd = await raceRoot.open("f.txt", { access: "write", truncate: true });
+        await wfd.write(enc.encode("after-write"));
+        await wfd.close();
+      }
+      return origCap(ctx, ino);
+    };
+    const racedRead = await raceRoot.readFile("f.txt");
+    const afterStat = await raceRoot.stat("f.txt");
+    expect(dec.decode(racedRead.bytes)).toBe("after-write");
+    expect(racedRead.version.content).toBe(afterStat.version.content);
+    expect(racedRead.version.metadata).toBe(afterStat.version.metadata);
+    await raceRoot.chmod("f.txt", 0o600, { ifVersion: racedRead.version });
+    await raceRoot.close();
+    await vfs.unmount(raceMnt.id);
+
+    // R3 #5: Procfs/devfs reject missing generation and bound idle generation cache!
+    const badProc = new ProcfsDriver({
+      listPids: () => [5],
+      getProcess: () =>
+        ({
+          pid: 5,
+          ppid: 1,
+          uid: 0,
+          gid: 0,
+          alive: true,
+          comm: "bad",
+          cmdline: new Uint8Array(0),
+          exePath: new Uint8Array(0),
+          fds: [],
+        }) as unknown as ProcfsProcessSnapshot,
+    });
+    const bpMnt = await vfs.mount({ at: "/badproc", driver: badProc, createMountPoint: true });
+    await expectErrno(vfs.statPath("/badproc/5"), Errno.EINVAL);
+    await vfs.unmount(bpMnt.id);
+
+    let ptsGen = 1n;
+    const boundedDev = new DevfsDriver({
+      hooks: {
+        listPts: () => [{ id: 0, generation: ptsGen, uid: 0, gid: 0, mode: 0o620 }],
+      },
+    });
+    const bdMnt = await vfs.mount({ at: "/bdev", driver: boundedDev, createMountPoint: true });
+    for (let i = 0; i < 320; i++) {
+      ptsGen = BigInt(i + 1);
+      await vfs.statPath("/bdev/pts/0");
+    }
+    // After 320 generations, idle bindings were pruned without failing active lookups
+    const latestPts = await vfs.statPath("/bdev/pts/0");
+    expect(latestPts.kind).toBe("device");
+    await vfs.unmount(bdMnt.id);
+
     await root.close();
   });
 });

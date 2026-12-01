@@ -9,6 +9,7 @@ import {
   type CallerContext,
   type ContentRoot,
   type DirectoryCursor,
+  type DirectoryEntry,
   type DirectoryPage,
   type EntryVersion,
   type FilesystemDriver,
@@ -76,6 +77,12 @@ interface TmpDirEntry {
   readonly entryVersion: bigint;
 }
 
+interface CowDirSnapshot {
+  readonly entries: readonly DirectoryEntry[];
+  refs: number;
+  chargedBytes: number;
+}
+
 interface TmpInode {
   readonly ino: InodeId;
   readonly kind: NodeKind;
@@ -98,6 +105,7 @@ interface TmpInode {
   readonly pages: Map<number, CowPage>;
   readonly entries: Map<string, TmpDirEntry>;
   readonly sortedEntries: TmpDirEntry[];
+  sharedSnapshot: CowDirSnapshot | undefined;
   dirParent: ParentLink | undefined;
   readonly parentLinks: Map<string, ParentLink>;
   symlinkTarget: Uint8Array | undefined;
@@ -213,6 +221,7 @@ export class TmpfsDriver implements FilesystemDriver {
       pages: new Map(),
       entries: new Map(),
       sortedEntries: [],
+      sharedSnapshot: undefined,
       dirParent: undefined,
       parentLinks: new Map(),
       symlinkTarget: undefined,
@@ -295,13 +304,44 @@ export class TmpfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     const dir = this.requireDirectory(inode);
-    return this.dirCursors.readPage(inode, cursor, limit, () =>
-      dir.sortedEntries.map((item) => ({
-        name: new Uint8Array(item.name),
-        ino: item.inode.ino,
-        kind: item.inode.kind,
-      })),
-    );
+    return this.dirCursors.readPage(inode, cursor, limit, () => this.acquireDirSnapshot(dir));
+  }
+
+  private acquireDirSnapshot(dir: TmpInode): {
+    readonly entries: readonly DirectoryEntry[];
+    readonly onRelease: () => void;
+  } {
+    let snap = dir.sharedSnapshot;
+    if (!snap) {
+      // Share one immutable view per dirRevision without copying entry name bytes;
+      // charge TmpfsBudget for the snapshot table and release when all cursors drop it.
+      let chargedBytes = 0;
+      const entries: DirectoryEntry[] = dir.sortedEntries.map((item) => {
+        chargedBytes += 32 + item.name.byteLength;
+        return {
+          name: item.name,
+          ino: item.inode.ino,
+          kind: item.inode.kind,
+        };
+      });
+      this.budget.reserve(chargedBytes);
+      snap = { entries, refs: 0, chargedBytes };
+      dir.sharedSnapshot = snap;
+    }
+    snap.refs++;
+    const held = snap;
+    return {
+      entries: held.entries,
+      onRelease: () => {
+        held.refs--;
+        if (held.refs > 0) return;
+        if (dir.sharedSnapshot === held) dir.sharedSnapshot = undefined;
+        if (held.chargedBytes > 0) {
+          this.budget.release(held.chargedBytes);
+          held.chargedBytes = 0;
+        }
+      },
+    };
   }
 
   closeDirectoryCursor(cursor: DirectoryCursor): void {
@@ -353,6 +393,7 @@ export class TmpfsDriver implements FilesystemDriver {
     }
     const token = this.nextRevisionToken++;
     const contentVersion = this.formatContentVersion(node.contentSeq);
+    const metadataVersion = this.formatMetadataVersion(node.metadataSeq);
     node.revisionRefs++;
     this.revisions.set(token, {
       inode: node.ino,
@@ -360,7 +401,13 @@ export class TmpfsDriver implements FilesystemDriver {
       size: node.size,
       pages,
     });
-    return { inode: node.ino, contentVersion, size: node.size, revisionToken: token };
+    return {
+      inode: node.ino,
+      contentVersion,
+      metadataVersion,
+      size: node.size,
+      revisionToken: token,
+    };
   }
 
   releaseRevision(revision: ContentRoot): void {
@@ -999,6 +1046,15 @@ export class TmpfsDriver implements FilesystemDriver {
     dir.metadataSeq++;
     dir.mtimeNs = now;
     dir.ctimeNs = now;
+    // Detach cached directory snapshot so active cursors keep their immutable view while
+    // new cursors observe the updated directory without cloning per cursor.
+    if (dir.sharedSnapshot) {
+      if (dir.sharedSnapshot.refs === 0 && dir.sharedSnapshot.chargedBytes > 0) {
+        this.budget.release(dir.sharedSnapshot.chargedBytes);
+        dir.sharedSnapshot.chargedBytes = 0;
+      }
+      dir.sharedSnapshot = undefined;
+    }
   }
 
   private createInode(kind: NodeKind, mode: number, uid: number, gid: number): TmpInode {
@@ -1026,6 +1082,7 @@ export class TmpfsDriver implements FilesystemDriver {
       pages: new Map(),
       entries: new Map(),
       sortedEntries: [],
+      sharedSnapshot: undefined,
       dirParent: undefined,
       parentLinks: new Map(),
       symlinkTarget: undefined,
