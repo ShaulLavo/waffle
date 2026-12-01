@@ -1,0 +1,355 @@
+export type BytePath = string | Uint8Array;
+export type InodeId = bigint;
+export type MountId = string;
+export type VolumeId = string;
+export type OperationId = string;
+export type FileIdentity = string;
+export type ContentVersion = string;
+export type MetadataVersion = string;
+export type NamespaceVersion = string;
+export type Durability = "visible" | "durable";
+
+export const NAME_MAX = 255;
+export const PATH_MAX = 4096;
+export const SYMLOOP_MAX = 40;
+export const BLOCK_SIZE = 4096;
+export const DEFAULT_READ_FILE_MAX_BYTES = 1024 * 1024;
+export const DEFAULT_TMPFS_MAX_BYTES = 8 * 1024 * 1024;
+
+export type NodeKind = "file" | "directory" | "symlink" | "socket" | "fifo" | "device";
+
+export interface InodeVersion {
+  readonly file: FileIdentity;
+  readonly content: ContentVersion;
+  readonly metadata: MetadataVersion;
+}
+
+export interface EntryVersion extends InodeVersion {
+  readonly entry: NamespaceVersion;
+}
+
+export interface InodeStat {
+  readonly kind: NodeKind;
+  readonly dev: bigint;
+  readonly ino: InodeId;
+  readonly nlink: bigint;
+  readonly size: bigint;
+  readonly blocks: bigint;
+  readonly mode: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly atimeNs: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly version: InodeVersion;
+}
+
+export interface PathStat extends InodeStat {
+  readonly version: EntryVersion;
+}
+
+export interface DirectoryEntry {
+  readonly name: Uint8Array;
+  readonly ino: InodeId;
+  readonly kind: NodeKind;
+}
+
+export interface DirectoryCursor {
+  readonly cookie: bigint;
+}
+
+export interface DirectoryPage {
+  readonly entries: readonly DirectoryEntry[];
+  readonly nextCookie: bigint | undefined;
+  readonly done: boolean;
+}
+
+export interface CommitReceipt {
+  readonly kind: "durable";
+  readonly volume: VolumeId;
+  readonly commit: bigint;
+  readonly throughMutation: bigint;
+}
+
+export interface VolatileBarrier {
+  readonly kind: "volatile";
+  readonly throughMutation: bigint;
+}
+
+export type SyncResult = CommitReceipt | VolatileBarrier;
+
+export interface MountFlags {
+  readonly readOnly: boolean;
+  readonly noexec: boolean;
+  readonly nodev: boolean;
+}
+
+export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind";
+
+export interface MountInfo {
+  readonly id: MountId;
+  readonly at: Uint8Array;
+  readonly type: MountType;
+  readonly readOnly: boolean;
+  readonly volume?: VolumeId;
+}
+
+export interface CallerContext {
+  readonly pid: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly umask: number;
+  readonly groups?: readonly number[];
+  readonly signal?: AbortSignal;
+}
+
+export const ROOT_CALLER: CallerContext = Object.freeze({
+  pid: 1,
+  uid: 0,
+  gid: 0,
+  umask: 0o022,
+});
+
+export interface OpenOptions {
+  readonly access: "read" | "write" | "readwrite";
+  readonly create?: boolean;
+  readonly exclusive?: boolean;
+  readonly truncate?: boolean;
+  readonly append?: boolean;
+  readonly sync?: boolean;
+  readonly noFollow?: boolean;
+  readonly mode?: number;
+}
+
+export interface LockRequest {
+  readonly style: "flock" | "posix" | "ofd";
+  readonly type: "shared" | "exclusive" | "unlock";
+  readonly start?: bigint;
+  readonly length?: bigint;
+  readonly wait?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface LockConflict {
+  readonly type: "shared" | "exclusive";
+  readonly pid: number;
+  readonly start: bigint;
+  readonly length: bigint;
+}
+
+export interface RootOptions {
+  readonly binding?: "entry" | "inode";
+  readonly absoluteSymlinks?: "in-root" | "reject";
+}
+
+export interface WatchChange {
+  readonly kind: "create" | "remove" | "modify" | "metadata" | "rename";
+  readonly entryKind: NodeKind;
+  readonly path: Uint8Array;
+  readonly from?: Uint8Array;
+  readonly file: FileIdentity;
+}
+
+export type WatchBatch =
+  | {
+      readonly kind: "changes";
+      readonly mutation: bigint;
+      readonly changes: readonly WatchChange[];
+    }
+  | { readonly kind: "durable"; readonly receipt: CommitReceipt }
+  | { readonly kind: "gap"; readonly reason: "overflow" | "reopened" | "replaced" };
+
+export interface ContentRoot {
+  readonly inode: InodeId;
+  readonly contentVersion: ContentVersion;
+  readonly size: bigint;
+  readonly revisionToken: bigint;
+}
+
+export interface ParentLink {
+  readonly parent: InodeId;
+  readonly name: Uint8Array;
+}
+
+export interface InodeRecord {
+  readonly ino: InodeId;
+  readonly dev: bigint;
+  readonly kind: NodeKind;
+  readonly mode: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly nlink: bigint;
+  readonly size: bigint;
+  readonly blocks: bigint;
+  readonly atimeNs: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+  readonly metadataVersion: MetadataVersion;
+  readonly dirRevision: bigint;
+  readonly inodeSealed: boolean;
+  readonly treeSealed: boolean;
+  readonly magicLink?: boolean;
+  readonly deviceId?: string;
+}
+
+export interface LookupResult {
+  readonly inode: InodeRecord;
+  readonly entryVersion: NamespaceVersion;
+}
+
+export interface ReadlinkResult {
+  readonly target: Uint8Array;
+  readonly magicLink: boolean;
+  readonly directTarget?: { readonly mountId: MountId; readonly inode: InodeId };
+}
+
+export type PreparedMutation =
+  | {
+      readonly kind: "create";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+      readonly nodeKind: "file" | "directory" | "fifo" | "socket";
+      readonly mode: number;
+      readonly uid: number;
+      readonly gid: number;
+      readonly exclusive: boolean;
+    }
+  | {
+      readonly kind: "symlink";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+      readonly target: Uint8Array;
+      readonly uid: number;
+      readonly gid: number;
+    }
+  | {
+      readonly kind: "link";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+      readonly targetIno: InodeId;
+    }
+  | {
+      readonly kind: "unlink";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+      readonly expectEntry?: NamespaceVersion;
+      readonly expectFile?: FileIdentity;
+    }
+  | {
+      readonly kind: "rmdir";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+    }
+  | {
+      readonly kind: "rename";
+      readonly fromParent: InodeId;
+      readonly fromName: Uint8Array;
+      readonly toParent: InodeId;
+      readonly toName: Uint8Array;
+      readonly noReplace: boolean;
+      readonly exchange: boolean;
+    }
+  | {
+      readonly kind: "write";
+      readonly inode: InodeId;
+      readonly offset: bigint;
+      readonly bytes: Uint8Array;
+      readonly append: boolean;
+    }
+  | {
+      readonly kind: "truncate";
+      readonly inode: InodeId;
+      readonly size: bigint;
+    }
+  | {
+      readonly kind: "chmod";
+      readonly inode: InodeId;
+      readonly mode: number;
+      readonly expectMetadata?: MetadataVersion;
+      readonly expectContent?: ContentVersion;
+    }
+  | {
+      readonly kind: "setTimes";
+      readonly inode: InodeId;
+      readonly atimeNs?: bigint;
+      readonly mtimeNs?: bigint;
+    }
+  | {
+      readonly kind: "replaceSymlink";
+      readonly parent: InodeId;
+      readonly name: Uint8Array;
+      readonly target: Uint8Array;
+      readonly uid: number;
+      readonly gid: number;
+      readonly exclusive: boolean;
+      readonly expectEntry?: EntryVersion;
+    };
+
+export interface AppliedMutation {
+  readonly mutationSeq: bigint;
+  readonly inode?: InodeRecord;
+  readonly entryVersion?: NamespaceVersion;
+  readonly bytesWritten?: number;
+  readonly newOffset?: bigint;
+  readonly removed?: boolean;
+  readonly replacedInode?: InodeRecord;
+}
+
+/**
+ * Canonical driver boundary (Spec Section 3.2).
+ * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
+ * drivers own inode/directory storage and backing I/O.
+ */
+export interface FilesystemDriver {
+  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs";
+  readonly volumeId: VolumeId;
+  readonly devId: bigint;
+  readonly rootInode: InodeId;
+  readonly readOnlyDriver: boolean;
+
+  lookup(
+    context: CallerContext,
+    directory: InodeId,
+    name: Uint8Array,
+  ): Promise<LookupResult | undefined>;
+  getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord>;
+  readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult>;
+  readPages(
+    revision: ContentRoot,
+    startPage: bigint,
+    pageCount: number,
+  ): Promise<readonly Uint8Array[]>;
+  readRange(
+    context: CallerContext,
+    inode: InodeId,
+    offset: bigint,
+    into: Uint8Array,
+  ): Promise<number>;
+  readDirectory(
+    context: CallerContext,
+    inode: InodeId,
+    cursor: DirectoryCursor,
+    limit: number,
+  ): Promise<DirectoryPage>;
+  apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
+  sync(throughMutation: bigint): Promise<SyncResult>;
+
+  /** Pin an immutable content snapshot for openRevision / executable leases. */
+  captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>;
+  releaseRevision(revision: ContentRoot): void;
+
+  /** Retain/release open references so unlinked open files stay alive as orphans. */
+  retainOpen(inode: InodeId): void;
+  releaseOpen(inode: InodeId): void;
+
+  /** Parent-link queries for dot-dot climbing and recursive watch alias fanout. */
+  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>;
+  getParentLinks(inode: InodeId): Promise<readonly ParentLink[]>;
+
+  /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
+  writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;
+
+  release(): Promise<void>;
+}
