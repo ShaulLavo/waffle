@@ -6,6 +6,32 @@ interface AsyncAtomics {
 }
 
 const asyncAtomics = Atomics as unknown as AsyncAtomics;
+const sharedByteLength =
+  typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : undefined;
+const typedArrayTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+)?.get;
+
+export function isSharedBuffer(value: unknown): value is SharedArrayBuffer {
+  if (!sharedByteLength || typeof value !== "object" || value === null) return false;
+  try {
+    Reflect.apply(sharedByteLength, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeInt32Array(value: unknown): value is Int32Array {
+  return (
+    ArrayBuffer.isView(value) &&
+    typedArrayTag !== undefined &&
+    Reflect.apply(typedArrayTag, value, []) === "Int32Array"
+  );
+}
 
 export function waitAsync(
   array: Int32Array,

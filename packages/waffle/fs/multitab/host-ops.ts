@@ -3,6 +3,7 @@ import { fileTimeMs, isCooperativePath, retainCooperativePath } from "../../core
 import type { FileNode, Node } from "../memory.js";
 import { PersistentBackend } from "../persistent.js";
 import { FilesystemError, packedPathWireDelta } from "../protocol.js";
+import { FileSizeLimitError, READ_FILE_LIMIT_EXCEEDED } from "../read-file.js";
 import { ROOTED_READ_HEADER_BYTES } from "../rooted.js";
 import {
   BoundedWireBuilder,
@@ -527,6 +528,13 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         return;
       } catch (error) {
         releaseAttempt();
+        if (error instanceof FileSizeLimitError) {
+          await this.hooks.beforeHostReplyPublish?.(target.operation, reqId);
+          await this.ensurePeerLeaseAndPublish(session, admittedTerm, budget, () => {
+            reply({ ok: true, value: READ_FILE_LIMIT_EXCEEDED });
+          });
+          return;
+        }
         throw error;
       }
     }
@@ -557,7 +565,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
       target.maxBytes !== undefined &&
       size > target.maxBytes
     ) {
-      throw new FilesystemError(22, "readFile exceeds maxBytes");
+      throw new FileSizeLimitError(target.path, target.maxBytes);
     }
   }
 

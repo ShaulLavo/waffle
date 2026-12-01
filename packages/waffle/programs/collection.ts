@@ -65,7 +65,7 @@ export class ProgramCollection implements RuntimePrograms {
   private registration: Promise<void> = Promise.resolve();
   private startupRegistration: Promise<void> = Promise.resolve();
   private readonly members = new Map<string, Member>();
-  private readonly byAliasOrBareName = new Map<string, Member[]>();
+  private readonly byAliasOrBareName = new Map<string, Set<Member>>();
   private readonly owners = new Map<string, PackageOwner>();
   private dirtyFailure: { readonly error: unknown } | undefined;
   private closed = false;
@@ -168,7 +168,7 @@ export class ProgramCollection implements RuntimePrograms {
   private find(name: string): Member | undefined {
     const direct = this.members.get(name);
     if (direct) return direct;
-    return this.byAliasOrBareName.get(name)?.[0];
+    return this.byAliasOrBareName.get(name)?.values().next().value;
   }
 
   private indexMember(member: Member): void {
@@ -184,21 +184,19 @@ export class ProgramCollection implements RuntimePrograms {
   }
 
   private addLookupKey(key: string, member: Member): void {
-    const list = this.byAliasOrBareName.get(key);
-    if (!list) {
-      this.byAliasOrBareName.set(key, [member]);
-      return;
+    let bucket = this.byAliasOrBareName.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this.byAliasOrBareName.set(key, bucket);
     }
-    if (!list.includes(member)) list.push(member);
+    bucket.add(member);
   }
 
   private removeLookupKey(key: string, member: Member): void {
-    const list = this.byAliasOrBareName.get(key);
-    if (!list) return;
-    const index = list.indexOf(member);
-    if (index === -1) return;
-    list.splice(index, 1);
-    if (!list.length) this.byAliasOrBareName.delete(key);
+    const bucket = this.byAliasOrBareName.get(key);
+    if (!bucket) return;
+    bucket.delete(member);
+    if (bucket.size === 0) this.byAliasOrBareName.delete(key);
   }
 
   private select(target: ProgramPackage | string, selected: Set<Member>): void {

@@ -1,6 +1,7 @@
 import { filesystemIdentity } from "./descriptor-transport.js";
 import type { FilesystemIdentity } from "../../fs/protocol.js";
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
+import { isNativeInt32Array } from "../../memory/wait-async.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
 import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
@@ -16,7 +17,11 @@ import {
   type PipePublicationRegistryHandle,
 } from "../../proc/pipes.js";
 import { createSignalState, type SignalTransport } from "../../proc/signals.js";
-import type { ProcessSupervisor, RootProcessOptions } from "../../proc/supervisor.js";
+import {
+  attachAdmittedRoot,
+  type ProcessSupervisor,
+  type RootProcessOptions,
+} from "../../proc/supervisor.js";
 import {
   checkedProcessCwd,
   snapshotLogicalProcessIdentity,
@@ -181,7 +186,7 @@ export class RootDirectories {
   activateExisting(supervisor: ProcessSupervisor): void {
     for (const root of this.#reservedRoots.values())
       if (!supervisor.get(root.pid)) {
-        supervisor.createRoot(root);
+        attachAdmittedRoot(supervisor, root);
         supervisor.registerRevocation(root.pid, () => this.host.revokeController(root.pid));
       }
     for (const transport of this.#roots.values()) this.activateRuntime(supervisor, transport);
@@ -405,7 +410,7 @@ export class RootDirectories {
   activateRuntime(supervisor: ProcessSupervisor, transport: WorkerProcessTransport): void {
     const state = workerProcessState(transport);
     if (!supervisor.get(state.pid))
-      supervisor.createRoot({
+      attachAdmittedRoot(supervisor, {
         observation: transport,
         pid: state.pid,
         job: state.job,
@@ -452,6 +457,6 @@ export class RootDirectories {
 
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value;
-  if (value instanceof Int32Array) return value;
+  if (isNativeInt32Array(value)) return value;
   return new Int32Array(value ?? allocateSharedControl(4));
 }

@@ -54,6 +54,7 @@ import { FilesystemWatch } from "../fs/watch.js";
 export type { PathStat, StatOptions } from "../fs/rooted-api.js";
 import {
   FileSizeLimitError,
+  isReadFileLimitExceeded,
   validateMaxBytesOption,
   type ReadFileOptions,
 } from "../fs/read-file.js";
@@ -883,13 +884,13 @@ export class SharedFilesystem {
   async readFile(path: string, options?: ReadFileOptions): Promise<Uint8Array | undefined> {
     const maxBytes = validateMaxBytesOption(options);
     await this.drain();
-    try {
-      return await this.request("readFile", maxBytes === undefined ? [path] : [path, maxBytes]);
-    } catch (error) {
-      if (maxBytes !== undefined && error instanceof FilesystemError && error.errno === 22)
-        throw new FileSizeLimitError(path, maxBytes, error);
-      throw error;
-    }
+    const result: unknown = await this.request(
+      "readFile",
+      maxBytes === undefined ? [path] : [path, maxBytes],
+    );
+    if (maxBytes !== undefined && isReadFileLimitExceeded(result))
+      throw new FileSizeLimitError(path, maxBytes);
+    return result as Uint8Array | undefined;
   }
   async readText(path: string): Promise<string | undefined> {
     const bytes = await this.readFile(path);

@@ -2,6 +2,7 @@ import type { ResolvedPath } from "../../core/index.js";
 import { isCooperativePath } from "../../core/filesystem.js";
 import { DurableWriteError, WRITE_FILE_DURABLE, durableWriteOwnerLost } from "../durable-write.js";
 import { FilesystemError, unpack } from "../protocol.js";
+import { FileSizeLimitError, isReadFileLimitExceeded } from "../read-file.js";
 import type { HeldWatchBatch } from "../watch/watch-subscriptions.js";
 import type { WatchBatch } from "../watch.js";
 import {
@@ -523,6 +524,9 @@ export abstract class MultiTabPeerClient extends MultiTabHostOps {
       }
     }
 
+    if (operation === "readFile" && isReadFileLimitExceeded(finalValue)) {
+      throw new FileSizeLimitError(String(args[0] ?? ""), Number(args[1] ?? 0));
+    }
     return this.mapPeerReturnedHandles(operation, term, sessionId, finalValue);
   }
 

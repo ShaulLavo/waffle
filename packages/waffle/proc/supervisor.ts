@@ -8,6 +8,7 @@ import {
   probeDirectoryProcess,
 } from "./directory.js";
 import { allocateSharedControl } from "../memory/control.ts";
+import { isNativeInt32Array, isSharedBuffer } from "../memory/wait-async.js";
 import {
   ExecutableFormatError,
   spawnError,
@@ -110,12 +111,9 @@ export interface RootProcessOptions extends SpawnReservation {
   descriptors?: DescriptorTable;
   foreground?: boolean;
 }
-function isSharedBuffer(value: unknown): value is SharedArrayBuffer {
-  return typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer;
-}
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
-    source instanceof TaggedCells || source instanceof Int32Array
+    source instanceof TaggedCells || isNativeInt32Array(source)
       ? source
       : new Int32Array(source ?? allocateSharedControl(4));
   if (!isSharedBuffer(word.buffer) || word.length !== 1)
@@ -195,6 +193,21 @@ function inheritSpawnDescriptors(
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
+const attachingAdmittedRoot = new WeakSet<ProcessSupervisor>();
+
+/** Internal broker hook to attach a root already admitted before lazy supervisor activation. */
+export function attachAdmittedRoot(
+  supervisor: ProcessSupervisor,
+  options: RootProcessOptions,
+): number {
+  attachingAdmittedRoot.add(supervisor);
+  try {
+    return supervisor.createRoot(options);
+  } finally {
+    attachingAdmittedRoot.delete(supervisor);
+  }
+}
+
 export class ProcessSupervisor {
   readonly table: ProcessTable;
   private readonly options: SupervisorOptions;
@@ -276,7 +289,7 @@ export class ProcessSupervisor {
     const image = record.image;
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isSharedBuffer(wake.buffer) || wake.length !== 1))
+    if (wake && (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1))
       throw new TypeError("access wake must be one shared int32");
     let owner = this.accesses.get(image);
     if (!owner) {
@@ -550,20 +563,20 @@ export class ProcessSupervisor {
     return this.jobIsEmpty(job);
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("job wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerJobWake(jobId, wake);
   }
   registerJobCleanupWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("cleanup wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerCleanupWake(jobId, wake);
   }
   createRoot(options: RootProcessOptions = {}): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    this.options.assertProgramsCoherent?.();
+    if (!attachingAdmittedRoot.has(this)) this.options.assertProgramsCoherent?.();
     if (options.job !== undefined && this.table.job(options.job)?.jobLifetime === "caller-fatal")
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
     const initialCwd = options.cwd;
@@ -1248,7 +1261,7 @@ export class ProcessSupervisor {
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
-    if (!isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("startup wake must be one shared int32");
     this.child(parentPid, pid);
     return this.retirement.registerStartWake(pid, wake);

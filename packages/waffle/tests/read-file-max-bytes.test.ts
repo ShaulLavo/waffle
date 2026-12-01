@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createRuntime, FileSizeLimitError, type Runtime } from "../index.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   FilesystemClient,
   FilesystemService,
@@ -152,15 +153,24 @@ describe("S17: bounded readFile({ maxBytes })", () => {
     const pair = createFilesystemConnection();
     service.connect(pair.server);
     const client = new FilesystemClient(pair.client);
+    const facadeRead = (path: string, maxBytes?: number) =>
+      SharedFilesystem.prototype.readFile.call(
+        {
+          drain: () => Promise.resolve(),
+          request: (operation: string, args: unknown[]) => client.asyncCall(operation, args),
+        } as unknown as SharedFilesystem,
+        path,
+        maxBytes === undefined ? undefined : { maxBytes },
+      );
     try {
-      // Cold oversized file fails with EFBIG (22) without hydrating from storage.
-      expect(
-        await client.asyncCall("readFile", ["/big", 4]).catch((e: unknown) => e),
-      ).toMatchObject({ errno: 22 });
+      // Cold oversized file fails with FileSizeLimitError without hydrating from storage.
+      const coldError = await facadeRead("/big", 4).catch((e: unknown) => e);
+      expect(coldError).toBeInstanceOf(FileSizeLimitError);
+      expect(coldError).toMatchObject({ code: "EFBIG", errno: 22, path: "/big", maxBytes: 4 });
       expect(storage.readKeys).toHaveLength(0);
 
       // In-budget cold file hydrates once and returns exact bytes.
-      expect(await client.asyncCall("readFile", ["/small", 3])).toEqual(new Uint8Array([1, 2, 3]));
+      expect(await facadeRead("/small", 3)).toEqual(new Uint8Array([1, 2, 3]));
       expect(storage.readKeys).toHaveLength(1);
 
       // Concurrent growth after hydration is caught at final copy under shared.mutate.
@@ -174,9 +184,9 @@ describe("S17: bounded readFile({ maxBytes })", () => {
         }
         return originalExecute(operation, args, data, cancelled);
       };
-      expect(
-        await client.asyncCall("readFile", ["/grow", 4]).catch((e: unknown) => e),
-      ).toMatchObject({ errno: 22 });
+      const growthError = await facadeRead("/grow", 4).catch((e: unknown) => e);
+      expect(growthError).toBeInstanceOf(FileSizeLimitError);
+      expect(growthError).toMatchObject({ code: "EFBIG", errno: 22, path: "/grow", maxBytes: 4 });
       expect(grewBeforeCopy).toBe(true);
     } finally {
       client.dispose();

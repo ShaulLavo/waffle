@@ -16,7 +16,7 @@ import {
   type CheckpointCost,
 } from "./storage/checkpoint-pressure.js";
 import { FilesystemError, PAGE, errno } from "./protocol.js";
-import { parseOptionalMaxBytes } from "./read-file.js";
+import { FileSizeLimitError, parseOptionalMaxBytes } from "./read-file.js";
 import {
   WRITE_FILE_DURABLE,
   durableWriteOwnerLost,
@@ -763,7 +763,7 @@ export class PersistentBackend extends MemoryBackend {
     const node = this.fs.nodeForHandle(handle);
     if (node.kind !== "file") return;
     const size = this.shared.info(handle)?.size ?? node.size ?? node.data.byteLength;
-    if (size > maxBytes) throw new FilesystemError(22);
+    if (size > maxBytes) throw new FileSizeLimitError(String(args[0]), maxBytes);
   }
   private prepareOperation(operation: string, args: any[]): void | Promise<void> {
     this.assertAdmitting();

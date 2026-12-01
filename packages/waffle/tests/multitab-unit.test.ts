@@ -21,6 +21,7 @@ import {
   type LockManagerLike,
   type MultiTabTimings,
 } from "../fs/multitab/protocol.js";
+import { FileSizeLimitError, SharedFilesystem } from "../browser/shared-fs.js";
 import { FilesystemClient } from "../fs/client.js";
 import { GuestWatchTable } from "../core/guest-watch.js";
 import { FilesystemService, installFilesystemWorker } from "../fs/service.js";
@@ -1152,7 +1153,7 @@ describe("multitab 2-tab & 3-tab live operations", () => {
     }
   });
 
-  test("S17: attached-tab readFile({ maxBytes }) rejects pre-hydration and catches post-hydration growth", async () => {
+  test("S17: attached-tab readFile({ maxBytes }) distinguishes caller limit from 32 MiB transport cap and catches post-hydration growth", async () => {
     const broker = new MockLockBroker();
     const hub = new MockBroadcastHub();
     const store = new MockSharedStore();
@@ -1165,8 +1166,16 @@ describe("multitab 2-tab & 3-tab live operations", () => {
       ["/big", false, false],
       new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
     );
+    await preTab.client.asyncCall("writeFile", ["/huge", false, false], new Uint8Array([1]));
     await preTab.client.asyncCall("flush", []);
     await preTab.close();
+
+    // Mark /huge metadata as 33 MiB (exceeds 32 MiB attached-tab download transport cap) without allocating 33 MiB.
+    const rootNode = store.index!.nodes.find((node) => node.ino === store.index!.root);
+    const hugeIno = rootNode?.children?.find(([entryName]) => entryName === "huge")?.[1];
+    const hugeMeta = store.index!.nodes.find((node) => node.ino === hugeIno);
+    if (!hugeMeta || hugeMeta.kind !== "file") throw new Error("missing /huge metadata");
+    hugeMeta.size = MAX_STAGED_DOWNLOAD_BYTES + 1024 * 1024;
     store.readCount = 0;
 
     let growAfterPrepare = false;
@@ -1187,24 +1196,57 @@ describe("multitab 2-tab & 3-tab live operations", () => {
       },
     });
     const tabB = await openTab(broker, hub, store, { clientId: "tab-B", name });
+    const facadeRead = (path: string, maxBytes?: number) =>
+      SharedFilesystem.prototype.readFile.call(
+        {
+          drain: () => Promise.resolve(),
+          request: (operation: string, args: unknown[]) => tabB.client.asyncCall(operation, args),
+        } as unknown as SharedFilesystem,
+        path,
+        maxBytes === undefined ? undefined : { maxBytes },
+      );
     try {
-      // Cold oversized file rejected before peer hydration or download staging.
-      expect(
-        await tabB.client.asyncCall("readFile", ["/big", 4]).catch((error: unknown) => error),
-      ).toMatchObject({ errno: 22 });
+      // Cold oversized file rejected before peer hydration with FileSizeLimitError.
+      const callerLimitError = await facadeRead("/big", 4).catch((error: unknown) => error);
+      expect(callerLimitError).toBeInstanceOf(FileSizeLimitError);
+      expect(callerLimitError).toMatchObject({
+        code: "EFBIG",
+        errno: 22,
+        path: "/big",
+        maxBytes: 4,
+      });
+      expect(store.readCount).toBe(0);
+
+      // File exceeding the 32 MiB attached-tab transport cap under a larger caller limit (64 MiB)
+      // keeps the transport FilesystemError(22) and is NOT mislabeled as FileSizeLimitError.
+      const transportError = await facadeRead("/huge", 64 * 1024 * 1024).catch(
+        (error: unknown) => error,
+      );
+      expect(transportError).toBeInstanceOf(FilesystemError);
+      expect(transportError).not.toBeInstanceOf(FileSizeLimitError);
+      expect(transportError).toMatchObject({ errno: 22 });
+      expect(store.readCount).toBe(0);
+
+      // Same 33 MiB file with a smaller caller limit (4 bytes) reports FileSizeLimitError.
+      const hugeCallerError = await facadeRead("/huge", 4).catch((error: unknown) => error);
+      expect(hugeCallerError).toBeInstanceOf(FileSizeLimitError);
+      expect(hugeCallerError).toMatchObject({
+        code: "EFBIG",
+        errno: 22,
+        path: "/huge",
+        maxBytes: 4,
+      });
       expect(store.readCount).toBe(0);
 
       // In-budget file succeeds and returns exact bytes.
-      expect(await tabB.client.asyncCall("readFile", ["/small", 3])).toEqual(
-        new Uint8Array([1, 2, 3]),
-      );
+      expect(await facadeRead("/small", 3)).toEqual(new Uint8Array([1, 2, 3]));
       expect(store.readCount).toBe(1);
 
-      // Growth after hydration is caught at final copy under shared.mutate with EFBIG.
+      // Growth after hydration is caught at final copy under shared.mutate with FileSizeLimitError.
       growAfterPrepare = true;
-      expect(
-        await tabB.client.asyncCall("readFile", ["/small", 4]).catch((error: unknown) => error),
-      ).toMatchObject({ errno: 22 });
+      const growthError = await facadeRead("/small", 4).catch((error: unknown) => error);
+      expect(growthError).toBeInstanceOf(FileSizeLimitError);
+      expect(growthError).toMatchObject({ code: "EFBIG", errno: 22, path: "/small", maxBytes: 4 });
     } finally {
       await tabB.close();
       await tabA.close();

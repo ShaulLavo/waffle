@@ -732,6 +732,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     spawn(executable, args, options) {
       assertLive();
+      programCollection.assertCoherent();
       const started = performance.now();
       const input = snapshotCommand(executable, { ...options, args, filesystem: "runtime-root" });
       let active: RunningCommand | undefined;

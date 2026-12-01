@@ -763,3 +763,107 @@ test("SC9: linear O(N) families, aggregates, bare-name precedence, conflicts, an
   await owner.programs.get("fam10-9")!.remove();
   expect(familyDisposals.fam10).toBe(1);
 });
+
+test("S8: pre-latch reserved root survives lazy supervisor activation for kill and wait while new admissions fail", async () => {
+  const disposeError = new Error("late disposer failure");
+  const owner = create();
+  const pkg = defineProgramPackage({
+    name: "lazy-root-pkg",
+    programs: [{ path: "/bin/lazy-app", source: async () => wasiCat() }],
+    dispose: async () => {
+      throw disposeError;
+    },
+  });
+  await owner.programs.onDemand(pkg);
+
+  // Activate the broker and reserve roots BEFORE lazy supervisor activation (ready()).
+  const service = await owner.processes();
+  const waitPid = service.reserveRoot({});
+  const reapPid = service.reserveRoot({});
+
+  // Trip the dirty latch with a failing package disposer.
+  expect(await rejects(owner.programs.get("/bin/lazy-app")!.remove())).toBe(disposeError);
+
+  // Lazy supervisor activation still attaches already-admitted roots cleanly.
+  const supervisor = await service.ready();
+  expect(supervisor.get(waitPid)).toBeDefined();
+  expect(supervisor.get(reapPid)).toBeDefined();
+
+  // Existing pre-latch roots support kill, waitForExit, wait, and reap after the dirty latch.
+  const waiting = supervisor.waitForExit(0, waitPid);
+  supervisor.kill(waitPid, 9);
+  expect(await waiting).toMatchObject({ kind: "signaled", code: 9 });
+  expect(supervisor.wait(0, waitPid)).toMatchObject({ kind: "signaled", code: 9 });
+  supervisor.kill(reapPid, 9);
+  expect(supervisor.reap(0, reapPid)).toMatchObject({ kind: "signaled", code: 9 });
+
+  // New root reservations and direct supervisor roots fail closed with ProgramRollbackError.
+  expect(() => service.reserveRoot({})).toThrow(ProgramRollbackError);
+  expect(() => supervisor.createRoot({})).toThrow(ProgramRollbackError);
+
+  expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError);
+  runtime = undefined;
+});
+
+test("S8: public runtime.spawn throws synchronously after dirty rollback on an active broker", async () => {
+  const disposeError = new Error("spawn sync latch failure");
+  const owner = create();
+  const pkg = defineProgramPackage({
+    name: "sync-spawn-pkg",
+    programs: [{ path: "/bin/sync-app", source: async () => wasiCat() }],
+    dispose: async () => {
+      throw disposeError;
+    },
+  });
+  await owner.programs.onDemand(pkg);
+  const service = await owner.processes();
+  await service.ready();
+
+  expect(await rejects(owner.programs.get("/bin/sync-app")!.remove())).toBe(disposeError);
+
+  // Must throw synchronously at entry without returning a handle.
+  expect(() => owner.spawn("/bin/sync-app")).toThrow(ProgramRollbackError);
+
+  expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError);
+  runtime = undefined;
+});
+
+test("SC9: shared bare names register and retire in linear O(1)-bucket work while preserving order", async () => {
+  const originalIncludes = Array.prototype.includes;
+  const originalIndexOf = Array.prototype.indexOf;
+  for (const count of [10, 100, 500]) {
+    const owner = create();
+    const programs = Array.from({ length: count }, (_, index) => ({
+      path: `/opt/tool-${index}/bin/tool`,
+      source: async () => wasiCat(),
+    }));
+    const pkg = defineProgramPackage({ name: `shared-bare-${count}`, programs });
+
+    let arrayScans = 0;
+    Array.prototype.includes = function (...args: Parameters<typeof originalIncludes>) {
+      if (this.length > 8) arrayScans++;
+      return originalIncludes.apply(this, args);
+    };
+    Array.prototype.indexOf = function (...args: Parameters<typeof originalIndexOf>) {
+      if (this.length > 8) arrayScans++;
+      return originalIndexOf.apply(this, args);
+    };
+    try {
+      await owner.programs.onDemand(pkg);
+      expect(owner.programs.status()).toHaveLength(count);
+      expect(owner.programs.get("tool")?.path).toBe("/opt/tool-0/bin/tool");
+      expect(owner.programs.get(`/opt/tool-${count - 1}/bin/tool`)?.path).toBe(
+        `/opt/tool-${count - 1}/bin/tool`,
+      );
+      await owner.programs.get("/opt/tool-0/bin/tool")!.remove();
+      expect(owner.programs.get("tool")?.path).toBe("/opt/tool-1/bin/tool");
+      await owner.programs.get("/opt/tool-1/bin/tool")!.remove();
+      expect(owner.programs.get("tool")?.path).toBe("/opt/tool-2/bin/tool");
+    } finally {
+      Array.prototype.includes = originalIncludes;
+      Array.prototype.indexOf = originalIndexOf;
+    }
+    expect(arrayScans).toBe(0);
+    await owner.dispose();
+  }
+});

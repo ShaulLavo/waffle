@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { Int32Array as UnlistedView } from "./fixtures/intrinsics.ts";
+import { ExecutableRegistry } from "../proc/registry.ts";
+import { ProcessSupervisor } from "../proc/supervisor.ts";
 import type * as Intrinsics from "../proc/intrinsics.ts";
 import {
   enforcedModules,
@@ -381,3 +383,42 @@ test("similarly named unlisted modules are neither captured imports nor trusted 
     ),
   ).toBe(true);
 }, 20_000);
+
+test("page-side process validation accepts cross-realm shared signal words and wakes while rejecting non-shared buffers", () => {
+  const foreignSab = runInNewContext("new SharedArrayBuffer(4)") as SharedArrayBuffer;
+  const foreignInt32 = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array;
+  const foreignWake = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array;
+  const foreignCleanupWake = runInNewContext(
+    "new Int32Array(new SharedArrayBuffer(4))",
+  ) as Int32Array;
+  const foreignUnshared = runInNewContext("new Int32Array(new ArrayBuffer(4))") as Int32Array;
+  const foreignUint8 = runInNewContext(
+    "new Uint8Array(new SharedArrayBuffer(4))",
+  ) as unknown as Int32Array;
+
+  const registry = new ExecutableRegistry(async () => undefined);
+  const supervisor = new ProcessSupervisor({
+    registry,
+    launch() {
+      throw new Error("unused");
+    },
+  });
+  try {
+    const pid = supervisor.createRoot({
+      interrupt: foreignSab,
+      requestedSignal: foreignInt32,
+    });
+    const record = supervisor.get(pid)!;
+    expect(record).toBeDefined();
+    const stopJobWake = supervisor.registerJobWake(pid, record.job, foreignWake);
+    const stopCleanupWake = supervisor.registerJobCleanupWake(pid, record.job, foreignCleanupWake);
+    stopJobWake();
+    stopCleanupWake();
+
+    expect(() => supervisor.createRoot({ interrupt: foreignUnshared })).toThrow(TypeError);
+    expect(() => supervisor.registerJobWake(pid, record.job, foreignUnshared)).toThrow(TypeError);
+    expect(() => supervisor.registerJobWake(pid, record.job, foreignUint8)).toThrow(TypeError);
+  } finally {
+    supervisor.dispose();
+  }
+});

@@ -24,6 +24,7 @@ import {
 } from "../request-memory.js";
 import { DirtyCapacityError } from "../storage/dirty-admission.js";
 import { publicationAdmission, type PublicationAdmission } from "../publication.js";
+import { FileSizeLimitError, READ_FILE_LIMIT_EXCEEDED } from "../read-file.js";
 import { MemoryBackend, type FilesystemBackend } from "../backend.js";
 import {
   PAGE,
@@ -669,6 +670,14 @@ export class FilesystemRequests {
   private assertBackendAccess(): void {
     if (this.backend instanceof MemoryBackend) this.backend.shared.publication?.assertAccess();
   }
+  private failRequest(cells: Int32Array, error: unknown): State {
+    const code = errno(error);
+    cells[3] = code;
+    return code === 11 ? State.Cancelled : State.Failed;
+  }
+  private isReadFileLimitError(operation: string | undefined, error: unknown): boolean {
+    return operation === "readFile" && error instanceof FileSizeLimitError;
+  }
   private async request(
     session: Session,
     id: number,
@@ -688,12 +697,14 @@ export class FilesystemRequests {
     let admission: PublicationAdmission | undefined;
     let dirtyRetry: number | undefined;
     let lockRetry: LockContentionError | undefined;
+    let requestOperation: string | undefined;
     const epoch = session.epoch;
     try {
       if (this.requestInactive(session, buffer)) throw new FilesystemError(11);
       const { inputLength, dataLength } = requestLengths(buffer, bytes);
       const input = decoded ?? unpack(bytes.subarray(0, inputLength));
       const { operation, args } = input;
+      requestOperation = operation;
       if (session.connection.publication && input.publication)
         admission = publicationAdmission(input.publication);
       this.sessions.checkRequest(session, operation, args);
@@ -740,15 +751,18 @@ export class FilesystemRequests {
       committedWrite = isCommittedScalarWrite(operation, state);
     } catch (error) {
       this.discardResponse(session, id);
-      const retry = this.prepareRequestRetry(session, bytes, cells, prepared, error);
-      if (retry.ok) {
-        prepared = retry.prepared;
-        lockRetry = retry.lockRetry;
-        dirtyRetry = retry.dirtyRetry;
-        preparing = true;
+      if (this.isReadFileLimitError(requestOperation, error)) {
+        state = this.writeResponse(session, id, cells, response, READ_FILE_LIMIT_EXCEEDED, bytes);
       } else {
-        cells[3] = errno(retry.error);
-        state = cells[3] === 11 ? State.Cancelled : State.Failed;
+        const retry = this.prepareRequestRetry(session, bytes, cells, prepared, error);
+        if (retry.ok) {
+          prepared = retry.prepared;
+          lockRetry = retry.lockRetry;
+          dirtyRetry = retry.dirtyRetry;
+          preparing = true;
+        } else {
+          state = this.failRequest(cells, retry.error);
+        }
       }
     } finally {
       const offered = this.finishRequestMutation(epoch, mutation, opened);

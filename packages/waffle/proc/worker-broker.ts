@@ -2,7 +2,7 @@ import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { waitAsync } from "../memory/wait-async.js";
+import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
 import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
@@ -467,8 +467,7 @@ export class WorkerProcessBroker {
     error?: unknown,
   ): void {
     if (
-      typeof SharedArrayBuffer !== "function" ||
-      !(message.completion instanceof SharedArrayBuffer) ||
+      !isSharedBuffer(message.completion) ||
       message.completion.byteLength !== EXEC_COMPLETION_BYTES
     )
       return;

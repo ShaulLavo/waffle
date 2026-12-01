@@ -24,6 +24,22 @@ export class FileSizeLimitError extends Error {
   }
 }
 
+export interface ReadFileLimitExceeded {
+  readonly limitExceeded: true;
+}
+
+export const READ_FILE_LIMIT_EXCEEDED: ReadFileLimitExceeded = Object.freeze({
+  limitExceeded: true,
+});
+
+export function isReadFileLimitExceeded(value: unknown): value is ReadFileLimitExceeded {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { readonly limitExceeded?: unknown }).limitExceeded === true
+  );
+}
+
 export function parseOptionalMaxBytes(value: unknown): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)

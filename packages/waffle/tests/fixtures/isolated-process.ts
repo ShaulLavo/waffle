@@ -80,7 +80,7 @@ export async function isolatedProcess() {
           build.onLoad({ filter: /\/memory\/wait-async\.ts$/ }, () => ({
             loader: "ts",
             contents:
-              "export const waitAsync = __processIntrinsics.atomicsWaitAsync;\nexport const waitAsyncBigInt = __processIntrinsics.atomicsWaitAsyncBigInt;\n",
+              "export const waitAsync = __processIntrinsics.atomicsWaitAsync;\nexport const waitAsyncBigInt = __processIntrinsics.atomicsWaitAsyncBigInt;\nexport const isSharedBuffer = __processIntrinsics.isSharedArrayBuffer;\nexport const isNativeInt32Array = __processIntrinsics.isInt32Array;\n",
           }));
           build.onLoad(
             { filter: /\/proc\/(?:intrinsics\.ts|intrinsics\/core\.ts|intrinsics\/host\.ts)$/ },
