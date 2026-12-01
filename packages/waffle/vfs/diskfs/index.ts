@@ -39,7 +39,7 @@ export {
   type BTreeStorage,
 } from "./btree.js";
 export { IndexedDbExtentDisk, type IdbDiskOpenOptions } from "./idb-disk.js";
-export { OpfsExtentDisk, type OpfsExtentDiskOptions } from "./opfs-disk.js";
+export { OpfsExtentDisk, OpfsHandleBudget, type OpfsExtentDiskOptions } from "./opfs-disk.js";
 export {
   OpfsIoWorkerEngine,
   attachOpfsIoWorkerPort,

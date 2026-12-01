@@ -342,7 +342,8 @@ export class CowBTree {
       return { changed: true, children: [{ key: kept[0]!.key, ref: written }], singleNode: leaf };
     }
     let changed = false;
-    const nextChildren: InternalChild[] = [];
+    let nextChildren: InternalChild[] = [];
+    const underfullCandidates: { readonly childRef: PhysicalRef; readonly node: BTreeNode }[] = [];
     for (let i = 0; i < node.children.length; i++) {
       const child = node.children[i]!;
       const nextSep = i + 1 < node.children.length ? node.children[i + 1]!.key : undefined;
@@ -365,9 +366,23 @@ export class CowBTree {
       }
       changed = true;
       nextChildren.push(...childRes.children);
+      if (childRes.singleNode && childRes.children.length === 1) {
+        underfullCandidates.push({
+          childRef: childRes.children[0]!.ref,
+          node: childRes.singleNode,
+        });
+      }
     }
     if (!changed) return { changed: false, children: [] };
     if (nextChildren.length === 0) return { changed: true, children: [] };
+    // Compact underfull boundary leaves/internals with adjacent siblings so repeated whole-file
+    // prefix deletions never leave sparse boundary pages.
+    for (const cand of underfullCandidates) {
+      const idx = nextChildren.findIndex((c) => c.ref.pbn === cand.childRef.pbn);
+      if (idx < 0) continue;
+      const compacted = await this.tryMergeWithSibling(nextChildren, idx, cand.node);
+      if (compacted) nextChildren = compacted;
+    }
     return this.packInternalAfterDelete(node.level, nextChildren);
   }
 

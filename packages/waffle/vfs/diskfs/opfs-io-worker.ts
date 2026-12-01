@@ -1,5 +1,5 @@
 import { BLOCK_SIZE } from "../types.js";
-import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
+import { BLOCKS_PER_EXTENT, decodeSuperblockSlot, isAllZeroBytes } from "./format.js";
 
 /**
  * Protocol messages between OpfsExtentDisk (Kernel Worker) and the sibling OPFS I/O Worker.
@@ -78,7 +78,13 @@ export type OpfsIoRequest =
 
 export type OpfsIoResponse =
   | { readonly id: number; readonly ok: true; readonly bytes?: ArrayBuffer }
-  | { readonly id: number; readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly id: number;
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly fatalFault?: boolean;
+    };
 
 interface ExtentHandleSlot {
   readonly extent: number;
@@ -127,7 +133,13 @@ export class OpfsIoWorkerEngine {
       if (err?.name === "NoModificationAllowedError") code = "EBUSY";
       else if (err?.name === "QuotaExceededError") code = "ENOSPC";
       return {
-        response: { id: req.id, ok: false, code, message: String(err?.message ?? error) },
+        response: {
+          id: req.id,
+          ok: false,
+          code,
+          message: String(err?.message ?? error),
+          ...(this.faulted ? { fatalFault: true } : {}),
+        },
         transfer: [],
       };
     }
@@ -315,12 +327,36 @@ export class OpfsIoWorkerEngine {
   private readMeta(slot: 0 | 1): ArrayBuffer {
     if (!this.metaHandle) throw new Error("Meta handle not open");
     const buf = new Uint8Array(BLOCK_SIZE);
+    const offset = slot * BLOCK_SIZE;
     const size = this.metaHandle.getSize();
-    if (size >= (slot + 1) * BLOCK_SIZE) {
-      const n = this.metaHandle.read(buf, { at: slot * BLOCK_SIZE });
+    if (size <= offset) return buf.buffer;
+    if (size >= offset + BLOCK_SIZE) {
+      const n = this.metaHandle.read(buf, { at: offset });
       if (n !== BLOCK_SIZE) throw new Error(`Short meta read (${n})`);
+      return buf.buffer;
     }
+    // Torn partial slot (1..4095 bytes): read stored bytes and guarantee non-zero marker so
+    // formatIfEmpty can never mistake a torn initial meta file for an empty disk!
+    const avail = size - offset;
+    this.metaHandle.read(buf.subarray(0, avail), { at: offset });
+    if (isAllZeroBytes(buf)) buf[0] = 0xff;
     return buf.buffer;
+  }
+
+  private flushTouchedExtents(): void {
+    const touched = Array.from(this.touchedExtents).sort((a, b) => a - b);
+    for (const extId of touched) {
+      const existing = this.extentHandles.get(extId);
+      if (!existing || !existing.dirty) continue;
+      try {
+        existing.handle.flush();
+      } catch (err) {
+        this.faulted = true;
+        throw err;
+      }
+      existing.dirty = false;
+    }
+    this.touchedExtents.clear();
   }
 
   private async publishRoot(
@@ -344,20 +380,7 @@ export class OpfsIoWorkerEngine {
     }
 
     // 1. Flush every touched extent before touching meta (§7.1)
-    const touched = Array.from(this.touchedExtents).sort((a, b) => a - b);
-    for (const extId of touched) {
-      const existing = this.extentHandles.get(extId);
-      if (existing && existing.dirty) {
-        try {
-          existing.handle.flush();
-        } catch (err) {
-          this.faulted = true;
-          throw err;
-        }
-        existing.dirty = false;
-      }
-    }
-    this.touchedExtents.clear();
+    this.flushTouchedExtents();
 
     // 2. Write complete inactive 4 KiB meta slot, check length, and flush meta (§5.1, §7.1)
     try {

@@ -12,6 +12,7 @@ import {
   NULL_PBN,
   NULL_PHYSICAL_REF,
   OpfsExtentDisk,
+  OpfsHandleBudget,
   OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
   crc32,
@@ -719,27 +720,27 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(stage.tailUsed).toBe(9);
       expect(stage.closed).toBe(false);
 
-      // Now commit a smaller stage just below the user cap, open a second stage, fill to cap, crash, and REOPEN with same maxBlocks!
+      // Now commit an abandoned stage right at the exact user growth cap (sync MUST SUCCEED!),
+      // then crash and REOPEN under the exact same maxBlocks cap!
       await capDrv.release();
       const capDisk2 = new FaultingMemoryDisk();
-      const capDrv2 = await DiskfsDriver.open(capDisk2, { formatIfEmpty: true, maxBlocks: 96n });
+      const capDrv2 = await DiskfsDriver.open(capDisk2, { formatIfEmpty: true, maxBlocks: 160n });
       const abandoned = await capDrv2.openFileStage({ mode: 0o644 });
-      await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 20).fill(0x22));
-      await capDrv2.sync(0n);
-      // Fill remaining user capacity until ENOSPC
-      const filler = await capDrv2.openFileStage({ mode: 0o644 });
-      while (true) {
-        try {
-          await capDrv2.appendFileStage(filler, new Uint8Array(BLOCK_SIZE).fill(0x33));
-        } catch {
-          break;
-        }
+      await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 16).fill(0x22));
+      // Fill until only a few user blocks remain so sync(0n) succeeds right near the user cap
+      while (capDrv2.currentAllocatedBlocks < 96n) {
+        await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE).fill(0x23));
       }
-      await capDrv2.sync(0n).catch(() => undefined);
+      await capDrv2.sync(0n); // MUST succeed — proves abandoned stage is durably persisted at cap!
+      // Verify normal writes hit ENOSPC when trying to eat into the recovery reserve
+      await expectErrno(
+        capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 16).fill(0x33)),
+        Errno.ENOSPC,
+      );
       const crashedCapDisk = capDisk2.cloneAfterCrash();
       await capDrv2.release();
       // Reopen MUST succeed under the SAME maxBlocks cap and reclaim the abandoned stage!
-      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, { maxBlocks: 96n });
+      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, { maxBlocks: 160n });
       await expectErrno(
         reopenedCap.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
         Errno.ENOENT,
@@ -914,12 +915,149 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(closeRes.response.ok).toBe(true);
         expect(closedHandles).toContain("e1");
         expect(closedHandles).toContain("meta");
+
+        // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
+        files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
+        const io2 = new OpfsIoWorkerEngine();
+        const ch2 = new MessageChannel();
+        ch2.port2.onmessage = async (ev: MessageEvent) => {
+          const out = await io2.handle(ev.data);
+          ch2.port2.postMessage(out.response, out.transfer);
+        };
+        const budget = new OpfsHandleBudget(4);
+        const partialDisk = await OpfsExtentDisk.open({
+          port: ch2.port1,
+          dirName: "test-vol",
+          incarnation: 2,
+          create: false,
+          maxHandles: 2,
+          handleBudget: budget,
+        });
+        // Aggregate handle budget enforces cap across volumes!
+        expect(budget.reservedHandles).toBe(2);
+        const ch3 = new MessageChannel();
+        await expectErrno(
+          OpfsExtentDisk.open({
+            port: ch3.port1,
+            dirName: "vol2",
+            incarnation: 1,
+            maxHandles: 3,
+            handleBudget: budget,
+          }),
+          Errno.EMFILE,
+        );
+        ch3.port1.close();
+        ch3.port2.close();
+        await expectCorruptCode(
+          DiskfsDriver.open(partialDisk, { formatIfEmpty: true }),
+          "CORRUPT_DISK",
+        );
+        await partialDisk.close();
+        expect(budget.reservedHandles).toBe(0);
+        ch2.port2.close();
+
+        // OPFS eviction flush fault propagates fatalFault -> OpfsExtentDisk.faulted -> DiskfsDriver.publicationFaulted!
+        files.clear();
+        const io3 = new OpfsIoWorkerEngine();
+        const ch4 = new MessageChannel();
+        ch4.port2.onmessage = async (ev: MessageEvent) => {
+          const out = await io3.handle(ev.data);
+          ch4.port2.postMessage(out.response, out.transfer);
+        };
+        const faultDisk = await OpfsExtentDisk.open({
+          port: ch4.port1,
+          dirName: "fault-vol",
+          incarnation: 3,
+          create: true,
+          maxHandles: 2,
+        });
+        const opfsDrv = await DiskfsDriver.open(faultDisk, { formatIfEmpty: true });
+        await faultDisk.provisionExtent(1);
+        await faultDisk.write({ extent: 1, block: 0 }, new Uint8Array(BLOCK_SIZE).fill(0xaa));
+        failNextFlushFor = "e1";
+        // Eviction flush fails during read of extent 0 -> sets faultDisk.faulted = true!
+        await expectErrno(
+          faultDisk.read({ extent: 0, block: 0 }, new Uint8Array(BLOCK_SIZE)),
+          Errno.EIO,
+        );
+        expect(faultDisk.faulted).toBe(true);
+        // Driver immediately sees disk fault and refuses further mutations until reopen!
+        await expectErrno(opfsDrv.openFileStage({ mode: 0o644 }), Errno.EIO);
+        await opfsDrv.release();
+        ch4.port2.close();
       } finally {
         Object.defineProperty(globalThis, "navigator", {
           configurable: true,
           value: origNavigator,
         });
       }
+    }
+
+    // 7. Round 3 regressions: rolled-back stage invalidation, chunk-independent digest, metadata binding, replay version isolation, expectedUuid
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+
+      // Stage synced after block 1, then block 2 + tail appended, then commit fails pre-barrier -> stage invalidated!
+      const st = await drv.openFileStage({ mode: 0o644 });
+      await drv.appendFileStage(st, new Uint8Array(BLOCK_SIZE).fill(0x11));
+      await drv.sync(0n);
+      await drv.appendFileStage(st, new Uint8Array(BLOCK_SIZE).fill(0x22));
+      await drv.appendFileStage(st, enc.encode("tail"));
+      disk.faults.shortWriteNext = true;
+      await expect(drv.commitFileStage(st, 1n, enc.encode("rollback.bin"))).rejects.toThrow();
+      expect(st.closed).toBe(true);
+      await expectErrno(drv.commitFileStage(st, 1n, enc.encode("rollback.bin")), Errno.EBADF);
+
+      // Chunk-independent digest: "ab" in 1 call vs "a" + "b" matches idempotently; different mode rejects!
+      const fp = enc.encode("chunk-fp");
+      const sOne = await drv.openFileStage({ mode: 0o640, uid: 10, gid: 20 });
+      await drv.appendFileStage(sOne, enc.encode("ab"));
+      const rOne = await drv.commitFileStage(sOne, 1n, enc.encode("chunk.txt"), {
+        opId: "op-chunk",
+        fingerprint: fp,
+      });
+
+      // Mutate chunk.txt so current inode version differs from rOne.entryVersion
+      const vfs = new VfsEngine();
+      await vfs.mount({ at: "/", driver: drv });
+      const root = await vfs.openRoot("/");
+      const mf = await root.open("chunk.txt", { access: "write", truncate: true });
+      await mf.write(enc.encode("mutated-later"));
+      await mf.close();
+      await root.sync();
+
+      // Replay with "a" then "b" + identical metadata succeeds, returns stored entryVersion, and omits mismatched live inode!
+      const sSplit = await drv.openFileStage({ mode: 0o640, uid: 10, gid: 20 });
+      await drv.appendFileStage(sSplit, enc.encode("a"));
+      await drv.appendFileStage(sSplit, enc.encode("b"));
+      const rSplit = await drv.commitFileStage(sSplit, 1n, enc.encode("chunk.txt"), {
+        opId: "op-chunk",
+        fingerprint: fp,
+      });
+      expect(rSplit.entryVersion).toEqual(rOne.entryVersion);
+      expect(rSplit.inode).toBeUndefined();
+
+      // Replay with same bytes but DIFFERENT mode MUST reject with RECEIPT_CONFLICT!
+      const sDiffMode = await drv.openFileStage({ mode: 0o600, uid: 10, gid: 20 });
+      await drv.appendFileStage(sDiffMode, enc.encode("ab"));
+      await expectErrno(
+        drv.commitFileStage(sDiffMode, 1n, enc.encode("chunk.txt"), {
+          opId: "op-chunk",
+          fingerprint: fp,
+        }),
+        Errno.EINVAL,
+      );
+      await drv.abortFileStage(sDiffMode);
+
+      // expectedUuid check on open rejects wrong UUID with CORRUPT_DISK
+      await root.close();
+      const wrongUuid = new Uint8Array(16).fill(0x99);
+      await expectCorruptCode(
+        DiskfsDriver.open(disk.cloneAfterCrash(), { expectedUuid: wrongUuid }),
+        "CORRUPT_DISK",
+      );
+      await drv.release();
     }
   });
 });

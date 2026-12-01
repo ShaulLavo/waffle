@@ -14,7 +14,9 @@ import type { CowBTree } from "./btree.js";
 import {
   INLINE_DATA_MAX_BYTES,
   decodeDirEntry,
+  decodeOrphan,
   decodeReceipt,
+  decodeStage,
   encodeFileBlock,
   encodeReceipt,
   encodeStage,
@@ -25,6 +27,7 @@ import { crc32 } from "./crc32.js";
 import type { PhysicalRef } from "./format.js";
 import {
   KeyTag,
+  decodeU64Key,
   encodeBytesKey,
   encodeDirEntryKey,
   encodeFileBlockKey,
@@ -39,12 +42,17 @@ const utf8Encoder = new TextEncoder();
 export interface FileStageHandle {
   readonly stageId: bigint;
   readonly inode: InodeId;
+  readonly mode: number;
+  readonly uid: number;
+  readonly gid: number;
   size: bigint;
   readonly tail: Uint8Array;
   tailUsed: number;
   closed: boolean;
+  /** True when uncommitted stage creation or appends have not yet been durably committed. */
+  dirtySinceCommit: boolean;
   dirtyBlocksSinceFlush: number;
-  /** Incremental 64-bit content fingerprint (FNV-1a lo/hi) over all appended stage bytes. */
+  /** Chunk-boundary-independent 64-bit content digest (FNV-1a lo + FNV-1 hi). */
   digestLo: number;
   digestHi: number;
 }
@@ -71,6 +79,8 @@ export interface DiskfsStageHost {
   allocIncarnation(): bigint;
   nextMutationSeq(): bigint;
   markDirty(): void;
+  onStageCreated(): void;
+  onStageRemoved(): void;
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
@@ -97,21 +107,22 @@ export function encodeOpIdKey(opId: string): Uint8Array {
 }
 
 function updateStageDigest(stage: FileStageHandle, bytes: Uint8Array): void {
+  // Strictly chunk-boundary-independent streaming accumulators (FNV-1a lo + FNV-1 hi).
   let lo = stage.digestLo >>> 0;
   let hi = stage.digestHi >>> 0;
   for (let i = 0; i < bytes.byteLength; i++) {
     const b = bytes[i]!;
     lo = Math.imul(lo ^ b, 0x01000193) >>> 0;
-    hi = Math.imul(hi ^ ((b + i) & 0xff), 0x85ebca6b) >>> 0;
+    hi = (Math.imul(hi, 0x01000193) ^ b) >>> 0;
   }
   stage.digestLo = lo;
   stage.digestHi = hi;
 }
 
 /**
- * Compute an 8-byte binding digest covering destination (parentIno, name), preconditions
- * (exclusive, expectEntry), and staged content (size + incremental digest) so replaying an
- * opId with different arguments or content always fails with RECEIPT_CONFLICT (§7.2).
+ * Compute an 8-byte binding digest covering destination (parentIno, name), creation metadata
+ * (mode, uid, gid), preconditions (exclusive, expectEntry), and chunk-independent staged content
+ * digest so replaying an opId with any changed argument or content fails with RECEIPT_CONFLICT.
  */
 export function computeStageBindingDigest(
   stage: FileStageHandle,
@@ -121,6 +132,9 @@ export function computeStageBindingDigest(
 ): Uint8Array {
   const parts: string[] = [
     parentIno.toString(16),
+    stage.mode.toString(8),
+    String(stage.uid),
+    String(stage.gid),
     options.exclusive ? "1" : "0",
     options.expectEntry
       ? `${options.expectEntry.file}|${options.expectEntry.entry}|${options.expectEntry.content}|${options.expectEntry.metadata}`
@@ -177,14 +191,19 @@ export async function createFileStage(
     encodeU64Key(KeyTag.STAGE, stageId),
     encodeStage({ stageId, ino, ownerEpoch: host.ownerEpoch, size: 0n }),
   );
+  host.onStageCreated();
   host.markDirty();
   const handle: FileStageHandle = {
     stageId,
     inode: ino,
+    mode: node.mode,
+    uid: node.uid,
+    gid: node.gid,
     size: 0n,
     tail: new Uint8Array(BLOCK_SIZE),
     tailUsed: 0,
     closed: false,
+    dirtySinceCommit: true,
     dirtyBlocksSinceFlush: 0,
     digestLo: 0x811c9dc5,
     digestHi: 0x9e3779b9,
@@ -217,6 +236,7 @@ export async function appendToFileStage(
       await flushFullStageBlock(host, stage);
     }
   }
+  if (chunk.byteLength > 0) stage.dirtySinceCommit = true;
 }
 
 async function flushFullStageBlock(host: DiskfsStageHost, stage: FileStageHandle): Promise<void> {
@@ -327,6 +347,7 @@ export async function applyStageCommitMutations(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),
   );
+  host.onStageRemoved();
   const mutSeq = host.nextMutationSeq();
   const record = host.toRecord(node);
   const entryVersion: EntryVersion = {
@@ -362,6 +383,7 @@ export async function cleanupFileStage(
       host.roots.stages,
       encodeU64Key(KeyTag.STAGE, stage.stageId),
     );
+    host.onStageRemoved();
     host.markDirty();
   }
   // Only mark stage closed AFTER B+tree cleanup mutations succeed!
@@ -382,6 +404,54 @@ export async function reconcileOpReceipt(
     throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId fingerprint mismatch");
   }
   return rec;
+}
+
+/** Sweep previous-epoch open orphans and abandoned FileStages on read-write mount (§7.3). */
+export async function sweepRecoveryTrees(
+  btree: CowBTree,
+  roots: DiskfsRoots,
+  currentEpoch: bigint,
+  deleteInodeAndBlocks: (ino: InodeId) => Promise<void>,
+): Promise<{
+  readonly cleaned: boolean;
+  readonly remainingOrphans: number;
+  readonly remainingStages: number;
+}> {
+  let cleaned = false;
+  let remainingOrphans = 0;
+  for (const entry of await collectAllTreeEntries(btree, roots.openOrphans)) {
+    if (decodeOrphan(entry.value).ownerEpoch >= currentEpoch) {
+      remainingOrphans++;
+      continue;
+    }
+    await deleteInodeAndBlocks(decodeU64Key(entry.key));
+    roots.openOrphans = await btree.delete(roots.openOrphans, entry.key);
+    cleaned = true;
+  }
+  let remainingStages = 0;
+  for (const entry of await collectAllTreeEntries(btree, roots.stages)) {
+    const rec = decodeStage(entry.value);
+    if (rec.ownerEpoch >= currentEpoch) {
+      remainingStages++;
+      continue;
+    }
+    await deleteInodeAndBlocks(rec.ino);
+    roots.stages = await btree.delete(roots.stages, entry.key);
+    cleaned = true;
+  }
+  return { cleaned, remainingOrphans, remainingStages };
+}
+
+async function collectAllTreeEntries(btree: CowBTree, root: PhysicalRef) {
+  const out: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+  let afterKey: Uint8Array | undefined;
+  while (true) {
+    const entries = await btree.scanPrefix(root, new Uint8Array(0), afterKey, 128);
+    out.push(...entries);
+    if (entries.length < 128) break;
+    afterKey = entries[entries.length - 1]!.key;
+  }
+  return out;
 }
 
 async function writeStageDataBlock(

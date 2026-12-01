@@ -19,6 +19,8 @@ export interface ExtentWriteBatchItem {
 export interface ExtentDisk {
   readonly backend: "opfs" | "indexeddb" | "memory";
   readonly readOnly: boolean;
+  /** True when the underlying backend experienced a fatal flush/barrier fault requiring reopen. */
+  readonly faulted?: boolean;
   provisionExtent(extent: number): Promise<void>;
   read(address: BlockAddress, into: Uint8Array): Promise<void>;
   write(address: BlockAddress, bytes: Uint8Array): Promise<void>;

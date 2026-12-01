@@ -4,6 +4,43 @@ import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import { CorruptDiskError, type BlockAddress } from "./format.js";
 import type { OpfsIoRequest, OpfsIoResponse } from "./opfs-io-worker.js";
 
+/**
+ * Aggregate OPFS sync-handle budget shared across all open volumes in a runtime (§6.2).
+ * Enforces total active handles across multiple OPFS I/O workers before any volume opens.
+ */
+export class OpfsHandleBudget {
+  readonly maxTotalHandles: number;
+  private reserved = 0;
+
+  constructor(maxTotalHandles = 16) {
+    if (!Number.isInteger(maxTotalHandles) || maxTotalHandles < 2) {
+      throw new VfsErrnoError(Errno.EINVAL, "Aggregate OPFS handle budget must be >= 2");
+    }
+    this.maxTotalHandles = maxTotalHandles;
+  }
+
+  get reservedHandles(): number {
+    return this.reserved;
+  }
+
+  reserve(count: number): void {
+    if (!Number.isInteger(count) || count < 2) {
+      throw new VfsErrnoError(Errno.EINVAL, "Volume handle reservation must be >= 2");
+    }
+    if (this.reserved + count > this.maxTotalHandles) {
+      throw new VfsErrnoError(
+        Errno.EMFILE,
+        `Aggregate OPFS handle limit (${this.maxTotalHandles}) exceeded`,
+      );
+    }
+    this.reserved += count;
+  }
+
+  release(count: number): void {
+    this.reserved = Math.max(0, this.reserved - count);
+  }
+}
+
 export interface OpfsExtentDiskOptions {
   readonly port: MessagePort;
   readonly dirName: string;
@@ -11,6 +48,7 @@ export interface OpfsExtentDiskOptions {
   readonly create?: boolean;
   readonly readOnly?: boolean;
   readonly maxHandles?: number;
+  readonly handleBudget?: OpfsHandleBudget;
 }
 
 /**
@@ -24,17 +62,28 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   private readonly port: MessagePort;
   private readonly incarnation: number;
+  private readonly handleBudget: OpfsHandleBudget | undefined;
+  private readonly reservedHandles: number;
   private readonly pending = new Map<
     number,
     { resolve: (res: OpfsIoResponse) => void; reject: (err: Error) => void }
   >();
   private nextId = 1;
   private closed = false;
+  private _faulted = false;
 
-  private constructor(port: MessagePort, incarnation: number, readOnly: boolean) {
+  private constructor(
+    port: MessagePort,
+    incarnation: number,
+    readOnly: boolean,
+    handleBudget: OpfsHandleBudget | undefined,
+    reservedHandles: number,
+  ) {
     this.port = port;
     this.incarnation = incarnation;
     this.readOnly = readOnly;
+    this.handleBudget = handleBudget;
+    this.reservedHandles = reservedHandles;
     this.port.onmessage = (event: MessageEvent) => {
       const msg = event.data as OpfsIoResponse;
       const entry = this.pending.get(msg.id);
@@ -42,6 +91,10 @@ export class OpfsExtentDisk implements ExtentDisk {
       this.pending.delete(msg.id);
       entry.resolve(msg);
     };
+  }
+
+  get faulted(): boolean {
+    return this._faulted;
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
@@ -54,17 +107,29 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
     }
-    const disk = new OpfsExtentDisk(options.port, options.incarnation, readOnly);
-    await disk.send({
-      id: 0,
-      incarnation: options.incarnation,
-      kind: "open",
-      dirName: options.dirName,
-      create,
+    options.handleBudget?.reserve(maxHandles);
+    const disk = new OpfsExtentDisk(
+      options.port,
+      options.incarnation,
       readOnly,
+      options.handleBudget,
       maxHandles,
-    });
-    return disk;
+    );
+    try {
+      await disk.send({
+        id: 0,
+        incarnation: options.incarnation,
+        kind: "open",
+        dirName: options.dirName,
+        create,
+        readOnly,
+        maxHandles,
+      });
+      return disk;
+    } catch (err) {
+      options.handleBudget?.release(maxHandles);
+      throw err;
+    }
   }
 
   async provisionExtent(extent: number): Promise<void> {
@@ -172,6 +237,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
     }
     this.port.close();
+    this.handleBudget?.release(this.reservedHandles);
   }
 
   private assertOpen(): void {
@@ -180,6 +246,12 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   private assertWritable(): void {
     this.assertOpen();
+    if (this._faulted) {
+      throw new VfsErrnoError(
+        Errno.EIO,
+        "OPFS volume faulted after flush failure; reopen required",
+      );
+    }
     if (this.readOnly) throw new VfsErrnoError(Errno.EROFS, "OPFS disk is read-only");
   }
 
@@ -194,6 +266,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       this.port.postMessage(payload, transfer);
     });
     if (!response.ok) {
+      if (response.fatalFault) this._faulted = true;
       if (response.code === "EBUSY") throw new VfsErrnoError(Errno.EBUSY, response.message);
       if (response.code === "ESTALE") throw new VfsErrnoError(Errno.ESTALE, response.message);
       if (response.code === "ENOSPC") throw new VfsErrnoError(Errno.ENOSPC, response.message);

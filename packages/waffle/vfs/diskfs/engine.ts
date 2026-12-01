@@ -26,8 +26,6 @@ import {
   decodeDirEntry,
   decodeFileBlock,
   decodeInode,
-  decodeOrphan,
-  decodeStage,
   encodeDirEntry,
   encodeExtentState,
   encodeInode,
@@ -62,7 +60,6 @@ import {
   KeyTag,
   decodeDirEntryName,
   decodeReverseLinkKey,
-  decodeU64Key,
   encodeDirEntryKey,
   encodeDirEntryPrefix,
   encodeFileBlockKey,
@@ -87,6 +84,7 @@ import {
   cleanupFileStage,
   createFileStage,
   reconcileOpReceipt,
+  sweepRecoveryTrees,
   type DiskfsStageHost,
   type FileStageHandle,
 } from "./stages.js";
@@ -98,13 +96,18 @@ const DEFAULT_MAX_BLOCKS = BigInt(256 * BLOCKS_PER_EXTENT); // 2 GiB cap in Stor
 const DEFAULT_NODE_CACHE_LIMIT = 256;
 const DEFAULT_DATA_CACHE_LIMIT = 128;
 const EXTENT_STATE_ACTIVE = 1;
-const RECOVERY_BASE_RESERVE_BLOCKS = 16n;
-const RECOVERY_PER_ITEM_RESERVE_BLOCKS = 8n;
+const RECOVERY_BASE_RESERVE_BLOCKS = 24n;
+/**
+ * Per persisted stage/orphan worst-case CoW cleanup reserve:
+ * fileBlocks prefix boundary rewrite + merge (<=16) + inodes delete (<=8) + stages/orphans delete (<=8).
+ */
+const RECOVERY_PER_ITEM_RESERVE_BLOCKS = 32n;
 
 let nextDiskfsDevId = 0x2000n;
 
 export interface DiskfsOpenOptions {
   readonly volumeId?: VolumeId;
+  readonly expectedUuid?: Uint8Array;
   readonly devId?: bigint;
   readonly readOnly?: boolean;
   readonly formatIfEmpty?: boolean;
@@ -128,6 +131,7 @@ interface CommittedSnapshot {
   readonly roots: DiskfsRoots;
   readonly recordedExtents: ReadonlySet<number>;
   readonly openOrphanCount: number;
+  readonly persistedStageCount: number;
 }
 
 interface PinnedDiskRevision {
@@ -204,6 +208,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private highWaterMark: bigint;
   private roots: DiskfsRoots;
   private openOrphanCount = 0;
+  private persistedStageCount = 0;
   private inRecovery = false;
   private nextRevisionToken = 1n;
   private dirty = false;
@@ -269,7 +274,7 @@ export class DiskfsDriver implements FilesystemDriver {
       return DiskfsDriver.formatFresh(disk, options);
     }
 
-    const selection = selectSuperblock(slot0, slot1);
+    const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
     const { envelope, activeSlot: slot, forcedReadOnly } = selection;
     if (envelope.lifecycle !== LifecycleState.ACTIVE) {
       throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
@@ -694,6 +699,12 @@ export class DiskfsDriver implements FilesystemDriver {
       markDirty: () => {
         this.dirty = true;
       },
+      onStageCreated: () => {
+        this.persistedStageCount++;
+      },
+      onStageRemoved: () => {
+        if (this.persistedStageCount > 0) this.persistedStageCount--;
+      },
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),
       putInode: (node) => this.putInode(node),
@@ -780,7 +791,12 @@ export class DiskfsDriver implements FilesystemDriver {
       if (idempotent) {
         await this.withOpRollback(() => cleanupFileStage(this.stageHost(), stage));
         const current = await this.tryGetInodeRecord(idempotent.targetIno);
-        return current
+        const matchesVersion =
+          current !== undefined &&
+          current.fileIdentity === idempotent.entryVersion.file &&
+          current.contentVersion === idempotent.entryVersion.content &&
+          current.metadataVersion === idempotent.entryVersion.metadata;
+        return matchesVersion
           ? {
               targetIno: idempotent.targetIno,
               inode: current,
@@ -847,7 +863,12 @@ export class DiskfsDriver implements FilesystemDriver {
     await this.disk.close();
   }
 
+  private syncDiskFault(): void {
+    if (this.disk.faulted) this.publicationFaulted = true;
+  }
+
   private assertWritable(): void {
+    this.syncDiskFault();
     if (this.released) throw new VfsErrnoError(Errno.EIO, "Filesystem is closed");
     if (this.publicationFaulted) {
       throw new VfsErrnoError(Errno.EIO, "Publication faulted; reopen required for recovery");
@@ -875,7 +896,7 @@ export class DiskfsDriver implements FilesystemDriver {
     if (this.inRecovery) return this.maxBlocks;
     const reserve =
       RECOVERY_BASE_RESERVE_BLOCKS +
-      BigInt(this.activeStages.size + this.openOrphanCount) * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
+      BigInt(this.persistedStageCount + this.openOrphanCount) * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
     return this.maxBlocks > reserve ? this.maxBlocks - reserve : 0n;
   }
 
@@ -905,10 +926,12 @@ export class DiskfsDriver implements FilesystemDriver {
       roots: cloneRoots(this.roots),
       recordedExtents: new Set(this.recordedExtents),
       openOrphanCount: this.openOrphanCount,
+      persistedStageCount: this.persistedStageCount,
     };
   }
 
   private rollbackToCommitted(): void {
+    this.syncDiskFault();
     const snap = this.committed;
     this.activeSlot = snap.activeSlot;
     this.commitSequence = snap.commitSequence;
@@ -916,7 +939,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.nextIncarnation = snap.nextIncarnation;
     this.mutationSeq = snap.mutationSeq;
     this.ownerEpoch = snap.ownerEpoch;
-    // Spec §7.1 & pinned-revision safety: never rewind allocation below active revisions or after barrier fault.
     if (!this.publicationFaulted) {
       const pinnedFloor = this.minPinnedAllocation();
       this.allocatedBlocks =
@@ -932,6 +954,13 @@ export class DiskfsDriver implements FilesystemDriver {
     this.recordedExtents.clear();
     for (const ext of snap.recordedExtents) this.recordedExtents.add(ext);
     this.openOrphanCount = snap.openOrphanCount;
+    this.persistedStageCount = snap.persistedStageCount;
+    // Invalidate live stages whose uncommitted creation/appends just rolled back!
+    for (const [id, st] of Array.from(this.activeStages)) {
+      if (!st.dirtySinceCommit) continue;
+      st.closed = true;
+      this.activeStages.delete(id);
+    }
     this.pendingBlocks.clear();
     this.btree.clearCache();
     this.dirty = false;
@@ -941,33 +970,12 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inRecovery = true;
     try {
       this.ownerEpoch++;
-      let cleaned = false;
-
-      const orphans = await this.collectAllEntries(this.roots.openOrphans);
-      let remainingOrphans = 0;
-      for (const entry of orphans) {
-        const rec = decodeOrphan(entry.value);
-        if (rec.ownerEpoch >= this.ownerEpoch) {
-          remainingOrphans++;
-          continue;
-        }
-        const ino = decodeU64Key(entry.key);
-        await this.deleteInodeAndBlocks(ino);
-        this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, entry.key);
-        cleaned = true;
-      }
-      this.openOrphanCount = remainingOrphans;
-
-      const stages = await this.collectAllEntries(this.roots.stages);
-      for (const entry of stages) {
-        const rec = decodeStage(entry.value);
-        if (rec.ownerEpoch >= this.ownerEpoch) continue;
-        await this.deleteInodeAndBlocks(rec.ino);
-        this.roots.stages = await this.btree.delete(this.roots.stages, entry.key);
-        cleaned = true;
-      }
-
-      if (cleaned) {
+      const res = await sweepRecoveryTrees(this.btree, this.roots, this.ownerEpoch, (ino) =>
+        this.deleteInodeAndBlocks(ino),
+      );
+      this.openOrphanCount = res.remainingOrphans;
+      this.persistedStageCount = res.remainingStages;
+      if (res.cleaned) {
         this.dirty = true;
         await this.commitInternal();
       } else {
@@ -976,18 +984,6 @@ export class DiskfsDriver implements FilesystemDriver {
     } finally {
       this.inRecovery = false;
     }
-  }
-
-  private async collectAllEntries(root: PhysicalRef) {
-    const out: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
-    let afterKey: Uint8Array | undefined;
-    while (true) {
-      const entries = await this.btree.scanPrefix(root, new Uint8Array(0), afterKey, 128);
-      out.push(...entries);
-      if (entries.length < 128) break;
-      afterKey = entries[entries.length - 1]!.key;
-    }
-    return out;
   }
 
   private async withOpRollback<T>(fn: () => Promise<T>): Promise<T> {
@@ -1000,10 +996,12 @@ export class DiskfsDriver implements FilesystemDriver {
     const savedDirty = this.dirty;
     const savedRecorded = new Set(this.recordedExtents);
     const savedOrphanCount = this.openOrphanCount;
+    const savedStageCount = this.persistedStageCount;
     const savedPendingKeys = new Set(this.pendingBlocks.keys());
     try {
       return await fn();
     } catch (err) {
+      this.syncDiskFault();
       this.roots = savedRoots;
       this.nextIno = savedNextIno;
       this.nextIncarnation = savedNextInc;
@@ -1019,6 +1017,7 @@ export class DiskfsDriver implements FilesystemDriver {
       this.recordedExtents.clear();
       for (const ext of savedRecorded) this.recordedExtents.add(ext);
       this.openOrphanCount = savedOrphanCount;
+      this.persistedStageCount = savedStageCount;
       for (const pbn of Array.from(this.pendingBlocks.keys())) {
         if (!savedPendingKeys.has(pbn)) this.pendingBlocks.delete(pbn);
       }
@@ -1095,12 +1094,17 @@ export class DiskfsDriver implements FilesystemDriver {
 
   private async writeItems(items: readonly ExtentWriteBatchItem[]): Promise<void> {
     if (items.length === 0) return;
-    if (this.disk.writeBatch) {
-      await this.disk.writeBatch(items);
-      return;
-    }
-    for (const item of items) {
-      await this.disk.write(item.address, item.bytes);
+    try {
+      if (this.disk.writeBatch) {
+        await this.disk.writeBatch(items);
+        return;
+      }
+      for (const item of items) {
+        await this.disk.write(item.address, item.bytes);
+      }
+    } catch (err) {
+      this.syncDiskFault();
+      throw err;
     }
   }
 
@@ -1124,23 +1128,27 @@ export class DiskfsDriver implements FilesystemDriver {
         if (!this.recordedExtents.has(ext)) missing.push(ext);
       }
       if (missing.length === 0) return;
-      for (const ext of missing) {
-        if (!this.provisionedExtents.has(ext)) {
-          await this.disk.provisionExtent(ext);
-          this.provisionedExtents.add(ext);
-        }
-        this.roots.extents = await this.btree.put(
-          this.roots.extents,
-          encodeU64Key(KeyTag.EXTENT, BigInt(ext)),
-          encodeExtentState({
-            extentId: ext,
-            allocatedBlocks: 0,
-            liveBlocks: 0,
-            state: EXTENT_STATE_ACTIVE,
-          }),
-        );
-        this.recordedExtents.add(ext);
+      await this.recordMissingExtents(missing);
+    }
+  }
+
+  private async recordMissingExtents(missing: readonly number[]): Promise<void> {
+    for (const ext of missing) {
+      if (!this.provisionedExtents.has(ext)) {
+        await this.disk.provisionExtent(ext);
+        this.provisionedExtents.add(ext);
       }
+      this.roots.extents = await this.btree.put(
+        this.roots.extents,
+        encodeU64Key(KeyTag.EXTENT, BigInt(ext)),
+        encodeExtentState({
+          extentId: ext,
+          allocatedBlocks: 0,
+          liveBlocks: 0,
+          state: EXTENT_STATE_ACTIVE,
+        }),
+      );
+      this.recordedExtents.add(ext);
     }
   }
 
@@ -1199,7 +1207,7 @@ export class DiskfsDriver implements FilesystemDriver {
           await this.disk.publishRoot(this.commitSequence, targetSlot, slotBytes);
         }
       } catch (barrierErr) {
-        // Spec §7.1: any unknown barrier completion faults publication and reuse until recovery.
+        this.syncDiskFault();
         if (enteredBarrier) this.publicationFaulted = true;
         throw barrierErr;
       }
@@ -1211,6 +1219,7 @@ export class DiskfsDriver implements FilesystemDriver {
       this.activeSlot = targetSlot;
       this.commitSequence = nextSeq;
       this.dirty = false;
+      for (const st of this.activeStages.values()) st.dirtySinceCommit = false;
       this.committed = this.captureSnapshot();
     } catch (err) {
       this.rollbackToCommitted();
@@ -1233,7 +1242,12 @@ export class DiskfsDriver implements FilesystemDriver {
       return cached;
     }
     const buf = new Uint8Array(BLOCK_SIZE);
-    await this.disk.read(unpackPbn(pbn), buf);
+    try {
+      await this.disk.read(unpackPbn(pbn), buf);
+    } catch (err) {
+      this.syncDiskFault();
+      throw err;
+    }
     this.cacheDataBlock(pbn, buf);
     return buf;
   }
