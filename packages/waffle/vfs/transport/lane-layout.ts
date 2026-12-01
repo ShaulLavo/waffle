@@ -9,6 +9,9 @@ export const LANE_CONTROL_BYTES = 4096;
 export const LANE_PAYLOAD_BYTES = 65_536;
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
+/** Default transport admission ceiling for single-syscall fused readFile & staged framed writes. */
+export const MAX_FUSED_READ_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_FRAMED_WRITE_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 /**
  * 31-bit positive epoch ceiling. Upon reaching this ceiling the kernel transitions
@@ -43,10 +46,10 @@ export const WORD_DOORBELL_STATE = 20;
 export const WORD_NAMESPACE_EPOCH = 21;
 export const WORD_REPLY_EPOCH = 22;
 export const WORD_REPLY_FLAGS = 23;
-export const WORD_CALLER_PID = 24;
-export const WORD_CALLER_UID = 25;
-export const WORD_CALLER_GID = 26;
-export const WORD_CALLER_UMASK = 27;
+/** Kernel-published request incarnation echoed on every continuation frame and terminal reply. */
+export const WORD_REPLY_INCARNATION = 24;
+/** Guest-published frame sequence echoed on every continuation ACK / input frame. */
+export const WORD_GUEST_FRAME_SEQ = 25;
 
 export const LaneState = {
   IDLE: 0,

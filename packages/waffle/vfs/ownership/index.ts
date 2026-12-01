@@ -2,6 +2,7 @@ export {
   removeWorkspaceTombstoned,
   type RemovalLifecycleState,
   type RemovalResult,
+  type RemovalSlotStates,
   type TombstoneRemovalBackend,
   type TombstoneVolumeSession,
   type WorkspaceCatalogSink,

@@ -48,6 +48,24 @@ async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Prom
   }
 }
 
+function attachGuest(
+  supervisor: LaneSupervisor,
+  dispatcher: VfsKernelDispatcher,
+  caller: typeof ROOT_CALLER,
+): { readonly laneId: number; readonly guest: VfsGuestClient } {
+  const lane = supervisor.admitLane();
+  const ch = new MessageChannel();
+  dispatcher.attachLane(lane.view, ch.port1, { caller });
+  const guest = new VfsGuestClient({
+    laneId: lane.view.laneId,
+    sab: lane.view.sab,
+    doorbellPort: ch.port2,
+    ownerEpoch: lane.ownerEpoch,
+    caller,
+  });
+  return { laneId: lane.view.laneId, guest };
+}
+
 function createInMemoryCoordinationBus(): () => CoordinationChannel {
   const subscribers = new Set<(msg: CoordinationMessage) => void>();
   return () => {
@@ -206,7 +224,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const dispatcher = new VfsKernelDispatcher(engine, supervisor);
     const lane = supervisor.admitLane();
     const ch = new MessageChannel();
-    dispatcher.attachLane(lane.view, ch.port1);
+    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, pid: 77 } });
     const guest = new VfsGuestClient({
       laneId: lane.view.laneId,
       sab: lane.view.sab,
@@ -324,8 +342,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const l2 = supervisor.admitLane();
     const ch1 = new MessageChannel();
     const ch2 = new MessageChannel();
-    dispatcher.attachLane(l1.view, ch1.port1);
-    dispatcher.attachLane(l2.view, ch2.port1);
+    dispatcher.attachLane(l1.view, ch1.port1, { caller: { ...ROOT_CALLER, pid: 10 } });
+    dispatcher.attachLane(l2.view, ch2.port1, { caller: { ...ROOT_CALLER, pid: 20 } });
 
     const g1 = new VfsGuestClient({
       laneId: l1.view.laneId,
@@ -380,7 +398,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const dispatcher = new VfsKernelDispatcher(engine, supervisor);
     const lane = supervisor.admitLane();
     const ch = new MessageChannel();
-    dispatcher.attachLane(lane.view, ch.port1);
+    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, pid: 77 } });
 
     const workerUrl = new URL("./fixtures/vfs-sync-guest-worker.ts", import.meta.url);
     const worker = new Worker(workerUrl.href, { type: "module" });
@@ -564,11 +582,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       async openExclusiveExisting(volumeId) {
         return {
           volumeId,
-          readLifecycleState: async () => {
-            if (slotStates[0] === "deleted" && slotStates[1] === "deleted") return "deleted";
-            if (slotStates[0] === "deleting" || slotStates[1] === "deleting") return "deleting";
-            return "active";
-          },
+          readLifecycleSlots: async () => [slotStates[0], slotStates[1]],
           publishLifecycleSlot: async (slot, st) => {
             slotStates[slot] = st;
             removalLog.push(`slot${slot}:${st}`);
@@ -639,5 +653,384 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await expect(viewClient.readFile("app.txt")).rejects.toBeInstanceOf(VfsOwnerLostError);
     viewClient.close();
     await viewHost.close();
+  });
+
+  test("Round 2 regressions: cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, strict drain, partial DELETED slot, view race, and fused ceiling", async () => {
+    // 1. Findings #1, #2, #3, #9: credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const rootCap = await engine.openRoot("/");
+      await rootCap.mkdir("priv", { mode: 0o700 });
+      const sf = await rootCap.open("priv/secret.txt", {
+        access: "write",
+        create: true,
+        mode: 0o600,
+      });
+      await sf.write(enc.encode("top-secret"));
+      await sf.close();
+      const grpRootCap = await engine.openRoot("/", {}, { ...ROOT_CALLER, gid: 2000 });
+      const gf = await grpRootCap.open("group-only.txt", {
+        access: "write",
+        create: true,
+        mode: 0o640,
+      });
+      await gf.write(enc.encode("group-secret"));
+      await gf.close();
+      await grpRootCap.close();
+      await rootCap.close();
+
+      const sup = new LaneSupervisor({ ownerEpoch: 1 });
+      const disp = new VfsKernelDispatcher(engine, sup, {
+        maxFusedReadBytes: 256 * 1024,
+        maxFramedWriteBytes: 512 * 1024,
+      });
+      const l1 = sup.admitLane();
+      const l2 = sup.admitLane();
+      const ch1 = new MessageChannel();
+      const ch2 = new MessageChannel();
+      const grpCaller = { pid: 101, uid: 1000, gid: 1000, groups: [2000], umask: 0o022 };
+      const plainCaller = { pid: 102, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+      disp.attachLane(l1.view, ch1.port1, { caller: ROOT_CALLER });
+      disp.attachLane(l2.view, ch2.port1, { caller: plainCaller });
+      const g1 = new VfsGuestClient({
+        laneId: l1.view.laneId,
+        sab: l1.view.sab,
+        doorbellPort: ch1.port2,
+        ownerEpoch: l1.ownerEpoch,
+        caller: ROOT_CALLER,
+      });
+      const g2 = new VfsGuestClient({
+        laneId: l2.view.laneId,
+        sab: l2.view.sab,
+        doorbellPort: ch2.port2,
+        ownerEpoch: l2.ownerEpoch,
+        caller: plainCaller,
+      });
+
+      // Finding #1: credential change while stat is in flight MUST NOT populate cache under new caller!
+      const pendingStat = g1.stat("/priv/secret.txt");
+      g1.setCaller(plainCaller);
+      const firstStat = await pendingStat;
+      expect(firstStat.size).toBe(10n);
+      expect(g1.cacheStats.size).toBe(0);
+      // Next stat under plainCaller must miss cache and fail EACCES (not reuse root's cached result!)
+      disp.setProcessCaller(ROOT_CALLER.pid, plainCaller);
+      await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
+
+      // Finding #2: supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
+      disp.setProcessCaller(ROOT_CALLER.pid, grpCaller);
+      g1.setCaller(grpCaller);
+      const grpFd = await g1.open("/group-only.txt", { access: "read" });
+      await expectErrno(g2.open("/group-only.txt", { access: "read" }), Errno.EACCES);
+      await expectErrno(g2.fstat(grpFd), Errno.EBADF); // lane 2 cannot access lane 1's FD!
+      await g1.closeFd(grpFd);
+
+      // Finding #3: overlapping async call on same lane rejects EBUSY without corrupting active request
+      disp.setProcessCaller(ROOT_CALLER.pid, ROOT_CALLER);
+      g1.setCaller(ROOT_CALLER);
+      const active = g1.stat("/group-only.txt");
+      await expectErrno(g1.stat("/priv/secret.txt"), Errno.EBUSY);
+      expect((await active).size).toBe(12n);
+
+      // Finding #9: fused readFile validates explicit positive maxBytes & transport ceiling
+      await expectErrno(g1.readFile("/group-only.txt", 0), Errno.EINVAL);
+      await expectErrno(g1.readFile("/group-only.txt", 512 * 1024), Errno.ERANGE);
+      await expectErrno(g1.readFile("/group-only.txt", 4), Errno.ERANGE);
+
+      g1.close();
+      g2.close();
+      await disp.close();
+    }
+
+    // 2. Finding #4: shared-OFD >64 KiB read contention, concurrent >64 KiB O_APPEND atomicity, and input-frame cancellation
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const sup = new LaneSupervisor({ ownerEpoch: 2 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const l1 = sup.admitLane();
+      const l2 = sup.admitLane();
+      const ch1 = new MessageChannel();
+      const ch2 = new MessageChannel();
+      // Both lanes belong to same process (pid 50) sharing the same FD table!
+      const p50 = { ...ROOT_CALLER, pid: 50 };
+      disp.attachLane(l1.view, ch1.port1, { caller: p50 });
+      disp.attachLane(l2.view, ch2.port1, { caller: p50 });
+      const g1 = new VfsGuestClient({
+        laneId: l1.view.laneId,
+        sab: l1.view.sab,
+        doorbellPort: ch1.port2,
+        ownerEpoch: l1.ownerEpoch,
+        caller: p50,
+      });
+      const g2 = new VfsGuestClient({
+        laneId: l2.view.laneId,
+        sab: l2.view.sab,
+        doorbellPort: ch2.port2,
+        ownerEpoch: l2.ownerEpoch,
+        caller: p50,
+      });
+
+      // Shared OFD multi-frame reads: 180 KiB file with distinct first 90 KiB (0x11) and second 90 KiB (0x22)
+      const wfd = await g1.open("/shared.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      const chunk1 = new Uint8Array(90_000).fill(0x11);
+      const chunk2 = new Uint8Array(90_000).fill(0x22);
+      await g1.writev(wfd, [chunk1, chunk2]);
+      await g1.seek(wfd, 0n, "set");
+      const out1 = new Uint8Array(90_000);
+      const out2 = new Uint8Array(90_000);
+      const [n1, n2] = await Promise.all([g1.read(wfd, out1), g2.read(wfd, out2)]);
+      expect(n1).toBe(90_000);
+      expect(n2).toBe(90_000);
+      // Because OFD cursor is held across all frames of each read, neither slice is mixed!
+      const isUniform = (buf: Uint8Array, byte: number) => buf.every((b) => b === byte);
+      expect(
+        (isUniform(out1, 0x11) && isUniform(out2, 0x22)) ||
+          (isUniform(out1, 0x22) && isUniform(out2, 0x11)),
+      ).toBe(true);
+      await g1.closeFd(wfd);
+
+      // Concurrent >64 KiB O_APPEND writes MUST NOT interleave at the 64 KiB frame boundary!
+      const afd1 = await g1.open("/append.bin", { access: "write", create: true, append: true });
+      const afd2 = await g2.open("/append.bin", { access: "write", append: true });
+      const payA = new Uint8Array(90_000).fill(0x41);
+      const payB = new Uint8Array(90_000).fill(0x42);
+      await Promise.all([g1.write(afd1, payA), g2.write(afd2, payB)]);
+      await g1.closeFd(afd1);
+      await g2.closeFd(afd2);
+      const appended = (await g1.readFile("/append.bin")).bytes;
+      expect(appended.byteLength).toBe(180_000);
+      const firstHalf = appended.subarray(0, 90_000);
+      const secondHalf = appended.subarray(90_000, 180_000);
+      expect(
+        (isUniform(firstHalf, 0x41) && isUniform(secondHalf, 0x42)) ||
+          (isUniform(firstHalf, 0x42) && isUniform(secondHalf, 0x41)),
+      ).toBe(true);
+
+      // Cancellation delivered before accepting input frame 2 aborts write with EINTR and writes 0 bytes!
+      const cfd = await g1.open("/cancel-write.bin", {
+        access: "write",
+        create: true,
+        truncate: true,
+      });
+      // Request cancel before write even pulls frame 2 (flag set right as write begins)
+      const bigWrite = g1.write(cfd, new Uint8Array(150_000).fill(0x99));
+      g1.requestCancel();
+      await expectErrno(bigWrite, Errno.EINTR);
+      expect((await g1.stat("/cancel-write.bin")).size).toBe(0n);
+      await g1.closeFd(cfd);
+
+      g1.close();
+      g2.close();
+      await disp.close();
+    }
+
+    // 3. Finding #5: independent detachLane wakes parked guest + no late FD install after terminate + separate I/O failure isolation
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const sup = new LaneSupervisor({ ownerEpoch: 3 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const { guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 10 });
+      const { laneId: lane2Id, guest: g2 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 20 });
+
+      const lk1 = await g1.open("/detach.lock", { access: "readwrite", create: true });
+      await g1.flock(lk1, "exclusive");
+      const lk2 = await g2.open("/detach.lock", { access: "readwrite" });
+      const parked = g2.flock(lk2, "exclusive", false);
+      await new Promise((r) => setTimeout(r, 10));
+      // Detaching lane 2 independently MUST wake lane 2 with OWNER_LOST while lane 1 stays healthy!
+      disp.detachLane(lane2Id);
+      await expect(parked).rejects.toBeInstanceOf(VfsOwnerLostError);
+      expect((await g1.stat("/detach.lock")).ino).toBeGreaterThan(0n);
+
+      // Separate I/O-only failure on a mounted driver returns EIO on that mount without killing kernel dispatcher!
+      const baseDriver = new TmpfsDriver({ budget: engine.tmpfsBudget });
+      const failingIoDriver = Object.assign(
+        Object.create(Object.getPrototypeOf(baseDriver)),
+        baseDriver,
+        {
+          apply: async () => {
+            throw new VfsErrnoError(Errno.EIO, "Simulated OPFS I/O worker failure");
+          },
+        },
+      ) as TmpfsDriver;
+      await engine.mount({ at: "/broken-io", driver: failingIoDriver, createMountPoint: true });
+      await expectErrno(
+        g1.open("/broken-io/fail.txt", { access: "write", create: true }),
+        Errno.EIO,
+      );
+      // Root tmpfs mount on the same kernel dispatcher remains completely functional!
+      const okFd = await g1.open("/still-alive.txt", { access: "write", create: true });
+      await g1.closeFd(okFd);
+
+      // Termination settles pending work and closes all process FDs (no late FD installation)
+      sup.terminateOwner("shutdown");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(disp.openFdCount(10)).toBe(0);
+      expect(disp.openFdCount(20)).toBe(0);
+      g1.close();
+      g2.close();
+      await disp.close();
+    }
+
+    // 4. Finding #6: strict unmount preserves ownership on busy volume + child-first drain regardless of UUID order + rollback cleans existing volume mountIds
+    {
+      const engine = new VfsEngine();
+      let releasedCount = 0;
+      let reserved = 0;
+      const coord = new VolumeCoordinator(
+        engine,
+        {
+          acquire: async (volumeId) => ({
+            volumeId,
+            driver: new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId }),
+            syncBeforeRelease: async () => 7n,
+            releaseLease: async () => {
+              releasedCount++;
+            },
+          }),
+        },
+        {
+          reserve: (n) => {
+            reserved += n;
+          },
+          release: (n) => {
+            reserved -= n;
+          },
+        },
+      );
+      // Deliberately give `/` a HIGHER UUID than `/child` to prove child-first unmount order in drainAndReleaseAll!
+      const uuidRootHigh = "ffffffff-0000-4000-8000-0000000000aa";
+      const uuidChildLow = "00000001-0000-4000-8000-0000000000bb";
+      await coord.mountInitialVolumes([
+        {
+          volumeId: uuidRootHigh,
+          uuidBytes: parseUuidBytes(uuidRootHigh),
+          mountAt: "/",
+          estimatedHandles: 2,
+        },
+        {
+          volumeId: uuidChildLow,
+          uuidBytes: parseUuidBytes(uuidChildLow),
+          mountAt: "/child",
+          createMountPoint: true,
+          estimatedHandles: 2,
+        },
+      ]);
+      // Open a live file on /child -> detachAndReleaseVolume MUST fail EBUSY and keep lease & handle budget!
+      const rootCap = await engine.openRoot("/child");
+      const openFd = await rootCap.open("busy.txt", { access: "write", create: true });
+      await expectErrno(coord.detachAndReleaseVolume(uuidChildLow), Errno.EBUSY);
+      expect(coord.hasVolume(uuidChildLow)).toBe(true);
+      expect(releasedCount).toBe(0);
+      expect(reserved).toBe(4);
+      await openFd.close();
+      await rootCap.close();
+
+      // Now drainAndReleaseAll unmounts /child BEFORE / even though / has higher UUID, and releases both cleanly!
+      await coord.drainAndReleaseAll();
+      expect(coord.ownedVolumeCount).toBe(0);
+      expect(releasedCount).toBe(2);
+      expect(reserved).toBe(0);
+    }
+
+    // 5. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
+    {
+      const slots: [RemovalLifecycleState, RemovalLifecycleState] = ["active", "active"];
+      const exts = new Set<number>([0]);
+      let failSlot1Deleted = true;
+      let catalogDeletedCalls = 0;
+      const backend: TombstoneRemovalBackend = {
+        async openExclusiveExisting(volumeId) {
+          return {
+            volumeId,
+            readLifecycleSlots: async () => [slots[0], slots[1]],
+            publishLifecycleSlot: async (slot, st) => {
+              if (slot === 1 && st === "deleted" && failSlot1Deleted) {
+                failSlot1Deleted = false;
+                throw new VfsErrnoError(Errno.EIO, "Crash right between slot 0 and slot 1 DELETED");
+              }
+              slots[slot] = st;
+            },
+            listExtentIds: async () => Array.from(exts),
+            removeExtent: async (extId) => {
+              exts.delete(extId);
+            },
+            closeRetainingAnchor: async () => {},
+          };
+        },
+      };
+      await expectErrno(
+        removeWorkspaceTombstoned("ws-half-deleted", backend, {
+          catalog: {
+            markDeleted: async () => {
+              catalogDeletedCalls++;
+            },
+          },
+        }),
+        Errno.EIO,
+      );
+      expect(slots).toEqual(["deleted", "deleting"]);
+      expect(catalogDeletedCalls).toBe(0);
+      // Retry MUST repair slot 1 to DELETED before marking catalog deleted!
+      const res = await removeWorkspaceTombstoned("ws-half-deleted", backend, {
+        catalog: {
+          markDeleted: async () => {
+            catalogDeletedCalls++;
+          },
+        },
+      });
+      expect(res.resumedFromDeleting).toBe(true);
+      expect(slots).toEqual(["deleted", "deleted"]);
+      expect(catalogDeletedCalls).toBe(1);
+    }
+
+    // 6. Finding #8: scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
+    {
+      const viewEng = new VfsEngine();
+      const rootMnt = await viewEng.mount({
+        at: "/",
+        driver: new TmpfsDriver({ budget: viewEng.tmpfsBudget }),
+      });
+      const sup = new LaneSupervisor({ ownerEpoch: 9 });
+      const host = new RuntimeViewHost(viewEng, sup);
+
+      // Concurrent opens with same viewId: second MUST immediately reject EEXIST!
+      const p1 = host.openScopedView({
+        viewId: "dup-view",
+        rootPath: "/",
+        readOnly: true,
+        caller: ROOT_CALLER,
+      });
+      const p2 = host.openScopedView({
+        viewId: "dup-view",
+        rootPath: "/",
+        readOnly: true,
+        caller: ROOT_CALLER,
+      });
+      await expectErrno(p2, Errno.EEXIST);
+      const { clientPort } = await p1;
+      clientPort.close();
+      await host.revokeView("dup-view");
+
+      // Shutdown racing openScopedView(): MUST reject OWNER_LOST and close opened root so mount unmounts cleanly!
+      const raceOpen = host.openScopedView({
+        viewId: "race-view",
+        rootPath: "/",
+        readOnly: true,
+        caller: ROOT_CALLER,
+      });
+      const closeHost = host.close();
+      await expect(raceOpen).rejects.toBeInstanceOf(VfsOwnerLostError);
+      await closeHost;
+      // Strict unmount proves zero leaked root handles!
+      await viewEng.unmount(rootMnt.id);
+    }
   });
 });

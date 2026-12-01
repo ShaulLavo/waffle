@@ -58,17 +58,21 @@ type ViewResponse =
     }
   | { readonly kind: "revoked"; readonly message: string };
 
+interface ScopedViewRecord {
+  readonly viewId: string;
+  revoked: boolean;
+  port: MessagePort | undefined;
+  rooted: VfsRootedFilesystem | undefined;
+}
+
 /**
  * Host/kernel endpoint issuing scoped RuntimeView MessagePorts (Spec Section 9.2):
- * - Views share the single owner's namespaces under explicit capability scope (rootPath, readOnly, caller).
- * - Reload or owner termination immediately revokes all active view ports (OWNER_LOST).
- * - Views/popouts never elect an owner or spawn a second kernel.
+ * - Synchronously reserves view IDs before awaiting `openRoot()` so concurrent opens or
+ *   revocation/shutdown sweeps can never leak or overwrite a grant.
+ * - Checks admission and completion by record identity (`this.views.get(id) === rec`).
  */
 export class RuntimeViewHost {
-  private readonly views = new Map<
-    string,
-    { readonly port: MessagePort; readonly rooted: VfsRootedFilesystem }
-  >();
+  private readonly views = new Map<string, ScopedViewRecord>();
   private readonly unsubTerminate: () => void;
   private closed = false;
 
@@ -89,15 +93,42 @@ export class RuntimeViewHost {
     if (this.views.has(scope.viewId)) {
       throw new VfsErrnoError(Errno.EEXIST, `RuntimeView ${scope.viewId} already open`);
     }
-    const rooted = await this.engine.openRoot(
-      scope.rootPath,
-      { absoluteSymlinks: scope.absoluteSymlinks ?? "reject" },
-      scope.caller,
-    );
-    const ch = new MessageChannel();
-    const record = { port: ch.port1, rooted };
+    // Synchronously reserve the view identity BEFORE awaiting openRoot()!
+    const record: ScopedViewRecord = {
+      viewId: scope.viewId,
+      revoked: false,
+      port: undefined,
+      rooted: undefined,
+    };
     this.views.set(scope.viewId, record);
 
+    let rooted: VfsRootedFilesystem;
+    try {
+      rooted = await this.engine.openRoot(
+        scope.rootPath,
+        { absoluteSymlinks: scope.absoluteSymlinks ?? "reject" },
+        scope.caller,
+      );
+    } catch (err) {
+      if (this.views.get(scope.viewId) === record) this.views.delete(scope.viewId);
+      throw err;
+    }
+
+    // Revalidate liveness and record identity AFTER await; close root if revoked/closed mid-open!
+    if (
+      this.closed ||
+      this.supervisor.isTerminated ||
+      record.revoked ||
+      this.views.get(scope.viewId) !== record
+    ) {
+      if (this.views.get(scope.viewId) === record) this.views.delete(scope.viewId);
+      await rooted.close().catch(() => {});
+      throw new VfsOwnerLostError("RuntimeView revoked or owner closed during creation");
+    }
+
+    const ch = new MessageChannel();
+    record.port = ch.port1;
+    record.rooted = rooted;
     ch.port1.onmessage = (ev: MessageEvent) => {
       void this.handleRequest(scope, record, ev.data as ViewRequest);
     };
@@ -107,15 +138,21 @@ export class RuntimeViewHost {
   async revokeView(viewId: string): Promise<void> {
     const rec = this.views.get(viewId);
     if (!rec) return;
+    rec.revoked = true;
     this.views.delete(viewId);
-    try {
-      rec.port.postMessage({
-        kind: "revoked",
-        message: "RuntimeView grant revoked or owner terminated",
-      } satisfies ViewResponse);
-    } catch {}
-    rec.port.close();
-    await rec.rooted.close().catch(() => {});
+    if (rec.port) {
+      try {
+        rec.port.postMessage({
+          kind: "revoked",
+          message: "RuntimeView grant revoked or owner terminated",
+        } satisfies ViewResponse);
+      } catch {}
+      rec.port.onmessage = null;
+      rec.port.close();
+    }
+    if (rec.rooted) {
+      await rec.rooted.close().catch(() => {});
+    }
   }
 
   async revokeAll(): Promise<void> {
@@ -131,27 +168,44 @@ export class RuntimeViewHost {
     await this.revokeAll();
   }
 
+  private isRecordLive(rec: ScopedViewRecord): boolean {
+    return (
+      !this.closed &&
+      !this.supervisor.isTerminated &&
+      !rec.revoked &&
+      this.views.get(rec.viewId) === rec &&
+      rec.port !== undefined &&
+      rec.rooted !== undefined
+    );
+  }
+
   private async handleRequest(
     scope: RuntimeViewScope,
-    rec: { readonly port: MessagePort; readonly rooted: VfsRootedFilesystem },
+    rec: ScopedViewRecord,
     req: ViewRequest,
   ): Promise<void> {
-    if (this.closed || this.supervisor.isTerminated || !this.views.has(scope.viewId)) {
-      rec.port.postMessage({
-        kind: "error",
-        id: req.id,
-        ownerLost: true,
-        errno: Errno.EIO,
-        message: "RuntimeView grant expired or owner terminated",
-      } satisfies ViewResponse);
+    const port = rec.port;
+    const rooted = rec.rooted;
+    if (!this.isRecordLive(rec) || !port || !rooted) {
+      try {
+        port?.postMessage({
+          kind: "error",
+          id: req.id,
+          ownerLost: true,
+          errno: Errno.EIO,
+          message: "RuntimeView grant expired or owner terminated",
+        } satisfies ViewResponse);
+      } catch {}
       return;
     }
     try {
-      const result = await this.executeScoped(scope, rec.rooted, req);
-      rec.port.postMessage({ kind: "ok", id: req.id, result } satisfies ViewResponse);
+      const result = await this.executeScoped(scope, rooted, req);
+      if (!this.isRecordLive(rec)) return;
+      port.postMessage({ kind: "ok", id: req.id, result } satisfies ViewResponse);
     } catch (err) {
+      if (!this.isRecordLive(rec)) return;
       const errno = isVfsErrnoError(err) ? err.errno : Errno.EIO;
-      rec.port.postMessage({
+      port.postMessage({
         kind: "error",
         id: req.id,
         errno,
@@ -196,7 +250,6 @@ export class RuntimeViewHost {
   }
 }
 
-/** Client-side handle attached to a scoped RuntimeView MessagePort (popout/iframe/worker). */
 async function collectLimitedEntries(
   rooted: VfsRootedFilesystem,
   path: BytePath,
@@ -212,6 +265,7 @@ async function collectLimitedEntries(
   return entries;
 }
 
+/** Client-side handle attached to a scoped RuntimeView MessagePort (popout/iframe/worker). */
 export class RuntimeViewClient {
   private readonly pending = new Map<
     number,
@@ -277,30 +331,29 @@ export class RuntimeViewClient {
     }) as Promise<readonly DirectoryEntry[]>;
   }
 
-  mkdir(path: BytePath, mode?: number): Promise<void> {
+  mkdir(path: BytePath, mode?: number): Promise<boolean> {
     return this.call({
       id: 0,
       kind: "mkdir",
       path: encodeBytePath(path),
       ...(mode !== undefined ? { mode } : {}),
-    }).then(() => undefined);
+    }) as Promise<boolean>;
   }
 
   unlink(path: BytePath): Promise<boolean> {
     return this.call({ id: 0, kind: "unlink", path: encodeBytePath(path) }) as Promise<boolean>;
   }
 
-  writeFile(path: BytePath, bytes: Uint8Array): Promise<void> {
+  writeFile(path: BytePath, bytes: Uint8Array): Promise<boolean> {
     return this.call({
       id: 0,
       kind: "writeFile",
       path: encodeBytePath(path),
       bytes: new Uint8Array(bytes),
-    }).then(() => undefined);
+    }) as Promise<boolean>;
   }
 
   close(): void {
-    if (this.closed) return;
     this.closed = true;
     for (const [id, entry] of this.pending) {
       this.pending.delete(id);
@@ -310,11 +363,14 @@ export class RuntimeViewClient {
   }
 
   private call(req: ViewRequest): Promise<unknown> {
-    if (this.closed) return Promise.reject(new VfsOwnerLostError("RuntimeView client closed"));
+    if (this.closed) {
+      return Promise.reject(new VfsOwnerLostError("RuntimeView is closed or revoked"));
+    }
     const id = this.nextId++;
-    return new Promise<unknown>((resolve, reject) => {
+    const wire = { ...req, id };
+    return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.port.postMessage({ ...req, id });
+      this.port.postMessage(wire);
     });
   }
 }

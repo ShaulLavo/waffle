@@ -12,7 +12,11 @@ export {
   type IovecCursor,
 } from "./codec.js";
 export { VfsGuestClient, type GuestClientOptions } from "./guest-client.js";
-export { VfsKernelDispatcher } from "./kernel-dispatcher.js";
+export {
+  VfsKernelDispatcher,
+  type AttachLaneOptions,
+  type KernelDispatcherOptions,
+} from "./kernel-dispatcher.js";
 export {
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -21,6 +25,8 @@ export {
   LANE_TOTAL_BYTES,
   LaneState,
   MAX_ADMITTED_LANES,
+  MAX_FRAMED_WRITE_BYTES,
+  MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   NAMESPACE_EPOCH_WRAP_LIMIT,
   OpenFlagBit,
@@ -29,8 +35,10 @@ export {
   StatFlagBit,
   VfsOpcode,
   VfsOwnerLostError,
+  WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_REPLY_INCARNATION,
   WORD_STATE,
   WORD_WAIT_SEQ,
   createLaneView,

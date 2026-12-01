@@ -43,6 +43,7 @@ export class LaneSupervisor {
   private namespaceEpoch: number;
   private terminated = false;
   private readonly terminationListeners = new Set<(reason: string) => void>();
+  private readonly releaseListeners = new Set<(laneId: number) => void>();
 
   constructor(options: SupervisorOptions = {}) {
     const limit = options.maxLanes ?? MAX_ADMITTED_LANES;
@@ -92,9 +93,26 @@ export class LaneSupervisor {
     return { view, ownerEpoch: this.ownerEpoch };
   }
 
-  /** Release a lane when a guest thread exits cleanly. */
+  /** Release a lane, fencing its SAB epoch and waking any blocked guest waiter. */
   releaseLane(laneId: number): void {
+    const view = this.lanes.get(laneId);
+    if (!view) return;
     this.lanes.delete(laneId);
+    Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+    Atomics.store(view.ctrl, WORD_OWNER_EPOCH, 0);
+    Atomics.store(view.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
+    Atomics.store(view.ctrl, WORD_STATE, LaneState.OWNER_LOST);
+    wakeLaneWaiters(view.ctrl);
+    for (const listener of this.releaseListeners) {
+      listener(laneId);
+    }
+  }
+
+  onLaneReleased(listener: (laneId: number) => void): () => void {
+    this.releaseListeners.add(listener);
+    return () => {
+      this.releaseListeners.delete(listener);
+    };
   }
 
   getLane(laneId: number): LaneView | undefined {

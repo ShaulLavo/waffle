@@ -498,6 +498,78 @@ export function createRootedHandle(
   return { handle: rooted, registration };
 }
 
+export interface FusedReadStream {
+  readonly size: bigint;
+  readonly version: EntryVersion;
+  readChunk(into: Uint8Array, offset: bigint): Promise<number>;
+  close(): Promise<void>;
+}
+
+/**
+ * Open a single-revision streaming reader for the fused readFile RPC (Spec §10.2).
+ * Streams chunks directly from one pinned revision without allocating a whole-file owner buffer.
+ */
+export async function openFusedRevisionStream(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+  onReleaseMount: () => Promise<void>,
+): Promise<FusedReadStream> {
+  if (target.inode.kind !== "file") {
+    await onReleaseMount();
+    throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+  }
+  try {
+    checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
+    try {
+      const rev = await mount.driver.captureRevision(caller, target.inode.ino);
+      if (rev.size > BigInt(maxBytes)) {
+        mount.driver.releaseRevision(rev);
+        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+      }
+      let closed = false;
+      return {
+        size: rev.size,
+        version: {
+          file: target.inode.fileIdentity,
+          entry: target.entryVersion,
+          content: rev.contentVersion,
+          metadata: rev.metadataVersion,
+        },
+        readChunk: (into, offset) => readFromRevision(mount.driver, rev, into, offset),
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          mount.driver.releaseRevision(rev);
+          await onReleaseMount();
+        },
+      };
+    } catch (err) {
+      if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
+    }
+    if (target.inode.size > BigInt(maxBytes)) {
+      throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+    }
+    mount.driver.retainOpen(target.inode.ino);
+    let closed = false;
+    return {
+      size: target.inode.size,
+      version: toPathStat(target.inode, target.entryVersion).version,
+      readChunk: (into, offset) => mount.driver.readRange(caller, target.inode.ino, offset, into),
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        mount.driver.releaseOpen(target.inode.ino);
+        await onReleaseMount();
+      },
+    };
+  } catch (err) {
+    await onReleaseMount();
+    throw err;
+  }
+}
+
 export async function readFileAtomically(
   mount: RootedMountView,
   target: RootedResolvedTarget,

@@ -26,9 +26,10 @@ import {
 import { ProcfsDriver } from "./procfs.js";
 import {
   createRootedHandle,
-  readFileAtomically,
+  openFusedRevisionStream,
   verifyAnchorChain,
   type EntryAnchor,
+  type FusedReadStream,
   type RootedHost,
   type RootedRegistration,
   type VfsRootedFilesystem,
@@ -486,28 +487,25 @@ export class VfsEngine {
     }
   }
 
-  /** Fused lookup + access check + atomic revision read + release (Spec Section 10.2). */
-  async readFilePath(
+  /** Open a single-revision stream for fused readFile without whole-file owner buffers (§10.2). */
+  async openFusedReadStream(
     path: BytePath,
-    options: { readonly maxBytes?: number; readonly caller?: CallerContext } = {},
-  ): Promise<{ readonly bytes: Uint8Array; readonly version: PathStat["version"] }> {
+    maxBytes: number,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<FusedReadStream> {
     const root = this.requireRootMount();
-    const caller = options.caller ?? ROOT_CALLER;
     const target = await this.resolveExisting(
       encodeBytePath(path),
       this.unconfinedPolicy(root, caller, true),
     );
     this.retainMountRef(target.mount.id);
-    try {
-      return await readFileAtomically(
-        this.toRootedMountView(target.mount),
-        target,
-        options.maxBytes ?? 64 * 1024 * 1024,
-        caller,
-      );
-    } finally {
-      await this.releaseMountRef(target.mount.id);
-    }
+    return openFusedRevisionStream(
+      this.toRootedMountView(target.mount),
+      target,
+      maxBytes,
+      caller,
+      () => this.releaseMountRef(target.mount.id),
+    );
   }
 
   /** Read symlink target across mounts (ordinary guest VFS traversal). */

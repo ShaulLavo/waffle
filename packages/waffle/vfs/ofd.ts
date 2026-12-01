@@ -1,5 +1,5 @@
 import type { DevfsPtyHandle } from "./devfs.js";
-import { Errno, VfsErrnoError } from "./errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertWritableMount } from "./permissions.js";
 import {
@@ -31,6 +31,16 @@ export interface VfsOpenFile {
   readonly inode: InodeId;
   stat(): Promise<InodeStat>;
   read(into: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  /**
+   * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
+   * across all frames so concurrent reads/writes never interleave offsets or split revisions.
+   */
+  readFramed(
+    maxBytes: number,
+    chunkSize: number,
+    onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+    options?: { readonly offset?: bigint; readonly signal?: AbortSignal },
+  ): Promise<number>;
   write(bytes: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
@@ -207,6 +217,46 @@ export function createOpenFileHandle(
         }),
       );
     },
+    readFramed: (maxBytes, chunkSize, onChunk, opts) => {
+      ensureOpen();
+      if (shared.access === "write") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
+      }
+      if (maxBytes <= 0 || chunkSize <= 0) return Promise.resolve(0);
+      if (shared.ptyHandle) {
+        return withInFlight(() =>
+          readPtyFramed(shared.ptyHandle!, Math.min(maxBytes, chunkSize), onChunk),
+        );
+      }
+      if (opts?.offset !== undefined) {
+        return withInFlight(() =>
+          streamFromOfd(
+            shared,
+            caller,
+            opts.offset!,
+            maxBytes,
+            chunkSize,
+            onChunk,
+            opts.signal,
+            false,
+          ),
+        );
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, () =>
+          streamFromOfd(
+            shared,
+            caller,
+            shared.offset,
+            maxBytes,
+            chunkSize,
+            onChunk,
+            opts?.signal,
+            true,
+          ),
+        ),
+      );
+    },
     write: (bytes, opts) => {
       ensureOpen();
       if (shared.access === "read") {
@@ -325,6 +375,111 @@ async function readFromOfd(
     return readFromRevision(shared.mount.driver, shared.imageRevision, into, offset);
   }
   return shared.mount.driver.readRange(caller, shared.inode, offset, into);
+}
+
+async function readPtyFramed(
+  pty: DevfsPtyHandle,
+  cap: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+): Promise<number> {
+  const buf = new Uint8Array(cap);
+  const n = await pty.read(buf);
+  if (n > 0) await onChunk(buf.subarray(0, n), true);
+  return n;
+}
+
+async function tryCaptureOfdRevision(
+  shared: SharedOfdState,
+  caller: CallerContext,
+): Promise<{ readonly rev: ContentRoot | undefined; readonly owned: boolean }> {
+  if (shared.imageRevision) return { rev: shared.imageRevision, owned: false };
+  try {
+    const rev = await shared.mount.driver.captureRevision(caller, shared.inode);
+    return { rev, owned: true };
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) {
+      return { rev: undefined, owned: false };
+    }
+    throw err;
+  }
+}
+
+function computeAvailableBytes(
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+  maxBytes: number,
+): number {
+  if (!rev) return maxBytes;
+  if (startOffset >= rev.size) return 0;
+  const rem = rev.size - startOffset;
+  const maxBig = BigInt(maxBytes);
+  return Number(rem < maxBig ? rem : maxBig);
+}
+
+async function streamFromOfd(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  startOffset: bigint,
+  maxBytes: number,
+  chunkSize: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+  signal: AbortSignal | undefined,
+  advanceCursor: boolean,
+): Promise<number> {
+  if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted");
+  const { rev, owned } = await tryCaptureOfdRevision(shared, caller);
+  try {
+    return await streamFromOfdLoop(
+      shared,
+      caller,
+      rev,
+      startOffset,
+      maxBytes,
+      chunkSize,
+      onChunk,
+      signal,
+      advanceCursor,
+    );
+  } finally {
+    if (owned && rev) shared.mount.driver.releaseRevision(rev);
+  }
+}
+
+async function streamFromOfdLoop(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+  maxBytes: number,
+  chunkSize: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+  signal: AbortSignal | undefined,
+  advanceCursor: boolean,
+): Promise<number> {
+  const available = computeAvailableBytes(rev, startOffset, maxBytes);
+  if (available === 0) return 0;
+  const scratch = new Uint8Array(Math.min(chunkSize, available));
+  let totalSent = 0;
+  let curOffset = startOffset;
+  while (totalSent < available) {
+    if (signal?.aborted) {
+      if (totalSent > 0) return totalSent;
+      throw new VfsErrnoError(Errno.EINTR, "Read interrupted");
+    }
+    const want = Math.min(available - totalSent, scratch.byteLength);
+    const slice = scratch.subarray(0, want);
+    const n = rev
+      ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
+      : await shared.mount.driver.readRange(caller, shared.inode, curOffset, slice);
+    if (n === 0) break;
+    totalSent += n;
+    curOffset += BigInt(n);
+    if (advanceCursor) shared.offset = curOffset;
+    const isFinal = totalSent >= available || n < want;
+    const keepGoing = await onChunk(slice.subarray(0, n), isFinal);
+    if (!keepGoing || isFinal) break;
+  }
+  return totalSent;
 }
 
 async function writeToOfd(

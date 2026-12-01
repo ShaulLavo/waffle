@@ -1,4 +1,4 @@
-import { compareBytes } from "../bytes.js";
+import { bytesEqual, compareBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsEngine } from "../engine.js";
 import type { BytePath, FilesystemDriver, MountId, MountInfo, VolumeId } from "../types.js";
@@ -30,7 +30,7 @@ export interface PersistentVolumeSpec {
 export interface AcquiredVolumeLease {
   readonly volumeId: VolumeId;
   readonly driver: FilesystemDriver;
-  /** Durable commit watermark / sync hook invoked during cooperative drain. */
+  /** Durable commit watermark / sync hook invoked after all mounts unmount cleanly. */
   syncBeforeRelease?(): Promise<bigint>;
   /** Release underlying exclusive authority (closes extents first, meta last). */
   releaseLease(): Promise<void>;
@@ -48,26 +48,62 @@ export interface HandleBudget {
   release(count: number): void;
 }
 
+interface MountAttachment {
+  readonly id: MountId;
+  readonly depth: number;
+}
+
 interface OwnedVolumeRecord {
   readonly volumeId: VolumeId;
   readonly uuidBytes: Uint8Array;
   readonly lease: AcquiredVolumeLease;
   readonly reservedHandles: number;
-  readonly mountIds: Set<MountId>;
+  readonly mounts: Map<MountId, MountAttachment>;
+}
+
+function mountPathDepth(path: BytePath): number {
+  const raw = encodeBytePath(path);
+  let depth = 0;
+  let inSegment = false;
+  for (let i = 0; i < raw.byteLength; i++) {
+    if (raw[i] === 0x2f) {
+      inSegment = false;
+    } else if (!inSegment) {
+      inSegment = true;
+      depth++;
+    }
+  }
+  return depth;
+}
+
+function deriveCanonicalLeaseKey(volumeId: VolumeId, uuidBytes: Uint8Array): Uint8Array {
+  if (uuidBytes.byteLength !== 16) {
+    throw new VfsErrnoError(Errno.EINVAL, "Volume UUID must be 16 bytes");
+  }
+  const hex = volumeId.replace(/-/g, "");
+  if (hex.length === 32 && /^[0-9a-fA-F]{32}$/.test(hex)) {
+    const parsed = parseUuidBytes(volumeId);
+    if (!bytesEqual(parsed, uuidBytes)) {
+      throw new VfsErrnoError(Errno.EINVAL, `Volume ${volumeId} uuidBytes mismatch`);
+    }
+  }
+  return new Uint8Array(uuidBytes);
 }
 
 /**
- * Multi-volume ownership & mount coordinator (Spec Section 9.1):
- * - Deduplicates initial volumes and acquires exclusive leases in unsigned lexicographic
- *   UUID-byte order across backends (preventing X-then-Y / Y-then-X circular deadlocks).
- * - Reserves handle/memory admission strictly BEFORE acquiring storage leases.
- * - Installs mounts in caller namespace order with root `/` first.
- * - Unwinds leases in reverse acquisition order on any failure.
- * - Enforces dynamic try-only whenever this runtime already owns >= 1 persistent volume.
+ * Multi-volume ownership & mount coordinator (Spec Section 9.1–9.2):
+ * - Serializes all ownership transitions (acquire / detach / drain) so concurrent calls never race.
+ * - Deduplicates initial volumes and acquires exclusive leases in canonical unsigned UUID-byte order.
+ * - Reserves handle admission strictly BEFORE acquiring storage locks.
+ * - Installs mounts in caller namespace order with root `/` first; unwinds mounts (including on
+ *   previously owned volumes) and newly acquired leases in reverse order on failure.
+ * - Keeps lease & handle budget until strict unmount succeeds (zero active child mounts or live
+ *   handles), syncs settled I/O, and preserves ownership records if detach or release fails.
  */
 export class VolumeCoordinator {
   private readonly owned = new Map<VolumeId, OwnedVolumeRecord>();
   private readonly acquisitionOrder: VolumeId[] = [];
+  private transitionChain: Promise<void> = Promise.resolve();
   private draining = false;
 
   constructor(
@@ -92,19 +128,82 @@ export class VolumeCoordinator {
     return Array.from(this.owned.keys());
   }
 
-  /**
-   * Boot-time multi-volume mount: deduplicates UUIDs, sorts in unsigned UUID-byte order,
-   * reserves handles first, acquires leases, and mounts in caller order (root `/` first).
-   */
-  async mountInitialVolumes(
+  /** Serialized boot-time multi-volume mount. */
+  mountInitialVolumes(
     specs: readonly PersistentVolumeSpec[],
     options: { readonly tryOnly?: boolean } = {},
+  ): Promise<readonly MountInfo[]> {
+    return this.runTransition(() => this.mountInitialVolumesLocked(specs, options));
+  }
+
+  /** Serialized dynamic mount (strictly try-only when this runtime already owns >= 1 volume). */
+  mountDynamicVolume(
+    spec: PersistentVolumeSpec,
+    options: { readonly waitIfEmpty?: boolean } = {},
+  ): Promise<MountInfo> {
+    return this.runTransition(async () => {
+      const tryOnly = this.owned.size > 0 || !options.waitIfEmpty;
+      const infos = await this.mountInitialVolumesLocked([spec], { tryOnly });
+      return infos[0]!;
+    });
+  }
+
+  /**
+   * Strictly unmount all attachments for a volume, sync settled state, and release its physical lease.
+   * Refuses with EBUSY (preserving ownership record & lease) if any child mount or handle is still live.
+   */
+  detachAndReleaseVolume(volumeId: VolumeId): Promise<bigint> {
+    return this.runTransition(() => this.detachAndReleaseVolumeLocked(volumeId));
+  }
+
+  /**
+   * Cooperative drain of all owned volumes (Spec §9.2):
+   * Blocks new admissions, strictly unmounts all attachments deepest-child-first, syncs settled state,
+   * and releases physical leases in reverse acquisition order. Preserves ownership on any failure.
+   */
+  drainAndReleaseAll(): Promise<ReadonlyMap<VolumeId, bigint>> {
+    return this.runTransition(async () => {
+      this.draining = true;
+      const allMounts: { readonly rec: OwnedVolumeRecord; readonly att: MountAttachment }[] = [];
+      for (const rec of this.owned.values()) {
+        for (const att of rec.mounts.values()) {
+          allMounts.push({ rec, att });
+        }
+      }
+      // Strictly unmount deepest child paths before parent paths so parent unmounts never fail EBUSY.
+      allMounts.sort((a, b) => b.att.depth - a.att.depth);
+      for (const item of allMounts) {
+        await this.engine.unmount(item.att.id);
+        item.rec.mounts.delete(item.att.id);
+      }
+
+      const watermarks = new Map<VolumeId, bigint>();
+      const ids = this.acquisitionOrder.toReversed();
+      for (const volumeId of ids) {
+        const wm = await this.syncAndReleaseDetachedVolume(volumeId);
+        watermarks.set(volumeId, wm);
+      }
+      return watermarks;
+    });
+  }
+
+  private runTransition<T>(fn: () => Promise<T>): Promise<T> {
+    const res = this.transitionChain.then(fn, fn);
+    this.transitionChain = res.then(
+      () => undefined,
+      () => undefined,
+    );
+    return res;
+  }
+
+  private async mountInitialVolumesLocked(
+    specs: readonly PersistentVolumeSpec[],
+    options: { readonly tryOnly?: boolean },
   ): Promise<readonly MountInfo[]> {
     if (this.draining) throw new VfsErrnoError(Errno.EBUSY, "Runtime is draining");
     if (specs.length === 0) return [];
     const mustTryOnly = Boolean(options.tryOnly) || this.owned.size > 0;
 
-    // Deduplicate by volumeId; if any attachment needs read-write, lease is read-write.
     const unique = new Map<
       VolumeId,
       {
@@ -115,35 +214,36 @@ export class VolumeCoordinator {
       }
     >();
     for (const spec of specs) {
-      if (spec.uuidBytes.byteLength !== 16) {
-        throw new VfsErrnoError(Errno.EINVAL, "Volume UUID must be 16 bytes");
-      }
+      const canonicalBytes = deriveCanonicalLeaseKey(spec.volumeId, spec.uuidBytes);
       const prev = unique.get(spec.volumeId);
       if (!prev) {
         unique.set(spec.volumeId, {
           volumeId: spec.volumeId,
-          uuidBytes: new Uint8Array(spec.uuidBytes),
+          uuidBytes: canonicalBytes,
           readOnly: Boolean(spec.readOnly),
           handles: Math.max(1, spec.estimatedHandles ?? 2),
         });
-      } else if (!spec.readOnly) {
-        prev.readOnly = false;
+      } else {
+        if (!bytesEqual(prev.uuidBytes, canonicalBytes)) {
+          throw new VfsErrnoError(Errno.EINVAL, `Conflicting UUID bytes for ${spec.volumeId}`);
+        }
+        if (!spec.readOnly) prev.readOnly = false;
       }
     }
 
     const toAcquire = Array.from(unique.values())
       .filter((item) => !this.owned.has(item.volumeId))
-      .sort((a, b) => compareBytes(a.uuidBytes, b.uuidBytes));
+      .sort(
+        (a, b) => compareBytes(a.uuidBytes, b.uuidBytes) || a.volumeId.localeCompare(b.volumeId),
+      );
 
-    // Step 1: Reserve handle admission BEFORE touching storage locks (§9.1).
     let totalHandles = 0;
     for (const item of toAcquire) totalHandles += item.handles;
     if (totalHandles > 0) this.handleBudget?.reserve(totalHandles);
 
     const newlyAcquired: OwnedVolumeRecord[] = [];
-    const mountedIds: MountId[] = [];
+    const addedMounts: { readonly rec: OwnedVolumeRecord; readonly mountId: MountId }[] = [];
     try {
-      // Step 2: Acquire leases in canonical unsigned UUID-byte order.
       for (const item of toAcquire) {
         const lease = await this.provider.acquire(item.volumeId, {
           tryOnly: mustTryOnly,
@@ -154,14 +254,13 @@ export class VolumeCoordinator {
           uuidBytes: item.uuidBytes,
           lease,
           reservedHandles: item.handles,
-          mountIds: new Set(),
+          mounts: new Map(),
         };
         newlyAcquired.push(rec);
         this.owned.set(item.volumeId, rec);
         this.acquisitionOrder.push(item.volumeId);
       }
 
-      // Step 3: Install mounts in caller order with root `/` first.
       const orderedMounts = orderRootFirst(specs);
       const infos: MountInfo[] = [];
       for (const spec of orderedMounts) {
@@ -174,74 +273,67 @@ export class VolumeCoordinator {
           nodev: Boolean(spec.nodev),
           createMountPoint: Boolean(spec.createMountPoint),
         });
-        rec.mountIds.add(info.id);
-        mountedIds.push(info.id);
+        rec.mounts.set(info.id, { id: info.id, depth: mountPathDepth(spec.mountAt) });
+        addedMounts.push({ rec, mountId: info.id });
         infos.push(info);
       }
       return infos;
     } catch (err) {
-      // Unwind installed mounts in reverse order, then release newly acquired leases in reverse order.
-      for (let i = mountedIds.length - 1; i >= 0; i--) {
-        await this.engine.unmount(mountedIds[i]!, { detach: true }).catch(() => {});
-      }
-      for (let i = newlyAcquired.length - 1; i >= 0; i--) {
-        const rec = newlyAcquired[i]!;
-        this.owned.delete(rec.volumeId);
-        const ordIdx = this.acquisitionOrder.lastIndexOf(rec.volumeId);
-        if (ordIdx >= 0) this.acquisitionOrder.splice(ordIdx, 1);
-        await rec.lease.releaseLease().catch(() => {});
-      }
-      if (totalHandles > 0) this.handleBudget?.release(totalHandles);
+      await this.rollbackPartialMount(addedMounts, newlyAcquired, totalHandles);
       throw err;
     }
   }
 
-  /**
-   * Dynamically mount an additional persistent volume (Spec §9.1):
-   * Strictly try-only when this runtime already owns >= 1 persistent volume (prevents deadlock).
-   * An empty runtime may wait for its first volume.
-   */
-  async mountDynamicVolume(
-    spec: PersistentVolumeSpec,
-    options: { readonly waitIfEmpty?: boolean } = {},
-  ): Promise<MountInfo> {
-    const tryOnly = this.owned.size > 0 || !options.waitIfEmpty;
-    const infos = await this.mountInitialVolumes([spec], { tryOnly });
-    return infos[0]!;
+  private async rollbackPartialMount(
+    addedMounts: readonly { readonly rec: OwnedVolumeRecord; readonly mountId: MountId }[],
+    newlyAcquired: readonly OwnedVolumeRecord[],
+    totalHandles: number,
+  ): Promise<void> {
+    for (let i = addedMounts.length - 1; i >= 0; i--) {
+      const entry = addedMounts[i]!;
+      await this.engine.unmount(entry.mountId).catch(() => {});
+      entry.rec.mounts.delete(entry.mountId);
+    }
+    let releasedHandles = 0;
+    for (let i = newlyAcquired.length - 1; i >= 0; i--) {
+      const rec = newlyAcquired[i]!;
+      this.owned.delete(rec.volumeId);
+      const ordIdx = this.acquisitionOrder.lastIndexOf(rec.volumeId);
+      if (ordIdx >= 0) this.acquisitionOrder.splice(ordIdx, 1);
+      await rec.lease.releaseLease().catch(() => {});
+      releasedHandles += rec.reservedHandles;
+    }
+    const unacquiredHandles = totalHandles - releasedHandles;
+    if (releasedHandles + unacquiredHandles > 0) {
+      this.handleBudget?.release(releasedHandles + unacquiredHandles);
+    }
   }
 
-  /** Detach all mounts for a volume, sync durable prefix, and release its physical lease. */
-  async detachAndReleaseVolume(volumeId: VolumeId): Promise<bigint> {
+  private async detachAndReleaseVolumeLocked(volumeId: VolumeId): Promise<bigint> {
     const rec = this.owned.get(volumeId);
     if (!rec) throw new VfsErrnoError(Errno.ENOENT, `Volume ${volumeId} is not owned`);
-    const watermark = rec.lease.syncBeforeRelease ? await rec.lease.syncBeforeRelease() : 0n;
-    const ids = Array.from(rec.mountIds).reverse();
-    for (const id of ids) {
-      await this.engine.unmount(id, { detach: true }).catch(() => {});
-      rec.mountIds.delete(id);
+    const attachments = Array.from(rec.mounts.values()).sort((a, b) => b.depth - a.depth);
+    for (const att of attachments) {
+      // Strict unmount: fails EBUSY if child mounts or open OFDs/rooted handles still exist!
+      await this.engine.unmount(att.id);
+      rec.mounts.delete(att.id);
     }
+    return this.syncAndReleaseDetachedVolume(volumeId);
+  }
+
+  private async syncAndReleaseDetachedVolume(volumeId: VolumeId): Promise<bigint> {
+    const rec = this.owned.get(volumeId);
+    if (!rec) throw new VfsErrnoError(Errno.ENOENT, `Volume ${volumeId} is not owned`);
+    if (rec.mounts.size > 0) {
+      throw new VfsErrnoError(Errno.EBUSY, `Volume ${volumeId} still has mounted attachments`);
+    }
+    const watermark = rec.lease.syncBeforeRelease ? await rec.lease.syncBeforeRelease() : 0n;
+    await rec.lease.releaseLease();
     this.owned.delete(volumeId);
     const ordIdx = this.acquisitionOrder.lastIndexOf(volumeId);
     if (ordIdx >= 0) this.acquisitionOrder.splice(ordIdx, 1);
-    await rec.lease.releaseLease();
     this.handleBudget?.release(rec.reservedHandles);
     return watermark;
-  }
-
-  /**
-   * Cooperative drain of all owned volumes (Spec §9.2):
-   * Stops new admissions, settles/commits durable prefix, detaches mounts, closes extents,
-   * and releases meta leases in reverse acquisition order.
-   */
-  async drainAndReleaseAll(): Promise<ReadonlyMap<VolumeId, bigint>> {
-    this.draining = true;
-    const watermarks = new Map<VolumeId, bigint>();
-    const ids = this.acquisitionOrder.toReversed();
-    for (const volumeId of ids) {
-      const wm = await this.detachAndReleaseVolume(volumeId);
-      watermarks.set(volumeId, wm);
-    }
-    return watermarks;
   }
 }
 
