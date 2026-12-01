@@ -1,0 +1,51 @@
+/** POSIX errno values used across Waffle's VFS and WASI boundaries. */
+export const Errno = {
+  EPERM: 1,
+  ENOENT: 2,
+  EINTR: 4,
+  EIO: 5,
+  EBADF: 9,
+  EAGAIN: 11,
+  ENOMEM: 12,
+  EACCES: 13,
+  EBUSY: 16,
+  EEXIST: 17,
+  EXDEV: 18,
+  ENODEV: 19,
+  ENOTDIR: 20,
+  EISDIR: 21,
+  EINVAL: 22,
+  ENFILE: 23,
+  EMFILE: 24,
+  ETXTBSY: 26,
+  EFBIG: 27,
+  ENOSPC: 28,
+  EROFS: 30,
+  EMLINK: 31,
+  EPIPE: 32,
+  ERANGE: 34,
+  EDEADLK: 35,
+  ENAMETOOLONG: 36,
+  ENOLCK: 37,
+  ENOTEMPTY: 39,
+  ELOOP: 40,
+  ENOTSUP: 95,
+  ESTALE: 116,
+  ECANCELED: 125,
+} as const;
+
+export type ErrnoCode = (typeof Errno)[keyof typeof Errno];
+
+export class VfsErrnoError extends Error {
+  override readonly name = "VfsErrnoError";
+  readonly errno: ErrnoCode;
+
+  constructor(errno: ErrnoCode, message?: string) {
+    super(message ?? `VFS error (${errno})`);
+    this.errno = errno;
+  }
+}
+
+export function isVfsErrnoError(error: unknown): error is VfsErrnoError {
+  return error instanceof VfsErrnoError;
+}
