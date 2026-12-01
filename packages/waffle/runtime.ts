@@ -211,9 +211,7 @@ export interface RuntimeOptions {
   readonly programs?: ProgramsOptions;
   /** Explicit runtime host identity. Omission leaves host identity unsupported. */
   hostIdentity?: RuntimeHostIdentity;
-  filesystem?: Omit<SharedFilesystemOptions, "worker" | "mode"> & {
-    readonly mode?: "memory" | "fast";
-  };
+  filesystem?: Omit<SharedFilesystemOptions, "worker">;
   readonly workers?: {
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;

@@ -14,9 +14,12 @@
   "include": [
     "index.ts",
     "runtime.ts",
+    "workspaces.ts",
     "support.ts",
     "vite.ts",
     "build.ts",
+    "adapter",
+    "preview",
     "tooling",
     "core",
     "memory",

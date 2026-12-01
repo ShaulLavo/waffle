@@ -55,7 +55,7 @@ export type PreviewHostOpen =
   | ({ type: "socket"; authorization: PreviewHostAuthorization } & PreviewSocketRequest);
 
 /** One pull acknowledges one HTTP body chunk. Socket data carries trailing upgrade bytes and later TCP bytes. */
-type PreviewHostInput =
+export type PreviewHostInput =
   | { type: "pull" }
   | { type: "data"; chunk: Uint8Array<ArrayBuffer> }
   | { type: "end" };
@@ -75,7 +75,7 @@ export interface PreviewHostExchange {
 }
 
 /** One exchange per HTTP request or raw upgraded connection. */
-interface PreviewHostDispatcher {
+export interface PreviewHostDispatcher {
   dispatch(open: PreviewHostOpen, exchange: PreviewHostExchange): Promise<void>;
 }
 

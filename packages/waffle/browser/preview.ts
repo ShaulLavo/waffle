@@ -4,6 +4,7 @@ import type {
   PreviewRequestOptions,
   PreviewSink,
 } from "./net/helper.js";
+export type { PreviewRequestOptions } from "./net/helper.js";
 import type { PreviewRequest } from "./net/http1.js";
 import type { PreviewMessage, PreviewReply } from "./preview-protocol.js";
 import type { PreviewHostOptions, PreviewHostRelay } from "./preview-host.js";
