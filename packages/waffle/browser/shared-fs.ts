@@ -930,8 +930,15 @@ export class SharedFilesystem {
       if (this.ownershipLost) throw new DurableWriteError("OWNER_LOST");
       throw error;
     }
-    if ("code" in result) throw new DurableWriteError(result.code);
-    if ("errno" in result) throw new FilesystemError(result.errno);
+    if ("code" in result) {
+      throw new DurableWriteError(result.code, result.appliedVersion, result.errno);
+    }
+    if ("errno" in result) {
+      if (result.appliedVersion !== undefined) {
+        throw new DurableWriteError("CHECKPOINT_FAILED", result.appliedVersion, result.errno);
+      }
+      throw new FilesystemError(result.errno);
+    }
     return result;
   }
   /** Removes the entry at `path` (recursively for a directory), without following a final

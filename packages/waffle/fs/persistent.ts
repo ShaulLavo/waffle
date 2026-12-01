@@ -665,11 +665,12 @@ export class PersistentBackend extends MemoryBackend {
    * send the already-applied mutation through admission again. */
   captureDurableMutation(writeResult: unknown): Promise<DurableWriteOutcome> {
     const operation = ++this.durableOperation;
+    const appliedVersion = isFilesystemVersion(writeResult) ? writeResult : undefined;
     let cut: Promise<number>;
     try {
       cut = this.reserveCheckpoint({ durable: true, target: undefined, selected: undefined });
     } catch (error) {
-      return Promise.resolve(this.durableWriteFailure(error));
+      return Promise.resolve(this.durableWriteFailure(error, appliedVersion));
     }
     // A later checkpoint may supersede the saved payload. Complete this cut's storage flush
     // before that checkpoint writes, including on adapters where persist alone is insufficient.
@@ -680,16 +681,23 @@ export class PersistentBackend extends MemoryBackend {
           ownerId: this.nonce,
           operation,
           generation,
-          ...(isFilesystemVersion(writeResult) ? { version: writeResult } : {}),
+          ...(appliedVersion ? { version: appliedVersion } : {}),
         }),
-        (error) => this.durableWriteFailure(error),
+        (error) => this.durableWriteFailure(error, appliedVersion),
       ),
     );
   }
-  private durableWriteFailure(error: unknown): DurableWriteOutcome {
+  private durableWriteFailure(
+    error: unknown,
+    appliedVersion?: import("./rooted.js").FilesystemVersion,
+  ): DurableWriteOutcome {
     if (this.stopped || this.storage.ownershipLost) return durableWriteOwnerLost;
     const code = errno(error);
-    return code === 51 ? { code: "QUOTA_EXCEEDED" } : { errno: code };
+    if (code === 51) {
+      return { code: "QUOTA_EXCEEDED", ...(appliedVersion ? { appliedVersion } : {}) };
+    }
+    if (appliedVersion) return { code: "CHECKPOINT_FAILED", errno: code, appliedVersion };
+    return { errno: code };
   }
   dirtyPressure() {
     return this.shared.dirtyAdmission.diagnostics(this.shared.resources().usedBytes);

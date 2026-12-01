@@ -39,10 +39,13 @@ import { validateMachineId } from "../core/devices.js";
 import {
   absoluteRoot,
   allocateRootedRead,
+  ERRNO_STALE_DIR,
   rootedBinding,
   rootedPath,
+  type FilesystemNodeId,
   type FilesystemVersion,
   type RootedFilesystemBinding,
+  type RootedRequireDir,
 } from "./rooted.js";
 
 /** Storage boundary. 3b can add asynchronous loading/commit without changing guest transport. */
@@ -652,17 +655,40 @@ export class MemoryBackend implements FilesystemBackend {
     path: string,
     follow: boolean,
     allowMissingParents = false,
+    noCreateInSymlink = false,
+    rootHandle = this.boundRoot(root),
   ) {
     const resolved = this.fs.resolveBeneath(
-      this.boundRoot(root),
+      rootHandle,
       path,
       follow,
       allowMissingParents,
+      root.path,
+      noCreateInSymlink,
     );
     if (resolved === 44) return;
     if (typeof resolved === "number") throw new FilesystemError(resolved);
-    const absolute = root.path === "/" ? resolved.path : root.path + resolved.path;
+    let absolute = resolved.path;
+    if (root.path !== "/") {
+      absolute = resolved.path === "/" ? root.path : root.path + resolved.path;
+    }
     return { ...resolved, path: absolute };
+  }
+  private checkRequireDir(
+    root: RootedFilesystemBinding,
+    rootHandle: FileHandle,
+    requireDir: RootedRequireDir,
+  ): void {
+    const resolved = this.fs.resolveBeneath(rootHandle, requireDir.path, true, false, root.path);
+    if (resolved === 44 || resolved === 54) throw new FilesystemError(ERRNO_STALE_DIR);
+    if (typeof resolved === "number") throw new FilesystemError(resolved);
+    if (resolved.handle === undefined) throw new FilesystemError(ERRNO_STALE_DIR);
+    if (this.fs.nodeForHandle(resolved.handle).kind !== "dir") {
+      throw new FilesystemError(ERRNO_STALE_DIR);
+    }
+    if (this.nodeId(resolved.handle) !== requireDir.nodeId) {
+      throw new FilesystemError(ERRNO_STALE_DIR);
+    }
   }
   private rootedLookup(scope: unknown, path: unknown, follow: boolean): FileHandle | undefined {
     const root = rootedBinding(scope);
@@ -672,7 +698,11 @@ export class MemoryBackend implements FilesystemBackend {
   private rootedStat(scope: unknown, path: unknown, follow: boolean) {
     const handle = this.rootedLookup(scope, path, follow);
     if (handle === undefined) return;
-    return { ...this.pathMetadata(this.fs.nodeForHandle(handle)), version: this.version(handle) };
+    return {
+      ...this.pathMetadata(this.fs.nodeForHandle(handle)),
+      version: this.version(handle),
+      nodeId: this.nodeId(handle),
+    };
   }
   rootedFile(scope: unknown, path: unknown, follow: boolean): FileHandle | undefined {
     const handle = this.rootedLookup(scope, path, follow);
@@ -700,6 +730,9 @@ export class MemoryBackend implements FilesystemBackend {
   }
   private version(handle: FileHandle, identity = this.identity(handle)): FilesystemVersion {
     return `${this.workspaceId}:${identity.version}`;
+  }
+  private nodeId(handle: FileHandle, identity = this.identity(handle)): FilesystemNodeId {
+    return `${this.workspaceId}:${identity.id}`;
   }
   private lookup(path: string): unknown {
     const node = this.fs.lookup(path, false);
@@ -834,11 +867,23 @@ export class MemoryBackend implements FilesystemBackend {
         return this.planPublicationTimes(intent);
       case "preopen":
       case "mkdirp": {
-        const path =
-          intent.kind === "mkdirp" && intent.root
-            ? this.rootedTarget(intent.root, intent.path, true, true)?.path
-            : intent.path;
-        if (path === undefined) throw new FilesystemError(44);
+        let path: string;
+        if (intent.kind === "mkdirp" && intent.root) {
+          const rootHandle = this.boundRoot(intent.root);
+          if (intent.requireDir) this.checkRequireDir(intent.root, rootHandle, intent.requireDir);
+          const target = this.rootedTarget(
+            intent.root,
+            intent.path,
+            true,
+            true,
+            intent.noCreateInSymlink === true,
+            rootHandle,
+          );
+          if (!target) throw new FilesystemError(44);
+          path = target.path;
+        } else {
+          path = intent.path;
+        }
         const prepared = this.fs.planMkdirp(path, this.effectBound);
         const handle = this.fs.handleForNode(prepared.node);
         return this.planNamespace(
@@ -965,12 +1010,32 @@ export class MemoryBackend implements FilesystemBackend {
         );
       }
       case "move": {
-        const root = intent.root ? this.boundRoot(intent.root) : this.fs.preopen("/");
+        if (intent.root) {
+          const rootHandle = this.boundRoot(intent.root);
+          if (intent.requireDir) this.checkRequireDir(intent.root, rootHandle, intent.requireDir);
+          const from = this.fs.resolveBeneathPath(rootHandle, intent.from, intent.root.path, false);
+          if (typeof from === "number") return failedMove(from);
+          const to = this.fs.resolveBeneathPath(
+            rootHandle,
+            intent.to,
+            intent.root.path,
+            false,
+            intent.noCreateInSymlink === true,
+          );
+          if (typeof to === "number") return failedMove(to);
+          const prepared = this.fs.planRename(from, to, this.effectBound, true);
+          return this.planNamespace(
+            prepared.plan,
+            { kind: "number", value: prepared.result },
+            allocation,
+          );
+        }
+        const root = this.fs.preopen("/");
         const from = this.fs.resolve(root, intent.from.replace(/^\//, "")),
           to = this.fs.resolve(root, intent.to.replace(/^\//, ""));
         if (typeof from === "number") return failedMove(from);
         if (typeof to === "number") return failedMove(to);
-        const prepared = this.fs.planRename(from, to, this.effectBound, intent.root !== undefined);
+        const prepared = this.fs.planRename(from, to, this.effectBound, false);
         return this.planNamespace(
           prepared.plan,
           { kind: "number", value: prepared.result },
@@ -1136,7 +1201,16 @@ export class MemoryBackend implements FilesystemBackend {
   }
   private hostWritePath(intent: Extract<MutationIntent, { kind: "writeFile" }>): string {
     if (!intent.root) return intent.path;
-    const target = this.rootedTarget(intent.root, intent.path, intent.follow === true, true);
+    const rootHandle = this.boundRoot(intent.root);
+    if (intent.requireDir) this.checkRequireDir(intent.root, rootHandle, intent.requireDir);
+    const target = this.rootedTarget(
+      intent.root,
+      intent.path,
+      intent.follow === true,
+      true,
+      intent.noCreateInSymlink === true,
+      rootHandle,
+    );
     const handle = target?.handle;
     if (handle !== undefined && this.fs.nodeForHandle(handle).kind === "symlink")
       throw new FilesystemError(32);
