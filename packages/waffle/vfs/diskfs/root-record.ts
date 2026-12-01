@@ -1,0 +1,161 @@
+import { BLOCK_SIZE } from "../types.js";
+import { crc32 } from "./crc32.js";
+import { CorruptDiskError, NULL_PHYSICAL_REF, type PhysicalRef } from "./format.js";
+
+const ROOT_RECORD_MAGIC = 0x54524657; // "WFRT" little-endian
+const ROOT_RECORD_VERSION = 1;
+const ROOT_CRC_OFFSET = BLOCK_SIZE - 4;
+
+export interface DiskfsRoots {
+  inodes: PhysicalRef;
+  openOrphans: PhysicalRef;
+  dirEntries: PhysicalRef;
+  fileBlocks: PhysicalRef;
+  reverseLinks: PhysicalRef;
+  receipts: PhysicalRef;
+  stages: PhysicalRef;
+  retiringTrees: PhysicalRef;
+  extents: PhysicalRef;
+}
+
+export interface RootRecord {
+  readonly version: number;
+  readonly incarnation: bigint;
+  readonly nextIno: bigint;
+  readonly nextIncarnation: bigint;
+  readonly mutationSeq: bigint;
+  readonly ownerEpoch: bigint;
+  readonly allocatedBlocks: bigint;
+  readonly highWaterMark: bigint;
+  readonly roots: DiskfsRoots;
+}
+
+export function createEmptyRoots(): DiskfsRoots {
+  return {
+    inodes: NULL_PHYSICAL_REF,
+    openOrphans: NULL_PHYSICAL_REF,
+    dirEntries: NULL_PHYSICAL_REF,
+    fileBlocks: NULL_PHYSICAL_REF,
+    reverseLinks: NULL_PHYSICAL_REF,
+    receipts: NULL_PHYSICAL_REF,
+    stages: NULL_PHYSICAL_REF,
+    retiringTrees: NULL_PHYSICAL_REF,
+    extents: NULL_PHYSICAL_REF,
+  };
+}
+
+export function cloneRoots(roots: DiskfsRoots): DiskfsRoots {
+  return { ...roots };
+}
+
+function writeRef(view: DataView, offset: number, ref: PhysicalRef): number {
+  view.setBigUint64(offset, ref.pbn, true);
+  view.setBigUint64(offset + 8, ref.incarnation, true);
+  view.setUint32(offset + 16, ref.crc >>> 0, true);
+  return offset + 20;
+}
+
+function readRef(
+  view: DataView,
+  offset: number,
+): { readonly ref: PhysicalRef; readonly next: number } {
+  const pbn = view.getBigUint64(offset, true);
+  const incarnation = view.getBigUint64(offset + 8, true);
+  const crc = view.getUint32(offset + 16, true);
+  return { ref: { pbn, incarnation, crc }, next: offset + 20 };
+}
+
+/** Encode a 4 KiB CRC-checked root record page containing all B+tree roots and counters. */
+export function encodeRootRecord(record: RootRecord): Uint8Array {
+  const page = new Uint8Array(BLOCK_SIZE);
+  const view = new DataView(page.buffer);
+  view.setUint32(0, ROOT_RECORD_MAGIC, true);
+  view.setUint32(4, record.version, true);
+  view.setBigUint64(8, record.incarnation, true);
+  view.setBigUint64(16, record.nextIno, true);
+  view.setBigUint64(24, record.nextIncarnation, true);
+  view.setBigUint64(32, record.mutationSeq, true);
+  view.setBigUint64(40, record.ownerEpoch, true);
+  view.setBigUint64(48, record.allocatedBlocks, true);
+  view.setBigUint64(56, record.highWaterMark, true);
+
+  let pos = 64;
+  pos = writeRef(view, pos, record.roots.inodes);
+  pos = writeRef(view, pos, record.roots.openOrphans);
+  pos = writeRef(view, pos, record.roots.dirEntries);
+  pos = writeRef(view, pos, record.roots.fileBlocks);
+  pos = writeRef(view, pos, record.roots.reverseLinks);
+  pos = writeRef(view, pos, record.roots.receipts);
+  pos = writeRef(view, pos, record.roots.stages);
+  pos = writeRef(view, pos, record.roots.retiringTrees);
+  writeRef(view, pos, record.roots.extents);
+
+  const checksum = crc32(page, 0, ROOT_CRC_OFFSET);
+  view.setUint32(ROOT_CRC_OFFSET, checksum, true);
+  return page;
+}
+
+/** Decode and verify a 4 KiB root record against the superblock's PhysicalRef. */
+export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootRecord {
+  if (page.byteLength !== BLOCK_SIZE) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record page is not 4 KiB");
+  }
+  const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+  const storedCrc = view.getUint32(ROOT_CRC_OFFSET, true);
+  const actualCrc = crc32(page, 0, ROOT_CRC_OFFSET);
+  if (storedCrc !== actualCrc || actualCrc !== expected.crc >>> 0) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record CRC mismatch");
+  }
+  if (view.getUint32(0, true) !== ROOT_RECORD_MAGIC) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Invalid root record magic");
+  }
+  const version = view.getUint32(4, true);
+  if (version !== ROOT_RECORD_VERSION) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", `Unsupported root record version ${version}`);
+  }
+  const incarnation = view.getBigUint64(8, true);
+  if (incarnation !== expected.incarnation) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation mismatch");
+  }
+
+  let pos = 64;
+  const inodes = readRef(view, pos);
+  pos = inodes.next;
+  const openOrphans = readRef(view, pos);
+  pos = openOrphans.next;
+  const dirEntries = readRef(view, pos);
+  pos = dirEntries.next;
+  const fileBlocks = readRef(view, pos);
+  pos = fileBlocks.next;
+  const reverseLinks = readRef(view, pos);
+  pos = reverseLinks.next;
+  const receipts = readRef(view, pos);
+  pos = receipts.next;
+  const stages = readRef(view, pos);
+  pos = stages.next;
+  const retiringTrees = readRef(view, pos);
+  pos = retiringTrees.next;
+  const extents = readRef(view, pos);
+
+  return {
+    version,
+    incarnation,
+    nextIno: view.getBigUint64(16, true),
+    nextIncarnation: view.getBigUint64(24, true),
+    mutationSeq: view.getBigUint64(32, true),
+    ownerEpoch: view.getBigUint64(40, true),
+    allocatedBlocks: view.getBigUint64(48, true),
+    highWaterMark: view.getBigUint64(56, true),
+    roots: {
+      inodes: inodes.ref,
+      openOrphans: openOrphans.ref,
+      dirEntries: dirEntries.ref,
+      fileBlocks: fileBlocks.ref,
+      reverseLinks: reverseLinks.ref,
+      receipts: receipts.ref,
+      stages: stages.ref,
+      retiringTrees: retiringTrees.ref,
+      extents: extents.ref,
+    },
+  };
+}
