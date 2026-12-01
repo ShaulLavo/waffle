@@ -1,5 +1,6 @@
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 import { expect, test } from "bun:test";
+import { createRuntime, type RuntimeOptions } from "../runtime";
 import { getVfsDescriptor, VfsError, type VfsSelection } from "../index.js";
 import { resolveVfs } from "../fs/vfs.js";
 import { withVfsImplementation } from "../fs/vfs-internal.js";
@@ -184,3 +185,12 @@ for (const [options, code, identity] of [
       worker.terminate();
     }
   });
+
+test("createRuntime accepts reserved safe mode and throws typed UNSUPPORTED_VFS", () => {
+  const options: RuntimeOptions = { filesystem: { mode: "safe" } };
+  expect(caught(() => createRuntime(options))).toMatchObject({
+    name: "VfsError",
+    code: "UNSUPPORTED_VFS",
+    vfs: "safe",
+  });
+});

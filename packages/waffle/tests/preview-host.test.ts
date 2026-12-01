@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
-import { PreviewRouter, type PreviewServer } from "../browser/preview";
-import type { PreviewHostRelay, PreviewSocketRequest } from "../browser/preview-host";
+import {
+  PreviewRouter,
+  type PreviewHostDispatcher,
+  type PreviewHostInput,
+  type PreviewHostRelay,
+  type PreviewRequestOptions,
+  type PreviewServer,
+  type PreviewSocketRequest,
+} from "../preview/index";
 import type { ConnectionSink } from "../browser/net/helper";
 
 const encoder = new TextEncoder();
@@ -873,3 +880,14 @@ for (const failure of ["transport-close", "sink-error"] satisfies RetirementFail
     });
   }
 }
+
+test("preview entrypoint exports PreviewRequestOptions, PreviewHostDispatcher, and PreviewHostInput", () => {
+  const options: PreviewRequestOptions = {};
+  const input: PreviewHostInput = { type: "pull" };
+  const dispatcher: PreviewHostDispatcher = {
+    async dispatch() {},
+  };
+  expect(options).toEqual({});
+  expect(input.type).toBe("pull");
+  expect(typeof dispatcher.dispatch).toBe("function");
+});
