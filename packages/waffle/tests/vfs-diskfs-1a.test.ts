@@ -1232,10 +1232,32 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       }
       expect(toHex(streamHasher.digest())).toBe(toHex(subtleStream));
       const cloned = streamHasher.clone();
-      // Append 128 bytes (> 2 compression blocks) to mutate both internal compression state and buffered tail!
+      // Append 128 bytes (2 full compression blocks) to mutate both internal compression state and buffered tail!
       streamHasher.update(new Uint8Array(128).fill(0x5a));
       expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
       expect(toHex(streamHasher.digest())).not.toBe(toHex(subtleStream));
+
+      // Verify fresh module state: opening & closing a volume BEFORE any explicit configure locks the budget (exact EBUSY)!
+      const opfsUrl = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).href;
+      const errnoUrl = new URL("../vfs/errno.ts", import.meta.url).href;
+      const lockCheck = Bun.spawnSync([
+        process.execPath,
+        "-e",
+        `import { OpfsExtentDisk, configureRuntimeOpfsHandleBudget } from ${JSON.stringify(opfsUrl)};
+         import { Errno, VfsErrnoError } from ${JSON.stringify(errnoUrl)};
+         const ch = new MessageChannel();
+         ch.port2.onmessage = (ev) => ch.port2.postMessage({ id: ev.data.id, ok: true });
+         const d = await OpfsExtentDisk.open({ port: ch.port1, dirName: "v", incarnation: 1, maxHandles: 4 });
+         await d.close();
+         ch.port2.close();
+         try {
+           configureRuntimeOpfsHandleBudget(64);
+           process.exit(2);
+         } catch (err) {
+           if (!(err instanceof VfsErrnoError) || err.errno !== Errno.EBUSY) process.exit(3);
+         }`,
+      ]);
+      expect(lockCheck.exitCode).toBe(0);
       const dummyStage = {
         stageId: 1n,
         inode: 2n,
