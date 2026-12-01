@@ -856,7 +856,7 @@ export class VfsGuestClient {
       const st = this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) break;
+      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) continue;
     }
     const term = this.unwrapSimple(this.collectTerminalReply(inc));
     if (term.payload.byteLength > 0) chunks.push(term.payload);
@@ -870,7 +870,7 @@ export class VfsGuestClient {
       const st = await this.waitForNonActiveAsync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) break;
+      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) continue;
     }
     const term = this.unwrapSimple(this.collectTerminalReply(inc));
     if (term.payload.byteLength > 0) chunks.push(term.payload);
@@ -899,7 +899,7 @@ export class VfsGuestClient {
       const acked = this.ackReadFrame(inc, seq++, (chunk) =>
         scatterIntoIovecs(chunk, chunk.byteLength, iovecs, cursor),
       );
-      if (!acked) break;
+      if (!acked) continue;
     }
     return this.finishReadIovecs(inc, iovecs, cursor);
   }
@@ -917,7 +917,7 @@ export class VfsGuestClient {
       const acked = this.ackReadFrame(inc, seq++, (chunk) =>
         scatterIntoIovecs(chunk, chunk.byteLength, iovecs, cursor),
       );
-      if (!acked) break;
+      if (!acked) continue;
     }
     return this.finishReadIovecs(inc, iovecs, cursor);
   }
@@ -982,7 +982,7 @@ export class VfsGuestClient {
       const st = this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) break;
+      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) continue;
     }
     return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
   }
@@ -1001,7 +1001,7 @@ export class VfsGuestClient {
       const st = await this.waitForNonActiveAsync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) break;
+      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) continue;
     }
     return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
   }

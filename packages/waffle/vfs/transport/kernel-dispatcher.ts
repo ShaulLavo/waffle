@@ -86,8 +86,11 @@ interface AttachedLaneState {
   active: boolean;
   detached: boolean;
   frameWaiter: (() => void) | undefined;
+  frameExpectedState: number;
   cancelController: AbortController | undefined;
 }
+
+type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
 
 interface ProcessRecord {
   readonly pid: number;
@@ -105,6 +108,10 @@ class ScratchByteBudget {
 
   get usedBytes(): number {
     return this.used;
+  }
+
+  available(): number {
+    return Math.max(0, this.limitBytes - this.used);
   }
 
   reserve(bytes: number): void {
@@ -126,6 +133,17 @@ class ScratchByteBudget {
 
 function cloneCaller(caller: CallerContext): CallerContext {
   return { ...caller, groups: Array.from(caller.groups ?? []) };
+}
+
+function callersEqual(a: CallerContext, b: CallerContext): boolean {
+  if (a.uid !== b.uid || a.gid !== b.gid || a.umask !== b.umask) return false;
+  const ag = a.groups ?? [];
+  const bg = b.groups ?? [];
+  if (ag.length !== bg.length) return false;
+  for (let i = 0; i < ag.length; i++) {
+    if (ag[i] !== bg[i]) return false;
+  }
+  return true;
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
@@ -219,6 +237,7 @@ export class VfsKernelDispatcher {
       active: false,
       detached: false,
       frameWaiter: undefined,
+      frameExpectedState: LaneState.IDLE,
       cancelController: undefined,
     };
     this.attached.set(view.laneId, state);
@@ -359,8 +378,8 @@ export class VfsKernelDispatcher {
     if (!state.active && laneState === LaneState.REQUEST_READY) return true;
     if (
       state.frameWaiter !== undefined &&
-      (laneState === LaneState.FRAME_FROM_GUEST ||
-        laneState === LaneState.IN_PROGRESS ||
+      (laneState === state.frameExpectedState ||
+        laneState === LaneState.OWNER_LOST ||
         cancelPending)
     ) {
       return true;
@@ -380,12 +399,7 @@ export class VfsKernelDispatcher {
     }
     if (state.frameWaiter) {
       const st = Atomics.load(ctrl, WORD_STATE);
-      if (
-        cancelRequested ||
-        st === LaneState.FRAME_FROM_GUEST ||
-        st === LaneState.IN_PROGRESS ||
-        st === LaneState.OWNER_LOST
-      ) {
+      if (cancelRequested || st === state.frameExpectedState || st === LaneState.OWNER_LOST) {
         const wake = state.frameWaiter;
         state.frameWaiter = undefined;
         wake();
@@ -599,14 +613,23 @@ export class VfsKernelDispatcher {
     let finished = false;
     const isPread = req.opcode === VfsOpcode.PREAD;
     const onChunk = async (chunk: Uint8Array, isFinal: boolean): Promise<boolean> => {
-      totalSent += chunk.byteLength;
       state.view.payload.set(chunk, 0);
       if (isFinal) {
+        totalSent += chunk.byteLength;
         finished = true;
         this.finishOk(state, BigInt(totalSent), chunk.byteLength);
         return false;
       }
-      return this.sendFrameToGuest(state, frameSeq++, chunk.byteLength, false);
+      const outcome = await this.sendFrameToGuest(
+        state,
+        frameSeq++,
+        chunk.byteLength,
+        false,
+        signal,
+      );
+      if (outcome === "retracted") return false;
+      totalSent += chunk.byteLength;
+      return true;
     };
 
     try {
@@ -623,16 +646,57 @@ export class VfsKernelDispatcher {
       }
       throw err;
     }
+    if (totalSent === 0 && !finished && signal.aborted) {
+      throw new VfsErrnoError(Errno.EINTR, "Read cancelled before any bytes accepted");
+    }
     if (!finished && this.canAdmit(state)) {
       this.finishOk(state, BigInt(totalSent), 0);
     }
   }
 
+  private createWriteFramePuller(
+    state: AttachedLaneState,
+    req: RequestSnapshot,
+    totalExpected: number,
+    signal: AbortSignal,
+  ): {
+    readonly pull: () => Promise<Uint8Array | undefined>;
+    readonly acceptedCount: () => number;
+  } {
+    let remaining = totalExpected;
+    let firstChunk: Uint8Array | undefined =
+      req.payload.byteLength > totalExpected ? req.payload.subarray(0, totalExpected) : req.payload;
+    let frameSeq = 2;
+    let acceptedFrames = 0;
+
+    const pull = async (): Promise<Uint8Array | undefined> => {
+      if (remaining <= 0) return undefined;
+      if (firstChunk !== undefined) {
+        const chunk = firstChunk;
+        firstChunk = undefined;
+        if (signal.aborted) return undefined;
+        remaining -= chunk.byteLength;
+        acceptedFrames++;
+        return chunk;
+      }
+      if (signal.aborted) return undefined;
+      const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal);
+      if (!next || next.byteLength === 0) return undefined;
+      const take = Math.min(next.byteLength, remaining);
+      remaining -= take;
+      acceptedFrames++;
+      return take === next.byteLength ? next : next.subarray(0, take);
+    };
+
+    return { pull, acceptedCount: () => acceptedFrames };
+  }
+
   /**
    * Multi-frame regular write / pwrite (Spec §10.2–§10.3):
-   * - Streams arbitrary sizes (e.g. 10 MiB = 160 x 64 KiB frames) without a whole-write buffer.
-   * - Charges active 64 KiB frame scratch against the owner's aggregate 4 MiB ScratchByteBudget.
-   * - Serializes per-inode/OFD mutations so append placement is chosen once and O_SYNC crosses once.
+   * - Stages multi-frame writes up to available aggregate owner scratch (4 MiB) in private memory
+   *   so readers never see partial writes and the accepted prefix publishes once!
+   * - Falls back to 64 KiB framed streaming when the write exceeds available aggregate scratch,
+   *   holding per-inode serialization and immediately advancing namespaceEpoch on each mutation.
    * - Arbitrates cancellation strictly BEFORE accepting each next frame and preserves accepted prefixes.
    */
   private async handleWrite(
@@ -651,42 +715,67 @@ export class VfsKernelDispatcher {
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
+    const isPwrite = req.opcode === VfsOpcode.PWRITE;
+    const writeOpts = isPwrite ? { offset: req.arg1 } : undefined;
+    const puller = this.createWriteFramePuller(state, req, totalExpected, signal);
+
+    if (totalExpected <= this.scratchBudget.available()) {
+      await this.runStagedWrite(state, file, totalExpected, puller, writeOpts, signal);
+      return;
+    }
+    await this.runStreamedWrite(state, file, totalExpected, puller, writeOpts, signal);
+  }
+
+  private async runStagedWrite(
+    state: AttachedLaneState,
+    file: VfsOpenFile,
+    totalExpected: number,
+    puller: {
+      readonly pull: () => Promise<Uint8Array | undefined>;
+      readonly acceptedCount: () => number;
+    },
+    writeOpts: { readonly offset?: bigint } | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.scratchBudget.reserve(totalExpected);
+    try {
+      const staged = new Uint8Array(totalExpected);
+      let stagedLen = 0;
+      while (stagedLen < totalExpected) {
+        const chunk = await puller.pull();
+        if (!chunk || chunk.byteLength === 0) break;
+        staged.set(chunk, stagedLen);
+        stagedLen += chunk.byteLength;
+      }
+      if (stagedLen === 0 && puller.acceptedCount() === 0 && signal.aborted) {
+        throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
+      }
+      const written =
+        stagedLen > 0 ? await file.write(staged.subarray(0, stagedLen), writeOpts) : 0;
+      if (this.canAdmit(state)) {
+        this.finishOk(state, BigInt(written), 0);
+      }
+    } finally {
+      this.scratchBudget.release(totalExpected);
+    }
+  }
+
+  private async runStreamedWrite(
+    state: AttachedLaneState,
+    file: VfsOpenFile,
+    totalExpected: number,
+    puller: {
+      readonly pull: () => Promise<Uint8Array | undefined>;
+      readonly acceptedCount: () => number;
+    },
+    writeOpts: { readonly offset?: bigint } | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
     const scratchCharge = Math.min(totalExpected, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
-      let remaining = totalExpected;
-      let firstChunk: Uint8Array | undefined =
-        req.payload.byteLength > totalExpected
-          ? req.payload.subarray(0, totalExpected)
-          : req.payload;
-      let frameSeq = 2;
-      let acceptedFrames = 0;
-
-      const pullFrame = async (): Promise<Uint8Array | undefined> => {
-        if (remaining <= 0) return undefined;
-        if (firstChunk !== undefined) {
-          const chunk = firstChunk;
-          firstChunk = undefined;
-          if (signal.aborted) return undefined;
-          remaining -= chunk.byteLength;
-          acceptedFrames++;
-          return chunk;
-        }
-        if (signal.aborted) return undefined;
-        const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal);
-        if (!next || next.byteLength === 0) return undefined;
-        const take = Math.min(next.byteLength, remaining);
-        remaining -= take;
-        acceptedFrames++;
-        return take === next.byteLength ? next : next.subarray(0, take);
-      };
-
-      const isPwrite = req.opcode === VfsOpcode.PWRITE;
-      const written = await file.writeFramed(
-        pullFrame,
-        isPwrite ? { offset: req.arg1 } : undefined,
-      );
-      if (written === 0 && acceptedFrames === 0 && signal.aborted) {
+      const written = await file.writeFramed(puller.pull, writeOpts);
+      if (written === 0 && puller.acceptedCount() === 0 && signal.aborted) {
         throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
       }
       if (this.canAdmit(state)) {
@@ -923,11 +1012,17 @@ export class VfsKernelDispatcher {
       );
     }
 
-    const stream = await this.engine.openFusedReadStream(req.payload, maxBytes, req.caller);
+    const scratchCharge = Math.min(maxBytes, LANE_PAYLOAD_BYTES);
+    this.scratchBudget.reserve(scratchCharge);
     try {
-      await this.streamFusedReply(state, stream, signal);
+      const stream = await this.engine.openFusedReadStream(req.payload, maxBytes, req.caller);
+      try {
+        await this.streamFusedReply(state, stream, signal);
+      } finally {
+        await stream.close();
+      }
     } finally {
-      await stream.close();
+      this.scratchBudget.release(scratchCharge);
     }
   }
 
@@ -953,7 +1048,17 @@ export class VfsKernelDispatcher {
       return;
     }
     let frameSeq = 1;
-    if (!(await this.sendFrameToGuest(state, frameSeq++, headerLen + fileOff, false))) return;
+    const firstOutcome = await this.sendFrameToGuest(
+      state,
+      frameSeq++,
+      headerLen + fileOff,
+      false,
+      signal,
+    );
+    if (firstOutcome !== "acked_continue") {
+      if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
+      return;
+    }
     const scratch = new Uint8Array(Math.min(LANE_PAYLOAD_BYTES, fileTotal - fileOff));
     while (fileOff < fileTotal) {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
@@ -966,7 +1071,11 @@ export class VfsKernelDispatcher {
         this.finishOk(state, BigInt(fileOff), n);
         return;
       }
-      if (!(await this.sendFrameToGuest(state, frameSeq++, n, false))) return;
+      const outcome = await this.sendFrameToGuest(state, frameSeq++, n, false, signal);
+      if (outcome !== "acked_continue") {
+        if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
+        return;
+      }
     }
     this.finishOk(state, BigInt(fileOff), 0);
   }
@@ -976,8 +1085,9 @@ export class VfsKernelDispatcher {
     frameSeq: number,
     frameLen: number,
     eof: boolean,
-  ): Promise<boolean> {
-    if (!this.canAdmit(state)) return false;
+    signal?: AbortSignal,
+  ): Promise<FrameSendOutcome> {
+    if (!this.canAdmit(state)) return "retracted";
     const ctrl = state.view.ctrl;
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
     Atomics.store(ctrl, WORD_FRAME_SEQ, frameSeq);
@@ -985,10 +1095,26 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_FRAME_EOF, eof ? 1 : 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST);
     wakeLaneWaiters(ctrl);
-    await this.waitForLaneTransition(state, LaneState.IN_PROGRESS);
-    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return false;
+    await this.waitForLaneTransition(state, LaneState.IN_PROGRESS, signal);
+    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return "retracted";
+    const cancelled = Boolean(signal?.aborted) || Atomics.load(ctrl, WORD_CANCEL) !== 0;
+    if (cancelled) {
+      state.cancelController?.abort();
+      // Mutually exclusive arbitration against guest's ackReadFrame CAS(FRAME_TO_GUEST -> IN_PROGRESS):
+      // If kernel wins CAS, guest never accepted this frame -> retracted (0 bytes counted).
+      // If guest already moved state to IN_PROGRESS, guest accepted this frame -> acked_stop!
+      const prev = Atomics.compareExchange(
+        ctrl,
+        WORD_STATE,
+        LaneState.FRAME_TO_GUEST,
+        LaneState.IN_PROGRESS,
+      );
+      if (prev === LaneState.FRAME_TO_GUEST || prev === LaneState.OWNER_LOST) return "retracted";
+      this.assertGuestContinuationMatch(state, frameSeq);
+      return "acked_stop";
+    }
     this.assertGuestContinuationMatch(state, frameSeq);
-    return true;
+    return "acked_continue";
   }
 
   private async requestNextFrameFromGuest(
@@ -1007,6 +1133,7 @@ export class VfsKernelDispatcher {
     if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return undefined;
     // Mutually exclusive cancellation arbitration against guest's CAS(FRAME_TO_GUEST -> FRAME_FROM_GUEST):
     if (signal.aborted || Atomics.load(ctrl, WORD_CANCEL) !== 0) {
+      state.cancelController?.abort();
       const prev = Atomics.compareExchange(
         ctrl,
         WORD_STATE,
@@ -1034,6 +1161,7 @@ export class VfsKernelDispatcher {
   ): Promise<void> {
     const ctrl = state.view.ctrl;
     return new Promise<void>((resolve) => {
+      state.frameExpectedState = expectedState;
       state.frameWaiter = resolve;
       const cur = Atomics.load(ctrl, WORD_STATE);
       if (
@@ -1101,7 +1229,11 @@ export class VfsKernelDispatcher {
       if (existing.exited) {
         throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has exited`);
       }
-      existing.caller = cloneCaller(caller);
+      const next = cloneCaller(caller);
+      if (!callersEqual(existing.caller, next)) {
+        existing.caller = next;
+        this.supervisor.bumpNamespaceEpoch();
+      }
       return existing;
     }
     const created: ProcessRecord = {

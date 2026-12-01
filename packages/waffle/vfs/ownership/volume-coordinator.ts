@@ -59,6 +59,8 @@ interface OwnedVolumeRecord {
   readonly lease: AcquiredVolumeLease;
   readonly reservedHandles: number;
   readonly mounts: Map<MountId, MountAttachment>;
+  /** Durable watermark captured on final unmount so retries never re-sync a released driver. */
+  syncedWatermark: bigint | undefined;
 }
 
 function mountPathDepth(path: BytePath): number {
@@ -185,6 +187,7 @@ export class VolumeCoordinator {
                   const wm = item.rec.lease.syncBeforeRelease
                     ? await item.rec.lease.syncBeforeRelease()
                     : 0n;
+                  item.rec.syncedWatermark = wm;
                   watermarks.set(item.rec.volumeId, wm);
                 },
               }
@@ -195,8 +198,8 @@ export class VolumeCoordinator {
 
       const ids = this.acquisitionOrder.toReversed();
       for (const volumeId of ids) {
-        const existingWm = watermarks.get(volumeId);
-        const wm = await this.releaseDetachedVolume(volumeId, existingWm);
+        const rec = this.owned.get(volumeId);
+        const wm = await this.releaseDetachedVolume(volumeId, rec?.syncedWatermark);
         watermarks.set(volumeId, wm);
       }
       return watermarks;
@@ -271,6 +274,7 @@ export class VolumeCoordinator {
           lease,
           reservedHandles: item.handles,
           mounts: new Map(),
+          syncedWatermark: undefined,
         };
         newlyAcquired.push(rec);
         this.owned.set(item.volumeId, rec);
@@ -341,17 +345,15 @@ export class VolumeCoordinator {
     const rec = this.owned.get(volumeId);
     if (!rec) throw new VfsErrnoError(Errno.ENOENT, `Volume ${volumeId} is not owned`);
     const attachments = Array.from(rec.mounts.values()).sort((a, b) => b.depth - a.depth);
-    let syncedWatermark: bigint | undefined;
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i]!;
       const isLast = i === attachments.length - 1;
-      // Strict unmount: fails EBUSY if child mounts or open handles exist; syncs BEFORE driver.release()!
       await this.engine.unmount(
         att.id,
         isLast
           ? {
               beforeDriverRelease: async () => {
-                syncedWatermark = rec.lease.syncBeforeRelease
+                rec.syncedWatermark = rec.lease.syncBeforeRelease
                   ? await rec.lease.syncBeforeRelease()
                   : 0n;
               },
@@ -360,7 +362,7 @@ export class VolumeCoordinator {
       );
       rec.mounts.delete(att.id);
     }
-    return this.releaseDetachedVolume(volumeId, syncedWatermark);
+    return this.releaseDetachedVolume(volumeId, rec.syncedWatermark);
   }
 
   private async releaseDetachedVolume(

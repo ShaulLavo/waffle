@@ -24,6 +24,7 @@ import {
   type BytePath,
   type CallerContext,
   type CommitReceipt,
+  type ContentRoot,
   type DirectoryCursor,
   type DirectoryEntry,
   type EntryVersion,
@@ -518,10 +519,73 @@ async function tryCaptureRevisionOrUndefined(
   }
 }
 
+function createRevisionBackedStream(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  rev: ContentRoot,
+  releaseMountOnce: () => Promise<void>,
+): FusedReadStream {
+  let closed = false;
+  return {
+    size: rev.size,
+    version: {
+      file: target.inode.fileIdentity,
+      entry: target.entryVersion,
+      content: rev.contentVersion,
+      metadata: rev.metadataVersion,
+    },
+    readChunk: (into, offset) => readFromRevision(mount.driver, rev, into, offset),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      mount.driver.releaseRevision(rev);
+      await releaseMountOnce();
+    },
+  };
+}
+
+async function createVersionedFallbackSnapshot(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+  releaseMountOnce: () => Promise<void>,
+): Promise<FusedReadStream> {
+  // Non-revision virtual fallback is capped to <= 64 KiB and verified against before/after metadata!
+  const cap = Math.min(maxBytes, 65_536);
+  const before = await mount.driver.getattr(caller, target.inode.ino);
+  if (before.size > BigInt(cap)) {
+    throw new VfsErrnoError(Errno.ERANGE, `Fallback snapshot exceeds ceiling (${cap})`);
+  }
+  const snapBuf = new Uint8Array(Number(before.size));
+  const snapLen = await mount.driver.readRange(caller, target.inode.ino, 0n, snapBuf);
+  const after = await mount.driver.getattr(caller, target.inode.ino);
+  if (
+    after.contentVersion !== before.contentVersion ||
+    after.metadataVersion !== before.metadataVersion
+  ) {
+    throw new VfsErrnoError(Errno.ESTALE, "File changed while capturing non-revision snapshot");
+  }
+  const snapshot = snapLen === snapBuf.byteLength ? snapBuf : snapBuf.subarray(0, snapLen);
+  await releaseMountOnce();
+  return {
+    size: BigInt(snapshot.byteLength),
+    version: toPathStat(after, target.entryVersion).version,
+    readChunk: async (into, offset) => {
+      const start = Number(offset);
+      if (start >= snapshot.byteLength) return 0;
+      const n = Math.min(into.byteLength, snapshot.byteLength - start);
+      into.set(snapshot.subarray(start, start + n), 0);
+      return n;
+    },
+    close: async () => {},
+  };
+}
+
 /**
  * Open a single-revision streaming reader for the fused readFile RPC (Spec §10.2).
  * Revision-capable drivers stream directly from one pinned revision (zero whole-file buffers);
- * non-revision virtual drivers capture one bounded atomic snapshot matching the version header.
+ * non-revision virtual drivers capture a bounded <=64 KiB version-verified snapshot.
  */
 export async function openFusedRevisionStream(
   mount: RootedMountView,
@@ -548,43 +612,9 @@ export async function openFusedRevisionStream(
         mount.driver.releaseRevision(rev);
         throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
       }
-      let closed = false;
-      return {
-        size: rev.size,
-        version: {
-          file: target.inode.fileIdentity,
-          entry: target.entryVersion,
-          content: rev.contentVersion,
-          metadata: rev.metadataVersion,
-        },
-        readChunk: (into, offset) => readFromRevision(mount.driver, rev, into, offset),
-        close: async () => {
-          if (closed) return;
-          closed = true;
-          mount.driver.releaseRevision(rev);
-          await releaseMountOnce();
-        },
-      };
+      return createRevisionBackedStream(mount, target, rev, releaseMountOnce);
     }
-    if (target.inode.size > BigInt(maxBytes)) {
-      throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
-    }
-    const snapBuf = new Uint8Array(Number(target.inode.size));
-    const snapLen = await mount.driver.readRange(caller, target.inode.ino, 0n, snapBuf);
-    const snapshot = snapLen === snapBuf.byteLength ? snapBuf : snapBuf.subarray(0, snapLen);
-    await releaseMountOnce();
-    return {
-      size: BigInt(snapshot.byteLength),
-      version: toPathStat(target.inode, target.entryVersion).version,
-      readChunk: async (into, offset) => {
-        const start = Number(offset);
-        if (start >= snapshot.byteLength) return 0;
-        const n = Math.min(into.byteLength, snapshot.byteLength - start);
-        into.set(snapshot.subarray(start, start + n), 0);
-        return n;
-      },
-      close: async () => {},
-    };
+    return await createVersionedFallbackSnapshot(mount, target, maxBytes, caller, releaseMountOnce);
   } catch (err) {
     await releaseMountOnce();
     throw err;

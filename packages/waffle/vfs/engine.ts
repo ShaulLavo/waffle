@@ -302,6 +302,11 @@ export class VfsEngine {
       if (node.refCount > 0 && !options?.detach) {
         throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)");
       }
+      // Run durability hook BEFORE mutating mount registries so a flush failure leaves the mount
+      // intact for retries (runSerializedMutation prevents concurrent namespace/mutation races).
+      if (node.refCount === 0 && options?.beforeDriverRelease) {
+        await options.beforeDriverRelease();
+      }
       node.detached = true;
       if (node.parentMount && node.coveredInode !== undefined) {
         node.parentMount.children.delete(node.coveredInode);
@@ -315,7 +320,6 @@ export class VfsEngine {
       this.watches.invalidateMount(id, "reopened");
       if (node.refCount > 0) return;
       this.detachedMounts.delete(id);
-      await options?.beforeDriverRelease?.();
       await this.finalizeDetachedMount(node);
     });
   }
@@ -650,6 +654,7 @@ export class VfsEngine {
       locks: this.locks,
       inodeWrites: this.inodeWrites,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
+      notifyNamespaceChange: () => this.notifyNamespaceChange(),
       emitWatchMutation: (event) => this.emitMutationAndInvalidate(event),
       emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),

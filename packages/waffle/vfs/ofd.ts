@@ -123,6 +123,7 @@ export interface OfdHost {
   readonly locks: VfsLockManager;
   readonly inodeWrites: InodeWriteSerializer;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
+  notifyNamespaceChange(): void;
   emitWatchMutation(event: MutationWatchEvent): Promise<void>;
   emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void>;
   releaseMountRef(mountId: MountId): Promise<void>;
@@ -294,7 +295,11 @@ export function createOpenFileHandle(
       }
       if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes));
       if (opts?.offset !== undefined) {
-        return withInFlight(() => writeToOfd(host, shared, caller, bytes, opts.offset));
+        return withInFlight(() =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            writeToOfd(host, shared, caller, bytes, opts.offset),
+          ),
+        );
       }
       return withInFlight(() =>
         runOnCursorQueue(shared, () =>
@@ -342,29 +347,31 @@ export function createOpenFileHandle(
         }),
       ),
     truncate: (size) =>
-      withInFlight(async () => {
-        if (shared.access === "read") {
-          throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
-        }
-        assertWritableMount(shared.mount.flags);
-        await host.runSerializedMutation(async () => {
-          const applied = await shared.mount.driver.apply(caller, {
-            kind: "truncate",
-            inode: shared.inode,
-            size,
+      withInFlight(() =>
+        host.inodeWrites.run(shared.mount.fsId, shared.inode, async () => {
+          if (shared.access === "read") {
+            throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
+          }
+          assertWritableMount(shared.mount.flags);
+          await host.runSerializedMutation(async () => {
+            const applied = await shared.mount.driver.apply(caller, {
+              kind: "truncate",
+              inode: shared.inode,
+              size,
+            });
+            if (!applied.inode) return;
+            await host.emitWatchMutation({
+              mountId: shared.mount.id,
+              driver: shared.mount.driver,
+              mutation: applied.mutationSeq,
+              kind: "modify",
+              entryKind: applied.inode.kind,
+              file: applied.inode.fileIdentity,
+              inode: shared.inode,
+            });
           });
-          if (!applied.inode) return;
-          await host.emitWatchMutation({
-            mountId: shared.mount.id,
-            driver: shared.mount.driver,
-            mutation: applied.mutationSeq,
-            kind: "modify",
-            entryKind: applied.inode.kind,
-            file: applied.inode.fileIdentity,
-            inode: shared.inode,
-          });
-        });
-      }),
+        }),
+      ),
     sync: () =>
       withInFlight(async () => {
         const res = await shared.mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
@@ -598,6 +605,8 @@ async function streamWriteToOfd(
     totalAccepted += count;
     if (explicitOffset === undefined) shared.offset = baseOffset + BigInt(totalAccepted);
     if (applied.inode && count > 0 && !applied.noMutation) {
+      // Immediately advance namespaceEpoch whenever a live inode mutates so cached stats never lag!
+      host.notifyNamespaceChange();
       lastMutationSeq = applied.mutationSeq;
       lastInode = applied.inode;
       mutated = true;

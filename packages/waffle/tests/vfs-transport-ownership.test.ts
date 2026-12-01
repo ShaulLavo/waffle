@@ -23,17 +23,44 @@ import {
   type TombstoneRemovalBackend,
 } from "../vfs/ownership/index.js";
 import {
+  DoorbellState,
+  LANE_PAYLOAD_BYTES,
   LANE_TOTAL_BYTES,
+  LaneState,
   LaneSupervisor,
   MAX_ADMITTED_LANES,
   NAMESPACE_EPOCH_DISABLED,
   NAMESPACE_EPOCH_WRAP_LIMIT,
   VfsGuestClient,
   VfsKernelDispatcher,
+  VfsOpcode,
   VfsOwnerLostError,
+  WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_STATE,
 } from "../vfs/transport/index.js";
+import {
+  WORD_ARG0_HI,
+  WORD_ARG0_LO,
+  WORD_ARG1_HI,
+  WORD_ARG1_LO,
+  WORD_ARG2_HI,
+  WORD_ARG2_LO,
+  WORD_AUX_LEN,
+  WORD_CANCEL,
+  WORD_DOORBELL_STATE,
+  WORD_ERRNO,
+  WORD_FLAGS,
+  WORD_FRAME_LEN,
+  WORD_FRAME_SEQ,
+  WORD_OPCODE,
+  WORD_REQUEST_INCARNATION,
+  WORD_RES_HI,
+  WORD_RES_LO,
+  loadI64,
+  storeI64,
+} from "../vfs/transport/lane-layout.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -46,6 +73,47 @@ async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Prom
     expect(err).toBeInstanceOf(VfsErrnoError);
     expect((err as VfsErrnoError).errno).toBe(expected);
   }
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for lane state transition");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
+function ringRawDoorbell(ctrl: Int32Array, port: MessagePort): void {
+  const prev = Atomics.compareExchange(
+    ctrl,
+    WORD_DOORBELL_STATE,
+    DoorbellState.IDLE,
+    DoorbellState.SCHEDULED,
+  );
+  if (prev === DoorbellState.IDLE) port.postMessage(0);
+}
+
+function postRawRequest(
+  ctrl: Int32Array,
+  port: MessagePort,
+  inc: number,
+  opcode: number,
+  fd: number,
+  total: number,
+  frameLen: number,
+): void {
+  Atomics.store(ctrl, WORD_OPCODE, opcode);
+  Atomics.store(ctrl, WORD_FLAGS, 0);
+  storeI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, BigInt(fd));
+  storeI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, 0n);
+  storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, BigInt(total));
+  Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
+  Atomics.store(ctrl, WORD_AUX_LEN, 0);
+  Atomics.store(ctrl, WORD_CANCEL, 0);
+  Atomics.store(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+  Atomics.store(ctrl, WORD_REQUEST_INCARNATION, inc);
+  Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
+  ringRawDoorbell(ctrl, port);
 }
 
 function attachGuest(
@@ -1088,6 +1156,240 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await closeHost;
       // Strict unmount proves zero leaked root handles!
       await viewEng.unmount(rootMnt.id);
+    }
+  });
+
+  test("Round 4 regressions: atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush retry & watermark retention, and I/O worker error wiring", async () => {
+    // 1. Atomic single-publication regular writes + deterministic frame-2 write cancel + exact read cancel retraction
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const sup = new LaneSupervisor({ ownerEpoch: 12 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const pid88 = { ...ROOT_CALLER, pid: 88 };
+      const { guest: observer } = attachGuest(sup, disp, pid88);
+
+      // Attach raw lane on same PID so we control exact frame boundaries without races
+      const rawLane = sup.admitLane();
+      const rawCh = new MessageChannel();
+      disp.attachLane(rawLane.view, rawCh.port1, { caller: pid88 });
+      const ctrl = rawLane.view.ctrl;
+
+      const wfd = await observer.open("/staged-atomic.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      // Populate observer stat cache while file is 0 bytes
+      expect((await observer.stat("/staged-atomic.bin")).size).toBe(0n);
+
+      // Post 150 KiB write frame 1 (64 KiB of 0x77) on raw lane
+      rawLane.view.payload.fill(0x77, 0, LANE_PAYLOAD_BYTES);
+      postRawRequest(ctrl, rawCh.port2, 1, VfsOpcode.WRITE, wfd, 150_000, LANE_PAYLOAD_BYTES);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
+      );
+
+      // While paused at frame 2, neither live reads nor cached stat may see partial 64 KiB!
+      expect((await observer.stat("/staged-atomic.bin")).size).toBe(0n);
+      expect((await observer.readFile("/staged-atomic.bin")).bytes.byteLength).toBe(0);
+
+      // Cancel right at frame-2 boundary -> frame 1 accepted prefix (64 KiB) publishes ONCE!
+      Atomics.store(ctrl, WORD_CANCEL, 1);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(0);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect((await observer.stat("/staged-atomic.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      const committed = (await observer.readFile("/staged-atomic.bin")).bytes;
+      expect(committed.byteLength).toBe(LANE_PAYLOAD_BYTES);
+      expect(committed.every((b) => b === 0x77)).toBe(true);
+      await observer.closeFd(wfd);
+
+      // Deterministic read cancellation: unACKed frame 1 retracted -> EINTR and cursor stays 0n!
+      const rfd = await observer.open("/cancel-read.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      await observer.write(rfd, new Uint8Array(180_000).fill(0x33));
+      await observer.seek(rfd, 0n, "set");
+
+      postRawRequest(ctrl, rawCh.port2, 2, VfsOpcode.READ, rfd, 180_000, 0);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 1,
+      );
+      // Cancel BEFORE ACKing frame 1 -> kernel retracts frame 1 via CAS -> EINTR, cursor == 0n!
+      Atomics.store(ctrl, WORD_CANCEL, 1);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(Errno.EINTR);
+      expect(await observer.seek(rfd, 0n, "current")).toBe(0n);
+
+      // Second read: ACK frame 1, then cancel BEFORE ACKing frame 2 -> returns exact 64 KiB, cursor == 64 KiB!
+      postRawRequest(ctrl, rawCh.port2, 3, VfsOpcode.READ, rfd, 180_000, 0);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 1,
+      );
+      Atomics.store(ctrl, WORD_GUEST_FRAME_SEQ, 1);
+      expect(
+        Atomics.compareExchange(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST, LaneState.IN_PROGRESS),
+      ).toBe(LaneState.FRAME_TO_GUEST);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
+      );
+      Atomics.store(ctrl, WORD_CANCEL, 1);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(0);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect(await observer.seek(rfd, 0n, "current")).toBe(BigInt(LANE_PAYLOAD_BYTES));
+
+      rawCh.port2.close();
+      await observer.closeFd(rfd);
+      observer.close();
+      await disp.close();
+    }
+
+    // 2. Attaching a second lane for an existing PID with changed credentials invalidates cached stats
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const rootCap = await engine.openRoot("/");
+      await rootCap.mkdir("priv2", { mode: 0o700 });
+      const f = await rootCap.open("priv2/secret.txt", {
+        access: "write",
+        create: true,
+        mode: 0o600,
+      });
+      await f.write(enc.encode("secret"));
+      await f.close();
+      await rootCap.close();
+
+      const sup = new LaneSupervisor({ ownerEpoch: 13 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const { guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 77 });
+      expect((await g1.stat("/priv2/secret.txt")).size).toBe(6n);
+      expect(g1.cacheStats.size).toBe(1);
+
+      const epochBefore = sup.currentNamespaceEpoch;
+      const { guest: g2 } = attachGuest(sup, disp, {
+        pid: 77,
+        uid: 1000,
+        gid: 1000,
+        groups: [],
+        umask: 0o022,
+      });
+      expect(sup.currentNamespaceEpoch).toBeGreaterThan(epochBefore);
+      await expectErrno(g1.stat("/priv2/secret.txt"), Errno.EACCES);
+
+      g1.close();
+      g2.close();
+      await disp.close();
+    }
+
+    // 3. Unmount flush failure leaves mount intact for retry AND preserves earlier volume watermark across drain retry
+    {
+      const engine = new VfsEngine();
+      let failRootFlushOnce = true;
+      let childSyncCalls = 0;
+      let childReleaseCalls = 0;
+      let rootSyncCalls = 0;
+      const coord = new VolumeCoordinator(
+        engine,
+        {
+          acquire: async (volumeId) => {
+            const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
+            const isRoot = volumeId.endsWith("aa");
+            return {
+              volumeId,
+              driver,
+              syncBeforeRelease: async () => {
+                if (isRoot) {
+                  rootSyncCalls++;
+                  if (failRootFlushOnce) {
+                    failRootFlushOnce = false;
+                    throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
+                  }
+                  return 101n;
+                }
+                childSyncCalls++;
+                return 202n;
+              },
+              releaseLease: async () => {
+                if (!isRoot) childReleaseCalls++;
+              },
+            };
+          },
+        },
+        { reserve: () => {}, release: () => {} },
+      );
+
+      const uuidRoot = "ffffffff-0000-4000-8000-0000000000aa";
+      const uuidChild = "00000001-0000-4000-8000-0000000000bb";
+      await coord.mountInitialVolumes([
+        { volumeId: uuidRoot, uuidBytes: parseUuidBytes(uuidRoot), mountAt: "/" },
+        {
+          volumeId: uuidChild,
+          uuidBytes: parseUuidBytes(uuidChild),
+          mountAt: "/sub",
+          createMountPoint: true,
+        },
+      ]);
+
+      // First drain unmounts & syncs child (watermark 202n) then fails on root flush -> root stays mounted!
+      await expectErrno(coord.drainAndReleaseAll(), Errno.EIO);
+      expect(coord.hasVolume(uuidRoot)).toBe(true);
+      expect(coord.hasVolume(uuidChild)).toBe(true);
+      expect(childSyncCalls).toBe(1);
+      expect(childReleaseCalls).toBe(0);
+      expect(rootSyncCalls).toBe(1);
+
+      // Retry drain finishes root (watermark 101n), returns both watermarks, and never re-syncs released child!
+      const retryWatermarks = await coord.drainAndReleaseAll();
+      expect(retryWatermarks.get(uuidRoot)).toBe(101n);
+      expect(retryWatermarks.get(uuidChild)).toBe(202n);
+      expect(coord.ownedVolumeCount).toBe(0);
+      expect(childSyncCalls).toBe(1);
+      expect(childReleaseCalls).toBe(1);
+      expect(rootSyncCalls).toBe(2);
+    }
+
+    // 4. Independent fatal I/O worker error event wired to supervisor.terminateOwner wakes blocked guest
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const sup = new LaneSupervisor({ ownerEpoch: 14 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const { guest: holder } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 1 });
+      const { guest: blocked } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 2 });
+
+      // Simulate dedicated I/O worker error event hook
+      const ioWorkerTarget = new EventTarget();
+      ioWorkerTarget.addEventListener("error", () => {
+        sup.terminateOwner("I/O worker uncaught error");
+      });
+
+      const fd1 = await holder.open("/io-crash.lock", { access: "readwrite", create: true });
+      await holder.flock(fd1, "exclusive");
+      const fd2 = await blocked.open("/io-crash.lock", { access: "readwrite" });
+      const pendingLock = blocked.flock(fd2, "exclusive", false);
+      await new Promise((r) => setTimeout(r, 10));
+      ioWorkerTarget.dispatchEvent(new Event("error"));
+      await expect(pendingLock).rejects.toBeInstanceOf(VfsOwnerLostError);
+
+      holder.close();
+      blocked.close();
+      await disp.close();
     }
   });
 });
