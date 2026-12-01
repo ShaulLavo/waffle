@@ -218,7 +218,7 @@ function fixtureLockOptions(opts?: MultiTabOpenStorageOptions): LockOptions {
   return { mode: "exclusive", signal: opts?.signal };
 }
 
-class InMemoryPersistentStore {
+export class InMemoryPersistentStore {
   index: PersistedIndex | undefined;
   identityReservation?: { workspace: string; era: bigint };
   payloads = new Map<string, Uint8Array>();

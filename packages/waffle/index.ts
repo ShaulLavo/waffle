@@ -75,10 +75,11 @@ export {
   type FilesystemVersion,
   type RootedFilesystem,
   type RootedFilesystemErrorCode,
+  type RootedMutationOptions,
   type RootedPathStat,
   type RootedWriteOptions,
 } from "./fs/rooted-api.js";
-export type { RootedFileSnapshot } from "./fs/rooted.js";
+export type { FilesystemNodeId, RootedFileSnapshot, RootedRequireDir } from "./fs/rooted.js";
 
 export { getVfsDescriptor, VfsError } from "./fs/vfs.js";
 export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./fs/vfs.js";

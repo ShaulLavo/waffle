@@ -2,10 +2,13 @@ import { FilesystemError } from "../core/filesystem.js";
 import type { DurableWriteReceipt } from "./durable-write.js";
 import {
   decodeRootedRead,
+  ERRNO_STALE_DIR,
   isFilesystemVersion,
+  type FilesystemNodeId,
   type FilesystemVersion,
   type RootedFileSnapshot,
   type RootedFilesystemBinding,
+  type RootedRequireDir,
 } from "./rooted.js";
 
 export type { FilesystemVersion } from "./rooted.js";
@@ -29,13 +32,22 @@ export interface PathStat {
   readonly target?: string;
 }
 
-/** @public Metadata and the exact revision of the named entry. */
+/** @public Metadata and the exact revision and node identity of the named entry. */
 export interface RootedPathStat extends PathStat {
   readonly version: FilesystemVersion;
+  readonly nodeId: FilesystemNodeId;
+}
+
+/** @public Atomic directory and symlink-creation guards for rooted mutations. */
+export interface RootedMutationOptions {
+  /** Require this relative directory path (`.` for the bound root) to still resolve to the exact directory node. */
+  readonly requireDir?: RootedRequireDir;
+  /** Reject with `symbolic-link` if the nearest existing directory where the first missing entry would be created or linked is a symlink. */
+  readonly noCreateInSymlink?: boolean;
 }
 
 /** @public Conditions the owner checks before replacing a file. */
-export interface RootedWriteOptions {
+export interface RootedWriteOptions extends RootedMutationOptions {
   /** Follow a final symbolic link that stays inside the root. Defaults to false. */
   readonly follow?: boolean;
   /** Create only if the name is free. Incompatible with ifVersion. */
@@ -52,7 +64,7 @@ export interface RootedFilesystem {
   readonly path: string;
   stat(path: string, options?: StatOptions): Promise<RootedPathStat | undefined>;
   readFile(path: string, options?: StatOptions): Promise<RootedFileSnapshot | undefined>;
-  mkdirp(path: string): Promise<void>;
+  mkdirp(path: string, options?: RootedMutationOptions): Promise<void>;
   writeFile(
     path: string,
     data: string | Uint8Array,
@@ -67,7 +79,7 @@ export interface RootedFilesystem {
   /** Unlink the final name itself. Recursively remove directories. */
   remove(path: string, condition?: { readonly ifVersion: FilesystemVersion }): Promise<boolean>;
   /** Rename the final name itself and reject an occupied destination. */
-  move(from: string, to: string): Promise<void>;
+  move(from: string, to: string, options?: RootedMutationOptions): Promise<void>;
 }
 
 /** @public Proof of the durable generation and the file revision it committed. */
@@ -83,6 +95,7 @@ const rootedErrors = {
   32: "symbolic-link",
   44: "missing",
   54: "not-directory",
+  [ERRNO_STALE_DIR]: "stale-dir",
   63: "outside-root",
   72: "conflict",
   76: "stale-root",
@@ -129,6 +142,8 @@ function writeArguments(
     options?.ifVersion,
     options?.ifSize,
     options?.ifSingleLink === true,
+    options?.requireDir,
+    options?.noCreateInSymlink === true,
   ];
 }
 
@@ -155,9 +170,14 @@ export function rootedFilesystem(
         ]);
         return frame === undefined ? undefined : decodeRootedRead(frame);
       }),
-    mkdirp: (path) =>
+    mkdirp: (path, options) =>
       rootedResult(async () => {
-        await mutate("mkdirp", [path, binding]);
+        await mutate("mkdirp", [
+          path,
+          binding,
+          options?.requireDir,
+          options?.noCreateInSymlink === true,
+        ]);
       }),
     writeFile: (path, data, options) =>
       rootedResult(() =>
@@ -176,9 +196,15 @@ export function rootedFilesystem(
         if (condition !== undefined && !isFilesystemVersion(version)) throw new FilesystemError(28);
         return mutate("remove", [path, false, binding, version]);
       }),
-    move: (from, to) =>
+    move: (from, to, options) =>
       rootedResult(async () => {
-        const errno = await mutate("move", [from, to, binding]);
+        const errno = await mutate("move", [
+          from,
+          to,
+          binding,
+          options?.requireDir,
+          options?.noCreateInSymlink === true,
+        ]);
         if (typeof errno === "number" && errno) throw new FilesystemError(errno);
       }),
   };

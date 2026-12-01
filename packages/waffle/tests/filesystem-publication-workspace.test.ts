@@ -2104,3 +2104,120 @@ test("review reconciliation validates settlement before acknowledging original c
     f.service.dispose();
   }
 });
+
+test("resident publication bridge accepts rooted writeFile and move guard arguments", async () => {
+  const f = await fixture();
+  try {
+    const binding = (await f.root.asyncCall("bindRoot", ["/"])) as {
+      path: string;
+      workspace: string;
+      id: bigint;
+    };
+    const rootStat = (await f.root.asyncCall("rootedStat", [binding, ".", false])) as {
+      nodeId: string;
+    };
+    const dirStat = (await f.root.asyncCall("rootedStat", [binding, "dir", false])) as {
+      nodeId: string;
+    };
+    const validGuard = { path: "dir", nodeId: dirStat.nodeId };
+    const staleGuard = { path: "dir", nodeId: rootStat.nodeId };
+
+    await call(
+      f,
+      "writeFile",
+      [
+        "dir/created.txt",
+        false,
+        false,
+        binding,
+        false,
+        undefined,
+        undefined,
+        false,
+        validGuard,
+        true,
+      ],
+      new TextEncoder().encode("via-bridge"),
+    );
+    await call(f, "preopen", ["/"]);
+    const createdNode = (await call(f, "resolve", [f.directory, "dir/created.txt"])).value as {
+      node: number;
+    };
+    const createdBytes = (await call(f, "read", [createdNode.node, 32, 0])).value as Uint8Array;
+    expect(new TextDecoder().decode(createdBytes)).toBe("via-bridge");
+
+    await rejectsErrno(
+      call(
+        f,
+        "writeFile",
+        [
+          "dir/blocked.txt",
+          false,
+          false,
+          binding,
+          false,
+          undefined,
+          undefined,
+          false,
+          staleGuard,
+          true,
+        ],
+        new TextEncoder().encode("nope"),
+      ),
+      59,
+    );
+
+    // Rooted move with default guard options (5 args) succeeds (returns 0).
+    expect(
+      (await call(f, "move", ["dir/created.txt", "dir/moved.txt", binding, undefined, false]))
+        .value,
+    ).toBe(0);
+    expect(
+      await f.root.asyncCall("rootedStat", [binding, "dir/created.txt", false]),
+    ).toBeUndefined();
+    const movedNode = (await call(f, "resolve", [f.directory, "dir/moved.txt"])).value as {
+      node: number;
+    };
+    const movedBytes = (await call(f, "read", [movedNode.node, 32, 0])).value as Uint8Array;
+    expect(new TextDecoder().decode(movedBytes)).toBe("via-bridge");
+
+    // Rooted move with stale requireDir returns ERRNO_STALE_DIR (59), not EINVAL (28).
+    await rejectsErrno(
+      call(f, "move", ["dir/moved.txt", "dir/blocked-move.txt", binding, staleGuard, false]),
+      59,
+    );
+
+    // Rooted move with noCreateInSymlink rejects symlink parent with ELOOP (32).
+    f.backend.fs.mkdirp("/real");
+    const linkTarget = await call(f, "resolve", [f.directory, "link"]);
+    await call(f, "symlink", [linkTarget.value, "/real"]);
+    expect(
+      (await call(f, "move", ["dir/moved.txt", "link/escaped.txt", binding, undefined, true]))
+        .value,
+    ).toBe(32);
+
+    // Excess arguments remain rejected with EINVAL (28).
+    await rejectsErrno(
+      call(f, "move", ["dir/moved.txt", "dir/x.txt", binding, undefined, false, "extra"]),
+      28,
+    );
+    await rejectsErrno(
+      call(f, "writeFile", [
+        "dir/x.txt",
+        false,
+        false,
+        binding,
+        false,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        false,
+        "extra",
+      ]),
+      28,
+    );
+  } finally {
+    await f.stop();
+  }
+});

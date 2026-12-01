@@ -4,6 +4,18 @@ import { isCanonicalPath } from "../core/path-bytes.js";
 /** An exact revision of a filesystem entry. Keep this value with the bytes it describes. */
 export type FilesystemVersion = `${string}:${bigint}`;
 
+/** Stable identity of a filesystem node within a workspace; changes if deleted and recreated. */
+export type FilesystemNodeId = `${string}:${bigint}`;
+
+/** Directory identity guard checked atomically before rooted mutations. */
+export interface RootedRequireDir {
+  readonly path: string;
+  readonly nodeId: FilesystemNodeId;
+}
+
+/** Internal WASI-range errno (EOWNERDEAD) mapped to RootedFilesystemError("stale-dir"). */
+export const ERRNO_STALE_DIR = 59;
+
 export interface RootedFilesystemBinding {
   readonly path: string;
   readonly workspace: string;
@@ -57,6 +69,20 @@ export function rootedBinding(value: unknown): RootedFilesystemBinding {
 
 export function isFilesystemVersion(value: unknown): value is FilesystemVersion {
   return typeof value === "string" && /^[0-9a-f-]{36}:[1-9][0-9]{0,38}$/.test(value);
+}
+
+function isFilesystemNodeId(value: unknown): value is FilesystemNodeId {
+  return typeof value === "string" && /^[0-9a-f-]{36}:[1-9][0-9]{0,38}$/.test(value);
+}
+
+export function optionalRequireDir(value: unknown): RootedRequireDir | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== "object" || !("path" in value) || !("nodeId" in value)) {
+    throw new FilesystemError(28);
+  }
+  const path = rootedPath(value.path, true);
+  if (!isFilesystemNodeId(value.nodeId)) throw new FilesystemError(28);
+  return { path, nodeId: value.nodeId };
 }
 
 /** Keep the version with the exact payload without JSON-encoding file bytes on the wire. */

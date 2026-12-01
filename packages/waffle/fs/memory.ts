@@ -1,9 +1,17 @@
 import { validateMachineId } from "../core/devices.js";
 import { DirectoryPages, checkDirectoryPage } from "./traversal/directory-pages.js";
 import { LockTable } from "./locks.js";
-import { isCanonicalPath, pathByteLength, pathLogicalUnits } from "../core/path-bytes.js";
+import { isCanonicalPath, pathByteLength } from "../core/path-bytes.js";
 import { utf8ByteLength } from "../core/utf8-size.js";
 import type { FileIdentity } from "./storage/file-identity.js";
+import {
+  rootPathSegments,
+  treePathError,
+  walkTree,
+  type PathBase,
+  type RootedWalk,
+  type TreePath,
+} from "./tree-walk.js";
 import type { NodeMetadata } from "./workspace/workspace-types.js";
 import {
   permissionsFor,
@@ -114,178 +122,8 @@ interface MemoryPath extends ResolvedPath {
   readonly canonicalPath: string;
   readonly base: PathBase;
 }
-/** What a walk's `canonicalPath` is relative to: the start directory, the rooted walk's root
- * (after an absolute link target), or neither (a rooted `..` climbed above the start). */
-type PathBase = "start" | "root" | "lost";
-interface TreePath {
-  canonicalPath: string;
-  base: PathBase;
-  parent: DirNode | undefined;
-  node: Node | undefined;
-  name: string;
-  trailingSlash: boolean;
-  terminalDot: boolean;
-}
-interface TreeWalk {
-  followFinal?: boolean;
-  clampRoot: boolean;
-  child?: (
-    parent: DirNode,
-    name: string,
-    origin: "input" | "target",
-    ancestors: readonly string[],
-    path: string,
-    next: number,
-    expandedLink: boolean,
-  ) => Node | undefined;
-  search?: (node: DirNode) => void;
-  depth?: number;
-  pathUnits?: number;
-  pathBytes?: number;
-  /** A lookup in the guest's root namespace, as Linux does it: absolute link targets restart at
-   * `root`, and `..` climbs above the start directory through `parentOf`, stopping at `root`. */
-  rooted?: RootedWalk;
-}
-interface RootedWalk {
-  readonly root: DirNode;
-  /** The directory holding `dir`, or a WASI errno when it has none. */
-  parentOf(dir: DirNode): DirNode | number;
-}
-/** Where `..` leads when the walk has no directory of its own left to pop. */
-function climbAbove(node: DirNode, start: DirNode, options: TreeWalk): DirNode | number {
-  const rooted = options.rooted;
-  if (rooted) return node === rooted.root ? node : rooted.parentOf(node);
-  return options.clampRoot ? start : 63;
-}
-function treePathError(path: string, limit: number | undefined, bytes?: number): number {
-  if (!path) return 44;
-  if (path.includes("\0") || !isCanonicalPath(path)) return 28;
-  if (bytes !== undefined && /\p{Surrogate}/u.test(path)) return 28;
-  if (bytes !== undefined && utf8ByteLength(path) > bytes) return 37;
-  return limit !== undefined && pathLogicalUnits(path) > limit ? 37 : 0;
-}
-function expandTreeLink(
-  child: Node,
-  path: string,
-  start: number,
-  options: TreeWalk,
-  expansions: number,
-  targetEnd: number,
-):
-  | { readonly path: string; readonly absolute: boolean; readonly targetEnd: number }
-  | number
-  | undefined {
-  if (child.kind !== "symlink") return;
-  if (!options.followFinal && !/[^/]/.test(path.slice(start))) return;
-  if (expansions >= 40) return 32;
-  const target = child.target;
-  if (!target) return 44;
-  const absolute = target.startsWith("/");
-  if (absolute && !options.clampRoot && !options.rooted) return 63;
-  const suffix = path.slice(start);
-  const expanded = target + (suffix || path.endsWith("/") ? "/" + suffix : "");
-  const error = treePathError(expanded, options.pathUnits, options.pathBytes);
-  return (
-    error || {
-      path: expanded,
-      absolute,
-      targetEnd: target.length + (targetEnd > start ? 1 + targetEnd - start : 0),
-    }
-  );
-}
-/** A rooted `..` above the start leaves names that no longer start anywhere known. */
-function climbedBase(base: PathBase, aboveStart: boolean): PathBase {
-  return aboveStart && base === "start" ? "lost" : base;
-}
-/** An absolute link target restarts the names at the rooted walk's root. */
-function restartedBase(base: PathBase, options: TreeWalk): PathBase {
-  return options.rooted ? "root" : base;
-}
-/** Expand links against actual parent edges, never a lexically normalized pathname. */
-export function walkTree(root: DirNode, path: string, options: TreeWalk): TreePath | number {
-  const error = treePathError(path, options.pathUnits, options.pathBytes);
-  if (error) return error;
-  const dirs: DirNode[] = [];
-  const names: string[] = [];
-  let node: Node = root;
-  let parent: DirNode | undefined;
-  let base: PathBase = "start";
-  let name = "",
-    terminalDot = false,
-    expansions = 0,
-    targetEnd = 0,
-    start = 0;
-  while (start < path.length) {
-    let end = path.indexOf("/", start);
-    if (end < 0) end = path.length;
-    const origin = start < targetEnd ? "target" : "input";
-    const part = path.slice(start, end);
-    start = end + 1;
-    if (!part) continue;
-    if (node.kind !== "dir") return 54;
-    if (options.search) options.search(node);
-    else if (!(node.mode & 0o100)) return 2;
-    terminalDot = part === "." || part === "..";
-    if (part === ".") continue;
-    if (part === "..") {
-      const popped = dirs.pop();
-      const up: DirNode | number = popped ?? climbAbove(node, root, options);
-      if (typeof up === "number") return up;
-      base = climbedBase(base, popped === undefined && up !== node);
-      node = up;
-      names.pop();
-      parent = undefined;
-      name = "";
-      continue;
-    }
-    parent = node;
-    name = part;
-    const child: Node | undefined = options.child
-      ? options.child(parent, part, origin, names, path, start, expansions > 0)
-      : parent.children.get(part);
-    if (!child && /[^/]/.test(path.slice(start))) return 44;
-    if (!child)
-      return {
-        canonicalPath: "/" + names.concat(part).join("/"),
-        base,
-        parent,
-        name,
-        node: undefined,
-        trailingSlash: path.endsWith("/"),
-        terminalDot: false,
-      };
-    const link = expandTreeLink(child, path, start, options, expansions, targetEnd);
-    if (typeof link === "number") return link;
-    if (link?.absolute) {
-      dirs.length = 0;
-      names.length = 0;
-      base = restartedBase(base, options);
-    }
-    if (link) {
-      expansions++;
-      if (link.absolute) node = options.rooted?.root ?? root;
-      path = link.path;
-      targetEnd = link.targetEnd;
-      start = 0;
-      continue;
-    }
-    if (options.depth !== undefined && dirs.length >= options.depth) return 6;
-    dirs.push(parent);
-    names.push(part);
-    node = child;
-  }
-  const trailingSlash = path.endsWith("/");
-  if (trailingSlash && node.kind !== "dir") return 54;
-  return {
-    parent,
-    name,
-    node,
-    trailingSlash,
-    terminalDot,
-    canonicalPath: "/" + names.join("/"),
-    base,
-  };
-}
+
+export { walkTree } from "./tree-walk.js";
 
 /** `below` ("/" or "/a/b") appended to the absolute directory path `prefix`, or its errno. */
 function joinBelow(prefix: string | number, below: string): string | number {
@@ -630,21 +468,27 @@ export class MemFS implements FileSystem {
     if (!path.startsWith("/")) return 28;
     return this.walk(this.handle(this.root), path.replace(/^\/+/, "") || ".", true, followFinal);
   }
-  /** Resolve relative to a bound directory. Absolute links and upward escapes fail in walkTree. */
+  /** Resolve relative to a bound directory. Absolute links inside `rootPath` stay confined; escapes fail with 63. */
   resolveBeneath(
     directory: FileHandle,
     path: string,
     followFinal: boolean,
     allowMissingParents = false,
+    rootPath?: string,
+    noCreateInSymlink = false,
   ): { readonly path: string; readonly handle?: FileHandle } | number {
     let missing: string | undefined;
     let missingLinkTarget = false;
+    let blockedBySymlink = false;
+    const confinedRoot = rootPath === undefined ? undefined : rootPathSegments(rootPath);
     const resolved = walkTree(this.directory(directory), path, {
       clampRoot: false,
       followFinal,
-      child(parent, name, origin, ancestors, remaining, next) {
+      confinedRoot,
+      child(parent, name, origin, ancestors, remaining, next, _expandedLink, viaSymlink) {
         const node = parent.children.get(name);
         if (!node && origin === "target") missingLinkTarget = true;
+        if (!node && origin === "input" && noCreateInSymlink && viaSymlink) blockedBySymlink = true;
         if (!node && allowMissingParents && origin === "input") {
           const suffix = remaining.slice(next);
           missing = "/" + ancestors.concat(name).join("/") + (suffix ? `/${suffix}` : "");
@@ -652,12 +496,44 @@ export class MemFS implements FileSystem {
         return node;
       },
     });
+    if (blockedBySymlink) return 32;
     if (missingLinkTarget) return 44;
     if (resolved === 44 && missing !== undefined) return { path: missing };
     if (typeof resolved === "number") return resolved;
     return {
       path: resolved.canonicalPath,
       handle: resolved.node === undefined ? undefined : this.handle(resolved.node),
+    };
+  }
+  /** Resolve a rooted move endpoint with confined absolute links and optional symlink-creation guard. */
+  resolveBeneathPath(
+    directory: FileHandle,
+    path: string,
+    rootPath: string,
+    followFinal = false,
+    noCreateInSymlink = false,
+  ): MemoryPath | number {
+    let blockedBySymlink = false;
+    const resolved = walkTree(this.directory(directory), path, {
+      clampRoot: false,
+      followFinal,
+      confinedRoot: rootPathSegments(rootPath),
+      child(parent, name, origin, _ancestors, _remaining, _next, _expandedLink, viaSymlink) {
+        const node = parent.children.get(name);
+        if (!node && origin === "input" && noCreateInSymlink && viaSymlink) blockedBySymlink = true;
+        return node;
+      },
+    });
+    if (blockedBySymlink) return 32;
+    if (typeof resolved === "number") return resolved;
+    return {
+      canonicalPath: resolved.canonicalPath,
+      base: resolved.base,
+      name: resolved.name,
+      trailingSlash: resolved.trailingSlash,
+      terminalDot: resolved.terminalDot,
+      parent: resolved.parent ? this.handle(resolved.parent) : undefined,
+      node: resolved.node ? this.handle(resolved.node) : undefined,
     };
   }
   private walk(

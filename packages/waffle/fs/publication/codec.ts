@@ -36,10 +36,12 @@ import {
 import type { PublicationLimits } from "../publication-internal.js";
 import {
   isFilesystemVersion,
+  optionalRequireDir,
   rootedBinding,
   rootedPath,
   type FilesystemVersion,
   type RootedFilesystemBinding,
+  type RootedRequireDir,
 } from "../rooted.js";
 
 export interface MutationId {
@@ -91,7 +93,13 @@ export type MutationIntent =
       readonly mtime: FileTime | null;
     }
   | { readonly kind: "preopen"; readonly path: string }
-  | { readonly kind: "mkdirp"; readonly path: string; readonly root?: RootedFilesystemBinding }
+  | {
+      readonly kind: "mkdirp";
+      readonly path: string;
+      readonly root?: RootedFilesystemBinding;
+      readonly requireDir?: RootedRequireDir;
+      readonly noCreateInSymlink?: boolean;
+    }
   /** With ifContent, the mutation input holds the expected bytes. */
   | {
       readonly kind: "remove";
@@ -110,12 +118,16 @@ export type MutationIntent =
       readonly ifVersion?: FilesystemVersion;
       readonly ifSize?: number;
       readonly ifSingleLink?: boolean;
+      readonly requireDir?: RootedRequireDir;
+      readonly noCreateInSymlink?: boolean;
     }
   | {
       readonly kind: "move";
       readonly from: string;
       readonly to: string;
       readonly root?: RootedFilesystemBinding;
+      readonly requireDir?: RootedRequireDir;
+      readonly noCreateInSymlink?: boolean;
     }
   | {
       readonly kind: "create";
@@ -575,6 +587,11 @@ export function encodeIntent(intent: MutationIntent, bound: number): Uint8Array 
   const id = bigintToString(root.id, 16);
   const version = "ifVersion" in intent ? (intent.ifVersion ?? "") : "";
   const size = intent.kind === "writeFile" ? intent.ifSize : undefined;
+  const requireDir = "requireDir" in intent ? intent.requireDir : undefined;
+  const noCreateInSymlink = "noCreateInSymlink" in intent && intent.noCreateInSymlink === true;
+  const requireDirBytes = requireDir
+    ? rawPathSize(requireDir.path) + rawPathSize(requireDir.nodeId)
+    : 0;
   const bytes = allocIntent(
     14,
     1 +
@@ -583,6 +600,7 @@ export function encodeIntent(intent: MutationIntent, bound: number): Uint8Array 
       rawPathSize(id) +
       rawPathSize(version) +
       (size === undefined ? 0 : varintSize(size)) +
+      requireDirBytes +
       typedArrayLength(path),
     bound,
   );
@@ -591,12 +609,18 @@ export function encodeIntent(intent: MutationIntent, bound: number): Uint8Array 
     if (intent.follow) flags |= 1;
     if (intent.ifSingleLink) flags |= 2;
   }
+  if (noCreateInSymlink) flags |= 8;
+  if (requireDir) flags |= 16;
   bytes[2] = flags;
   let at = writeRawPath(bytes, 3, root.path);
   at = writeRawPath(bytes, at, root.workspace);
   at = writeRawPath(bytes, at, id);
   at = writeRawPath(bytes, at, version);
   if (size !== undefined) at = writeVarint(bytes, at, size);
+  if (requireDir) {
+    at = writeRawPath(bytes, at, requireDir.path);
+    at = writeRawPath(bytes, at, requireDir.nodeId);
+  }
   typedArraySet(bytes, path, at);
   return bytes;
 }
@@ -1085,7 +1109,18 @@ function path(value: unknown): ResolvedPath {
   };
 }
 function hostWriteIntent(args: readonly unknown[]): Extract<MutationIntent, { kind: "writeFile" }> {
-  const [path, append, exclusive, scope, follow, version, size, singleLink] = args;
+  const [
+    path,
+    append,
+    exclusive,
+    scope,
+    follow,
+    version,
+    size,
+    singleLink,
+    requireDir,
+    noCreateInSymlink,
+  ] = args;
   if (scope === undefined)
     return {
       kind: "writeFile",
@@ -1108,6 +1143,8 @@ function hostWriteIntent(args: readonly unknown[]): Extract<MutationIntent, { ki
     ifVersion: optionalVersion(version),
     ifSize: size === undefined ? undefined : integer(size),
     ifSingleLink: singleLink === true,
+    requireDir: optionalRequireDir(requireDir),
+    noCreateInSymlink: noCreateInSymlink === true,
   };
 }
 function optionalVersion(value: unknown): FilesystemVersion | undefined {
@@ -1154,7 +1191,13 @@ export function mutationIntent(
     case "mkdirp":
       return b === undefined
         ? { kind: operation, path: pathText(a) }
-        : { kind: operation, path: rootedPath(a, true), root: rootedBinding(b) };
+        : {
+            kind: operation,
+            path: rootedPath(a, true),
+            root: rootedBinding(b),
+            requireDir: optionalRequireDir(c),
+            noCreateInSymlink: args[3] === true,
+          };
     case "remove":
       if (b !== undefined && typeof b !== "boolean") throw new FilesystemError(28);
       return c === undefined
@@ -1171,7 +1214,14 @@ export function mutationIntent(
     case "move":
       return c === undefined
         ? { kind: operation, from: pathText(a), to: pathText(b) }
-        : { kind: operation, from: rootedPath(a), to: rootedPath(b), root: rootedBinding(c) };
+        : {
+            kind: operation,
+            from: rootedPath(a),
+            to: rootedPath(b),
+            root: rootedBinding(c),
+            requireDir: optionalRequireDir(args[3]),
+            noCreateInSymlink: args[4] === true,
+          };
     case "create":
       if (b !== "file" && b !== "directory" && b !== "socket") throw new FilesystemError(28);
       return { kind: "create", path: path(a), nodeKind: b, exclusive: c !== false };
