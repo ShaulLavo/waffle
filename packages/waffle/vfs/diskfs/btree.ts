@@ -18,7 +18,7 @@ const NODE_BODY_LIMIT = NODE_CRC_OFFSET - NODE_HEADER_BYTES;
 const KIND_LEAF = 1;
 const KIND_INTERNAL = 2;
 const REF_ENCODED_BYTES = 20; // pbn(8) + incarnation(8) + crc(4)
-const MAX_TREE_HEIGHT = 16;
+export const MAX_TREE_HEIGHT = 16;
 
 export interface BTreeEntry {
   readonly key: Uint8Array;
@@ -341,53 +341,19 @@ export class CowBTree {
       const written = await this.writeNode(leaf);
       return { changed: true, children: [{ key: kept[0]!.key, ref: written }], singleNode: leaf };
     }
-    let changed = false;
-    let nextChildren: InternalChild[] = [];
-    const candidatePbns = new Set<bigint>();
-    let droppedPrev = false;
-    for (let i = 0; i < node.children.length; i++) {
-      const child = node.children[i]!;
-      const nextSep = i + 1 < node.children.length ? node.children[i + 1]!.key : undefined;
-      if (nextSep && compareBytes(nextSep, prefix) <= 0) {
-        nextChildren.push(child);
-        continue;
-      }
-      if (compareBytes(child.key, prefix) > 0 && !hasKeyPrefix(child.key, prefix)) {
-        if (droppedPrev) candidatePbns.add(child.ref.pbn);
-        nextChildren.push(...node.children.slice(i));
-        break;
-      }
-      if (hasKeyPrefix(child.key, prefix) && nextSep && hasKeyPrefix(nextSep, prefix)) {
-        changed = true;
-        droppedPrev = true;
-        const leftNeighbor = nextChildren[nextChildren.length - 1];
-        if (leftNeighbor) candidatePbns.add(leftNeighbor.ref.pbn);
-        continue;
-      }
-      const childRes = await this.deletePrefixRecursive(child.ref, prefix, depth + 1);
-      if (!childRes.changed) {
-        if (droppedPrev) {
-          candidatePbns.add(child.ref.pbn);
-          droppedPrev = false;
-        }
-        nextChildren.push(child);
-        continue;
-      }
-      changed = true;
-      if (childRes.children.length === 0) {
-        droppedPrev = true;
-        const leftNeighbor = nextChildren[nextChildren.length - 1];
-        if (leftNeighbor) candidatePbns.add(leftNeighbor.ref.pbn);
-        continue;
-      }
-      droppedPrev = false;
-      nextChildren.push(...childRes.children);
-      if (childRes.children.length === 1) candidatePbns.add(childRes.children[0]!.ref.pbn);
+    const scan = await this.scanPrefixDeleteChildren(node.children, prefix, depth);
+    if (!scan.changed) return { changed: false, children: [] };
+    if (scan.nextChildren.length === 0) return { changed: true, children: [] };
+    let nextChildren = scan.nextChildren;
+    // First directly merge any newly adjacent boundary pairs across dropped whole subtrees!
+    for (const leftPbn of scan.boundaryLeftPbns) {
+      const leftIdx = nextChildren.findIndex((c) => c.ref.pbn === leftPbn);
+      if (leftIdx < 0 || leftIdx + 1 >= nextChildren.length) continue;
+      const compacted = await this.tryMergePair(nextChildren, leftIdx, false);
+      if (compacted) nextChildren = compacted;
     }
-    if (!changed) return { changed: false, children: [] };
-    if (nextChildren.length === 0) return { changed: true, children: [] };
-    // Compact all surviving rewritten AND newly-adjacent boundary children against siblings!
-    for (const pbn of candidatePbns) {
+    // Then compact any surviving underfull rewritten children against either sibling!
+    for (const pbn of scan.candidatePbns) {
       const idx = nextChildren.findIndex((c) => c.ref.pbn === pbn);
       if (idx < 0) continue;
       const loaded = await this.loadNode(nextChildren[idx]!.ref);
@@ -395,6 +361,66 @@ export class CowBTree {
       if (compacted) nextChildren = compacted;
     }
     return this.packInternalAfterDelete(node.level, nextChildren);
+  }
+
+  private async scanPrefixDeleteChildren(
+    children: readonly InternalChild[],
+    prefix: Uint8Array,
+    depth: number,
+  ): Promise<{
+    readonly changed: boolean;
+    readonly nextChildren: InternalChild[];
+    readonly candidatePbns: Set<bigint>;
+    readonly boundaryLeftPbns: Set<bigint>;
+  }> {
+    let changed = false;
+    const nextChildren: InternalChild[] = [];
+    const candidatePbns = new Set<bigint>();
+    const boundaryLeftPbns = new Set<bigint>();
+    let droppedPrev = false;
+
+    const recordDroppedBoundary = (): void => {
+      droppedPrev = true;
+      const leftNeighbor = nextChildren[nextChildren.length - 1];
+      if (!leftNeighbor) return;
+      candidatePbns.add(leftNeighbor.ref.pbn);
+      boundaryLeftPbns.add(leftNeighbor.ref.pbn);
+    };
+
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      const nextSep = i + 1 < children.length ? children[i + 1]!.key : undefined;
+      if (nextSep && compareBytes(nextSep, prefix) <= 0) {
+        nextChildren.push(child);
+        continue;
+      }
+      if (compareBytes(child.key, prefix) > 0 && !hasKeyPrefix(child.key, prefix)) {
+        if (droppedPrev) candidatePbns.add(child.ref.pbn);
+        nextChildren.push(...children.slice(i));
+        break;
+      }
+      if (hasKeyPrefix(child.key, prefix) && nextSep && hasKeyPrefix(nextSep, prefix)) {
+        changed = true;
+        recordDroppedBoundary();
+        continue;
+      }
+      const childRes = await this.deletePrefixRecursive(child.ref, prefix, depth + 1);
+      if (!childRes.changed) {
+        if (droppedPrev) candidatePbns.add(child.ref.pbn);
+        droppedPrev = false;
+        nextChildren.push(child);
+        continue;
+      }
+      changed = true;
+      if (childRes.children.length === 0) {
+        recordDroppedBoundary();
+        continue;
+      }
+      droppedPrev = false;
+      nextChildren.push(...childRes.children);
+      if (childRes.children.length === 1) candidatePbns.add(childRes.children[0]!.ref.pbn);
+    }
+    return { changed, nextChildren, candidatePbns, boundaryLeftPbns };
   }
 
   private async collapseSingleChildRoot(ref: PhysicalRef): Promise<PhysicalRef> {
@@ -606,11 +632,11 @@ export class CowBTree {
       nextChildren.splice(childIdx, 1);
       if (nextChildren.length === 0) return { changed: true, children: [] };
     } else if (childRes.singleNode && childRes.children.length === 1) {
+      nextChildren[childIdx] = childRes.children[0]!;
       const compacted = await this.tryMergeWithSibling(nextChildren, childIdx, childRes.singleNode);
       if (compacted) {
         return this.packInternalAfterDelete(node.level, compacted);
       }
-      nextChildren[childIdx] = childRes.children[0]!;
     } else {
       nextChildren.splice(childIdx, 1, ...childRes.children);
     }
@@ -636,44 +662,68 @@ export class CowBTree {
     return { changed: true, children: packed };
   }
 
+  private async tryMergePair(
+    children: InternalChild[],
+    leftIdx: number,
+    requireUnderflow: boolean,
+  ): Promise<InternalChild[] | undefined> {
+    if (leftIdx < 0 || leftIdx + 1 >= children.length) return undefined;
+    const left = await this.loadNode(children[leftIdx]!.ref);
+    const right = await this.loadNode(children[leftIdx + 1]!.ref);
+    if (left.kind !== right.kind || left.level !== right.level) return undefined;
+    const out = children.slice();
+    if (left.kind === "leaf" && right.kind === "leaf") {
+      if (
+        requireUnderflow &&
+        leafSize(left.entries) > NODE_BODY_LIMIT / 3 &&
+        leafSize(right.entries) > NODE_BODY_LIMIT / 3
+      ) {
+        return undefined;
+      }
+      const merged = left.entries.concat(right.entries);
+      if (leafSize(merged) > NODE_BODY_LIMIT) return undefined;
+      const mergedRef = await this.writeNode({ kind: "leaf", level: 0, entries: merged });
+      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
+      return out;
+    }
+    if (left.kind === "internal" && right.kind === "internal") {
+      if (
+        requireUnderflow &&
+        internalSize(left.children) > NODE_BODY_LIMIT / 3 &&
+        internalSize(right.children) > NODE_BODY_LIMIT / 3
+      ) {
+        return undefined;
+      }
+      const merged = left.children.concat(right.children);
+      if (internalSize(merged) > NODE_BODY_LIMIT) return undefined;
+      const mergedRef = await this.writeNode({
+        kind: "internal",
+        level: left.level,
+        children: merged,
+      });
+      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
+      return out;
+    }
+    return undefined;
+  }
+
   private async tryMergeWithSibling(
     children: InternalChild[],
     childIdx: number,
     updatedChild: BTreeNode,
   ): Promise<InternalChild[] | undefined> {
     if (children.length < 2) return undefined;
-    const siblingIdx = childIdx > 0 ? childIdx - 1 : childIdx + 1;
-    const sibling = await this.loadNode(children[siblingIdx]!.ref);
-    if (updatedChild.kind !== sibling.kind || updatedChild.level !== sibling.level) {
-      return undefined;
+    const isUnderflow =
+      updatedChild.kind === "leaf"
+        ? leafSize(updatedChild.entries) <= NODE_BODY_LIMIT / 3
+        : internalSize(updatedChild.children) <= NODE_BODY_LIMIT / 3;
+    if (!isUnderflow) return undefined;
+    if (childIdx > 0) {
+      const mergedLeft = await this.tryMergePair(children, childIdx - 1, false);
+      if (mergedLeft) return mergedLeft;
     }
-    const leftIdx = Math.min(childIdx, siblingIdx);
-    const out = children.slice();
-    if (updatedChild.kind === "leaf" && sibling.kind === "leaf") {
-      if (leafSize(updatedChild.entries) > NODE_BODY_LIMIT / 3) return undefined;
-      const merged =
-        siblingIdx < childIdx
-          ? sibling.entries.concat(updatedChild.entries)
-          : updatedChild.entries.concat(sibling.entries);
-      if (leafSize(merged) > NODE_BODY_LIMIT) return undefined;
-      const mergedRef = await this.writeNode({ kind: "leaf", level: 0, entries: merged });
-      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
-      return out;
-    }
-    if (updatedChild.kind === "internal" && sibling.kind === "internal") {
-      if (internalSize(updatedChild.children) > NODE_BODY_LIMIT / 3) return undefined;
-      const merged =
-        siblingIdx < childIdx
-          ? sibling.children.concat(updatedChild.children)
-          : updatedChild.children.concat(sibling.children);
-      if (internalSize(merged) > NODE_BODY_LIMIT) return undefined;
-      const mergedRef = await this.writeNode({
-        kind: "internal",
-        level: updatedChild.level,
-        children: merged,
-      });
-      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
-      return out;
+    if (childIdx + 1 < children.length) {
+      return this.tryMergePair(children, childIdx, false);
     }
     return undefined;
   }

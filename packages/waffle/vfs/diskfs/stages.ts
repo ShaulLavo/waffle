@@ -23,7 +23,7 @@ import {
   type DiskInode,
   type ReceiptRecord,
 } from "./codec.js";
-import { crc32 } from "./crc32.js";
+import { Sha256Hasher } from "./crc32.js";
 import type { PhysicalRef } from "./format.js";
 import {
   KeyTag,
@@ -52,9 +52,8 @@ export interface FileStageHandle {
   /** True when uncommitted stage creation or appends have not yet been durably committed. */
   dirtySinceCommit: boolean;
   dirtyBlocksSinceFlush: number;
-  /** Chunk-boundary-independent 64-bit content digest (FNV-1a lo + FNV-1 hi). */
-  digestLo: number;
-  digestHi: number;
+  /** Chunk-boundary-independent streaming SHA-256 content hasher. */
+  contentHash: Sha256Hasher;
 }
 
 export interface StageCommitOptions {
@@ -106,23 +105,31 @@ export function encodeOpIdKey(opId: string): Uint8Array {
   return encodeBytesKey(KeyTag.RECEIPT, utf8Encoder.encode(opId));
 }
 
-function updateStageDigest(stage: FileStageHandle, bytes: Uint8Array): void {
-  // Strictly chunk-boundary-independent streaming accumulators (FNV-1a lo + FNV-1 hi).
-  let lo = stage.digestLo >>> 0;
-  let hi = stage.digestHi >>> 0;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const b = bytes[i]!;
-    lo = Math.imul(lo ^ b, 0x01000193) >>> 0;
-    hi = (Math.imul(hi, 0x01000193) ^ b) >>> 0;
-  }
-  stage.digestLo = lo;
-  stage.digestHi = hi;
+function hashU32(h: Sha256Hasher, v: number): void {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, true);
+  h.update(b);
+}
+
+function hashU64(h: Sha256Hasher, v: bigint): void {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, v, true);
+  h.update(b);
+}
+
+function hashLengthPrefixedBytes(h: Sha256Hasher, bytes: Uint8Array): void {
+  hashU32(h, bytes.byteLength);
+  h.update(bytes);
+}
+
+function hashLengthPrefixedString(h: Sha256Hasher, value: string): void {
+  hashLengthPrefixedBytes(h, utf8Encoder.encode(value));
 }
 
 /**
- * Compute an 8-byte binding digest covering destination (parentIno, name), creation metadata
- * (mode, uid, gid), preconditions (exclusive, expectEntry), and chunk-independent staged content
- * digest so replaying an opId with any changed argument or content fails with RECEIPT_CONFLICT.
+ * Compute an unambiguous 32-byte SHA-256 binding digest over length-prefixed canonical fields:
+ * destination (parentIno, name), creation metadata (mode, uid, gid), preconditions (exclusive,
+ * expectEntry), staged byte length, and streaming SHA-256 content digest.
  */
 export function computeStageBindingDigest(
   stage: FileStageHandle,
@@ -130,41 +137,30 @@ export function computeStageBindingDigest(
   name: Uint8Array,
   options: StageCommitOptions,
 ): Uint8Array {
-  const parts: string[] = [
-    parentIno.toString(16),
-    stage.mode.toString(8),
-    String(stage.uid),
-    String(stage.gid),
-    options.exclusive ? "1" : "0",
-    options.expectEntry
-      ? `${options.expectEntry.file}|${options.expectEntry.entry}|${options.expectEntry.content}|${options.expectEntry.metadata}`
-      : "",
-    stage.size.toString(16),
-    stage.digestLo.toString(16),
-    stage.digestHi.toString(16),
-  ];
-  const metaBytes = utf8Encoder.encode(parts.join("\0"));
-  const combined = new Uint8Array(metaBytes.byteLength + 1 + name.byteLength);
-  combined.set(metaBytes, 0);
-  combined[metaBytes.byteLength] = 0xff;
-  combined.set(name, metaBytes.byteLength + 1);
-  // Diffuse ALL fields (destination, mode/uid/gid, preconditions, size, streamed content) across BOTH 32-bit halves!
-  const h1 = crc32(combined, 0, combined.byteLength) >>> 0;
-  let h2 = 0x811c9dc5;
-  for (let i = 0; i < combined.byteLength; i++) {
-    h2 = Math.imul(h2 ^ combined[i]!, 0x01000193) >>> 0;
+  const h = new Sha256Hasher();
+  hashU64(h, parentIno);
+  hashLengthPrefixedBytes(h, name);
+  hashU32(h, stage.mode);
+  hashU32(h, stage.uid);
+  hashU32(h, stage.gid);
+  h.update(new Uint8Array([options.exclusive ? 1 : 0, options.expectEntry ? 1 : 0]));
+  if (options.expectEntry) {
+    hashLengthPrefixedString(h, options.expectEntry.file);
+    hashLengthPrefixedString(h, options.expectEntry.entry);
+    hashLengthPrefixedString(h, options.expectEntry.content);
+    hashLengthPrefixedString(h, options.expectEntry.metadata);
   }
-  const out = new Uint8Array(8);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, (h1 ^ stage.digestLo) >>> 0, true);
-  view.setUint32(4, (h2 ^ stage.digestHi) >>> 0, true);
-  return out;
+  hashU64(h, stage.size);
+  h.update(stage.contentHash.digest());
+  return h.digest();
 }
 
 export async function createFileStage(
   host: DiskfsStageHost,
   options: { readonly mode?: number; readonly uid?: number; readonly gid?: number },
 ): Promise<FileStageHandle> {
+  // Reserve the new stage's recovery slot BEFORE allocating blocks so headroom is strictly enforced!
+  host.onStageCreated();
   const ino = host.allocIno();
   const stageId = host.allocIncarnation();
   const now = nowNs();
@@ -193,7 +189,6 @@ export async function createFileStage(
     encodeU64Key(KeyTag.STAGE, stageId),
     encodeStage({ stageId, ino, ownerEpoch: host.ownerEpoch, size: 0n }),
   );
-  host.onStageCreated();
   host.markDirty();
   const handle: FileStageHandle = {
     stageId,
@@ -207,8 +202,7 @@ export async function createFileStage(
     closed: false,
     dirtySinceCommit: true,
     dirtyBlocksSinceFlush: 0,
-    digestLo: 0x811c9dc5,
-    digestHi: 0x9e3779b9,
+    contentHash: new Sha256Hasher(),
   };
   host.activeStages.set(stageId, handle);
   return handle;
@@ -230,7 +224,7 @@ export async function appendToFileStage(
     const take = Math.min(space, chunk.byteLength - srcOff);
     const slice = chunk.subarray(srcOff, srcOff + take);
     stage.tail.set(slice, stage.tailUsed);
-    updateStageDigest(stage, slice);
+    stage.contentHash.update(slice);
     stage.tailUsed += take;
     srcOff += take;
     stage.size += BigInt(take);

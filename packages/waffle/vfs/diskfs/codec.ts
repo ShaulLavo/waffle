@@ -255,10 +255,13 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
   const eBytes = utf8Encoder.encode(rec.entryVersion.entry);
   const cBytes = utf8Encoder.encode(rec.entryVersion.content);
   const mBytes = utf8Encoder.encode(rec.entryVersion.metadata);
+  if (rec.bindingDigest.byteLength !== 32) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Receipt bindingDigest must be 32 bytes (SHA-256)");
+  }
   const total =
     28 +
     rec.fingerprint.byteLength +
-    8 +
+    32 +
     8 +
     fBytes.byteLength +
     eBytes.byteLength +
@@ -273,8 +276,8 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
   let pos = 28;
   out.set(rec.fingerprint, pos);
   pos += rec.fingerprint.byteLength;
-  out.set(rec.bindingDigest.subarray(0, 8), pos);
-  pos += 8;
+  out.set(rec.bindingDigest, pos);
+  pos += 32;
   for (const part of [fBytes, eBytes, cBytes, mBytes]) {
     view.setUint16(pos, part.byteLength, true);
     pos += 2;
@@ -285,18 +288,18 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
 }
 
 export function decodeReceipt(bytes: Uint8Array): ReceiptRecord {
-  if (bytes.byteLength < 44) {
+  if (bytes.byteLength < 68) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid receipt record length");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const fpLen = view.getUint32(24, true);
   let pos = 28 + fpLen;
-  if (pos + 16 > bytes.byteLength) {
+  if (pos + 40 > bytes.byteLength) {
     throw new CorruptDiskError("CORRUPT_DISK", "Receipt fingerprint length mismatch");
   }
   const fingerprint = bytes.slice(28, pos);
-  const bindingDigest = bytes.slice(pos, pos + 8);
-  pos += 8;
+  const bindingDigest = bytes.slice(pos, pos + 32);
+  pos += 32;
   const fields: string[] = [];
   for (let i = 0; i < 4; i++) {
     if (pos + 2 > bytes.byteLength) {

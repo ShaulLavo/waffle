@@ -22,10 +22,33 @@ import {
   selectSuperblock,
   unpackPbn,
 } from "../vfs/diskfs/index.js";
+import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
 import { createEmptyRoots, decodeRootRecord, encodeRootRecord } from "../vfs/diskfs/root-record.js";
+import { computeStageBindingDigest } from "../vfs/diskfs/stages.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+function findZeroLastByteSuperblock(uuid: Uint8Array): Uint8Array {
+  for (let seq = 2n; seq < 4096n; seq++) {
+    const cand = encodeSuperblockSlot({
+      majorVersion: FORMAT_MAJOR_V1,
+      headerLength: SUPERBLOCK_HEADER_LENGTH,
+      uuid,
+      commitSequence: seq,
+      rootRef: { pbn: 2n, incarnation: 3n, crc: 0x22222222 },
+      blockSize: BLOCK_SIZE,
+      extentSize: BLOCKS_PER_EXTENT * BLOCK_SIZE,
+      compatFeatures: 0,
+      highWaterMark: 4n,
+      roCompatFeatures: 0,
+      incompatFeatures: 0,
+      lifecycle: LifecycleState.ACTIVE,
+    });
+    if (cand[BLOCK_SIZE - 1] === 0) return cand;
+  }
+  throw new Error("Could not find zero-last-byte superblock candidate");
+}
 
 function connectMockOpfsWorker(): {
   readonly port1: MessagePort;
@@ -981,31 +1004,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           lifecycle: LifecycleState.ACTIVE,
         });
         // Find a newer commitSequence whose encoded slot has 0x00 as its final CRC byte (byte 4095)
-        let zeroLastByteSlot1: Uint8Array | undefined;
-        for (let seq = 2n; seq < 4096n; seq++) {
-          const cand = encodeSuperblockSlot({
-            majorVersion: FORMAT_MAJOR_V1,
-            headerLength: SUPERBLOCK_HEADER_LENGTH,
-            uuid: uuidSlot,
-            commitSequence: seq,
-            rootRef: { pbn: 2n, incarnation: 3n, crc: 0x22222222 },
-            blockSize: BLOCK_SIZE,
-            extentSize: BLOCKS_PER_EXTENT * BLOCK_SIZE,
-            compatFeatures: 0,
-            highWaterMark: 4n,
-            roCompatFeatures: 0,
-            incompatFeatures: 0,
-            lifecycle: LifecycleState.ACTIVE,
-          });
-          if (cand[BLOCK_SIZE - 1] === 0) {
-            zeroLastByteSlot1 = cand;
-            break;
-          }
-        }
-        expect(zeroLastByteSlot1).toBeDefined();
+        const zeroLastByteSlot1 = findZeroLastByteSuperblock(uuidSlot);
         const tornMeta = new Uint8Array(BLOCK_SIZE + BLOCK_SIZE - 1);
         tornMeta.set(validSlot0, 0);
-        tornMeta.set(zeroLastByteSlot1!.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
+        tornMeta.set(zeroLastByteSlot1.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
         files.set("meta", tornMeta);
         const chTorn = connectMockOpfsWorker();
         const tornDisk = await OpfsExtentDisk.open({
@@ -1013,20 +1015,23 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           dirName: "test-vol",
           incarnation: 4,
           create: false,
+          maxHandles: 12,
         });
-        // Default runtime-wide 16-handle budget blocks a second default open without explicit budget!
-        const chDef2 = connectMockOpfsWorker();
+        // Mixed admission: default 12-handle open + explicit-budget 6-handle open MUST reject EMFILE (18 > 16)!
+        const chMix = connectMockOpfsWorker();
         await expectErrno(
           OpfsExtentDisk.open({
-            port: chDef2.port1,
+            port: chMix.port1,
             dirName: "test-vol",
             incarnation: 5,
             create: false,
+            maxHandles: 6,
+            handleBudget: new OpfsHandleBudget(16),
           }),
           Errno.EMFILE,
         );
-        chDef2.port1.close();
-        chDef2.port2.close();
+        chMix.port1.close();
+        chMix.port2.close();
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1155,6 +1160,91 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       await expectErrno(tightDrv.openFileStage({ mode: 0o644 }), Errno.ENOSPC);
       await tightDrv.sync(0n);
       await tightDrv.release();
+
+      // Round 5 regression: at maxBlocks: 67n, stage append MUST reserve commit metadata so sync(0n) never starves!
+      const disk67 = new FaultingMemoryDisk();
+      const drv67 = await DiskfsDriver.open(disk67, { formatIfEmpty: true, maxBlocks: 67n });
+      const st67 = await drv67.openFileStage({ mode: 0o644 });
+      await drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x55));
+      await expectErrno(
+        drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x66)),
+        Errno.ENOSPC,
+      );
+      await drv67.sync(0n);
+      await drv67.release();
+
+      // Round 5 regression: FIPS 180-4 SHA-256 vector + pipe-delimiter unambiguous receipt binding!
+      const shaHex = Array.from(new Sha256Hasher().update(enc.encode("abc")).digest(), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+      expect(shaHex).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+      const dummyStage = {
+        stageId: 1n,
+        inode: 2n,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        size: 3n,
+        tail: new Uint8Array(BLOCK_SIZE),
+        tailUsed: 3,
+        closed: false,
+        dirtySinceCommit: true,
+        dirtyBlocksSinceFlush: 0,
+        contentHash: new Sha256Hasher().update(enc.encode("abc")),
+      };
+      const bPipe1 = computeStageBindingDigest(dummyStage, 1n, enc.encode("f"), {
+        expectEntry: { file: "a|b", entry: "c", content: "d", metadata: "e" },
+      });
+      const bPipe2 = computeStageBindingDigest(dummyStage, 1n, enc.encode("f"), {
+        expectEntry: { file: "a", entry: "b|c", content: "d", metadata: "e" },
+      });
+      expect(bPipe1).not.toEqual(bPipe2);
+
+      // Round 5 regression: B+tree deletePrefix directly merges newly adjacent (900B + 2000B) boundary leaves across dropped child!
+      const blocks = new Map<bigint, Uint8Array>();
+      let nextPbn = 1n;
+      let nextInc = 1n;
+      const tree = new CowBTree(
+        {
+          readNode: async (ref) => blocks.get(ref.pbn)!,
+          allocateAndWriteNode: async (bytes, inc) => {
+            const pbn = nextPbn++;
+            blocks.set(pbn, new Uint8Array(bytes));
+            return { pbn, incarnation: inc, crc: crc32(bytes, 0, BLOCK_SIZE - 4) };
+          },
+          nextIncarnation: () => nextInc++,
+        },
+        { maxCachedPages: 64 },
+      );
+      let bRoot = NULL_PHYSICAL_REF;
+      // Construct Sol's exact boundary case: Leaf 0 full (~3708B), Leaf 1 ~824B, middle "2:" leaves dropped, Leaf right ~2060B!
+      const val400 = new Uint8Array(400).fill(0xab);
+      for (let i = 0; i < 8; i++) {
+        bRoot = await tree.put(bRoot, enc.encode(`0:${String(i).padStart(2, "0")}`), val400);
+      }
+      for (let i = 0; i < 2; i++) {
+        bRoot = await tree.put(bRoot, enc.encode(`1:${String(i).padStart(2, "0")}`), val400);
+      }
+      for (let i = 0; i < 14; i++) {
+        bRoot = await tree.put(bRoot, enc.encode(`2:${String(i).padStart(2, "0")}`), val400);
+      }
+      for (let i = 0; i < 5; i++) {
+        bRoot = await tree.put(bRoot, enc.encode(`3:${String(i).padStart(2, "0")}`), val400);
+      }
+      // Fill Leaf 0 to 9 entries (~3708B) and trim Leaf 1 down to 2 entries (~824B) before dropping "2:"
+      for (const extra of ["0:04a", "0:04b", "0:04c", "0:04d"]) {
+        bRoot = await tree.put(bRoot, enc.encode(extra), val400);
+      }
+      for (const trim of ["0:05", "0:06", "0:07"]) {
+        bRoot = await tree.delete(bRoot, enc.encode(trim));
+      }
+      bRoot = await tree.deletePrefix(bRoot, enc.encode("2:"));
+      const remaining = await tree.scanPrefix(bRoot, new Uint8Array(0), undefined, 64);
+      expect(remaining.length).toBe(16);
+      // Root must have at most 2 leaves now (Leaf 0 full + merged 1:&3:), NOT 3 unmerged leaves!
+      const rootPage = blocks.get(bRoot.pbn)!;
+      const rootCount = new DataView(rootPage.buffer).getUint16(6, true);
+      expect(rootCount).toBeLessThanOrEqual(2);
     }
   });
 });

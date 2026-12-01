@@ -21,7 +21,7 @@ import {
   type ReadlinkResult,
   type VolumeId,
 } from "../types.js";
-import { CowBTree, type BTreeStorage } from "./btree.js";
+import { CowBTree, MAX_TREE_HEIGHT, type BTreeStorage } from "./btree.js";
 import {
   decodeDirEntry,
   decodeFileBlock,
@@ -96,12 +96,8 @@ const DEFAULT_MAX_BLOCKS = BigInt(256 * BLOCKS_PER_EXTENT); // 2 GiB cap in Stor
 const DEFAULT_NODE_CACHE_LIMIT = 256;
 const DEFAULT_DATA_CACHE_LIMIT = 128;
 const EXTENT_STATE_ACTIVE = 1;
-const RECOVERY_BASE_RESERVE_BLOCKS = 24n;
-/**
- * Per persisted stage/orphan worst-case CoW cleanup reserve:
- * fileBlocks prefix boundary rewrite + merge (<=16) + inodes delete (<=8) + stages/orphans delete (<=8).
- */
-const RECOVERY_PER_ITEM_RESERVE_BLOCKS = 32n;
+const SMALL_VOLUME_TREE_DEPTH = 8n;
+const SMALL_VOLUME_BLOCK_THRESHOLD = 4096n;
 
 let nextDiskfsDevId = 0x2000n;
 
@@ -210,6 +206,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private openOrphanCount = 0;
   private persistedStageCount = 0;
   private inRecovery = false;
+  private inCommit = false;
   private nextRevisionToken = 1n;
   private dirty = false;
   private publicationFaulted = false;
@@ -735,14 +732,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.assertWritable();
     return this.runSerializedCommit(() => {
       this.assertWritable();
-      // Check projected headroom (including the new stage's recovery reserve + creation blocks) BEFORE creating!
-      const projectedLimit = this.projectedBlockLimit(1);
-      if (this.allocatedBlocks + 8n > projectedLimit) {
-        throw new VfsErrnoError(
-          Errno.ENOSPC,
-          "Insufficient space to create FileStage while preserving recovery reserve",
-        );
-      }
       return this.withOpRollback(() => createFileStage(this.stageHost(), options));
     });
   }
@@ -757,8 +746,7 @@ export class DiskfsDriver implements FilesystemDriver {
         const savedTailUsed = stage.tailUsed;
         const savedTail = stage.tail.slice(0, savedTailUsed);
         const savedDirtyBlocks = stage.dirtyBlocksSinceFlush;
-        const savedDigestLo = stage.digestLo;
-        const savedDigestHi = stage.digestHi;
+        const savedContentHash = stage.contentHash.clone();
         try {
           await appendToFileStage(this.stageHost(), stage, chunk);
         } catch (err) {
@@ -766,8 +754,7 @@ export class DiskfsDriver implements FilesystemDriver {
           stage.tailUsed = savedTailUsed;
           stage.tail.set(savedTail, 0);
           stage.dirtyBlocksSinceFlush = savedDirtyBlocks;
-          stage.digestLo = savedDigestLo;
-          stage.digestHi = savedDigestHi;
+          stage.contentHash = savedContentHash;
           throw err;
         }
       });
@@ -908,15 +895,37 @@ export class DiskfsDriver implements FilesystemDriver {
     }
   }
 
-  private projectedBlockLimit(extraRecoveryItems: number): bigint {
-    if (this.inRecovery) return this.maxBlocks;
-    const items = BigInt(this.persistedStageCount + this.openOrphanCount + extraRecoveryItems);
-    const reserve = RECOVERY_BASE_RESERVE_BLOCKS + items * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
-    return this.maxBlocks > reserve ? this.maxBlocks - reserve : 0n;
+  /** Worst-case single-tree CoW path depth derived from volume size and MAX_TREE_HEIGHT. */
+  private treeOpDepth(): bigint {
+    return this.allocatedBlocks > SMALL_VOLUME_BLOCK_THRESHOLD
+      ? BigInt(MAX_TREE_HEIGHT)
+      : SMALL_VOLUME_TREE_DEPTH;
   }
 
+  /** Blocks reserved for commitInternal() (RootRecord + unrecorded extent tree inserts). */
+  private commitMetadataReserveBlocks(): bigint {
+    if (this.inRecovery || this.inCommit) return 0n;
+    const maxExtAfterRoot = Number((this.allocatedBlocks + 1n) / BigInt(BLOCKS_PER_EXTENT));
+    let unrecorded = 0;
+    for (let ext = 0; ext <= maxExtAfterRoot; ext++) {
+      if (!this.recordedExtents.has(ext)) unrecorded++;
+    }
+    return 1n + BigInt(unrecorded) * this.treeOpDepth();
+  }
+
+  /**
+   * Recovery headroom derived from worst-case CoW cleanup tree operations:
+   * - Base: 3 * treeOpDepth (RootRecord + extents tree updates + recovery commit slack)
+   * - Per pending stage/orphan: 4 * treeOpDepth (fileBlocks prefix delete left+right <= 2*H + inodes <= H + stages/orphans <= H)
+   * Plus commitMetadataReserveBlocks() during ordinary mutations so sync() is never starved!
+   */
   private effectiveBlockLimit(): bigint {
-    return this.projectedBlockLimit(0);
+    if (this.inRecovery) return this.maxBlocks;
+    const depth = this.treeOpDepth();
+    const items = BigInt(this.persistedStageCount + this.openOrphanCount);
+    const recoveryReserve = 3n * depth + items * 4n * depth;
+    const totalReserve = recoveryReserve + this.commitMetadataReserveBlocks();
+    return this.maxBlocks > totalReserve ? this.maxBlocks - totalReserve : 0n;
   }
 
   private minPinnedAllocation(): {
@@ -1172,6 +1181,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private async commitInternal(): Promise<void> {
+    this.inCommit = true;
     try {
       await this.ensureAllExtentsRecorded();
       const rootInc = this.allocIncarnation();
@@ -1243,6 +1253,8 @@ export class DiskfsDriver implements FilesystemDriver {
     } catch (err) {
       this.rollbackToCommitted();
       throw err;
+    } finally {
+      this.inCommit = false;
     }
   }
 

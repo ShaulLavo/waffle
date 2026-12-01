@@ -41,8 +41,8 @@ export class OpfsHandleBudget {
   }
 }
 
-/** Shared default runtime-wide OPFS handle budget (Spec §6.2: 16 handles aggregate cap). */
-const DEFAULT_OPFS_HANDLE_BUDGET = new OpfsHandleBudget(16);
+/** Single runtime-wide OPFS handle budget (Spec §6.2: 16 handles aggregate cap across all volumes). */
+const RUNTIME_OPFS_HANDLE_BUDGET = new OpfsHandleBudget(16);
 
 export interface OpfsExtentDiskOptions {
   readonly port: MessagePort;
@@ -65,7 +65,7 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   private readonly port: MessagePort;
   private readonly incarnation: number;
-  private readonly handleBudget: OpfsHandleBudget | undefined;
+  private readonly extraHandleBudget: OpfsHandleBudget | undefined;
   private readonly reservedHandles: number;
   private readonly pending = new Map<
     number,
@@ -79,13 +79,13 @@ export class OpfsExtentDisk implements ExtentDisk {
     port: MessagePort,
     incarnation: number,
     readOnly: boolean,
-    handleBudget: OpfsHandleBudget | undefined,
+    extraHandleBudget: OpfsHandleBudget | undefined,
     reservedHandles: number,
   ) {
     this.port = port;
     this.incarnation = incarnation;
     this.readOnly = readOnly;
-    this.handleBudget = handleBudget;
+    this.extraHandleBudget = extraHandleBudget;
     this.reservedHandles = reservedHandles;
     this.port.onmessage = (event: MessageEvent) => {
       const msg = event.data as OpfsIoResponse;
@@ -110,13 +110,23 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
     }
-    const budget = options.handleBudget ?? DEFAULT_OPFS_HANDLE_BUDGET;
-    budget.reserve(maxHandles);
+    // Always reserve against the single runtime-wide OPFS handle cap AND any narrower caller budget.
+    const extraBudget =
+      options.handleBudget && options.handleBudget !== RUNTIME_OPFS_HANDLE_BUDGET
+        ? options.handleBudget
+        : undefined;
+    RUNTIME_OPFS_HANDLE_BUDGET.reserve(maxHandles);
+    try {
+      extraBudget?.reserve(maxHandles);
+    } catch (err) {
+      RUNTIME_OPFS_HANDLE_BUDGET.release(maxHandles);
+      throw err;
+    }
     const disk = new OpfsExtentDisk(
       options.port,
       options.incarnation,
       readOnly,
-      budget,
+      extraBudget,
       maxHandles,
     );
     try {
@@ -131,7 +141,8 @@ export class OpfsExtentDisk implements ExtentDisk {
       });
       return disk;
     } catch (err) {
-      budget.release(maxHandles);
+      extraBudget?.release(maxHandles);
+      RUNTIME_OPFS_HANDLE_BUDGET.release(maxHandles);
       throw err;
     }
   }
@@ -241,7 +252,8 @@ export class OpfsExtentDisk implements ExtentDisk {
       entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
     }
     this.port.close();
-    this.handleBudget?.release(this.reservedHandles);
+    this.extraHandleBudget?.release(this.reservedHandles);
+    RUNTIME_OPFS_HANDLE_BUDGET.release(this.reservedHandles);
   }
 
   private assertOpen(): void {
