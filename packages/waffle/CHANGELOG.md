@@ -1,5 +1,11 @@
 # @waffle-os/runtime
 
+## 0.0.165
+
+### Patch Changes
+
+- 234f572: Fix broken type re-exports in `@waffle-os/runtime/preview` (`PreviewRequestOptions`, `PreviewHostDispatcher`, `PreviewHostInput`), restore `"safe"` on `RuntimeOptions["filesystem"]["mode"]` to match `VfsMode`, and include `adapter/`, `preview/`, and `workspaces.ts` in Waffle's TypeScript checks.
+
 ## 0.0.164
 
 ### Patch Changes
