@@ -680,7 +680,9 @@ export class MemoryBackend implements FilesystemBackend {
     requireDir: RootedRequireDir,
   ): void {
     const resolved = this.fs.resolveBeneath(rootHandle, requireDir.path, true, false, root.path);
-    if (resolved === 44 || resolved === 54) throw new FilesystemError(ERRNO_STALE_DIR);
+    if (resolved === 44 || resolved === 54 || resolved === 32) {
+      throw new FilesystemError(ERRNO_STALE_DIR);
+    }
     if (typeof resolved === "number") throw new FilesystemError(resolved);
     if (resolved.handle === undefined) throw new FilesystemError(ERRNO_STALE_DIR);
     if (this.fs.nodeForHandle(resolved.handle).kind !== "dir") {

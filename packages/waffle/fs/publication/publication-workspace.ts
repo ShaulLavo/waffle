@@ -88,6 +88,12 @@ function mapArgumentSize(value: Map<unknown, unknown>, budget: number, depth: nu
   }
   return size;
 }
+function maxArgumentsFor(operation: string): number {
+  if (operation === "writeFile") return 10;
+  if (operation === "move") return 5;
+  return 4;
+}
+
 export function workspaceRequest(
   value: unknown,
   inputBound: number,
@@ -95,7 +101,8 @@ export function workspaceRequest(
 ): WorkspaceCall {
   const data = record(value),
     operation = text(data.operation);
-  if (!Array.isArray(data.args) || data.args.length > 4) throw new FilesystemError(28);
+  if (!Array.isArray(data.args) || data.args.length > maxArgumentsFor(operation))
+    throw new FilesystemError(28);
   if (!(data.input instanceof Uint8Array) || data.input.length > inputBound)
     throw new FilesystemError(6);
   argumentSize(data.args, argumentBound);

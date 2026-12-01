@@ -179,6 +179,18 @@ describe.each(VFS_BACKEND_KINDS)(
         );
         expect(await root.stat("dirB/x.txt")).toBeUndefined();
 
+        // Retargeting a traversed symlink to a self-link loop fails requireDir with stale-dir,
+        // while an unguarded lookup still surfaces symbolic-link.
+        expect(await root.remove("linkDir")).toBe(true);
+        await createSymlink(request, slash, "root/linkDir", "/root/linkDir");
+        await expectRootedError(
+          root.mkdirp("linkDir/sub", {
+            requireDir: { path: "linkDir", nodeId: linkBefore!.nodeId },
+          }),
+          "stale-dir",
+        );
+        await expectRootedError(root.stat("linkDir"), "symbolic-link");
+
         // Replacing dirA with a file or removing it fails with stale-dir without resurrecting it.
         expect(await root.remove("dirA")).toBe(true);
         await expectRootedError(
