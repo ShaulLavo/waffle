@@ -2,19 +2,21 @@ export type BytePath = string | Uint8Array;
 export type InodeId = bigint;
 export type MountId = string;
 export type VolumeId = string;
-export type OperationId = string;
 export type FileIdentity = string;
 export type ContentVersion = string;
 export type MetadataVersion = string;
 export type NamespaceVersion = string;
-export type Durability = "visible" | "durable";
 
 export const NAME_MAX = 255;
 export const PATH_MAX = 4096;
 export const SYMLOOP_MAX = 40;
 export const BLOCK_SIZE = 4096;
 export const DEFAULT_READ_FILE_MAX_BYTES = 1024 * 1024;
+export const MAX_READ_FILE_MAX_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_TMPFS_MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_DIR_PAGE_ENTRIES = 256;
+/** Maximum supported file size/offset where 4 KiB page index conversion stays exact in JS. */
+export const MAX_FILE_SIZE = 0x1f_ffff_ffff_f000n;
 
 export type NodeKind = "file" | "directory" | "symlink" | "socket" | "fifo" | "device";
 
@@ -55,12 +57,13 @@ export interface DirectoryEntry {
 }
 
 export interface DirectoryCursor {
-  readonly cookie: bigint;
+  readonly handleId?: number;
+  readonly afterName?: Uint8Array;
 }
 
 export interface DirectoryPage {
   readonly entries: readonly DirectoryEntry[];
-  readonly nextCookie: bigint | undefined;
+  readonly nextCursor: DirectoryCursor | undefined;
   readonly done: boolean;
 }
 
@@ -199,10 +202,18 @@ export interface LookupResult {
   readonly entryVersion: NamespaceVersion;
 }
 
+export interface CapturedImageLease {
+  readonly mountId: MountId;
+  readonly driver: FilesystemDriver;
+  readonly record: InodeRecord;
+  readonly revision: ContentRoot;
+  readonly retainedInode: InodeId;
+}
+
 export interface ReadlinkResult {
   readonly target: Uint8Array;
   readonly magicLink: boolean;
-  readonly directTarget?: { readonly mountId: MountId; readonly inode: InodeId };
+  readonly imageLease?: CapturedImageLease;
 }
 
 export type PreparedMutation =
@@ -215,6 +226,7 @@ export type PreparedMutation =
       readonly uid: number;
       readonly gid: number;
       readonly exclusive: boolean;
+      readonly expectParentRevision?: bigint;
     }
   | {
       readonly kind: "symlink";
@@ -223,24 +235,27 @@ export type PreparedMutation =
       readonly target: Uint8Array;
       readonly uid: number;
       readonly gid: number;
+      readonly expectParentRevision?: bigint;
     }
   | {
       readonly kind: "link";
       readonly parent: InodeId;
       readonly name: Uint8Array;
       readonly targetIno: InodeId;
+      readonly expectParentRevision?: bigint;
     }
   | {
       readonly kind: "unlink";
       readonly parent: InodeId;
       readonly name: Uint8Array;
-      readonly expectEntry?: NamespaceVersion;
-      readonly expectFile?: FileIdentity;
+      readonly expectEntry?: EntryVersion;
+      readonly expectTargetIno?: InodeId;
     }
   | {
       readonly kind: "rmdir";
       readonly parent: InodeId;
       readonly name: Uint8Array;
+      readonly expectTargetIno?: InodeId;
     }
   | {
       readonly kind: "rename";
@@ -250,6 +265,8 @@ export type PreparedMutation =
       readonly toName: Uint8Array;
       readonly noReplace: boolean;
       readonly exchange: boolean;
+      readonly expectSrcIno?: InodeId;
+      readonly expectDstIno?: InodeId | null;
     }
   | {
       readonly kind: "write";
@@ -285,6 +302,7 @@ export type PreparedMutation =
       readonly gid: number;
       readonly exclusive: boolean;
       readonly expectEntry?: EntryVersion;
+      readonly expectTargetIno?: InodeId | null;
     };
 
 export interface AppliedMutation {
@@ -295,6 +313,8 @@ export interface AppliedMutation {
   readonly newOffset?: bigint;
   readonly removed?: boolean;
   readonly replacedInode?: InodeRecord;
+  readonly exchangedInode?: InodeRecord;
+  readonly noMutation?: boolean;
 }
 
 /**
@@ -333,6 +353,7 @@ export interface FilesystemDriver {
     cursor: DirectoryCursor,
     limit: number,
   ): Promise<DirectoryPage>;
+  closeDirectoryCursor?(cursor: DirectoryCursor): void;
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
   sync(throughMutation: bigint): Promise<SyncResult>;
 
@@ -344,9 +365,15 @@ export interface FilesystemDriver {
   retainOpen(inode: InodeId): void;
   releaseOpen(inode: InodeId): void;
 
-  /** Parent-link queries for dot-dot climbing and recursive watch alias fanout. */
+  /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */
   getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>;
-  getParentLinks(inode: InodeId): Promise<readonly ParentLink[]>;
+  getParentLinks(
+    inode: InodeId,
+    limit?: number,
+  ): Promise<{
+    readonly links: readonly ParentLink[];
+    readonly truncated: boolean;
+  }>;
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;

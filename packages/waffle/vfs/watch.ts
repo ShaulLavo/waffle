@@ -6,21 +6,27 @@ import type {
   InodeId,
   MountId,
   NodeKind,
+  ParentLink,
   WatchBatch,
   WatchChange,
 } from "./types.js";
 
 const DEFAULT_MAX_QUEUED_BATCHES = 256;
-const MAX_ANCESTRY_DEPTH = 512;
+const DEFAULT_MAX_QUEUED_BYTES = 64 * 1024;
+const CHANGE_FIXED_BYTES = 64;
+const MAX_FANOUT_LINKS = 512;
 
 export interface WatchSubscriptionOptions {
   readonly mountId: MountId;
   readonly driver: FilesystemDriver;
   readonly rootInode: InodeId;
+  readonly ownerToken?: symbol;
   readonly recursive: boolean;
   readonly maxQueuedBatches?: number;
+  readonly maxQueuedBytes?: number;
   readonly signal?: AbortSignal;
   readonly onWake?: () => void;
+  readonly onDispose?: () => void;
 }
 
 interface WatchSubscription {
@@ -28,13 +34,17 @@ interface WatchSubscription {
   readonly mountId: MountId;
   readonly driver: FilesystemDriver;
   readonly rootInode: InodeId;
+  readonly ownerToken: symbol | undefined;
   readonly recursive: boolean;
   readonly maxQueuedBatches: number;
+  readonly maxQueuedBytes: number;
   readonly queue: WatchBatch[];
+  readonly waiters: Array<(result: IteratorResult<WatchBatch>) => void>;
   readonly onWake: (() => void) | undefined;
+  readonly cleanup: () => void;
+  queuedBytes: number;
   closed: boolean;
   overflowed: boolean;
-  waiter: ((result: IteratorResult<WatchBatch>) => void) | undefined;
 }
 
 export interface MutationWatchEvent {
@@ -49,13 +59,28 @@ export interface MutationWatchEvent {
   readonly name?: Uint8Array;
   readonly fromParentInode?: InodeId;
   readonly fromName?: Uint8Array;
+  /** Present for rename(exchange): second moved entry (from dst -> src). */
+  readonly exchanged?: {
+    readonly entryKind: NodeKind;
+    readonly file: FileIdentity;
+    readonly inode: InodeId;
+  };
+}
+
+function estimateBatchBytes(batch: WatchBatch): number {
+  if (batch.kind !== "changes") return 32;
+  let total = 32;
+  for (const ch of batch.changes) {
+    total += CHANGE_FIXED_BYTES + ch.path.byteLength + (ch.from?.byteLength ?? 0);
+  }
+  return total;
 }
 
 /**
  * Recursive watch router (Spec Section 4.2).
- * Indexes active roots rather than duplicating the namespace; resolves root-relative
- * byte paths at the mutation's linearization point using directory parent pointers
- * and the reverse parent-link index for hardlink aliases.
+ * Projects committed mutations across every active view (including bind mounts) of the
+ * underlying filesystem in strict commit order, with bounded byte & batch queues and
+ * lifetime binding to rooted capabilities and mounts.
  */
 export class VfsWatchManager {
   private readonly subscriptions = new Map<number, WatchSubscription>();
@@ -67,38 +92,39 @@ export class VfsWatchManager {
     readonly close: () => void;
   } {
     const id = this.nextId++;
+    let disposed = false;
+    const detachAndNotify = () => {
+      if (disposed) return;
+      disposed = true;
+      options.signal?.removeEventListener("abort", onAbort);
+      this.subscriptions.delete(id);
+      options.onDispose?.();
+    };
     const sub: WatchSubscription = {
       id,
       mountId: options.mountId,
       driver: options.driver,
       rootInode: options.rootInode,
+      ownerToken: options.ownerToken,
       recursive: options.recursive,
       maxQueuedBatches: options.maxQueuedBatches ?? DEFAULT_MAX_QUEUED_BATCHES,
+      maxQueuedBytes: options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES,
       queue: [],
+      waiters: [],
       onWake: options.onWake,
+      cleanup: detachAndNotify,
+      queuedBytes: 0,
       closed: false,
       overflowed: false,
-      waiter: undefined,
     };
+    const close = () => this.closeSubscription(sub);
+    const onAbort = () => close();
+
     this.subscriptions.set(id, sub);
-
-    const close = () => {
-      if (sub.closed) return;
-      sub.closed = true;
-      this.subscriptions.delete(id);
-      options.signal?.removeEventListener("abort", close);
-      if (sub.waiter) {
-        const resolve = sub.waiter;
-        sub.waiter = undefined;
-        resolve({ value: undefined, done: true });
-      }
-      sub.onWake?.();
-    };
-
     if (options.signal?.aborted) {
       close();
     } else {
-      options.signal?.addEventListener("abort", close, { once: true });
+      options.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
     const iterable: AsyncIterable<WatchBatch> = {
@@ -113,34 +139,91 @@ export class VfsWatchManager {
     return { id, iterable, close };
   }
 
-  /** Emit a mutation event captured at its linearization point. */
+  /**
+   * Project and enqueue a committed mutation synchronously within the commit turn.
+   * Matches every active watcher viewing the same underlying driver (including bind mounts).
+   */
   async emitMutation(event: MutationWatchEvent): Promise<void> {
     if (this.subscriptions.size === 0) return;
-    const targets = this.subscriptionsForMount(event.mountId);
+    const targets = this.subscriptionsForDriver(event.driver);
     if (targets.length === 0) return;
+
+    const snapshot = await this.captureProjectionSnapshot(event);
     for (const sub of targets) {
       if (sub.closed) continue;
-      const changes = await this.projectChanges(sub, event);
+      if (snapshot.truncated) {
+        this.pushOverflowGap(sub);
+        continue;
+      }
+      const changes = await this.projectFromSnapshot(sub, event, snapshot);
+      if (changes === "overflow") {
+        this.pushOverflowGap(sub);
+        continue;
+      }
       if (changes.length === 0) continue;
       this.pushBatch(sub, { kind: "changes", mutation: event.mutation, changes });
     }
   }
 
-  /** Emit a durable watermark batch to all watchers on a volume's mounts. */
-  emitDurable(mountId: MountId, receipt: CommitReceipt): void {
-    for (const sub of this.subscriptionsForMount(mountId)) {
+  /** Emit a durable watermark batch to all watchers on a volume's driver. */
+  emitDurableForDriver(driver: FilesystemDriver, receipt: CommitReceipt): void {
+    for (const sub of this.subscriptionsForDriver(driver)) {
       if (sub.closed) continue;
       this.pushBatch(sub, { kind: "durable", receipt });
     }
   }
 
-  /** Emit a gap (replaced/reopened) and close affected watchers on a mount or root inode. */
-  invalidate(mountId: MountId, reason: "reopened" | "replaced", rootInode?: InodeId): void {
+  /** Queue a terminal gap and retire all watchers bound to `mountId`. */
+  invalidateMount(mountId: MountId, reason: "reopened" | "replaced"): void {
     for (const sub of this.subscriptionsForMount(mountId)) {
-      if (sub.closed) continue;
-      if (rootInode !== undefined && sub.rootInode !== rootInode) continue;
-      this.pushBatch(sub, { kind: "gap", reason });
+      this.terminateWithGap(sub, reason);
     }
+  }
+
+  /** Queue a terminal gap and retire all watchers belonging to a stale rooted capability. */
+  expireOwner(ownerToken: symbol, reason: "reopened" | "replaced"): void {
+    for (const sub of Array.from(this.subscriptions.values())) {
+      if (sub.ownerToken !== ownerToken) continue;
+      this.terminateWithGap(sub, reason);
+    }
+  }
+
+  /** Close and retire all watchers belonging to a closed rooted capability (no extra gap). */
+  closeOwner(ownerToken: symbol): void {
+    for (const sub of Array.from(this.subscriptions.values())) {
+      if (sub.ownerToken === ownerToken) this.closeSubscription(sub);
+    }
+  }
+
+  private terminateWithGap(sub: WatchSubscription, reason: "reopened" | "replaced"): void {
+    if (sub.closed) return;
+    sub.queue.length = 0;
+    sub.queuedBytes = 0;
+    this.pushBatch(sub, { kind: "gap", reason });
+    this.closeSubscription(sub, true);
+  }
+
+  private closeSubscription(sub: WatchSubscription, preserveQueue = false): void {
+    if (sub.closed) return;
+    sub.closed = true;
+    if (!preserveQueue) {
+      sub.queue.length = 0;
+      sub.queuedBytes = 0;
+    }
+    sub.cleanup();
+    while (sub.waiters.length > 0) {
+      const resolve = sub.waiters.shift()!;
+      resolve({ value: undefined, done: true });
+    }
+    sub.onWake?.();
+  }
+
+  private subscriptionsForDriver(driver: FilesystemDriver): WatchSubscription[] {
+    const out: WatchSubscription[] = [];
+    for (const sub of this.subscriptions.values()) {
+      if (sub.driver === driver) out.push(sub);
+    }
+    return out;
   }
 
   private subscriptionsForMount(mountId: MountId): WatchSubscription[] {
@@ -153,41 +236,76 @@ export class VfsWatchManager {
 
   private nextBatch(sub: WatchSubscription): Promise<IteratorResult<WatchBatch>> {
     if (sub.queue.length > 0) {
-      return Promise.resolve({ value: sub.queue.shift()!, done: false });
+      const batch = sub.queue.shift()!;
+      sub.queuedBytes = Math.max(0, sub.queuedBytes - estimateBatchBytes(batch));
+      return Promise.resolve({ value: batch, done: false });
     }
     if (sub.closed) return Promise.resolve({ value: undefined, done: true });
     return new Promise((resolve) => {
-      sub.waiter = resolve;
+      sub.waiters.push(resolve);
     });
+  }
+
+  private pushOverflowGap(sub: WatchSubscription): void {
+    if (sub.closed) return;
+    if (sub.waiters.length > 0) {
+      const resolve = sub.waiters.shift()!;
+      resolve({ value: { kind: "gap", reason: "overflow" }, done: false });
+      sub.onWake?.();
+      return;
+    }
+    if (!sub.overflowed) {
+      sub.overflowed = true;
+      sub.queue.length = 0;
+      const gap: WatchBatch = { kind: "gap", reason: "overflow" };
+      sub.queue.push(gap);
+      sub.queuedBytes = estimateBatchBytes(gap);
+    }
+    sub.onWake?.();
   }
 
   private pushBatch(sub: WatchSubscription, batch: WatchBatch): void {
     if (sub.closed) return;
-    if (sub.waiter) {
-      const resolve = sub.waiter;
-      sub.waiter = undefined;
+    const size = estimateBatchBytes(batch);
+    if (batch.kind === "changes" && size > sub.maxQueuedBytes) {
+      this.pushOverflowGap(sub);
+      return;
+    }
+    if (sub.waiters.length > 0) {
+      const resolve = sub.waiters.shift()!;
       resolve({ value: batch, done: false });
       sub.onWake?.();
       return;
     }
-    if (sub.queue.length >= sub.maxQueuedBatches) {
-      if (!sub.overflowed) {
-        sub.overflowed = true;
-        sub.queue.length = 0;
-        sub.queue.push({ kind: "gap", reason: "overflow" });
-      }
-      sub.onWake?.();
+    if (
+      batch.kind !== "gap" &&
+      (sub.queue.length >= sub.maxQueuedBatches || sub.queuedBytes + size > sub.maxQueuedBytes)
+    ) {
+      this.pushOverflowGap(sub);
       return;
     }
     sub.overflowed = false;
     sub.queue.push(batch);
+    sub.queuedBytes += size;
     sub.onWake?.();
   }
 
-  private async projectChanges(
+  private async captureProjectionSnapshot(event: MutationWatchEvent): Promise<{
+    readonly parentLinks: readonly ParentLink[] | undefined;
+    readonly truncated: boolean;
+  }> {
+    if (event.kind === "rename" || (event.parentInode !== undefined && event.name !== undefined)) {
+      return { parentLinks: undefined, truncated: false };
+    }
+    const res = await event.driver.getParentLinks(event.inode, MAX_FANOUT_LINKS);
+    return { parentLinks: res.links, truncated: res.truncated };
+  }
+
+  private async projectFromSnapshot(
     sub: WatchSubscription,
     event: MutationWatchEvent,
-  ): Promise<WatchChange[]> {
+    snapshot: { readonly parentLinks: readonly ParentLink[] | undefined },
+  ): Promise<WatchChange[] | "overflow"> {
     if (event.kind === "rename") {
       return this.projectRename(sub, event);
     }
@@ -196,12 +314,14 @@ export class VfsWatchManager {
       if (!rel) return [];
       return [{ kind: event.kind, entryKind: event.entryKind, path: rel, file: event.file }];
     }
-    // Inode-scoped edit (e.g., FD write, chmod, truncate): fan out across every in-root alias.
-    const links = await event.driver.getParentLinks(event.inode);
+    const links = snapshot.parentLinks ?? [];
     const changes: WatchChange[] = [];
+    let bytes = 32;
     for (const link of links) {
       const rel = await this.relativePathUnderRoot(sub, link.parent, link.name);
       if (!rel) continue;
+      bytes += CHANGE_FIXED_BYTES + rel.byteLength;
+      if (bytes > sub.maxQueuedBytes) return "overflow";
       changes.push({ kind: event.kind, entryKind: event.entryKind, path: rel, file: event.file });
     }
     return changes;
@@ -219,27 +339,15 @@ export class VfsWatchManager {
       event.parentInode !== undefined && event.name !== undefined
         ? await this.relativePathUnderRoot(sub, event.parentInode, event.name)
         : undefined;
-    if (fromPath && toPath) {
-      return [
-        {
-          kind: "rename",
-          entryKind: event.entryKind,
-          path: toPath,
-          from: fromPath,
-          file: event.file,
-        },
-      ];
+    const out: WatchChange[] = [];
+    pushRenameTransition(out, fromPath, toPath, event.entryKind, event.file);
+    if (event.exchanged) {
+      pushRenameTransition(out, toPath, fromPath, event.exchanged.entryKind, event.exchanged.file);
     }
-    if (fromPath) {
-      return [{ kind: "remove", entryKind: event.entryKind, path: fromPath, file: event.file }];
-    }
-    if (toPath) {
-      return [{ kind: "create", entryKind: event.entryKind, path: toPath, file: event.file }];
-    }
-    return [];
+    return out;
   }
 
-  /** Climb directory parent pointers from `parentInode` to `sub.rootInode` without scanning siblings. */
+  /** Climb directory parent pointers from `parentInode` to `sub.rootInode` without depth cap. */
   private async relativePathUnderRoot(
     sub: WatchSubscription,
     parentInode: InodeId,
@@ -247,17 +355,39 @@ export class VfsWatchManager {
   ): Promise<Uint8Array | undefined> {
     if (!sub.recursive && parentInode !== sub.rootInode) return undefined;
     const parts: Uint8Array[] = [leafName];
+    const visited = new Set<InodeId>();
     let cur = parentInode;
-    for (let depth = 0; depth < MAX_ANCESTRY_DEPTH; depth++) {
+    while (!visited.has(cur)) {
       if (cur === sub.rootInode) {
         parts.reverse();
         return joinPathComponents(parts, false);
       }
+      visited.add(cur);
       const parent = await sub.driver.getDirectoryParent(cur);
       if (!parent) return undefined;
       parts.push(parent.name);
       cur = parent.parent;
     }
     return undefined;
+  }
+}
+
+function pushRenameTransition(
+  out: WatchChange[],
+  fromPath: Uint8Array | undefined,
+  toPath: Uint8Array | undefined,
+  entryKind: NodeKind,
+  file: FileIdentity,
+): void {
+  if (fromPath && toPath) {
+    out.push({ kind: "rename", entryKind, path: toPath, from: fromPath, file });
+    return;
+  }
+  if (fromPath) {
+    out.push({ kind: "remove", entryKind, path: fromPath, file });
+    return;
+  }
+  if (toPath) {
+    out.push({ kind: "create", entryKind, path: toPath, file });
   }
 }

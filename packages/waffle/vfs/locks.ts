@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "./errno.js";
-import type { InodeId, LockConflict, LockRequest } from "./types.js";
+import type { InodeId, LockConflict, LockRequest, VolumeId } from "./types.js";
 
 const DEFAULT_MAX_FLOCKS = 4096;
 const DEFAULT_MAX_RANGE_LOCKS = 4096;
@@ -13,13 +13,14 @@ export interface LockManagerOptions {
 }
 
 export interface LockIdentity {
-  readonly dev: bigint;
+  readonly volumeId: VolumeId;
   readonly ino: InodeId;
 }
 
 export interface LockHolder {
   readonly pid: number;
   readonly ofdId: bigint;
+  readonly fdId: bigint;
 }
 
 type LockMode = "shared" | "exclusive";
@@ -35,12 +36,14 @@ interface RangeLockEntry {
 }
 
 interface LockWaiter {
-  readonly id: number;
   readonly inodeKey: string;
   readonly style: "flock" | "posix" | "ofd";
   readonly ownerKey: string;
+  readonly pid: number;
+  readonly ofdId: bigint;
+  readonly fdId: bigint;
   readonly trackDeadlock: boolean;
-  blockers: readonly string[];
+  readonly getBlockers: () => readonly string[];
   resolved: boolean;
   readonly retry: () => void;
   readonly cancel: (err: VfsErrnoError) => void;
@@ -53,7 +56,7 @@ interface InodeLockState {
 }
 
 function inodeKeyOf(target: LockIdentity): string {
-  return `${target.dev.toString(16)}:${target.ino.toString(16)}`;
+  return `${target.volumeId}\0${target.ino.toString(16)}`;
 }
 
 function rangeOwnerKey(style: "posix" | "ofd", holder: LockHolder): string {
@@ -82,9 +85,15 @@ function modesConflict(a: LockMode, b: LockMode): boolean {
   return a === "exclusive" || b === "exclusive";
 }
 
+function compareBigInt(a: bigint, b: bigint): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 /**
  * Authoritative VFS advisory lock table (Spec Section 4).
- * Keeps flock (OFD), traditional POSIX fcntl (process + EDEADLK), and OFD fcntl
+ * Keeps flock (OFD), traditional POSIX fcntl (process + live EDEADLK), and OFD fcntl
  * (OFD, no cross-process deadlock detector) strictly separated.
  */
 export class VfsLockManager {
@@ -95,7 +104,6 @@ export class VfsLockManager {
   private flockCount = 0;
   private rangeCount = 0;
   private waiterCount = 0;
-  private nextWaiterId = 1;
 
   constructor(options: LockManagerOptions = {}) {
     this.maxFlocks = options.maxFlocks ?? DEFAULT_MAX_FLOCKS;
@@ -140,13 +148,17 @@ export class VfsLockManager {
     await this.applyRecordLock(target, holder, request);
   }
 
-  /** Release all traditional POSIX record locks held by `pid` on `target` (called on ANY FD close). */
-  releasePosixLocksForProcessOnInode(target: LockIdentity, pid: number): void {
+  /** Cancel blocked waits belonging to one closing FD and release process POSIX locks on target. */
+  releaseOnFdClose(target: LockIdentity, holder: LockHolder): void {
     const key = inodeKeyOf(target);
     const state = this.inodes.get(key);
     if (!state) return;
-    const owner = `p:${pid}`;
-    const removed = this.removeOwnerRanges(state, owner);
+    this.cancelWaitersMatching(
+      state,
+      (waiter) => waiter.fdId === holder.fdId,
+      new VfsErrnoError(Errno.EBADF, "Descriptor closed while waiting for lock"),
+    );
+    const removed = this.removeOwnerRanges(state, `p:${holder.pid}`);
     if (removed > 0) this.wakeWaiters(key, state);
     this.pruneIfEmpty(key, state);
   }
@@ -155,26 +167,33 @@ export class VfsLockManager {
   releaseAllForProcess(pid: number): void {
     const owner = `p:${pid}`;
     for (const [key, state] of this.inodes) {
-      this.cancelWaitersByOwner(state, owner, new VfsErrnoError(Errno.EINTR, "Process exited"));
+      this.cancelWaitersMatching(
+        state,
+        (waiter) => waiter.pid === pid && waiter.style === "posix",
+        new VfsErrnoError(Errno.EINTR, "Process exited"),
+      );
       const removed = this.removeOwnerRanges(state, owner);
       if (removed > 0) this.wakeWaiters(key, state);
       this.pruneIfEmpty(key, state);
     }
   }
 
-  /** Release flock and OFD record locks when an OFD's final reference closes. */
+  /** Release flock and OFD record locks and cancel all remaining OFD waiters on final OFD close. */
   releaseAllForOfd(target: LockIdentity, ofdId: bigint): void {
     const key = inodeKeyOf(target);
     const state = this.inodes.get(key);
     if (!state) return;
+    this.cancelWaitersMatching(
+      state,
+      (waiter) => waiter.ofdId === ofdId && (waiter.style === "flock" || waiter.style === "ofd"),
+      new VfsErrnoError(Errno.EBADF, "OFD closed while waiting for lock"),
+    );
     let changed = false;
     if (state.flocks.delete(ofdId)) {
       this.flockCount--;
       changed = true;
     }
-    const ofdOwner = `o:${ofdId.toString(16)}`;
-    this.cancelWaitersByOwner(state, ofdOwner, new VfsErrnoError(Errno.EBADF, "OFD closed"));
-    if (this.removeOwnerRanges(state, ofdOwner) > 0) changed = true;
+    if (this.removeOwnerRanges(state, `o:${ofdId.toString(16)}`) > 0) changed = true;
     if (changed) this.wakeWaiters(key, state);
     this.pruneIfEmpty(key, state);
   }
@@ -193,13 +212,20 @@ export class VfsLockManager {
     this.inodes.delete(key);
   }
 
-  private tryFlockImmediate(state: InodeLockState, ofdId: bigint, mode: LockMode): boolean {
+  private tryFlockImmediate(
+    key: string,
+    state: InodeLockState,
+    ofdId: bigint,
+    mode: LockMode,
+  ): boolean {
     for (const [otherOfd, otherMode] of state.flocks) {
       if (otherOfd === ofdId) continue;
       if (modesConflict(mode, otherMode)) return false;
     }
-    if (!state.flocks.has(ofdId)) {
+    const existing = state.flocks.get(ofdId);
+    if (existing === undefined) {
       if (this.flockCount >= this.maxFlocks) {
+        this.pruneIfEmpty(key, state);
         throw new VfsErrnoError(Errno.ENOLCK, "Flock table limit reached");
       }
       this.flockCount++;
@@ -223,11 +249,37 @@ export class VfsLockManager {
       this.pruneIfEmpty(key, state);
       return;
     }
-    if (this.tryFlockImmediate(state, holder.ofdId, request.type)) return;
-    if (!request.wait) throw new VfsErrnoError(Errno.EAGAIN, "File is locked");
-    const ownerKey = `f:${holder.ofdId.toString(16)}`;
-    await this.enqueueWait(key, state, "flock", ownerKey, false, [], request.signal, () =>
-      this.tryFlockImmediate(state, holder.ofdId, request.type as LockMode),
+    const mode = request.type;
+    const prevMode = state.flocks.get(holder.ofdId);
+    if (prevMode === mode) return;
+    // Linux flock(2) conversion semantics: changing mode drops the prior lock first so
+    // nonblocking failed upgrades do not keep LOCK_SH and two concurrent upgraders cannot deadlock.
+    const droppedPrior = prevMode !== undefined;
+    if (droppedPrior) {
+      state.flocks.delete(holder.ofdId);
+      this.flockCount--;
+    }
+    if (this.tryFlockImmediate(key, state, holder.ofdId, mode)) {
+      if (droppedPrior && prevMode === "exclusive" && mode === "shared") {
+        this.wakeWaiters(key, state);
+      }
+      return;
+    }
+    if (droppedPrior) this.wakeWaiters(key, state);
+    if (!request.wait) {
+      this.pruneIfEmpty(key, state);
+      throw new VfsErrnoError(Errno.EAGAIN, "File is locked");
+    }
+    await this.enqueueWait(
+      key,
+      state,
+      "flock",
+      `f:${holder.ofdId.toString(16)}`,
+      holder,
+      false,
+      () => [],
+      request.signal,
+      () => this.tryFlockImmediate(key, state, holder.ofdId, mode),
     );
   }
 
@@ -243,7 +295,7 @@ export class VfsLockManager {
     const ownerKey = rangeOwnerKey(style, holder);
 
     if (request.type === "unlock") {
-      if (this.applyRangeDelta(state, style, holder, ownerKey, start, end, "unlock")) {
+      if (this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, "unlock")) {
         this.wakeWaiters(key, state);
       }
       this.pruneIfEmpty(key, state);
@@ -253,30 +305,34 @@ export class VfsLockManager {
     const mode = request.type;
     const blockers = this.findRangeBlockers(state, ownerKey, start, end, mode);
     if (blockers.length === 0) {
-      this.applyRangeDelta(state, style, holder, ownerKey, start, end, mode);
+      this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, mode);
       this.wakeWaiters(key, state);
       return;
     }
-    if (!request.wait) throw new VfsErrnoError(Errno.EAGAIN, "Record lock conflict");
+    if (!request.wait) {
+      this.pruneIfEmpty(key, state);
+      throw new VfsErrnoError(Errno.EAGAIN, "Record lock conflict");
+    }
 
-    // Deadlock detection applies ONLY to traditional POSIX process-associated record locks (§4).
     const trackDeadlock = style === "posix";
     if (trackDeadlock && this.wouldDeadlock(ownerKey, blockers)) {
+      this.pruneIfEmpty(key, state);
       throw new VfsErrnoError(Errno.EDEADLK, "POSIX record lock deadlock detected");
     }
 
+    const getBlockers = () => this.findRangeBlockers(state, ownerKey, start, end, mode);
     await this.enqueueWait(
       key,
       state,
       style,
       ownerKey,
+      holder,
       trackDeadlock,
-      blockers,
+      getBlockers,
       request.signal,
       () => {
-        const curBlockers = this.findRangeBlockers(state, ownerKey, start, end, mode);
-        if (curBlockers.length > 0) return false;
-        this.applyRangeDelta(state, style, holder, ownerKey, start, end, mode);
+        if (getBlockers().length > 0) return false;
+        this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, mode);
         return true;
       },
     );
@@ -307,16 +363,16 @@ export class VfsLockManager {
       if (current === requester) return true;
       if (visited.has(current)) continue;
       visited.add(current);
-      this.pushWaiterBlockers(current, stack);
+      this.pushLiveWaiterBlockers(current, stack);
     }
     return false;
   }
 
-  private pushWaiterBlockers(ownerKey: string, stack: string[]): void {
+  private pushLiveWaiterBlockers(ownerKey: string, stack: string[]): void {
     for (const state of this.inodes.values()) {
       for (const waiter of state.waiters) {
         if (!waiter.trackDeadlock || waiter.resolved || waiter.ownerKey !== ownerKey) continue;
-        stack.push(...waiter.blockers);
+        stack.push(...waiter.getBlockers());
       }
     }
   }
@@ -326,54 +382,78 @@ export class VfsLockManager {
     state: InodeLockState,
     style: "flock" | "posix" | "ofd",
     ownerKey: string,
+    holder: LockHolder,
     trackDeadlock: boolean,
-    blockers: readonly string[],
+    getBlockers: () => readonly string[],
     signal: AbortSignal | undefined,
     attempt: () => boolean,
   ): Promise<void> {
     if (this.waiterCount >= this.maxWaiters) {
+      this.pruneIfEmpty(inodeKey, state);
       throw new VfsErrnoError(Errno.ENOLCK, "Lock waiter limit reached");
     }
     return new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        signal?.removeEventListener("abort", onAbort);
-        const idx = state.waiters.indexOf(waiter);
-        if (idx >= 0) {
-          state.waiters.splice(idx, 1);
-          this.waiterCount--;
-        }
-        this.pruneIfEmpty(inodeKey, state);
-      };
-      const onAbort = () => {
+      const waiter = this.createWaiter(
+        inodeKey,
+        state,
+        style,
+        ownerKey,
+        holder,
+        trackDeadlock,
+        getBlockers,
+        signal,
+        attempt,
+        resolve,
+        reject,
+      );
+      state.waiters.push(waiter);
+      this.waiterCount++;
+    });
+  }
+
+  private createWaiter(
+    inodeKey: string,
+    state: InodeLockState,
+    style: "flock" | "posix" | "ofd",
+    ownerKey: string,
+    holder: LockHolder,
+    trackDeadlock: boolean,
+    getBlockers: () => readonly string[],
+    signal: AbortSignal | undefined,
+    attempt: () => boolean,
+    resolve: () => void,
+    reject: (err: unknown) => void,
+  ): LockWaiter {
+    const onAbort = () => waiter.cancel(new VfsErrnoError(Errno.EINTR, "Lock wait interrupted"));
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      const idx = state.waiters.indexOf(waiter);
+      if (idx >= 0) {
+        state.waiters.splice(idx, 1);
+        this.waiterCount--;
+      }
+      this.pruneIfEmpty(inodeKey, state);
+    };
+    const waiter: LockWaiter = {
+      inodeKey,
+      style,
+      ownerKey,
+      pid: holder.pid,
+      ofdId: holder.ofdId,
+      fdId: holder.fdId,
+      trackDeadlock,
+      getBlockers,
+      resolved: false,
+      retry: () => this.attemptWaiter(waiter, attempt, cleanup, resolve, reject),
+      cancel: (err) => {
         if (waiter.resolved) return;
         waiter.resolved = true;
         cleanup();
-        reject(new VfsErrnoError(Errno.EINTR, "Lock wait interrupted"));
-      };
-      const retryWaiter = () => {
-        if (waiter.resolved) return;
-        this.attemptWaiter(waiter, attempt, cleanup, resolve, reject);
-      };
-      const waiter: LockWaiter = {
-        id: this.nextWaiterId++,
-        inodeKey,
-        style,
-        ownerKey,
-        trackDeadlock,
-        blockers,
-        resolved: false,
-        retry: retryWaiter,
-        cancel: (err: VfsErrnoError) => {
-          if (waiter.resolved) return;
-          waiter.resolved = true;
-          cleanup();
-          reject(err);
-        },
-      };
-      state.waiters.push(waiter);
-      this.waiterCount++;
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
+        reject(err);
+      },
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    return waiter;
   }
 
   private attemptWaiter(
@@ -381,17 +461,35 @@ export class VfsLockManager {
     attempt: () => boolean,
     cleanup: () => void,
     resolve: () => void,
-    reject: (reason?: unknown) => void,
+    reject: (err: unknown) => void,
   ): void {
+    if (waiter.resolved) return;
     try {
       if (!attempt()) return;
       waiter.resolved = true;
       cleanup();
       resolve();
-    } catch (error) {
+    } catch (err) {
       waiter.resolved = true;
       cleanup();
-      reject(error);
+      reject(err);
+    }
+  }
+
+  private wakeWaiters(key: string, state: InodeLockState): void {
+    for (const waiter of Array.from(state.waiters)) {
+      if (!waiter.resolved) waiter.retry();
+    }
+    this.pruneIfEmpty(key, state);
+  }
+
+  private cancelWaitersMatching(
+    state: InodeLockState,
+    predicate: (waiter: LockWaiter) => boolean,
+    err: VfsErrnoError,
+  ): void {
+    for (const waiter of Array.from(state.waiters)) {
+      if (predicate(waiter)) waiter.cancel(err);
     }
   }
 
@@ -403,78 +501,66 @@ export class VfsLockManager {
     return removed;
   }
 
-  private cancelWaitersByOwner(state: InodeLockState, ownerKey: string, err: VfsErrnoError): void {
-    const matching = state.waiters.filter((w) => w.ownerKey === ownerKey && !w.resolved);
-    for (const waiter of matching) waiter.cancel(err);
-  }
-
-  private wakeWaiters(key: string, state: InodeLockState): void {
-    const snapshot = state.waiters.slice();
-    for (const waiter of snapshot) {
-      if (waiter.resolved) continue;
-      waiter.retry();
-    }
-    this.pruneIfEmpty(key, state);
-  }
-
-  /** Split, replace, or remove ranges owned by `ownerKey` and coalesce adjacent identical segments. */
   private applyRangeDelta(
+    key: string,
     state: InodeLockState,
     style: "posix" | "ofd",
     holder: LockHolder,
     ownerKey: string,
     start: bigint,
     end: bigint,
-    nextType: LockMode | "unlock",
+    action: LockMode | "unlock",
   ): boolean {
-    const others: RangeLockEntry[] = [];
-    const mine: RangeLockEntry[] = [];
+    const otherEntries: RangeLockEntry[] = [];
+    const ownerEntries: RangeLockEntry[] = [];
     for (const entry of state.ranges) {
-      if (entry.ownerKey === ownerKey) mine.push(entry);
-      else others.push(entry);
+      if (entry.ownerKey === ownerKey) ownerEntries.push(entry);
+      else otherEntries.push(entry);
     }
-    const rebuilt: RangeLockEntry[] = [];
-    let modified = false;
-    for (const entry of mine) {
-      if (!rangesOverlap(start, end, entry.start, entry.end)) {
-        rebuilt.push(entry);
-        continue;
-      }
-      modified = true;
-      if (entry.start < start) {
-        rebuilt.push({ ...entry, end: start - 1n });
-      }
-      if (entry.end > end) {
-        rebuilt.push({ ...entry, start: end + 1n });
-      }
-    }
-    if (nextType !== "unlock") {
-      rebuilt.push({
+
+    const updatedOwner = subtractRange(ownerEntries, start, end);
+    if (action !== "unlock") {
+      updatedOwner.push({
         ownerKey,
         style,
         pid: holder.pid,
         ofdId: style === "ofd" ? holder.ofdId : undefined,
-        mode: nextType,
+        mode: action,
         start,
         end,
       });
-      modified = true;
     }
-    const merged = coalesceOwnerRanges(rebuilt);
-    const delta = merged.length - mine.length;
-    if (delta > 0 && this.rangeCount + delta > this.maxRangeLocks) {
+    const mergedOwner = coalesceOwnerRanges(updatedOwner);
+    const delta = mergedOwner.length - ownerEntries.length;
+    if (this.rangeCount + delta > this.maxRangeLocks) {
+      this.pruneIfEmpty(key, state);
       throw new VfsErrnoError(Errno.ENOLCK, "Record lock table limit reached");
     }
-    state.ranges = others.concat(merged);
     this.rangeCount += delta;
-    return modified;
+    state.ranges = otherEntries.concat(mergedOwner);
+    return delta !== 0 || action === "unlock" || ownerEntries.length > 0;
   }
 }
 
-function compareBigInt(a: bigint, b: bigint): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
+function subtractRange(
+  entries: readonly RangeLockEntry[],
+  cutStart: bigint,
+  cutEnd: bigint,
+): RangeLockEntry[] {
+  const out: RangeLockEntry[] = [];
+  for (const entry of entries) {
+    if (!rangesOverlap(entry.start, entry.end, cutStart, cutEnd)) {
+      out.push(entry);
+      continue;
+    }
+    if (entry.start < cutStart) {
+      out.push({ ...entry, end: cutStart - 1n });
+    }
+    if (entry.end > cutEnd) {
+      out.push({ ...entry, start: cutEnd + 1n });
+    }
+  }
+  return out;
 }
 
 function coalesceOwnerRanges(entries: RangeLockEntry[]): RangeLockEntry[] {
@@ -482,9 +568,9 @@ function coalesceOwnerRanges(entries: RangeLockEntry[]): RangeLockEntry[] {
   entries.sort((a, b) => compareBigInt(a.start, b.start));
   const out: RangeLockEntry[] = [entries[0]!];
   for (let i = 1; i < entries.length; i++) {
-    const cur = entries[i]!;
     const prev = out[out.length - 1]!;
-    if (prev.mode === cur.mode && prev.end + 1n >= cur.start) {
+    const cur = entries[i]!;
+    if (prev.mode === cur.mode && prev.end < MAX_OFFSET && prev.end + 1n >= cur.start) {
       if (cur.end > prev.end) prev.end = cur.end;
       continue;
     }

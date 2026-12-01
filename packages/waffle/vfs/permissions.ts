@@ -10,7 +10,7 @@ export const S_ISUID = 0o4000;
 export const S_ISGID = 0o2000;
 export const S_ISVTX = 0o1000;
 
-function callerInGroup(caller: CallerContext, gid: number): boolean {
+export function callerInGroup(caller: CallerContext, gid: number): boolean {
   if (caller.gid === gid) return true;
   if (!caller.groups) return false;
   return caller.groups.includes(gid);
@@ -33,7 +33,6 @@ export function checkInodeAccess(
     throw new VfsErrnoError(Errno.EACCES, "Filesystem mounted nodev");
   }
   if (caller.uid === 0) {
-    // Root bypasses r/w checks, but executing a non-directory still requires at least one x bit.
     if (
       (requested & ACCESS_EXEC) !== 0 &&
       inode.kind !== "directory" &&
@@ -64,23 +63,49 @@ export function checkStickyRemoval(
   throw new VfsErrnoError(Errno.EPERM, "Sticky bit prevents removing another owner's entry");
 }
 
-/** Compute effective creation mode with umask and parent setgid inheritance. */
+/**
+ * Compute effective creation mode, uid, and inherited group uniformly across all node kinds.
+ * Preserves requested execute bits after umask (POSIX open/mkdir/mknod) and inherits parent
+ * gid whenever parent has S_ISGID (including symlinks).
+ */
 export function computeCreationAttributes(
   caller: CallerContext,
   parentDir: InodeRecord,
   requestedMode: number,
-  isDirectory: boolean,
+  nodeKind: "file" | "directory" | "symlink" | "fifo" | "socket",
 ): { readonly mode: number; readonly uid: number; readonly gid: number } {
-  const baseMask = isDirectory ? 0o777 : 0o666;
-  const effectivePerm = requestedMode & ~caller.umask & (baseMask | S_ISVTX);
   const inheritGid = (parentDir.mode & S_ISGID) !== 0;
   const gid = inheritGid ? parentDir.gid : caller.gid;
-  const setgidBit = isDirectory && inheritGid ? S_ISGID : 0;
+  if (nodeKind === "symlink") {
+    return { mode: 0o777, uid: caller.uid, gid };
+  }
+  const effectivePerm = requestedMode & ~caller.umask & 0o777;
+  const stickyBit = nodeKind === "directory" ? requestedMode & S_ISVTX : 0;
+  const setgidBit = nodeKind === "directory" && inheritGid ? S_ISGID : 0;
   return {
-    mode: (effectivePerm | setgidBit) & MODE_MASK,
+    mode: (effectivePerm | stickyBit | setgidBit) & MODE_MASK,
     uid: caller.uid,
     gid,
   };
+}
+
+/**
+ * Sanitize chmod mode under POSIX credential policy:
+ * non-root callers cannot set S_ISGID unless they belong to the inode's group,
+ * and cannot set S_ISUID on an inode they do not own (owner check runs first).
+ */
+export function normalizeChmodMode(
+  caller: CallerContext,
+  inode: InodeRecord,
+  requestedMode: number,
+): number {
+  let mode = requestedMode & MODE_MASK;
+  if (caller.uid === 0) return mode;
+  mode &= ~S_ISUID;
+  if ((mode & S_ISGID) !== 0 && !callerInGroup(caller, inode.gid)) {
+    mode &= ~S_ISGID;
+  }
+  return mode;
 }
 
 /** Check whether an inode or directory seal forbids a mutation (Spec Section 11.1). */

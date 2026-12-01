@@ -1,15 +1,23 @@
-import { bytesToKey, compareBytes, validateEntryName } from "./bytes.js";
+import {
+  bytesToKey,
+  clampDirPageLimit,
+  compareBytes,
+  findFirstIndexAfter,
+  validateEntryName,
+} from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import { assertUnsealedDirectory, assertUnsealedForContent } from "./permissions.js";
 import {
   BLOCK_SIZE,
   DEFAULT_TMPFS_MAX_BYTES,
+  MAX_FILE_SIZE,
   type AppliedMutation,
   type CallerContext,
   type ContentRoot,
   type DirectoryCursor,
   type DirectoryEntry,
   type DirectoryPage,
+  type EntryVersion,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -22,39 +30,57 @@ import {
   type VolumeId,
 } from "./types.js";
 
-const INODE_OVERHEAD_BYTES = 256;
-const ENTRY_OVERHEAD_BYTES = 64;
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
+const INODE_OVERHEAD_BYTES = 128;
+const ENTRY_OVERHEAD_BYTES = 64;
+const DEFAULT_MAX_PARENT_LINKS = 1024;
 
-/** Aggregate memory budget shared across all tmpfs mounts in one runtime (Spec Section 10.3). */
+let nextTmpfsDevId = 0x1000n;
+
+/** Aggregate RAM budget shared across all tmpfs mounts in a runtime (Spec Section 4.3). */
 export class TmpfsBudget {
-  private used = 0;
+  readonly maxBytes: number;
+  private usedBytes = 0;
 
-  constructor(readonly maxBytes: number = DEFAULT_TMPFS_MAX_BYTES) {}
+  constructor(maxBytes: number = DEFAULT_TMPFS_MAX_BYTES) {
+    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "Invalid tmpfs memory budget");
+    }
+    this.maxBytes = Math.floor(maxBytes);
+  }
 
-  get usedBytes(): number {
-    return this.used;
+  get used(): number {
+    return this.usedBytes;
+  }
+
+  get available(): number {
+    return Math.max(0, this.maxBytes - this.usedBytes);
   }
 
   reserve(bytes: number): void {
     if (bytes <= 0) return;
-    if (this.used + bytes > this.maxBytes) {
-      throw new VfsErrnoError(Errno.ENOSPC, "tmpfs memory budget exceeded");
+    if (this.usedBytes + bytes > this.maxBytes) {
+      throw new VfsErrnoError(Errno.ENOSPC, "tmpfs memory budget exhausted");
     }
-    this.used += bytes;
+    this.usedBytes += bytes;
   }
 
   release(bytes: number): void {
     if (bytes <= 0) return;
-    this.used = Math.max(0, this.used - bytes);
+    this.usedBytes = Math.max(0, this.usedBytes - bytes);
   }
+}
+
+interface CowPage {
+  readonly bytes: Uint8Array;
+  refs: number;
 }
 
 interface TmpDirEntry {
   readonly name: Uint8Array;
   readonly key: string;
-  inode: TmpInode;
-  entryVersion: bigint;
+  readonly inode: TmpInode;
+  readonly entryVersion: bigint;
 }
 
 interface TmpInode {
@@ -76,31 +102,24 @@ interface TmpInode {
   treeSealed: boolean;
   openRefs: number;
   revisionRefs: number;
-  // Regular file sparse 4 KiB pages (keyed by page index)
-  pages: Map<number, Uint8Array>;
-  // Directory children keyed by bytesToKey(name)
-  entries: Map<string, TmpDirEntry>;
-  // Single parent link for directories (root has undefined)
+  readonly pages: Map<number, CowPage>;
+  readonly entries: Map<string, TmpDirEntry>;
+  readonly sortedEntries: TmpDirEntry[];
   dirParent: ParentLink | undefined;
-  // Reverse parent links for hardlink alias watch fanout: `${parent}:${nameKey}` -> ParentLink
-  parentLinks: Map<string, ParentLink>;
-  // Symlink target bytes
+  readonly parentLinks: Map<string, ParentLink>;
   symlinkTarget: Uint8Array | undefined;
 }
 
 interface PinnedRevision {
   readonly inode: InodeId;
+  readonly contentVersion: string;
   readonly size: bigint;
-  readonly pages: Map<number, Uint8Array>;
-  readonly chargedBytes: number;
+  readonly pages: Map<number, CowPage>;
 }
 
-function nowNs(): bigint {
-  return BigInt(Date.now()) * 1_000_000n;
-}
-
-function parentLinkKey(parent: InodeId, nameKey: string): string {
-  return `${parent.toString(16)}:${nameKey}`;
+interface ActiveDirCursor {
+  readonly inode: InodeId;
+  afterName: Uint8Array | undefined;
 }
 
 export interface TmpfsDriverOptions {
@@ -112,6 +131,52 @@ export interface TmpfsDriverOptions {
   readonly gid?: number;
 }
 
+function nowNs(): bigint {
+  return BigInt(Date.now()) * 1_000_000n;
+}
+
+function parentLinkKey(parent: InodeId, nameKey: string): string {
+  return `${parent.toString(16)}:${nameKey}`;
+}
+
+function assertValidRange(offset: bigint, length: bigint): bigint {
+  if (offset < 0n || length < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file offset");
+  const end = offset + length;
+  if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
+  return end;
+}
+
+function insertSortedEntry(sorted: TmpDirEntry[], entry: TmpDirEntry): void {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareBytes(sorted[mid]!.name, entry.name) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  sorted.splice(lo, 0, entry);
+}
+
+function removeSortedEntry(sorted: TmpDirEntry[], name: Uint8Array): void {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const cmp = compareBytes(sorted[mid]!.name, name);
+    if (cmp < 0) lo = mid + 1;
+    else if (cmp > 0) hi = mid;
+    else {
+      sorted.splice(mid, 1);
+      return;
+    }
+  }
+}
+
+/**
+ * Memory-only POSIX tmpfs driver (Spec Section 4.3).
+ * Uses CoW page references for revisions, maintained byte-sorted directory indices
+ * for O(log N) key-based paging, and strict aggregate RAM accounting.
+ */
 export class TmpfsDriver implements FilesystemDriver {
   readonly kind = "tmpfs" as const;
   readonly volumeId: VolumeId;
@@ -122,16 +187,18 @@ export class TmpfsDriver implements FilesystemDriver {
   private readonly budget: TmpfsBudget;
   private readonly inodes = new Map<InodeId, TmpInode>();
   private readonly revisions = new Map<bigint, PinnedRevision>();
+  private readonly dirCursors = new Map<number, ActiveDirCursor>();
   private readonly incarnationPrefix: string;
   private nextIno = 2n;
   private mutationSeq = 0n;
   private nextEntrySeq = 1n;
   private nextRevisionToken = 1n;
+  private nextCursorId = 1;
   private released = false;
 
   constructor(options: TmpfsDriverOptions = {}) {
     this.volumeId = options.volumeId ?? `tmpfs-${crypto.randomUUID()}`;
-    this.devId = options.devId ?? 1n;
+    this.devId = options.devId ?? nextTmpfsDevId++;
     this.budget = options.budget ?? new TmpfsBudget();
     this.incarnationPrefix = crypto.randomUUID().slice(0, 8);
 
@@ -158,6 +225,7 @@ export class TmpfsDriver implements FilesystemDriver {
       revisionRefs: 0,
       pages: new Map(),
       entries: new Map(),
+      sortedEntries: [],
       dirParent: undefined,
       parentLinks: new Map(),
       symlinkTarget: undefined,
@@ -200,11 +268,18 @@ export class TmpfsDriver implements FilesystemDriver {
     if (!pinned || pinned.inode !== revision.inode) {
       throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
     }
+    if (startPage < 0n || pageCount < 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "Invalid page range");
+    }
+    const maxPage = MAX_FILE_SIZE / BLOCK_SIZE_BIG;
+    if (startPage + BigInt(pageCount) > maxPage + 1n) {
+      throw new VfsErrnoError(Errno.EFBIG, "Page range exceeds maximum file size");
+    }
     const out: Uint8Array[] = [];
     for (let i = 0; i < pageCount; i++) {
       const pageIdx = Number(startPage + BigInt(i));
       const stored = pinned.pages.get(pageIdx);
-      out.push(stored ? new Uint8Array(stored) : new Uint8Array(BLOCK_SIZE));
+      out.push(stored ? stored.bytes : new Uint8Array(BLOCK_SIZE));
     }
     return out;
   }
@@ -221,6 +296,7 @@ export class TmpfsDriver implements FilesystemDriver {
     if (into.byteLength === 0 || offset >= node.size) return 0;
     const available = node.size - offset;
     const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
+    assertValidRange(offset, BigInt(toRead));
     readSparsePages(node.pages, offset, into, toRead);
     return toRead;
   }
@@ -232,25 +308,50 @@ export class TmpfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     const dir = this.requireDirectory(inode);
-    const maxItems = Math.max(1, limit);
-    const sorted = Array.from(dir.entries.values()).sort((a, b) => compareBytes(a.name, b.name));
-    const startIdx = Number(cursor.cookie);
-    if (startIdx < 0 || startIdx >= sorted.length) {
-      return { entries: [], nextCookie: undefined, done: true };
+    const maxItems = clampDirPageLimit(limit);
+    let active = cursor.handleId !== undefined ? this.dirCursors.get(cursor.handleId) : undefined;
+    let handleId = cursor.handleId;
+    if (!active) {
+      handleId = this.nextCursorId++;
+      active = { inode, afterName: cursor.afterName };
+      this.dirCursors.set(handleId, active);
+    } else if (active.inode !== inode) {
+      throw new VfsErrnoError(Errno.EINVAL, "Directory cursor belongs to a different directory");
     }
-    const slice = sorted.slice(startIdx, startIdx + maxItems);
-    const entries: DirectoryEntry[] = slice.map((item) => ({
-      name: new Uint8Array(item.name),
-      ino: item.inode.ino,
-      kind: item.inode.kind,
-    }));
-    const nextIdx = startIdx + slice.length;
-    const done = nextIdx >= sorted.length;
+    const afterName = active.afterName ?? cursor.afterName;
+    const startIdx = findFirstIndexAfter(dir.sortedEntries, (e) => e.name, afterName);
+    if (startIdx >= dir.sortedEntries.length) {
+      this.dirCursors.delete(handleId!);
+      return { entries: [], nextCursor: undefined, done: true };
+    }
+    const endIdx = Math.min(dir.sortedEntries.length, startIdx + maxItems);
+    const entries: DirectoryEntry[] = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const item = dir.sortedEntries[i]!;
+      entries.push({
+        name: new Uint8Array(item.name),
+        ino: item.inode.ino,
+        kind: item.inode.kind,
+      });
+    }
+    const done = endIdx >= dir.sortedEntries.length;
+    if (done) {
+      this.dirCursors.delete(handleId!);
+      return { entries, nextCursor: undefined, done: true };
+    }
+    const lastName = new Uint8Array(dir.sortedEntries[endIdx - 1]!.name);
+    active.afterName = lastName;
     return {
       entries,
-      nextCookie: done ? undefined : BigInt(nextIdx),
-      done,
+      nextCursor: { handleId: handleId!, afterName: lastName },
+      done: false,
     };
+  }
+
+  closeDirectoryCursor(cursor: DirectoryCursor): void {
+    if (cursor.handleId !== undefined) {
+      this.dirCursors.delete(cursor.handleId);
+    }
   }
 
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
@@ -282,41 +383,40 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   async sync(throughMutation: bigint): Promise<SyncResult> {
-    // Tmpfs sync provides ordering only, never a durable receipt (Spec Section 4).
-    const watermark = throughMutation > this.mutationSeq ? this.mutationSeq : throughMutation;
-    return { kind: "volatile", throughMutation: watermark };
+    return {
+      kind: "volatile",
+      throughMutation: throughMutation > this.mutationSeq ? this.mutationSeq : throughMutation,
+    };
   }
 
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     const node = this.requireInode(inode);
-    if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
-    const clonedPages = new Map<number, Uint8Array>();
-    const charged = node.pages.size * BLOCK_SIZE;
-    this.budget.reserve(charged);
-    for (const [pageIdx, bytes] of node.pages) {
-      clonedPages.set(pageIdx, new Uint8Array(bytes));
+    if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+    const pages = new Map<number, CowPage>();
+    for (const [pageIdx, cow] of node.pages) {
+      cow.refs++;
+      pages.set(pageIdx, cow);
     }
     const token = this.nextRevisionToken++;
+    const contentVersion = this.formatContentVersion(node.contentSeq);
     node.revisionRefs++;
     this.revisions.set(token, {
       inode: node.ino,
+      contentVersion,
       size: node.size,
-      pages: clonedPages,
-      chargedBytes: charged,
+      pages,
     });
-    return {
-      inode: node.ino,
-      contentVersion: this.formatContentVersion(node.contentSeq),
-      size: node.size,
-      revisionToken: token,
-    };
+    return { inode: node.ino, contentVersion, size: node.size, revisionToken: token };
   }
 
   releaseRevision(revision: ContentRoot): void {
     const pinned = this.revisions.get(revision.revisionToken);
     if (!pinned) return;
     this.revisions.delete(revision.revisionToken);
-    this.budget.release(pinned.chargedBytes);
+    for (const cow of pinned.pages.values()) {
+      this.releaseCowPage(cow);
+    }
+    pinned.pages.clear();
     const node = this.inodes.get(pinned.inode);
     if (!node) return;
     node.revisionRefs = Math.max(0, node.revisionRefs - 1);
@@ -337,17 +437,23 @@ export class TmpfsDriver implements FilesystemDriver {
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
     const node = this.inodes.get(inode);
-    if (!node || !node.dirParent) return undefined;
+    if (!node?.dirParent) return undefined;
     return { parent: node.dirParent.parent, name: new Uint8Array(node.dirParent.name) };
   }
 
-  async getParentLinks(inode: InodeId): Promise<readonly ParentLink[]> {
+  async getParentLinks(
+    inode: InodeId,
+    limit: number = DEFAULT_MAX_PARENT_LINKS,
+  ): Promise<{ readonly links: readonly ParentLink[]; readonly truncated: boolean }> {
     const node = this.inodes.get(inode);
-    if (!node) return [];
-    return Array.from(node.parentLinks.values(), (link) => ({
-      parent: link.parent,
-      name: new Uint8Array(link.name),
-    }));
+    if (!node) return { links: [], truncated: false };
+    const cap = Math.max(1, limit);
+    const links: ParentLink[] = [];
+    for (const link of node.parentLinks.values()) {
+      if (links.length >= cap) return { links, truncated: true };
+      links.push({ parent: link.parent, name: new Uint8Array(link.name) });
+    }
+    return { links, truncated: false };
   }
 
   /** Seal an inode against payload, size, mode, uid/gid, and mtime mutations (Spec Section 11.1). */
@@ -358,22 +464,15 @@ export class TmpfsDriver implements FilesystemDriver {
     node.ctimeNs = nowNs();
   }
 
-  /** Seal a directory tree recursively against namespace edits (Spec Section 11.1). */
-  sealTree(inode: InodeId): void {
-    const dir = this.requireDirectory(inode);
-    dir.treeSealed = true;
-    dir.inodeSealed = true;
-    for (const entry of dir.entries.values()) {
-      if (entry.inode.kind === "directory") this.sealTree(entry.inode.ino);
-      else entry.inode.inodeSealed = true;
-    }
-  }
-
   async release(): Promise<void> {
     if (this.released) return;
     this.released = true;
+    this.dirCursors.clear();
     for (const pinned of this.revisions.values()) {
-      this.budget.release(pinned.chargedBytes);
+      for (const cow of pinned.pages.values()) {
+        this.releaseCowPage(cow);
+      }
+      pinned.pages.clear();
     }
     this.revisions.clear();
     for (const node of this.inodes.values()) {
@@ -382,10 +481,38 @@ export class TmpfsDriver implements FilesystemDriver {
     this.inodes.clear();
   }
 
+  private assertLinkedDirectory(dir: TmpInode): void {
+    if (dir.nlink === 0n) {
+      throw new VfsErrnoError(Errno.ENOENT, "Cannot modify an unlinked directory");
+    }
+  }
+
+  private assertFullEntryVersion(
+    parentIno: InodeId,
+    entry: TmpDirEntry | undefined,
+    expected: EntryVersion,
+  ): void {
+    if (!entry) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
+    const rec = this.toRecord(entry.inode);
+    const currentEntryVer = this.formatEntryVersion(parentIno, entry.entryVersion);
+    if (
+      rec.fileIdentity !== expected.file ||
+      currentEntryVer !== expected.entry ||
+      rec.contentVersion !== expected.content ||
+      rec.metadataVersion !== expected.metadata
+    ) {
+      throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
+    }
+  }
+
   private applyCreate(tx: Extract<PreparedMutation, { kind: "create" }>): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
+    this.assertLinkedDirectory(parent);
     assertUnsealedDirectory(this.toRecord(parent));
+    if (tx.expectParentRevision !== undefined && parent.dirRevision !== tx.expectParentRevision) {
+      throw new VfsErrnoError(Errno.ESTALE, "Parent directory changed concurrently");
+    }
     const key = bytesToKey(tx.name);
     const existing = parent.entries.get(key);
     if (existing) {
@@ -394,6 +521,7 @@ export class TmpfsDriver implements FilesystemDriver {
         mutationSeq: this.mutationSeq,
         inode: this.toRecord(existing.inode),
         entryVersion: this.formatEntryVersion(tx.parent, existing.entryVersion),
+        noMutation: true,
       };
     }
     const nameCopy = new Uint8Array(tx.name);
@@ -412,7 +540,11 @@ export class TmpfsDriver implements FilesystemDriver {
   private applySymlink(tx: Extract<PreparedMutation, { kind: "symlink" }>): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
+    this.assertLinkedDirectory(parent);
     assertUnsealedDirectory(this.toRecord(parent));
+    if (tx.expectParentRevision !== undefined && parent.dirRevision !== tx.expectParentRevision) {
+      throw new VfsErrnoError(Errno.ESTALE, "Parent directory changed concurrently");
+    }
     const key = bytesToKey(tx.name);
     if (parent.entries.has(key)) throw new VfsErrnoError(Errno.EEXIST, "Entry already exists");
     const nameCopy = new Uint8Array(tx.name);
@@ -437,22 +569,20 @@ export class TmpfsDriver implements FilesystemDriver {
   ): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
+    this.assertLinkedDirectory(parent);
     assertUnsealedDirectory(this.toRecord(parent));
     const key = bytesToKey(tx.name);
     const existing = parent.entries.get(key);
+    if (tx.expectTargetIno !== undefined) {
+      const actualIno = existing ? existing.inode.ino : null;
+      if (actualIno !== tx.expectTargetIno) {
+        throw new VfsErrnoError(Errno.ESTALE, "Target entry changed concurrently");
+      }
+    }
     if (tx.exclusive && existing) throw new VfsErrnoError(Errno.EEXIST, "Entry already exists");
-    if (tx.expectEntry) {
-      if (!existing) throw new VfsErrnoError(Errno.ENOENT, "Expected entry missing");
-      const currentEntryVer = this.formatEntryVersion(tx.parent, existing.entryVersion);
-      if (
-        existing.inode.fileIdentity !== tx.expectEntry.file ||
-        currentEntryVer !== tx.expectEntry.entry
-      ) {
-        throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
-      }
-      if (existing.inode.kind === "directory") {
-        throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
-      }
+    if (tx.expectEntry) this.assertFullEntryVersion(tx.parent, existing, tx.expectEntry);
+    if (existing && existing.inode.kind === "directory") {
+      throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
     }
     const nameCopy = new Uint8Array(tx.name);
     const targetCopy = new Uint8Array(tx.target);
@@ -477,7 +607,11 @@ export class TmpfsDriver implements FilesystemDriver {
   private applyLink(tx: Extract<PreparedMutation, { kind: "link" }>): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
+    this.assertLinkedDirectory(parent);
     assertUnsealedDirectory(this.toRecord(parent));
+    if (tx.expectParentRevision !== undefined && parent.dirRevision !== tx.expectParentRevision) {
+      throw new VfsErrnoError(Errno.ESTALE, "Parent directory changed concurrently");
+    }
     const target = this.requireInode(tx.targetIno);
     if (target.kind === "directory") {
       throw new VfsErrnoError(Errno.EPERM, "Directory hardlinks are forbidden");
@@ -497,42 +631,64 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
-  private applyUnlink(tx: Extract<PreparedMutation, { kind: "unlink" }>): AppliedMutation {
-    validateEntryName(tx.name);
-    const parent = this.requireDirectory(tx.parent);
+  private removeDirectoryEntry(
+    parentIno: InodeId,
+    name: Uint8Array,
+    expectTargetIno: InodeId | undefined,
+    onMissing: () => AppliedMutation,
+    validate: (entry: TmpDirEntry) => void,
+  ): AppliedMutation {
+    validateEntryName(name);
+    const parent = this.requireDirectory(parentIno);
     assertUnsealedDirectory(this.toRecord(parent));
-    const entry = parent.entries.get(bytesToKey(tx.name));
-    if (!entry) return { mutationSeq: this.mutationSeq, removed: false };
-    if (entry.inode.kind === "directory") {
-      throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
+    const entry = parent.entries.get(bytesToKey(name));
+    if (!entry) return onMissing();
+    if (expectTargetIno !== undefined && entry.inode.ino !== expectTargetIno) {
+      throw new VfsErrnoError(Errno.ESTALE, "Target entry replaced concurrently");
     }
-    if (
-      tx.expectEntry &&
-      this.formatEntryVersion(tx.parent, entry.entryVersion) !== tx.expectEntry
-    ) {
-      throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
-    }
-    if (tx.expectFile && entry.inode.fileIdentity !== tx.expectFile) {
-      throw new VfsErrnoError(Errno.ESTALE, "File identity mismatch");
-    }
+    validate(entry);
     const target = entry.inode;
     this.detachEntry(parent, entry);
     this.mutationSeq++;
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(target), removed: true };
   }
 
+  private applyUnlink(tx: Extract<PreparedMutation, { kind: "unlink" }>): AppliedMutation {
+    return this.removeDirectoryEntry(
+      tx.parent,
+      tx.name,
+      tx.expectTargetIno,
+      () => {
+        if (tx.expectEntry || tx.expectTargetIno !== undefined) {
+          throw new VfsErrnoError(Errno.ESTALE, "Expected entry disappeared");
+        }
+        return { mutationSeq: this.mutationSeq, removed: false, noMutation: true };
+      },
+      (entry) => {
+        if (entry.inode.kind === "directory") {
+          throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
+        }
+        if (tx.expectEntry) this.assertFullEntryVersion(tx.parent, entry, tx.expectEntry);
+      },
+    );
+  }
+
   private applyRmdir(tx: Extract<PreparedMutation, { kind: "rmdir" }>): AppliedMutation {
-    validateEntryName(tx.name);
-    const parent = this.requireDirectory(tx.parent);
-    assertUnsealedDirectory(this.toRecord(parent));
-    const entry = parent.entries.get(bytesToKey(tx.name));
-    if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
-    const target = entry.inode;
-    if (target.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
-    if (target.entries.size > 0) throw new VfsErrnoError(Errno.ENOTEMPTY, "Directory not empty");
-    this.detachEntry(parent, entry);
-    this.mutationSeq++;
-    return { mutationSeq: this.mutationSeq, inode: this.toRecord(target), removed: true };
+    return this.removeDirectoryEntry(
+      tx.parent,
+      tx.name,
+      tx.expectTargetIno,
+      () => {
+        throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
+      },
+      (entry) => {
+        if (entry.inode.kind !== "directory")
+          throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+        if (entry.inode.entries.size > 0) {
+          throw new VfsErrnoError(Errno.ENOTEMPTY, "Directory not empty");
+        }
+      },
+    );
   }
 
   private applyRename(tx: Extract<PreparedMutation, { kind: "rename" }>): AppliedMutation {
@@ -540,6 +696,7 @@ export class TmpfsDriver implements FilesystemDriver {
     validateEntryName(tx.toName);
     const fromParent = this.requireDirectory(tx.fromParent);
     const toParent = this.requireDirectory(tx.toParent);
+    this.assertLinkedDirectory(toParent);
     assertUnsealedDirectory(this.toRecord(fromParent));
     assertUnsealedDirectory(this.toRecord(toParent));
     const fromKey = bytesToKey(tx.fromName);
@@ -547,23 +704,41 @@ export class TmpfsDriver implements FilesystemDriver {
     const srcEntry = fromParent.entries.get(fromKey);
     if (!srcEntry) throw new VfsErrnoError(Errno.ENOENT, "Source entry does not exist");
     const dstEntry = toParent.entries.get(toKey);
+    if (tx.expectSrcIno !== undefined && srcEntry.inode.ino !== tx.expectSrcIno) {
+      throw new VfsErrnoError(Errno.ESTALE, "Rename source changed concurrently");
+    }
+    if (tx.expectDstIno !== undefined) {
+      const actualDst = dstEntry ? dstEntry.inode.ino : null;
+      if (actualDst !== tx.expectDstIno) {
+        throw new VfsErrnoError(Errno.ESTALE, "Rename destination changed concurrently");
+      }
+    }
 
     if (tx.exchange) return this.applyRenameExchange(fromParent, toParent, srcEntry, dstEntry);
     if (dstEntry && tx.noReplace) throw new VfsErrnoError(Errno.EEXIST, "Destination exists");
     if (fromParent === toParent && fromKey === toKey) {
-      return { mutationSeq: this.mutationSeq, inode: this.toRecord(srcEntry.inode) };
+      return {
+        mutationSeq: this.mutationSeq,
+        inode: this.toRecord(srcEntry.inode),
+        noMutation: true,
+      };
     }
     if (dstEntry && dstEntry.inode === srcEntry.inode) {
-      return { mutationSeq: this.mutationSeq, inode: this.toRecord(srcEntry.inode) };
+      return {
+        mutationSeq: this.mutationSeq,
+        inode: this.toRecord(srcEntry.inode),
+        noMutation: true,
+      };
     }
     this.validateRenameTargets(srcEntry.inode, toParent, dstEntry?.inode);
     const replacedRecord = dstEntry ? this.toRecord(dstEntry.inode) : undefined;
     const toNameCopy = new Uint8Array(tx.toName);
-    const extraNameBytes = Math.max(0, toNameCopy.byteLength - srcEntry.name.byteLength);
-    if (extraNameBytes > 0) this.budget.reserve(extraNameBytes);
+    const deltaBytes = toNameCopy.byteLength - srcEntry.name.byteLength;
+    if (deltaBytes > 0) this.budget.reserve(deltaBytes);
 
     if (dstEntry) this.detachEntry(toParent, dstEntry);
-    this.moveEntry(fromParent, srcEntry, toParent, toKey, toNameCopy);
+    this.moveEntryWithoutDroppingLink(fromParent, srcEntry, toParent, toKey, toNameCopy);
+    if (deltaBytes < 0) this.budget.release(-deltaBytes);
     this.mutationSeq++;
     return {
       mutationSeq: this.mutationSeq,
@@ -578,66 +753,84 @@ export class TmpfsDriver implements FilesystemDriver {
     srcEntry: TmpDirEntry,
     dstEntry: TmpDirEntry | undefined,
   ): AppliedMutation {
-    if (!dstEntry) throw new VfsErrnoError(Errno.ENOENT, "Exchange destination does not exist");
-    if (srcEntry === dstEntry) {
-      return { mutationSeq: this.mutationSeq, inode: this.toRecord(srcEntry.inode) };
-    }
-    if (srcEntry.inode.kind === "directory" && this.isAncestor(srcEntry.inode, toParent)) {
-      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory inside itself");
-    }
-    if (dstEntry.inode.kind === "directory" && this.isAncestor(dstEntry.inode, fromParent)) {
-      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory inside itself");
+    if (!dstEntry) throw new VfsErrnoError(Errno.ENOENT, "Exchange requires both entries to exist");
+    if (fromParent === toParent && srcEntry.key === dstEntry.key) {
+      return {
+        mutationSeq: this.mutationSeq,
+        inode: this.toRecord(srcEntry.inode),
+        noMutation: true,
+      };
     }
     const srcNode = srcEntry.inode;
     const dstNode = dstEntry.inode;
+    if (srcNode.kind === "directory" && this.isAncestor(srcNode.ino, toParent.ino)) {
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
+    }
+    if (dstNode.kind === "directory" && this.isAncestor(dstNode.ino, fromParent.ino)) {
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
+    }
     const now = nowNs();
-    srcNode.parentLinks.delete(parentLinkKey(fromParent.ino, srcEntry.key));
-    dstNode.parentLinks.delete(parentLinkKey(toParent.ino, dstEntry.key));
-    srcEntry.inode = dstNode;
-    srcEntry.entryVersion = this.nextEntrySeq++;
-    dstEntry.inode = srcNode;
-    dstEntry.entryVersion = this.nextEntrySeq++;
-    dstNode.parentLinks.set(parentLinkKey(fromParent.ino, srcEntry.key), {
+    const srcKey = srcEntry.key;
+    const dstKey = dstEntry.key;
+    const srcName = srcEntry.name;
+    const dstName = dstEntry.name;
+
+    srcNode.parentLinks.delete(parentLinkKey(fromParent.ino, srcKey));
+    dstNode.parentLinks.delete(parentLinkKey(toParent.ino, dstKey));
+    removeSortedEntry(fromParent.sortedEntries, srcName);
+    removeSortedEntry(toParent.sortedEntries, dstName);
+
+    const newAtFrom: TmpDirEntry = {
+      name: srcName,
+      key: srcKey,
+      inode: dstNode,
+      entryVersion: this.nextEntrySeq++,
+    };
+    const newAtTo: TmpDirEntry = {
+      name: dstName,
+      key: dstKey,
+      inode: srcNode,
+      entryVersion: this.nextEntrySeq++,
+    };
+    fromParent.entries.set(srcKey, newAtFrom);
+    toParent.entries.set(dstKey, newAtTo);
+    insertSortedEntry(fromParent.sortedEntries, newAtFrom);
+    insertSortedEntry(toParent.sortedEntries, newAtTo);
+
+    dstNode.parentLinks.set(parentLinkKey(fromParent.ino, srcKey), {
       parent: fromParent.ino,
-      name: srcEntry.name,
+      name: srcName,
     });
-    srcNode.parentLinks.set(parentLinkKey(toParent.ino, dstEntry.key), {
+    srcNode.parentLinks.set(parentLinkKey(toParent.ino, dstKey), {
       parent: toParent.ino,
-      name: dstEntry.name,
+      name: dstName,
     });
-    if (srcNode.kind === "directory")
-      srcNode.dirParent = { parent: toParent.ino, name: dstEntry.name };
-    if (dstNode.kind === "directory")
-      dstNode.dirParent = { parent: fromParent.ino, name: srcEntry.name };
-    this.adjustExchangeDirNlinks(fromParent, toParent, srcNode.kind, dstNode.kind);
-    fromParent.dirRevision++;
-    toParent.dirRevision++;
-    fromParent.mtimeNs = now;
-    toParent.mtimeNs = now;
+
+    if (fromParent !== toParent) {
+      if (srcNode.kind === "directory") {
+        fromParent.nlink--;
+        toParent.nlink++;
+      }
+      if (dstNode.kind === "directory") {
+        toParent.nlink--;
+        fromParent.nlink++;
+      }
+    }
+    if (srcNode.kind === "directory") srcNode.dirParent = { parent: toParent.ino, name: dstName };
+    if (dstNode.kind === "directory") dstNode.dirParent = { parent: fromParent.ino, name: srcName };
+
+    this.bumpDirectoryMeta(fromParent, now);
+    if (toParent !== fromParent) this.bumpDirectoryMeta(toParent, now);
     srcNode.ctimeNs = now;
+    srcNode.metadataSeq++;
     dstNode.ctimeNs = now;
+    dstNode.metadataSeq++;
     this.mutationSeq++;
     return {
       mutationSeq: this.mutationSeq,
       inode: this.toRecord(srcNode),
-      replacedInode: this.toRecord(dstNode),
+      exchangedInode: this.toRecord(dstNode),
     };
-  }
-
-  private adjustExchangeDirNlinks(
-    fromParent: TmpInode,
-    toParent: TmpInode,
-    srcKind: NodeKind,
-    dstKind: NodeKind,
-  ): void {
-    if (fromParent === toParent) return;
-    if (srcKind === "directory" && dstKind !== "directory") {
-      fromParent.nlink--;
-      toParent.nlink++;
-    } else if (srcKind !== "directory" && dstKind === "directory") {
-      fromParent.nlink++;
-      toParent.nlink--;
-    }
   }
 
   private validateRenameTargets(
@@ -645,8 +838,8 @@ export class TmpfsDriver implements FilesystemDriver {
     toParent: TmpInode,
     dstNode: TmpInode | undefined,
   ): void {
-    if (srcNode.kind === "directory" && this.isAncestor(srcNode, toParent)) {
-      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own subtree");
+    if (srcNode.kind === "directory" && this.isAncestor(srcNode.ino, toParent.ino)) {
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own descendant");
     }
     if (!dstNode) return;
     if (srcNode.kind === "directory" && dstNode.kind !== "directory") {
@@ -660,40 +853,44 @@ export class TmpfsDriver implements FilesystemDriver {
     }
   }
 
-  private isAncestor(candidate: TmpInode, desc: TmpInode): boolean {
-    let cur: TmpInode | undefined = desc;
-    while (cur) {
-      if (cur === candidate) return true;
-      cur = cur.dirParent ? this.inodes.get(cur.dirParent.parent) : undefined;
+  private isAncestor(possibleAncestor: InodeId, candidateDescendant: InodeId): boolean {
+    let cur: InodeId | undefined = candidateDescendant;
+    const seen = new Set<InodeId>();
+    while (cur !== undefined && !seen.has(cur)) {
+      if (cur === possibleAncestor) return true;
+      seen.add(cur);
+      const node = this.inodes.get(cur);
+      cur = node?.dirParent?.parent;
     }
     return false;
   }
 
-  private moveEntry(
+  private moveEntryWithoutDroppingLink(
     fromParent: TmpInode,
     srcEntry: TmpDirEntry,
     toParent: TmpInode,
     toKey: string,
     toName: Uint8Array,
   ): void {
-    const node = srcEntry.inode;
     const now = nowNs();
+    const node = srcEntry.inode;
     fromParent.entries.delete(srcEntry.key);
+    removeSortedEntry(fromParent.sortedEntries, srcEntry.name);
     node.parentLinks.delete(parentLinkKey(fromParent.ino, srcEntry.key));
-    if (srcEntry.name.byteLength > toName.byteLength) {
-      this.budget.release(srcEntry.name.byteLength - toName.byteLength);
-    }
-    const nextEntry: TmpDirEntry = {
+
+    const movedEntry: TmpDirEntry = {
       name: toName,
       key: toKey,
       inode: node,
       entryVersion: this.nextEntrySeq++,
     };
-    toParent.entries.set(toKey, nextEntry);
+    toParent.entries.set(toKey, movedEntry);
+    insertSortedEntry(toParent.sortedEntries, movedEntry);
     node.parentLinks.set(parentLinkKey(toParent.ino, toKey), {
       parent: toParent.ino,
       name: toName,
     });
+
     if (node.kind === "directory") {
       node.dirParent = { parent: toParent.ino, name: toName };
       if (fromParent !== toParent) {
@@ -701,12 +898,8 @@ export class TmpfsDriver implements FilesystemDriver {
         toParent.nlink++;
       }
     }
-    fromParent.dirRevision++;
-    toParent.dirRevision++;
-    fromParent.mtimeNs = now;
-    fromParent.ctimeNs = now;
-    toParent.mtimeNs = now;
-    toParent.ctimeNs = now;
+    this.bumpDirectoryMeta(fromParent, now);
+    if (toParent !== fromParent) this.bumpDirectoryMeta(toParent, now);
     node.ctimeNs = now;
     node.metadataSeq++;
   }
@@ -716,30 +909,32 @@ export class TmpfsDriver implements FilesystemDriver {
     if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
     assertUnsealedForContent(this.toRecord(node));
     const startOffset = tx.append ? node.size : tx.offset;
-    if (startOffset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative write offset");
     const len = tx.bytes.byteLength;
+    const endOffset = assertValidRange(startOffset, BigInt(len));
     if (len === 0) {
       return {
         mutationSeq: this.mutationSeq,
         inode: this.toRecord(node),
         bytesWritten: 0,
         newOffset: startOffset,
+        noMutation: true,
       };
     }
-    const endOffset = startOffset + BigInt(len);
     const firstPage = Number(startOffset / BLOCK_SIZE_BIG);
     const lastPage = Number((endOffset - 1n) / BLOCK_SIZE_BIG);
-    let newPages = 0;
+    let pagesNeeded = 0;
     for (let p = firstPage; p <= lastPage; p++) {
-      if (!node.pages.has(p)) newPages++;
+      const existing = node.pages.get(p);
+      if (!existing || existing.refs > 1) pagesNeeded++;
     }
-    this.budget.reserve(newPages * BLOCK_SIZE);
-    writeSparsePages(node.pages, startOffset, tx.bytes);
+    this.budget.reserve(pagesNeeded * BLOCK_SIZE);
+    this.writeSparseCowPages(node.pages, startOffset, tx.bytes);
     if (endOffset > node.size) node.size = endOffset;
     const now = nowNs();
     node.mtimeNs = now;
     node.ctimeNs = now;
     node.contentSeq++;
+    node.metadataSeq++;
     this.mutationSeq++;
     return {
       mutationSeq: this.mutationSeq,
@@ -753,18 +948,22 @@ export class TmpfsDriver implements FilesystemDriver {
     const node = this.requireInode(tx.inode);
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
     assertUnsealedForContent(this.toRecord(node));
-    if (tx.size < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative truncate size");
+    assertValidRange(tx.size, 0n);
     if (tx.size < node.size) {
       const keepPages = tx.size === 0n ? 0 : Number((tx.size - 1n) / BLOCK_SIZE_BIG) + 1;
-      for (const pageIdx of Array.from(node.pages.keys())) {
+      const tailOffset = Number(tx.size % BLOCK_SIZE_BIG);
+      const lastPageCow = tailOffset > 0 ? node.pages.get(keepPages - 1) : undefined;
+      if (lastPageCow && lastPageCow.refs > 1) {
+        this.budget.reserve(BLOCK_SIZE);
+      }
+      for (const [pageIdx, cow] of Array.from(node.pages.entries())) {
         if (pageIdx < keepPages) continue;
         node.pages.delete(pageIdx);
-        this.budget.release(BLOCK_SIZE);
+        this.releaseCowPage(cow);
       }
-      const tailOffset = Number(tx.size % BLOCK_SIZE_BIG);
-      if (tailOffset > 0) {
-        const lastPage = node.pages.get(keepPages - 1);
-        if (lastPage) lastPage.fill(0, tailOffset);
+      if (tailOffset > 0 && lastPageCow) {
+        const writable = this.makeWritablePage(node.pages, keepPages - 1, lastPageCow);
+        writable.bytes.fill(0, tailOffset);
       }
     }
     node.size = tx.size;
@@ -772,6 +971,7 @@ export class TmpfsDriver implements FilesystemDriver {
     node.mtimeNs = now;
     node.ctimeNs = now;
     node.contentSeq++;
+    node.metadataSeq++;
     this.mutationSeq++;
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(node) };
   }
@@ -803,6 +1003,50 @@ export class TmpfsDriver implements FilesystemDriver {
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(node) };
   }
 
+  private writeSparseCowPages(pages: Map<number, CowPage>, offset: bigint, src: Uint8Array): void {
+    let readPos = 0;
+    let pos = offset;
+    while (readPos < src.byteLength) {
+      const pageIdx = Number(pos / BLOCK_SIZE_BIG);
+      const pageOff = Number(pos % BLOCK_SIZE_BIG);
+      const chunk = Math.min(src.byteLength - readPos, BLOCK_SIZE - pageOff);
+      const existing = pages.get(pageIdx);
+      const target = this.makeWritablePage(pages, pageIdx, existing);
+      target.bytes.set(src.subarray(readPos, readPos + chunk), pageOff);
+      readPos += chunk;
+      pos += BigInt(chunk);
+    }
+  }
+
+  private makeWritablePage(
+    pages: Map<number, CowPage>,
+    pageIdx: number,
+    existing: CowPage | undefined,
+  ): CowPage {
+    if (!existing) {
+      const fresh: CowPage = { bytes: new Uint8Array(BLOCK_SIZE), refs: 1 };
+      pages.set(pageIdx, fresh);
+      return fresh;
+    }
+    if (existing.refs === 1) return existing;
+    const copy: CowPage = { bytes: new Uint8Array(existing.bytes), refs: 1 };
+    pages.set(pageIdx, copy);
+    this.releaseCowPage(existing);
+    return copy;
+  }
+
+  private releaseCowPage(cow: CowPage): void {
+    cow.refs--;
+    if (cow.refs <= 0) this.budget.release(BLOCK_SIZE);
+  }
+
+  private bumpDirectoryMeta(dir: TmpInode, now: bigint): void {
+    dir.dirRevision++;
+    dir.metadataSeq++;
+    dir.mtimeNs = now;
+    dir.ctimeNs = now;
+  }
+
   private createInode(kind: NodeKind, mode: number, uid: number, gid: number): TmpInode {
     const ino = this.nextIno++;
     const now = nowNs();
@@ -813,7 +1057,7 @@ export class TmpfsDriver implements FilesystemDriver {
       mode: mode & 0o7777,
       uid,
       gid,
-      nlink: kind === "directory" ? 1n : 0n, // attachEntry adds +1 link
+      nlink: kind === "directory" ? 1n : 0n,
       size: 0n,
       atimeNs: now,
       mtimeNs: now,
@@ -827,6 +1071,7 @@ export class TmpfsDriver implements FilesystemDriver {
       revisionRefs: 0,
       pages: new Map(),
       entries: new Map(),
+      sortedEntries: [],
       dirParent: undefined,
       parentLinks: new Map(),
       symlinkTarget: undefined,
@@ -838,10 +1083,10 @@ export class TmpfsDriver implements FilesystemDriver {
   private attachEntry(parent: TmpInode, key: string, name: Uint8Array, child: TmpInode): bigint {
     const seq = this.nextEntrySeq++;
     const now = nowNs();
-    parent.entries.set(key, { name, key, inode: child, entryVersion: seq });
-    parent.dirRevision++;
-    parent.mtimeNs = now;
-    parent.ctimeNs = now;
+    const entry: TmpDirEntry = { name, key, inode: child, entryVersion: seq };
+    parent.entries.set(key, entry);
+    insertSortedEntry(parent.sortedEntries, entry);
+    this.bumpDirectoryMeta(parent, now);
     child.nlink++;
     child.parentLinks.set(parentLinkKey(parent.ino, key), { parent: parent.ino, name });
     if (child.kind === "directory") {
@@ -855,9 +1100,8 @@ export class TmpfsDriver implements FilesystemDriver {
     const now = nowNs();
     const child = entry.inode;
     parent.entries.delete(entry.key);
-    parent.dirRevision++;
-    parent.mtimeNs = now;
-    parent.ctimeNs = now;
+    removeSortedEntry(parent.sortedEntries, entry.name);
+    this.bumpDirectoryMeta(parent, now);
     this.budget.release(ENTRY_OVERHEAD_BYTES + entry.name.byteLength);
     child.parentLinks.delete(parentLinkKey(parent.ino, entry.key));
     if (child.kind === "directory") {
@@ -880,15 +1124,18 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   private releaseNodeMemory(node: TmpInode): void {
-    const dataBytes = node.pages.size * BLOCK_SIZE;
+    for (const cow of node.pages.values()) {
+      this.releaseCowPage(cow);
+    }
+    node.pages.clear();
     const linkBytes = node.symlinkTarget ? node.symlinkTarget.byteLength : 0;
     let entryBytes = 0;
     for (const entry of node.entries.values()) {
       entryBytes += ENTRY_OVERHEAD_BYTES + entry.name.byteLength;
     }
-    node.pages.clear();
     node.entries.clear();
-    this.budget.release(INODE_OVERHEAD_BYTES + dataBytes + linkBytes + entryBytes);
+    node.sortedEntries.length = 0;
+    this.budget.release(INODE_OVERHEAD_BYTES + linkBytes + entryBytes);
   }
 
   private requireInode(inode: InodeId): TmpInode {
@@ -940,7 +1187,7 @@ export class TmpfsDriver implements FilesystemDriver {
 }
 
 function readSparsePages(
-  pages: ReadonlyMap<number, Uint8Array>,
+  pages: ReadonlyMap<number, CowPage>,
   offset: bigint,
   into: Uint8Array,
   length: number,
@@ -951,28 +1198,10 @@ function readSparsePages(
     const pageIdx = Number(pos / BLOCK_SIZE_BIG);
     const pageOff = Number(pos % BLOCK_SIZE_BIG);
     const chunk = Math.min(length - written, BLOCK_SIZE - pageOff);
-    const page = pages.get(pageIdx);
-    if (page) into.set(page.subarray(pageOff, pageOff + chunk), written);
+    const cow = pages.get(pageIdx);
+    if (cow) into.set(cow.bytes.subarray(pageOff, pageOff + chunk), written);
     else into.fill(0, written, written + chunk);
     written += chunk;
-    pos += BigInt(chunk);
-  }
-}
-
-function writeSparsePages(pages: Map<number, Uint8Array>, offset: bigint, src: Uint8Array): void {
-  let readPos = 0;
-  let pos = offset;
-  while (readPos < src.byteLength) {
-    const pageIdx = Number(pos / BLOCK_SIZE_BIG);
-    const pageOff = Number(pos % BLOCK_SIZE_BIG);
-    const chunk = Math.min(src.byteLength - readPos, BLOCK_SIZE - pageOff);
-    let page = pages.get(pageIdx);
-    if (!page) {
-      page = new Uint8Array(BLOCK_SIZE);
-      pages.set(pageIdx, page);
-    }
-    page.set(src.subarray(readPos, readPos + chunk), pageOff);
-    readPos += chunk;
     pos += BigInt(chunk);
   }
 }

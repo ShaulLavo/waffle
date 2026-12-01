@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "./errno.js";
 import {
+  MAX_DIR_PAGE_ENTRIES,
   NAME_MAX,
   PATH_MAX,
   type BytePath,
@@ -158,21 +159,47 @@ export function parseDecimalUint(bytes: Uint8Array, maxDigits = 10): number | un
     if (i === 0 && ch === 0x30 && bytes.byteLength > 1) return undefined;
     value = value * 10 + (ch - 0x30);
   }
-  return value;
+  return Number.isSafeInteger(value) ? value : undefined;
 }
 
-/** Slice a sorted entry array into a bounded DirectoryPage with an opaque cookie. */
-export function sliceDirectoryPage(
-  entries: readonly DirectoryEntry[],
+/** Clamp requested directory page size to [1, MAX_DIR_PAGE_ENTRIES]. */
+export function clampDirPageLimit(limit: number): number {
+  if (!Number.isFinite(limit) || limit < 1) return 1;
+  return Math.min(Math.floor(limit), MAX_DIR_PAGE_ENTRIES);
+}
+
+/** Binary search for the first index whose entry name is strictly greater than `afterName`. */
+export function findFirstIndexAfter<T>(
+  sorted: readonly T[],
+  getName: (item: T) => Uint8Array,
+  afterName: Uint8Array | undefined,
+): number {
+  if (!afterName) return 0;
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareBytes(getName(sorted[mid]!), afterName) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Paginate a byte-sorted directory entry array using key-based continuation. */
+export function sliceSortedDirectoryPage(
+  sorted: readonly DirectoryEntry[],
   cursor: DirectoryCursor,
   limit: number,
 ): DirectoryPage {
-  const start = Number(cursor.cookie);
-  if (start < 0 || start >= entries.length) {
-    return { entries: [], nextCookie: undefined, done: true };
-  }
-  const slice = entries.slice(start, start + Math.max(1, limit));
-  const next = start + slice.length;
-  const done = next >= entries.length;
-  return { entries: slice, nextCookie: done ? undefined : BigInt(next), done };
+  const maxItems = clampDirPageLimit(limit);
+  const start = findFirstIndexAfter(sorted, (entry) => entry.name, cursor.afterName);
+  if (start >= sorted.length) return { entries: [], nextCursor: undefined, done: true };
+  const slice = sorted.slice(start, start + maxItems);
+  const done = start + slice.length >= sorted.length;
+  const last = slice[slice.length - 1]!;
+  return {
+    entries: slice,
+    nextCursor: done ? undefined : { afterName: new Uint8Array(last.name) },
+    done,
+  };
 }

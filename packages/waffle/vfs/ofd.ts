@@ -18,9 +18,11 @@ import {
   type PathStat,
   type SyncResult,
 } from "./types.js";
-import type { VfsWatchManager } from "./watch.js";
+import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
+
+let nextFdId = 1n;
 
 export interface VfsOpenFile {
   readonly ofdId: bigint;
@@ -65,13 +67,22 @@ export interface SharedOfdState {
   readonly append: boolean;
   readonly syncOnWrite: boolean;
   readonly ptyHandle: DevfsPtyHandle | undefined;
+  /** Optional captured image lease (used when opening /proc/<pid>/exe). */
+  readonly imageRevision: ContentRoot | undefined;
+  readonly onReleaseImageLease?: () => Promise<void>;
   offset: bigint;
   refs: number;
+  inFlightOps: number;
+  closingFinal: boolean;
+  finalReleaseDone: boolean;
+  cursorChain: Promise<void>;
 }
 
 export interface OfdHost {
   readonly locks: VfsLockManager;
   readonly watches: VfsWatchManager;
+  runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
+  emitWatchMutation(event: MutationWatchEvent): Promise<void>;
   releaseMountRef(mountId: MountId): Promise<void>;
 }
 
@@ -109,76 +120,142 @@ export function toPathStat(record: InodeRecord, entryVersion: string): PathStat 
   };
 }
 
+function runOnCursorQueue<T>(shared: SharedOfdState, fn: () => Promise<T>): Promise<T> {
+  const result = shared.cursorChain.then(fn, fn);
+  shared.cursorChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
+  if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return;
+  shared.finalReleaseDone = true;
+  let closeError: unknown;
+  try {
+    await shared.ptyHandle?.close();
+  } catch (err) {
+    closeError = err;
+  } finally {
+    if (shared.onReleaseImageLease) {
+      await shared.onReleaseImageLease();
+    } else if (shared.imageRevision) {
+      shared.mount.driver.releaseRevision(shared.imageRevision);
+    }
+    shared.mount.driver.releaseOpen(shared.inode);
+    await host.releaseMountRef(shared.mount.id);
+  }
+  if (closeError !== undefined) throw closeError;
+}
+
 export function createOpenFileHandle(
   host: OfdHost,
   shared: SharedOfdState,
   caller: CallerContext,
 ): VfsOpenFile {
+  const fdId = nextFdId++;
   let closed = false;
   const ensureOpen = () => {
     if (closed) throw new VfsErrnoError(Errno.EBADF, "File descriptor is closed");
   };
-  const lockTarget = () => ({ dev: shared.mount.driver.devId, ino: shared.inode });
-  const lockHolder = () => ({ pid: caller.pid, ofdId: shared.id });
+  const lockTarget = () => ({ volumeId: shared.mount.driver.volumeId, ino: shared.inode });
+  const lockHolder = () => ({ pid: caller.pid, ofdId: shared.id, fdId });
+
+  const withInFlight = async <T>(fn: () => Promise<T>): Promise<T> => {
+    ensureOpen();
+    shared.inFlightOps++;
+    try {
+      return await fn();
+    } finally {
+      shared.inFlightOps--;
+      if (shared.closingFinal && shared.inFlightOps === 0) {
+        await finishFinalOfdRelease(host, shared);
+      }
+    }
+  };
 
   return {
     ofdId: shared.id,
     mountId: shared.mount.id,
     inode: shared.inode,
-    stat: async () => {
+    stat: () =>
+      withInFlight(async () => {
+        const rec = await shared.mount.driver.getattr(caller, shared.inode);
+        return toInodeStat(rec);
+      }),
+    read: (into, opts) => {
       ensureOpen();
-      const rec = await shared.mount.driver.getattr(caller, shared.inode);
-      return toInodeStat(rec);
+      if (shared.access === "write") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
+      }
+      if (opts?.offset !== undefined) {
+        return withInFlight(() => readFromOfd(shared, caller, into, opts.offset!));
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, async () => {
+          if (shared.ptyHandle) return shared.ptyHandle.read(into);
+          const n = await readFromOfd(shared, caller, into, shared.offset);
+          shared.offset += BigInt(n);
+          return n;
+        }),
+      );
     },
-    read: async (into, opts) => {
+    write: (bytes, opts) => {
       ensureOpen();
-      if (shared.access === "write") throw new VfsErrnoError(Errno.EBADF, "Not open for reading");
-      if (shared.ptyHandle) return shared.ptyHandle.read(into);
-      const offset = opts?.offset ?? shared.offset;
-      const n = await shared.mount.driver.readRange(caller, shared.inode, offset, into);
-      if (opts?.offset === undefined) shared.offset += BigInt(n);
-      return n;
+      if (opts?.offset !== undefined) {
+        return withInFlight(() => writeToOfd(host, shared, caller, bytes, opts.offset));
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, () => writeToOfd(host, shared, caller, bytes, undefined)),
+      );
     },
-    write: async (bytes, opts) => {
-      ensureOpen();
-      return writeToOfd(host, shared, caller, bytes, opts?.offset);
-    },
-    seek: async (offset, whence) => {
-      ensureOpen();
-      const rec = await shared.mount.driver.getattr(caller, shared.inode);
-      let next = offset;
-      if (whence === "current") next = shared.offset + offset;
-      else if (whence === "end") next = rec.size + offset;
-      if (next < 0n) throw new VfsErrnoError(Errno.EINVAL, "Seek before start of file");
-      shared.offset = next;
-      return next;
-    },
-    truncate: async (size) => {
-      ensureOpen();
-      if (shared.access === "read") throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
-      assertWritableMount(shared.mount.flags);
-      const applied = await shared.mount.driver.apply(caller, {
-        kind: "truncate",
-        inode: shared.inode,
-        size,
-      });
-      if (!applied.inode) return;
-      await host.watches.emitMutation({
-        mountId: shared.mount.id,
-        driver: shared.mount.driver,
-        mutation: applied.mutationSeq,
-        kind: "modify",
-        entryKind: applied.inode.kind,
-        file: applied.inode.fileIdentity,
-        inode: shared.inode,
-      });
-    },
-    sync: async () => {
-      ensureOpen();
-      const res = await shared.mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
-      if (res.kind === "durable") host.watches.emitDurable(shared.mount.id, res);
-      return res;
-    },
+    seek: (offset, whence) =>
+      withInFlight(() =>
+        runOnCursorQueue(shared, async () => {
+          const size = shared.imageRevision
+            ? shared.imageRevision.size
+            : (await shared.mount.driver.getattr(caller, shared.inode)).size;
+          let next = offset;
+          if (whence === "current") next = shared.offset + offset;
+          else if (whence === "end") next = size + offset;
+          if (next < 0n) throw new VfsErrnoError(Errno.EINVAL, "Seek before start of file");
+          shared.offset = next;
+          return next;
+        }),
+      ),
+    truncate: (size) =>
+      withInFlight(async () => {
+        if (shared.access === "read") {
+          throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
+        }
+        assertWritableMount(shared.mount.flags);
+        await host.runSerializedMutation(async () => {
+          const applied = await shared.mount.driver.apply(caller, {
+            kind: "truncate",
+            inode: shared.inode,
+            size,
+          });
+          if (!applied.inode) return;
+          await host.emitWatchMutation({
+            mountId: shared.mount.id,
+            driver: shared.mount.driver,
+            mutation: applied.mutationSeq,
+            kind: "modify",
+            entryKind: applied.inode.kind,
+            file: applied.inode.fileIdentity,
+            inode: shared.inode,
+          });
+        });
+      }),
+    sync: () =>
+      withInFlight(async () => {
+        const res = await shared.mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
+        if (res.kind === "durable") {
+          host.watches.emitDurableForDriver(shared.mount.driver, res);
+        }
+        return res;
+      }),
     lock: async (request) => {
       ensureOpen();
       validateLockAccess(shared.access, request);
@@ -196,14 +273,12 @@ export function createOpenFileHandle(
     close: async () => {
       if (closed) return;
       closed = true;
-      // POSIX rule (§4): closing ANY FD for an inode releases that process's POSIX record locks.
-      host.locks.releasePosixLocksForProcessOnInode(lockTarget(), caller.pid);
+      host.locks.releaseOnFdClose(lockTarget(), lockHolder());
       shared.refs--;
       if (shared.refs > 0) return;
       host.locks.releaseAllForOfd(lockTarget(), shared.id);
-      await shared.ptyHandle?.close();
-      shared.mount.driver.releaseOpen(shared.inode);
-      await host.releaseMountRef(shared.mount.id);
+      shared.closingFinal = true;
+      await finishFinalOfdRelease(host, shared);
     },
   };
 }
@@ -216,6 +291,19 @@ function validateLockAccess(access: OpenOptions["access"], request: LockRequest)
   if (request.type === "exclusive" && access === "read") {
     throw new VfsErrnoError(Errno.EBADF, "Write lock requires writable descriptor");
   }
+}
+
+async function readFromOfd(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  into: Uint8Array,
+  offset: bigint,
+): Promise<number> {
+  if (shared.ptyHandle) return shared.ptyHandle.read(into);
+  if (shared.imageRevision) {
+    return readFromRevision(shared.mount.driver, shared.imageRevision, into, offset);
+  }
+  return shared.mount.driver.readRange(caller, shared.inode, offset, into);
 }
 
 async function writeToOfd(
@@ -236,31 +324,38 @@ async function writeToOfd(
   assertWritableMount(shared.mount.flags);
   const useAppend = explicitOffset === undefined && shared.append;
   const offset = explicitOffset ?? shared.offset;
-  const applied = await shared.mount.driver.apply(caller, {
-    kind: "write",
-    inode: shared.inode,
-    offset,
-    bytes,
-    append: useAppend,
-  });
-  const written = applied.bytesWritten ?? 0;
-  if (explicitOffset === undefined) {
-    shared.offset = applied.newOffset ?? shared.offset + BigInt(written);
-  }
-  if (shared.syncOnWrite) {
-    const synced = await shared.mount.driver.sync(applied.mutationSeq);
-    if (synced.kind === "durable") host.watches.emitDurable(shared.mount.id, synced);
-  }
-  if (applied.inode && written > 0) {
-    await host.watches.emitMutation({
-      mountId: shared.mount.id,
-      driver: shared.mount.driver,
-      mutation: applied.mutationSeq,
-      kind: "modify",
-      entryKind: applied.inode.kind,
-      file: applied.inode.fileIdentity,
+
+  const { written, mutationSeq } = await host.runSerializedMutation(async () => {
+    const applied = await shared.mount.driver.apply(caller, {
+      kind: "write",
       inode: shared.inode,
+      offset,
+      bytes,
+      append: useAppend,
     });
+    const count = applied.bytesWritten ?? 0;
+    if (explicitOffset === undefined) {
+      shared.offset = applied.newOffset ?? shared.offset + BigInt(count);
+    }
+    if (applied.inode && count > 0 && !applied.noMutation) {
+      await host.emitWatchMutation({
+        mountId: shared.mount.id,
+        driver: shared.mount.driver,
+        mutation: applied.mutationSeq,
+        kind: "modify",
+        entryKind: applied.inode.kind,
+        file: applied.inode.fileIdentity,
+        inode: shared.inode,
+      });
+    }
+    return { written: count, mutationSeq: applied.mutationSeq };
+  });
+
+  if (shared.syncOnWrite) {
+    const synced = await shared.mount.driver.sync(mutationSeq);
+    if (synced.kind === "durable") {
+      host.watches.emitDurableForDriver(shared.mount.driver, synced);
+    }
   }
   return written;
 }
@@ -269,6 +364,7 @@ export function createRevisionReader(
   driver: FilesystemDriver,
   record: InodeRecord,
   revision: ContentRoot,
+  onRelease: () => Promise<void>,
 ): VfsRevisionReader {
   let closed = false;
   return {
@@ -280,36 +376,52 @@ export function createRevisionReader(
     size: revision.size,
     read: async (into, offset) => {
       if (closed) throw new VfsErrnoError(Errno.EBADF, "Revision reader closed");
-      if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
-      if (into.byteLength === 0 || offset >= revision.size) return 0;
-      const available = revision.size - offset;
-      const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
-      const startPage = offset / BLOCK_SIZE_BIG;
-      const endPage = (offset + BigInt(toRead) - 1n) / BLOCK_SIZE_BIG;
-      const pages = await driver.readPages(revision, startPage, Number(endPage - startPage) + 1);
-      return copyFromPages(pages, offset, into, toRead);
+      return readFromRevision(driver, revision, into, offset);
     },
     close: async () => {
       if (closed) return;
       closed = true;
-      driver.releaseRevision(revision);
+      try {
+        driver.releaseRevision(revision);
+      } finally {
+        await onRelease();
+      }
     },
   };
+}
+
+async function readFromRevision(
+  driver: FilesystemDriver,
+  revision: ContentRoot,
+  into: Uint8Array,
+  offset: bigint,
+): Promise<number> {
+  if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
+  if (into.byteLength === 0 || offset >= revision.size) return 0;
+  const available = revision.size - offset;
+  const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
+  const startPage = offset / BLOCK_SIZE_BIG;
+  const endPage = (offset + BigInt(toRead) - 1n) / BLOCK_SIZE_BIG;
+  const pages = await driver.readPages(revision, startPage, Number(endPage - startPage) + 1);
+  return copyFromPages(pages, offset, into, toRead);
 }
 
 function copyFromPages(
   pages: readonly Uint8Array[],
   offset: bigint,
   into: Uint8Array,
-  toRead: number,
+  length: number,
 ): number {
   let written = 0;
   let pos = offset;
-  for (const page of pages) {
-    if (written >= toRead) break;
+  const firstPage = offset / BLOCK_SIZE_BIG;
+  while (written < length) {
+    const pageIdx = Number(pos / BLOCK_SIZE_BIG - firstPage);
     const pageOff = Number(pos % BLOCK_SIZE_BIG);
-    const chunk = Math.min(toRead - written, BLOCK_SIZE - pageOff);
-    into.set(page.subarray(pageOff, pageOff + chunk), written);
+    const chunk = Math.min(length - written, BLOCK_SIZE - pageOff);
+    const page = pages[pageIdx];
+    if (page) into.set(page.subarray(pageOff, pageOff + chunk), written);
+    else into.fill(0, written, written + chunk);
     written += chunk;
     pos += BigInt(chunk);
   }

@@ -1,4 +1,11 @@
-import { parseDecimalUint, sliceDirectoryPage } from "./bytes.js";
+import {
+  bytesEqual,
+  clampDirPageLimit,
+  compareBytes,
+  findFirstIndexAfter,
+  parseDecimalUint,
+  sliceSortedDirectoryPage,
+} from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
@@ -11,6 +18,7 @@ import type {
   InodeId,
   InodeRecord,
   LookupResult,
+  NodeKind,
   ParentLink,
   PreparedMutation,
   ReadlinkResult,
@@ -19,7 +27,6 @@ import type {
 } from "./types.js";
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
 const MAX_CRYPTO_CHUNK = 65_536;
 
 export interface DevfsPtyHandle {
@@ -29,8 +36,17 @@ export interface DevfsPtyHandle {
   close(): Promise<void>;
 }
 
+export interface DevfsPtsDescriptor {
+  readonly id: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly mode?: number;
+  readonly generation?: bigint;
+}
+
 export interface DevfsHooks {
-  listPtsIds?(): readonly number[];
+  listPts?(): readonly DevfsPtsDescriptor[];
+  statPts?(ptsId: number): DevfsPtsDescriptor | undefined;
   openPtmx?(context: CallerContext): Promise<DevfsPtyHandle>;
   openPts?(context: CallerContext, ptsId: number): Promise<DevfsPtyHandle>;
 }
@@ -42,6 +58,80 @@ const INO_URANDOM = 4n;
 const INO_PTMX = 5n;
 const INO_PTS_DIR = 6n;
 const INO_PTS_BASE = 1000n;
+const MAX_PTS_ID = 0x0fff_ffff;
+
+interface StaticDevEntry {
+  readonly nameBytes: Uint8Array;
+  readonly ino: InodeId;
+  readonly kind: NodeKind;
+  readonly mode: number;
+  readonly nlink: bigint;
+  readonly deviceId: string | undefined;
+  readonly versionTag: string;
+}
+
+/** Single byte-keyed static device table kept in canonical byte-lexicographic order. */
+const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
+  {
+    nameBytes: utf8Encoder.encode("null"),
+    ino: INO_NULL,
+    kind: "device",
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: "null",
+    versionTag: "dev:null",
+  },
+  {
+    nameBytes: utf8Encoder.encode("ptmx"),
+    ino: INO_PTMX,
+    kind: "device",
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: "ptmx",
+    versionTag: "dev:ptmx",
+  },
+  {
+    nameBytes: utf8Encoder.encode("pts"),
+    ino: INO_PTS_DIR,
+    kind: "directory",
+    mode: 0o755,
+    nlink: 2n,
+    deviceId: undefined,
+    versionTag: "dev:pts",
+  },
+  {
+    nameBytes: utf8Encoder.encode("urandom"),
+    ino: INO_URANDOM,
+    kind: "device",
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: "urandom",
+    versionTag: "dev:urandom",
+  },
+  {
+    nameBytes: utf8Encoder.encode("zero"),
+    ino: INO_ZERO,
+    kind: "device",
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: "zero",
+    versionTag: "dev:zero",
+  },
+];
+
+const STATIC_ROOT_DIR_ENTRIES: readonly DirectoryEntry[] = STATIC_ROOT_ENTRIES.map((def) => ({
+  name: def.nameBytes,
+  ino: def.ino,
+  kind: def.kind,
+}));
+
+const STATIC_BY_INO = new Map<InodeId, StaticDevEntry>(
+  STATIC_ROOT_ENTRIES.map((def) => [def.ino, def]),
+);
+
+const PTS_NAME_BYTES = utf8Encoder.encode("pts");
+
+let nextDevfsId = 1;
 
 /** Virtual /dev filesystem: null, zero, urandom, and ptmx/pts hooks (Spec Section 4.3). */
 export class DevfsDriver implements FilesystemDriver {
@@ -61,8 +151,9 @@ export class DevfsDriver implements FilesystemDriver {
       readonly hooks?: DevfsHooks;
     } = {},
   ) {
-    this.volumeId = options.volumeId ?? "devfs";
-    this.devId = options.devId ?? 3n;
+    const seq = nextDevfsId++;
+    this.volumeId = options.volumeId ?? `devfs-${seq}`;
+    this.devId = options.devId ?? 0x4000n + BigInt(seq);
     this.hooks = options.hooks ?? {};
   }
 
@@ -77,17 +168,16 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async getattr(_context: CallerContext, inode: InodeId): Promise<InodeRecord> {
-    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 3n);
-    if (inode === INO_PTS_DIR) return this.makeRecord(INO_PTS_DIR, "directory", 0o755, 2n);
-    if (inode === INO_NULL) return this.makeRecord(INO_NULL, "device", 0o666, 1n, "null");
-    if (inode === INO_ZERO) return this.makeRecord(INO_ZERO, "device", 0o666, 1n, "zero");
-    if (inode === INO_URANDOM) return this.makeRecord(INO_URANDOM, "device", 0o666, 1n, "urandom");
-    if (inode === INO_PTMX) return this.makeRecord(INO_PTMX, "device", 0o666, 1n, "ptmx");
+    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
+    const def = STATIC_BY_INO.get(inode);
+    if (def) {
+      return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
+    }
     if (inode >= INO_PTS_BASE) {
       const ptsId = Number(inode - INO_PTS_BASE);
-      const ids = this.hooks.listPtsIds?.() ?? [];
-      if (!ids.includes(ptsId)) throw new VfsErrnoError(Errno.ENOENT, "PTY slave does not exist");
-      return this.makeRecord(inode, "device", 0o620, 1n, `pts/${ptsId}`);
+      const pts = this.resolvePts(ptsId);
+      if (!pts) throw new VfsErrnoError(Errno.ENOENT, "PTY slave does not exist");
+      return this.makePtsRecord(pts);
     }
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
   }
@@ -119,8 +209,9 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async writeDevice(_context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number> {
-    if (inode === INO_NULL || inode === INO_ZERO) return bytes.byteLength;
-    if (inode === INO_URANDOM) return bytes.byteLength;
+    if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM) {
+      return bytes.byteLength;
+    }
     throw new VfsErrnoError(Errno.EINVAL, "Device requires open resource handle");
   }
 
@@ -145,7 +236,13 @@ export class DevfsDriver implements FilesystemDriver {
     cursor: DirectoryCursor,
     limit: number,
   ): Promise<DirectoryPage> {
-    return sliceDirectoryPage(this.listEntries(inode), cursor, limit);
+    if (inode === INO_ROOT) {
+      return sliceSortedDirectoryPage(STATIC_ROOT_DIR_ENTRIES, cursor, limit);
+    }
+    if (inode === INO_PTS_DIR) {
+      return this.pagePtsEntries(cursor, limit);
+    }
+    throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
 
   async apply(_context: CallerContext, _tx: PreparedMutation): Promise<AppliedMutation> {
@@ -165,84 +262,94 @@ export class DevfsDriver implements FilesystemDriver {
   releaseOpen(): void {}
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
-    if (inode === INO_PTS_DIR) return { parent: INO_ROOT, name: utf8Encoder.encode("pts") };
+    if (inode === INO_PTS_DIR) return { parent: INO_ROOT, name: new Uint8Array(PTS_NAME_BYTES) };
     return undefined;
   }
 
-  async getParentLinks(): Promise<readonly ParentLink[]> {
-    return [];
+  async getParentLinks(): Promise<{
+    readonly links: readonly ParentLink[];
+    readonly truncated: boolean;
+  }> {
+    return { links: [], truncated: false };
   }
 
   async release(): Promise<void> {}
 
   private lookupRoot(name: Uint8Array): LookupResult | undefined {
-    const text = utf8Decoder.decode(name);
-    if (text === "null")
+    for (const def of STATIC_ROOT_ENTRIES) {
+      if (!bytesEqual(name, def.nameBytes)) continue;
       return {
-        inode: this.makeRecord(INO_NULL, "device", 0o666, 1n, "null"),
-        entryVersion: "dev:null",
+        inode: this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId),
+        entryVersion: def.versionTag,
       };
-    if (text === "zero")
-      return {
-        inode: this.makeRecord(INO_ZERO, "device", 0o666, 1n, "zero"),
-        entryVersion: "dev:zero",
-      };
-    if (text === "urandom")
-      return {
-        inode: this.makeRecord(INO_URANDOM, "device", 0o666, 1n, "urandom"),
-        entryVersion: "dev:urandom",
-      };
-    if (text === "ptmx")
-      return {
-        inode: this.makeRecord(INO_PTMX, "device", 0o666, 1n, "ptmx"),
-        entryVersion: "dev:ptmx",
-      };
-    if (text === "pts")
-      return {
-        inode: this.makeRecord(INO_PTS_DIR, "directory", 0o755, 2n),
-        entryVersion: "dev:pts",
-      };
+    }
     return undefined;
   }
 
   private lookupPts(name: Uint8Array): LookupResult | undefined {
-    const ptsId = parseDecimalUint(name, 6);
-    if (ptsId === undefined) return undefined;
-    const ids = this.hooks.listPtsIds?.() ?? [];
-    if (!ids.includes(ptsId)) return undefined;
-    const ino = INO_PTS_BASE + BigInt(ptsId);
+    const ptsId = parseDecimalUint(name, 9);
+    if (ptsId === undefined || ptsId > MAX_PTS_ID) return undefined;
+    const pts = this.resolvePts(ptsId);
+    if (!pts) return undefined;
+    const gen = pts.generation ?? 1n;
     return {
-      inode: this.makeRecord(ino, "device", 0o620, 1n, `pts/${ptsId}`),
-      entryVersion: `dev:pts:${ptsId}`,
+      inode: this.makePtsRecord(pts),
+      entryVersion: `dev:pts:${pts.id}:${gen.toString(16)}`,
     };
   }
 
-  private listEntries(inode: InodeId): DirectoryEntry[] {
-    if (inode === INO_ROOT) {
-      return [
-        { name: utf8Encoder.encode("null"), ino: INO_NULL, kind: "device" },
-        { name: utf8Encoder.encode("ptmx"), ino: INO_PTMX, kind: "device" },
-        { name: utf8Encoder.encode("pts"), ino: INO_PTS_DIR, kind: "directory" },
-        { name: utf8Encoder.encode("urandom"), ino: INO_URANDOM, kind: "device" },
-        { name: utf8Encoder.encode("zero"), ino: INO_ZERO, kind: "device" },
-      ];
-    }
-    if (inode === INO_PTS_DIR) {
-      const ids = this.hooks.listPtsIds?.() ?? [];
-      return ids.map((id) => ({
-        name: utf8Encoder.encode(String(id)),
-        ino: INO_PTS_BASE + BigInt(id),
-        kind: "device" as const,
-      }));
-    }
-    throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+  private resolvePts(ptsId: number): DevfsPtsDescriptor | undefined {
+    if (!Number.isInteger(ptsId) || ptsId < 0 || ptsId > MAX_PTS_ID) return undefined;
+    if (this.hooks.statPts) return this.hooks.statPts(ptsId);
+    const list = this.hooks.listPts?.();
+    if (!list) return undefined;
+    return list.find((item) => item.id === ptsId);
+  }
+
+  private pagePtsEntries(cursor: DirectoryCursor, limit: number): DirectoryPage {
+    const maxItems = clampDirPageLimit(limit);
+    const list = this.hooks.listPts?.() ?? [];
+    const sorted = Array.from(list, (item) => ({
+      name: utf8Encoder.encode(String(item.id)),
+      ino: INO_PTS_BASE + BigInt(item.id),
+      kind: "device" as const,
+    })).sort((a, b) => compareBytes(a.name, b.name));
+    const start = findFirstIndexAfter(sorted, (entry) => entry.name, cursor.afterName);
+    if (start >= sorted.length) return { entries: [], nextCursor: undefined, done: true };
+    const entries = sorted.slice(start, start + maxItems);
+    const done = start + entries.length >= sorted.length;
+    return {
+      entries,
+      nextCursor: done
+        ? undefined
+        : { afterName: new Uint8Array(entries[entries.length - 1]!.name) },
+      done,
+    };
+  }
+
+  private makePtsRecord(pts: DevfsPtsDescriptor): InodeRecord {
+    const ino = INO_PTS_BASE + BigInt(pts.id);
+    const gen = pts.generation ?? 1n;
+    return this.makeRecord(
+      ino,
+      "device",
+      pts.mode ?? 0o620,
+      pts.uid,
+      pts.gid,
+      1n,
+      gen,
+      `pts/${pts.id}`,
+    );
   }
 
   private makeRecord(
     ino: InodeId,
-    kind: InodeRecord["kind"],
+    kind: NodeKind,
     mode: number,
+    uid: number,
+    gid: number,
     nlink: bigint,
+    generation: bigint,
     deviceId?: string,
   ): InodeRecord {
     return {
@@ -250,30 +357,30 @@ export class DevfsDriver implements FilesystemDriver {
       dev: this.devId,
       kind,
       mode,
-      uid: 0,
-      gid: 0,
+      uid,
+      gid,
       nlink,
       size: 0n,
       blocks: 0n,
       atimeNs: this.bootTimeNs,
       mtimeNs: this.bootTimeNs,
       ctimeNs: this.bootTimeNs,
-      fileIdentity: `${this.volumeId}:${ino.toString(16)}`,
-      contentVersion: `dev:c:${ino.toString(16)}`,
-      metadataVersion: `dev:m:${ino.toString(16)}`,
+      fileIdentity: `${this.volumeId}:${ino.toString(16)}:${generation.toString(16)}`,
+      contentVersion: `dev:c:${generation.toString(16)}`,
+      metadataVersion: `dev:m:${generation.toString(16)}`,
       dirRevision: 1n,
       inodeSealed: true,
-      treeSealed: kind === "directory",
-      deviceId,
+      treeSealed: true,
+      ...(deviceId !== undefined ? { deviceId } : {}),
     };
   }
 }
 
-function fillRandomBounded(into: Uint8Array): void {
+function fillRandomBounded(target: Uint8Array): void {
   let offset = 0;
-  while (offset < into.byteLength) {
-    const chunk = Math.min(MAX_CRYPTO_CHUNK, into.byteLength - offset);
-    crypto.getRandomValues(into.subarray(offset, offset + chunk));
+  while (offset < target.byteLength) {
+    const chunk = Math.min(MAX_CRYPTO_CHUNK, target.byteLength - offset);
+    crypto.getRandomValues(target.subarray(offset, offset + chunk));
     offset += chunk;
   }
 }
