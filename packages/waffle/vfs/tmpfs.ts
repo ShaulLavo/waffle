@@ -1,10 +1,4 @@
-import {
-  bytesToKey,
-  clampDirPageLimit,
-  compareBytes,
-  findFirstIndexAfter,
-  validateEntryName,
-} from "./bytes.js";
+import { RetainedDirCursorTable, bytesToKey, compareBytes, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import { assertUnsealedDirectory, assertUnsealedForContent } from "./permissions.js";
 import {
@@ -15,7 +9,6 @@ import {
   type CallerContext,
   type ContentRoot,
   type DirectoryCursor,
-  type DirectoryEntry,
   type DirectoryPage,
   type EntryVersion,
   type FilesystemDriver,
@@ -117,11 +110,6 @@ interface PinnedRevision {
   readonly pages: Map<number, CowPage>;
 }
 
-interface ActiveDirCursor {
-  readonly inode: InodeId;
-  afterName: Uint8Array | undefined;
-}
-
 export interface TmpfsDriverOptions {
   readonly volumeId?: VolumeId;
   readonly devId?: bigint;
@@ -187,13 +175,12 @@ export class TmpfsDriver implements FilesystemDriver {
   private readonly budget: TmpfsBudget;
   private readonly inodes = new Map<InodeId, TmpInode>();
   private readonly revisions = new Map<bigint, PinnedRevision>();
-  private readonly dirCursors = new Map<number, ActiveDirCursor>();
+  private readonly dirCursors = new RetainedDirCursorTable();
   private readonly incarnationPrefix: string;
   private nextIno = 2n;
   private mutationSeq = 0n;
   private nextEntrySeq = 1n;
   private nextRevisionToken = 1n;
-  private nextCursorId = 1;
   private released = false;
 
   constructor(options: TmpfsDriverOptions = {}) {
@@ -308,50 +295,17 @@ export class TmpfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     const dir = this.requireDirectory(inode);
-    const maxItems = clampDirPageLimit(limit);
-    let active = cursor.handleId !== undefined ? this.dirCursors.get(cursor.handleId) : undefined;
-    let handleId = cursor.handleId;
-    if (!active) {
-      handleId = this.nextCursorId++;
-      active = { inode, afterName: cursor.afterName };
-      this.dirCursors.set(handleId, active);
-    } else if (active.inode !== inode) {
-      throw new VfsErrnoError(Errno.EINVAL, "Directory cursor belongs to a different directory");
-    }
-    const afterName = active.afterName ?? cursor.afterName;
-    const startIdx = findFirstIndexAfter(dir.sortedEntries, (e) => e.name, afterName);
-    if (startIdx >= dir.sortedEntries.length) {
-      this.dirCursors.delete(handleId!);
-      return { entries: [], nextCursor: undefined, done: true };
-    }
-    const endIdx = Math.min(dir.sortedEntries.length, startIdx + maxItems);
-    const entries: DirectoryEntry[] = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const item = dir.sortedEntries[i]!;
-      entries.push({
+    return this.dirCursors.readPage(inode, cursor, limit, () =>
+      dir.sortedEntries.map((item) => ({
         name: new Uint8Array(item.name),
         ino: item.inode.ino,
         kind: item.inode.kind,
-      });
-    }
-    const done = endIdx >= dir.sortedEntries.length;
-    if (done) {
-      this.dirCursors.delete(handleId!);
-      return { entries, nextCursor: undefined, done: true };
-    }
-    const lastName = new Uint8Array(dir.sortedEntries[endIdx - 1]!.name);
-    active.afterName = lastName;
-    return {
-      entries,
-      nextCursor: { handleId: handleId!, afterName: lastName },
-      done: false,
-    };
+      })),
+    );
   }
 
   closeDirectoryCursor(cursor: DirectoryCursor): void {
-    if (cursor.handleId !== undefined) {
-      this.dirCursors.delete(cursor.handleId);
-    }
+    this.dirCursors.close(cursor);
   }
 
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {

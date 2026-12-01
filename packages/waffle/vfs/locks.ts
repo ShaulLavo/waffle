@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "./errno.js";
-import type { InodeId, LockConflict, LockRequest, VolumeId } from "./types.js";
+import type { InodeId, LockConflict, LockRequest } from "./types.js";
 
 const DEFAULT_MAX_FLOCKS = 4096;
 const DEFAULT_MAX_RANGE_LOCKS = 4096;
@@ -13,7 +13,7 @@ export interface LockManagerOptions {
 }
 
 export interface LockIdentity {
-  readonly volumeId: VolumeId;
+  readonly fsId: string;
   readonly ino: InodeId;
 }
 
@@ -56,7 +56,7 @@ interface InodeLockState {
 }
 
 function inodeKeyOf(target: LockIdentity): string {
-  return `${target.volumeId}\0${target.ino.toString(16)}`;
+  return `${target.fsId}\0${target.ino.toString(16)}`;
 }
 
 function rangeOwnerKey(style: "posix" | "ofd", holder: LockHolder): string {

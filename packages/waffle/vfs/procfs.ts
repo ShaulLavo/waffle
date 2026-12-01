@@ -1,4 +1,4 @@
-import { bytesEqual, compareBytes, parseDecimalUint, sliceSortedDirectoryPage } from "./bytes.js";
+import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
@@ -47,47 +47,23 @@ export interface ProcfsHooks {
   getProcess(pid: number): ProcfsProcessSnapshot | undefined;
 }
 
-// Collision-free 64-bit procfs inode encoding:
-//   1n: /proc root
-//   2n: /proc/self symlink
-//   (pid << 32n) | (tag << 28n) | fdNum
-//   Bounds: 1 <= pid <= 0x7fff_ffff, 0 <= fdNum <= 0x0fff_ffff (never folds into PID bits).
 const INO_ROOT = 1n;
 const INO_SELF = 2n;
 const MAX_PROC_PID = 0x7fff_ffff;
 const MAX_PROC_FD = 0x0fff_ffff;
 
-const TAG_DIR = 0n;
-const TAG_EXE = 1n;
-const TAG_STATUS = 2n;
-const TAG_CMDLINE = 3n;
-const TAG_FD_DIR = 4n;
-const TAG_FD_ENTRY = 5n;
+type ProcTag = "dir" | "exe" | "status" | "cmdline" | "fd_dir" | "fd_entry";
 
-function encodeProcIno(pid: number, tag: bigint, fdNum = 0): InodeId {
-  if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_PROC_PID) {
-    throw new VfsErrnoError(Errno.EINVAL, `Invalid process PID: ${pid}`);
-  }
-  if (!Number.isInteger(fdNum) || fdNum < 0 || fdNum > MAX_PROC_FD) {
-    throw new VfsErrnoError(Errno.EBADF, `Descriptor number out of bounds: ${fdNum}`);
-  }
-  return (BigInt(pid) << 32n) | (tag << 28n) | BigInt(fdNum);
-}
-
-function decodeProcIno(ino: InodeId): {
+interface ProcBinding {
   readonly pid: number;
-  readonly tag: bigint;
+  readonly generation: bigint;
+  readonly tag: ProcTag;
   readonly fd: number;
-} {
-  const pid = Number(ino >> 32n);
-  const tag = (ino >> 28n) & 0xfn;
-  const fd = Number(ino & 0x0fff_ffffn);
-  return { pid, tag, fd };
 }
 
 let nextProcfsId = 1;
 
-/** Read-only virtual /proc filesystem over canonical kernel process metadata (Spec Section 4.3). */
+/** Read-only virtual /proc filesystem with generation-bound process identity (Spec Section 4.3). */
 export class ProcfsDriver implements FilesystemDriver {
   readonly kind = "procfs" as const;
   readonly volumeId: VolumeId;
@@ -96,6 +72,10 @@ export class ProcfsDriver implements FilesystemDriver {
   readonly readOnlyDriver = true;
 
   private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  private readonly dirCursors = new RetainedDirCursorTable();
+  private readonly keyToIno = new Map<string, InodeId>();
+  private readonly inoToBinding = new Map<InodeId, ProcBinding>();
+  private nextIno = 100n;
 
   constructor(
     private readonly hooks: ProcfsHooks,
@@ -112,10 +92,10 @@ export class ProcfsDriver implements FilesystemDriver {
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
     if (directory === INO_ROOT) return this.lookupRoot(context, name);
-    const { pid, tag } = decodeProcIno(directory);
-    const proc = this.requireAliveProcess(pid);
-    if (tag === TAG_DIR) return this.lookupPidDir(proc, name);
-    if (tag === TAG_FD_DIR) return this.lookupFdDir(proc, name);
+    const binding = this.requireBinding(directory);
+    const proc = this.requireLiveProcess(binding.pid, binding.generation);
+    if (binding.tag === "dir") return this.lookupPidDir(proc, name);
+    if (binding.tag === "fd_dir") return this.lookupFdDir(proc, name);
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
 
@@ -127,26 +107,26 @@ export class ProcfsDriver implements FilesystemDriver {
       const target = utf8Encoder.encode(String(context.pid));
       return this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n);
     }
-    const { pid, tag, fd } = decodeProcIno(inode);
-    const proc = this.requireAliveProcess(pid);
-    return this.statProcEntry(proc, inode, tag, fd);
+    const binding = this.requireBinding(inode);
+    const proc = this.requireLiveProcess(binding.pid, binding.generation);
+    return this.statProcEntry(proc, inode, binding);
   }
 
   async readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     if (inode === INO_SELF) {
       return { target: utf8Encoder.encode(String(context.pid)), magicLink: false };
     }
-    const { pid, tag, fd } = decodeProcIno(inode);
-    const proc = this.requireAliveProcess(pid);
-    if (tag === TAG_EXE) {
+    const binding = this.requireBinding(inode);
+    const proc = this.requireLiveProcess(binding.pid, binding.generation);
+    if (binding.tag === "exe") {
       return {
         target: new Uint8Array(proc.exePath),
         magicLink: true,
         ...(proc.exeLease ? { imageLease: proc.exeLease } : {}),
       };
     }
-    if (tag === TAG_FD_ENTRY) {
-      const fdEntry = proc.fds.find((entry) => entry.fd === fd);
+    if (binding.tag === "fd_entry") {
+      const fdEntry = proc.fds.find((entry) => entry.fd === binding.fd);
       if (!fdEntry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist");
       return { target: new Uint8Array(fdEntry.label), magicLink: true };
     }
@@ -164,9 +144,9 @@ export class ProcfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
-    const { pid, tag } = decodeProcIno(inode);
-    const proc = this.requireAliveProcess(pid);
-    const bytes = this.materializeFile(proc, tag);
+    const binding = this.requireBinding(inode);
+    const proc = this.requireLiveProcess(binding.pid, binding.generation);
+    const bytes = this.materializeFile(proc, binding.tag);
     if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0;
     const start = Number(offset);
     const count = Math.min(into.byteLength, bytes.byteLength - start);
@@ -180,20 +160,44 @@ export class ProcfsDriver implements FilesystemDriver {
     cursor: DirectoryCursor,
     limit: number,
   ): Promise<DirectoryPage> {
-    if (inode === INO_ROOT) return this.pageRootEntries(cursor, limit);
-    const { pid, tag } = decodeProcIno(inode);
-    const proc = this.requireAliveProcess(pid);
-    if (tag === TAG_DIR) {
-      const staticEntries: DirectoryEntry[] = [
-        { name: new Uint8Array(NAME_CMDLINE), ino: encodeProcIno(pid, TAG_CMDLINE), kind: "file" },
-        { name: new Uint8Array(NAME_EXE), ino: encodeProcIno(pid, TAG_EXE), kind: "symlink" },
-        { name: new Uint8Array(NAME_FD), ino: encodeProcIno(pid, TAG_FD_DIR), kind: "directory" },
-        { name: new Uint8Array(NAME_STATUS), ino: encodeProcIno(pid, TAG_STATUS), kind: "file" },
-      ];
-      return sliceSortedDirectoryPage(staticEntries, cursor, limit);
+    if (inode === INO_ROOT) {
+      return this.dirCursors.readPage(inode, cursor, limit, () => this.snapshotRootEntries());
     }
-    if (tag === TAG_FD_DIR) return this.pageFdEntries(proc, cursor, limit);
+    const binding = this.requireBinding(inode);
+    const proc = this.requireLiveProcess(binding.pid, binding.generation);
+    const gen = proc.generation ?? 1n;
+    if (binding.tag === "dir") {
+      return this.dirCursors.readPage(inode, cursor, limit, () => [
+        {
+          name: new Uint8Array(NAME_CMDLINE),
+          ino: this.internIno(proc.pid, gen, "cmdline", 0),
+          kind: "file",
+        },
+        {
+          name: new Uint8Array(NAME_EXE),
+          ino: this.internIno(proc.pid, gen, "exe", 0),
+          kind: "symlink",
+        },
+        {
+          name: new Uint8Array(NAME_FD),
+          ino: this.internIno(proc.pid, gen, "fd_dir", 0),
+          kind: "directory",
+        },
+        {
+          name: new Uint8Array(NAME_STATUS),
+          ino: this.internIno(proc.pid, gen, "status", 0),
+          kind: "file",
+        },
+      ]);
+    }
+    if (binding.tag === "fd_dir") {
+      return this.dirCursors.readPage(inode, cursor, limit, () => this.snapshotFdEntries(proc));
+    }
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+  }
+
+  closeDirectoryCursor(cursor: DirectoryCursor): void {
+    this.dirCursors.close(cursor);
   }
 
   async apply(_context: CallerContext, _tx: PreparedMutation): Promise<AppliedMutation> {
@@ -214,10 +218,16 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
     if (inode === INO_ROOT) return undefined;
-    const { pid, tag } = decodeProcIno(inode);
-    if (tag === TAG_DIR) return { parent: INO_ROOT, name: utf8Encoder.encode(String(pid)) };
-    if (tag === TAG_FD_DIR) {
-      return { parent: encodeProcIno(pid, TAG_DIR), name: new Uint8Array(NAME_FD) };
+    const binding = this.inoToBinding.get(inode);
+    if (!binding) return undefined;
+    if (binding.tag === "dir") {
+      return { parent: INO_ROOT, name: utf8Encoder.encode(String(binding.pid)) };
+    }
+    if (binding.tag === "fd_dir") {
+      return {
+        parent: this.internIno(binding.pid, binding.generation, "dir", 0),
+        name: new Uint8Array(NAME_FD),
+      };
     }
     return undefined;
   }
@@ -229,7 +239,26 @@ export class ProcfsDriver implements FilesystemDriver {
     return { links: [], truncated: false };
   }
 
-  async release(): Promise<void> {}
+  async release(): Promise<void> {
+    this.dirCursors.clear();
+  }
+
+  private internIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
+    const key = `${pid}:${generation.toString(16)}:${tag}:${fd}`;
+    let ino = this.keyToIno.get(key);
+    if (ino === undefined) {
+      ino = this.nextIno++;
+      this.keyToIno.set(key, ino);
+      this.inoToBinding.set(ino, { pid, generation, tag, fd });
+    }
+    return ino;
+  }
+
+  private requireBinding(ino: InodeId): ProcBinding {
+    const binding = this.inoToBinding.get(ino);
+    if (!binding) throw new VfsErrnoError(Errno.ENOENT, "Unknown procfs inode");
+    return binding;
+  }
 
   private lookupRoot(context: CallerContext, name: Uint8Array): LookupResult | undefined {
     if (bytesEqual(name, NAME_SELF)) {
@@ -244,52 +273,26 @@ export class ProcfsDriver implements FilesystemDriver {
     const proc = this.hooks.getProcess(pid);
     if (!proc || !proc.alive) return undefined;
     const gen = proc.generation ?? 1n;
+    const ino = this.internIno(pid, gen, "dir", 0);
     return {
-      inode: this.makeRecord(
-        encodeProcIno(pid, TAG_DIR),
-        "directory",
-        0o555,
-        proc.uid,
-        proc.gid,
-        0n,
-        2n,
-        gen,
-      ),
+      inode: this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, gen),
       entryVersion: `proc:pid:${pid}:${gen.toString(16)}`,
     };
   }
 
   private lookupPidDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
     const gen = proc.generation ?? 1n;
-    if (bytesEqual(name, NAME_EXE)) {
-      const ino = encodeProcIno(proc.pid, TAG_EXE);
-      return {
-        inode: this.statProcEntry(proc, ino, TAG_EXE, 0),
-        entryVersion: `proc:${proc.pid}:${gen.toString(16)}:exe`,
-      };
-    }
-    if (bytesEqual(name, NAME_STATUS)) {
-      const ino = encodeProcIno(proc.pid, TAG_STATUS);
-      return {
-        inode: this.statProcEntry(proc, ino, TAG_STATUS, 0),
-        entryVersion: `proc:${proc.pid}:${gen.toString(16)}:status`,
-      };
-    }
-    if (bytesEqual(name, NAME_CMDLINE)) {
-      const ino = encodeProcIno(proc.pid, TAG_CMDLINE);
-      return {
-        inode: this.statProcEntry(proc, ino, TAG_CMDLINE, 0),
-        entryVersion: `proc:${proc.pid}:${gen.toString(16)}:cmdline`,
-      };
-    }
-    if (bytesEqual(name, NAME_FD)) {
-      const ino = encodeProcIno(proc.pid, TAG_FD_DIR);
-      return {
-        inode: this.statProcEntry(proc, ino, TAG_FD_DIR, 0),
-        entryVersion: `proc:${proc.pid}:${gen.toString(16)}:fd`,
-      };
-    }
-    return undefined;
+    let tag: ProcTag | undefined;
+    if (bytesEqual(name, NAME_EXE)) tag = "exe";
+    else if (bytesEqual(name, NAME_STATUS)) tag = "status";
+    else if (bytesEqual(name, NAME_CMDLINE)) tag = "cmdline";
+    else if (bytesEqual(name, NAME_FD)) tag = "fd_dir";
+    if (!tag) return undefined;
+    const ino = this.internIno(proc.pid, gen, tag, 0);
+    return {
+      inode: this.statProcEntry(proc, ino, { pid: proc.pid, generation: gen, tag, fd: 0 }),
+      entryVersion: `proc:${proc.pid}:${gen.toString(16)}:${tag}`,
+    };
   }
 
   private lookupFdDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
@@ -298,7 +301,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const entry = proc.fds.find((item) => item.fd === fdNum);
     if (!entry) return undefined;
     const gen = proc.generation ?? 1n;
-    const ino = encodeProcIno(proc.pid, TAG_FD_ENTRY, fdNum);
+    const ino = this.internIno(proc.pid, gen, "fd_entry", fdNum);
     return {
       inode: this.makeRecord(
         ino,
@@ -318,17 +321,16 @@ export class ProcfsDriver implements FilesystemDriver {
   private statProcEntry(
     proc: ProcfsProcessSnapshot,
     ino: InodeId,
-    tag: bigint,
-    fdNum: number,
+    binding: ProcBinding,
   ): InodeRecord {
-    const gen = proc.generation ?? 1n;
-    if (tag === TAG_DIR) {
+    const gen = binding.generation;
+    if (binding.tag === "dir") {
       return this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, gen);
     }
-    if (tag === TAG_FD_DIR) {
+    if (binding.tag === "fd_dir") {
       return this.makeRecord(ino, "directory", 0o500, proc.uid, proc.gid, 0n, 2n, gen);
     }
-    if (tag === TAG_EXE) {
+    if (binding.tag === "exe") {
       return this.makeRecord(
         ino,
         "symlink",
@@ -341,8 +343,8 @@ export class ProcfsDriver implements FilesystemDriver {
         true,
       );
     }
-    if (tag === TAG_STATUS || tag === TAG_CMDLINE) {
-      const bytes = this.materializeFile(proc, tag);
+    if (binding.tag === "status" || binding.tag === "cmdline") {
+      const bytes = this.materializeFile(proc, binding.tag);
       return this.makeRecord(
         ino,
         "file",
@@ -354,25 +356,22 @@ export class ProcfsDriver implements FilesystemDriver {
         gen,
       );
     }
-    if (tag === TAG_FD_ENTRY) {
-      const entry = proc.fds.find((item) => item.fd === fdNum);
-      if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist");
-      return this.makeRecord(
-        ino,
-        "symlink",
-        0o500,
-        proc.uid,
-        proc.gid,
-        BigInt(entry.label.byteLength),
-        1n,
-        gen,
-        true,
-      );
-    }
-    throw new VfsErrnoError(Errno.ENOENT, "Unknown procfs entry");
+    const entry = proc.fds.find((item) => item.fd === binding.fd);
+    if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist");
+    return this.makeRecord(
+      ino,
+      "symlink",
+      0o500,
+      proc.uid,
+      proc.gid,
+      BigInt(entry.label.byteLength),
+      1n,
+      gen,
+      true,
+    );
   }
 
-  private pageRootEntries(cursor: DirectoryCursor, limit: number): DirectoryPage {
+  private snapshotRootEntries(): readonly DirectoryEntry[] {
     const items: DirectoryEntry[] = [
       { name: new Uint8Array(NAME_SELF), ino: INO_SELF, kind: "symlink" },
     ];
@@ -382,35 +381,30 @@ export class ProcfsDriver implements FilesystemDriver {
       if (!proc || !proc.alive) continue;
       items.push({
         name: utf8Encoder.encode(String(pid)),
-        ino: encodeProcIno(pid, TAG_DIR),
+        ino: this.internIno(pid, proc.generation ?? 1n, "dir", 0),
         kind: "directory",
       });
     }
-    items.sort((a, b) => compareBytes(a.name, b.name));
-    return sliceSortedDirectoryPage(items, cursor, limit);
+    return items.sort((a, b) => compareBytes(a.name, b.name));
   }
 
-  private pageFdEntries(
-    proc: ProcfsProcessSnapshot,
-    cursor: DirectoryCursor,
-    limit: number,
-  ): DirectoryPage {
+  private snapshotFdEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
+    const gen = proc.generation ?? 1n;
     const items: DirectoryEntry[] = [];
     for (const entry of proc.fds) {
       if (!Number.isInteger(entry.fd) || entry.fd < 0 || entry.fd > MAX_PROC_FD) continue;
       items.push({
         name: utf8Encoder.encode(String(entry.fd)),
-        ino: encodeProcIno(proc.pid, TAG_FD_ENTRY, entry.fd),
+        ino: this.internIno(proc.pid, gen, "fd_entry", entry.fd),
         kind: "symlink",
       });
     }
-    items.sort((a, b) => compareBytes(a.name, b.name));
-    return sliceSortedDirectoryPage(items, cursor, limit);
+    return items.sort((a, b) => compareBytes(a.name, b.name));
   }
 
-  private materializeFile(proc: ProcfsProcessSnapshot, tag: bigint): Uint8Array {
-    if (tag === TAG_CMDLINE) return proc.cmdline;
-    if (tag === TAG_STATUS) {
+  private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {
+    if (tag === "cmdline") return proc.cmdline;
+    if (tag === "status") {
       const text =
         `Name:\t${proc.comm}\n` +
         `Pid:\t${proc.pid}\n` +
@@ -422,9 +416,11 @@ export class ProcfsDriver implements FilesystemDriver {
     throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file");
   }
 
-  private requireAliveProcess(pid: number): ProcfsProcessSnapshot {
+  private requireLiveProcess(pid: number, generation: bigint): ProcfsProcessSnapshot {
     const proc = this.hooks.getProcess(pid);
-    if (!proc || !proc.alive) throw new VfsErrnoError(Errno.ENOENT, "Process does not exist");
+    if (!proc || !proc.alive || (proc.generation ?? 1n) !== generation) {
+      throw new VfsErrnoError(Errno.ENOENT, "Process does not exist");
+    }
     return proc;
   }
 

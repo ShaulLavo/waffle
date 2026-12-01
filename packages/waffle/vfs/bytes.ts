@@ -194,7 +194,11 @@ export function sliceSortedDirectoryPage(
   const maxItems = clampDirPageLimit(limit);
   const start = findFirstIndexAfter(sorted, (entry) => entry.name, cursor.afterName);
   if (start >= sorted.length) return { entries: [], nextCursor: undefined, done: true };
-  const slice = sorted.slice(start, start + maxItems);
+  const slice = sorted.slice(start, start + maxItems).map((entry) => ({
+    name: new Uint8Array(entry.name),
+    ino: entry.ino,
+    kind: entry.kind,
+  }));
   const done = start + slice.length >= sorted.length;
   const last = slice[slice.length - 1]!;
   return {
@@ -202,4 +206,76 @@ export function sliceSortedDirectoryPage(
     nextCursor: done ? undefined : { afterName: new Uint8Array(last.name) },
     done,
   };
+}
+
+const MAX_RETAINED_DIR_CURSORS = 256;
+
+interface RetainedCursorEntry {
+  readonly inode: bigint;
+  readonly entries: readonly DirectoryEntry[];
+  offset: number;
+}
+
+/**
+ * Bounded retained directory snapshot cursor table shared by in-memory and virtual drivers.
+ * Captures the directory listing once on first page, clones returned names, caps active
+ * cursors, and releases entries automatically on exhaustion or explicit close.
+ */
+export class RetainedDirCursorTable {
+  private readonly cursors = new Map<number, RetainedCursorEntry>();
+  private nextId = 1;
+
+  readPage(
+    inode: bigint,
+    cursor: DirectoryCursor,
+    limit: number,
+    captureSnapshot: () => readonly DirectoryEntry[],
+  ): DirectoryPage {
+    const maxItems = clampDirPageLimit(limit);
+    let handleId = cursor.handleId;
+    let state = handleId !== undefined ? this.cursors.get(handleId) : undefined;
+    if (!state) {
+      if (handleId !== undefined) {
+        throw new VfsErrnoError(Errno.EBADF, "Directory cursor is no longer active");
+      }
+      if (this.cursors.size >= MAX_RETAINED_DIR_CURSORS) {
+        throw new VfsErrnoError(Errno.EMFILE, "Too many open directory cursors");
+      }
+      const snapshot = captureSnapshot();
+      const start = findFirstIndexAfter(snapshot, (e) => e.name, cursor.afterName);
+      if (start >= snapshot.length) return { entries: [], nextCursor: undefined, done: true };
+      handleId = this.nextId++;
+      state = { inode, entries: snapshot, offset: start };
+      this.cursors.set(handleId, state);
+    } else if (state.inode !== inode) {
+      throw new VfsErrnoError(Errno.EINVAL, "Directory cursor belongs to a different directory");
+    }
+
+    const end = Math.min(state.entries.length, state.offset + maxItems);
+    const entries: DirectoryEntry[] = [];
+    for (let i = state.offset; i < end; i++) {
+      const item = state.entries[i]!;
+      entries.push({ name: new Uint8Array(item.name), ino: item.ino, kind: item.kind });
+    }
+    state.offset = end;
+    const done = end >= state.entries.length;
+    if (done) {
+      this.cursors.delete(handleId!);
+      return { entries, nextCursor: undefined, done: true };
+    }
+    const last = entries[entries.length - 1]!;
+    return {
+      entries,
+      nextCursor: { handleId: handleId!, afterName: new Uint8Array(last.name) },
+      done: false,
+    };
+  }
+
+  close(cursor: DirectoryCursor): void {
+    if (cursor.handleId !== undefined) this.cursors.delete(cursor.handleId);
+  }
+
+  clear(): void {
+    this.cursors.clear();
+  }
 }

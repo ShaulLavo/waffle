@@ -25,6 +25,7 @@ export interface WatchSubscriptionOptions {
   readonly maxQueuedBatches?: number;
   readonly maxQueuedBytes?: number;
   readonly signal?: AbortSignal;
+  readonly isCoveredInView?: (inode: InodeId) => boolean;
   readonly onWake?: () => void;
   readonly onDispose?: () => void;
 }
@@ -40,6 +41,7 @@ interface WatchSubscription {
   readonly maxQueuedBytes: number;
   readonly queue: WatchBatch[];
   readonly waiters: Array<(result: IteratorResult<WatchBatch>) => void>;
+  readonly isCoveredInView: ((inode: InodeId) => boolean) | undefined;
   readonly onWake: (() => void) | undefined;
   readonly cleanup: () => void;
   queuedBytes: number;
@@ -111,6 +113,7 @@ export class VfsWatchManager {
       maxQueuedBytes: options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES,
       queue: [],
       waiters: [],
+      isCoveredInView: options.isCoveredInView,
       onWake: options.onWake,
       cleanup: detachAndNotify,
       queuedBytes: 0,
@@ -362,6 +365,7 @@ export class VfsWatchManager {
         parts.reverse();
         return joinPathComponents(parts, false);
       }
+      if (sub.isCoveredInView?.(cur)) return undefined;
       visited.add(cur);
       const parent = await sub.driver.getDirectoryParent(cur);
       if (!parent) return undefined;

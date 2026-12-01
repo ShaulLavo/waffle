@@ -56,7 +56,9 @@ import {
 import { VfsWatchManager } from "./watch.js";
 
 interface DriverAttachment {
+  readonly fsId: string;
   readonly driver: FilesystemDriver;
+  readonly coveredInodes: Map<InodeId, number>;
   refCount: number;
   released: boolean;
 }
@@ -83,6 +85,7 @@ type UnifiedResolveResult =
       readonly mount: MountNode;
       readonly inode: InodeRecord;
       readonly entryVersion: string;
+      readonly linkChainTag: string;
       readonly trailingSlash: boolean;
       readonly imageLease?: CapturedImageLease;
     }
@@ -91,16 +94,11 @@ type UnifiedResolveResult =
       readonly mount: MountNode;
       readonly parent: InodeRecord;
       readonly leaf: Uint8Array;
+      readonly linkChainTag: string;
       readonly trailingSlash: boolean;
     };
 
-interface ExistingTarget {
-  readonly mount: MountNode;
-  readonly inode: InodeRecord;
-  readonly entryVersion: string;
-  readonly trailingSlash: boolean;
-  readonly imageLease?: CapturedImageLease;
-}
+type ExistingTarget = Extract<UnifiedResolveResult, { readonly kind: "existing" }>;
 
 interface ResolvePolicy {
   readonly caller: CallerContext;
@@ -110,6 +108,7 @@ interface ResolvePolicy {
   readonly rootDir: InodeId;
   readonly followFinal: boolean;
   readonly allowMissingLeaf: boolean;
+  readonly createMissingDirsMode?: number;
   readonly confineToMount: boolean;
   readonly allowMagicLinks: boolean;
   readonly absoluteSymlinks: "in-root" | "reject";
@@ -155,6 +154,7 @@ export class VfsEngine {
   private readonly leaseRefs = new WeakMap<CapturedImageLease, number>();
   private rootMount: MountNode | undefined;
   private nextMountSeq = 1;
+  private nextFsSeq = 1;
   private nextOfdId = 1n;
   private mutationChain: Promise<void> = Promise.resolve();
 
@@ -164,7 +164,7 @@ export class VfsEngine {
     this.watches = options.watches ?? new VfsWatchManager();
   }
 
-  /** Serialize every namespace/metadata mutation in strict owner commit order. */
+  /** Serialize every namespace/metadata mutation and watch watermark publication. */
   private runSerializedMutation<T>(fn: () => Promise<T>): Promise<T> {
     const result = this.mutationChain.then(fn, fn);
     this.mutationChain = result.then(
@@ -191,14 +191,10 @@ export class VfsEngine {
       const mountType = options.type ?? options.driver.kind;
       if (parsed.components.length === 0) return this.mountRoot(options.driver, mountType, flags);
       const root = this.requireRootMount();
-      if (options.createMountPoint) {
-        await this.mkdirRecursiveUnderPolicy(
-          rawPath,
-          0o755,
-          this.unconfinedPolicy(root, caller, true),
-        );
-      }
-      const target = await this.resolveExisting(rawPath, this.unconfinedPolicy(root, caller, true));
+      const target = await this.resolveExisting(rawPath, {
+        ...this.unconfinedPolicy(root, caller, true),
+        ...(options.createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
+      });
       if (target.inode.kind !== "directory") {
         throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
       }
@@ -235,14 +231,10 @@ export class VfsEngine {
         throw new VfsErrnoError(Errno.EINVAL, "Bind mount target must be a non-root absolute path");
       }
       const root = this.requireRootMount();
-      if (options.createMountPoint) {
-        await this.mkdirRecursiveUnderPolicy(
-          rawPath,
-          0o755,
-          this.unconfinedPolicy(root, caller, true),
-        );
-      }
-      const target = await this.resolveExisting(rawPath, this.unconfinedPolicy(root, caller, true));
+      const target = await this.resolveExisting(rawPath, {
+        ...this.unconfinedPolicy(root, caller, true),
+        ...(options.createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
+      });
       if (target.inode.kind !== "directory") {
         throw new VfsErrnoError(Errno.ENOTDIR, "Bind mount target must be a directory");
       }
@@ -284,14 +276,16 @@ export class VfsEngine {
       if (node.parentMount && node.coveredInode !== undefined) {
         node.parentMount.children.delete(node.coveredInode);
         node.parentMount.refCount = Math.max(0, node.parentMount.refCount - 1);
+        decrementCoveredCount(node.parentMount.driverRef.coveredInodes, node.coveredInode);
       }
       if (this.rootMount === node) this.rootMount = undefined;
       this.mounts.delete(id);
+      // Register in detachedMounts BEFORE invalidating watches so synchronous onDispose
+      // releaseMountRef calls find the mount and release its reference count cleanly.
+      this.detachedMounts.set(id, node);
       this.watches.invalidateMount(id, "reopened");
-      if (node.refCount > 0) {
-        this.detachedMounts.set(id, node);
-        return;
-      }
+      if (node.refCount > 0) return;
+      this.detachedMounts.delete(id);
       await this.finalizeDetachedMount(node);
     });
   }
@@ -420,7 +414,8 @@ export class VfsEngine {
         get detached() {
           return resolved.mount.detached;
         },
-        hasChildMount: (ino) => resolved.mount.children.has(ino),
+        isCoveredBackingDir: (ino) => resolved.mount.driverRef.coveredInodes.has(ino),
+        hasViewChildMount: (ino) => resolved.mount.children.has(ino),
       },
       resolved.inode.ino,
       anchors,
@@ -482,19 +477,25 @@ export class VfsEngine {
       seen.add(mount.driver);
       const res = await mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
       results.push(res);
-      if (res.kind === "durable") this.watches.emitDurableForDriver(mount.driver, res);
+      if (res.kind === "durable") await this.emitWatchDurable(mount.driver, res);
     }
     return results;
   }
 
-  /** Notify durable commit receipt to watchers on matching volumes. */
-  notifyDurableCommit(volumeId: VolumeId, receipt: CommitReceipt): void {
+  /** Notify durable commit receipt to watchers in strict publication order. */
+  async notifyDurableCommit(volumeId: VolumeId, receipt: CommitReceipt): Promise<void> {
     const seen = new Set<FilesystemDriver>();
     for (const mount of this.mounts.values()) {
       if (mount.driver.volumeId !== volumeId || seen.has(mount.driver)) continue;
       seen.add(mount.driver);
-      this.watches.emitDurableForDriver(mount.driver, receipt);
+      await this.emitWatchDurable(mount.driver, receipt);
     }
+  }
+
+  private emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void> {
+    return this.runSerializedMutation(async () => {
+      this.watches.emitDurableForDriver(driver, receipt);
+    });
   }
 
   private resolveRegisteredRoot(handle: VfsRootedFilesystem): RootedRegistration {
@@ -512,6 +513,7 @@ export class VfsEngine {
       }
       const mount = this.mounts.get(reg.mountId);
       if (!mount || mount.detached) {
+        reg.markExpired();
         this.watches.expireOwner(reg.ownerToken, "replaced");
         this.entryBoundRoots.delete(reg);
         continue;
@@ -520,6 +522,7 @@ export class VfsEngine {
       try {
         await verifyAnchorChain(mount.driver, reg.anchors, reg.caller);
       } catch {
+        reg.markExpired();
         this.watches.expireOwner(reg.ownerToken, "replaced");
         this.entryBoundRoots.delete(reg);
       }
@@ -529,9 +532,9 @@ export class VfsEngine {
   private ofdHost(): OfdHost {
     return {
       locks: this.locks,
-      watches: this.watches,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
       emitWatchMutation: (event) => this.watches.emitMutation(event),
+      emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
     };
   }
@@ -541,6 +544,7 @@ export class VfsEngine {
       watches: this.watches,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
       emitWatchMutation: (event) => this.watches.emitMutation(event),
+      emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       revalidateEntryBoundRoots: (driver) => this.revalidateEntryBoundRoots(driver),
       resolveRegisteredRoot: (handle) => this.resolveRegisteredRoot(handle),
       resolveRooted: async (mountId, rootInode, rawPath, followFinal, absoluteSymlinks, caller) => {
@@ -561,6 +565,7 @@ export class VfsEngine {
           parent: res.parent,
           leaf: res.leaf,
           trailingSlash: res.trailingSlash,
+          linkChainTag: res.linkChainTag,
         };
       },
       openRooted: async (
@@ -592,11 +597,10 @@ export class VfsEngine {
         await this.runSerializedMutation(async () => {
           await assertLive();
           const mount = this.requireActiveMount(mountId);
-          await this.mkdirRecursiveUnderPolicy(
-            rawPath,
-            mode,
-            this.confinedPolicy(mount, rootInode, caller, true, absoluteSymlinks),
-          );
+          await this.resolveExisting(rawPath, {
+            ...this.confinedPolicy(mount, rootInode, caller, true, absoluteSymlinks),
+            createMissingDirsMode: mode,
+          });
         });
       },
       retainMountRef: (mountId) => this.retainMountRef(mountId),
@@ -647,7 +651,13 @@ export class VfsEngine {
   private retainDriverAttachment(driver: FilesystemDriver): DriverAttachment {
     let attachment = this.driverAttachments.get(driver);
     if (!attachment) {
-      attachment = { driver, refCount: 0, released: false };
+      attachment = {
+        fsId: `fs-${this.nextFsSeq++}`,
+        driver,
+        coveredInodes: new Map(),
+        refCount: 0,
+        released: false,
+      };
       this.driverAttachments.set(driver, attachment);
     }
     attachment.refCount++;
@@ -714,6 +724,7 @@ export class VfsEngine {
     };
     parentMount.children.set(coveredInode, node);
     parentMount.refCount++;
+    incrementCoveredCount(parentMount.driverRef.coveredInodes, coveredInode);
     this.mounts.set(id, node);
     return this.toMountInfo(node);
   }
@@ -773,8 +784,8 @@ export class VfsEngine {
   }
 
   /**
-   * Unified pathname resolver shared by stat, open, O_CREAT (including dangling symlinks),
-   * and mutations. Crosses stacked mounts cleanly and preserves accurate entry bindings.
+   * Single canonical pathname walker shared by stat, open, O_CREAT, mutations, and mkdir -p.
+   * Crosses stacked mounts cleanly and preserves accurate entry & symlink-chain bindings.
    */
   private async resolveUnified(
     rawPath: Uint8Array,
@@ -812,6 +823,19 @@ export class VfsEngine {
 
       const found = await curMount.driver.lookup(policy.caller, curInode, comp);
       if (!found) {
+        if (policy.createMissingDirsMode !== undefined) {
+          const created = await this.createIntermediateDir(
+            curMount,
+            curRecord,
+            comp,
+            policy.createMissingDirsMode,
+            policy.caller,
+          );
+          curInode = created.inode.ino;
+          curRecord = created.inode;
+          curEntryVersion = created.entryVersion;
+          continue;
+        }
         if (isLast && policy.allowMissingLeaf) {
           validateEntryName(comp);
           return {
@@ -819,6 +843,7 @@ export class VfsEngine {
             mount: curMount,
             parent: curRecord,
             leaf: comp,
+            linkChainTag,
             trailingSlash: requireFinalDir,
           };
         }
@@ -850,13 +875,15 @@ export class VfsEngine {
         continue;
       }
 
-      // Cross stacked mounts at covered dentry (Spec Section 3.1).
       const crossed = await this.crossMountedChildren(
         curMount,
         found.inode,
         found.entryVersion,
         policy,
       );
+      if (policy.createMissingDirsMode !== undefined && crossed.inode.kind !== "directory") {
+        throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
+      }
       curMount = crossed.mount;
       curInode = crossed.inode.ino;
       curRecord = crossed.inode;
@@ -871,9 +898,46 @@ export class VfsEngine {
       mount: curMount,
       inode: curRecord,
       entryVersion: linkChainTag ? `${curEntryVersion}${linkChainTag}` : curEntryVersion,
+      linkChainTag,
       trailingSlash: requireFinalDir,
       ...(curImageLease ? { imageLease: curImageLease } : {}),
     };
+  }
+
+  private async createIntermediateDir(
+    mount: MountNode,
+    parent: InodeRecord,
+    name: Uint8Array,
+    mode: number,
+    caller: CallerContext,
+  ): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
+    validateEntryName(name);
+    checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+    const attrs = computeCreationAttributes(caller, parent, mode, "directory");
+    const applied = await mount.driver.apply(caller, {
+      kind: "create",
+      parent: parent.ino,
+      name,
+      nodeKind: "directory",
+      mode: attrs.mode,
+      uid: attrs.uid,
+      gid: attrs.gid,
+      exclusive: true,
+      expectParentRevision: parent.dirRevision,
+    });
+    const created = applied.inode!;
+    await this.watches.emitMutation({
+      mountId: mount.id,
+      driver: mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "create",
+      entryKind: "directory",
+      file: created.fileIdentity,
+      inode: created.ino,
+      parentInode: parent.ino,
+      name,
+    });
+    return { inode: created, entryVersion: applied.entryVersion! };
   }
 
   private async crossMountedChildren(
@@ -1039,6 +1103,7 @@ export class VfsEngine {
     readonly parent: InodeRecord;
     readonly leaf: Uint8Array;
     readonly trailingSlash: boolean;
+    readonly linkChainTag: string;
   }> {
     const parsed = parseBytePath(rawPath);
     if (parsed.components.length === 0) {
@@ -1052,7 +1117,14 @@ export class VfsEngine {
       const m = parsed.absolute ? policy.rootMount : policy.startMount;
       const dirIno = parsed.absolute ? policy.rootDir : policy.startDir;
       const rec = await m.driver.getattr(policy.caller, dirIno);
-      parentTarget = { mount: m, inode: rec, entryVersion: "", trailingSlash: false };
+      parentTarget = {
+        kind: "existing",
+        mount: m,
+        inode: rec,
+        entryVersion: "",
+        linkChainTag: "",
+        trailingSlash: false,
+      };
     } else {
       const parentBytes = joinPathComponents(parentComps, parsed.absolute);
       parentTarget = await this.resolveExisting(parentBytes, { ...policy, followFinal: true });
@@ -1066,99 +1138,8 @@ export class VfsEngine {
       parent: parentTarget.inode,
       leaf,
       trailingSlash: parsed.trailingSlash,
+      linkChainTag: parentTarget.linkChainTag,
     };
-  }
-
-  private async mkdirRecursiveUnderPolicy(
-    rawPath: Uint8Array,
-    mode: number,
-    policy: ResolvePolicy,
-  ): Promise<void> {
-    const parsed = parseBytePath(rawPath);
-    if (parsed.components.length === 0) return;
-    let curMount = parsed.absolute ? policy.rootMount : policy.startMount;
-    let curIno = parsed.absolute ? policy.rootDir : policy.startDir;
-    let curRec = await curMount.driver.getattr(policy.caller, curIno);
-    let symlinksFollowed = 0;
-    const queue = Array.from(parsed.components);
-
-    while (queue.length > 0) {
-      const comp = queue.shift()!;
-      if (curRec.kind !== "directory") {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Component is not a directory");
-      }
-      checkInodeAccess(policy.caller, curRec, ACCESS_EXEC, curMount.flags);
-      if (isDot(comp)) continue;
-      if (isDotDot(comp)) {
-        const climbed = await this.stepDotDot(curMount, curIno, policy);
-        curMount = climbed.mount;
-        curIno = climbed.inode;
-        curRec = await curMount.driver.getattr(policy.caller, curIno);
-        continue;
-      }
-      validateEntryName(comp);
-      const found = await curMount.driver.lookup(policy.caller, curIno, comp);
-      if (found && found.inode.kind === "symlink") {
-        symlinksFollowed++;
-        if (symlinksFollowed > SYMLOOP_MAX) {
-          throw new VfsErrnoError(Errno.ELOOP, "Too many levels of symbolic links");
-        }
-        const stepped = await this.followSymlinkStep(
-          curMount,
-          curIno,
-          found.inode.ino,
-          queue.length === 0,
-          queue,
-          policy,
-        );
-        curMount = stepped.mount;
-        curIno = stepped.inode;
-        curRec = stepped.record;
-        continue;
-      }
-      if (found) {
-        const crossed = await this.crossMountedChildren(
-          curMount,
-          found.inode,
-          found.entryVersion,
-          policy,
-        );
-        if (crossed.inode.kind !== "directory") {
-          throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
-        }
-        curMount = crossed.mount;
-        curIno = crossed.inode.ino;
-        curRec = crossed.inode;
-        continue;
-      }
-      checkInodeAccess(policy.caller, curRec, ACCESS_WRITE | ACCESS_EXEC, curMount.flags);
-      const attrs = computeCreationAttributes(policy.caller, curRec, mode, "directory");
-      const applied = await curMount.driver.apply(policy.caller, {
-        kind: "create",
-        parent: curIno,
-        name: comp,
-        nodeKind: "directory",
-        mode: attrs.mode,
-        uid: attrs.uid,
-        gid: attrs.gid,
-        exclusive: true,
-        expectParentRevision: curRec.dirRevision,
-      });
-      const created = applied.inode!;
-      await this.watches.emitMutation({
-        mountId: curMount.id,
-        driver: curMount.driver,
-        mutation: applied.mutationSeq,
-        kind: "create",
-        entryKind: "directory",
-        file: created.fileIdentity,
-        inode: created.ino,
-        parentInode: curIno,
-        name: comp,
-      });
-      curIno = created.ino;
-      curRec = created;
-    }
   }
 
   private async openUnderPolicy(
@@ -1180,6 +1161,8 @@ export class VfsEngine {
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
+    // Revalidate rooted capability liveness inside the commit turn BEFORE any open or truncate.
+    if (assertLive) await assertLive();
     const wantsWrite = options.access === "write" || options.access === "readwrite";
     const resolved = options.create
       ? await this.resolveOrCreateTarget(rawPath, options, policy, assertLive)
@@ -1197,6 +1180,10 @@ export class VfsEngine {
     }
     if (target.inode.kind === "directory" && (wantsWrite || options.truncate)) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
+    }
+    // Reject writes/truncates on a captured executable image lease BEFORE applying any mutation!
+    if (target.imageLease && (wantsWrite || options.truncate)) {
+      throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
     }
 
     const isDevice = target.inode.kind === "device";
@@ -1229,13 +1216,9 @@ export class VfsEngine {
       ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
     }
 
-    // If opened via /proc/<pid>/exe image lease, share the captured immutable revision directly.
     let ofdImageRevision = undefined;
     let onReleaseImageLease: (() => Promise<void>) | undefined;
     if (target.imageLease) {
-      if (wantsWrite || options.truncate) {
-        throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
-      }
       const lease = target.imageLease;
       this.leaseRefs.set(lease, (this.leaseRefs.get(lease) ?? 1) + 1);
       ofdImageRevision = lease.revision;
@@ -1246,7 +1229,12 @@ export class VfsEngine {
     target.mount.driver.retainOpen(target.inode.ino);
     const shared: SharedOfdState = {
       id: this.nextOfdId++,
-      mount: target.mount,
+      mount: {
+        id: target.mount.id,
+        fsId: target.mount.driverRef.fsId,
+        driver: target.mount.driver,
+        flags: target.mount.flags,
+      },
       inode: target.inode.ino,
       access: options.access,
       append: Boolean(options.append),
@@ -1258,6 +1246,7 @@ export class VfsEngine {
       refs: 1,
       inFlightOps: 0,
       closingFinal: false,
+      ptyClosePromise: undefined,
       finalReleaseDone: false,
       cursorChain: Promise.resolve(),
     };
@@ -1321,17 +1310,21 @@ export class VfsEngine {
           parentInode: resolved.parent.ino,
           name: resolved.leaf,
         });
+        const entryVersion = resolved.linkChainTag
+          ? `${applied.entryVersion!}${resolved.linkChainTag}`
+          : applied.entryVersion!;
         return {
           target: {
+            kind: "existing",
             mount: resolved.mount,
             inode: created,
-            entryVersion: applied.entryVersion!,
+            entryVersion,
+            linkChainTag: resolved.linkChainTag,
             trailingSlash: false,
           },
           createdNow: true,
         };
       } catch (err) {
-        // Non-exclusive O_CREAT race: if another caller created the entry, loop and reopen winner.
         if (
           !options.exclusive &&
           isVfsErrnoError(err) &&
@@ -1345,4 +1338,14 @@ export class VfsEngine {
     }
     throw new VfsErrnoError(Errno.EEXIST, "Concurrent create contention");
   }
+}
+
+function incrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
+  map.set(ino, (map.get(ino) ?? 0) + 1);
+}
+
+function decrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
+  const next = (map.get(ino) ?? 1) - 1;
+  if (next <= 0) map.delete(ino);
+  else map.set(ino, next);
 }

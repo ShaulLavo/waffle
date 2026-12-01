@@ -888,7 +888,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
     // Linux flock(2) upgrade/downgrade conversion semantics
     const lm = new VfsLockManager();
-    const target = { volumeId: "vol-1", ino: 1n };
+    const target = { fsId: "fs-1", ino: 1n };
     const h1 = { pid: 1, ofdId: 1n, fdId: 1n };
     const h2 = { pid: 2, ofdId: 2n, fdId: 2n };
     const h3 = { pid: 3, ofdId: 3n, fdId: 3n };
@@ -1023,6 +1023,216 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.rmdir("orphan-dir");
     await expectErrno(inodeDir.open("leak.txt", { access: "write", create: true }), Errno.ENOENT);
     await inodeDir.close();
+
+    await root.close();
+  });
+
+  test("regression R2 #1-#10: O_TRUNC revalidation, symlink CAS, bind covered/masked watch, PTY duplex, snapshot readdir, virtual generations", async () => {
+    const vfs = new VfsEngine();
+    await vfs.mountDefaultEphemeral();
+    const root = await vfs.openRoot("/");
+
+    // R2 #1: Entry-bound O_TRUNC queued behind rename must reject ESTALE without truncating file!
+    await root.mkdir("e1");
+    const ef = await root.open("e1/keep.txt", { access: "write", create: true });
+    await ef.write(enc.encode("precious"));
+    await ef.close();
+    const eCap = await vfs.openRoot("/e1", { binding: "entry" });
+    const [renRes, truncRes] = await Promise.allSettled([
+      root.rename("e1", "e1-moved"),
+      eCap.open("keep.txt", { access: "write", truncate: true }),
+    ]);
+    expect(renRes.status).toBe("fulfilled");
+    expect(truncRes.status).toBe("rejected");
+    if (truncRes.status === "rejected") {
+      expect((truncRes.reason as VfsErrnoError).errno).toBe(Errno.ESTALE);
+    }
+    expect(dec.decode((await root.readFile("e1-moved/keep.txt")).bytes)).toBe("precious");
+    // R2 #7: Expired entry-bound handle permanently refuses new watch() subscriptions!
+    expect(() => eCap.watch()).toThrow(VfsErrnoError);
+    await eCap.close();
+
+    // R2 #2: stat("alias/file") EntryVersion works with conditional unlink through symlink,
+    // and exchange rejects destination trailing slash on a regular file.
+    await root.mkdir("realdir");
+    const rf = await root.open("realdir/item.txt", { access: "write", create: true });
+    await rf.write(enc.encode("hi"));
+    await rf.close();
+    await root.symlink("realdir", "aliasdir");
+    const viaAlias = await root.stat("aliasdir/item.txt", { follow: false });
+    expect(await root.unlink("aliasdir/item.txt", { ifVersion: viaAlias.version })).toBe(true);
+    const regFile = await root.open("plain.txt", { access: "write", create: true });
+    await regFile.close();
+    await expectErrno(root.rename("realdir", "plain.txt/", { exchange: true }), Errno.ENOTDIR);
+
+    // R2 #3 & #6: Covered directory protected through bind alias; bind watcher ignores nested mount!
+    await root.mkdir("srcroot/masked", { recursive: true });
+    const srcCap = await vfs.openRoot("/srcroot");
+    const bindInfo = await vfs.bindMount(srcCap, "/bindview", {
+      readOnly: false,
+      createMountPoint: true,
+    });
+    const nestedDriver = new TmpfsDriver({ budget: vfs.tmpfsBudget });
+    const nestedMnt = await vfs.mount({ at: "/bindview/masked", driver: nestedDriver });
+    // Renaming covered dir through source view must fail with EBUSY!
+    await expectErrno(srcCap.rename("masked", "masked-moved"), Errno.EBUSY);
+    // Watch on /bindview must NOT receive creates inside source's masked dir!
+    const bindCap = await vfs.openRoot("/bindview");
+    const bwIter = bindCap.watch({ recursive: true })[Symbol.asyncIterator]();
+    const hidden = await srcCap.open("masked/hidden.txt", { access: "write", create: true });
+    await hidden.close();
+    const visible = await srcCap.open("visible.txt", { access: "write", create: true });
+    await visible.close();
+    const firstVisible = await bwIter.next();
+    expect(firstVisible.done).toBe(false);
+    if (!firstVisible.done && firstVisible.value.kind === "changes") {
+      expect(dec.decode(firstVisible.value.changes[0]!.path)).toBe("visible.txt");
+    }
+    await vfs.unmount(nestedMnt.id);
+    await bindCap.close();
+    // R2 #7: Detaching mount with active watcher releases driver cleanly!
+    const detachDrv = new TmpfsDriver({ budget: vfs.tmpfsBudget });
+    let driverReleased = false;
+    const origRelease = detachDrv.release.bind(detachDrv);
+    detachDrv.release = async () => {
+      driverReleased = true;
+      await origRelease();
+    };
+    const dm = await vfs.mount({ at: "/detachme", driver: detachDrv, createMountPoint: true });
+    const dmCap = await vfs.openRoot("/detachme");
+    const dmWatch = dmCap.watch({ recursive: true })[Symbol.asyncIterator]();
+    await vfs.unmount(dm.id, { detach: true });
+    expect((await dmWatch.next()).value).toEqual({ kind: "gap", reason: "reopened" });
+    await dmCap.close();
+    expect(driverReleased).toBe(true);
+    await vfs.unmount(bindInfo.id);
+    await srcCap.close();
+
+    // R2 #4: Parked PTY read does NOT block PTY write, and close settles parked read + mount!
+    let resolveParkedRead!: (n: number) => void;
+    let ptyClosed = false;
+    const ptyWrites: Uint8Array[] = [];
+    const duplexDev = new DevfsDriver({
+      hooks: {
+        listPts: () => [{ id: 1, uid: 1000, gid: 1000, generation: 1n }],
+        openPtmx: async () => ({
+          id: 1,
+          read: () =>
+            new Promise<number>((resolve) => {
+              resolveParkedRead = resolve;
+            }),
+          write: async (b) => {
+            ptyWrites.push(new Uint8Array(b));
+            return b.byteLength;
+          },
+          close: async () => {
+            ptyClosed = true;
+            resolveParkedRead(0);
+          },
+        }),
+      },
+    });
+    const dupDevMnt = await vfs.mount({
+      at: "/duplexdev",
+      driver: duplexDev,
+      createMountPoint: true,
+    });
+    const ptyFd = await vfs.openPath("/duplexdev/ptmx", { access: "readwrite" });
+    const parkedRead = ptyFd.read(new Uint8Array(16));
+    expect(await ptyFd.write(enc.encode("ping"))).toBe(4);
+    expect(ptyWrites.length).toBe(1);
+    await ptyFd.close();
+    expect(ptyClosed).toBe(true);
+    expect(await parkedRead).toBe(0);
+    await vfs.unmount(dupDevMnt.id);
+
+    // R2 #5: Two independent tmpfs drivers with the SAME volumeId do NOT collide on locks!
+    const dupVolA = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
+    const dupVolB = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
+    const mA = await vfs.mount({ at: "/volA", driver: dupVolA, createMountPoint: true });
+    const mB = await vfs.mount({ at: "/volB", driver: dupVolB, createMountPoint: true });
+    const fa = await vfs.openPath("/volA/f", { access: "readwrite", create: true });
+    const fb = await vfs.openPath("/volB/f", { access: "readwrite", create: true });
+    expect(fa.inode).toBe(fb.inode);
+    await fa.lock({ style: "flock", type: "exclusive" });
+    await fb.lock({ style: "flock", type: "exclusive" });
+    await fa.close();
+    await fb.close();
+    await vfs.unmount(mA.id);
+    await vfs.unmount(mB.id);
+
+    // R2 #8: Retained directory snapshot ignores rename a->c & concurrent first next() serializes!
+    await root.mkdir("snapdir");
+    for (const name of ["a", "b"]) {
+      const f = await root.open(`snapdir/${name}`, { access: "write", create: true });
+      await f.close();
+    }
+    const snapIter = root.readdir("snapdir", { pageEntries: 1 })[Symbol.asyncIterator]();
+    const s1 = await snapIter.next();
+    expect(!s1.done && s1.value.map((e) => dec.decode(e.name))).toEqual(["a"]);
+    await root.rename("snapdir/a", "snapdir/c");
+    await root.unlink("snapdir/b");
+    const s2 = await snapIter.next();
+    expect(!s2.done && s2.value.map((e) => dec.decode(e.name))).toEqual(["b"]);
+    expect((await snapIter.next()).done).toBe(true);
+
+    // Concurrent first next() calls return distinct pages and release mount cleanly
+    const concIter = root.readdir("snapdir", { pageEntries: 1 })[Symbol.asyncIterator]();
+    const [c1, c2] = await Promise.all([concIter.next(), concIter.next()]);
+    expect(c1.done).toBe(false);
+    expect(c2.done).toBe(true);
+
+    // R2 #10: Opening /proc/self/exe with write+truncate rejects ETXTBSY WITHOUT emptying file,
+    // PID reuse invalidates old cmdline FD, and devfs readdir clones name bytes!
+    const exeF = await root.open("bin.wasm", { access: "write", create: true, mode: 0o755 });
+    await exeF.write(enc.encode("KEEP-ME"));
+    await exeF.close();
+    const lease = await vfs.captureImageLease("/bin.wasm");
+    let procGen = 1n;
+    let procCmd = enc.encode("first-proc\0");
+    const procDriver = new ProcfsDriver({
+      listPids: () => [99],
+      getProcess: (pid) =>
+        pid === 99
+          ? {
+              pid: 99,
+              ppid: 1,
+              uid: 0,
+              gid: 0,
+              alive: true,
+              generation: procGen,
+              comm: "p",
+              cmdline: procCmd,
+              exePath: enc.encode("/bin.wasm"),
+              exeLease: lease,
+              fds: [],
+            }
+          : undefined,
+    });
+    const pm = await vfs.mount({ at: "/proc2", driver: procDriver, createMountPoint: true });
+    const c99: CallerContext = { pid: 99, uid: 0, gid: 0, umask: 0o022 };
+    await expectErrno(
+      vfs.openPath("/proc2/self/exe", { access: "write", truncate: true }, c99),
+      Errno.ETXTBSY,
+    );
+    expect(dec.decode((await root.readFile("bin.wasm")).bytes)).toBe("KEEP-ME");
+    const cmdFd = await vfs.openPath("/proc2/99/cmdline", { access: "read" }, c99);
+    procGen = 2n;
+    procCmd = enc.encode("second-proc\0");
+    await expectErrno(cmdFd.read(new Uint8Array(32)), Errno.ENOENT);
+    await cmdFd.close();
+    await vfs.releaseImageLease(lease);
+    await vfs.unmount(pm.id);
+
+    // Mutating returned devfs readdir name bytes does NOT corrupt device lookup
+    const dm2 = await vfs.mount({ at: "/dev2", driver: new DevfsDriver(), createMountPoint: true });
+    const d2Cap = await vfs.openRoot("/dev2");
+    for await (const page of d2Cap.readdir("/")) {
+      for (const entry of page) entry.name.fill(0x58);
+    }
+    expect((await d2Cap.stat("null")).kind).toBe("device");
+    await d2Cap.close();
+    await vfs.unmount(dm2.id);
 
     await root.close();
   });

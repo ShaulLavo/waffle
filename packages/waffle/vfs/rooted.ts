@@ -1,7 +1,8 @@
 import { clampDirPageLimit, encodeBytePath } from "./bytes.js";
-import { Errno, VfsErrnoError } from "./errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
   createRevisionReader,
+  readFromRevision,
   toPathStat,
   type VfsOpenFile,
   type VfsRevisionReader,
@@ -22,6 +23,7 @@ import {
   MAX_READ_FILE_MAX_BYTES,
   type BytePath,
   type CallerContext,
+  type CommitReceipt,
   type DirectoryCursor,
   type DirectoryEntry,
   type EntryVersion,
@@ -103,7 +105,8 @@ export interface RootedMountView {
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
   readonly detached: boolean;
-  hasChildMount(inode: InodeId): boolean;
+  isCoveredBackingDir(inode: InodeId): boolean;
+  hasViewChildMount(inode: InodeId): boolean;
 }
 
 export interface RootedResolvedTarget {
@@ -117,6 +120,7 @@ export interface RootedParentAndLeaf {
   readonly parent: InodeRecord;
   readonly leaf: Uint8Array;
   readonly trailingSlash: boolean;
+  readonly linkChainTag: string;
 }
 
 export interface RootedRegistration {
@@ -126,6 +130,7 @@ export interface RootedRegistration {
   readonly anchors: readonly EntryAnchor[] | undefined;
   readonly caller: CallerContext;
   readonly isClosed: () => boolean;
+  readonly markExpired: () => void;
   readonly assertLive: () => Promise<void>;
 }
 
@@ -133,6 +138,7 @@ export interface RootedHost {
   readonly watches: VfsWatchManager;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
   emitWatchMutation(event: MutationWatchEvent): Promise<void>;
+  emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void>;
   revalidateEntryBoundRoots(driver: FilesystemDriver): Promise<void>;
   resolveRegisteredRoot(handle: VfsRootedFilesystem): RootedRegistration;
   resolveRooted(
@@ -172,6 +178,23 @@ export interface RootedHost {
   releaseMountRef(mountId: MountId): Promise<void>;
 }
 
+function matchAndUnwrapEntryCondition(
+  rawEntryVersion: string,
+  linkChainTag: string,
+  expected: EntryVersion | undefined,
+): EntryVersion | undefined {
+  if (!expected) return undefined;
+  const fullEntry = linkChainTag ? `${rawEntryVersion}${linkChainTag}` : rawEntryVersion;
+  if (fullEntry !== expected.entry) {
+    throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
+  }
+  return { ...expected, entry: rawEntryVersion };
+}
+
+function formatEntryWithChain(rawEntryVersion: string, linkChainTag: string): string {
+  return linkChainTag ? `${rawEntryVersion}${linkChainTag}` : rawEntryVersion;
+}
+
 export function createRootedHandle(
   host: RootedHost,
   mount: RootedMountView,
@@ -182,11 +205,20 @@ export function createRootedHandle(
   ownerToken: symbol,
 ): { readonly handle: VfsRootedFilesystem; readonly registration: RootedRegistration } {
   let closed = false;
+  let expired = false;
 
   const assertLive = async (): Promise<void> => {
-    if (closed || mount.detached) throw new VfsErrnoError(Errno.ESTALE, "Root capability closed");
+    if (closed || expired || mount.detached) {
+      throw new VfsErrnoError(Errno.ESTALE, "Root capability closed or expired");
+    }
     if (!anchors) return;
-    await verifyAnchorChain(mount.driver, anchors, caller);
+    try {
+      await verifyAnchorChain(mount.driver, anchors, caller);
+    } catch (err) {
+      expired = true;
+      host.watches.expireOwner(ownerToken, "replaced");
+      throw err;
+    }
   };
 
   const resolvePath = (path: BytePath, follow: boolean) =>
@@ -195,7 +227,7 @@ export function createRootedHandle(
   const resolveParent = (path: BytePath) =>
     host.resolveRootedParent(mount.id, rootInode, encodeBytePath(path), absoluteSymlinks, caller);
 
-  const commitMutation = async <T>(fn: () => Promise<T>): Promise<T> =>
+  const commitMutation = <T>(fn: () => Promise<T>): Promise<T> =>
     host.runSerializedMutation(async () => {
       await assertLive();
       const result = await fn();
@@ -219,7 +251,6 @@ export function createRootedHandle(
         options.access === "readwrite" ||
         Boolean(options.create) ||
         Boolean(options.truncate);
-      // Rooted writes refuse following a final symlink by default unless explicitly opted in.
       const effectiveOptions: OpenOptions =
         options.noFollow === undefined && wantsWrite ? { ...options, noFollow: true } : options;
       return host.openRooted(
@@ -252,18 +283,7 @@ export function createRootedHandle(
       await assertLive();
       const maxBytes = validateReadFileMaxBytes(options?.maxBytes);
       const target = await resolvePath(path, true);
-      if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-      checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
-      if (target.inode.size > BigInt(maxBytes)) {
-        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
-      }
-      const size = Number(target.inode.size);
-      const buf = new Uint8Array(size);
-      const n = await mount.driver.readRange(caller, target.inode.ino, 0n, buf);
-      return {
-        bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
-        version: toPathStat(target.inode, target.entryVersion).version,
-      };
+      return readFileAtomically(mount, target, maxBytes, caller);
     },
     mkdir: async (path, options) => {
       assertWritableMount(mount.flags);
@@ -281,35 +301,9 @@ export function createRootedHandle(
         );
         return;
       }
-      await commitMutation(async () => {
-        const { parent, leaf } = await resolveParent(path);
-        checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const attrs = computeCreationAttributes(caller, parent, mode, "directory");
-        const applied = await mount.driver.apply(caller, {
-          kind: "create",
-          parent: parent.ino,
-          name: leaf,
-          nodeKind: "directory",
-          mode: attrs.mode,
-          uid: attrs.uid,
-          gid: attrs.gid,
-          exclusive: true,
-          expectParentRevision: parent.dirRevision,
-        });
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "create",
-          entryKind: "directory",
-          file: applied.inode!.fileIdentity,
-          inode: applied.inode!.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-      });
+      await commitMutation(() => applyMkdir(host, mount, resolveParent, path, mode, caller));
     },
-    link: async (existing, destination) => rooted.linkFrom(rooted, existing, destination),
+    link: (existing, destination) => rooted.linkFrom(rooted, existing, destination),
     linkFrom: async (source, existing, destination) => {
       assertWritableMount(mount.flags);
       const srcReg = host.resolveRegisteredRoot(source);
@@ -350,70 +344,20 @@ export function createRootedHandle(
       if (targetBytes.byteLength === 0) {
         throw new VfsErrnoError(Errno.ENOENT, "Empty symlink target");
       }
-      await commitMutation(async () => {
-        const { parent, leaf, trailingSlash } = await resolveParent(destination);
-        if (trailingSlash) {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Symlink destination cannot have trailing slash");
-        }
-        checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
-        const applied = await mount.driver.apply(caller, {
-          kind: "symlink",
-          parent: parent.ino,
-          name: leaf,
-          target: targetBytes,
-          uid: attrs.uid,
-          gid: attrs.gid,
-          expectParentRevision: parent.dirRevision,
-        });
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "create",
-          entryKind: "symlink",
-          file: applied.inode!.fileIdentity,
-          inode: applied.inode!.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-      });
+      await commitMutation(() =>
+        applySymlink(host, mount, resolveParent, targetBytes, destination, caller),
+      );
     },
     readlink: async (path) => {
       await assertLive();
       const target = await resolvePath(path, false);
-      const res = await mount.driver.readlink(caller, target.inode.ino);
-      return res.target;
+      return (await mount.driver.readlink(caller, target.inode.ino)).target;
     },
     chmod: async (path, mode, options) => {
       assertWritableMount(mount.flags);
-      return commitMutation(async () => {
-        const target = await resolvePath(path, true);
-        assertOwnerOrRoot(caller, target.inode);
-        assertVersionMatches(
-          toPathStat(target.inode, target.entryVersion).version,
-          options?.ifVersion,
-        );
-        const normalizedMode = normalizeChmodMode(caller, target.inode, mode);
-        const applied = await mount.driver.apply(caller, {
-          kind: "chmod",
-          inode: target.inode.ino,
-          mode: normalizedMode,
-          expectMetadata: options?.ifVersion?.metadata,
-          expectContent: options?.ifVersion?.content,
-        });
-        const updated = applied.inode!;
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "metadata",
-          entryKind: updated.kind,
-          file: updated.fileIdentity,
-          inode: updated.ino,
-        });
-        return toPathStat(updated, target.entryVersion).version;
-      });
+      return commitMutation(() =>
+        applyChmod(host, mount, resolvePath, path, mode, options?.ifVersion, caller),
+      );
     },
     setTimes: async (path, times, options) => {
       assertWritableMount(mount.flags);
@@ -446,186 +390,25 @@ export function createRootedHandle(
       if (targetBytes.byteLength === 0) {
         throw new VfsErrnoError(Errno.ENOENT, "Empty symlink target");
       }
-      return commitMutation(async () => {
-        const { parent, leaf, trailingSlash } = await resolveParent(path);
-        if (trailingSlash) {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot have trailing slash");
-        }
-        checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const existing = await mount.driver.lookup(caller, parent.ino, leaf);
-        if (existing) {
-          if (existing.inode.kind === "directory") {
-            throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
-          }
-          checkStickyRemoval(caller, parent, existing.inode);
-        } else if (options?.ifVersion) {
-          throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
-        }
-        const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
-        const applied = await mount.driver.apply(caller, {
-          kind: "replaceSymlink",
-          parent: parent.ino,
-          name: leaf,
-          target: targetBytes,
-          uid: attrs.uid,
-          gid: attrs.gid,
-          exclusive: Boolean(options?.exclusive),
-          expectEntry: options?.ifVersion,
-          expectTargetIno: existing ? existing.inode.ino : null,
-        });
-        const created = applied.inode!;
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: applied.replacedInode ? "modify" : "create",
-          entryKind: "symlink",
-          file: created.fileIdentity,
-          inode: created.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-        return toPathStat(created, applied.entryVersion!).version;
-      });
+      return commitMutation(() =>
+        applyReplaceSymlink(host, mount, resolveParent, path, targetBytes, options, caller),
+      );
     },
     rename: async (from, to, options) => {
       assertWritableMount(mount.flags);
-      await commitMutation(async () => {
-        const src = await resolveParent(from);
-        const dst = await resolveParent(to);
-        if (src.mountId !== dst.mountId) {
-          throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
-        }
-        checkInodeAccess(caller, src.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        checkInodeAccess(caller, dst.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const srcLookup = await mount.driver.lookup(caller, src.parent.ino, src.leaf);
-        if (!srcLookup) throw new VfsErrnoError(Errno.ENOENT, "Source entry does not exist");
-        if (src.trailingSlash && srcLookup.inode.kind !== "directory") {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Rename source trailing slash requires directory");
-        }
-        if (mount.hasChildMount(srcLookup.inode.ino)) {
-          throw new VfsErrnoError(Errno.EBUSY, "Cannot rename active mountpoint");
-        }
-        checkStickyRemoval(caller, src.parent, srcLookup.inode);
-        const dstLookup = await mount.driver.lookup(caller, dst.parent.ino, dst.leaf);
-        if (dst.trailingSlash && srcLookup.inode.kind !== "directory") {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Rename destination trailing slash requires dir");
-        }
-        if (dstLookup) {
-          if (mount.hasChildMount(dstLookup.inode.ino)) {
-            throw new VfsErrnoError(Errno.EBUSY, "Cannot replace active mountpoint");
-          }
-          checkStickyRemoval(caller, dst.parent, dstLookup.inode);
-        }
-        const applied = await mount.driver.apply(caller, {
-          kind: "rename",
-          fromParent: src.parent.ino,
-          fromName: src.leaf,
-          toParent: dst.parent.ino,
-          toName: dst.leaf,
-          noReplace: Boolean(options?.noReplace),
-          exchange: Boolean(options?.exchange),
-          expectSrcIno: srcLookup.inode.ino,
-          expectDstIno: dstLookup ? dstLookup.inode.ino : null,
-        });
-        if (applied.noMutation) return;
-        const moved = applied.inode!;
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "rename",
-          entryKind: moved.kind,
-          file: moved.fileIdentity,
-          inode: moved.ino,
-          fromParentInode: src.parent.ino,
-          fromName: src.leaf,
-          parentInode: dst.parent.ino,
-          name: dst.leaf,
-          ...(applied.exchangedInode
-            ? {
-                exchanged: {
-                  entryKind: applied.exchangedInode.kind,
-                  file: applied.exchangedInode.fileIdentity,
-                  inode: applied.exchangedInode.ino,
-                },
-              }
-            : {}),
-        });
-      });
+      await commitMutation(() =>
+        applyRename(host, mount, resolveParent, from, to, options, caller),
+      );
     },
     unlink: async (path, options) => {
       assertWritableMount(mount.flags);
-      return commitMutation(async () => {
-        const { parent, leaf, trailingSlash } = await resolveParent(path);
-        checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const existing = await mount.driver.lookup(caller, parent.ino, leaf);
-        if (!existing) {
-          if (options?.ifVersion) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
-          if (trailingSlash) throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-          return false;
-        }
-        if (trailingSlash) {
-          throw new VfsErrnoError(
-            existing.inode.kind === "directory" ? Errno.EISDIR : Errno.ENOTDIR,
-            "Cannot unlink path with trailing slash",
-          );
-        }
-        if (existing.inode.kind === "directory") {
-          throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
-        }
-        checkStickyRemoval(caller, parent, existing.inode);
-        const applied = await mount.driver.apply(caller, {
-          kind: "unlink",
-          parent: parent.ino,
-          name: leaf,
-          expectEntry: options?.ifVersion,
-          expectTargetIno: existing.inode.ino,
-        });
-        if (!applied.removed || !applied.inode) return false;
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "remove",
-          entryKind: applied.inode.kind,
-          file: applied.inode.fileIdentity,
-          inode: applied.inode.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-        return true;
-      });
+      return commitMutation(() =>
+        applyUnlink(host, mount, resolveParent, path, options?.ifVersion, caller),
+      );
     },
     rmdir: async (path) => {
       assertWritableMount(mount.flags);
-      await commitMutation(async () => {
-        const { parent, leaf } = await resolveParent(path);
-        checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-        const existing = await mount.driver.lookup(caller, parent.ino, leaf);
-        if (!existing) throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
-        checkStickyRemoval(caller, parent, existing.inode);
-        if (mount.hasChildMount(existing.inode.ino)) {
-          throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
-        }
-        const applied = await mount.driver.apply(caller, {
-          kind: "rmdir",
-          parent: parent.ino,
-          name: leaf,
-          expectTargetIno: existing.inode.ino,
-        });
-        await host.emitWatchMutation({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "remove",
-          entryKind: "directory",
-          file: applied.inode!.fileIdentity,
-          inode: applied.inode!.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-      });
+      await commitMutation(() => applyRmdir(host, mount, resolveParent, path, caller));
     },
     readdir: (path, options) => {
       const requested = options?.pageEntries ?? 128;
@@ -643,8 +426,8 @@ export function createRootedHandle(
       );
     },
     watch: (options) => {
-      if (closed || mount.detached) {
-        throw new VfsErrnoError(Errno.ESTALE, "Root capability closed");
+      if (closed || expired || mount.detached) {
+        throw new VfsErrnoError(Errno.ESTALE, "Root capability closed or expired");
       }
       host.retainMountRef(mount.id);
       return host.watches.subscribe({
@@ -654,6 +437,7 @@ export function createRootedHandle(
         ownerToken,
         recursive: options?.recursive ?? true,
         signal: options?.signal,
+        isCoveredInView: (ino) => mount.hasViewChildMount(ino),
         onDispose: () => {
           void host.releaseMountRef(mount.id);
         },
@@ -662,7 +446,7 @@ export function createRootedHandle(
     sync: async () => {
       await assertLive();
       const res = await mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
-      if (res.kind === "durable") host.watches.emitDurableForDriver(mount.driver, res);
+      if (res.kind === "durable") await host.emitWatchDurable(mount.driver, res);
       return res;
     },
     close: async () => {
@@ -681,9 +465,388 @@ export function createRootedHandle(
     anchors,
     caller,
     isClosed: () => closed,
+    markExpired: () => {
+      expired = true;
+    },
     assertLive,
   };
   return { handle: rooted, registration };
+}
+
+async function readFileAtomically(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
+  if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+  checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
+  try {
+    const rev = await mount.driver.captureRevision(caller, target.inode.ino);
+    try {
+      if (rev.size > BigInt(maxBytes)) {
+        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+      }
+      const buf = new Uint8Array(Number(rev.size));
+      const n = await readFromRevision(mount.driver, rev, buf, 0n);
+      return {
+        bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
+        version: {
+          file: target.inode.fileIdentity,
+          entry: target.entryVersion,
+          content: rev.contentVersion,
+          metadata: target.inode.metadataVersion,
+        },
+      };
+    } finally {
+      mount.driver.releaseRevision(rev);
+    }
+  } catch (err) {
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
+  }
+  if (target.inode.size > BigInt(maxBytes)) {
+    throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+  }
+  const buf = new Uint8Array(Number(target.inode.size));
+  const n = await mount.driver.readRange(caller, target.inode.ino, 0n, buf);
+  return {
+    bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
+    version: toPathStat(target.inode, target.entryVersion).version,
+  };
+}
+
+async function applyMkdir(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  path: BytePath,
+  mode: number,
+  caller: CallerContext,
+): Promise<void> {
+  const { parent, leaf } = await resolveParent(path);
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const attrs = computeCreationAttributes(caller, parent, mode, "directory");
+  const applied = await mount.driver.apply(caller, {
+    kind: "create",
+    parent: parent.ino,
+    name: leaf,
+    nodeKind: "directory",
+    mode: attrs.mode,
+    uid: attrs.uid,
+    gid: attrs.gid,
+    exclusive: true,
+    expectParentRevision: parent.dirRevision,
+  });
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "create",
+    entryKind: "directory",
+    file: applied.inode!.fileIdentity,
+    inode: applied.inode!.ino,
+    parentInode: parent.ino,
+    name: leaf,
+  });
+}
+
+async function applySymlink(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  targetBytes: Uint8Array,
+  destination: BytePath,
+  caller: CallerContext,
+): Promise<void> {
+  const { parent, leaf, trailingSlash } = await resolveParent(destination);
+  if (trailingSlash) {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Symlink destination cannot have trailing slash");
+  }
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
+  const applied = await mount.driver.apply(caller, {
+    kind: "symlink",
+    parent: parent.ino,
+    name: leaf,
+    target: targetBytes,
+    uid: attrs.uid,
+    gid: attrs.gid,
+    expectParentRevision: parent.dirRevision,
+  });
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "create",
+    entryKind: "symlink",
+    file: applied.inode!.fileIdentity,
+    inode: applied.inode!.ino,
+    parentInode: parent.ino,
+    name: leaf,
+  });
+}
+
+async function applyChmod(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolvePath: (path: BytePath, follow: boolean) => Promise<RootedResolvedTarget>,
+  path: BytePath,
+  mode: number,
+  ifVersion: EntryVersion | undefined,
+  caller: CallerContext,
+): Promise<EntryVersion> {
+  const target = await resolvePath(path, true);
+  assertOwnerOrRoot(caller, target.inode);
+  assertVersionMatches(toPathStat(target.inode, target.entryVersion).version, ifVersion);
+  const normalizedMode = normalizeChmodMode(caller, target.inode, mode);
+  const applied = await mount.driver.apply(caller, {
+    kind: "chmod",
+    inode: target.inode.ino,
+    mode: normalizedMode,
+    expectMetadata: ifVersion?.metadata,
+    expectContent: ifVersion?.content,
+  });
+  const updated = applied.inode!;
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "metadata",
+    entryKind: updated.kind,
+    file: updated.fileIdentity,
+    inode: updated.ino,
+  });
+  return toPathStat(updated, target.entryVersion).version;
+}
+
+async function applyReplaceSymlink(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  path: BytePath,
+  targetBytes: Uint8Array,
+  options: { readonly ifVersion?: EntryVersion; readonly exclusive?: boolean } | undefined,
+  caller: CallerContext,
+): Promise<EntryVersion> {
+  const { parent, leaf, trailingSlash, linkChainTag } = await resolveParent(path);
+  if (trailingSlash) {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot have trailing slash");
+  }
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const existing = await mount.driver.lookup(caller, parent.ino, leaf);
+  if (existing && existing.inode.kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
+  }
+  if (existing) checkStickyRemoval(caller, parent, existing.inode);
+  else if (options?.ifVersion) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
+
+  const driverCondition = existing
+    ? matchAndUnwrapEntryCondition(existing.entryVersion, linkChainTag, options?.ifVersion)
+    : undefined;
+  const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
+  const applied = await mount.driver.apply(caller, {
+    kind: "replaceSymlink",
+    parent: parent.ino,
+    name: leaf,
+    target: targetBytes,
+    uid: attrs.uid,
+    gid: attrs.gid,
+    exclusive: Boolean(options?.exclusive),
+    expectEntry: driverCondition,
+    expectTargetIno: existing ? existing.inode.ino : null,
+  });
+  const created = applied.inode!;
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: applied.replacedInode ? "modify" : "create",
+    entryKind: "symlink",
+    file: created.fileIdentity,
+    inode: created.ino,
+    parentInode: parent.ino,
+    name: leaf,
+  });
+  return toPathStat(created, formatEntryWithChain(applied.entryVersion!, linkChainTag)).version;
+}
+
+async function applyRename(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  from: BytePath,
+  to: BytePath,
+  options: { readonly noReplace?: boolean; readonly exchange?: boolean } | undefined,
+  caller: CallerContext,
+): Promise<void> {
+  const src = await resolveParent(from);
+  const dst = await resolveParent(to);
+  if (src.mountId !== dst.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
+  checkInodeAccess(caller, src.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  checkInodeAccess(caller, dst.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const srcLookup = await mount.driver.lookup(caller, src.parent.ino, src.leaf);
+  if (!srcLookup) throw new VfsErrnoError(Errno.ENOENT, "Source entry does not exist");
+  if (src.trailingSlash && srcLookup.inode.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Rename source trailing slash requires directory");
+  }
+  if (mount.isCoveredBackingDir(srcLookup.inode.ino)) {
+    throw new VfsErrnoError(Errno.EBUSY, "Cannot rename active mountpoint");
+  }
+  checkStickyRemoval(caller, src.parent, srcLookup.inode);
+
+  const dstLookup = await mount.driver.lookup(caller, dst.parent.ino, dst.leaf);
+  validateRenameDest(
+    mount,
+    dst,
+    srcLookup.inode,
+    dstLookup?.inode,
+    Boolean(options?.exchange),
+    caller,
+  );
+
+  const applied = await mount.driver.apply(caller, {
+    kind: "rename",
+    fromParent: src.parent.ino,
+    fromName: src.leaf,
+    toParent: dst.parent.ino,
+    toName: dst.leaf,
+    noReplace: Boolean(options?.noReplace),
+    exchange: Boolean(options?.exchange),
+    expectSrcIno: srcLookup.inode.ino,
+    expectDstIno: dstLookup ? dstLookup.inode.ino : null,
+  });
+  if (applied.noMutation) return;
+  const moved = applied.inode!;
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "rename",
+    entryKind: moved.kind,
+    file: moved.fileIdentity,
+    inode: moved.ino,
+    fromParentInode: src.parent.ino,
+    fromName: src.leaf,
+    parentInode: dst.parent.ino,
+    name: dst.leaf,
+    ...(applied.exchangedInode
+      ? {
+          exchanged: {
+            entryKind: applied.exchangedInode.kind,
+            file: applied.exchangedInode.fileIdentity,
+            inode: applied.exchangedInode.ino,
+          },
+        }
+      : {}),
+  });
+}
+
+function validateRenameDest(
+  mount: RootedMountView,
+  dst: RootedParentAndLeaf,
+  srcInode: InodeRecord,
+  dstInode: InodeRecord | undefined,
+  exchange: boolean,
+  caller: CallerContext,
+): void {
+  if (dst.trailingSlash && exchange && dstInode && dstInode.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Exchange destination trailing slash requires dir");
+  }
+  if (dst.trailingSlash && !exchange && srcInode.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Rename destination trailing slash requires dir");
+  }
+  if (!dstInode) return;
+  if (mount.isCoveredBackingDir(dstInode.ino)) {
+    throw new VfsErrnoError(Errno.EBUSY, "Cannot replace active mountpoint");
+  }
+  checkStickyRemoval(caller, dst.parent, dstInode);
+}
+
+async function applyUnlink(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  path: BytePath,
+  ifVersion: EntryVersion | undefined,
+  caller: CallerContext,
+): Promise<boolean> {
+  const { parent, leaf, trailingSlash, linkChainTag } = await resolveParent(path);
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const existing = await mount.driver.lookup(caller, parent.ino, leaf);
+  if (!existing) {
+    if (ifVersion) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
+    if (trailingSlash) throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+    return false;
+  }
+  if (trailingSlash) {
+    throw new VfsErrnoError(
+      existing.inode.kind === "directory" ? Errno.EISDIR : Errno.ENOTDIR,
+      "Cannot unlink path with trailing slash",
+    );
+  }
+  if (existing.inode.kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
+  }
+  checkStickyRemoval(caller, parent, existing.inode);
+  const driverCondition = matchAndUnwrapEntryCondition(
+    existing.entryVersion,
+    linkChainTag,
+    ifVersion,
+  );
+  const applied = await mount.driver.apply(caller, {
+    kind: "unlink",
+    parent: parent.ino,
+    name: leaf,
+    expectEntry: driverCondition,
+    expectTargetIno: existing.inode.ino,
+  });
+  if (!applied.removed || !applied.inode) return false;
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "remove",
+    entryKind: applied.inode.kind,
+    file: applied.inode.fileIdentity,
+    inode: applied.inode.ino,
+    parentInode: parent.ino,
+    name: leaf,
+  });
+  return true;
+}
+
+async function applyRmdir(
+  host: RootedHost,
+  mount: RootedMountView,
+  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  path: BytePath,
+  caller: CallerContext,
+): Promise<void> {
+  const { parent, leaf } = await resolveParent(path);
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  const existing = await mount.driver.lookup(caller, parent.ino, leaf);
+  if (!existing) throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
+  checkStickyRemoval(caller, parent, existing.inode);
+  if (mount.isCoveredBackingDir(existing.inode.ino)) {
+    throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
+  }
+  const applied = await mount.driver.apply(caller, {
+    kind: "rmdir",
+    parent: parent.ino,
+    name: leaf,
+    expectTargetIno: existing.inode.ino,
+  });
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "remove",
+    entryKind: "directory",
+    file: applied.inode!.fileIdentity,
+    inode: applied.inode!.ino,
+    parentInode: parent.ino,
+    name: leaf,
+  });
 }
 
 export async function verifyAnchorChain(
@@ -742,6 +905,7 @@ class BoundedReaddirIterator implements AsyncIterator<readonly DirectoryEntry[]>
   private dirInode: InodeId | undefined;
   private retained = false;
   private finished = false;
+  private opChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly host: RootedHost,
@@ -752,7 +916,27 @@ class BoundedReaddirIterator implements AsyncIterator<readonly DirectoryEntry[]>
     private readonly caller: CallerContext,
   ) {}
 
-  async next(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+  next(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+    return this.runSerialized(() => this.nextInner());
+  }
+
+  return(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+    return this.runSerialized(async () => {
+      await this.cleanup();
+      return { value: undefined, done: true };
+    });
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const res = this.opChain.then(fn, fn);
+    this.opChain = res.then(
+      () => undefined,
+      () => undefined,
+    );
+    return res;
+  }
+
+  private async nextInner(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
     if (this.finished || !this.cursor) return { value: undefined, done: true };
     try {
       await this.assertLive();
@@ -771,11 +955,6 @@ class BoundedReaddirIterator implements AsyncIterator<readonly DirectoryEntry[]>
       await this.cleanup();
       throw err;
     }
-  }
-
-  async return(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
-    await this.cleanup();
-    return { value: undefined, done: true };
   }
 
   private async ensureOpened(): Promise<void> {

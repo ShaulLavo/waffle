@@ -1,11 +1,4 @@
-import {
-  bytesEqual,
-  clampDirPageLimit,
-  compareBytes,
-  findFirstIndexAfter,
-  parseDecimalUint,
-  sliceSortedDirectoryPage,
-} from "./bytes.js";
+import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
@@ -48,7 +41,7 @@ export interface DevfsHooks {
   listPts?(): readonly DevfsPtsDescriptor[];
   statPts?(ptsId: number): DevfsPtsDescriptor | undefined;
   openPtmx?(context: CallerContext): Promise<DevfsPtyHandle>;
-  openPts?(context: CallerContext, ptsId: number): Promise<DevfsPtyHandle>;
+  openPts?(context: CallerContext, ptsId: number, generation: bigint): Promise<DevfsPtyHandle>;
 }
 
 const INO_ROOT = 1n;
@@ -57,7 +50,6 @@ const INO_ZERO = 3n;
 const INO_URANDOM = 4n;
 const INO_PTMX = 5n;
 const INO_PTS_DIR = 6n;
-const INO_PTS_BASE = 1000n;
 const MAX_PTS_ID = 0x0fff_ffff;
 
 interface StaticDevEntry {
@@ -70,7 +62,6 @@ interface StaticDevEntry {
   readonly versionTag: string;
 }
 
-/** Single byte-keyed static device table kept in canonical byte-lexicographic order. */
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
     nameBytes: utf8Encoder.encode("null"),
@@ -131,9 +122,14 @@ const STATIC_BY_INO = new Map<InodeId, StaticDevEntry>(
 
 const PTS_NAME_BYTES = utf8Encoder.encode("pts");
 
+interface PtsBinding {
+  readonly ptsId: number;
+  readonly generation: bigint;
+}
+
 let nextDevfsId = 1;
 
-/** Virtual /dev filesystem: null, zero, urandom, and ptmx/pts hooks (Spec Section 4.3). */
+/** Virtual /dev filesystem: null, zero, urandom, and generation-bound ptmx/pts hooks (§4.3). */
 export class DevfsDriver implements FilesystemDriver {
   readonly kind = "devfs" as const;
   readonly volumeId: VolumeId;
@@ -143,6 +139,10 @@ export class DevfsDriver implements FilesystemDriver {
 
   private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly hooks: DevfsHooks;
+  private readonly dirCursors = new RetainedDirCursorTable();
+  private readonly ptsKeyToIno = new Map<string, InodeId>();
+  private readonly ptsInoToBinding = new Map<InodeId, PtsBinding>();
+  private nextPtsIno = 1000n;
 
   constructor(
     options: {
@@ -173,11 +173,11 @@ export class DevfsDriver implements FilesystemDriver {
     if (def) {
       return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
     }
-    if (inode >= INO_PTS_BASE) {
-      const ptsId = Number(inode - INO_PTS_BASE);
-      const pts = this.resolvePts(ptsId);
-      if (!pts) throw new VfsErrnoError(Errno.ENOENT, "PTY slave does not exist");
-      return this.makePtsRecord(pts);
+    const binding = this.ptsInoToBinding.get(inode);
+    if (binding) {
+      const pts = this.resolvePtsMatching(binding.ptsId, binding.generation);
+      if (!pts) throw new VfsErrnoError(Errno.ENOENT, "PTY slave generation is no longer active");
+      return this.makePtsRecord(inode, pts);
     }
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
   }
@@ -223,9 +223,12 @@ export class DevfsDriver implements FilesystemDriver {
       if (!this.hooks.openPtmx) throw new VfsErrnoError(Errno.ENODEV, "PTY allocator not wired");
       return this.hooks.openPtmx(context);
     }
-    if (inode >= INO_PTS_BASE) {
+    const binding = this.ptsInoToBinding.get(inode);
+    if (binding) {
       if (!this.hooks.openPts) throw new VfsErrnoError(Errno.ENODEV, "PTY allocator not wired");
-      return this.hooks.openPts(context, Number(inode - INO_PTS_BASE));
+      const pts = this.resolvePtsMatching(binding.ptsId, binding.generation);
+      if (!pts) throw new VfsErrnoError(Errno.ENOENT, "PTY slave generation is no longer active");
+      return this.hooks.openPts(context, binding.ptsId, binding.generation);
     }
     return undefined;
   }
@@ -237,12 +240,16 @@ export class DevfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     if (inode === INO_ROOT) {
-      return sliceSortedDirectoryPage(STATIC_ROOT_DIR_ENTRIES, cursor, limit);
+      return this.dirCursors.readPage(inode, cursor, limit, () => STATIC_ROOT_DIR_ENTRIES);
     }
     if (inode === INO_PTS_DIR) {
-      return this.pagePtsEntries(cursor, limit);
+      return this.dirCursors.readPage(inode, cursor, limit, () => this.snapshotPtsEntries());
     }
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+  }
+
+  closeDirectoryCursor(cursor: DirectoryCursor): void {
+    this.dirCursors.close(cursor);
   }
 
   async apply(_context: CallerContext, _tx: PreparedMutation): Promise<AppliedMutation> {
@@ -273,7 +280,20 @@ export class DevfsDriver implements FilesystemDriver {
     return { links: [], truncated: false };
   }
 
-  async release(): Promise<void> {}
+  async release(): Promise<void> {
+    this.dirCursors.clear();
+  }
+
+  private internPtsIno(ptsId: number, generation: bigint): InodeId {
+    const key = `${ptsId}:${generation.toString(16)}`;
+    let ino = this.ptsKeyToIno.get(key);
+    if (ino === undefined) {
+      ino = this.nextPtsIno++;
+      this.ptsKeyToIno.set(key, ino);
+      this.ptsInoToBinding.set(ino, { ptsId, generation });
+    }
+    return ino;
+  }
 
   private lookupRoot(name: Uint8Array): LookupResult | undefined {
     for (const def of STATIC_ROOT_ENTRIES) {
@@ -292,8 +312,9 @@ export class DevfsDriver implements FilesystemDriver {
     const pts = this.resolvePts(ptsId);
     if (!pts) return undefined;
     const gen = pts.generation ?? 1n;
+    const ino = this.internPtsIno(pts.id, gen);
     return {
-      inode: this.makePtsRecord(pts),
+      inode: this.makePtsRecord(ino, pts),
       entryVersion: `dev:pts:${pts.id}:${gen.toString(16)}`,
     };
   }
@@ -302,33 +323,25 @@ export class DevfsDriver implements FilesystemDriver {
     if (!Number.isInteger(ptsId) || ptsId < 0 || ptsId > MAX_PTS_ID) return undefined;
     if (this.hooks.statPts) return this.hooks.statPts(ptsId);
     const list = this.hooks.listPts?.();
-    if (!list) return undefined;
-    return list.find((item) => item.id === ptsId);
+    return list?.find((item) => item.id === ptsId);
   }
 
-  private pagePtsEntries(cursor: DirectoryCursor, limit: number): DirectoryPage {
-    const maxItems = clampDirPageLimit(limit);
+  private resolvePtsMatching(ptsId: number, generation: bigint): DevfsPtsDescriptor | undefined {
+    const pts = this.resolvePts(ptsId);
+    if (!pts || (pts.generation ?? 1n) !== generation) return undefined;
+    return pts;
+  }
+
+  private snapshotPtsEntries(): readonly DirectoryEntry[] {
     const list = this.hooks.listPts?.() ?? [];
-    const sorted = Array.from(list, (item) => ({
+    return Array.from(list, (item) => ({
       name: utf8Encoder.encode(String(item.id)),
-      ino: INO_PTS_BASE + BigInt(item.id),
+      ino: this.internPtsIno(item.id, item.generation ?? 1n),
       kind: "device" as const,
     })).sort((a, b) => compareBytes(a.name, b.name));
-    const start = findFirstIndexAfter(sorted, (entry) => entry.name, cursor.afterName);
-    if (start >= sorted.length) return { entries: [], nextCursor: undefined, done: true };
-    const entries = sorted.slice(start, start + maxItems);
-    const done = start + entries.length >= sorted.length;
-    return {
-      entries,
-      nextCursor: done
-        ? undefined
-        : { afterName: new Uint8Array(entries[entries.length - 1]!.name) },
-      done,
-    };
   }
 
-  private makePtsRecord(pts: DevfsPtsDescriptor): InodeRecord {
-    const ino = INO_PTS_BASE + BigInt(pts.id);
+  private makePtsRecord(ino: InodeId, pts: DevfsPtsDescriptor): InodeRecord {
     const gen = pts.generation ?? 1n;
     return this.makeRecord(
       ino,

@@ -5,6 +5,7 @@ import { assertWritableMount } from "./permissions.js";
 import {
   BLOCK_SIZE,
   type CallerContext,
+  type CommitReceipt,
   type ContentRoot,
   type FilesystemDriver,
   type InodeId,
@@ -18,7 +19,7 @@ import {
   type PathStat,
   type SyncResult,
 } from "./types.js";
-import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
+import type { MutationWatchEvent } from "./watch.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
@@ -55,6 +56,7 @@ export interface VfsRevisionReader {
 
 export interface OfdMountView {
   readonly id: MountId;
+  readonly fsId: string;
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
 }
@@ -67,22 +69,22 @@ export interface SharedOfdState {
   readonly append: boolean;
   readonly syncOnWrite: boolean;
   readonly ptyHandle: DevfsPtyHandle | undefined;
-  /** Optional captured image lease (used when opening /proc/<pid>/exe). */
   readonly imageRevision: ContentRoot | undefined;
   readonly onReleaseImageLease?: () => Promise<void>;
   offset: bigint;
   refs: number;
   inFlightOps: number;
   closingFinal: boolean;
+  ptyClosePromise: Promise<void> | undefined;
   finalReleaseDone: boolean;
   cursorChain: Promise<void>;
 }
 
 export interface OfdHost {
   readonly locks: VfsLockManager;
-  readonly watches: VfsWatchManager;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
   emitWatchMutation(event: MutationWatchEvent): Promise<void>;
+  emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void>;
   releaseMountRef(mountId: MountId): Promise<void>;
 }
 
@@ -129,24 +131,27 @@ function runOnCursorQueue<T>(shared: SharedOfdState, fn: () => Promise<T>): Prom
   return result;
 }
 
+function closePtyOnce(shared: SharedOfdState): Promise<void> {
+  if (!shared.ptyHandle) return Promise.resolve();
+  if (!shared.ptyClosePromise) {
+    shared.ptyClosePromise = Promise.resolve().then(() => shared.ptyHandle!.close());
+  }
+  return shared.ptyClosePromise;
+}
+
 async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return;
   shared.finalReleaseDone = true;
-  let closeError: unknown;
   try {
-    await shared.ptyHandle?.close();
-  } catch (err) {
-    closeError = err;
-  } finally {
     if (shared.onReleaseImageLease) {
       await shared.onReleaseImageLease();
     } else if (shared.imageRevision) {
       shared.mount.driver.releaseRevision(shared.imageRevision);
     }
+  } finally {
     shared.mount.driver.releaseOpen(shared.inode);
     await host.releaseMountRef(shared.mount.id);
   }
-  if (closeError !== undefined) throw closeError;
 }
 
 export function createOpenFileHandle(
@@ -159,7 +164,7 @@ export function createOpenFileHandle(
   const ensureOpen = () => {
     if (closed) throw new VfsErrnoError(Errno.EBADF, "File descriptor is closed");
   };
-  const lockTarget = () => ({ volumeId: shared.mount.driver.volumeId, ino: shared.inode });
+  const lockTarget = () => ({ fsId: shared.mount.fsId, ino: shared.inode });
   const lockHolder = () => ({ pid: caller.pid, ofdId: shared.id, fdId });
 
   const withInFlight = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -189,12 +194,13 @@ export function createOpenFileHandle(
       if (shared.access === "write") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
+      // PTY endpoints are full-duplex streams; bypass the file-offset queue.
+      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.read(into));
       if (opts?.offset !== undefined) {
         return withInFlight(() => readFromOfd(shared, caller, into, opts.offset!));
       }
       return withInFlight(() =>
         runOnCursorQueue(shared, async () => {
-          if (shared.ptyHandle) return shared.ptyHandle.read(into);
           const n = await readFromOfd(shared, caller, into, shared.offset);
           shared.offset += BigInt(n);
           return n;
@@ -203,6 +209,10 @@ export function createOpenFileHandle(
     },
     write: (bytes, opts) => {
       ensureOpen();
+      if (shared.access === "read") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
+      }
+      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes));
       if (opts?.offset !== undefined) {
         return withInFlight(() => writeToOfd(host, shared, caller, bytes, opts.offset));
       }
@@ -252,7 +262,7 @@ export function createOpenFileHandle(
       withInFlight(async () => {
         const res = await shared.mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
         if (res.kind === "durable") {
-          host.watches.emitDurableForDriver(shared.mount.driver, res);
+          await host.emitWatchDurable(shared.mount.driver, res);
         }
         return res;
       }),
@@ -278,7 +288,16 @@ export function createOpenFileHandle(
       if (shared.refs > 0) return;
       host.locks.releaseAllForOfd(lockTarget(), shared.id);
       shared.closingFinal = true;
-      await finishFinalOfdRelease(host, shared);
+      // Close PTY endpoint immediately so any parked PTY read settles and releases refs.
+      let closeError: unknown;
+      try {
+        await closePtyOnce(shared);
+      } catch (err) {
+        closeError = err;
+      } finally {
+        await finishFinalOfdRelease(host, shared);
+      }
+      if (closeError !== undefined) throw closeError;
     },
   };
 }
@@ -299,7 +318,6 @@ async function readFromOfd(
   into: Uint8Array,
   offset: bigint,
 ): Promise<number> {
-  if (shared.ptyHandle) return shared.ptyHandle.read(into);
   if (shared.imageRevision) {
     return readFromRevision(shared.mount.driver, shared.imageRevision, into, offset);
   }
@@ -313,8 +331,6 @@ async function writeToOfd(
   bytes: Uint8Array,
   explicitOffset: bigint | undefined,
 ): Promise<number> {
-  if (shared.access === "read") throw new VfsErrnoError(Errno.EBADF, "Not open for writing");
-  if (shared.ptyHandle) return shared.ptyHandle.write(bytes);
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
     if (rec.kind === "device") {
@@ -354,7 +370,7 @@ async function writeToOfd(
   if (shared.syncOnWrite) {
     const synced = await shared.mount.driver.sync(mutationSeq);
     if (synced.kind === "durable") {
-      host.watches.emitDurableForDriver(shared.mount.driver, synced);
+      await host.emitWatchDurable(shared.mount.driver, synced);
     }
   }
   return written;
@@ -390,7 +406,7 @@ export function createRevisionReader(
   };
 }
 
-async function readFromRevision(
+export async function readFromRevision(
   driver: FilesystemDriver,
   revision: ContentRoot,
   into: Uint8Array,
