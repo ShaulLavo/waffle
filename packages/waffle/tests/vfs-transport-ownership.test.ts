@@ -116,53 +116,70 @@ function postRawRequest(
   ringRawDoorbell(ctrl, port);
 }
 
+interface PartialDrainState {
+  failRootFlushOnce: boolean;
+  failChildLeaseOnce: boolean;
+  childSyncCalls: number;
+  childReleaseCalls: number;
+  rootSyncCalls: number;
+  rootReleaseCalls: number;
+}
+
+function createPartialDrainLease(
+  engine: VfsEngine,
+  volumeId: string,
+  state: PartialDrainState,
+): AcquiredVolumeLease {
+  const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
+  const isRoot = volumeId.endsWith("aa");
+  return {
+    volumeId,
+    driver,
+    syncBeforeRelease: async () => {
+      if (!isRoot) {
+        state.childSyncCalls++;
+        return 202n;
+      }
+      state.rootSyncCalls++;
+      if (!state.failRootFlushOnce) return 101n;
+      state.failRootFlushOnce = false;
+      throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
+    },
+    releaseLease: async () => {
+      if (isRoot) {
+        state.rootReleaseCalls++;
+        return;
+      }
+      state.childReleaseCalls++;
+      if (!state.failChildLeaseOnce) return;
+      state.failChildLeaseOnce = false;
+      throw new VfsErrnoError(Errno.EIO, "Transient child lease release error");
+    },
+  };
+}
+
 function createPartialDrainFixture(engine: VfsEngine) {
-  let failRootFlushOnce = true;
-  let failChildLeaseOnce = true;
-  let childSyncCalls = 0;
-  let childReleaseCalls = 0;
-  let rootSyncCalls = 0;
-  let rootReleaseCalls = 0;
+  const state: PartialDrainState = {
+    failRootFlushOnce: true,
+    failChildLeaseOnce: true,
+    childSyncCalls: 0,
+    childReleaseCalls: 0,
+    rootSyncCalls: 0,
+    rootReleaseCalls: 0,
+  };
   const coord = new VolumeCoordinator(
     engine,
-    {
-      acquire: async (volumeId) => {
-        const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
-        const isRoot = volumeId.endsWith("aa");
-        return {
-          volumeId,
-          driver,
-          syncBeforeRelease: async () => {
-            if (!isRoot) {
-              childSyncCalls++;
-              return 202n;
-            }
-            rootSyncCalls++;
-            if (failRootFlushOnce) {
-              failRootFlushOnce = false;
-              throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
-            }
-            return 101n;
-          },
-          releaseLease: async () => {
-            if (isRoot) {
-              rootReleaseCalls++;
-              return;
-            }
-            childReleaseCalls++;
-            if (failChildLeaseOnce) {
-              failChildLeaseOnce = false;
-              throw new VfsErrnoError(Errno.EIO, "Transient child lease release error");
-            }
-          },
-        };
-      },
-    },
+    { acquire: async (volumeId) => createPartialDrainLease(engine, volumeId, state) },
     { reserve: () => {}, release: () => {} },
   );
   return {
     coord,
-    counts: () => ({ childSyncCalls, childReleaseCalls, rootSyncCalls, rootReleaseCalls }),
+    counts: () => ({
+      childSyncCalls: state.childSyncCalls,
+      childReleaseCalls: state.childReleaseCalls,
+      rootSyncCalls: state.rootSyncCalls,
+      rootReleaseCalls: state.rootReleaseCalls,
+    }),
   };
 }
 
@@ -170,7 +187,7 @@ function attachGuest(
   supervisor: LaneSupervisor,
   dispatcher: VfsKernelDispatcher,
   caller: typeof ROOT_CALLER,
-): { readonly laneId: number; readonly guest: VfsGuestClient } {
+): { readonly laneId: number; readonly ctrl: Int32Array; readonly guest: VfsGuestClient } {
   const lane = supervisor.admitLane();
   const ch = new MessageChannel();
   dispatcher.attachLane(lane.view, ch.port1, { caller });
@@ -181,7 +198,7 @@ function attachGuest(
     ownerEpoch: lane.ownerEpoch,
     caller,
   });
-  return { laneId: lane.view.laneId, guest };
+  return { laneId: lane.view.laneId, ctrl: lane.view.ctrl, guest };
 }
 
 function createInMemoryCoordinationBus(): () => CoordinationChannel {
@@ -1442,7 +1459,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const sup = new LaneSupervisor({ ownerEpoch: 15 });
       const disp = new VfsKernelDispatcher(engine, sup);
       const pid99 = { ...ROOT_CALLER, pid: 99 };
-      const { guest: gPeer } = attachGuest(sup, disp, pid99);
+      const { ctrl: gPeerCtrl, guest: gPeer } = attachGuest(sup, disp, pid99);
       const rawLane = sup.admitLane();
       const rawCh = new MessageChannel();
       disp.attachLane(rawLane.view, rawCh.port1, { caller: pid99 });
@@ -1461,8 +1478,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
           Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
       );
-      // Close the shared FD from gPeer while rawLane is parked at frame 2, then cancel rawLane!
+      // Confirm peer's closeFd has removed cfd from proc.fds and parked on OFD inFlightOps BEFORE cancelling rawLane!
       const closePromise = gPeer.closeFd(cfd);
+      await waitUntil(() => disp.openFdCount(99) === 0);
       Atomics.store(ctrl, WORD_CANCEL, 1);
       ringRawDoorbell(ctrl, rawCh.port2);
       await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
@@ -1471,6 +1489,38 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
       expect((await gPeer.stat("/close-mid-stage.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
 
+      // Exact full-budget (4 MiB) write stages without exposing partial state while parked at frame 2!
+      const fullFd = await gPeer.open("/full-4mib.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
+      postRawRequest(
+        ctrl,
+        rawCh.port2,
+        2,
+        VfsOpcode.WRITE,
+        fullFd,
+        4 * 1024 * 1024,
+        LANE_PAYLOAD_BYTES,
+      );
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
+      );
+      // While parked at frame 2 of a 4 MiB write against the 4 MiB budget, file size is STILL 0 (zero partial publication)!
+      expect((await gPeer.stat("/full-4mib.bin")).size).toBe(0n);
+      expect(disp.activeScratchBytes).toBe(4 * 1024 * 1024);
+      Atomics.store(ctrl, WORD_CANCEL, 1);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect((await gPeer.stat("/full-4mib.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect(disp.activeScratchBytes).toBe(0);
+      await gPeer.closeFd(fullFd);
+
       // O_TRUNC open serializes behind an active multi-frame write (never erases frame 1 mid-write!)
       const tfd = await gPeer.open("/trunc-race.bin", {
         access: "readwrite",
@@ -1478,7 +1528,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         truncate: true,
       });
       rawLane.view.payload.fill(0x55, 0, LANE_PAYLOAD_BYTES);
-      postRawRequest(ctrl, rawCh.port2, 2, VfsOpcode.WRITE, tfd, 130_000, LANE_PAYLOAD_BYTES);
+      postRawRequest(ctrl, rawCh.port2, 3, VfsOpcode.WRITE, tfd, 130_000, LANE_PAYLOAD_BYTES);
       await waitUntil(
         () =>
           Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
@@ -1512,30 +1562,26 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect((await gPeer.stat("/trunc-race.bin")).size).toBe(0n);
       await gPeer.closeFd(tfd);
 
-      // VfsGuestClient multi-frame read + concurrent requestCancel: guest never misreads IN_PROGRESS and cursor == returned count!
+      // VfsGuestClient multi-frame read cancel gated strictly AFTER frame 1 ACK -> exact returned prefix == OFD cursor!
       const grFd = await gPeer.open("/guest-cancel-read.bin", {
         access: "readwrite",
         create: true,
         truncate: true,
       });
-      await gPeer.write(grFd, new Uint8Array(256 * 1024).fill(0x66));
-      for (let i = 0; i < 4; i++) {
-        await gPeer.seek(grFd, 0n, "set");
-        const dst = new Uint8Array(256 * 1024);
-        const readP = gPeer.read(grFd, dst);
-        gPeer.requestCancel();
-        const res = await readP.then(
-          (n) => ({ ok: true as const, n }),
-          (err) => ({ ok: false as const, err }),
-        );
-        const cur = await gPeer.seek(grFd, 0n, "current");
-        if (res.ok) {
-          expect(cur).toBe(BigInt(res.n));
-        } else {
-          expect((res.err as VfsErrnoError).errno).toBe(Errno.EINTR);
-          expect(cur).toBe(0n);
-        }
-      }
+      const bigReadBytes = 2 * 1024 * 1024;
+      await gPeer.write(grFd, new Uint8Array(bigReadBytes).fill(0x66));
+      await gPeer.seek(grFd, 0n, "set");
+      const dst = new Uint8Array(bigReadBytes);
+      const readP = gPeer.read(grFd, dst);
+      // Wait until guest has ACTUALLY acknowledged at least frame 1, THEN cancel!
+      await waitUntil(() => Atomics.load(gPeerCtrl, WORD_GUEST_FRAME_SEQ) >= 1);
+      gPeer.requestCancel();
+      const got = await readP;
+      expect(got).toBeGreaterThanOrEqual(LANE_PAYLOAD_BYTES);
+      expect(got).toBeLessThanOrEqual(bigReadBytes);
+      expect(await gPeer.seek(grFd, 0n, "current")).toBe(BigInt(got));
+      expect(dst[0]).toBe(0x66);
+      expect(dst[got - 1]).toBe(0x66);
       await gPeer.closeFd(grFd);
 
       rawCh.port2.close();

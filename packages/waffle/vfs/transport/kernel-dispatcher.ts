@@ -65,6 +65,8 @@ export interface AttachLaneOptions {
   readonly caller?: CallerContext;
 }
 
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
 interface RequestSnapshot {
   readonly incarnation: number;
   readonly opcode: number;
@@ -72,6 +74,7 @@ interface RequestSnapshot {
   readonly arg0: bigint;
   readonly arg1: bigint;
   readonly arg2: bigint;
+  readonly frameLen: number;
   readonly auxLen: number;
   readonly payload: Uint8Array;
   readonly caller: CallerContext;
@@ -162,6 +165,7 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
   const frameLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
   const auxLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_AUX_LEN)));
   const copyLen = Math.min(LANE_PAYLOAD_BYTES, Math.max(frameLen, frameLen + auxLen));
+  const isWriteOp = opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE;
   return {
     incarnation,
     opcode,
@@ -169,8 +173,10 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
     arg0: loadI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI),
     arg1: loadI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI),
     arg2: loadU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI),
+    frameLen,
     auxLen,
-    payload: view.payload.slice(0, copyLen),
+    // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
+    payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
     caller,
   };
 }
@@ -656,20 +662,20 @@ export class VfsKernelDispatcher {
 
   private createWriteFramePuller(
     state: AttachedLaneState,
-    req: RequestSnapshot,
+    firstSlice: Uint8Array,
+    fallbackScratch: Uint8Array,
     totalExpected: number,
     signal: AbortSignal,
   ): {
-    readonly pull: () => Promise<Uint8Array | undefined>;
+    readonly pull: (dst?: Uint8Array) => Promise<Uint8Array | undefined>;
     readonly acceptedCount: () => number;
   } {
     let remaining = totalExpected;
-    let firstChunk: Uint8Array | undefined =
-      req.payload.byteLength > totalExpected ? req.payload.subarray(0, totalExpected) : req.payload;
+    let firstChunk: Uint8Array | undefined = firstSlice;
     let frameSeq = 2;
     let acceptedFrames = 0;
 
-    const pull = async (): Promise<Uint8Array | undefined> => {
+    const pull = async (dst?: Uint8Array): Promise<Uint8Array | undefined> => {
       if (remaining <= 0) return undefined;
       if (firstChunk !== undefined) {
         const chunk = firstChunk;
@@ -680,7 +686,8 @@ export class VfsKernelDispatcher {
         return chunk;
       }
       if (signal.aborted) return undefined;
-      const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal);
+      const target = dst && dst.byteLength > 0 ? dst : fallbackScratch;
+      const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal, target);
       if (!next || next.byteLength === 0) return undefined;
       const take = Math.min(next.byteLength, remaining);
       remaining -= take;
@@ -693,12 +700,12 @@ export class VfsKernelDispatcher {
 
   /**
    * Multi-frame regular write / pwrite (Spec §10.2–§10.3):
+   * - Synchronously snapshots frame 1 directly into one reserved scratch buffer before any `await`,
+   *   and copies continuation frames directly into the destination slice (zero duplicate 64 KiB
+   *   copies, so a full 4 MiB write fits cleanly inside the 4 MiB budget and publishes ONCE!).
    * - Enters `file.writeFramed(...)` BEFORE pulling continuation frames so the OFD in-flight pin
    *   preserves accepted prefixes even if another lane closes the FD mid-write, while PTY/device
    *   writes stay on their direct streaming paths.
-   * - Stages regular writes within available aggregate owner scratch (reserving BOTH the stage
-   *   buffer AND the concurrent 64 KiB frame copy) so readers never see partial writes!
-   * - Falls back to 64 KiB framed streaming when the write exceeds available aggregate scratch.
    */
   private async handleWrite(
     state: AttachedLaneState,
@@ -717,18 +724,25 @@ export class VfsKernelDispatcher {
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
     const isPwrite = req.opcode === VfsOpcode.PWRITE;
-    const puller = this.createWriteFramePuller(state, req, totalExpected, signal);
-    // Reserve overlapping live buffers: staged buffer + concurrent 64 KiB frame copy when multi-frame!
-    const stagePeakCharge =
-      totalExpected <= LANE_PAYLOAD_BYTES ? totalExpected : totalExpected + LANE_PAYLOAD_BYTES;
-    const canStage = stagePeakCharge <= this.scratchBudget.available();
-    const scratchCharge = canStage ? stagePeakCharge : Math.min(totalExpected, LANE_PAYLOAD_BYTES);
+    const canStage = totalExpected <= this.scratchBudget.available();
+    const scratchCharge = canStage ? totalExpected : Math.min(totalExpected, LANE_PAYLOAD_BYTES);
 
     this.scratchBudget.reserve(scratchCharge);
     try {
+      // Allocate ONE buffer of exact size `scratchCharge` and synchronously snapshot frame 1 before any await!
+      const buf = new Uint8Array(scratchCharge);
+      const firstLen = Math.min(totalExpected, req.frameLen, buf.byteLength);
+      if (firstLen > 0) buf.set(state.view.payload.subarray(0, firstLen), 0);
+      const puller = this.createWriteFramePuller(
+        state,
+        buf.subarray(0, firstLen),
+        buf,
+        totalExpected,
+        signal,
+      );
       const writeOpts = {
         ...(isPwrite ? { offset: req.arg1 } : {}),
-        ...(canStage ? { stageCapacityBytes: totalExpected } : {}),
+        ...(canStage ? { stageBuffer: buf } : {}),
       };
       const written = await file.writeFramed(puller.pull, writeOpts);
       if (written === 0 && puller.acceptedCount() === 0 && signal.aborted) {
@@ -1078,6 +1092,7 @@ export class VfsKernelDispatcher {
     state: AttachedLaneState,
     frameSeq: number,
     signal: AbortSignal,
+    dst: Uint8Array,
   ): Promise<Uint8Array | undefined> {
     if (!this.canAdmit(state) || signal.aborted) return undefined;
     const ctrl = state.view.ctrl;
@@ -1105,10 +1120,13 @@ export class VfsKernelDispatcher {
       return undefined;
     }
     this.assertGuestContinuationMatch(state, frameSeq);
-    const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
-    const copy = state.view.payload.slice(0, len);
+    const len = Math.max(
+      0,
+      Math.min(LANE_PAYLOAD_BYTES, dst.byteLength, Atomics.load(ctrl, WORD_FRAME_LEN)),
+    );
+    if (len > 0) dst.set(state.view.payload.subarray(0, len), 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.IN_PROGRESS);
-    return copy;
+    return dst.subarray(0, len);
   }
 
   private waitForLaneTransition(

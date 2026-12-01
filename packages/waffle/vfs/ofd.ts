@@ -48,8 +48,8 @@ export interface VfsOpenFile {
    * accepted prefixes on mid-stream cancellation/error, and crosses O_SYNC once.
    */
   writeFramed(
-    pullFrame: () => Promise<Uint8Array | undefined>,
-    options?: { readonly offset?: bigint; readonly stageCapacityBytes?: number },
+    pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
+    options?: { readonly offset?: bigint; readonly stageBuffer?: Uint8Array },
   ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
@@ -317,18 +317,18 @@ export function createOpenFileHandle(
       if (shared.ptyHandle) {
         return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame));
       }
-      const stageCap = opts?.stageCapacityBytes ?? 0;
+      const stageBuf = opts?.stageBuffer;
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageCap),
+            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageBuf),
           ),
         );
       }
       return withInFlight(() =>
         runOnCursorQueue(shared, () =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, undefined, stageCap),
+            streamWriteToOfd(host, shared, caller, pullFrame, undefined, stageBuf),
           ),
         ),
       );
@@ -565,9 +565,9 @@ async function streamWriteToOfd(
   host: OfdHost,
   shared: SharedOfdState,
   caller: CallerContext,
-  pullFrame: () => Promise<Uint8Array | undefined>,
+  pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
   explicitOffset: bigint | undefined,
-  stageCapacityBytes: number,
+  stageBuffer: Uint8Array | undefined,
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -576,14 +576,14 @@ async function streamWriteToOfd(
     }
   }
   assertWritableMount(shared.mount.flags);
-  if (stageCapacityBytes > 0) {
+  if (stageBuffer && stageBuffer.byteLength > 0) {
     return stageAndPublishRegularWrite(
       host,
       shared,
       caller,
       pullFrame,
       explicitOffset,
-      stageCapacityBytes,
+      stageBuffer,
     );
   }
   const useAppend = explicitOffset === undefined && shared.append;
@@ -634,17 +634,21 @@ async function stageAndPublishRegularWrite(
   host: OfdHost,
   shared: SharedOfdState,
   caller: CallerContext,
-  pullFrame: () => Promise<Uint8Array | undefined>,
+  pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
   explicitOffset: bigint | undefined,
-  stageCapacityBytes: number,
+  staged: Uint8Array,
 ): Promise<number> {
-  const staged = new Uint8Array(stageCapacityBytes);
+  const cap = staged.byteLength;
   let stagedLen = 0;
-  while (stagedLen < stageCapacityBytes) {
-    const chunk = await pullFrame();
+  while (stagedLen < cap) {
+    const dst = staged.subarray(stagedLen);
+    const chunk = await pullFrame(dst);
     if (!chunk || chunk.byteLength === 0) break;
-    const take = Math.min(chunk.byteLength, stageCapacityBytes - stagedLen);
-    staged.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), stagedLen);
+    const take = Math.min(chunk.byteLength, cap - stagedLen);
+    // Zero-copy when pullFrame wrote directly into `dst`; only copy if caller returned an external slice.
+    if (chunk.buffer !== staged.buffer || chunk.byteOffset !== staged.byteOffset + stagedLen) {
+      staged.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), stagedLen);
+    }
     stagedLen += take;
   }
   if (stagedLen === 0) return 0;
