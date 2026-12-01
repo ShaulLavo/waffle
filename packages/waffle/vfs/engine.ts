@@ -79,6 +79,7 @@ interface MountNode {
   readonly coveredInode: InodeId | undefined;
   readonly children: Map<InodeId, MountNode>;
   detached: boolean;
+  unmounting: boolean;
   refCount: number;
 }
 
@@ -302,10 +303,20 @@ export class VfsEngine {
       if (node.refCount > 0 && !options?.detach) {
         throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)");
       }
-      // Run durability hook BEFORE mutating mount registries so a flush failure leaves the mount
-      // intact for retries (runSerializedMutation prevents concurrent namespace/mutation races).
+      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
+      // if flush fails, reopen admission leaving the mount intact for retries!
+      node.unmounting = true;
       if (node.refCount === 0 && options?.beforeDriverRelease) {
-        await options.beforeDriverRelease();
+        try {
+          await options.beforeDriverRelease();
+        } catch (err) {
+          node.unmounting = false;
+          throw err;
+        }
+      }
+      if (node.refCount > 0 && !options?.detach) {
+        node.unmounting = false;
+        throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount");
       }
       node.detached = true;
       if (node.parentMount && node.coveredInode !== undefined) {
@@ -811,6 +822,7 @@ export class VfsEngine {
       coveredInode: undefined,
       children: new Map(),
       detached: false,
+      unmounting: false,
       refCount: 0,
     };
     this.rootMount = node;
@@ -843,6 +855,7 @@ export class VfsEngine {
       coveredInode,
       children: new Map(),
       detached: false,
+      unmounting: false,
       refCount: 0,
     };
     parentMount.children.set(coveredInode, node);
@@ -860,8 +873,11 @@ export class VfsEngine {
 
   private requireActiveMount(id: MountId): MountNode {
     const mount = this.mounts.get(id);
-    if (!mount || mount.detached) {
-      throw new VfsErrnoError(Errno.ESTALE, "Mount is no longer active");
+    if (!mount || mount.detached || mount.unmounting) {
+      throw new VfsErrnoError(
+        mount?.unmounting ? Errno.EBUSY : Errno.ESTALE,
+        "Mount is no longer active",
+      );
     }
     return mount;
   }
@@ -892,6 +908,7 @@ export class VfsEngine {
   private retainMountRef(mountId: MountId): void {
     const mount = this.mounts.get(mountId) ?? this.detachedMounts.get(mountId);
     if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Mount is no longer active");
+    if (mount.unmounting) throw new VfsErrnoError(Errno.EBUSY, "Mount is unmounting");
     mount.refCount++;
   }
 
@@ -1289,11 +1306,36 @@ export class VfsEngine {
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
-    const needsMutation = Boolean(options.create) || Boolean(options.truncate);
-    if (needsMutation) {
-      return this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive));
+    const opened = options.create
+      ? await this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive))
+      : await this.openInner(rawPath, options, policy, assertLive);
+    if (!opened.pendingTruncate) return opened.file;
+    const { mount, inode, caller } = opened.pendingTruncate;
+    try {
+      await this.inodeWrites.run(mount.driverRef.fsId, inode.ino, () =>
+        this.runSerializedMutation(async () => {
+          if (assertLive) await assertLive();
+          const applied = await mount.driver.apply(caller, {
+            kind: "truncate",
+            inode: inode.ino,
+            size: 0n,
+          });
+          await this.emitMutationAndInvalidate({
+            mountId: mount.id,
+            driver: mount.driver,
+            mutation: applied.mutationSeq,
+            kind: "modify",
+            entryKind: "file",
+            file: inode.fileIdentity,
+            inode: inode.ino,
+          });
+        }),
+      );
+    } catch (err) {
+      await opened.file.close().catch(() => {});
+      throw err;
     }
-    return this.openInner(rawPath, options, policy, assertLive);
+    return opened.file;
   }
 
   private async openInner(
@@ -1301,7 +1343,14 @@ export class VfsEngine {
     options: OpenOptions,
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
-  ): Promise<VfsOpenFile> {
+  ): Promise<{
+    readonly file: VfsOpenFile;
+    readonly pendingTruncate?: {
+      readonly mount: MountNode;
+      readonly inode: InodeRecord;
+      readonly caller: CallerContext;
+    };
+  }> {
     // Revalidate rooted capability liveness inside the commit turn BEFORE any open or truncate.
     if (assertLive) await assertLive();
     const wantsWrite = options.access === "write" || options.access === "readwrite";
@@ -1335,24 +1384,7 @@ export class VfsEngine {
       checkInodeAccess(policy.caller, target.inode, accessMaskFor(options.access), effectiveFlags);
     }
 
-    if (options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow) {
-      const applied = await target.mount.driver.apply(policy.caller, {
-        kind: "truncate",
-        inode: target.inode.ino,
-        size: 0n,
-      });
-      await this.emitMutationAndInvalidate({
-        mountId: target.mount.id,
-        driver: target.mount.driver,
-        mutation: applied.mutationSeq,
-        kind: "modify",
-        entryKind: "file",
-        file: target.inode.fileIdentity,
-        inode: target.inode.ino,
-      });
-    }
-
-    // Pin mount and inode refs BEFORE awaiting async device open, releasing on failure.
+    // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
     this.retainMountRef(target.mount.id);
     target.mount.driver.retainOpen(target.inode.ino);
     let ptyHandle: DevfsPtyHandle | undefined;
@@ -1398,7 +1430,16 @@ export class VfsEngine {
       finalReleaseDone: false,
       cursorChain: Promise.resolve(),
     };
-    return createOpenFileHandle(this.ofdHost(), shared, policy.caller);
+    const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
+    const needsTruncate = Boolean(
+      options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow,
+    );
+    return needsTruncate
+      ? {
+          file,
+          pendingTruncate: { mount: target.mount, inode: target.inode, caller: policy.caller },
+        }
+      : { file };
   }
 
   private async resolveOrCreateTarget(

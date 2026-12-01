@@ -116,6 +116,56 @@ function postRawRequest(
   ringRawDoorbell(ctrl, port);
 }
 
+function createPartialDrainFixture(engine: VfsEngine) {
+  let failRootFlushOnce = true;
+  let failChildLeaseOnce = true;
+  let childSyncCalls = 0;
+  let childReleaseCalls = 0;
+  let rootSyncCalls = 0;
+  let rootReleaseCalls = 0;
+  const coord = new VolumeCoordinator(
+    engine,
+    {
+      acquire: async (volumeId) => {
+        const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
+        const isRoot = volumeId.endsWith("aa");
+        return {
+          volumeId,
+          driver,
+          syncBeforeRelease: async () => {
+            if (!isRoot) {
+              childSyncCalls++;
+              return 202n;
+            }
+            rootSyncCalls++;
+            if (failRootFlushOnce) {
+              failRootFlushOnce = false;
+              throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
+            }
+            return 101n;
+          },
+          releaseLease: async () => {
+            if (isRoot) {
+              rootReleaseCalls++;
+              return;
+            }
+            childReleaseCalls++;
+            if (failChildLeaseOnce) {
+              failChildLeaseOnce = false;
+              throw new VfsErrnoError(Errno.EIO, "Transient child lease release error");
+            }
+          },
+        };
+      },
+    },
+    { reserve: () => {}, release: () => {} },
+  );
+  return {
+    coord,
+    counts: () => ({ childSyncCalls, childReleaseCalls, rootSyncCalls, rootReleaseCalls }),
+  };
+}
+
 function attachGuest(
   supervisor: LaneSupervisor,
   dispatcher: VfsKernelDispatcher,
@@ -1297,42 +1347,10 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 3. Unmount flush failure leaves mount intact for retry AND preserves earlier volume watermark across drain retry
+    // 3. Unmount flush & partial lease-release failures preserve mounts, fence concurrent opens, and retain all watermarks across retries
     {
       const engine = new VfsEngine();
-      let failRootFlushOnce = true;
-      let childSyncCalls = 0;
-      let childReleaseCalls = 0;
-      let rootSyncCalls = 0;
-      const coord = new VolumeCoordinator(
-        engine,
-        {
-          acquire: async (volumeId) => {
-            const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
-            const isRoot = volumeId.endsWith("aa");
-            return {
-              volumeId,
-              driver,
-              syncBeforeRelease: async () => {
-                if (isRoot) {
-                  rootSyncCalls++;
-                  if (failRootFlushOnce) {
-                    failRootFlushOnce = false;
-                    throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
-                  }
-                  return 101n;
-                }
-                childSyncCalls++;
-                return 202n;
-              },
-              releaseLease: async () => {
-                if (!isRoot) childReleaseCalls++;
-              },
-            };
-          },
-        },
-        { reserve: () => {}, release: () => {} },
-      );
+      const { coord, counts } = createPartialDrainFixture(engine);
 
       const uuidRoot = "ffffffff-0000-4000-8000-0000000000aa";
       const uuidChild = "00000001-0000-4000-8000-0000000000bb";
@@ -1346,25 +1364,186 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         },
       ]);
 
-      // First drain unmounts & syncs child (watermark 202n) then fails on root flush -> root stays mounted!
+      // Attempt 1: child unmounts & syncs (202n), then root flush fails -> root stays mounted!
       await expectErrno(coord.drainAndReleaseAll(), Errno.EIO);
       expect(coord.hasVolume(uuidRoot)).toBe(true);
       expect(coord.hasVolume(uuidChild)).toBe(true);
-      expect(childSyncCalls).toBe(1);
-      expect(childReleaseCalls).toBe(0);
-      expect(rootSyncCalls).toBe(1);
+      expect(counts()).toEqual({
+        childSyncCalls: 1,
+        childReleaseCalls: 0,
+        rootSyncCalls: 1,
+        rootReleaseCalls: 0,
+      });
 
-      // Retry drain finishes root (watermark 101n), returns both watermarks, and never re-syncs released child!
+      // Attempt 2: root unmounts & syncs (101n), root lease releases first cleanly, then child lease release fails -> root watermark 101n MUST NOT be lost!
+      await expectErrno(coord.drainAndReleaseAll(), Errno.EIO);
+      expect(coord.hasVolume(uuidRoot)).toBe(false);
+      expect(coord.hasVolume(uuidChild)).toBe(true);
+      expect(counts()).toEqual({
+        childSyncCalls: 1,
+        childReleaseCalls: 1,
+        rootSyncCalls: 2,
+        rootReleaseCalls: 1,
+      });
+
+      // Attempt 3: child lease releases -> BOTH root (101n) and child (202n) watermarks returned without re-syncing either driver!
       const retryWatermarks = await coord.drainAndReleaseAll();
       expect(retryWatermarks.get(uuidRoot)).toBe(101n);
       expect(retryWatermarks.get(uuidChild)).toBe(202n);
       expect(coord.ownedVolumeCount).toBe(0);
-      expect(childSyncCalls).toBe(1);
-      expect(childReleaseCalls).toBe(1);
-      expect(rootSyncCalls).toBe(2);
+      expect(counts()).toEqual({
+        childSyncCalls: 1,
+        childReleaseCalls: 2,
+        rootSyncCalls: 2,
+        rootReleaseCalls: 1,
+      });
+
+      // Strict unmount fences ordinary opens during beforeDriverRelease flush (cannot sneak a live ref!) and reopens on flush error!
+      const fenceEngine = new VfsEngine();
+      const mnt = await fenceEngine.mount({
+        at: "/",
+        driver: new TmpfsDriver({ budget: fenceEngine.tmpfsBudget }),
+      });
+      const r0 = await fenceEngine.openRoot("/");
+      const f0 = await r0.open("seed.txt", { access: "write", create: true });
+      await f0.close();
+      await r0.close();
+
+      let releaseFlushGate!: () => void;
+      const flushEntered = new Promise<void>((r) => {
+        releaseFlushGate = r;
+      });
+      let finishFlush!: () => void;
+      const flushHold = new Promise<void>((r) => {
+        finishFlush = r;
+      });
+      const unmountPromise = fenceEngine.unmount(mnt.id, {
+        beforeDriverRelease: async () => {
+          releaseFlushGate();
+          await flushHold;
+          throw new VfsErrnoError(Errno.EIO, "Simulated flush abort");
+        },
+      });
+      await flushEntered;
+      // Ordinary open during unmount flush MUST fail with EBUSY (mount is fenced)!
+      await expectErrno(fenceEngine.openPath("/seed.txt", { access: "read" }), Errno.EBUSY);
+      finishFlush();
+      await expectErrno(unmountPromise, Errno.EIO);
+      // After flush failed, mount admission reopened cleanly!
+      const reopened = await fenceEngine.openPath("/seed.txt", { access: "read" });
+      await reopened.close();
+      await fenceEngine.unmount(mnt.id);
     }
 
-    // 4. Independent fatal I/O worker error event wired to supervisor.terminateOwner wakes blocked guest
+    // 4. Round 5 regressions: concurrent close during staged frame 2, O_TRUNC serialization, and VfsGuestClient read cancel
+    {
+      const engine = new VfsEngine();
+      await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+      const sup = new LaneSupervisor({ ownerEpoch: 15 });
+      const disp = new VfsKernelDispatcher(engine, sup);
+      const pid99 = { ...ROOT_CALLER, pid: 99 };
+      const { guest: gPeer } = attachGuest(sup, disp, pid99);
+      const rawLane = sup.admitLane();
+      const rawCh = new MessageChannel();
+      disp.attachLane(rawLane.view, rawCh.port1, { caller: pid99 });
+      const ctrl = rawLane.view.ctrl;
+
+      // Concurrent close on peer lane while staged write is parked at frame 2 MUST preserve frame 1 prefix (no EBADF!)
+      const cfd = await gPeer.open("/close-mid-stage.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      rawLane.view.payload.fill(0x44, 0, LANE_PAYLOAD_BYTES);
+      postRawRequest(ctrl, rawCh.port2, 1, VfsOpcode.WRITE, cfd, 150_000, LANE_PAYLOAD_BYTES);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
+      );
+      // Close the shared FD from gPeer while rawLane is parked at frame 2, then cancel rawLane!
+      const closePromise = gPeer.closeFd(cfd);
+      Atomics.store(ctrl, WORD_CANCEL, 1);
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      await closePromise;
+      expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(0);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect((await gPeer.stat("/close-mid-stage.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
+
+      // O_TRUNC open serializes behind an active multi-frame write (never erases frame 1 mid-write!)
+      const tfd = await gPeer.open("/trunc-race.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      rawLane.view.payload.fill(0x55, 0, LANE_PAYLOAD_BYTES);
+      postRawRequest(ctrl, rawCh.port2, 2, VfsOpcode.WRITE, tfd, 130_000, LANE_PAYLOAD_BYTES);
+      await waitUntil(
+        () =>
+          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
+      );
+      // Launch concurrent O_TRUNC open while write is parked between frames -> must wait until write completes!
+      let truncDone = false;
+      const truncOpen = engine
+        .openPath("/trunc-race.bin", { access: "write", truncate: true })
+        .then((f) => {
+          truncDone = true;
+          return f;
+        });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(truncDone).toBe(false);
+      // Deliver frame 2 so write completes, then O_TRUNC runs cleanly after it -> final size 0n!
+      rawLane.view.payload.fill(0x55, 0, 130_000 - LANE_PAYLOAD_BYTES);
+      Atomics.store(ctrl, WORD_FRAME_LEN, 130_000 - LANE_PAYLOAD_BYTES);
+      Atomics.store(ctrl, WORD_GUEST_FRAME_SEQ, 2);
+      Atomics.compareExchange(
+        ctrl,
+        WORD_STATE,
+        LaneState.FRAME_TO_GUEST,
+        LaneState.FRAME_FROM_GUEST,
+      );
+      ringRawDoorbell(ctrl, rawCh.port2);
+      await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(130_000n);
+      const tfOpened = await truncOpen;
+      await tfOpened.close();
+      expect((await gPeer.stat("/trunc-race.bin")).size).toBe(0n);
+      await gPeer.closeFd(tfd);
+
+      // VfsGuestClient multi-frame read + concurrent requestCancel: guest never misreads IN_PROGRESS and cursor == returned count!
+      const grFd = await gPeer.open("/guest-cancel-read.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      await gPeer.write(grFd, new Uint8Array(256 * 1024).fill(0x66));
+      for (let i = 0; i < 4; i++) {
+        await gPeer.seek(grFd, 0n, "set");
+        const dst = new Uint8Array(256 * 1024);
+        const readP = gPeer.read(grFd, dst);
+        gPeer.requestCancel();
+        const res = await readP.then(
+          (n) => ({ ok: true as const, n }),
+          (err) => ({ ok: false as const, err }),
+        );
+        const cur = await gPeer.seek(grFd, 0n, "current");
+        if (res.ok) {
+          expect(cur).toBe(BigInt(res.n));
+        } else {
+          expect((res.err as VfsErrnoError).errno).toBe(Errno.EINTR);
+          expect(cur).toBe(0n);
+        }
+      }
+      await gPeer.closeFd(grFd);
+
+      rawCh.port2.close();
+      gPeer.close();
+      await disp.close();
+    }
+
+    // 5. Independent fatal I/O worker error event wired to supervisor.terminateOwner wakes blocked guest
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });

@@ -49,7 +49,7 @@ export interface VfsOpenFile {
    */
   writeFramed(
     pullFrame: () => Promise<Uint8Array | undefined>,
-    options?: { readonly offset?: bigint },
+    options?: { readonly offset?: bigint; readonly stageCapacityBytes?: number },
   ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
@@ -317,17 +317,18 @@ export function createOpenFileHandle(
       if (shared.ptyHandle) {
         return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame));
       }
+      const stageCap = opts?.stageCapacityBytes ?? 0;
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset),
+            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageCap),
           ),
         );
       }
       return withInFlight(() =>
         runOnCursorQueue(shared, () =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, undefined),
+            streamWriteToOfd(host, shared, caller, pullFrame, undefined, stageCap),
           ),
         ),
       );
@@ -566,6 +567,7 @@ async function streamWriteToOfd(
   caller: CallerContext,
   pullFrame: () => Promise<Uint8Array | undefined>,
   explicitOffset: bigint | undefined,
+  stageCapacityBytes: number,
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -574,6 +576,16 @@ async function streamWriteToOfd(
     }
   }
   assertWritableMount(shared.mount.flags);
+  if (stageCapacityBytes > 0) {
+    return stageAndPublishRegularWrite(
+      host,
+      shared,
+      caller,
+      pullFrame,
+      explicitOffset,
+      stageCapacityBytes,
+    );
+  }
   const useAppend = explicitOffset === undefined && shared.append;
   const baseOffset = useAppend
     ? (await shared.mount.driver.getattr(caller, shared.inode)).size
@@ -616,6 +628,27 @@ async function streamWriteToOfd(
 
   await finalizeFramedWrite(host, shared, mutated, lastInode, lastMutationSeq);
   return totalAccepted;
+}
+
+async function stageAndPublishRegularWrite(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+  explicitOffset: bigint | undefined,
+  stageCapacityBytes: number,
+): Promise<number> {
+  const staged = new Uint8Array(stageCapacityBytes);
+  let stagedLen = 0;
+  while (stagedLen < stageCapacityBytes) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    const take = Math.min(chunk.byteLength, stageCapacityBytes - stagedLen);
+    staged.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), stagedLen);
+    stagedLen += take;
+  }
+  if (stagedLen === 0) return 0;
+  return writeToOfd(host, shared, caller, staged.subarray(0, stagedLen), explicitOffset);
 }
 
 async function writeDeviceFramed(

@@ -693,11 +693,12 @@ export class VfsKernelDispatcher {
 
   /**
    * Multi-frame regular write / pwrite (Spec §10.2–§10.3):
-   * - Stages multi-frame writes up to available aggregate owner scratch (4 MiB) in private memory
-   *   so readers never see partial writes and the accepted prefix publishes once!
-   * - Falls back to 64 KiB framed streaming when the write exceeds available aggregate scratch,
-   *   holding per-inode serialization and immediately advancing namespaceEpoch on each mutation.
-   * - Arbitrates cancellation strictly BEFORE accepting each next frame and preserves accepted prefixes.
+   * - Enters `file.writeFramed(...)` BEFORE pulling continuation frames so the OFD in-flight pin
+   *   preserves accepted prefixes even if another lane closes the FD mid-write, while PTY/device
+   *   writes stay on their direct streaming paths.
+   * - Stages regular writes within available aggregate owner scratch (reserving BOTH the stage
+   *   buffer AND the concurrent 64 KiB frame copy) so readers never see partial writes!
+   * - Falls back to 64 KiB framed streaming when the write exceeds available aggregate scratch.
    */
   private async handleWrite(
     state: AttachedLaneState,
@@ -716,64 +717,19 @@ export class VfsKernelDispatcher {
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
     const isPwrite = req.opcode === VfsOpcode.PWRITE;
-    const writeOpts = isPwrite ? { offset: req.arg1 } : undefined;
     const puller = this.createWriteFramePuller(state, req, totalExpected, signal);
+    // Reserve overlapping live buffers: staged buffer + concurrent 64 KiB frame copy when multi-frame!
+    const stagePeakCharge =
+      totalExpected <= LANE_PAYLOAD_BYTES ? totalExpected : totalExpected + LANE_PAYLOAD_BYTES;
+    const canStage = stagePeakCharge <= this.scratchBudget.available();
+    const scratchCharge = canStage ? stagePeakCharge : Math.min(totalExpected, LANE_PAYLOAD_BYTES);
 
-    if (totalExpected <= this.scratchBudget.available()) {
-      await this.runStagedWrite(state, file, totalExpected, puller, writeOpts, signal);
-      return;
-    }
-    await this.runStreamedWrite(state, file, totalExpected, puller, writeOpts, signal);
-  }
-
-  private async runStagedWrite(
-    state: AttachedLaneState,
-    file: VfsOpenFile,
-    totalExpected: number,
-    puller: {
-      readonly pull: () => Promise<Uint8Array | undefined>;
-      readonly acceptedCount: () => number;
-    },
-    writeOpts: { readonly offset?: bigint } | undefined,
-    signal: AbortSignal,
-  ): Promise<void> {
-    this.scratchBudget.reserve(totalExpected);
-    try {
-      const staged = new Uint8Array(totalExpected);
-      let stagedLen = 0;
-      while (stagedLen < totalExpected) {
-        const chunk = await puller.pull();
-        if (!chunk || chunk.byteLength === 0) break;
-        staged.set(chunk, stagedLen);
-        stagedLen += chunk.byteLength;
-      }
-      if (stagedLen === 0 && puller.acceptedCount() === 0 && signal.aborted) {
-        throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
-      }
-      const written =
-        stagedLen > 0 ? await file.write(staged.subarray(0, stagedLen), writeOpts) : 0;
-      if (this.canAdmit(state)) {
-        this.finishOk(state, BigInt(written), 0);
-      }
-    } finally {
-      this.scratchBudget.release(totalExpected);
-    }
-  }
-
-  private async runStreamedWrite(
-    state: AttachedLaneState,
-    file: VfsOpenFile,
-    totalExpected: number,
-    puller: {
-      readonly pull: () => Promise<Uint8Array | undefined>;
-      readonly acceptedCount: () => number;
-    },
-    writeOpts: { readonly offset?: bigint } | undefined,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const scratchCharge = Math.min(totalExpected, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
+      const writeOpts = {
+        ...(isPwrite ? { offset: req.arg1 } : {}),
+        ...(canStage ? { stageCapacityBytes: totalExpected } : {}),
+      };
       const written = await file.writeFramed(puller.pull, writeOpts);
       if (written === 0 && puller.acceptedCount() === 0 && signal.aborted) {
         throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
@@ -1012,7 +968,8 @@ export class VfsKernelDispatcher {
       );
     }
 
-    const scratchCharge = Math.min(maxBytes, LANE_PAYLOAD_BYTES);
+    // Account for BOTH the <= 64 KiB fallback snapshot AND the <= 64 KiB reply scratch buffer!
+    const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
       const stream = await this.engine.openFusedReadStream(req.payload, maxBytes, req.caller);

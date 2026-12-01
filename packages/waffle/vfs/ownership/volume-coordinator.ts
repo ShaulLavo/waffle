@@ -105,6 +105,7 @@ function deriveCanonicalLeaseKey(volumeId: VolumeId, uuidBytes: Uint8Array): Uin
 export class VolumeCoordinator {
   private readonly owned = new Map<VolumeId, OwnedVolumeRecord>();
   private readonly acquisitionOrder: VolumeId[] = [];
+  private readonly drainedWatermarks = new Map<VolumeId, bigint>();
   private transitionChain: Promise<void> = Promise.resolve();
   private draining = false;
 
@@ -173,7 +174,6 @@ export class VolumeCoordinator {
           allMounts.push({ rec, att });
         }
       }
-      const watermarks = new Map<VolumeId, bigint>();
       // Strictly unmount deepest child paths first; on a volume's final mount, run syncBeforeRelease
       // after detaching admissions and strictly BEFORE driver.release() closes the disk!
       allMounts.sort((a, b) => b.att.depth - a.att.depth);
@@ -188,7 +188,7 @@ export class VolumeCoordinator {
                     ? await item.rec.lease.syncBeforeRelease()
                     : 0n;
                   item.rec.syncedWatermark = wm;
-                  watermarks.set(item.rec.volumeId, wm);
+                  this.drainedWatermarks.set(item.rec.volumeId, wm);
                 },
               }
             : undefined,
@@ -200,9 +200,11 @@ export class VolumeCoordinator {
       for (const volumeId of ids) {
         const rec = this.owned.get(volumeId);
         const wm = await this.releaseDetachedVolume(volumeId, rec?.syncedWatermark);
-        watermarks.set(volumeId, wm);
+        this.drainedWatermarks.set(volumeId, wm);
       }
-      return watermarks;
+      const completed = new Map(this.drainedWatermarks);
+      this.drainedWatermarks.clear();
+      return completed;
     });
   }
 
