@@ -46,12 +46,13 @@ export const DEFAULT_RUNTIME_OPFS_HANDLES = 32;
 export const MAX_RUNTIME_OPFS_HANDLES = 64;
 
 let runtimeOpfsHandleBudget = new OpfsHandleBudget(DEFAULT_RUNTIME_OPFS_HANDLES);
+let runtimeOpfsBudgetLocked = false;
 
 /**
- * Configure the single runtime-wide OPFS sync-handle budget once before opening volumes (Spec §6.2).
- * Rejects invalid limits (< 2 or > 64) with EINVAL and refuses resize while handles are reserved (EBUSY).
+ * Configure the single private runtime-wide OPFS sync-handle budget once before opening volumes (Spec §6.2).
+ * Rejects invalid limits (< 2 or > 64) with EINVAL and refuses reconfiguration once configured or opened (EBUSY).
  */
-export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): OpfsHandleBudget {
+export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): void {
   if (
     !Number.isInteger(maxTotalHandles) ||
     maxTotalHandles < 2 ||
@@ -62,14 +63,14 @@ export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): OpfsH
       `Runtime OPFS handle budget must be an integer in [2, ${MAX_RUNTIME_OPFS_HANDLES}]`,
     );
   }
-  if (runtimeOpfsHandleBudget.reservedHandles > 0) {
+  if (runtimeOpfsBudgetLocked || runtimeOpfsHandleBudget.reservedHandles > 0) {
     throw new VfsErrnoError(
       Errno.EBUSY,
-      "Cannot reconfigure runtime OPFS handle budget while volumes are open",
+      "Runtime OPFS handle budget can only be configured once before opening volumes",
     );
   }
   runtimeOpfsHandleBudget = new OpfsHandleBudget(maxTotalHandles);
-  return runtimeOpfsHandleBudget;
+  runtimeOpfsBudgetLocked = true;
 }
 
 export interface OpfsExtentDiskOptions {
@@ -141,7 +142,8 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
     }
-    // Always reserve against the single runtime-wide OPFS handle budget AND any narrower caller budget.
+    // Always reserve against the single private runtime-wide OPFS handle budget AND any narrower caller budget.
+    runtimeOpfsBudgetLocked = true;
     const runtimeBudget = runtimeOpfsHandleBudget;
     const extraBudget =
       options.handleBudget && options.handleBudget !== runtimeBudget

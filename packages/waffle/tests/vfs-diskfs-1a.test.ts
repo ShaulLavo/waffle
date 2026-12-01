@@ -4,7 +4,6 @@ import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
   CowBTree,
-  DEFAULT_RUNTIME_OPFS_HANDLES,
   DiskfsDriver,
   FORMAT_MAJOR_V1,
   FaultingMemoryDisk,
@@ -69,6 +68,16 @@ function connectMockOpfsWorker(): {
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
     await promise;
+    throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
+  } catch (err) {
+    expect(err).toBeInstanceOf(VfsErrnoError);
+    expect((err as VfsErrnoError).errno).toBe(expected);
+  }
+}
+
+function expectSyncErrno(fn: () => unknown, expected: ErrnoCode): void {
+  try {
+    fn();
     throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
   } catch (err) {
     expect(err).toBeInstanceOf(VfsErrnoError);
@@ -955,6 +964,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(closedHandles).toContain("e1");
         expect(closedHandles).toContain("meta");
 
+        // Configure the single private runtime OPFS budget once to 64 BEFORE opening any volume (Spec §6.2)
+        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
+        expectSyncErrno(() => configureRuntimeOpfsHandleBudget(32), Errno.EBUSY);
+
         // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
         files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
         const ch2 = connectMockOpfsWorker();
@@ -1012,15 +1025,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         tornMeta.set(validSlot0, 0);
         tornMeta.set(zeroLastByteSlot1.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
         files.set("meta", tornMeta);
+        // Open with maxHandles: 40 (> default 32!) proves the configured 64-handle cap is active!
         const chTorn = connectMockOpfsWorker();
         const tornDisk = await OpfsExtentDisk.open({
           port: chTorn.port1,
           dirName: "test-vol",
           incarnation: 4,
           create: false,
-          maxHandles: 28,
+          maxHandles: 40,
         });
-        // Mixed admission against default desktop 32-handle runtime cap: 28 + 6 > 32 -> EMFILE!
+        // Mixed admission against the single 64-handle runtime cap: 40 + 26 > 64 -> EMFILE!
         const chMix = connectMockOpfsWorker();
         await expectErrno(
           OpfsExtentDisk.open({
@@ -1028,17 +1042,13 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
             dirName: "test-vol",
             incarnation: 5,
             create: false,
-            maxHandles: 6,
+            maxHandles: 26,
             handleBudget: new OpfsHandleBudget(32),
           }),
           Errno.EMFILE,
         );
         chMix.port1.close();
         chMix.port2.close();
-        // Cannot reconfigure runtime OPFS handle budget while volumes are open (EBUSY)
-        expect(() => configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES)).toThrow(
-          VfsErrnoError,
-        );
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1047,20 +1057,6 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(selectSuperblock(readS0, readS1).envelope.commitSequence).toBe(1n);
         await tornDisk.close();
         chTorn.port2.close();
-
-        // Runtime OPFS handle budget supports configurable desktop pool up to 64 (Spec §6.2)
-        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
-        const chBig = connectMockOpfsWorker();
-        const bigHandleDisk = await OpfsExtentDisk.open({
-          port: chBig.port1,
-          dirName: "test-vol",
-          incarnation: 6,
-          create: false,
-          maxHandles: 32,
-        });
-        await bigHandleDisk.close();
-        chBig.port2.close();
-        configureRuntimeOpfsHandleBudget(DEFAULT_RUNTIME_OPFS_HANDLES);
 
         // OPFS eviction flush fault propagates fatalFault -> OpfsExtentDisk.faulted -> DiskfsDriver.publicationFaulted!
         files.clear();
@@ -1236,8 +1232,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       }
       expect(toHex(streamHasher.digest())).toBe(toHex(subtleStream));
       const cloned = streamHasher.clone();
-      streamHasher.update(enc.encode("rolled-back"));
+      // Append 128 bytes (> 2 compression blocks) to mutate both internal compression state and buffered tail!
+      streamHasher.update(new Uint8Array(128).fill(0x5a));
       expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
+      expect(toHex(streamHasher.digest())).not.toBe(toHex(subtleStream));
       const dummyStage = {
         stageId: 1n,
         inode: 2n,
