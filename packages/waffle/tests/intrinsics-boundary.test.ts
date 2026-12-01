@@ -85,6 +85,12 @@ describe("private process authority builtin boundary", () => {
       observed = 0;
       if (api.typedArrayByteLength(bytes) !== 7 || api.arrayBufferLength(ordinary) !== 9)
         throw Error("wrong native lengths");
+      const sub = api.typedArraySubarray(bytes, 1, 4);
+      if (api.typedArrayByteLength(sub) !== 3) throw Error("wrong native subarray");
+      if (!api.isInt32Array(new Int32Array(1)) || api.isInt32Array(bytes))
+        throw Error("wrong Int32Array tag");
+      if (!api.isBigInt64Array(new BigInt64Array(1)) || api.isBigInt64Array(bytes))
+        throw Error("wrong BigInt64Array tag");
       if (api.arrayBufferLength(shared) !== undefined || api.isSharedArrayBuffer(ordinary))
         throw Error("wrong native brands");
       if (!api.isSharedArrayBuffer(shared) || api.sharedArrayBufferByteLength(shared) !== 8 ||

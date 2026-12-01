@@ -1,11 +1,5 @@
 import type { ProcessObservationTransfer } from "./observation.js";
 import type { ResolvedExecutable } from "./registry.js";
-import {
-  isInstance,
-  sharedArrayBufferByteLength,
-  typedArrayBuffer,
-  typedArrayByteOffset,
-} from "./intrinsics.ts";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -133,20 +127,10 @@ interface MutableProcessJob extends Omit<
   leaderOutcome: OutcomeWord | null;
 }
 function sameOutcomeLocation(left: OutcomeWord, right: OutcomeWord): boolean {
-  const leftOffset = isInstance(left, OutcomeCell) ? left.byteOffset : typedArrayByteOffset(left);
-  const rightOffset = isInstance(right, OutcomeCell)
-    ? right.byteOffset
-    : typedArrayByteOffset(right);
-  const leftBuffer = isInstance(left, OutcomeCell)
-    ? left.buffer
-    : (typedArrayBuffer(left) as SharedArrayBuffer);
-  const rightBuffer = isInstance(right, OutcomeCell)
-    ? right.buffer
-    : (typedArrayBuffer(right) as SharedArrayBuffer);
-  return (
-    leftOffset === rightOffset &&
-    sharedArrayBufferByteLength(leftBuffer) === sharedArrayBufferByteLength(rightBuffer)
-  );
+  const leftBuffer = left instanceof OutcomeCell ? left.buffer : (left.buffer as SharedArrayBuffer);
+  const rightBuffer =
+    right instanceof OutcomeCell ? right.buffer : (right.buffer as SharedArrayBuffer);
+  return left.byteOffset === right.byteOffset && leftBuffer.byteLength === rightBuffer.byteLength;
 }
 /** Host-owned records. Neither guest workers nor their blocked WASM own this table. */
 export class ProcessTable {
@@ -180,7 +164,7 @@ export class ProcessTable {
   }
   jobClaimed(id: number): boolean {
     const outcome = this.jobs.get(id)?.leaderOutcome;
-    return isInstance(outcome, OutcomeCell) && !outcome.valid();
+    return outcome instanceof OutcomeCell && !outcome.valid();
   }
   jobDirectory(id: number): SharedArrayBuffer | undefined {
     const job = this.jobs.get(id);
@@ -188,7 +172,7 @@ export class ProcessTable {
     const outcome =
       job.leaderOutcome ??
       (job.leaderPid === undefined ? undefined : this.records.get(job.leaderPid)?.outcome);
-    return isInstance(outcome, OutcomeCell) ? outcome.validity.buffer : undefined;
+    return outcome instanceof OutcomeCell ? outcome.validity.buffer : undefined;
   }
   values(): IterableIterator<ProcessRecord> {
     return this.records.values();
@@ -209,8 +193,8 @@ export class ProcessTable {
     jobLifetime: JobLifetime = "independent",
     rootPid?: number,
   ): ProcessJob {
-    if (isInstance(identity?.outcome, OutcomeCell)) identity.outcome.check();
-    const captured = isInstance(identity?.outcome, OutcomeCell);
+    if (identity?.outcome instanceof OutcomeCell) identity.outcome.check();
+    const captured = identity?.outcome instanceof OutcomeCell;
     if (this.jobs.has(id) || (!captured && id <= this.highestJob))
       throw new ProcessError(ProcessErrno.INVAL, `job ${id} was already reserved`);
     this.identities.observeJob(id);
@@ -248,8 +232,8 @@ export class ProcessTable {
     const rootSource =
       leader?.parentPid === 0 &&
       previous === leader.outcome &&
-      isInstance(previous, OutcomeCell) &&
-      isInstance(outcome, OutcomeCell) &&
+      previous instanceof OutcomeCell &&
+      outcome instanceof OutcomeCell &&
       previous.pid === outcome.pid &&
       previous.valid() &&
       outcome.valid();
@@ -278,12 +262,12 @@ export class ProcessTable {
     if (this.jobs.get(id)?.members.size === 0) this.jobs.delete(id);
   }
   checkPid(pid: number, authority?: OutcomeWord | SharedArrayBuffer): void {
-    if (isInstance(authority, OutcomeCell)) {
+    if (authority instanceof OutcomeCell) {
       authority.check();
       if (authority.pid !== pid)
         throw new ProcessError(ProcessErrno.INVAL, "process outcome identity differs from pid");
     }
-    const captured = isInstance(authority, OutcomeCell);
+    const captured = authority instanceof OutcomeCell;
     if (
       !Number.isInteger(pid) ||
       pid <= 0 ||

@@ -4,6 +4,7 @@ import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import {
   defineProgramPackage,
   ProgramConflictError,
+  ProgramRollbackError,
   type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js";
@@ -474,4 +475,291 @@ test("removal closes executable admission while an alias marker is still install
   expect(await owner.filesystem.lookup("/usr/bin/cat")).toBeUndefined();
   expect(await owner.filesystem.lookup("/bin/cat")).toBeUndefined();
   expect(program.disposals()).toBe(1);
+});
+
+test("S8: startup foreign file conflict rolls back cleanly without poisoning process activation", async () => {
+  const cat = fixture();
+  const echoPkg = defineProgramPackage({
+    name: "echo-tool",
+    programs: [{ path: "/usr/bin/echo-tool", source: async () => wasiCat() }],
+  });
+  const conflictGate = deferred();
+  const owner = create({
+    programs: {
+      onDemand: [
+        defineProgramPackage({
+          name: "startup-pair",
+          programs: [
+            { path: "/usr/bin/pre-conflict", source: async () => wasiCat() },
+            { path: "/usr/bin/cat", aliases: ["/bin/cat"], source: async () => wasiCat() },
+          ],
+        }),
+      ],
+    },
+  });
+  // Write a foreign file at /bin/cat before startup registration reaches the second member.
+  const originalWrite = SharedFilesystem.prototype.writeFile;
+  const writing = spyOn(SharedFilesystem.prototype, "writeFile").mockImplementation(async function (
+    this: SharedFilesystem,
+    path,
+    bytes,
+    mode,
+  ) {
+    if (path === "/usr/bin/pre-conflict") {
+      await originalWrite.call(this, "/bin/cat", new TextEncoder().encode("foreign"), false);
+      conflictGate.resolve();
+    }
+    return originalWrite.call(this, path, bytes, mode);
+  });
+  try {
+    expect(await rejects(owner.programs.ready)).toBeInstanceOf(ProgramConflictError);
+    await conflictGate.promise;
+  } finally {
+    writing.mockRestore();
+  }
+  expect(await owner.filesystem.lookup("/usr/bin/pre-conflict")).toBeUndefined();
+  // Clean startup rollback leaves process activation healthy.
+  const shell = await createProgramShell(owner, tables);
+  await owner.programs.onDemand(echoPkg);
+  expect(await shell.exec("/usr/bin/echo-tool", ["echo-tool"])).toMatchObject({ kind: "exited" });
+  expect(await owner.filesystem.remove("/bin/cat")).toBe(true);
+  await owner.programs.onDemand(cat.pkg);
+  expect(await shell.exec("/bin/cat", ["cat"])).toMatchObject({ kind: "exited" });
+});
+
+test("S8: direct handle removal failure latches dirty state, blocks new spawns, and settles pre-latch reservations", async () => {
+  const disposeFailure = new Error("package cleanup failed");
+  const broken = defineProgramPackage({
+    name: "broken-remove",
+    programs: [{ path: "/usr/bin/broken", source: async () => wasiCat() }],
+    dispose: async () => {
+      throw disposeFailure;
+    },
+  });
+  const live = fixture();
+  let liveContext: Parameters<GuestLauncher>[0] | undefined;
+  const owner = create({
+    programs: {
+      onDemand: [broken, live.pkg],
+      launcher: (guest) => {
+        liveContext = guest;
+        guest.started();
+        return { terminate() {} };
+      },
+    },
+  });
+  await owner.programs.ready;
+  const service = await owner.processes();
+  const supervisor = await service.ready();
+  const rootPid = supervisor.createRoot();
+  const livePid = supervisor.spawn(rootPid, {
+    executable: "/bin/cat",
+    argv: ["cat"],
+    env: {},
+    cwd: "/",
+    job: 0,
+    fds: [],
+  });
+  while (!liveContext) await Bun.sleep(1);
+  // Reserve a child BEFORE the dirty latch trips, without starting it yet.
+  const reservedPid = supervisor.reserveSpawn(rootPid, {
+    executable: "/bin/cat",
+    argv: ["cat"],
+    env: {},
+    cwd: "/",
+    job: 0,
+    fds: [],
+  });
+  // Direct ProgramHandle.remove() outside add() fails in package dispose().
+  expect(await rejects(owner.programs.get("broken")!.remove())).toBe(disposeFailure);
+  // New spawns and roots through the already-borrowed supervisor/service reject synchronously.
+  expect(() =>
+    supervisor.reserveSpawn(rootPid, {
+      executable: "/bin/cat",
+      argv: ["cat"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    }),
+  ).toThrow(ProgramRollbackError);
+  expect(() =>
+    supervisor.spawn(rootPid, {
+      executable: "/bin/cat",
+      argv: ["cat"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    }),
+  ).toThrow(ProgramRollbackError);
+  expect(() => service.reserveRoot({})).toThrow(ProgramRollbackError);
+  // Pre-latch reservation reaching start() settles cleanly to start-failed.
+  await supervisor.start(reservedPid);
+  expect(await supervisor.wait(rootPid, reservedPid)).toMatchObject({ kind: "start-failed" });
+  // Already-running work can still be killed, waited, and disposed.
+  supervisor.kill(livePid, 9);
+  expect(await supervisor.wait(rootPid, livePid)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError);
+  runtime = undefined;
+});
+
+test("S8: multi-member add rollback failure throws ProgramRollbackError and fences supervisor", async () => {
+  const cleanupError = new Error("member 1 dispose failed");
+  const pkg1 = defineProgramPackage({
+    name: "first-member",
+    programs: [{ path: "/usr/bin/first-member", source: async () => wasiCat() }],
+    dispose: async () => {
+      throw cleanupError;
+    },
+  });
+  const pkg2 = defineProgramPackage({
+    name: "second-member",
+    programs: [{ path: "/usr/bin/second-member", source: async () => wasiCat() }],
+  });
+  const owner = create();
+  await owner.filesystem.writeFile("/usr/bin/second-member", "foreign");
+  const service = await owner.processes();
+  const supervisor = await service.ready();
+  const rootPid = supervisor.createRoot();
+  const reservedPid = supervisor.reserveSpawn(rootPid, {
+    executable: "/usr/bin/first-member",
+    argv: ["first-member"],
+    env: {},
+    cwd: "/",
+    job: 0,
+    fds: [],
+  });
+  const failure = await rejects(owner.programs.onDemand(pkg1, pkg2));
+  expect(failure).toBeInstanceOf(ProgramRollbackError);
+  expect(() =>
+    supervisor.spawn(rootPid, {
+      executable: "/usr/bin/first-member",
+      argv: ["first-member"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    }),
+  ).toThrow(ProgramRollbackError);
+  await supervisor.start(reservedPid);
+  expect(await supervisor.wait(rootPid, reservedPid)).toMatchObject({ kind: "start-failed" });
+  expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError);
+  runtime = undefined;
+});
+
+test("S8: failed activity.fence preserves installed leases and skips package dispose", () => {
+  // Failed physical stop intentionally retains page ownership; isolate in a fresh child process.
+  const result = spawnSync(
+    process.execPath,
+    [new URL("./fixtures/program-fence-failure-control.ts", import.meta.url).pathname],
+    { encoding: "utf8", timeout: 10000 },
+  );
+  expect(result.status).toBe(0);
+});
+
+test("S8: prepareOperationDiagnostics failure joins broker cleanup and leaves activation retryable", async () => {
+  const diagError = new Error("diagnostics unavailable");
+  let attempts = 0;
+  let disposedBrokers = 0;
+  const owner = create({
+    observeOperations: true,
+    processHost: async (hostOptions) => {
+      const { BrowserProcessBroker } = await import("../browser/process-broker.js");
+      const broker = new BrowserProcessBroker(hostOptions);
+      const originalDispose = broker.dispose.bind(broker);
+      broker.dispose = () => {
+        disposedBrokers++;
+        return originalDispose();
+      };
+      if (++attempts === 1) {
+        broker.prepareOperationDiagnostics = async () => {
+          throw diagError;
+        };
+      }
+      return broker;
+    },
+  });
+  expect(await rejects(owner.processes())).toBe(diagError);
+  expect(disposedBrokers).toBe(1);
+  // Clearing activation on clean broker disposal lets a subsequent activation succeed.
+  const service = await owner.processes();
+  expect(service).toBeDefined();
+  expect(attempts).toBe(2);
+});
+
+test("SC9: linear O(N) families, aggregates, bare-name precedence, conflicts, and single owner dispose", async () => {
+  const familyDisposals: Record<string, number> = {};
+  const makeFamily = (name: string, count: number, prefix: string) => {
+    familyDisposals[name] = 0;
+    const programs = Array.from({ length: count }, (_, index) => ({
+      path: `${prefix}/${name}-${index}`,
+      aliases: index === 0 ? [`/sbin/${name}-alias`] : undefined,
+      source: async () => wasiCat(),
+    }));
+    return defineProgramPackage({
+      name,
+      programs,
+      dispose: async () => {
+        familyDisposals[name]!++;
+      },
+    });
+  };
+  const owner = create();
+  const fam10 = makeFamily("fam10", 10, "/opt/f10");
+  const fam100 = makeFamily("fam100", 100, "/opt/f100");
+  const fam500 = makeFamily("fam500", 500, "/opt/f500");
+  const aggregate = defineProgramPackage({
+    name: "all-families",
+    programs: fam10.programs.concat(fam100.programs, fam500.programs),
+    packages: [fam10, fam100, fam500],
+  });
+  await owner.programs.onDemand(fam10.pick("fam10-0"), fam10.pick("fam10-0"));
+  expect(owner.programs.status()).toHaveLength(1);
+  await owner.programs.onDemand(aggregate);
+  expect(owner.programs.status()).toHaveLength(610);
+  // Idempotent re-picks do not duplicate members or call dispose.
+  await owner.programs.onDemand(fam500.pick("fam500-0", "fam500-499"));
+  expect(owner.programs.status()).toHaveLength(610);
+  // Bare-name registration-order precedence across distinct canonical paths sharing a bare name.
+  let fooDisposals = 0;
+  const localFoo = defineProgramPackage({
+    name: "local-foo",
+    programs: [
+      { path: "/usr/local/bin/foo", aliases: ["/sbin/foo-alt"], source: async () => wasiCat() },
+    ],
+    dispose: async () => {
+      fooDisposals++;
+    },
+  });
+  const usrFoo = defineProgramPackage({
+    name: "usr-foo",
+    programs: [{ path: "/usr/bin/foo", source: async () => wasiCat() }],
+  });
+  await owner.programs.onDemand(localFoo);
+  await owner.programs.onDemand(usrFoo);
+  expect(owner.programs.get("/usr/bin/foo")?.path).toBe("/usr/bin/foo");
+  expect(owner.programs.get("foo")?.path).toBe("/usr/local/bin/foo");
+  expect(owner.programs.get("/sbin/foo-alt")?.path).toBe("/usr/local/bin/foo");
+  // Staged and installed alias conflicts reject cleanly.
+  const aliasConflict = defineProgramPackage({
+    name: "alias-conflict",
+    programs: [
+      { path: "/usr/bin/unique-a", aliases: ["/sbin/foo-alt"], source: async () => wasiCat() },
+    ],
+  });
+  expect(await rejects(owner.programs.onDemand(aliasConflict))).toBeInstanceOf(
+    ProgramConflictError,
+  );
+  // Removing first-registered /usr/local/bin/foo disposes its owner once and promotes /usr/bin/foo.
+  await owner.programs.get("/usr/local/bin/foo")!.remove();
+  expect(fooDisposals).toBe(1);
+  expect(owner.programs.get("foo")?.path).toBe("/usr/bin/foo");
+  // Removing all members of fam10 calls fam10.dispose() exactly once after the last member.
+  for (let i = 0; i < 9; i++) {
+    await owner.programs.get(`fam10-${i}`)!.remove();
+    expect(familyDisposals.fam10).toBe(0);
+  }
+  await owner.programs.get("fam10-9")!.remove();
+  expect(familyDisposals.fam10).toBe(1);
 });

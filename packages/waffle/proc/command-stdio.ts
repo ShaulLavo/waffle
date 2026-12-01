@@ -1,4 +1,4 @@
-import { atomicsWaitAsync } from "./intrinsics.js";
+import { waitAsync } from "../memory/wait-async.js";
 import type { DescriptorTable, Resource } from "../core/descriptors.js";
 import {
   claimFileOffset,
@@ -296,7 +296,7 @@ export class CommandStdio {
     };
     this.abort.addEventListener("abort", cancel, { once: true });
     try {
-      const waits = words.map((word, index) => atomicsWaitAsync(word, 0, observed[index]!).value);
+      const waits = words.map((word, index) => waitAsync(word, 0, observed[index]!).value);
       if (this.abort.aborted) cancel();
       await Promise.race(waits.concat([cancelled.promise]));
       for (const word of words) Atomics.notify(word, 0);

@@ -53,6 +53,12 @@ import {
 import { FilesystemWatch } from "../fs/watch.js";
 export type { PathStat, StatOptions } from "../fs/rooted-api.js";
 import {
+  FileSizeLimitError,
+  validateMaxBytesOption,
+  type ReadFileOptions,
+} from "../fs/read-file.js";
+export { FileSizeLimitError, type ReadFileOptions } from "../fs/read-file.js";
+import {
   DurableWriteError,
   WRITE_FILE_DURABLE,
   type DurableWriteOutcome,
@@ -874,9 +880,16 @@ export class SharedFilesystem {
     await this.drain();
     return this.request("lookup", [path]);
   }
-  async readFile(path: string): Promise<Uint8Array | undefined> {
+  async readFile(path: string, options?: ReadFileOptions): Promise<Uint8Array | undefined> {
+    const maxBytes = validateMaxBytesOption(options);
     await this.drain();
-    return this.request("readFile", [path]);
+    try {
+      return await this.request("readFile", maxBytes === undefined ? [path] : [path, maxBytes]);
+    } catch (error) {
+      if (maxBytes !== undefined && error instanceof FilesystemError && error.errno === 22)
+        throw new FileSizeLimitError(path, maxBytes, error);
+      throw error;
+    }
   }
   async readText(path: string): Promise<string | undefined> {
     const bytes = await this.readFile(path);

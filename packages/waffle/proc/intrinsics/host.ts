@@ -92,7 +92,7 @@ export function typedArraySubarray<T extends Int32Array | Uint8Array | BigInt64A
     count = max(clamp(end) - start, 0);
   const buffer = typedArrayBuffer(view),
     offset = typedArrayByteOffset(view);
-  switch (apply(tagGetter, view, [])) {
+  switch (apply(tagGetter, view, noArguments)) {
     case "BigInt64Array":
       return new BigInt64ArrayConstructor(buffer, offset + start * 8, count) as T;
     case "Int32Array":
@@ -129,10 +129,10 @@ export function mapClear<K, V>(map: Map<K, V>): void {
   apply(mapClearMethod, map, noArguments);
 }
 export function isInt32Array(value: unknown): value is Int32Array {
-  return apply(tagGetter, value, []) === "Int32Array";
+  return apply(tagGetter, value, noArguments) === "Int32Array";
 }
 export function isBigInt64Array(value: unknown): value is BigInt64Array {
-  return apply(tagGetter, value, []) === "BigInt64Array";
+  return apply(tagGetter, value, noArguments) === "BigInt64Array";
 }
 
 export const BigIntConstructor = BigInt;

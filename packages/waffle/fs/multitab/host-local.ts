@@ -350,7 +350,10 @@ export abstract class MultiTabHostLocal extends MultiTabCore {
     const assertValid = () => this.assertLocalAttempt(admittedTerm, cancelled);
     for (;;) {
       assertValid();
-      const preparedMutation = operation === "rootedReadFile" ? this.hostMutationSeq : undefined;
+      const preparedMutation =
+        operation === "rootedReadFile" || operation === "readFile"
+          ? this.hostMutationSeq
+          : undefined;
       const preparing = persistent.prepare(operation, translated);
       if (preparing) await awaitUnlessCancelled(preparing, cancelled);
       assertValid();

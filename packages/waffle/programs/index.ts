@@ -125,6 +125,13 @@ export class ProgramConflictError extends Error {
   }
 }
 
+export class ProgramRollbackError extends AggregateError {
+  constructor(errors: Iterable<unknown>, message = "Program rollback failed") {
+    super(errors, message);
+    this.name = "ProgramRollbackError";
+  }
+}
+
 interface Entry {
   readonly path: string;
   marker: Uint8Array;
@@ -246,7 +253,7 @@ export async function installPrograms(
     executables: entries.map((entry) => entry.path),
     dispose() {
       disposal ??= uninstall(installed).then((errors) => {
-        if (errors.length) throw new AggregateError(errors, "Program uninstall failed");
+        if (errors.length) throw new ProgramRollbackError(errors, "Program uninstall failed");
       });
       return disposal;
     },
@@ -459,7 +466,15 @@ async function uninstall(installed: Installed): Promise<unknown[]> {
       await removeMarker(runtime, entry).catch(collect);
     await runtime.filesystem.drain().catch(collect);
   }
-  await activity.fence();
+  try {
+    await activity.fence();
+  } catch (failure) {
+    // Running loads or processes did not physically stop; skip package disposal and keep
+    // leases intact so no reinstall can race live execution.
+    if (!errors.length) throw failure;
+    collect(failure);
+    return errors;
+  }
   for (const { dispose } of installed.packages) {
     if (dispose) await Promise.resolve().then(dispose).catch(collect);
   }
@@ -474,8 +489,17 @@ async function uninstall(installed: Installed): Promise<unknown[]> {
 }
 
 async function rollback(installed: Installed, error: unknown): Promise<never> {
-  const errors = [error].concat((await uninstall(installed)).filter((other) => other !== error));
-  if (errors.length > 1) throw new AggregateError(errors, "Program install rollback failed");
+  let cleanup: unknown[];
+  try {
+    cleanup = await uninstall(installed);
+  } catch (failure) {
+    const extra = failure === error ? [] : [failure];
+    throw new ProgramRollbackError([error].concat(extra), "Program install rollback failed");
+  }
+  if (cleanup.length) {
+    const extra = cleanup.filter((other) => other !== error);
+    throw new ProgramRollbackError([error].concat(extra), "Program install rollback failed");
+  }
   throw error;
 }
 

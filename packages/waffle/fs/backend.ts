@@ -33,6 +33,7 @@ import {
 } from "../core/filesystem.js";
 import { MemFS, type Node, type NamespacePlan } from "./memory.js";
 import { FilesystemError, type FilesystemIdentity } from "./protocol.js";
+import { parseOptionalMaxBytes } from "./read-file.js";
 import { machineIdFromWorkspace, SharedFilesystemState, type SharedSegment } from "./shared.js";
 import { validateMachineId } from "../core/devices.js";
 import {
@@ -583,16 +584,22 @@ export class MemoryBackend implements FilesystemBackend {
           this.rootedReadFile(a, b, c !== false),
         );
       case "readFile": {
-        const existing = this.existing(a);
-        if (!existing) return;
-        const bytes = new Uint8Array(this.shared.info(existing.handle)!.size);
-        return bytes.subarray(0, this.shared.read(existing.handle, [bytes], 0));
+        const maxBytes = parseOptionalMaxBytes(b);
+        return this.shared.mutate(undefined, undefined, () => this.readBoundedFile(a, maxBytes));
       }
       case "listFiles":
         return this.fs.listFiles(a);
       default:
         throw new FilesystemError(52, `unknown filesystem operation ${operation}`);
     }
+  }
+  private readBoundedFile(path: string, maxBytes: number | undefined): Uint8Array | undefined {
+    const existing = this.existing(path);
+    if (!existing) return;
+    const size = this.shared.info(existing.handle)!.size;
+    if (maxBytes !== undefined && size > maxBytes) throw new FilesystemError(22);
+    const bytes = new Uint8Array(size);
+    return bytes.subarray(0, this.shared.read(existing.handle, [bytes], 0));
   }
   private statPath(path: string, follow: boolean): unknown {
     const node = this.fs.lookup(path, follow);

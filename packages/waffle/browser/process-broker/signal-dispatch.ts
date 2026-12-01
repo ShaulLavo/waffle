@@ -4,7 +4,6 @@ import {
   peekDirectoryJob,
   peekDirectoryProcess,
 } from "../../proc/directory.js";
-import { isInstance } from "../../proc/intrinsics.js";
 import { OutcomeCell, readOutcome } from "../../proc/outcome.js";
 import { requestSignal, type SignalTransport } from "../../proc/signals.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
@@ -37,15 +36,15 @@ export class SignalDispatch {
     if (entry.shared) return true;
     const leader =
       entry.leaderPid === undefined ? undefined : this.options.table.get(entry.leaderPid);
-    return leader !== undefined && isInstance(leader.outcome, OutcomeCell);
+    return leader !== undefined && leader.outcome instanceof OutcomeCell;
   }
   private hasProcess(pid: number): boolean {
     for (const root of this.rootDirectories.transports())
       if (peekDirectoryProcess(root.directory, pid)) return true;
     const record = this.options.table.get(pid);
-    if (record && !isInstance(record.outcome, OutcomeCell)) return true;
+    if (record && !(record.outcome instanceof OutcomeCell)) return true;
     const reserved = this.rootDirectories.reserved(pid);
-    return reserved !== undefined && !isInstance(reserved.outcome, OutcomeCell);
+    return reserved !== undefined && !(reserved.outcome instanceof OutcomeCell);
   }
   private hasJob(
     job: number,
@@ -57,7 +56,7 @@ export class SignalDispatch {
     const entry = this.options.table.job(job);
     if (entry && !this.isDirectoryBackedJob(entry)) return true;
     for (const root of this.rootDirectories.reservations())
-      if (root.job === job && !isInstance(root.outcome, OutcomeCell)) return true;
+      if (root.job === job && !(root.outcome instanceof OutcomeCell)) return true;
     return false;
   }
   selectProcess(pid: number, signal: number): { signal: number; found: boolean } | undefined {

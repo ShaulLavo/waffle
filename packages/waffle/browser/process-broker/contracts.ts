@@ -74,6 +74,8 @@ export interface BrowserProcessBrokerOptions {
   notificationWorker?: WorkerSource;
   /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
   memoryGroups?: MemoryGroupPolicyOptions;
+  /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */
+  assertProgramsCoherent?(): void;
 }
 /** "new" leads a fresh group; "inherit" joins the parent's group; a handle joins that group. */
 export type MemoryGroupLaunch = "new" | "inherit" | MemoryGroupHandle;

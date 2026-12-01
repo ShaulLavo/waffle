@@ -551,6 +551,16 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     return target.operation === "rootedReadFile" ? size + ROOTED_READ_HEADER_BYTES : size;
   }
 
+  private assertPeerReadLimit(target: PeerFileRead, size: number): void {
+    if (
+      target.operation === "readFile" &&
+      target.maxBytes !== undefined &&
+      size > target.maxBytes
+    ) {
+      throw new FilesystemError(22, "readFile exceeds maxBytes");
+    }
+  }
+
   protected publishHostPeerMissingFile(
     session: HostPeerSession,
     admittedTerm: bigint,
@@ -607,6 +617,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         attempt.handle = h;
         attempt.fileId = persistent.ensureIdentity(node).id;
         const estimatedSize = persistent.shared.info(h)?.size ?? node.size ?? node.data.byteLength;
+        this.assertPeerReadLimit(target, estimatedSize);
         attempt.reservedBytes = this.adjustPeerDownloadBudget(
           session,
           0,
@@ -636,6 +647,7 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
         if (persistent.ensureIdentity(current).id !== attempt.fileId) return;
         const currentSize =
           persistent.shared.info(attempt.handle!)?.size ?? current.size ?? current.data.byteLength;
+        this.assertPeerReadLimit(target, currentSize);
         attempt.reservedBytes = this.adjustPeerDownloadBudget(
           session,
           attempt.reservedBytes,
@@ -663,32 +675,37 @@ export abstract class MultiTabHostOps extends MultiTabHostSessions {
     await this.retryPeerAfterLeaseRenewal(session, admittedTerm, budget, () =>
       this.enqueueHostSerial(() => {
         this.assertPeerAttempt(session, admittedTerm);
-        const current = this.lookupPeerFile(persistent, target);
-        if (!current) {
-          outcome = { kind: "missing" };
-          return;
-        }
-        if (persistent.ensureIdentity(current).id !== attempt.fileId) {
-          outcome = { kind: "restart" };
-          return;
-        }
-        const actualSize = persistent.shared.info(attempt.handle!)!.size;
-        attempt.reservedBytes = this.adjustPeerDownloadBudget(
-          session,
-          attempt.reservedBytes,
-          this.peerReadSize(target, actualSize),
-          true,
+        outcome = persistent.shared.mutate(undefined, undefined, () =>
+          this.copyHydratedPeerFile(persistent, session, target, attempt),
         );
-        if (target.operation === "rootedReadFile") {
-          outcome = { kind: "bytes", bytes: persistent.readVersionedFile(attempt.handle!) };
-          return;
-        }
-        const out = new Uint8Array(actualSize);
-        const bytes = out.subarray(0, persistent.shared.read(attempt.handle!, [out], 0));
-        outcome = { kind: "bytes", bytes };
       }),
     );
     return outcome;
+  }
+
+  private copyHydratedPeerFile(
+    persistent: PersistentBackend,
+    session: HostPeerSession,
+    target: PeerFileRead,
+    attempt: { handle: number | undefined; reservedBytes: number; fileId: bigint },
+  ): { kind: "restart" } | { kind: "missing" } | { kind: "bytes"; bytes: Uint8Array } {
+    const current = this.lookupPeerFile(persistent, target);
+    if (!current) return { kind: "missing" };
+    if (persistent.ensureIdentity(current).id !== attempt.fileId) return { kind: "restart" };
+    const actualSize = persistent.shared.info(attempt.handle!)!.size;
+    this.assertPeerReadLimit(target, actualSize);
+    attempt.reservedBytes = this.adjustPeerDownloadBudget(
+      session,
+      attempt.reservedBytes,
+      this.peerReadSize(target, actualSize),
+      true,
+    );
+    if (target.operation === "rootedReadFile") {
+      return { kind: "bytes", bytes: persistent.readVersionedFile(attempt.handle!) };
+    }
+    const out = new Uint8Array(actualSize);
+    const bytes = out.subarray(0, persistent.shared.read(attempt.handle!, [out], 0));
+    return { kind: "bytes", bytes };
   }
 
   /** Bounded incremental actual wire-encoding traversal for readdir / lookup / listFiles (§4.4). */

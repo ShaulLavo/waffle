@@ -1151,6 +1151,65 @@ describe("multitab 2-tab & 3-tab live operations", () => {
       await tabA.close();
     }
   });
+
+  test("S17: attached-tab readFile({ maxBytes }) rejects pre-hydration and catches post-hydration growth", async () => {
+    const broker = new MockLockBroker();
+    const hub = new MockBroadcastHub();
+    const store = new MockSharedStore();
+    const name = `ws-readfile-maxbytes-${crypto.randomUUID()}`;
+
+    const preTab = await openTab(broker, hub, store, { clientId: "seed", name });
+    await preTab.client.asyncCall("writeFile", ["/small", false, false], new Uint8Array([1, 2, 3]));
+    await preTab.client.asyncCall(
+      "writeFile",
+      ["/big", false, false],
+      new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+    );
+    await preTab.client.asyncCall("flush", []);
+    await preTab.close();
+    store.readCount = 0;
+
+    let growAfterPrepare = false;
+    const tabA = await openTab(broker, hub, store, {
+      clientId: "tab-A",
+      name,
+      hooks: {
+        async afterReadFilePrepare(path) {
+          if (path === "/small" && growAfterPrepare) {
+            growAfterPrepare = false;
+            await tabA.client.asyncCall(
+              "writeFile",
+              ["/small", false, false],
+              new Uint8Array([1, 2, 3, 4, 5, 6]),
+            );
+          }
+        },
+      },
+    });
+    const tabB = await openTab(broker, hub, store, { clientId: "tab-B", name });
+    try {
+      // Cold oversized file rejected before peer hydration or download staging.
+      expect(
+        await tabB.client.asyncCall("readFile", ["/big", 4]).catch((error: unknown) => error),
+      ).toMatchObject({ errno: 22 });
+      expect(store.readCount).toBe(0);
+
+      // In-budget file succeeds and returns exact bytes.
+      expect(await tabB.client.asyncCall("readFile", ["/small", 3])).toEqual(
+        new Uint8Array([1, 2, 3]),
+      );
+      expect(store.readCount).toBe(1);
+
+      // Growth after hydration is caught at final copy under shared.mutate with EFBIG.
+      growAfterPrepare = true;
+      expect(
+        await tabB.client.asyncCall("readFile", ["/small", 4]).catch((error: unknown) => error),
+      ).toMatchObject({ errno: 22 });
+    } finally {
+      await tabB.close();
+      await tabA.close();
+    }
+  });
 });
 
 // =============================================================================

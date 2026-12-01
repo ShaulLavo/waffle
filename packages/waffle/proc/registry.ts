@@ -1,4 +1,3 @@
-import { objectFreeze } from "./intrinsics.ts";
 import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
@@ -154,18 +153,18 @@ export class ExecutableRegistry {
     if ("command" in executable) {
       if (!name || typeof executable.command.load !== "function")
         throw new TypeError("executable name and command loader are required");
-      this.entries.set(name, objectFreeze({ command: executable.command }));
+      this.entries.set(name, Object.freeze({ command: executable.command }));
       return;
     }
     if (!name || !executable.adapter)
       throw new TypeError("executable and adapter names are required");
     if ("script" in executable) {
-      this.entries.set(name, objectFreeze({ ...executable }));
+      this.entries.set(name, Object.freeze({ ...executable }));
       return;
     }
     this.entries.set(
       name,
-      objectFreeze({ ...executable, interruptible: executable.interruptible ?? false }),
+      Object.freeze({ ...executable, interruptible: executable.interruptible ?? false }),
     );
   }
   unregister(name: string): boolean {
@@ -472,7 +471,7 @@ export class ExecutableRegistry {
     );
     if ("command" in admitted.entry)
       throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-    const entry = objectFreeze({
+    const entry = Object.freeze({
       ...admitted.entry,
       adapter: executable.adapter,
       execution: executable.execution,

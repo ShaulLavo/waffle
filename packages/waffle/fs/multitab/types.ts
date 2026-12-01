@@ -41,7 +41,7 @@ export const MUTATION_OPS = new Set([
 ]);
 
 export type PeerFileRead =
-  | { readonly operation: "readFile"; readonly path: string }
+  | { readonly operation: "readFile"; readonly path: string; readonly maxBytes?: number }
   | {
       readonly operation: "rootedReadFile";
       readonly path: string;

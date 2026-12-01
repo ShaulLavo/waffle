@@ -87,7 +87,7 @@ export class RootDirectories {
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "reservations" | "table" | "identities"
+      "reservations" | "table" | "identities" | "assertProgramsCoherent"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -209,6 +209,7 @@ export class RootDirectories {
   /** Reserve an externally executed root without activating the optional supervisor. */
   reserve(root: RootProcessOptions, controller: ProcessController = {}): number {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
+    this.options.assertProgramsCoherent?.();
     const initialCwd = root.cwd;
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
     const pid = root.pid ?? this.options.identities.pid(),
@@ -278,6 +279,7 @@ export class RootDirectories {
     root: RootProcessOptions & { readonly memory: readonly MemoryDeclaration[] },
     controller: ProcessController = {},
   ): number {
+    this.options.assertProgramsCoherent?.();
     const ticket = this.options.reservations.admit({
       pid: root.pid ?? 0,
       executable: "external root",
@@ -301,6 +303,7 @@ export class RootDirectories {
 
   adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
+    this.options.assertProgramsCoherent?.();
     const cwd = checkedProcessCwd(transport.cwd);
     const state = workerProcessState(transport);
     if (this.host.controllerFor(state.pid))
