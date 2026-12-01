@@ -95,10 +95,23 @@ test("the process broker imports only the tiny page issuance leaf", async () => 
       .filter((path) => /(?:^|\/)link\//.test(path))
       .map((path) => relative(root, resolve(path))),
   ).toEqual(["link/issuance.ts"]);
-  const entryOutput = Object.values(build.metafile.outputs).find((output) => output.entryPoint);
-  expect(entryOutput).toBeDefined();
-  const staticEntryInputs = Object.keys(entryOutput!.inputs).map((path) =>
-    relative(root, resolve(path)),
-  );
-  expect(staticEntryInputs).not.toContain("proc/supervisor.ts");
+  const entryKey = Object.entries(build.metafile.outputs).find(
+    ([, output]) => output.entryPoint,
+  )?.[0];
+  expect(entryKey).toBeDefined();
+  const visited = new Set<string>();
+  const queue = [entryKey!];
+  const staticInputs = new Set<string>();
+  while (queue.length > 0) {
+    const key = queue.pop()!;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const output = build.metafile.outputs[key];
+    if (!output) continue;
+    for (const path of Object.keys(output.inputs)) staticInputs.add(relative(root, resolve(path)));
+    for (const imported of output.imports) {
+      if (imported.kind !== "dynamic-import") queue.push(imported.path);
+    }
+  }
+  expect(Array.from(staticInputs)).not.toContain("proc/supervisor.ts");
 });
