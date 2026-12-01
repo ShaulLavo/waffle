@@ -193,21 +193,6 @@ function inheritSpawnDescriptors(
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
-const attachingAdmittedRoot = new WeakSet<ProcessSupervisor>();
-
-/** Internal broker hook to attach a root already admitted before lazy supervisor activation. */
-export function attachAdmittedRoot(
-  supervisor: ProcessSupervisor,
-  options: RootProcessOptions,
-): number {
-  attachingAdmittedRoot.add(supervisor);
-  try {
-    return supervisor.createRoot(options);
-  } finally {
-    attachingAdmittedRoot.delete(supervisor);
-  }
-}
-
 export class ProcessSupervisor {
   readonly table: ProcessTable;
   private readonly options: SupervisorOptions;
@@ -576,7 +561,7 @@ export class ProcessSupervisor {
   }
   createRoot(options: RootProcessOptions = {}): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    if (!attachingAdmittedRoot.has(this)) this.options.assertProgramsCoherent?.();
+    this.options.assertProgramsCoherent?.();
     if (options.job !== undefined && this.table.job(options.job)?.jobLifetime === "caller-fatal")
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
     const initialCwd = options.cwd;

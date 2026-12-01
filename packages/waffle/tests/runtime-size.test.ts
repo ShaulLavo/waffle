@@ -84,6 +84,8 @@ test("the process broker imports only the tiny page issuance leaf", async () => 
   const build = await Bun.build({
     entrypoints: [resolve(root, "browser/process-broker.ts")],
     target: "browser",
+    format: "esm",
+    splitting: true,
     metafile: true,
   });
   expect(build.success).toBe(true);
@@ -93,4 +95,10 @@ test("the process broker imports only the tiny page issuance leaf", async () => 
       .filter((path) => /(?:^|\/)link\//.test(path))
       .map((path) => relative(root, resolve(path))),
   ).toEqual(["link/issuance.ts"]);
+  const entryOutput = Object.values(build.metafile.outputs).find((output) => output.entryPoint);
+  expect(entryOutput).toBeDefined();
+  const staticEntryInputs = Object.keys(entryOutput!.inputs).map((path) =>
+    relative(root, resolve(path)),
+  );
+  expect(staticEntryInputs).not.toContain("proc/supervisor.ts");
 });

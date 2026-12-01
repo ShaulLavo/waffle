@@ -58,6 +58,18 @@ interface ProgramHost {
   launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>;
 }
 
+interface LookupNode {
+  readonly member: Member;
+  prev?: LookupNode;
+  next?: LookupNode;
+}
+
+interface LookupBucket {
+  head?: LookupNode;
+  tail?: LookupNode;
+  readonly nodes: Map<Member, LookupNode>;
+}
+
 /** Page-owned metadata and installation lifetimes. Module promises remain in the registry. */
 export class ProgramCollection implements RuntimePrograms {
   readonly view: RuntimePrograms;
@@ -65,7 +77,7 @@ export class ProgramCollection implements RuntimePrograms {
   private registration: Promise<void> = Promise.resolve();
   private startupRegistration: Promise<void> = Promise.resolve();
   private readonly members = new Map<string, Member>();
-  private readonly byAliasOrBareName = new Map<string, Set<Member>>();
+  private readonly byAliasOrBareName = new Map<string, LookupBucket>();
   private readonly owners = new Map<string, PackageOwner>();
   private dirtyFailure: { readonly error: unknown } | undefined;
   private closed = false;
@@ -168,7 +180,7 @@ export class ProgramCollection implements RuntimePrograms {
   private find(name: string): Member | undefined {
     const direct = this.members.get(name);
     if (direct) return direct;
-    return this.byAliasOrBareName.get(name)?.values().next().value;
+    return this.byAliasOrBareName.get(name)?.head?.member;
   }
 
   private indexMember(member: Member): void {
@@ -186,17 +198,29 @@ export class ProgramCollection implements RuntimePrograms {
   private addLookupKey(key: string, member: Member): void {
     let bucket = this.byAliasOrBareName.get(key);
     if (!bucket) {
-      bucket = new Set();
+      bucket = { nodes: new Map() };
       this.byAliasOrBareName.set(key, bucket);
     }
-    bucket.add(member);
+    if (bucket.nodes.has(member)) return;
+    const node: LookupNode = { member, prev: bucket.tail };
+    if (bucket.tail) bucket.tail.next = node;
+    else bucket.head = node;
+    bucket.tail = node;
+    bucket.nodes.set(member, node);
   }
 
   private removeLookupKey(key: string, member: Member): void {
     const bucket = this.byAliasOrBareName.get(key);
-    if (!bucket) return;
-    bucket.delete(member);
-    if (bucket.size === 0) this.byAliasOrBareName.delete(key);
+    const node = bucket?.nodes.get(member);
+    if (!bucket || !node) return;
+    if (node.prev) node.prev.next = node.next;
+    else bucket.head = node.next;
+    if (node.next) node.next.prev = node.prev;
+    else bucket.tail = node.prev;
+    node.prev = undefined;
+    node.next = undefined;
+    bucket.nodes.delete(member);
+    if (bucket.nodes.size === 0) this.byAliasOrBareName.delete(key);
   }
 
   private select(target: ProgramPackage | string, selected: Set<Member>): void {

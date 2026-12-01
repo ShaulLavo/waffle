@@ -831,6 +831,7 @@ test("S8: public runtime.spawn throws synchronously after dirty rollback on an a
 test("SC9: shared bare names register and retire in linear O(1)-bucket work while preserving order", async () => {
   const originalIncludes = Array.prototype.includes;
   const originalIndexOf = Array.prototype.indexOf;
+  const originalSetValues = Set.prototype.values;
   for (const count of [10, 100, 500]) {
     const owner = create();
     const programs = Array.from({ length: count }, (_, index) => ({
@@ -839,14 +840,18 @@ test("SC9: shared bare names register and retire in linear O(1)-bucket work whil
     }));
     const pkg = defineProgramPackage({ name: `shared-bare-${count}`, programs });
 
-    let arrayScans = 0;
+    let linearScans = 0;
     Array.prototype.includes = function (...args: Parameters<typeof originalIncludes>) {
-      if (this.length > 8) arrayScans++;
+      if (this.length > 8) linearScans++;
       return originalIncludes.apply(this, args);
     };
     Array.prototype.indexOf = function (...args: Parameters<typeof originalIndexOf>) {
-      if (this.length > 8) arrayScans++;
+      if (this.length > 8) linearScans++;
       return originalIndexOf.apply(this, args);
+    };
+    Set.prototype.values = function () {
+      if (this.size > 8) linearScans++;
+      return originalSetValues.call(this);
     };
     try {
       await owner.programs.onDemand(pkg);
@@ -855,15 +860,22 @@ test("SC9: shared bare names register and retire in linear O(1)-bucket work whil
       expect(owner.programs.get(`/opt/tool-${count - 1}/bin/tool`)?.path).toBe(
         `/opt/tool-${count - 1}/bin/tool`,
       );
-      await owner.programs.get("/opt/tool-0/bin/tool")!.remove();
-      expect(owner.programs.get("tool")?.path).toBe("/opt/tool-1/bin/tool");
-      await owner.programs.get("/opt/tool-1/bin/tool")!.remove();
-      expect(owner.programs.get("tool")?.path).toBe("/opt/tool-2/bin/tool");
+      // Remove middle and tail entries, then repeatedly remove head and look up bare name.
+      const middle = Math.floor(count / 2);
+      await owner.programs.get(`/opt/tool-${middle}/bin/tool`)!.remove();
+      await owner.programs.get(`/opt/tool-${count - 1}/bin/tool`)!.remove();
+      const headRemovals = Math.min(4, middle);
+      for (let i = 0; i < headRemovals; i++) {
+        expect(owner.programs.get("tool")?.path).toBe(`/opt/tool-${i}/bin/tool`);
+        await owner.programs.get(`/opt/tool-${i}/bin/tool`)!.remove();
+      }
+      expect(owner.programs.get("tool")?.path).toBe(`/opt/tool-${headRemovals}/bin/tool`);
     } finally {
       Array.prototype.includes = originalIncludes;
       Array.prototype.indexOf = originalIndexOf;
+      Set.prototype.values = originalSetValues;
     }
-    expect(arrayScans).toBe(0);
+    expect(linearScans).toBe(0);
     await owner.dispose();
   }
 });

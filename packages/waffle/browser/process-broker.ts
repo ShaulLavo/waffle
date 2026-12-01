@@ -355,7 +355,7 @@ export class BrowserProcessBroker {
           },
           startFailed: (pid, error, active) => this.diagnostics.startFailed(pid, error, active),
           onError: (error) => this.report(error),
-          assertProgramsCoherent: this.options.assertProgramsCoherent,
+          assertProgramsCoherent: this.rootDirectories.assertCoherent,
         }));
         supervisor.onChildExit((event) => {
           this.revokeRuntimeProcess(event.pid);

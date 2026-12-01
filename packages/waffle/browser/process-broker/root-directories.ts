@@ -17,11 +17,7 @@ import {
   type PipePublicationRegistryHandle,
 } from "../../proc/pipes.js";
 import { createSignalState, type SignalTransport } from "../../proc/signals.js";
-import {
-  attachAdmittedRoot,
-  type ProcessSupervisor,
-  type RootProcessOptions,
-} from "../../proc/supervisor.js";
+import type { ProcessSupervisor, RootProcessOptions } from "../../proc/supervisor.js";
 import {
   checkedProcessCwd,
   snapshotLogicalProcessIdentity,
@@ -80,6 +76,10 @@ interface RootHost {
 
 /** Owns root reservations, adopted directories, and their bootstrap allocations. */
 export class RootDirectories {
+  #attachingRoot = false;
+  readonly assertCoherent = (): void => {
+    if (!this.#attachingRoot) this.options.assertProgramsCoherent?.();
+  };
   readonly #roots = new Map<number, WorkerProcessTransport>();
   readonly #reservedRoots = new Map<number, ReservedRoot>();
   readonly #completedRoots = new Set<number>();
@@ -183,10 +183,19 @@ export class RootDirectories {
     };
   }
 
+  private attachAdmittedRoot(supervisor: ProcessSupervisor, options: RootProcessOptions): number {
+    this.#attachingRoot = true;
+    try {
+      return supervisor.createRoot(options);
+    } finally {
+      this.#attachingRoot = false;
+    }
+  }
+
   activateExisting(supervisor: ProcessSupervisor): void {
     for (const root of this.#reservedRoots.values())
       if (!supervisor.get(root.pid)) {
-        attachAdmittedRoot(supervisor, root);
+        this.attachAdmittedRoot(supervisor, root);
         supervisor.registerRevocation(root.pid, () => this.host.revokeController(root.pid));
       }
     for (const transport of this.#roots.values()) this.activateRuntime(supervisor, transport);
@@ -410,7 +419,7 @@ export class RootDirectories {
   activateRuntime(supervisor: ProcessSupervisor, transport: WorkerProcessTransport): void {
     const state = workerProcessState(transport);
     if (!supervisor.get(state.pid))
-      attachAdmittedRoot(supervisor, {
+      this.attachAdmittedRoot(supervisor, {
         observation: transport,
         pid: state.pid,
         job: state.job,
