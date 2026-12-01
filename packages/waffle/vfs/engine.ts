@@ -1211,9 +1211,18 @@ export class VfsEngine {
       });
     }
 
+    // Pin mount and inode refs BEFORE awaiting async device open, releasing on failure.
+    this.retainMountRef(target.mount.id);
+    target.mount.driver.retainOpen(target.inode.ino);
     let ptyHandle: DevfsPtyHandle | undefined;
-    if (isDevice && target.mount.driver instanceof DevfsDriver) {
-      ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
+    try {
+      if (isDevice && target.mount.driver instanceof DevfsDriver) {
+        ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
+      }
+    } catch (err) {
+      target.mount.driver.releaseOpen(target.inode.ino);
+      await this.releaseMountRef(target.mount.id);
+      throw err;
     }
 
     let ofdImageRevision = undefined;
@@ -1225,8 +1234,6 @@ export class VfsEngine {
       onReleaseImageLease = () => this.releaseImageLease(lease);
     }
 
-    this.retainMountRef(target.mount.id);
-    target.mount.driver.retainOpen(target.inode.ino);
     const shared: SharedOfdState = {
       id: this.nextOfdId++,
       mount: {

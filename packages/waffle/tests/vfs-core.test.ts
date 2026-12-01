@@ -1371,20 +1371,107 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(bpMnt.id);
 
     let ptsGen = 1n;
+    let releasePausedPts!: () => void;
+    const manyPts: { id: number; generation: bigint; uid: number; gid: number; mode: number }[] =
+      Array.from({ length: 260 }, (_, idx) => ({
+        id: idx,
+        generation: idx === 0 ? ptsGen : 10n + BigInt(idx),
+        uid: 0,
+        gid: 0,
+        mode: 0o620,
+      }));
     const boundedDev = new DevfsDriver({
       hooks: {
-        listPts: () => [{ id: 0, generation: ptsGen, uid: 0, gid: 0, mode: 0o620 }],
+        listPts: () =>
+          manyPts.map((item) => (item.id === 0 ? { ...item, generation: ptsGen } : item)),
+        statPts: (id) => {
+          const item = manyPts[id];
+          if (!item) return undefined;
+          return id === 0 ? { ...item, generation: ptsGen } : item;
+        },
+        openPts: async (_ctx, id) => {
+          if (id === 1) {
+            await new Promise<void>((resolve) => {
+              releasePausedPts = resolve;
+            });
+          }
+          return {
+            id,
+            read: async () => 0,
+            write: async (b) => b.byteLength,
+            close: async () => {},
+          };
+        },
       },
     });
     const bdMnt = await vfs.mount({ at: "/bdev", driver: boundedDev, createMountPoint: true });
+    // 260 live PTYs: listing and lookup return identical stable inodes without eviction.
+    const ptsRoot = await vfs.openRoot("/bdev");
+    let listedPts1Ino: bigint | undefined;
+    for await (const page of ptsRoot.readdir("pts", { pageEntries: 32 })) {
+      const hit = page.find((entry) => dec.decode(entry.name) === "1");
+      if (hit) listedPts1Ino = hit.ino;
+    }
+    const lookedUpPts1 = await vfs.statPath("/bdev/pts/1");
+    expect(listedPts1Ino).toBe(lookedUpPts1.ino);
+
+    // Pause openPts(1) while statting 259 other live PTS IDs -> returned FD stat() succeeds!
+    const pausedOpen = vfs.openPath("/bdev/pts/1", { access: "readwrite" });
+    for (let i = 2; i < 260; i++) {
+      await vfs.statPath(`/bdev/pts/${i}`);
+    }
+    releasePausedPts();
+    const pausedPtsFd = await pausedOpen;
+    expect((await pausedPtsFd.stat()).ino).toBe(lookedUpPts1.ino);
+    await pausedPtsFd.close();
+
+    // 320 rapid generations stay collision-free with zero table growth
     for (let i = 0; i < 320; i++) {
       ptsGen = BigInt(i + 1);
       await vfs.statPath("/bdev/pts/0");
     }
-    // After 320 generations, idle bindings were pruned without failing active lookups
     const latestPts = await vfs.statPath("/bdev/pts/0");
     expect(latestPts.kind).toBe("device");
+    await ptsRoot.close();
     await vfs.unmount(bdMnt.id);
+
+    // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
+    const manyProc = new ProcfsDriver({
+      listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
+      getProcess: (pid) =>
+        pid >= 1 && pid <= 260
+          ? {
+              pid,
+              ppid: 1,
+              uid: 0,
+              gid: 0,
+              alive: true,
+              generation: BigInt(pid),
+              comm: `p${pid}`,
+              cmdline: enc.encode(`p${pid}`),
+              exePath: enc.encode("/bin/p"),
+              fds: [],
+            }
+          : undefined,
+    });
+    const mpMnt = await vfs.mount({ at: "/manyproc", driver: manyProc, createMountPoint: true });
+    const mpRoot = await vfs.openRoot("/manyproc");
+    let listedPid1Ino: bigint | undefined;
+    for await (const page of mpRoot.readdir(".", { pageEntries: 32 })) {
+      const hit = page.find((entry) => dec.decode(entry.name) === "1");
+      if (hit) {
+        listedPid1Ino = hit.ino;
+        break;
+      }
+    }
+    expect(listedPid1Ino).toBeDefined();
+    const pid1Attr = await manyProc.getattr(
+      { pid: 1, uid: 0, gid: 0, groups: [], umask: 0o022 },
+      listedPid1Ino!,
+    );
+    expect(pid1Attr.ino).toBe(listedPid1Ino!);
+    await mpRoot.close();
+    await vfs.unmount(mpMnt.id);
 
     await root.close();
   });

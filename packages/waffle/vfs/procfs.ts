@@ -1,10 +1,4 @@
-import {
-  BoundedBindingTable,
-  RetainedDirCursorTable,
-  bytesEqual,
-  compareBytes,
-  parseDecimalUint,
-} from "./bytes.js";
+import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
@@ -60,6 +54,16 @@ const MAX_PROC_FD = 0x0fff_ffff;
 
 type ProcTag = "dir" | "exe" | "status" | "cmdline" | "fd_dir" | "fd_entry";
 
+const PROC_TAGS: readonly ProcTag[] = ["dir", "exe", "status", "cmdline", "fd_dir", "fd_entry"];
+const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
+  dir: 0n,
+  exe: 1n,
+  status: 2n,
+  cmdline: 3n,
+  fd_dir: 4n,
+  fd_entry: 5n,
+};
+
 interface ProcBinding {
   readonly pid: number;
   readonly generation: bigint;
@@ -68,10 +72,30 @@ interface ProcBinding {
 }
 
 function requireProcGeneration(proc: ProcfsProcessSnapshot): bigint {
-  if (typeof proc.generation !== "bigint") {
-    throw new VfsErrnoError(Errno.EINVAL, "Procfs process snapshot requires bigint generation");
+  if (typeof proc.generation !== "bigint" || proc.generation <= 0n) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      "Procfs process snapshot requires positive bigint generation",
+    );
   }
   return proc.generation;
+}
+
+/** Bijective stateless packing of (generation, pid, fd, tag) into an InodeId (zero map growth). */
+function encodeProcIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
+  return (generation << 64n) | (BigInt(pid) << 32n) | (BigInt(fd) << 4n) | PROC_TAG_CODE[tag];
+}
+
+function decodeProcIno(ino: InodeId): ProcBinding | undefined {
+  const generation = ino >> 64n;
+  if (generation <= 0n) return undefined;
+  const pid = Number((ino >> 32n) & 0xffff_ffffn);
+  if (pid <= 0 || pid > MAX_PROC_PID) return undefined;
+  const fd = Number((ino >> 4n) & 0x0fff_ffffn);
+  if (fd > MAX_PROC_FD) return undefined;
+  const tag = PROC_TAGS[Number(ino & 0xfn)];
+  if (!tag || (tag !== "fd_entry" && fd !== 0)) return undefined;
+  return { pid, generation, tag, fd };
 }
 
 let nextProcfsId = 1;
@@ -86,7 +110,6 @@ export class ProcfsDriver implements FilesystemDriver {
 
   private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly dirCursors = new RetainedDirCursorTable();
-  private readonly bindings = new BoundedBindingTable<ProcBinding>(100n);
 
   constructor(
     private readonly hooks: ProcfsHooks,
@@ -230,28 +253,19 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   releaseRevision(): void {}
-
-  retainOpen(inode: InodeId): void {
-    this.bindings.retain(inode);
-  }
-
-  releaseOpen(inode: InodeId): void {
-    this.bindings.release(inode, (binding) => {
-      const proc = this.hooks.getProcess(binding.pid);
-      return Boolean(proc && proc.alive && proc.generation === binding.generation);
-    });
-  }
+  retainOpen(): void {}
+  releaseOpen(): void {}
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
     if (inode === INO_ROOT) return undefined;
-    const binding = this.bindings.get(inode);
+    const binding = decodeProcIno(inode);
     if (!binding) return undefined;
     if (binding.tag === "dir") {
       return { parent: INO_ROOT, name: utf8Encoder.encode(String(binding.pid)) };
     }
     if (binding.tag === "fd_dir") {
       return {
-        parent: this.internIno(binding.pid, binding.generation, "dir", 0),
+        parent: encodeProcIno(binding.pid, binding.generation, "dir", 0),
         name: new Uint8Array(NAME_FD),
       };
     }
@@ -267,16 +281,14 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async release(): Promise<void> {
     this.dirCursors.clear();
-    this.bindings.clear();
   }
 
   private internIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
-    const key = `${pid}:${generation.toString(16)}:${tag}:${fd}`;
-    return this.bindings.intern(key, { pid, generation, tag, fd });
+    return encodeProcIno(pid, generation, tag, fd);
   }
 
   private requireBinding(ino: InodeId): ProcBinding {
-    const binding = this.bindings.get(ino);
+    const binding = decodeProcIno(ino);
     if (!binding) throw new VfsErrnoError(Errno.ENOENT, "Unknown procfs inode");
     return binding;
   }
