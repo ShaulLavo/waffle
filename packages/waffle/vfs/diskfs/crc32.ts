@@ -92,8 +92,14 @@ function compressSha256Block(
 }
 
 /**
- * Streaming FIPS 180-4 SHA-256 hasher (chunk-boundary-independent, cloneable for rollback).
- * Used for receipt binding digests and streamed stage content verification.
+ * Streaming FIPS 180-4 SHA-256 hasher (chunk-boundary-independent, cloneable for op rollback).
+ *
+ * Why inline instead of a library / Web Crypto:
+ * - `@waffle-os/runtime` ships with zero runtime npm dependencies to protect the 19.5 KiB core
+ *   bundle ceiling and browser-worker portability.
+ * - Web Crypto `SubtleCrypto.digest()` is one-shot async (no incremental `update()` or `clone()`
+ *   state snapshots for synchronous rollback of failed FileStage appends).
+ * - Node `crypto.createHash` is unavailable in browser Workers and lacks portable `clone()`.
  */
 export class Sha256Hasher {
   private readonly state = new Uint32Array(SHA256_IV);

@@ -895,9 +895,12 @@ export class DiskfsDriver implements FilesystemDriver {
     }
   }
 
-  /** Worst-case single-tree CoW path depth derived from volume size and MAX_TREE_HEIGHT. */
+  /**
+   * Worst-case single-tree CoW path depth derived from the volume's immutable maxBlocks ceiling
+   * and MAX_TREE_HEIGHT (constant for the volume lifetime — never shifts mid-operation!).
+   */
   private treeOpDepth(): bigint {
-    return this.allocatedBlocks > SMALL_VOLUME_BLOCK_THRESHOLD
+    return this.maxBlocks > SMALL_VOLUME_BLOCK_THRESHOLD
       ? BigInt(MAX_TREE_HEIGHT)
       : SMALL_VOLUME_TREE_DEPTH;
   }

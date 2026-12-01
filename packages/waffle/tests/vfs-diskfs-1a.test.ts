@@ -4,17 +4,20 @@ import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
   CowBTree,
+  DEFAULT_RUNTIME_OPFS_HANDLES,
   DiskfsDriver,
   FORMAT_MAJOR_V1,
   FaultingMemoryDisk,
   IndexedDbExtentDisk,
   LifecycleState,
+  MAX_RUNTIME_OPFS_HANDLES,
   NULL_PBN,
   NULL_PHYSICAL_REF,
   OpfsExtentDisk,
   OpfsHandleBudget,
   OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
+  configureRuntimeOpfsHandleBudget,
   crc32,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
@@ -1015,9 +1018,9 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           dirName: "test-vol",
           incarnation: 4,
           create: false,
-          maxHandles: 12,
+          maxHandles: 28,
         });
-        // Mixed admission: default 12-handle open + explicit-budget 6-handle open MUST reject EMFILE (18 > 16)!
+        // Mixed admission against default desktop 32-handle runtime cap: 28 + 6 > 32 -> EMFILE!
         const chMix = connectMockOpfsWorker();
         await expectErrno(
           OpfsExtentDisk.open({
@@ -1026,12 +1029,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
             incarnation: 5,
             create: false,
             maxHandles: 6,
-            handleBudget: new OpfsHandleBudget(16),
+            handleBudget: new OpfsHandleBudget(32),
           }),
           Errno.EMFILE,
         );
         chMix.port1.close();
         chMix.port2.close();
+        // Cannot reconfigure runtime OPFS handle budget while volumes are open (EBUSY)
+        expect(() => configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES)).toThrow(
+          VfsErrnoError,
+        );
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1040,6 +1047,20 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(selectSuperblock(readS0, readS1).envelope.commitSequence).toBe(1n);
         await tornDisk.close();
         chTorn.port2.close();
+
+        // Runtime OPFS handle budget supports configurable desktop pool up to 64 (Spec §6.2)
+        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
+        const chBig = connectMockOpfsWorker();
+        const bigHandleDisk = await OpfsExtentDisk.open({
+          port: chBig.port1,
+          dirName: "test-vol",
+          incarnation: 6,
+          create: false,
+          maxHandles: 32,
+        });
+        await bigHandleDisk.close();
+        chBig.port2.close();
+        configureRuntimeOpfsHandleBudget(DEFAULT_RUNTIME_OPFS_HANDLES);
 
         // OPFS eviction flush fault propagates fatalFault -> OpfsExtentDisk.faulted -> DiskfsDriver.publicationFaulted!
         files.clear();
@@ -1173,11 +1194,50 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       await drv67.sync(0n);
       await drv67.release();
 
-      // Round 5 regression: FIPS 180-4 SHA-256 vector + pipe-delimiter unambiguous receipt binding!
-      const shaHex = Array.from(new Sha256Hasher().update(enc.encode("abc")).digest(), (b) =>
-        b.toString(16).padStart(2, "0"),
-      ).join("");
-      expect(shaHex).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+      // Round 5 regression: at maxBlocks: 4170n (> 4096 depth threshold), reserve is constant for volume lifetime so sync() NEVER starves!
+      const disk4170 = new FaultingMemoryDisk();
+      const drv4170 = await DiskfsDriver.open(disk4170, { formatIfEmpty: true, maxBlocks: 4170n });
+      let hitLimit4170 = false;
+      for (let i = 0; i < 1400; i++) {
+        try {
+          const s = await drv4170.openFileStage({ mode: 0o644 });
+          await drv4170.abortFileStage(s);
+        } catch (err) {
+          expect(err).toBeInstanceOf(VfsErrnoError);
+          expect((err as VfsErrnoError).errno).toBe(Errno.ENOSPC);
+          hitLimit4170 = true;
+          break;
+        }
+      }
+      expect(hitLimit4170).toBe(true);
+      await drv4170.sync(0n);
+      await drv4170.release();
+
+      // Round 5 regression: FIPS 180-4 SHA-256 known-answer suite (empty, 1-block, exact 56-byte two-block pad, multi-block chunked streaming + clone) vs Web Crypto!
+      const toHex = (buf: Uint8Array) =>
+        Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+      expect(toHex(new Sha256Hasher().digest())).toBe(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      );
+      expect(toHex(new Sha256Hasher().update(enc.encode("abc")).digest())).toBe(
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      );
+      const twoBlock56 = enc.encode("a".repeat(56));
+      const subtle56 = new Uint8Array(await crypto.subtle.digest("SHA-256", twoBlock56));
+      expect(toHex(new Sha256Hasher().update(twoBlock56).digest())).toBe(toHex(subtle56));
+      const streamPayload = new Uint8Array(200);
+      for (let i = 0; i < streamPayload.byteLength; i++) streamPayload[i] = (i * 37) & 0xff;
+      const subtleStream = new Uint8Array(await crypto.subtle.digest("SHA-256", streamPayload));
+      const streamHasher = new Sha256Hasher();
+      let off = 0;
+      for (const step of [1, 3, 7, 55, 64, 70]) {
+        streamHasher.update(streamPayload.subarray(off, off + step));
+        off += step;
+      }
+      expect(toHex(streamHasher.digest())).toBe(toHex(subtleStream));
+      const cloned = streamHasher.clone();
+      streamHasher.update(enc.encode("rolled-back"));
+      expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
       const dummyStage = {
         stageId: 1n,
         inode: 2n,

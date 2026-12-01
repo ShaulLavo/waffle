@@ -41,8 +41,36 @@ export class OpfsHandleBudget {
   }
 }
 
-/** Single runtime-wide OPFS handle budget (Spec §6.2: 16 handles aggregate cap across all volumes). */
-const RUNTIME_OPFS_HANDLE_BUDGET = new OpfsHandleBudget(16);
+/** Default desktop runtime-wide OPFS handle budget (Spec §6.2: 32 default, configurable cap up to 64). */
+export const DEFAULT_RUNTIME_OPFS_HANDLES = 32;
+export const MAX_RUNTIME_OPFS_HANDLES = 64;
+
+let runtimeOpfsHandleBudget = new OpfsHandleBudget(DEFAULT_RUNTIME_OPFS_HANDLES);
+
+/**
+ * Configure the single runtime-wide OPFS sync-handle budget once before opening volumes (Spec §6.2).
+ * Rejects invalid limits (< 2 or > 64) with EINVAL and refuses resize while handles are reserved (EBUSY).
+ */
+export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): OpfsHandleBudget {
+  if (
+    !Number.isInteger(maxTotalHandles) ||
+    maxTotalHandles < 2 ||
+    maxTotalHandles > MAX_RUNTIME_OPFS_HANDLES
+  ) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      `Runtime OPFS handle budget must be an integer in [2, ${MAX_RUNTIME_OPFS_HANDLES}]`,
+    );
+  }
+  if (runtimeOpfsHandleBudget.reservedHandles > 0) {
+    throw new VfsErrnoError(
+      Errno.EBUSY,
+      "Cannot reconfigure runtime OPFS handle budget while volumes are open",
+    );
+  }
+  runtimeOpfsHandleBudget = new OpfsHandleBudget(maxTotalHandles);
+  return runtimeOpfsHandleBudget;
+}
 
 export interface OpfsExtentDiskOptions {
   readonly port: MessagePort;
@@ -65,6 +93,7 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   private readonly port: MessagePort;
   private readonly incarnation: number;
+  private readonly runtimeHandleBudget: OpfsHandleBudget;
   private readonly extraHandleBudget: OpfsHandleBudget | undefined;
   private readonly reservedHandles: number;
   private readonly pending = new Map<
@@ -79,12 +108,14 @@ export class OpfsExtentDisk implements ExtentDisk {
     port: MessagePort,
     incarnation: number,
     readOnly: boolean,
+    runtimeHandleBudget: OpfsHandleBudget,
     extraHandleBudget: OpfsHandleBudget | undefined,
     reservedHandles: number,
   ) {
     this.port = port;
     this.incarnation = incarnation;
     this.readOnly = readOnly;
+    this.runtimeHandleBudget = runtimeHandleBudget;
     this.extraHandleBudget = extraHandleBudget;
     this.reservedHandles = reservedHandles;
     this.port.onmessage = (event: MessageEvent) => {
@@ -110,22 +141,24 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
     }
-    // Always reserve against the single runtime-wide OPFS handle cap AND any narrower caller budget.
+    // Always reserve against the single runtime-wide OPFS handle budget AND any narrower caller budget.
+    const runtimeBudget = runtimeOpfsHandleBudget;
     const extraBudget =
-      options.handleBudget && options.handleBudget !== RUNTIME_OPFS_HANDLE_BUDGET
+      options.handleBudget && options.handleBudget !== runtimeBudget
         ? options.handleBudget
         : undefined;
-    RUNTIME_OPFS_HANDLE_BUDGET.reserve(maxHandles);
+    runtimeBudget.reserve(maxHandles);
     try {
       extraBudget?.reserve(maxHandles);
     } catch (err) {
-      RUNTIME_OPFS_HANDLE_BUDGET.release(maxHandles);
+      runtimeBudget.release(maxHandles);
       throw err;
     }
     const disk = new OpfsExtentDisk(
       options.port,
       options.incarnation,
       readOnly,
+      runtimeBudget,
       extraBudget,
       maxHandles,
     );
@@ -142,7 +175,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       return disk;
     } catch (err) {
       extraBudget?.release(maxHandles);
-      RUNTIME_OPFS_HANDLE_BUDGET.release(maxHandles);
+      runtimeBudget.release(maxHandles);
       throw err;
     }
   }
@@ -253,7 +286,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     }
     this.port.close();
     this.extraHandleBudget?.release(this.reservedHandles);
-    RUNTIME_OPFS_HANDLE_BUDGET.release(this.reservedHandles);
+    this.runtimeHandleBudget.release(this.reservedHandles);
   }
 
   private assertOpen(): void {
