@@ -1,0 +1,175 @@
+/**
+ * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
+ * Frozen post-Phase 0: includes one 32-bit atomic `namespaceEpoch` word inside the existing
+ * 4 KiB lane control header for bounded guest-local stat/ENOENT caching with zero extra SABs
+ * and zero mutable shared filesystem pages.
+ */
+
+export const LANE_CONTROL_BYTES = 4096;
+export const LANE_PAYLOAD_BYTES = 65_536;
+export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
+export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
+
+/**
+ * 31-bit positive epoch ceiling. Upon reaching this ceiling the kernel transitions
+ * WORD_NAMESPACE_EPOCH to sentinel 0 across all active lanes, permanently disabling
+ * guest stat caching for the remainder of that owner epoch so wrap-around can never alias.
+ */
+export const NAMESPACE_EPOCH_WRAP_LIMIT = 0x7fff_ffff;
+export const NAMESPACE_EPOCH_DISABLED = 0;
+
+/** Int32 control header word indices (all accessed strictly via Atomics). */
+export const WORD_STATE = 0;
+export const WORD_WAIT_SEQ = 1;
+export const WORD_REQUEST_INCARNATION = 2;
+export const WORD_OWNER_EPOCH = 3;
+export const WORD_OPCODE = 4;
+export const WORD_FLAGS = 5;
+export const WORD_CANCEL = 6;
+export const WORD_ERRNO = 7;
+export const WORD_FRAME_SEQ = 8;
+export const WORD_FRAME_LEN = 9;
+export const WORD_FRAME_EOF = 10;
+export const WORD_ARG0_LO = 11;
+export const WORD_ARG0_HI = 12;
+export const WORD_ARG1_LO = 13;
+export const WORD_ARG1_HI = 14;
+export const WORD_ARG2_LO = 15;
+export const WORD_ARG2_HI = 16;
+export const WORD_RES_LO = 17;
+export const WORD_RES_HI = 18;
+export const WORD_AUX_LEN = 19;
+export const WORD_DOORBELL_STATE = 20;
+export const WORD_NAMESPACE_EPOCH = 21;
+export const WORD_REPLY_EPOCH = 22;
+export const WORD_REPLY_FLAGS = 23;
+export const WORD_CALLER_PID = 24;
+export const WORD_CALLER_UID = 25;
+export const WORD_CALLER_GID = 26;
+export const WORD_CALLER_UMASK = 27;
+
+export const LaneState = {
+  IDLE: 0,
+  REQUEST_READY: 1,
+  IN_PROGRESS: 2,
+  FRAME_TO_GUEST: 3,
+  FRAME_FROM_GUEST: 4,
+  DONE: 5,
+  OWNER_LOST: 6,
+} as const;
+
+export const DoorbellState = {
+  IDLE: 0,
+  SCHEDULED: 1,
+  DRAINING: 2,
+} as const;
+
+export const VfsOpcode = {
+  STAT: 1,
+  FSTAT: 2,
+  OPEN: 3,
+  CLOSE: 4,
+  DUP: 5,
+  READ: 6,
+  PREAD: 7,
+  WRITE: 8,
+  PWRITE: 9,
+  SEEK: 10,
+  TRUNCATE: 11,
+  FTRUNCATE: 12,
+  MKDIR: 13,
+  UNLINK: 14,
+  RMDIR: 15,
+  RENAME: 16,
+  LINK: 17,
+  SYMLINK: 18,
+  READLINK: 19,
+  CHMOD: 20,
+  SET_TIMES: 21,
+  SYNC: 22,
+  FLOCK: 23,
+  FCNTL_LOCK: 24,
+  READDIR: 25,
+  READ_FILE_FUSED: 26,
+} as const;
+
+export type VfsOpcodeCode = (typeof VfsOpcode)[keyof typeof VfsOpcode];
+
+export const OpenFlagBit = {
+  READ: 1 << 0,
+  WRITE: 1 << 1,
+  CREATE: 1 << 2,
+  EXCLUSIVE: 1 << 3,
+  TRUNCATE: 1 << 4,
+  APPEND: 1 << 5,
+  NOFOLLOW: 1 << 6,
+  SYNC: 1 << 7,
+  DIRECTORY: 1 << 8,
+} as const;
+
+export const StatFlagBit = {
+  FOLLOW: 1 << 0,
+} as const;
+
+export const RenameFlagBit = {
+  NOREPLACE: 1 << 0,
+  EXCHANGE: 1 << 1,
+} as const;
+
+export const ReplyFlagBit = {
+  CACHEABLE: 1 << 0,
+} as const;
+
+export const ERRNO_OWNER_LOST = -1;
+
+export class VfsOwnerLostError extends Error {
+  readonly code = "OWNER_LOST" as const;
+
+  constructor(message = "Filesystem owner was terminated or replaced") {
+    super(message);
+  }
+}
+
+export interface LaneView {
+  readonly laneId: number;
+  readonly sab: SharedArrayBuffer;
+  readonly ctrl: Int32Array;
+  readonly payload: Uint8Array;
+}
+
+export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView {
+  if (sab.byteLength !== LANE_TOTAL_BYTES) {
+    throw new Error(`Invalid VFS lane size: expected ${LANE_TOTAL_BYTES}, got ${sab.byteLength}`);
+  }
+  return {
+    laneId,
+    sab,
+    ctrl: new Int32Array(sab, 0, LANE_CONTROL_BYTES / 4),
+    payload: new Uint8Array(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES),
+  };
+}
+
+export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {
+  const lo = Number(BigInt.asIntN(32, value & 0xffff_ffffn));
+  const hi = Number(BigInt.asIntN(32, (value >> 32n) & 0xffff_ffffn));
+  Atomics.store(ctrl, loWord, lo);
+  Atomics.store(ctrl, hiWord, hi);
+}
+
+export function loadI64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
+  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
+  const hi = BigInt(Atomics.load(ctrl, hiWord));
+  return (hi << 32n) | lo;
+}
+
+export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
+  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
+  const hi = BigInt(Atomics.load(ctrl, hiWord) >>> 0);
+  return (hi << 32n) | lo;
+}
+
+/** Notify waiters on a lane after publishing all reply words and payload bytes. */
+export function wakeLaneWaiters(ctrl: Int32Array): void {
+  Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
+  Atomics.notify(ctrl, WORD_WAIT_SEQ);
+}

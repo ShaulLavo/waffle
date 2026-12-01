@@ -79,6 +79,12 @@ export interface VfsRootedFilesystem {
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
   ): Promise<void>;
+  renameFrom(
+    source: VfsRootedFilesystem,
+    from: BytePath,
+    to: BytePath,
+    options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
+  ): Promise<void>;
   unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
   rmdir(path: BytePath): Promise<void>;
   readdir(
@@ -397,8 +403,27 @@ export function createRootedHandle(
     rename: async (from, to, options) => {
       assertWritableMount(mount.flags);
       await commitMutation(() =>
-        applyRename(host, mount, resolveParent, from, to, options, caller),
+        applyRename(host, mount, resolveParent, resolveParent, from, to, options, caller),
       );
+    },
+    renameFrom: async (source, from, to, options) => {
+      assertWritableMount(mount.flags);
+      await commitMutation(async () => {
+        const srcReg = host.resolveRegisteredRoot(source);
+        await srcReg.assertLive();
+        if (srcReg.mountId !== mount.id) {
+          throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
+        }
+        const resolveSrcParent = (path: BytePath) =>
+          host.resolveRootedParent(
+            srcReg.mountId,
+            srcReg.rootInode,
+            encodeBytePath(path),
+            absoluteSymlinks,
+            caller,
+          );
+        await applyRename(host, mount, resolveSrcParent, resolveParent, from, to, options, caller);
+      });
     },
     unlink: async (path, options) => {
       assertWritableMount(mount.flags);
@@ -473,7 +498,7 @@ export function createRootedHandle(
   return { handle: rooted, registration };
 }
 
-async function readFileAtomically(
+export async function readFileAtomically(
   mount: RootedMountView,
   target: RootedResolvedTarget,
   maxBytes: number,
@@ -673,14 +698,15 @@ async function applyReplaceSymlink(
 async function applyRename(
   host: RootedHost,
   mount: RootedMountView,
-  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  resolveSrcParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  resolveDstParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
   from: BytePath,
   to: BytePath,
   options: { readonly noReplace?: boolean; readonly exchange?: boolean } | undefined,
   caller: CallerContext,
 ): Promise<void> {
-  const src = await resolveParent(from);
-  const dst = await resolveParent(to);
+  const src = await resolveSrcParent(from);
+  const dst = await resolveDstParent(to);
   if (src.mountId !== dst.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
   checkInodeAccess(caller, src.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   checkInodeAccess(caller, dst.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);

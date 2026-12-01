@@ -1,0 +1,40 @@
+export {
+  decodeDirectoryEntries,
+  decodeEntryVersion,
+  decodePathStat,
+  encodeDirectoryEntries,
+  encodeEntryVersion,
+  encodePathStat,
+  gatherFromIovecs,
+  packTwoPaths,
+  scatterIntoIovecs,
+  totalIovecBytes,
+  type IovecCursor,
+} from "./codec.js";
+export { VfsGuestClient, type GuestClientOptions } from "./guest-client.js";
+export { VfsKernelDispatcher } from "./kernel-dispatcher.js";
+export {
+  DoorbellState,
+  ERRNO_OWNER_LOST,
+  LANE_CONTROL_BYTES,
+  LANE_PAYLOAD_BYTES,
+  LANE_TOTAL_BYTES,
+  LaneState,
+  MAX_ADMITTED_LANES,
+  NAMESPACE_EPOCH_DISABLED,
+  NAMESPACE_EPOCH_WRAP_LIMIT,
+  OpenFlagBit,
+  RenameFlagBit,
+  ReplyFlagBit,
+  StatFlagBit,
+  VfsOpcode,
+  VfsOwnerLostError,
+  WORD_NAMESPACE_EPOCH,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+  WORD_WAIT_SEQ,
+  createLaneView,
+  type LaneView,
+  type VfsOpcodeCode,
+} from "./lane-layout.js";
+export { LaneSupervisor, type AdmittedLane, type SupervisorOptions } from "./supervisor.js";
