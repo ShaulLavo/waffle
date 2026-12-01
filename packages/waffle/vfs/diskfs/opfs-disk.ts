@@ -41,6 +41,9 @@ export class OpfsHandleBudget {
   }
 }
 
+/** Shared default runtime-wide OPFS handle budget (Spec §6.2: 16 handles aggregate cap). */
+const DEFAULT_OPFS_HANDLE_BUDGET = new OpfsHandleBudget(16);
+
 export interface OpfsExtentDiskOptions {
   readonly port: MessagePort;
   readonly dirName: string;
@@ -107,12 +110,13 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
     }
-    options.handleBudget?.reserve(maxHandles);
+    const budget = options.handleBudget ?? DEFAULT_OPFS_HANDLE_BUDGET;
+    budget.reserve(maxHandles);
     const disk = new OpfsExtentDisk(
       options.port,
       options.incarnation,
       readOnly,
-      options.handleBudget,
+      budget,
       maxHandles,
     );
     try {
@@ -127,7 +131,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       });
       return disk;
     } catch (err) {
-      options.handleBudget?.release(maxHandles);
+      budget.release(maxHandles);
       throw err;
     }
   }

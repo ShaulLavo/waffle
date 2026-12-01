@@ -27,6 +27,19 @@ import { createEmptyRoots, decodeRootRecord, encodeRootRecord } from "../vfs/dis
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+function connectMockOpfsWorker(): {
+  readonly port1: MessagePort;
+  readonly port2: MessagePort;
+} {
+  const io = new OpfsIoWorkerEngine();
+  const ch = new MessageChannel();
+  ch.port2.onmessage = async (ev: MessageEvent) => {
+    const out = await io.handle(ev.data);
+    ch.port2.postMessage(out.response, out.transfer);
+  };
+  return { port1: ch.port1, port2: ch.port2 };
+}
+
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
     await promise;
@@ -918,12 +931,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
         // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
         files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
-        const io2 = new OpfsIoWorkerEngine();
-        const ch2 = new MessageChannel();
-        ch2.port2.onmessage = async (ev: MessageEvent) => {
-          const out = await io2.handle(ev.data);
-          ch2.port2.postMessage(out.response, out.transfer);
-        };
+        const ch2 = connectMockOpfsWorker();
         const budget = new OpfsHandleBudget(4);
         const partialDisk = await OpfsExtentDisk.open({
           port: ch2.port1,
@@ -933,7 +941,6 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           maxHandles: 2,
           handleBudget: budget,
         });
-        // Aggregate handle budget enforces cap across volumes!
         expect(budget.reservedHandles).toBe(2);
         const ch3 = new MessageChannel();
         await expectErrno(
@@ -956,14 +963,82 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(budget.reservedHandles).toBe(0);
         ch2.port2.close();
 
+        // Fully written older slot 0 + truncated 4095-byte newer slot 1 whose missing last byte was 0x00
+        // MUST NOT reconstruct a valid CRC for slot 1; readMeta(1) must return invalid non-empty slot!
+        const uuidSlot = new Uint8Array(16).fill(0x55);
+        const validSlot0 = encodeSuperblockSlot({
+          majorVersion: FORMAT_MAJOR_V1,
+          headerLength: SUPERBLOCK_HEADER_LENGTH,
+          uuid: uuidSlot,
+          commitSequence: 1n,
+          rootRef: { pbn: 1n, incarnation: 2n, crc: 0x11111111 },
+          blockSize: BLOCK_SIZE,
+          extentSize: BLOCKS_PER_EXTENT * BLOCK_SIZE,
+          compatFeatures: 0,
+          highWaterMark: 4n,
+          roCompatFeatures: 0,
+          incompatFeatures: 0,
+          lifecycle: LifecycleState.ACTIVE,
+        });
+        // Find a newer commitSequence whose encoded slot has 0x00 as its final CRC byte (byte 4095)
+        let zeroLastByteSlot1: Uint8Array | undefined;
+        for (let seq = 2n; seq < 4096n; seq++) {
+          const cand = encodeSuperblockSlot({
+            majorVersion: FORMAT_MAJOR_V1,
+            headerLength: SUPERBLOCK_HEADER_LENGTH,
+            uuid: uuidSlot,
+            commitSequence: seq,
+            rootRef: { pbn: 2n, incarnation: 3n, crc: 0x22222222 },
+            blockSize: BLOCK_SIZE,
+            extentSize: BLOCKS_PER_EXTENT * BLOCK_SIZE,
+            compatFeatures: 0,
+            highWaterMark: 4n,
+            roCompatFeatures: 0,
+            incompatFeatures: 0,
+            lifecycle: LifecycleState.ACTIVE,
+          });
+          if (cand[BLOCK_SIZE - 1] === 0) {
+            zeroLastByteSlot1 = cand;
+            break;
+          }
+        }
+        expect(zeroLastByteSlot1).toBeDefined();
+        const tornMeta = new Uint8Array(BLOCK_SIZE + BLOCK_SIZE - 1);
+        tornMeta.set(validSlot0, 0);
+        tornMeta.set(zeroLastByteSlot1!.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
+        files.set("meta", tornMeta);
+        const chTorn = connectMockOpfsWorker();
+        const tornDisk = await OpfsExtentDisk.open({
+          port: chTorn.port1,
+          dirName: "test-vol",
+          incarnation: 4,
+          create: false,
+        });
+        // Default runtime-wide 16-handle budget blocks a second default open without explicit budget!
+        const chDef2 = connectMockOpfsWorker();
+        await expectErrno(
+          OpfsExtentDisk.open({
+            port: chDef2.port1,
+            dirName: "test-vol",
+            incarnation: 5,
+            create: false,
+          }),
+          Errno.EMFILE,
+        );
+        chDef2.port1.close();
+        chDef2.port2.close();
+        const readS0 = new Uint8Array(BLOCK_SIZE);
+        const readS1 = new Uint8Array(BLOCK_SIZE);
+        await tornDisk.readMeta(0, readS0);
+        await tornDisk.readMeta(1, readS1);
+        expect(decodeSuperblockSlot(readS1)).toBeUndefined();
+        expect(selectSuperblock(readS0, readS1).envelope.commitSequence).toBe(1n);
+        await tornDisk.close();
+        chTorn.port2.close();
+
         // OPFS eviction flush fault propagates fatalFault -> OpfsExtentDisk.faulted -> DiskfsDriver.publicationFaulted!
         files.clear();
-        const io3 = new OpfsIoWorkerEngine();
-        const ch4 = new MessageChannel();
-        ch4.port2.onmessage = async (ev: MessageEvent) => {
-          const out = await io3.handle(ev.data);
-          ch4.port2.postMessage(out.response, out.transfer);
-        };
+        const ch4 = connectMockOpfsWorker();
         const faultDisk = await OpfsExtentDisk.open({
           port: ch4.port1,
           dirName: "fault-vol",
@@ -975,13 +1050,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await faultDisk.provisionExtent(1);
         await faultDisk.write({ extent: 1, block: 0 }, new Uint8Array(BLOCK_SIZE).fill(0xaa));
         failNextFlushFor = "e1";
-        // Eviction flush fails during read of extent 0 -> sets faultDisk.faulted = true!
         await expectErrno(
           faultDisk.read({ extent: 0, block: 0 }, new Uint8Array(BLOCK_SIZE)),
           Errno.EIO,
         );
         expect(faultDisk.faulted).toBe(true);
-        // Driver immediately sees disk fault and refuses further mutations until reopen!
         await expectErrno(opfsDrv.openFileStage({ mode: 0o644 }), Errno.EIO);
         await opfsDrv.release();
         ch4.port2.close();
@@ -1050,7 +1123,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       );
       await drv.abortFileStage(sDiffMode);
 
-      // expectedUuid check on open rejects wrong UUID with CORRUPT_DISK
+      // expectedUuid check on open rejects wrong UUID with CORRUPT_DISK, AND formatIfEmpty uses supplied expectedUuid!
       await root.close();
       const wrongUuid = new Uint8Array(16).fill(0x99);
       await expectCorruptCode(
@@ -1058,6 +1131,30 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         "CORRUPT_DISK",
       );
       await drv.release();
+
+      const issuedUuid = new Uint8Array(16).fill(0x7e);
+      const uuidDisk = new FaultingMemoryDisk();
+      const uuidDrv1 = await DiskfsDriver.open(uuidDisk, {
+        formatIfEmpty: true,
+        expectedUuid: issuedUuid,
+      });
+      expect(uuidDrv1.uuid).toEqual(issuedUuid);
+      await uuidDrv1.release();
+      const uuidDrv2 = await DiskfsDriver.open(uuidDisk.cloneAfterCrash(), {
+        expectedUuid: issuedUuid,
+      });
+      expect(uuidDrv2.uuid).toEqual(issuedUuid);
+      await uuidDrv2.release();
+
+      // Projected stage headroom check: at maxBlocks: 57n, openFileStage rejects upfront before starving sync!
+      const tightDisk = new FaultingMemoryDisk();
+      const tightDrv = await DiskfsDriver.open(tightDisk, {
+        formatIfEmpty: true,
+        maxBlocks: 57n,
+      });
+      await expectErrno(tightDrv.openFileStage({ mode: 0o644 }), Errno.ENOSPC);
+      await tightDrv.sync(0n);
+      await tightDrv.release();
     }
   });
 });

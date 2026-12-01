@@ -343,7 +343,8 @@ export class CowBTree {
     }
     let changed = false;
     let nextChildren: InternalChild[] = [];
-    const underfullCandidates: { readonly childRef: PhysicalRef; readonly node: BTreeNode }[] = [];
+    const candidatePbns = new Set<bigint>();
+    let droppedPrev = false;
     for (let i = 0; i < node.children.length; i++) {
       const child = node.children[i]!;
       const nextSep = i + 1 < node.children.length ? node.children[i + 1]!.key : undefined;
@@ -352,35 +353,45 @@ export class CowBTree {
         continue;
       }
       if (compareBytes(child.key, prefix) > 0 && !hasKeyPrefix(child.key, prefix)) {
+        if (droppedPrev) candidatePbns.add(child.ref.pbn);
         nextChildren.push(...node.children.slice(i));
         break;
       }
       if (hasKeyPrefix(child.key, prefix) && nextSep && hasKeyPrefix(nextSep, prefix)) {
         changed = true;
+        droppedPrev = true;
+        const leftNeighbor = nextChildren[nextChildren.length - 1];
+        if (leftNeighbor) candidatePbns.add(leftNeighbor.ref.pbn);
         continue;
       }
       const childRes = await this.deletePrefixRecursive(child.ref, prefix, depth + 1);
       if (!childRes.changed) {
+        if (droppedPrev) {
+          candidatePbns.add(child.ref.pbn);
+          droppedPrev = false;
+        }
         nextChildren.push(child);
         continue;
       }
       changed = true;
-      nextChildren.push(...childRes.children);
-      if (childRes.singleNode && childRes.children.length === 1) {
-        underfullCandidates.push({
-          childRef: childRes.children[0]!.ref,
-          node: childRes.singleNode,
-        });
+      if (childRes.children.length === 0) {
+        droppedPrev = true;
+        const leftNeighbor = nextChildren[nextChildren.length - 1];
+        if (leftNeighbor) candidatePbns.add(leftNeighbor.ref.pbn);
+        continue;
       }
+      droppedPrev = false;
+      nextChildren.push(...childRes.children);
+      if (childRes.children.length === 1) candidatePbns.add(childRes.children[0]!.ref.pbn);
     }
     if (!changed) return { changed: false, children: [] };
     if (nextChildren.length === 0) return { changed: true, children: [] };
-    // Compact underfull boundary leaves/internals with adjacent siblings so repeated whole-file
-    // prefix deletions never leave sparse boundary pages.
-    for (const cand of underfullCandidates) {
-      const idx = nextChildren.findIndex((c) => c.ref.pbn === cand.childRef.pbn);
+    // Compact all surviving rewritten AND newly-adjacent boundary children against siblings!
+    for (const pbn of candidatePbns) {
+      const idx = nextChildren.findIndex((c) => c.ref.pbn === pbn);
       if (idx < 0) continue;
-      const compacted = await this.tryMergeWithSibling(nextChildren, idx, cand.node);
+      const loaded = await this.loadNode(nextChildren[idx]!.ref);
+      const compacted = await this.tryMergeWithSibling(nextChildren, idx, loaded);
       if (compacted) nextChildren = compacted;
     }
     return this.packInternalAfterDelete(node.level, nextChildren);

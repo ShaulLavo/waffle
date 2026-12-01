@@ -148,14 +148,16 @@ export function computeStageBindingDigest(
   combined.set(metaBytes, 0);
   combined[metaBytes.byteLength] = 0xff;
   combined.set(name, metaBytes.byteLength + 1);
+  // Diffuse ALL fields (destination, mode/uid/gid, preconditions, size, streamed content) across BOTH 32-bit halves!
+  const h1 = crc32(combined, 0, combined.byteLength) >>> 0;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < combined.byteLength; i++) {
+    h2 = Math.imul(h2 ^ combined[i]!, 0x01000193) >>> 0;
+  }
   const out = new Uint8Array(8);
   const view = new DataView(out.buffer);
-  view.setUint32(0, crc32(combined, 0, combined.byteLength), true);
-  view.setUint32(
-    4,
-    (stage.digestLo ^ stage.digestHi ^ crc32(name, 0, name.byteLength)) >>> 0,
-    true,
-  );
+  view.setUint32(0, (h1 ^ stage.digestLo) >>> 0, true);
+  view.setUint32(4, (h2 ^ stage.digestHi) >>> 0, true);
   return out;
 }
 

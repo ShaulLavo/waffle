@@ -317,7 +317,15 @@ export class DiskfsDriver implements FilesystemDriver {
     disk: ExtentDisk,
     options: DiskfsOpenOptions,
   ): Promise<DiskfsDriver> {
-    const uuid = randomUuidBytes();
+    let uuid: Uint8Array;
+    if (options.expectedUuid) {
+      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
+        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
+      }
+      uuid = new Uint8Array(options.expectedUuid);
+    } else {
+      uuid = randomUuidBytes();
+    }
     const initialRecord: RootRecord = {
       version: FORMAT_MAJOR_V1,
       incarnation: 1n,
@@ -727,6 +735,14 @@ export class DiskfsDriver implements FilesystemDriver {
     this.assertWritable();
     return this.runSerializedCommit(() => {
       this.assertWritable();
+      // Check projected headroom (including the new stage's recovery reserve + creation blocks) BEFORE creating!
+      const projectedLimit = this.projectedBlockLimit(1);
+      if (this.allocatedBlocks + 8n > projectedLimit) {
+        throw new VfsErrnoError(
+          Errno.ENOSPC,
+          "Insufficient space to create FileStage while preserving recovery reserve",
+        );
+      }
       return this.withOpRollback(() => createFileStage(this.stageHost(), options));
     });
   }
@@ -892,12 +908,15 @@ export class DiskfsDriver implements FilesystemDriver {
     }
   }
 
-  private effectiveBlockLimit(): bigint {
+  private projectedBlockLimit(extraRecoveryItems: number): bigint {
     if (this.inRecovery) return this.maxBlocks;
-    const reserve =
-      RECOVERY_BASE_RESERVE_BLOCKS +
-      BigInt(this.persistedStageCount + this.openOrphanCount) * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
+    const items = BigInt(this.persistedStageCount + this.openOrphanCount + extraRecoveryItems);
+    const reserve = RECOVERY_BASE_RESERVE_BLOCKS + items * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
     return this.maxBlocks > reserve ? this.maxBlocks - reserve : 0n;
+  }
+
+  private effectiveBlockLimit(): bigint {
+    return this.projectedBlockLimit(0);
   }
 
   private minPinnedAllocation(): {

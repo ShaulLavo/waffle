@@ -1,5 +1,5 @@
 import { BLOCK_SIZE } from "../types.js";
-import { BLOCKS_PER_EXTENT, decodeSuperblockSlot, isAllZeroBytes } from "./format.js";
+import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
 
 /**
  * Protocol messages between OpfsExtentDisk (Kernel Worker) and the sibling OPFS I/O Worker.
@@ -335,11 +335,10 @@ export class OpfsIoWorkerEngine {
       if (n !== BLOCK_SIZE) throw new Error(`Short meta read (${n})`);
       return buf.buffer;
     }
-    // Torn partial slot (1..4095 bytes): read stored bytes and guarantee non-zero marker so
-    // formatIfEmpty can never mistake a torn initial meta file for an empty disk!
-    const avail = size - offset;
-    this.metaHandle.read(buf.subarray(0, avail), { at: offset });
-    if (isAllZeroBytes(buf)) buf[0] = 0xff;
+    // Physically torn partial slot (1..4095 bytes): return an explicitly invalid, non-empty buffer
+    // so it NEVER passes magic/CRC validation (even if a missing trailing CRC byte was 0x00) AND
+    // NEVER appears all-zero to formatIfEmpty!
+    buf.fill(0xff);
     return buf.buffer;
   }
 
