@@ -45,15 +45,24 @@ export class OpfsExtentDisk implements ExtentDisk {
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
-    const disk = new OpfsExtentDisk(options.port, options.incarnation, Boolean(options.readOnly));
+    const readOnly = Boolean(options.readOnly);
+    const create = options.create ?? !readOnly;
+    if (readOnly && create) {
+      throw new VfsErrnoError(Errno.EROFS, "Cannot open read-only OPFS volume with create: true");
+    }
+    const maxHandles = options.maxHandles ?? 16;
+    if (!Number.isInteger(maxHandles) || maxHandles < 2) {
+      throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
+    }
+    const disk = new OpfsExtentDisk(options.port, options.incarnation, readOnly);
     await disk.send({
       id: 0,
       incarnation: options.incarnation,
       kind: "open",
       dirName: options.dirName,
-      create: options.create ?? true,
-      readOnly: Boolean(options.readOnly),
-      maxHandles: options.maxHandles ?? 16,
+      create,
+      readOnly,
+      maxHandles,
     });
     return disk;
   }

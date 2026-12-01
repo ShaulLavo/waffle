@@ -100,6 +100,7 @@ export class OpfsIoWorkerEngine {
   private readonly touchedExtents = new Set<number>();
   private incarnation = 0;
   private readOnly = false;
+  private faulted = false;
   private maxExtentHandles = 15;
   private pendingOpens = 0;
   private useClock = 0;
@@ -186,6 +187,12 @@ export class OpfsIoWorkerEngine {
     maxHandles: number,
     incarnation: number,
   ): Promise<void> {
+    if (!Number.isInteger(maxHandles) || maxHandles < 2) {
+      throw new Error("OPFS maxHandles must be an integer >= 2 (1 meta + >= 1 extent)");
+    }
+    if (readOnly && create) {
+      throw new Error("Cannot open read-only OPFS volume with create: true");
+    }
     this.closeAll();
     const root = await navigator.storage.getDirectory();
     const disksDir = await root.getDirectoryHandle("waffle-disks", { create });
@@ -197,7 +204,8 @@ export class OpfsIoWorkerEngine {
     this.metaHandle = meta;
     this.incarnation = incarnation;
     this.readOnly = readOnly;
-    this.maxExtentHandles = Math.max(2, maxHandles - 1);
+    this.faulted = false;
+    this.maxExtentHandles = maxHandles - 1;
   }
 
   private async reserveAndAcquireExtent(
@@ -232,27 +240,47 @@ export class OpfsIoWorkerEngine {
       if (!oldest || slot.lastUsed < oldest.lastUsed) oldest = slot;
     }
     if (!oldest) throw new Error("Handle pool exhausted");
-    this.extentHandles.delete(oldest.extent);
+    // Keep handle tracked in extentHandles & touchedExtents through flush; a flush error
+    // faults the volume while ensuring closeAll() still closes the handle cleanly.
     if (oldest.dirty) {
-      oldest.handle.flush();
+      try {
+        oldest.handle.flush();
+      } catch (err) {
+        this.faulted = true;
+        throw err;
+      }
       oldest.dirty = false;
       this.touchedExtents.delete(oldest.extent);
     }
-    oldest.handle.close();
+    try {
+      oldest.handle.close();
+    } finally {
+      this.extentHandles.delete(oldest.extent);
+    }
+  }
+
+  private assertWritableVolume(): void {
+    if (this.faulted) throw new Error("OPFS volume faulted after flush failure; reopen required");
+    if (this.readOnly || !this.dirHandle) throw new Error("Read-only or closed volume");
   }
 
   private async provisionExtent(extent: number): Promise<void> {
-    if (this.readOnly || !this.dirHandle) throw new Error("Read-only or closed volume");
+    this.assertWritableVolume();
     const slot = await this.reserveAndAcquireExtent(extent, true);
     if (slot.handle.getSize() < BLOCK_SIZE) {
       const prefix = new Uint8Array(BLOCK_SIZE);
       const written = slot.handle.write(prefix, { at: 0 });
       if (written !== BLOCK_SIZE) throw new Error(`Short extent prefix write (${written})`);
       if (slot.handle.getSize() < BLOCK_SIZE) throw new Error("Short extent size after init");
-      slot.handle.flush();
+      try {
+        slot.handle.flush();
+      } catch (err) {
+        this.faulted = true;
+        throw err;
+      }
     }
     // Verify directory name resolves to the provisioned file (§6.2).
-    await this.dirHandle.getFileHandle(`e${extent}`, { create: false });
+    await this.dirHandle!.getFileHandle(`e${extent}`, { create: false });
   }
 
   private async readBlock(extent: number, block: number): Promise<ArrayBuffer> {
@@ -271,7 +299,7 @@ export class OpfsIoWorkerEngine {
       readonly bytes: ArrayBuffer;
     }[],
   ): Promise<void> {
-    if (this.readOnly) throw new Error("Read-only volume");
+    this.assertWritableVolume();
     // Sort by (extent, block) to maximize handle locality and minimize dirty evictions (§6.3).
     const sorted = items.toSorted((a, b) => a.extent - b.extent || a.block - b.block);
     for (const item of sorted) {
@@ -305,7 +333,8 @@ export class OpfsIoWorkerEngine {
       readonly bytes: ArrayBuffer;
     }[],
   ): Promise<void> {
-    if (this.readOnly || !this.metaHandle) throw new Error("Read-only or closed volume");
+    this.assertWritableVolume();
+    if (!this.metaHandle) throw new Error("Meta handle not open");
     if (finalBatch.length > 0) await this.writeBatch(finalBatch);
 
     // Verify expected predecessor sequence before publishing
@@ -319,16 +348,26 @@ export class OpfsIoWorkerEngine {
     for (const extId of touched) {
       const existing = this.extentHandles.get(extId);
       if (existing && existing.dirty) {
-        existing.handle.flush();
+        try {
+          existing.handle.flush();
+        } catch (err) {
+          this.faulted = true;
+          throw err;
+        }
         existing.dirty = false;
       }
     }
     this.touchedExtents.clear();
 
     // 2. Write complete inactive 4 KiB meta slot, check length, and flush meta (§5.1, §7.1)
-    const written = this.metaHandle.write(bytes, { at: slot * BLOCK_SIZE });
-    if (written !== BLOCK_SIZE) throw new Error(`Short meta write (${written})`);
-    this.metaHandle.flush();
+    try {
+      const written = this.metaHandle.write(bytes, { at: slot * BLOCK_SIZE });
+      if (written !== BLOCK_SIZE) throw new Error(`Short meta write (${written})`);
+      this.metaHandle.flush();
+    } catch (err) {
+      this.faulted = true;
+      throw err;
+    }
   }
 
   private currentMaxMetaSequence(): bigint {
@@ -342,22 +381,27 @@ export class OpfsIoWorkerEngine {
   }
 
   private async truncateExtent(extent: number, blockCount: number): Promise<void> {
-    if (this.readOnly) throw new Error("Read-only volume");
+    this.assertWritableVolume();
     const slot = await this.reserveAndAcquireExtent(extent, false);
     slot.handle.truncate(blockCount * BLOCK_SIZE);
-    slot.handle.flush();
+    try {
+      slot.handle.flush();
+    } catch (err) {
+      this.faulted = true;
+      throw err;
+    }
     slot.dirty = false;
   }
 
   private async reclaimExtent(extent: number): Promise<void> {
-    if (this.readOnly || !this.dirHandle) throw new Error("Read-only or closed volume");
+    this.assertWritableVolume();
     const existing = this.extentHandles.get(extent);
     if (existing) {
       this.extentHandles.delete(extent);
       this.touchedExtents.delete(extent);
       existing.handle.close();
     }
-    await this.dirHandle.removeEntry(`e${extent}`).catch(() => {});
+    await this.dirHandle!.removeEntry(`e${extent}`).catch(() => {});
   }
 
   private closeAll(): void {

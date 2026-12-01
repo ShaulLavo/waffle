@@ -21,6 +21,7 @@ import {
   type DiskInode,
   type ReceiptRecord,
 } from "./codec.js";
+import { crc32 } from "./crc32.js";
 import type { PhysicalRef } from "./format.js";
 import {
   KeyTag,
@@ -43,12 +44,23 @@ export interface FileStageHandle {
   tailUsed: number;
   closed: boolean;
   dirtyBlocksSinceFlush: number;
+  /** Incremental 64-bit content fingerprint (FNV-1a lo/hi) over all appended stage bytes. */
+  digestLo: number;
+  digestHi: number;
+}
+
+export interface StageCommitOptions {
+  readonly exclusive?: boolean;
+  readonly expectEntry?: EntryVersion;
+  readonly opId?: string;
+  readonly fingerprint?: Uint8Array;
 }
 
 export interface DiskfsStageHost {
   readonly volumeId: VolumeId;
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
+  readonly committedReceiptsRoot: PhysicalRef;
   readonly activeStages: Map<bigint, FileStageHandle>;
   readonly ownerEpoch: bigint;
   readonly commitSequence: bigint;
@@ -72,6 +84,7 @@ export interface DiskfsStageHost {
     existingRaw: Uint8Array | undefined,
     expected: EntryVersion,
   ): Promise<void>;
+  formatEntryVersion(parent: InodeId, seq: bigint): string;
   toRecord(node: DiskInode): InodeRecord;
 }
 
@@ -81,6 +94,55 @@ function nowNs(): bigint {
 
 export function encodeOpIdKey(opId: string): Uint8Array {
   return encodeBytesKey(KeyTag.RECEIPT, utf8Encoder.encode(opId));
+}
+
+function updateStageDigest(stage: FileStageHandle, bytes: Uint8Array): void {
+  let lo = stage.digestLo >>> 0;
+  let hi = stage.digestHi >>> 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i]!;
+    lo = Math.imul(lo ^ b, 0x01000193) >>> 0;
+    hi = Math.imul(hi ^ ((b + i) & 0xff), 0x85ebca6b) >>> 0;
+  }
+  stage.digestLo = lo;
+  stage.digestHi = hi;
+}
+
+/**
+ * Compute an 8-byte binding digest covering destination (parentIno, name), preconditions
+ * (exclusive, expectEntry), and staged content (size + incremental digest) so replaying an
+ * opId with different arguments or content always fails with RECEIPT_CONFLICT (§7.2).
+ */
+export function computeStageBindingDigest(
+  stage: FileStageHandle,
+  parentIno: InodeId,
+  name: Uint8Array,
+  options: StageCommitOptions,
+): Uint8Array {
+  const parts: string[] = [
+    parentIno.toString(16),
+    options.exclusive ? "1" : "0",
+    options.expectEntry
+      ? `${options.expectEntry.file}|${options.expectEntry.entry}|${options.expectEntry.content}|${options.expectEntry.metadata}`
+      : "",
+    stage.size.toString(16),
+    stage.digestLo.toString(16),
+    stage.digestHi.toString(16),
+  ];
+  const metaBytes = utf8Encoder.encode(parts.join("\0"));
+  const combined = new Uint8Array(metaBytes.byteLength + 1 + name.byteLength);
+  combined.set(metaBytes, 0);
+  combined[metaBytes.byteLength] = 0xff;
+  combined.set(name, metaBytes.byteLength + 1);
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, crc32(combined, 0, combined.byteLength), true);
+  view.setUint32(
+    4,
+    (stage.digestLo ^ stage.digestHi ^ crc32(name, 0, name.byteLength)) >>> 0,
+    true,
+  );
+  return out;
 }
 
 export async function createFileStage(
@@ -124,6 +186,8 @@ export async function createFileStage(
     tailUsed: 0,
     closed: false,
     dirtyBlocksSinceFlush: 0,
+    digestLo: 0x811c9dc5,
+    digestHi: 0x9e3779b9,
   };
   host.activeStages.set(stageId, handle);
   return handle;
@@ -143,41 +207,60 @@ export async function appendToFileStage(
   while (srcOff < chunk.byteLength) {
     const space = BLOCK_SIZE - stage.tailUsed;
     const take = Math.min(space, chunk.byteLength - srcOff);
-    stage.tail.set(chunk.subarray(srcOff, srcOff + take), stage.tailUsed);
+    const slice = chunk.subarray(srcOff, srcOff + take);
+    stage.tail.set(slice, stage.tailUsed);
+    updateStageDigest(stage, slice);
     stage.tailUsed += take;
     srcOff += take;
     stage.size += BigInt(take);
     if (stage.tailUsed === BLOCK_SIZE) {
-      const pageIdx = (stage.size - BLOCK_SIZE_BIG) / BLOCK_SIZE_BIG;
-      await writeStageDataBlock(host, stage, pageIdx, new Uint8Array(stage.tail));
-      stage.tailUsed = 0;
-      stage.dirtyBlocksSinceFlush++;
-      if (stage.dirtyBlocksSinceFlush >= STAGE_FLUSH_THRESHOLD_BLOCKS) {
-        await host.flushPendingBlocksToDiskOnly();
-        stage.dirtyBlocksSinceFlush = 0;
-      }
+      await flushFullStageBlock(host, stage);
     }
   }
 }
 
+async function flushFullStageBlock(host: DiskfsStageHost, stage: FileStageHandle): Promise<void> {
+  const pageIdx = (stage.size - BLOCK_SIZE_BIG) / BLOCK_SIZE_BIG;
+  await writeStageDataBlock(host, stage, pageIdx, new Uint8Array(stage.tail));
+  stage.tailUsed = 0;
+  stage.dirtyBlocksSinceFlush++;
+  if (stage.dirtyBlocksSinceFlush >= STAGE_FLUSH_THRESHOLD_BLOCKS) {
+    await host.flushPendingBlocksToDiskOnly();
+    stage.dirtyBlocksSinceFlush = 0;
+  }
+}
+
+/**
+ * Reconcile against the COMMITTED receipt root before mutating.
+ * Validates both caller fingerprint AND canonical destination/precondition/content bindingDigest.
+ * Returns the original stored EntryVersion and targetIno even if the file was later changed/unlinked.
+ */
 export async function checkIdempotentStageReceipt(
   host: DiskfsStageHost,
   stage: FileStageHandle,
-  opId: string | undefined,
-  fingerprint: Uint8Array | undefined,
-): Promise<{ readonly inode: InodeRecord; readonly receipt: CommitReceipt } | undefined> {
-  if (opId === undefined) return undefined;
-  const existingRaw = await host.btree.get(host.roots.receipts, encodeOpIdKey(opId));
+  parentIno: InodeId,
+  name: Uint8Array,
+  options: StageCommitOptions,
+): Promise<
+  | {
+      readonly targetIno: InodeId;
+      readonly entryVersion: EntryVersion;
+      readonly receipt: CommitReceipt;
+    }
+  | undefined
+> {
+  if (options.opId === undefined) return undefined;
+  const existingRaw = await host.btree.get(host.committedReceiptsRoot, encodeOpIdKey(options.opId));
   if (!existingRaw) return undefined;
   const rec = decodeReceipt(existingRaw);
-  const fp = fingerprint ?? new Uint8Array(0);
-  if (!bytesEqual(rec.fingerprint, fp)) {
-    throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId fingerprint mismatch");
+  const callerFp = options.fingerprint ?? new Uint8Array(0);
+  const binding = computeStageBindingDigest(stage, parentIno, name, options);
+  if (!bytesEqual(rec.fingerprint, callerFp) || !bytesEqual(rec.bindingDigest, binding)) {
+    throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId arguments or content mismatch");
   }
-  const existingNode = await host.requireInode(rec.targetIno);
-  await cleanupFileStage(host, stage);
   return {
-    inode: host.toRecord(existingNode),
+    targetIno: rec.targetIno,
+    entryVersion: rec.entryVersion,
     receipt: {
       kind: "durable",
       volume: host.volumeId,
@@ -192,13 +275,8 @@ export async function applyStageCommitMutations(
   stage: FileStageHandle,
   parentIno: InodeId,
   name: Uint8Array,
-  options: {
-    readonly exclusive?: boolean;
-    readonly expectEntry?: EntryVersion;
-    readonly opId?: string;
-    readonly fingerprint?: Uint8Array;
-  },
-): Promise<DiskInode> {
+  options: StageCommitOptions,
+): Promise<{ readonly inode: InodeRecord; readonly entryVersion: EntryVersion }> {
   validateEntryName(name);
   const parent = await host.requireDirectory(parentIno);
   assertUnsealedDirectory(host.toRecord(parent));
@@ -217,6 +295,7 @@ export async function applyStageCommitMutations(
   }
 
   const node = await host.requireInode(stage.inode);
+  // Do NOT clear stage.tailUsed until after commitFileStage succeeds so rollback keeps tail intact!
   if (stage.tailUsed > 0) {
     if (stage.size <= BigInt(INLINE_DATA_MAX_BYTES)) {
       node.inlineData = stage.tail.slice(0, stage.tailUsed);
@@ -227,7 +306,6 @@ export async function applyStageCommitMutations(
       await writeStageDataBlock(host, stage, pageIdx, block);
       node.blocks += BigInt(BLOCK_SIZE / 512);
     }
-    stage.tailUsed = 0;
   } else if (stage.size === 0n) {
     node.inlineData = new Uint8Array(0);
   }
@@ -244,23 +322,33 @@ export async function applyStageCommitMutations(
     await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
   }
   await host.putInode(node);
-  await host.attachEntry(parent, name, node);
+  const entrySeq = await host.attachEntry(parent, name, node);
   host.roots.stages = await host.btree.delete(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),
   );
   const mutSeq = host.nextMutationSeq();
+  const record = host.toRecord(node);
+  const entryVersion: EntryVersion = {
+    file: record.fileIdentity,
+    entry: host.formatEntryVersion(parentIno, entrySeq),
+    content: record.contentVersion,
+    metadata: record.metadataVersion,
+  };
 
   if (options.opId !== undefined) {
+    const binding = computeStageBindingDigest(stage, parentIno, name, options);
     await recordStageReceipt(
       host,
       options.opId,
       options.fingerprint ?? new Uint8Array(0),
+      binding,
       node.ino,
       mutSeq,
+      entryVersion,
     );
   }
-  return node;
+  return { inode: record, entryVersion };
 }
 
 export async function cleanupFileStage(
@@ -268,24 +356,26 @@ export async function cleanupFileStage(
   stage: FileStageHandle,
 ): Promise<void> {
   if (stage.closed) return;
+  if (!host.readOnlyDriver && !host.released) {
+    await host.deleteInodeAndBlocks(stage.inode);
+    host.roots.stages = await host.btree.delete(
+      host.roots.stages,
+      encodeU64Key(KeyTag.STAGE, stage.stageId),
+    );
+    host.markDirty();
+  }
+  // Only mark stage closed AFTER B+tree cleanup mutations succeed!
   stage.closed = true;
   host.activeStages.delete(stage.stageId);
-  if (host.readOnlyDriver || host.released) return;
-  await host.deleteInodeAndBlocks(stage.inode);
-  host.roots.stages = await host.btree.delete(
-    host.roots.stages,
-    encodeU64Key(KeyTag.STAGE, stage.stageId),
-  );
-  host.markDirty();
 }
 
 export async function reconcileOpReceipt(
   btree: CowBTree,
-  receiptsRoot: PhysicalRef,
+  committedReceiptsRoot: PhysicalRef,
   opId: string,
   expectedFingerprint: Uint8Array,
 ): Promise<ReceiptRecord | undefined> {
-  const raw = await btree.get(receiptsRoot, encodeOpIdKey(opId));
+  const raw = await btree.get(committedReceiptsRoot, encodeOpIdKey(opId));
   if (!raw) return undefined;
   const rec = decodeReceipt(raw);
   if (!bytesEqual(rec.fingerprint, expectedFingerprint)) {
@@ -316,14 +406,19 @@ async function recordStageReceipt(
   host: DiskfsStageHost,
   opId: string,
   fingerprint: Uint8Array,
+  bindingDigest: Uint8Array,
   targetIno: InodeId,
   mutationSeq: bigint,
+  entryVersion: EntryVersion,
 ): Promise<void> {
   const key = encodeOpIdKey(opId);
   const existing = await host.btree.get(host.roots.receipts, key);
   if (existing) {
     const rec = decodeReceipt(existing);
-    if (!bytesEqual(rec.fingerprint, fingerprint)) {
+    if (
+      !bytesEqual(rec.fingerprint, fingerprint) ||
+      !bytesEqual(rec.bindingDigest, bindingDigest)
+    ) {
       throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId fingerprint mismatch");
     }
     return;
@@ -336,6 +431,8 @@ async function recordStageReceipt(
       mutationSeq,
       targetIno,
       fingerprint,
+      bindingDigest,
+      entryVersion,
     }),
   );
 }

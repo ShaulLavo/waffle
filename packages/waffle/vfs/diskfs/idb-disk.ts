@@ -16,17 +16,29 @@ interface EpochControlRecord {
   readonly epoch: number;
 }
 
-function openDatabase(dbName: string): Promise<IDBDatabase> {
+function openDatabase(dbName: string, create: boolean): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let rejectedMissing = false;
     const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
+      if (!create) {
+        rejectedMissing = true;
+        req.transaction?.abort();
+        return;
+      }
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed"));
+    req.onerror = () => {
+      if (rejectedMissing) {
+        reject(new VfsErrnoError(Errno.ENOENT, `IndexedDB workspace "${dbName}" does not exist`));
+        return;
+      }
+      reject(req.error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed"));
+    };
   });
 }
 
@@ -91,8 +103,10 @@ function runTx<T>(
 export interface IdbDiskOpenOptions {
   readonly workspaceId: string;
   readonly dbName?: string;
+  readonly create?: boolean;
   readonly readOnly?: boolean;
-  readonly skipWebLock?: boolean; // test-only override for non-WebLocks runtimes
+  /** Test-only bypass for simulating split-brain epoch fencing; forbidden for normal opens. */
+  readonly unsafeSkipWebLockForTest?: boolean;
   readonly onBusy?: "error" | "wait";
 }
 
@@ -130,19 +144,27 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 
   static async open(options: IdbDiskOpenOptions): Promise<IndexedDbExtentDisk> {
+    const readOnly = Boolean(options.readOnly);
+    const create = options.create ?? !readOnly;
+    if (readOnly && create) {
+      throw new VfsErrnoError(
+        Errno.EROFS,
+        "Cannot open read-only IndexedDB volume with create: true",
+      );
+    }
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
     const releaseLock = await acquireWorkspaceLock(
       `waffle-diskfs-lock-${options.workspaceId}`,
-      options.skipWebLock ?? false,
+      options.unsafeSkipWebLockForTest ?? false,
       options.onBusy ?? "error",
     );
     try {
-      const db = await openDatabase(dbName);
+      const db = await openDatabase(dbName, create);
       try {
         // Section 8: even read-only sessions execute the adapter's ownership-epoch fence
         // (without changing filesystem data, roots, or lifecycle) and reject unknown control schema.
-        const epoch = await fenceOwnerEpoch(db);
-        return new IndexedDbExtentDisk(dbName, db, epoch, Boolean(options.readOnly), releaseLock);
+        const epoch = await fenceOwnerEpoch(db, create);
+        return new IndexedDbExtentDisk(dbName, db, epoch, readOnly, releaseLock);
       } catch (error) {
         db.close();
         throw error;
@@ -322,11 +344,15 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 }
 
-function fenceOwnerEpoch(db: IDBDatabase): Promise<number> {
+function fenceOwnerEpoch(db: IDBDatabase, create: boolean): Promise<number> {
   return runTx<number>(db, "readwrite", "strict", (store, setResult, abortWith) => {
     const req = store.get(["ctrl", "epoch"]);
     req.onsuccess = () => {
       const existing = req.result as EpochControlRecord | undefined;
+      if (existing === undefined && !create) {
+        abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
+        return;
+      }
       if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
         abortWith(
           new CorruptDiskError(
@@ -399,10 +425,16 @@ function maxSlotSequence(raw0: Uint8Array | undefined, raw1: Uint8Array | undefi
 
 async function acquireWorkspaceLock(
   lockName: string,
-  skipWebLock: boolean,
+  unsafeSkipWebLockForTest: boolean,
   onBusy: "error" | "wait",
 ): Promise<(() => void) | undefined> {
-  if (skipWebLock || typeof navigator === "undefined" || !navigator.locks) return undefined;
+  if (unsafeSkipWebLockForTest) return undefined;
+  if (typeof navigator === "undefined" || !navigator.locks) {
+    throw new VfsErrnoError(
+      Errno.ENOTSUP,
+      "Web Locks API is required for exclusive IndexedDB workspace ownership",
+    );
+  }
   return new Promise<() => void>((resolve, reject) => {
     const reqOpts: LockOptions =
       onBusy === "error" ? { mode: "exclusive", ifAvailable: true } : { mode: "exclusive" };

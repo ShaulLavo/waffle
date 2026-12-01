@@ -5,16 +5,23 @@ import {
   CorruptDiskError,
   CowBTree,
   DiskfsDriver,
+  FORMAT_MAJOR_V1,
   FaultingMemoryDisk,
+  IndexedDbExtentDisk,
   LifecycleState,
   NULL_PBN,
   NULL_PHYSICAL_REF,
+  OpfsExtentDisk,
+  OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
+  crc32,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   packPbn,
+  selectSuperblock,
   unpackPbn,
 } from "../vfs/diskfs/index.js";
+import { createEmptyRoots, decodeRootRecord, encodeRootRecord } from "../vfs/diskfs/root-record.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -225,7 +232,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       opId: "op-stage-001",
       fingerprint,
     });
-    expect(committed.inode.size).toBe(BigInt(chunkSize * totalChunks));
+    expect(committed.inode!.size).toBe(BigInt(chunkSize * totalChunks));
     expect(committed.receipt.kind).toBe("durable");
 
     // Start an uncommitted FileStage AND an open-unlinked orphan, flush dirty epoch, then simulate crash!
@@ -248,7 +255,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const recovered = await DiskfsDriver.open(crashedDisk);
     const rec = await recovered.reconcile("op-stage-001", fingerprint);
     expect(rec).toBeDefined();
-    expect(rec!.targetIno).toBe(committed.inode.ino);
+    expect(rec!.targetIno).toBe(committed.targetIno);
     await expectErrno(recovered.reconcile("op-stage-001", enc.encode("wrong-args")), Errno.EINVAL);
 
     // Check first and last chunks of the 6 MiB staged file
@@ -256,13 +263,13 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const lastBlock = new Uint8Array(BLOCK_SIZE);
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
-      committed.inode.ino,
+      committed.targetIno,
       0n,
       firstBlock,
     );
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
-      committed.inode.ino,
+      committed.targetIno,
       BigInt(chunkSize * totalChunks - BLOCK_SIZE),
       lastBlock,
     );
@@ -419,7 +426,8 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const s2Stat = await r2.stat("ver.txt");
     expect(s2Stat.version.entry).not.toBe(s1Stat.version.entry);
 
-    // Idempotent commitFileStage with matching opId + fingerprint returns original inode without clobbering
+    // Idempotent commitFileStage with matching opId + fingerprint + content returns original result
+    // even after target is unlinked, while mismatched content/destination throws RECEIPT_CONFLICT!
     const st1 = await d2.openFileStage({ mode: 0o644 });
     await d2.appendFileStage(st1, enc.encode("first-payload"));
     const fp = enc.encode("idemp-fp");
@@ -427,14 +435,44 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       opId: "idemp-1",
       fingerprint: fp,
     });
+    expect(c1.targetIno).toBe(c1.inode!.ino);
+
+    // Mismatched content with same opId + fingerprint MUST reject with RECEIPT_CONFLICT
+    const stMismatch = await d2.openFileStage({ mode: 0o644 });
+    await d2.appendFileStage(stMismatch, enc.encode("different-payload-must-conflict"));
+    await expectErrno(
+      d2.commitFileStage(stMismatch, 1n, enc.encode("idemp.txt"), {
+        opId: "idemp-1",
+        fingerprint: fp,
+      }),
+      Errno.EINVAL,
+    );
+    await d2.abortFileStage(stMismatch);
+
+    // Mismatched destination with same opId + content MUST reject with RECEIPT_CONFLICT
+    const stDest = await d2.openFileStage({ mode: 0o644 });
+    await d2.appendFileStage(stDest, enc.encode("first-payload"));
+    await expectErrno(
+      d2.commitFileStage(stDest, 1n, enc.encode("other-name.txt"), {
+        opId: "idemp-1",
+        fingerprint: fp,
+      }),
+      Errno.EINVAL,
+    );
+    await d2.abortFileStage(stDest);
+
+    // Unlink original file, then replay identical opId + content + destination -> succeeds with original EntryVersion!
+    await r2.unlink("idemp.txt");
     const st2 = await d2.openFileStage({ mode: 0o644 });
-    await d2.appendFileStage(st2, enc.encode("retry-payload-must-not-overwrite"));
+    await d2.appendFileStage(st2, enc.encode("first-payload"));
     const c2 = await d2.commitFileStage(st2, 1n, enc.encode("idemp.txt"), {
       opId: "idemp-1",
       fingerprint: fp,
     });
-    expect(c2.inode.ino).toBe(c1.inode.ino);
-    expect(dec.decode((await r2.readFile("idemp.txt")).bytes)).toBe("first-payload");
+    expect(c2.targetIno).toBe(c1.targetIno);
+    expect(c2.entryVersion).toEqual(c1.entryVersion);
+    expect(c2.receipt.commit).toBe(c1.receipt.commit);
+    await expectErrno(r2.stat("idemp.txt"), Errno.ENOENT);
 
     // Pinned RevisionReader survives unlink + close until released
     const revFd = await r2.open("pin.bin", { access: "readwrite", create: true });
@@ -449,5 +487,439 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
     await r2.close();
     await d2.release();
+  });
+
+  test("Round 2 regressions: fault-latch queue, pinned revisions across rollback, §6.1 CRC/envelope, B+tree variable splits, stage tail, recovery reserve, extent recording, and OPFS/IDB guards", async () => {
+    // 1. Finding #1: queued mutation & sync submitted BEFORE barrier fault settles MUST fail EIO and not reuse blocks
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+      const vfs = new VfsEngine();
+      await vfs.mount({ at: "/", driver: drv });
+      const root = await vfs.openRoot("/");
+      const f = await root.open("a.txt", { access: "write", create: true });
+      await f.write(enc.encode("initial"));
+      await f.close();
+      await root.sync();
+
+      const f2 = await root.open("b.txt", { access: "write", create: true });
+      await f2.write(new Uint8Array(8192).fill(0x33));
+      await f2.close();
+      const allocBeforeFault = drv.currentAllocatedBlocks;
+      disk.faults.failMetaFlush = true;
+
+      // Queue sync (will fault at meta flush), a direct driver mutation, and a second sync
+      // synchronously on the commit chain BEFORE the fault settles!
+      const [rSync1, rMut, rSync2] = await Promise.allSettled([
+        drv.sync(0n),
+        drv.openFileStage({ mode: 0o644 }),
+        drv.sync(0n),
+      ]);
+      expect(rSync1.status).toBe("rejected");
+      expect(rMut.status).toBe("rejected");
+      expect((rMut as PromiseRejectedResult).reason).toBeInstanceOf(VfsErrnoError);
+      expect(((rMut as PromiseRejectedResult).reason as VfsErrnoError).errno).toBe(Errno.EIO);
+      expect(rSync2.status).toBe("rejected");
+      expect((rSync2 as PromiseRejectedResult).reason).toBeInstanceOf(VfsErrnoError);
+      expect(((rSync2 as PromiseRejectedResult).reason as VfsErrnoError).errno).toBe(Errno.EIO);
+      // Allocated blocks did NOT rewind after publication barrier fault
+      expect(drv.currentAllocatedBlocks).toBeGreaterThanOrEqual(allocBeforeFault);
+      await root.close();
+      await drv.release();
+    }
+
+    // 2. Finding #3: pinned RevisionReader survives pre-barrier shortWriteNext rollback + subsequent multi-block writes
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+      const vfs = new VfsEngine();
+      await vfs.mount({ at: "/", driver: drv });
+      const root = await vfs.openRoot("/");
+      const f = await root.open("pinned.bin", { access: "readwrite", create: true });
+      const orig = new Uint8Array(12 * 1024);
+      for (let i = 0; i < orig.length; i++) orig[i] = (i * 13 + 7) & 0xff;
+      await f.write(orig);
+      // Capture revision BEFORE syncing so both B+tree metadata and data blocks are in pendingBlocks!
+      const rev = await root.openRevision("pinned.bin");
+      await f.close();
+
+      // Fail sync pre-barrier (shortWriteNext keeps driver writable and calls rollbackToCommitted)
+      disk.faults.shortWriteNext = true;
+      await expect(root.sync()).rejects.toThrow();
+
+      // Now write new multi-block files on the still-writable driver (must NOT clobber pinned revision!)
+      const other = await root.open("overwrite.bin", { access: "write", create: true });
+      await other.write(new Uint8Array(24 * 1024).fill(0xaa));
+      await other.close();
+      await root.sync();
+
+      // Pinned revision must still read back every byte identically with zero CRC/incarnation error
+      const readBack = new Uint8Array(orig.length);
+      expect(await rev.read(readBack, 0n)).toBe(orig.length);
+      expect(readBack).toEqual(orig);
+      await rev.close();
+      await root.close();
+      await drv.release();
+    }
+
+    // 3. Finding #4: 4,096-byte zeroed-CRC superblock, invalid newest envelope no-fallback, corrupt nonempty disk refuses formatIfEmpty, RootRecord bounds
+    {
+      const uuid = new Uint8Array(16).fill(0x42);
+      const env = {
+        majorVersion: FORMAT_MAJOR_V1,
+        headerLength: SUPERBLOCK_HEADER_LENGTH,
+        uuid,
+        commitSequence: 1n,
+        rootRef: { pbn: 1n, incarnation: 2n, crc: 0x12345678 },
+        blockSize: BLOCK_SIZE,
+        extentSize: BLOCKS_PER_EXTENT * BLOCK_SIZE,
+        compatFeatures: 0,
+        highWaterMark: 10n,
+        roCompatFeatures: 0,
+        incompatFeatures: 0,
+        lifecycle: LifecycleState.ACTIVE,
+      };
+      const encoded = encodeSuperblockSlot(env);
+      const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+      const storedCrc = view.getUint32(BLOCK_SIZE - 4, true);
+      const zeroed = new Uint8Array(encoded);
+      zeroed.fill(0, BLOCK_SIZE - 4, BLOCK_SIZE);
+      const expected4096Crc = crc32(zeroed, 0, BLOCK_SIZE);
+      const wrong4092Crc = crc32(encoded, 0, BLOCK_SIZE - 4);
+      expect(storedCrc).toBe(expected4096Crc);
+      expect(storedCrc).not.toBe(wrong4092Crc);
+
+      // Newer CRC-valid envelope with unknown lifecycle state (99) MUST throw UNSUPPORTED_FORMAT, never fall back to slot 0!
+      const badSlot1 = new Uint8Array(encoded);
+      const badView = new DataView(badSlot1.buffer);
+      badView.setBigUint64(32, 2n, true); // commitSequence = 2 > 1
+      badView.setUint32(88, 99, true); // unknown lifecycle = 99 at offset 88
+      badSlot1.fill(0, BLOCK_SIZE - 4, BLOCK_SIZE);
+      badView.setUint32(BLOCK_SIZE - 4, crc32(badSlot1, 0, BLOCK_SIZE), true);
+      expect(() => selectSuperblock(encoded, badSlot1)).toThrow(CorruptDiskError);
+      try {
+        selectSuperblock(encoded, badSlot1);
+      } catch (err) {
+        expect((err as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+      }
+
+      // Corrupt nonempty slots with formatIfEmpty: true MUST throw CORRUPT_DISK, never reformat!
+      const corruptDisk = new FaultingMemoryDisk();
+      const junk = new Uint8Array(BLOCK_SIZE).fill(0xde);
+      corruptDisk.overwriteDurableMeta(0, junk);
+      await expectCorruptCode(
+        DiskfsDriver.open(corruptDisk, { formatIfEmpty: true }),
+        "CORRUPT_DISK",
+      );
+
+      // Out-of-bounds RootRecord (allocatedBlocks > highWaterMark) throws CORRUPT_DISK
+      const badRootPage = encodeRootRecord({
+        version: FORMAT_MAJOR_V1,
+        incarnation: 1n,
+        nextIno: 2n,
+        nextIncarnation: 2n,
+        mutationSeq: 0n,
+        ownerEpoch: 1n,
+        allocatedBlocks: 20n,
+        highWaterMark: 10n,
+        roots: createEmptyRoots(),
+      });
+      const badRootCrc = crc32(badRootPage, 0, BLOCK_SIZE - 4);
+      expect(() =>
+        decodeRootRecord(badRootPage, { pbn: 1n, incarnation: 1n, crc: badRootCrc }),
+      ).toThrow(CorruptDiskError);
+    }
+
+    // 4. Finding #5: Variable-size B+tree split ([1000, 3500, 100]) + internal separator growth on delete
+    {
+      const pages = new Map<bigint, Uint8Array>();
+      let nextPbn = 1n;
+      let nextInc = 1n;
+      const btree = new CowBTree({
+        readNode: async (ref) => {
+          const p = pages.get(ref.pbn);
+          if (!p) throw new CorruptDiskError("CORRUPT_DISK", "missing");
+          return p;
+        },
+        allocateAndWriteNode: async (bytes, incarnation) => {
+          const pbn = nextPbn++;
+          const copy = new Uint8Array(bytes);
+          pages.set(pbn, copy);
+          const v = new DataView(copy.buffer);
+          return { pbn, incarnation, crc: v.getUint32(BLOCK_SIZE - 4, true) };
+        },
+        nextIncarnation: () => nextInc++,
+      });
+      let root = NULL_PHYSICAL_REF;
+      const k1 = enc.encode("a");
+      const k2 = enc.encode("b");
+      const k3 = enc.encode("c");
+      const v1 = new Uint8Array(1000).fill(1);
+      const v2 = new Uint8Array(3500).fill(2);
+      const v3 = new Uint8Array(100).fill(3);
+      root = await btree.put(root, k1, v1);
+      root = await btree.put(root, k2, v2);
+      root = await btree.put(root, k3, v3);
+      expect(await btree.get(root, k1)).toEqual(v1);
+      expect(await btree.get(root, k2)).toEqual(v2);
+      expect(await btree.get(root, k3)).toEqual(v3);
+
+      // Build a multi-level tree where deleting short first keys promotes long separator keys in an internal node
+      let tree2 = NULL_PHYSICAL_REF;
+      const bigVal = new Uint8Array(1900).fill(0x55);
+      const longSuffix = "x".repeat(220);
+      const shortKeys: Uint8Array[] = [];
+      const longKeys: Uint8Array[] = [];
+      for (let i = 0; i < 40; i++) {
+        const prefix = String(i).padStart(3, "0");
+        const sk = enc.encode(`${prefix}:0`);
+        const lk = enc.encode(`${prefix}:1:${longSuffix}`);
+        shortKeys.push(sk);
+        longKeys.push(lk);
+        tree2 = await btree.put(tree2, sk, bigVal);
+        tree2 = await btree.put(tree2, lk, bigVal);
+      }
+      // Deleting every short key promotes each 226-byte long key as separator into internal nodes
+      for (const sk of shortKeys) {
+        tree2 = await btree.delete(tree2, sk);
+      }
+      for (const lk of longKeys) {
+        expect((await btree.get(tree2, lk))?.byteLength).toBe(1900);
+      }
+      // Delete remaining long keys to exercise internal node merge/collapse down to NULL
+      for (const lk of longKeys) {
+        tree2 = await btree.delete(tree2, lk);
+      }
+      expect(tree2.pbn).toBe(NULL_PBN);
+    }
+
+    // 5. Finding #6 (tail preservation on ENOSPC) & Finding #7 (abandoned stage at growth cap + failed append across extent boundary)
+    {
+      // Abandoned stage at exact growth cap MUST still reopen cleanly using recovery reserve!
+      const capDisk = new FaultingMemoryDisk();
+      const capDrv = await DiskfsDriver.open(capDisk, { formatIfEmpty: true, maxBlocks: 96n });
+      const stage = await capDrv.openFileStage({ mode: 0o644 });
+      // Fill until ENOSPC while leaving an uncommitted tail
+      let appendedBlocks = 0;
+      while (true) {
+        try {
+          await capDrv.appendFileStage(stage, new Uint8Array(BLOCK_SIZE).fill(0x11));
+          appendedBlocks++;
+        } catch (err) {
+          expect(err).toBeInstanceOf(VfsErrnoError);
+          expect((err as VfsErrnoError).errno).toBe(Errno.ENOSPC);
+          break;
+        }
+      }
+      expect(appendedBlocks).toBeGreaterThan(0);
+      // Append small tail (< 4 KiB) that stays in stage.tail; commitFileStage hits ENOSPC and MUST preserve stage.tailUsed!
+      await capDrv.appendFileStage(stage, enc.encode("keep-tail"));
+      expect(stage.tailUsed).toBe(9);
+      await expectErrno(capDrv.commitFileStage(stage, 1n, enc.encode("full.bin")), Errno.ENOSPC);
+      expect(stage.tailUsed).toBe(9);
+      expect(stage.closed).toBe(false);
+
+      // Now commit a smaller stage just below the user cap, open a second stage, fill to cap, crash, and REOPEN with same maxBlocks!
+      await capDrv.release();
+      const capDisk2 = new FaultingMemoryDisk();
+      const capDrv2 = await DiskfsDriver.open(capDisk2, { formatIfEmpty: true, maxBlocks: 96n });
+      const abandoned = await capDrv2.openFileStage({ mode: 0o644 });
+      await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 20).fill(0x22));
+      await capDrv2.sync(0n);
+      // Fill remaining user capacity until ENOSPC
+      const filler = await capDrv2.openFileStage({ mode: 0o644 });
+      while (true) {
+        try {
+          await capDrv2.appendFileStage(filler, new Uint8Array(BLOCK_SIZE).fill(0x33));
+        } catch {
+          break;
+        }
+      }
+      await capDrv2.sync(0n).catch(() => undefined);
+      const crashedCapDisk = capDisk2.cloneAfterCrash();
+      await capDrv2.release();
+      // Reopen MUST succeed under the SAME maxBlocks cap and reclaim the abandoned stage!
+      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, { maxBlocks: 96n });
+      await expectErrno(
+        reopenedCap.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
+        Errno.ENOENT,
+      );
+      await reopenedCap.release();
+
+      // Failed append crossing into extent 1 -> rollback -> retry smaller append + sync MUST record extent 1!
+      const extDisk = new FaultingMemoryDisk();
+      const extCap = BigInt(BLOCKS_PER_EXTENT + 96);
+      const extDrv = await DiskfsDriver.open(extDisk, { formatIfEmpty: true, maxBlocks: extCap });
+      const bigStage = await extDrv.openFileStage({ mode: 0o644 });
+      // Fill until allocatedBlocks is right before extent 1 (still inside extent 0)
+      const boundaryTarget = BigInt(BLOCKS_PER_EXTENT - 24);
+      while (extDrv.currentAllocatedBlocks < boundaryTarget) {
+        await extDrv.appendFileStage(bigStage, new Uint8Array(BLOCK_SIZE).fill(0x44));
+      }
+      await extDrv.commitFileStage(bigStage, 1n, enc.encode("fill-e0.bin"));
+      expect(await extDrv.hasRecordedExtent(0)).toBe(true);
+      expect(await extDrv.hasRecordedExtent(1)).toBe(false);
+
+      // Attempt an append that provisions extent 1 and then hits ENOSPC so it rolls back!
+      const retryStage = await extDrv.openFileStage({ mode: 0o644 });
+      await expectErrno(
+        extDrv.appendFileStage(retryStage, new Uint8Array(64 * BLOCK_SIZE).fill(0x55)),
+        Errno.ENOSPC,
+      );
+      // Now retry with a smaller append that crosses into extent 1 within the cap and commit!
+      await extDrv.appendFileStage(retryStage, new Uint8Array(10 * BLOCK_SIZE).fill(0x66));
+      await extDrv.commitFileStage(retryStage, 1n, enc.encode("cross-e1.bin"));
+      expect(await extDrv.hasRecordedExtent(0)).toBe(true);
+      expect(await extDrv.hasRecordedExtent(1)).toBe(true);
+      await extDrv.release();
+    }
+
+    // 6. Finding #2 & #8: OPFS eviction flush failure keeps handle tracked + faults volume; maxHandles < 2 & readOnly+create rejected; IDB rejects missing Web Locks
+    {
+      await expectErrno(IndexedDbExtentDisk.open({ workspaceId: "ws-nolock" }), Errno.ENOTSUP);
+      await expectErrno(
+        IndexedDbExtentDisk.open({ workspaceId: "ws-ro-create", readOnly: true, create: true }),
+        Errno.EROFS,
+      );
+      const ch = new MessageChannel();
+      await expectErrno(
+        OpfsExtentDisk.open({
+          port: ch.port1,
+          dirName: "ws-ro",
+          incarnation: 1,
+          readOnly: true,
+          create: true,
+        }),
+        Errno.EROFS,
+      );
+      await expectErrno(
+        OpfsExtentDisk.open({
+          port: ch.port1,
+          dirName: "ws-min",
+          incarnation: 1,
+          maxHandles: 1,
+        }),
+        Errno.EINVAL,
+      );
+      ch.port1.close();
+      ch.port2.close();
+
+      // Mock navigator.storage for OpfsIoWorkerEngine eviction flush fault + maxHandles: 2 bound
+      const closedHandles: string[] = [];
+      let failNextFlushFor: string | null = null;
+      const files = new Map<string, Uint8Array>();
+      const makeSyncHandle = (fileName: string) => ({
+        getSize: () => files.get(fileName)?.byteLength ?? 0,
+        read: (buf: Uint8Array, opts?: { at?: number }) => {
+          const src = files.get(fileName) ?? new Uint8Array(0);
+          const at = opts?.at ?? 0;
+          const n = Math.min(buf.byteLength, Math.max(0, src.byteLength - at));
+          buf.set(src.subarray(at, at + n), 0);
+          return n;
+        },
+        write: (buf: Uint8Array, opts?: { at?: number }) => {
+          const at = opts?.at ?? 0;
+          const prev = files.get(fileName) ?? new Uint8Array(0);
+          const needed = Math.max(prev.byteLength, at + buf.byteLength);
+          const next = new Uint8Array(needed);
+          next.set(prev, 0);
+          next.set(buf, at);
+          files.set(fileName, next);
+          return buf.byteLength;
+        },
+        flush: () => {
+          if (failNextFlushFor === fileName) {
+            failNextFlushFor = null;
+            throw new Error("Simulated OPFS flush failure");
+          }
+        },
+        truncate: (sz: number) => {
+          const prev = files.get(fileName) ?? new Uint8Array(0);
+          const next = new Uint8Array(sz);
+          next.set(prev.subarray(0, Math.min(prev.byteLength, sz)), 0);
+          files.set(fileName, next);
+        },
+        close: () => {
+          closedHandles.push(fileName);
+        },
+      });
+      const dirMock = {
+        getDirectoryHandle: async () => dirMock,
+        getFileHandle: async (fileName: string, opts?: { create?: boolean }) => {
+          if (!files.has(fileName)) {
+            if (!opts?.create) throw new Error(`ENOENT: ${fileName}`);
+            files.set(fileName, new Uint8Array(0));
+          }
+          return { createSyncAccessHandle: async () => makeSyncHandle(fileName) };
+        },
+        removeEntry: async (fileName: string) => {
+          files.delete(fileName);
+        },
+      };
+      const origNavigator = globalThis.navigator;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: { storage: { getDirectory: async () => dirMock } },
+      });
+      try {
+        const io = new OpfsIoWorkerEngine();
+        // maxHandles = 2 => 1 meta + 1 extent handle strictly enforced
+        const openRes = await io.handle({
+          id: 1,
+          incarnation: 1,
+          kind: "open",
+          dirName: "test-vol",
+          create: true,
+          readOnly: false,
+          maxHandles: 2,
+        });
+        expect(openRes.response.ok).toBe(true);
+        expect(
+          (await io.handle({ id: 2, incarnation: 1, kind: "provision", extent: 0 })).response.ok,
+        ).toBe(true);
+        expect(
+          (await io.handle({ id: 3, incarnation: 1, kind: "provision", extent: 1 })).response.ok,
+        ).toBe(true);
+        // Dirty extent 1, then trigger eviction during read of extent 0 with failing flush on e1!
+        const wb = await io.handle({
+          id: 4,
+          incarnation: 1,
+          kind: "write-batch",
+          items: [{ extent: 1, block: 0, bytes: new Uint8Array(BLOCK_SIZE).fill(0x7a).buffer }],
+        });
+        expect(wb.response.ok).toBe(true);
+        failNextFlushFor = "e1";
+        const readEvict = await io.handle({
+          id: 5,
+          incarnation: 1,
+          kind: "read",
+          extent: 0,
+          block: 0,
+        });
+        expect(readEvict.response.ok).toBe(false);
+        // Volume is now faulted: subsequent publish-root MUST fail instead of publishing stale extent!
+        const pubAfterFault = await io.handle({
+          id: 6,
+          incarnation: 1,
+          kind: "publish-root",
+          expectedSequence: "0",
+          slot: 0,
+          bytes: new Uint8Array(BLOCK_SIZE).buffer,
+          finalBatch: [],
+        });
+        expect(pubAfterFault.response.ok).toBe(false);
+        // Closing the worker MUST still close the tracked dirty e1 handle and meta handle!
+        closedHandles.length = 0;
+        const closeRes = await io.handle({ id: 7, incarnation: 1, kind: "close" });
+        expect(closeRes.response.ok).toBe(true);
+        expect(closedHandles).toContain("e1");
+        expect(closedHandles).toContain("meta");
+      } finally {
+        Object.defineProperty(globalThis, "navigator", {
+          configurable: true,
+          value: origNavigator,
+        });
+      }
+    }
   });
 });

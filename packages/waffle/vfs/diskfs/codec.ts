@@ -1,4 +1,4 @@
-import { BLOCK_SIZE, type NodeKind } from "../types.js";
+import { BLOCK_SIZE, type EntryVersion, type NodeKind } from "../types.js";
 import { crc32 } from "./crc32.js";
 import { CorruptDiskError, type PhysicalRef } from "./format.js";
 
@@ -71,11 +71,18 @@ export interface StageRecord {
   readonly size: bigint;
 }
 
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
 export interface ReceiptRecord {
   readonly commitSequence: bigint;
   readonly mutationSeq: bigint;
   readonly targetIno: bigint;
   readonly fingerprint: Uint8Array;
+  /** 8-byte binding digest over destination, preconditions, and staged content. */
+  readonly bindingDigest: Uint8Array;
+  /** Original committed entry version returned on idempotent replay/reconcile. */
+  readonly entryVersion: EntryVersion;
 }
 
 export interface ExtentStateRecord {
@@ -244,30 +251,80 @@ export function decodeStage(bytes: Uint8Array): StageRecord {
 }
 
 export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
-  const out = new Uint8Array(28 + rec.fingerprint.byteLength);
+  const fBytes = utf8Encoder.encode(rec.entryVersion.file);
+  const eBytes = utf8Encoder.encode(rec.entryVersion.entry);
+  const cBytes = utf8Encoder.encode(rec.entryVersion.content);
+  const mBytes = utf8Encoder.encode(rec.entryVersion.metadata);
+  const total =
+    28 +
+    rec.fingerprint.byteLength +
+    8 +
+    8 +
+    fBytes.byteLength +
+    eBytes.byteLength +
+    cBytes.byteLength +
+    mBytes.byteLength;
+  const out = new Uint8Array(total);
   const view = new DataView(out.buffer);
   view.setBigUint64(0, rec.commitSequence, true);
   view.setBigUint64(8, rec.mutationSeq, true);
   view.setBigUint64(16, rec.targetIno, true);
   view.setUint32(24, rec.fingerprint.byteLength, true);
-  out.set(rec.fingerprint, 28);
+  let pos = 28;
+  out.set(rec.fingerprint, pos);
+  pos += rec.fingerprint.byteLength;
+  out.set(rec.bindingDigest.subarray(0, 8), pos);
+  pos += 8;
+  for (const part of [fBytes, eBytes, cBytes, mBytes]) {
+    view.setUint16(pos, part.byteLength, true);
+    pos += 2;
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
   return out;
 }
 
 export function decodeReceipt(bytes: Uint8Array): ReceiptRecord {
-  if (bytes.byteLength < 28) {
+  if (bytes.byteLength < 44) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid receipt record length");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const fpLen = view.getUint32(24, true);
-  if (28 + fpLen !== bytes.byteLength) {
+  let pos = 28 + fpLen;
+  if (pos + 16 > bytes.byteLength) {
     throw new CorruptDiskError("CORRUPT_DISK", "Receipt fingerprint length mismatch");
+  }
+  const fingerprint = bytes.slice(28, pos);
+  const bindingDigest = bytes.slice(pos, pos + 8);
+  pos += 8;
+  const fields: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    if (pos + 2 > bytes.byteLength) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Truncated receipt entry version");
+    }
+    const len = view.getUint16(pos, true);
+    pos += 2;
+    if (pos + len > bytes.byteLength) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Truncated receipt entry version string");
+    }
+    fields.push(utf8Decoder.decode(bytes.subarray(pos, pos + len)));
+    pos += len;
+  }
+  if (pos !== bytes.byteLength) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Trailing bytes in receipt record");
   }
   return {
     commitSequence: view.getBigUint64(0, true),
     mutationSeq: view.getBigUint64(8, true),
     targetIno: view.getBigUint64(16, true),
-    fingerprint: bytes.slice(28, 28 + fpLen),
+    fingerprint,
+    bindingDigest,
+    entryVersion: {
+      file: fields[0]!,
+      entry: fields[1]!,
+      content: fields[2]!,
+      metadata: fields[3]!,
+    },
   };
 }
 

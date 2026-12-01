@@ -50,8 +50,8 @@ import {
   SUPPORTED_INCOMPAT_FEATURES,
   SUPPORTED_RO_COMPAT_FEATURES,
   bytesToUuid,
-  decodeSuperblockSlot,
   encodeSuperblockSlot,
+  isAllZeroBytes,
   packPbn,
   selectSuperblock,
   unpackPbn,
@@ -98,6 +98,8 @@ const DEFAULT_MAX_BLOCKS = BigInt(256 * BLOCKS_PER_EXTENT); // 2 GiB cap in Stor
 const DEFAULT_NODE_CACHE_LIMIT = 256;
 const DEFAULT_DATA_CACHE_LIMIT = 128;
 const EXTENT_STATE_ACTIVE = 1;
+const RECOVERY_BASE_RESERVE_BLOCKS = 16n;
+const RECOVERY_PER_ITEM_RESERVE_BLOCKS = 8n;
 
 let nextDiskfsDevId = 0x2000n;
 
@@ -124,7 +126,8 @@ interface CommittedSnapshot {
   readonly allocatedBlocks: bigint;
   readonly highWaterMark: bigint;
   readonly roots: DiskfsRoots;
-  readonly provisionedExtents: ReadonlySet<number>;
+  readonly recordedExtents: ReadonlySet<number>;
+  readonly openOrphanCount: number;
 }
 
 interface PinnedDiskRevision {
@@ -135,6 +138,9 @@ interface PinnedDiskRevision {
   readonly fileBlocksRoot: PhysicalRef;
   /** Snapshot of uncommitted pending blocks referenced by this revision if captured before sync. */
   readonly pinnedPending: ReadonlyMap<bigint, Uint8Array>;
+  readonly btree: CowBTree;
+  readonly minAllocatedBlocks: bigint;
+  readonly minHighWaterMark: bigint;
 }
 
 function nowNs(): bigint {
@@ -180,8 +186,10 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly dataCache = new Map<bigint, Uint8Array>();
   private readonly dataCacheLimit: number;
   private readonly pendingBlocks = new Map<bigint, Uint8Array>();
+  /** Extents physically created on disk (never removed on rollback). */
   private readonly provisionedExtents = new Set<number>();
-  private readonly unrecordedExtents = new Set<number>();
+  /** Extents durably or currently recorded in `roots.extents` (rolled back with tree state). */
+  private readonly recordedExtents = new Set<number>();
   private readonly openRefs = new Map<InodeId, number>();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
@@ -195,6 +203,8 @@ export class DiskfsDriver implements FilesystemDriver {
   private allocatedBlocks: bigint;
   private highWaterMark: bigint;
   private roots: DiskfsRoots;
+  private openOrphanCount = 0;
+  private inRecovery = false;
   private nextRevisionToken = 1n;
   private dirty = false;
   private publicationFaulted = false;
@@ -248,9 +258,8 @@ export class DiskfsDriver implements FilesystemDriver {
     await disk.readMeta(0, slot0);
     await disk.readMeta(1, slot1);
 
-    const hasAnySlot =
-      decodeSuperblockSlot(slot0) !== undefined || decodeSuperblockSlot(slot1) !== undefined;
-    if (!hasAnySlot) {
+    // Spec §6.1: only treat genuinely all-zero slots as empty; corrupt non-empty disks MUST fail CORRUPT_DISK.
+    if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
       if (!options.formatIfEmpty) {
         throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
       }
@@ -276,6 +285,12 @@ export class DiskfsDriver implements FilesystemDriver {
       throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
     }
     const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
+    if (rootRecord.highWaterMark !== envelope.highWaterMark) {
+      throw new CorruptDiskError(
+        "CORRUPT_DISK",
+        "Superblock highWaterMark does not match root record",
+      );
+    }
 
     const driver = new DiskfsDriver(
       disk,
@@ -456,9 +471,10 @@ export class DiskfsDriver implements FilesystemDriver {
 
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
     this.assertWritable();
-    return this.runSerializedCommit(() =>
-      this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx)),
-    );
+    return this.runSerializedCommit(() => {
+      this.assertWritable();
+      return this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+    });
   }
 
   private mutationHost(): DiskfsMutationHost {
@@ -492,6 +508,7 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Coalesced single commit coordinator: flushes pending dirty epoch and publishes root. */
   async sync(throughMutation: bigint): Promise<CommitReceipt> {
+    if (this.released) throw new VfsErrnoError(Errno.EIO, "Filesystem is closed");
     if (this.publicationFaulted) {
       throw new VfsErrnoError(Errno.EIO, "Publication faulted; reopen required for recovery");
     }
@@ -504,6 +521,10 @@ export class DiskfsDriver implements FilesystemDriver {
       };
     }
     return this.runSerializedCommit(async () => {
+      if (this.released) throw new VfsErrnoError(Errno.EIO, "Filesystem is closed");
+      if (this.publicationFaulted) {
+        throw new VfsErrnoError(Errno.EIO, "Publication faulted; reopen required for recovery");
+      }
       if (this.dirty || throughMutation > this.committed.mutationSeq) {
         if (this.dirty) await this.commitInternal();
       }
@@ -517,30 +538,45 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
-    const node = await this.requireInode(inode);
-    if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-    const token = this.nextRevisionToken++;
-    const contentVersion = this.formatContentVersion(node.contentVersion);
-    const metadataVersion = this.formatMetadataVersion(node.metadataVersion);
-    const pinnedPending = new Map<bigint, Uint8Array>();
-    for (const [pbn, bytes] of this.pendingBlocks) {
-      pinnedPending.set(pbn, bytes);
-    }
-    this.revisions.set(token, {
-      inode: node.ino,
-      size: node.size,
-      contentVersion,
-      inlineData: node.inlineData ? new Uint8Array(node.inlineData) : undefined,
-      fileBlocksRoot: this.roots.fileBlocks,
-      pinnedPending,
+    return this.runSerializedCommit(async () => {
+      const node = await this.requireInode(inode);
+      if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+      const token = this.nextRevisionToken++;
+      const contentVersion = this.formatContentVersion(node.contentVersion);
+      const metadataVersion = this.formatMetadataVersion(node.metadataVersion);
+      const pinnedPending = new Map<bigint, Uint8Array>();
+      for (const [pbn, bytes] of this.pendingBlocks) {
+        pinnedPending.set(pbn, bytes);
+      }
+      const pinnedBtree = new CowBTree(
+        {
+          readNode: (ref) => this.readRawBlock(ref.pbn, pinnedPending),
+          allocateAndWriteNode: async () => {
+            throw new VfsErrnoError(Errno.EROFS, "Pinned revision tree is read-only");
+          },
+          nextIncarnation: () => 0n,
+        },
+        { maxCachedPages: 32 },
+      );
+      this.revisions.set(token, {
+        inode: node.ino,
+        size: node.size,
+        contentVersion,
+        inlineData: node.inlineData ? new Uint8Array(node.inlineData) : undefined,
+        fileBlocksRoot: this.roots.fileBlocks,
+        pinnedPending,
+        btree: pinnedBtree,
+        minAllocatedBlocks: this.allocatedBlocks,
+        minHighWaterMark: this.highWaterMark,
+      });
+      return {
+        inode: node.ino,
+        contentVersion,
+        metadataVersion,
+        size: node.size,
+        revisionToken: token,
+      };
     });
-    return {
-      inode: node.ino,
-      contentVersion,
-      metadataVersion,
-      size: node.size,
-      revisionToken: token,
-    };
   }
 
   releaseRevision(revision: ContentRoot): void {
@@ -550,18 +586,20 @@ export class DiskfsDriver implements FilesystemDriver {
     if (
       !this.readOnlyDriver &&
       !this.released &&
+      !this.publicationFaulted &&
       (this.openRefs.get(pinned.inode) ?? 0) === 0 &&
       !this.hasActiveRevision(pinned.inode)
     ) {
       void this.runSerializedCommit(async () => {
         if (
           this.released ||
+          this.publicationFaulted ||
           (this.openRefs.get(pinned.inode) ?? 0) > 0 ||
           this.hasActiveRevision(pinned.inode)
         ) {
           return;
         }
-        await this.reclaimOpenOrphanIfDead(pinned.inode);
+        await this.withOpRollback(() => this.reclaimOpenOrphanIfDead(pinned.inode));
       }).catch(() => undefined);
     }
   }
@@ -584,12 +622,22 @@ export class DiskfsDriver implements FilesystemDriver {
       return;
     }
     this.openRefs.delete(inode);
-    if (!this.readOnlyDriver && !this.released && !this.hasActiveRevision(inode)) {
+    if (
+      !this.readOnlyDriver &&
+      !this.released &&
+      !this.publicationFaulted &&
+      !this.hasActiveRevision(inode)
+    ) {
       void this.runSerializedCommit(async () => {
-        if (this.released || (this.openRefs.get(inode) ?? 0) > 0 || this.hasActiveRevision(inode)) {
+        if (
+          this.released ||
+          this.publicationFaulted ||
+          (this.openRefs.get(inode) ?? 0) > 0 ||
+          this.hasActiveRevision(inode)
+        ) {
           return;
         }
-        await this.reclaimOpenOrphanIfDead(inode);
+        await this.withOpRollback(() => this.reclaimOpenOrphanIfDead(inode));
       }).catch(() => undefined);
     }
   }
@@ -633,6 +681,7 @@ export class DiskfsDriver implements FilesystemDriver {
       volumeId: this.volumeId,
       btree: this.btree,
       roots: this.roots,
+      committedReceiptsRoot: this.committed.roots.receipts,
       activeStages: this.activeStages,
       ownerEpoch: this.ownerEpoch,
       commitSequence: this.commitSequence,
@@ -655,6 +704,7 @@ export class DiskfsDriver implements FilesystemDriver {
       flushPendingBlocksToDiskOnly: () => this.flushPendingBlocksToDiskOnly(),
       assertFullEntryVersion: (parentIno, existingRaw, expected) =>
         this.assertFullEntryVersion(parentIno, existingRaw, expected),
+      formatEntryVersion: (parent, seq) => this.formatEntryVersion(parent, seq),
       toRecord: (node) => this.toRecord(node),
     };
   }
@@ -664,20 +714,24 @@ export class DiskfsDriver implements FilesystemDriver {
     options: { readonly mode?: number; readonly uid?: number; readonly gid?: number } = {},
   ): Promise<FileStageHandle> {
     this.assertWritable();
-    return this.runSerializedCommit(() =>
-      this.withOpRollback(() => createFileStage(this.stageHost(), options)),
-    );
+    return this.runSerializedCommit(() => {
+      this.assertWritable();
+      return this.withOpRollback(() => createFileStage(this.stageHost(), options));
+    });
   }
 
   /** Stream bytes into an active FileStage, flushing completed 4 KiB blocks directly to disk. */
   async appendFileStage(stage: FileStageHandle, chunk: Uint8Array): Promise<void> {
     this.assertWritable();
-    await this.runSerializedCommit(() =>
-      this.withOpRollback(async () => {
+    await this.runSerializedCommit(() => {
+      this.assertWritable();
+      return this.withOpRollback(async () => {
         const savedSize = stage.size;
         const savedTailUsed = stage.tailUsed;
         const savedTail = stage.tail.slice(0, savedTailUsed);
         const savedDirtyBlocks = stage.dirtyBlocksSinceFlush;
+        const savedDigestLo = stage.digestLo;
+        const savedDigestHi = stage.digestHi;
         try {
           await appendToFileStage(this.stageHost(), stage, chunk);
         } catch (err) {
@@ -685,10 +739,12 @@ export class DiskfsDriver implements FilesystemDriver {
           stage.tailUsed = savedTailUsed;
           stage.tail.set(savedTail, 0);
           stage.dirtyBlocksSinceFlush = savedDirtyBlocks;
+          stage.digestLo = savedDigestLo;
+          stage.digestHi = savedDigestHi;
           throw err;
         }
-      }),
-    );
+      });
+    });
   }
 
   /** Atomically publish a streamed FileStage into `(parentIno, name)` with optional opId receipt. */
@@ -702,28 +758,54 @@ export class DiskfsDriver implements FilesystemDriver {
       readonly opId?: string;
       readonly fingerprint?: Uint8Array;
     } = {},
-  ): Promise<{ readonly inode: InodeRecord; readonly receipt: CommitReceipt }> {
+  ): Promise<{
+    readonly targetIno: InodeId;
+    readonly inode?: InodeRecord;
+    readonly entryVersion: EntryVersion;
+    readonly receipt: CommitReceipt;
+  }> {
     this.assertWritable();
     return this.runSerializedCommit(async () => {
+      this.assertWritable();
       if (stage.closed || !this.activeStages.has(stage.stageId)) {
         throw new VfsErrnoError(Errno.EBADF, "FileStage is closed");
       }
       const idempotent = await checkIdempotentStageReceipt(
         this.stageHost(),
         stage,
-        options.opId,
-        options.fingerprint,
+        parentIno,
+        name,
+        options,
       );
-      if (idempotent) return idempotent;
-      const node = await this.withOpRollback(() =>
+      if (idempotent) {
+        await this.withOpRollback(() => cleanupFileStage(this.stageHost(), stage));
+        const current = await this.tryGetInodeRecord(idempotent.targetIno);
+        return current
+          ? {
+              targetIno: idempotent.targetIno,
+              inode: current,
+              entryVersion: idempotent.entryVersion,
+              receipt: idempotent.receipt,
+            }
+          : {
+              targetIno: idempotent.targetIno,
+              entryVersion: idempotent.entryVersion,
+              receipt: idempotent.receipt,
+            };
+      }
+      const committedStage = await this.withOpRollback(() =>
         applyStageCommitMutations(this.stageHost(), stage, parentIno, name, options),
       );
-      stage.closed = true;
-      this.activeStages.delete(stage.stageId);
       this.dirty = true;
       await this.commitInternal();
+      // Only clear stage state AFTER commitInternal() durably succeeds!
+      stage.tailUsed = 0;
+      stage.closed = true;
+      this.activeStages.delete(stage.stageId);
       return {
-        inode: this.toRecord(node),
+        targetIno: committedStage.inode.ino,
+        inode: committedStage.inode,
+        entryVersion: committedStage.entryVersion,
         receipt: {
           kind: "durable",
           volume: this.volumeId,
@@ -737,7 +819,12 @@ export class DiskfsDriver implements FilesystemDriver {
   /** Abort an uncommitted FileStage and release its stage record. */
   async abortFileStage(stage: FileStageHandle): Promise<void> {
     if (stage.closed) return;
-    await this.runSerializedCommit(() => cleanupFileStage(this.stageHost(), stage));
+    this.assertWritable();
+    await this.runSerializedCommit(() => {
+      if (stage.closed) return Promise.resolve();
+      this.assertWritable();
+      return this.withOpRollback(() => cleanupFileStage(this.stageHost(), stage));
+    });
   }
 
   /** Reconcile a durable operation receipt by volume-bound opId + argument fingerprint. */
@@ -745,7 +832,7 @@ export class DiskfsDriver implements FilesystemDriver {
     opId: string,
     expectedFingerprint: Uint8Array,
   ): Promise<ReceiptRecord | undefined> {
-    return reconcileOpReceipt(this.btree, this.roots.receipts, opId, expectedFingerprint);
+    return reconcileOpReceipt(this.btree, this.committed.roots.receipts, opId, expectedFingerprint);
   }
 
   async release(): Promise<void> {
@@ -780,7 +867,29 @@ export class DiskfsDriver implements FilesystemDriver {
     );
     for (let e = 0; e < extentCount; e++) {
       this.provisionedExtents.add(e);
+      this.recordedExtents.add(e);
     }
+  }
+
+  private effectiveBlockLimit(): bigint {
+    if (this.inRecovery) return this.maxBlocks;
+    const reserve =
+      RECOVERY_BASE_RESERVE_BLOCKS +
+      BigInt(this.activeStages.size + this.openOrphanCount) * RECOVERY_PER_ITEM_RESERVE_BLOCKS;
+    return this.maxBlocks > reserve ? this.maxBlocks - reserve : 0n;
+  }
+
+  private minPinnedAllocation(): {
+    readonly allocatedBlocks: bigint;
+    readonly highWaterMark: bigint;
+  } {
+    let allocatedBlocks = 0n;
+    let highWaterMark = 0n;
+    for (const rev of this.revisions.values()) {
+      if (rev.minAllocatedBlocks > allocatedBlocks) allocatedBlocks = rev.minAllocatedBlocks;
+      if (rev.minHighWaterMark > highWaterMark) highWaterMark = rev.minHighWaterMark;
+    }
+    return { allocatedBlocks, highWaterMark };
   }
 
   private captureSnapshot(): CommittedSnapshot {
@@ -794,7 +903,8 @@ export class DiskfsDriver implements FilesystemDriver {
       allocatedBlocks: this.allocatedBlocks,
       highWaterMark: this.highWaterMark,
       roots: cloneRoots(this.roots),
-      provisionedExtents: new Set(this.provisionedExtents),
+      recordedExtents: new Set(this.recordedExtents),
+      openOrphanCount: this.openOrphanCount,
     };
   }
 
@@ -806,45 +916,65 @@ export class DiskfsDriver implements FilesystemDriver {
     this.nextIncarnation = snap.nextIncarnation;
     this.mutationSeq = snap.mutationSeq;
     this.ownerEpoch = snap.ownerEpoch;
-    this.allocatedBlocks = snap.allocatedBlocks;
-    this.highWaterMark = snap.highWaterMark;
+    // Spec §7.1 & pinned-revision safety: never rewind allocation below active revisions or after barrier fault.
+    if (!this.publicationFaulted) {
+      const pinnedFloor = this.minPinnedAllocation();
+      this.allocatedBlocks =
+        snap.allocatedBlocks > pinnedFloor.allocatedBlocks
+          ? snap.allocatedBlocks
+          : pinnedFloor.allocatedBlocks;
+      this.highWaterMark =
+        snap.highWaterMark > pinnedFloor.highWaterMark
+          ? snap.highWaterMark
+          : pinnedFloor.highWaterMark;
+    }
     this.roots = cloneRoots(snap.roots);
-    this.provisionedExtents.clear();
-    for (const ext of snap.provisionedExtents) this.provisionedExtents.add(ext);
-    this.unrecordedExtents.clear();
+    this.recordedExtents.clear();
+    for (const ext of snap.recordedExtents) this.recordedExtents.add(ext);
+    this.openOrphanCount = snap.openOrphanCount;
     this.pendingBlocks.clear();
     this.btree.clearCache();
     this.dirty = false;
   }
 
   private async runCrashRecovery(): Promise<void> {
-    this.ownerEpoch++;
-    let cleaned = false;
+    this.inRecovery = true;
+    try {
+      this.ownerEpoch++;
+      let cleaned = false;
 
-    const orphans = await this.collectAllEntries(this.roots.openOrphans);
-    for (const entry of orphans) {
-      const rec = decodeOrphan(entry.value);
-      if (rec.ownerEpoch >= this.ownerEpoch) continue;
-      const ino = decodeU64Key(entry.key);
-      await this.deleteInodeAndBlocks(ino);
-      this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, entry.key);
-      cleaned = true;
-    }
+      const orphans = await this.collectAllEntries(this.roots.openOrphans);
+      let remainingOrphans = 0;
+      for (const entry of orphans) {
+        const rec = decodeOrphan(entry.value);
+        if (rec.ownerEpoch >= this.ownerEpoch) {
+          remainingOrphans++;
+          continue;
+        }
+        const ino = decodeU64Key(entry.key);
+        await this.deleteInodeAndBlocks(ino);
+        this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, entry.key);
+        cleaned = true;
+      }
+      this.openOrphanCount = remainingOrphans;
 
-    const stages = await this.collectAllEntries(this.roots.stages);
-    for (const entry of stages) {
-      const rec = decodeStage(entry.value);
-      if (rec.ownerEpoch >= this.ownerEpoch) continue;
-      await this.deleteInodeAndBlocks(rec.ino);
-      this.roots.stages = await this.btree.delete(this.roots.stages, entry.key);
-      cleaned = true;
-    }
+      const stages = await this.collectAllEntries(this.roots.stages);
+      for (const entry of stages) {
+        const rec = decodeStage(entry.value);
+        if (rec.ownerEpoch >= this.ownerEpoch) continue;
+        await this.deleteInodeAndBlocks(rec.ino);
+        this.roots.stages = await this.btree.delete(this.roots.stages, entry.key);
+        cleaned = true;
+      }
 
-    if (cleaned) {
-      this.dirty = true;
-      await this.commitInternal();
-    } else {
-      this.committed = this.captureSnapshot();
+      if (cleaned) {
+        this.dirty = true;
+        await this.commitInternal();
+      } else {
+        this.committed = this.captureSnapshot();
+      }
+    } finally {
+      this.inRecovery = false;
     }
   }
 
@@ -868,7 +998,8 @@ export class DiskfsDriver implements FilesystemDriver {
     const savedAlloc = this.allocatedBlocks;
     const savedHwm = this.highWaterMark;
     const savedDirty = this.dirty;
-    const savedUnrecorded = new Set(this.unrecordedExtents);
+    const savedRecorded = new Set(this.recordedExtents);
+    const savedOrphanCount = this.openOrphanCount;
     const savedPendingKeys = new Set(this.pendingBlocks.keys());
     try {
       return await fn();
@@ -877,11 +1008,17 @@ export class DiskfsDriver implements FilesystemDriver {
       this.nextIno = savedNextIno;
       this.nextIncarnation = savedNextInc;
       this.mutationSeq = savedMutSeq;
-      this.allocatedBlocks = savedAlloc;
-      this.highWaterMark = savedHwm;
+      if (!this.publicationFaulted) {
+        const pinnedFloor = this.minPinnedAllocation();
+        this.allocatedBlocks =
+          savedAlloc > pinnedFloor.allocatedBlocks ? savedAlloc : pinnedFloor.allocatedBlocks;
+        this.highWaterMark =
+          savedHwm > pinnedFloor.highWaterMark ? savedHwm : pinnedFloor.highWaterMark;
+      }
       this.dirty = savedDirty;
-      this.unrecordedExtents.clear();
-      for (const ext of savedUnrecorded) this.unrecordedExtents.add(ext);
+      this.recordedExtents.clear();
+      for (const ext of savedRecorded) this.recordedExtents.add(ext);
+      this.openOrphanCount = savedOrphanCount;
       for (const pbn of Array.from(this.pendingBlocks.keys())) {
         if (!savedPendingKeys.has(pbn)) this.pendingBlocks.delete(pbn);
       }
@@ -899,7 +1036,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private async reservePbn(): Promise<bigint> {
-    if (this.allocatedBlocks >= this.maxBlocks) {
+    if (this.allocatedBlocks >= this.effectiveBlockLimit()) {
       throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
     }
     const linearBlock = this.allocatedBlocks;
@@ -908,7 +1045,6 @@ export class DiskfsDriver implements FilesystemDriver {
     if (!this.provisionedExtents.has(extent)) {
       await this.disk.provisionExtent(extent);
       this.provisionedExtents.add(extent);
-      this.unrecordedExtents.add(extent);
     }
     this.allocatedBlocks++;
     const pbn = packPbn({ extent, block });
@@ -968,36 +1104,49 @@ export class DiskfsDriver implements FilesystemDriver {
     }
   }
 
+  /** Check whether an extent ID is recorded in the committed extents B+tree. */
+  async hasRecordedExtent(extentId: number): Promise<boolean> {
+    const raw = await this.btree.get(
+      this.committed.roots.extents,
+      encodeU64Key(KeyTag.EXTENT, BigInt(extentId)),
+    );
+    return raw !== undefined;
+  }
+
+  private async ensureAllExtentsRecorded(): Promise<void> {
+    while (true) {
+      if (this.allocatedBlocks >= this.effectiveBlockLimit()) {
+        throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
+      }
+      const maxExt = Number(this.allocatedBlocks / BigInt(BLOCKS_PER_EXTENT));
+      const missing: number[] = [];
+      for (let ext = 0; ext <= maxExt; ext++) {
+        if (!this.recordedExtents.has(ext)) missing.push(ext);
+      }
+      if (missing.length === 0) return;
+      for (const ext of missing) {
+        if (!this.provisionedExtents.has(ext)) {
+          await this.disk.provisionExtent(ext);
+          this.provisionedExtents.add(ext);
+        }
+        this.roots.extents = await this.btree.put(
+          this.roots.extents,
+          encodeU64Key(KeyTag.EXTENT, BigInt(ext)),
+          encodeExtentState({
+            extentId: ext,
+            allocatedBlocks: 0,
+            liveBlocks: 0,
+            state: EXTENT_STATE_ACTIVE,
+          }),
+        );
+        this.recordedExtents.add(ext);
+      }
+    }
+  }
+
   private async commitInternal(): Promise<void> {
     try {
-      // Flush newly provisioned extents into the extents B+tree, also pre-provisioning the
-      // extent that the root record itself will occupy if we are right on an extent boundary.
-      while (true) {
-        if (this.allocatedBlocks >= this.maxBlocks) {
-          throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
-        }
-        const nextExt = Number(this.allocatedBlocks / BigInt(BLOCKS_PER_EXTENT));
-        if (!this.provisionedExtents.has(nextExt)) {
-          await this.disk.provisionExtent(nextExt);
-          this.provisionedExtents.add(nextExt);
-          this.unrecordedExtents.add(nextExt);
-        }
-        if (this.unrecordedExtents.size === 0) break;
-        const batch = Array.from(this.unrecordedExtents);
-        this.unrecordedExtents.clear();
-        for (const ext of batch) {
-          this.roots.extents = await this.btree.put(
-            this.roots.extents,
-            encodeU64Key(KeyTag.EXTENT, BigInt(ext)),
-            encodeExtentState({
-              extentId: ext,
-              allocatedBlocks: 0,
-              liveBlocks: 0,
-              state: EXTENT_STATE_ACTIVE,
-            }),
-          );
-        }
-      }
+      await this.ensureAllExtentsRecorded();
       const rootInc = this.allocIncarnation();
       const rootPbn = await this.reservePbn();
       const rootRecord: RootRecord = {
@@ -1083,10 +1232,6 @@ export class DiskfsDriver implements FilesystemDriver {
       this.dataCache.set(pbn, cached);
       return cached;
     }
-    for (const rev of this.revisions.values()) {
-      const fromRev = rev.pinnedPending.get(pbn);
-      if (fromRev) return fromRev;
-    }
     const buf = new Uint8Array(BLOCK_SIZE);
     await this.disk.read(unpackPbn(pbn), buf);
     this.cacheDataBlock(pbn, buf);
@@ -1118,7 +1263,7 @@ export class DiskfsDriver implements FilesystemDriver {
       out.set(pinned.inlineData, 0);
       return out;
     }
-    const rawRef = await this.btree.get(
+    const rawRef = await pinned.btree.get(
       pinned.fileBlocksRoot,
       encodeFileBlockKey(pinned.inode, pageIdx),
     );
@@ -1160,6 +1305,12 @@ export class DiskfsDriver implements FilesystemDriver {
       encodeU64Key(KeyTag.INODE, node.ino),
       encodeInode(node),
     );
+  }
+
+  private async tryGetInodeRecord(ino: InodeId): Promise<InodeRecord | undefined> {
+    const raw = await this.btree.get(this.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
+    if (!raw) return undefined;
+    return this.toRecord(decodeInode(raw));
   }
 
   private async requireInode(ino: InodeId): Promise<DiskInode> {
@@ -1252,11 +1403,14 @@ export class DiskfsDriver implements FilesystemDriver {
 
     if (child.nlink === 0n && child.ino !== this.rootInode) {
       if ((this.openRefs.get(child.ino) ?? 0) > 0 || this.hasActiveRevision(child.ino)) {
+        const orphanKey = encodeU64Key(KeyTag.ORPHAN, child.ino);
+        const alreadyOrphan = await this.btree.get(this.roots.openOrphans, orphanKey);
         this.roots.openOrphans = await this.btree.put(
           this.roots.openOrphans,
-          encodeU64Key(KeyTag.ORPHAN, child.ino),
+          orphanKey,
           encodeOrphan({ ownerEpoch: this.ownerEpoch }),
         );
+        if (!alreadyOrphan) this.openOrphanCount++;
       } else {
         await this.deleteInodeAndBlocks(child.ino);
       }
@@ -1270,20 +1424,15 @@ export class DiskfsDriver implements FilesystemDriver {
     if (!orphan) return;
     await this.deleteInodeAndBlocks(ino);
     this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, key);
+    if (this.openOrphanCount > 0) this.openOrphanCount--;
     this.dirty = true;
   }
 
   private async deleteInodeAndBlocks(ino: InodeId): Promise<void> {
-    const prefix = encodeFileBlockPrefix(ino);
-    let afterKey: Uint8Array | undefined;
-    while (true) {
-      const entries = await this.btree.scanPrefix(this.roots.fileBlocks, prefix, afterKey, 64);
-      for (const entry of entries) {
-        this.roots.fileBlocks = await this.btree.delete(this.roots.fileBlocks, entry.key);
-      }
-      if (entries.length < 64) break;
-      afterKey = entries[entries.length - 1]!.key;
-    }
+    this.roots.fileBlocks = await this.btree.deletePrefix(
+      this.roots.fileBlocks,
+      encodeFileBlockPrefix(ino),
+    );
     this.roots.inodes = await this.btree.delete(this.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
   }
 

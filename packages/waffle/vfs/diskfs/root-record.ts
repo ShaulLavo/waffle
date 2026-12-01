@@ -1,6 +1,12 @@
 import { BLOCK_SIZE } from "../types.js";
 import { crc32 } from "./crc32.js";
-import { CorruptDiskError, NULL_PHYSICAL_REF, type PhysicalRef } from "./format.js";
+import {
+  CorruptDiskError,
+  NULL_PBN,
+  NULL_PHYSICAL_REF,
+  unpackPbn,
+  type PhysicalRef,
+} from "./format.js";
 
 const ROOT_RECORD_MAGIC = 0x54524657; // "WFRT" little-endian
 const ROOT_RECORD_VERSION = 1;
@@ -137,25 +143,52 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
   pos = retiringTrees.next;
   const extents = readRef(view, pos);
 
+  const nextIno = view.getBigUint64(16, true);
+  const nextIncarnation = view.getBigUint64(24, true);
+  const mutationSeq = view.getBigUint64(32, true);
+  const ownerEpoch = view.getBigUint64(40, true);
+  const allocatedBlocks = view.getBigUint64(48, true);
+  const highWaterMark = view.getBigUint64(56, true);
+  if (nextIno < 2n || nextIncarnation <= incarnation || ownerEpoch < 1n) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record counters are out of bounds");
+  }
+  if (
+    allocatedBlocks === 0n ||
+    highWaterMark === 0n ||
+    allocatedBlocks > highWaterMark ||
+    highWaterMark > 1n << 43n ||
+    expected.pbn >= highWaterMark
+  ) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record allocation bounds are invalid");
+  }
+  const roots: DiskfsRoots = {
+    inodes: inodes.ref,
+    openOrphans: openOrphans.ref,
+    dirEntries: dirEntries.ref,
+    fileBlocks: fileBlocks.ref,
+    reverseLinks: reverseLinks.ref,
+    receipts: receipts.ref,
+    stages: stages.ref,
+    retiringTrees: retiringTrees.ref,
+    extents: extents.ref,
+  };
+  for (const ref of Object.values(roots)) {
+    if (ref.pbn === NULL_PBN) continue;
+    unpackPbn(ref.pbn);
+    if (ref.pbn >= highWaterMark) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Root record tree ref exceeds highWaterMark");
+    }
+  }
+
   return {
     version,
     incarnation,
-    nextIno: view.getBigUint64(16, true),
-    nextIncarnation: view.getBigUint64(24, true),
-    mutationSeq: view.getBigUint64(32, true),
-    ownerEpoch: view.getBigUint64(40, true),
-    allocatedBlocks: view.getBigUint64(48, true),
-    highWaterMark: view.getBigUint64(56, true),
-    roots: {
-      inodes: inodes.ref,
-      openOrphans: openOrphans.ref,
-      dirEntries: dirEntries.ref,
-      fileBlocks: fileBlocks.ref,
-      reverseLinks: reverseLinks.ref,
-      receipts: receipts.ref,
-      stages: stages.ref,
-      retiringTrees: retiringTrees.ref,
-      extents: extents.ref,
-    },
+    nextIno,
+    nextIncarnation,
+    mutationSeq,
+    ownerEpoch,
+    allocatedBlocks,
+    highWaterMark,
+    roots,
   };
 }

@@ -89,9 +89,28 @@ export function unpackPbn(pbn: bigint): BlockAddress {
   };
 }
 
-/** Encode a 4 KiB superblock slot with exact Section 6.1 offsets and whole-slot CRC-32. */
+export function isAllZeroBytes(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function crc32SuperblockSlot(slot: Uint8Array): number {
+  // Spec §6.1: whole-slot 4,096-byte CRC-32 with the 4-byte checksum field at [4092..4095] zeroed.
+  const copy = new Uint8Array(slot);
+  copy[BLOCK_SIZE - 4] = 0;
+  copy[BLOCK_SIZE - 3] = 0;
+  copy[BLOCK_SIZE - 2] = 0;
+  copy[BLOCK_SIZE - 1] = 0;
+  return crc32(copy, 0, BLOCK_SIZE);
+}
+
+/** Encode a 4 KiB superblock slot with exact Section 6.1 offsets and 4,096-byte zeroed-CRC checksum. */
 export function encodeSuperblockSlot(env: SuperblockEnvelope): Uint8Array {
-  if (env.uuid.byteLength !== 16) throw new VfsErrnoError(Errno.EINVAL, "UUID must be 16 bytes");
+  if (env.uuid.byteLength !== 16 || isAllZeroBytes(env.uuid)) {
+    throw new VfsErrnoError(Errno.EINVAL, "UUID must be 16 non-zero bytes");
+  }
   if (env.commitSequence > MAX_COMMIT_SEQUENCE) {
     throw new VfsErrnoError(Errno.ERANGE, "Commit sequence overflow");
   }
@@ -123,14 +142,14 @@ export function encodeSuperblockSlot(env: SuperblockEnvelope): Uint8Array {
   view.setUint32(84, env.incompatFeatures >>> 0, true);
   view.setUint32(88, env.lifecycle, true);
   view.setUint32(92, 0, true);
-  const checksum = crc32(slot, 0, BLOCK_SIZE - 4);
+  const checksum = crc32(slot, 0, BLOCK_SIZE);
   view.setUint32(BLOCK_SIZE - 4, checksum, true);
   return slot;
 }
 
 /**
- * Decode and CRC-verify a 4 KiB superblock slot.
- * Returns undefined if the slot is torn, uninitialized, or fails whole-slot CRC.
+ * Decode and CRC-verify a 4 KiB superblock slot BEFORE semantic version/feature/lifecycle checks
+ * so selectSuperblock never silently bypasses a newer CRC-valid slot (Spec Section 6.1).
  */
 export function decodeSuperblockSlot(slot: Uint8Array): SuperblockEnvelope | undefined {
   if (slot.byteLength !== BLOCK_SIZE) return undefined;
@@ -139,18 +158,10 @@ export function decodeSuperblockSlot(slot: Uint8Array): SuperblockEnvelope | und
   }
   const view = new DataView(slot.buffer, slot.byteOffset, slot.byteLength);
   const storedCrc = view.getUint32(BLOCK_SIZE - 4, true);
-  const actualCrc = crc32(slot, 0, BLOCK_SIZE - 4);
+  const actualCrc = crc32SuperblockSlot(slot);
   if (storedCrc !== actualCrc) return undefined;
   const headerLength = view.getUint32(12, true);
   if (headerLength < SUPERBLOCK_HEADER_LENGTH || headerLength > BLOCK_SIZE - 4) return undefined;
-  const lifecycleRaw = view.getUint32(88, true);
-  if (
-    lifecycleRaw !== LifecycleState.ACTIVE &&
-    lifecycleRaw !== LifecycleState.DELETING &&
-    lifecycleRaw !== LifecycleState.DELETED
-  ) {
-    return undefined;
-  }
   return {
     majorVersion: view.getUint32(8, true),
     headerLength,
@@ -167,7 +178,7 @@ export function decodeSuperblockSlot(slot: Uint8Array): SuperblockEnvelope | und
     highWaterMark: view.getBigUint64(72, true),
     roCompatFeatures: view.getUint32(80, true),
     incompatFeatures: view.getUint32(84, true),
-    lifecycle: lifecycleRaw,
+    lifecycle: view.getUint32(88, true) as LifecycleCode,
   };
 }
 
@@ -178,51 +189,46 @@ export interface SelectedSuperblock {
   readonly forcedReadOnly: boolean;
 }
 
+function chooseNewerSlot(
+  s0: SuperblockEnvelope | undefined,
+  s1: SuperblockEnvelope | undefined,
+): {
+  readonly activeSlot: 0 | 1;
+  readonly chosen: SuperblockEnvelope;
+  readonly fallback: SuperblockEnvelope | undefined;
+} {
+  if (!s0 && !s1) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Both superblock slots are invalid or torn");
+  }
+  if (s0 && !s1) return { activeSlot: 0, chosen: s0, fallback: undefined };
+  if (!s0 && s1) return { activeSlot: 1, chosen: s1, fallback: undefined };
+  const a = s0!;
+  const b = s1!;
+  if (a.commitSequence === b.commitSequence) {
+    if (!envelopesEqual(a, b)) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Conflicting equal-sequence superblock slots");
+    }
+    return { activeSlot: 0, chosen: a, fallback: b };
+  }
+  if (a.commitSequence > b.commitSequence) return { activeSlot: 0, chosen: a, fallback: b };
+  return { activeSlot: 1, chosen: b, fallback: a };
+}
+
 /**
  * Select the authoritative superblock slot according to Spec Section 6.1:
- * - Pick highest recognizable CRC-valid sequence (never bypass newer unsupported commit!).
+ * - Pick highest recognizable CRC-valid sequence FIRST (never bypass newer unsupported commit!).
  * - Equal-sequence identical init copies are allowed; conflicting equal-sequence slots are corruption.
- * - Validate UUID, major version, geometry, feature masks, and lifecycle before mounting.
+ * - Validate UUID, major version, geometry, feature masks, lifecycle, and root fields before mounting.
  */
 export function selectSuperblock(
   slot0Bytes: Uint8Array,
   slot1Bytes: Uint8Array,
   expectedUuid?: Uint8Array,
 ): SelectedSuperblock {
-  const s0 = decodeSuperblockSlot(slot0Bytes);
-  const s1 = decodeSuperblockSlot(slot1Bytes);
-  if (!s0 && !s1) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Both superblock slots are invalid or torn");
-  }
-  let activeSlot: 0 | 1;
-  let chosen: SuperblockEnvelope;
-  let fallback: SuperblockEnvelope | undefined;
-
-  if (s0 && s1) {
-    if (s0.commitSequence === s1.commitSequence) {
-      if (!envelopesEqual(s0, s1)) {
-        throw new CorruptDiskError("CORRUPT_DISK", "Conflicting equal-sequence superblock slots");
-      }
-      activeSlot = 0;
-      chosen = s0;
-      fallback = s1;
-    } else if (s0.commitSequence > s1.commitSequence) {
-      activeSlot = 0;
-      chosen = s0;
-      fallback = s1;
-    } else {
-      activeSlot = 1;
-      chosen = s1;
-      fallback = s0;
-    }
-  } else if (s0) {
-    activeSlot = 0;
-    chosen = s0;
-  } else {
-    activeSlot = 1;
-    chosen = s1!;
-  }
-
+  const { activeSlot, chosen, fallback } = chooseNewerSlot(
+    decodeSuperblockSlot(slot0Bytes),
+    decodeSuperblockSlot(slot1Bytes),
+  );
   validateSelectedEnvelope(chosen, expectedUuid);
   const unknownRoCompat = (chosen.roCompatFeatures & ~SUPPORTED_RO_COMPAT_FEATURES) !== 0;
   return {
@@ -234,6 +240,9 @@ export function selectSuperblock(
 }
 
 function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Array): void {
+  if (isAllZeroBytes(env.uuid)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID cannot be all-zero");
+  }
   if (expectedUuid && !bytesEqual(env.uuid, expectedUuid)) {
     throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID does not match workspace");
   }
@@ -255,11 +264,31 @@ function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8A
       `Unsupported geometry: block=${env.blockSize}, extent=${env.extentSize}`,
     );
   }
+  if (
+    env.lifecycle !== LifecycleState.ACTIVE &&
+    env.lifecycle !== LifecycleState.DELETING &&
+    env.lifecycle !== LifecycleState.DELETED
+  ) {
+    throw new CorruptDiskError(
+      "UNSUPPORTED_FORMAT",
+      `Unknown superblock lifecycle state: ${String(env.lifecycle)}`,
+    );
+  }
   if (env.lifecycle === LifecycleState.ACTIVE) {
     if (env.rootRef.pbn === NULL_PBN) {
       throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock has null root reference");
     }
     unpackPbn(env.rootRef.pbn);
+    if (env.rootRef.pbn >= env.highWaterMark) {
+      throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock rootRef exceeds highWaterMark");
+    }
+    return;
+  }
+  if (env.rootRef.pbn !== 0n || env.rootRef.incarnation !== 0n || env.rootRef.crc !== 0) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      "Non-ACTIVE superblock must have zero root reference fields",
+    );
   }
 }
 
