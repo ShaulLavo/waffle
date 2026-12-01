@@ -90,6 +90,12 @@ test("adapter barrels tree-shake process services in browser and node builds", a
 test("sideEffects lists existing source and dist targets and preserves worker/bootstrap registrations", async () => {
   expect(Array.isArray(manifest.sideEffects)).toBe(true);
   for (const entry of manifest.sideEffects) {
+    if (entry.includes("*")) {
+      const pattern = entry.replace(/^\.\//, "");
+      const matches = Array.from(new Bun.Glob(pattern).scanSync({ cwd: packageRoot }));
+      expect(matches.length).toBeGreaterThan(0);
+      continue;
+    }
     expect(existsSync(resolve(packageRoot, entry))).toBe(true);
   }
 
@@ -99,10 +105,15 @@ test("sideEffects lists existing source and dist targets and preserves worker/bo
     ["@waffle-os/runtime/workers/notification", /\.onmessage\s*=/],
     [resolve(packageRoot, "testing/fixtures/storage-lifecycle-fs-worker.ts"), /filesystem-service/],
     [resolve(packageRoot, "dist/testing/page-runner/framework-bootstrap.js"), /__waffle/i],
+    [resolve(packageRoot, "tests/fixtures/recovery-r42-owner.ts"), /r42-arm/],
   ];
 
   for (const [specifier, marker] of expectedRegistrations) {
     const bundled = await bundleFromPackage(`import ${JSON.stringify(specifier)};\n`);
     expect(bundled.code).toMatch(marker);
   }
+  const recovery = await bundleFromPackage(
+    `import ${JSON.stringify(resolve(packageRoot, "tests/fixtures/recovery-r42-owner.ts"))};\n`,
+  );
+  expect(recovery.inputs).toContain("tests/fixtures/persistent-lifecycle-r2-owner.ts");
 });

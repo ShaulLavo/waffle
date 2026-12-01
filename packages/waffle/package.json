@@ -74,6 +74,7 @@
     "./testing/storage-browser-runner.ts",
     "./testing/storage-open-worker.ts",
     "./testing/storage-release-browser.ts",
+    "./tests/**",
     "./tooling/build-network.ts",
     "./tooling/check-package-metadata.ts",
     "./tooling/program/program-build-tools.ts",
