@@ -1,5 +1,11 @@
 # @waffle-os/runtime
 
+## 0.0.164
+
+### Patch Changes
+
+- 9bd0e3e: Surface `appliedVersion` on `writeFileDurable` checkpoint failure (keeping `OWNER_LOST` `undefined`), expose stable `nodeId` on `RootedPathStat`, add `requireDir` and `noCreateInSymlink` guards on workspace-rooted mutations, and allow confined absolute symlink targets across all rooted operations including both sides of `move`.
+
 ## 0.0.163
 
 ### Patch Changes
