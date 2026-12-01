@@ -197,6 +197,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private roots: DiskfsRoots;
   private nextRevisionToken = 1n;
   private dirty = false;
+  private publicationFaulted = false;
   private released = false;
   private committed!: CommittedSnapshot;
   private commitChain: Promise<void> = Promise.resolve();
@@ -491,6 +492,9 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Coalesced single commit coordinator: flushes pending dirty epoch and publishes root. */
   async sync(throughMutation: bigint): Promise<CommitReceipt> {
+    if (this.publicationFaulted) {
+      throw new VfsErrnoError(Errno.EIO, "Publication faulted; reopen required for recovery");
+    }
     if (this.readOnlyDriver) {
       return {
         kind: "durable",
@@ -668,7 +672,23 @@ export class DiskfsDriver implements FilesystemDriver {
   /** Stream bytes into an active FileStage, flushing completed 4 KiB blocks directly to disk. */
   async appendFileStage(stage: FileStageHandle, chunk: Uint8Array): Promise<void> {
     this.assertWritable();
-    await this.runSerializedCommit(() => appendToFileStage(this.stageHost(), stage, chunk));
+    await this.runSerializedCommit(() =>
+      this.withOpRollback(async () => {
+        const savedSize = stage.size;
+        const savedTailUsed = stage.tailUsed;
+        const savedTail = stage.tail.slice(0, savedTailUsed);
+        const savedDirtyBlocks = stage.dirtyBlocksSinceFlush;
+        try {
+          await appendToFileStage(this.stageHost(), stage, chunk);
+        } catch (err) {
+          stage.size = savedSize;
+          stage.tailUsed = savedTailUsed;
+          stage.tail.set(savedTail, 0);
+          stage.dirtyBlocksSinceFlush = savedDirtyBlocks;
+          throw err;
+        }
+      }),
+    );
   }
 
   /** Atomically publish a streamed FileStage into `(parentIno, name)` with optional opId receipt. */
@@ -742,6 +762,9 @@ export class DiskfsDriver implements FilesystemDriver {
 
   private assertWritable(): void {
     if (this.released) throw new VfsErrnoError(Errno.EIO, "Filesystem is closed");
+    if (this.publicationFaulted) {
+      throw new VfsErrnoError(Errno.EIO, "Publication faulted; reopen required for recovery");
+    }
     if (this.readOnlyDriver) throw new VfsErrnoError(Errno.EROFS, "Read-only filesystem");
   }
 
@@ -1016,11 +1039,20 @@ export class DiskfsDriver implements FilesystemDriver {
       const slotBytes = encodeSuperblockSlot(env);
       const pendingItems = this.sortedPendingItems();
 
-      if (this.disk.backend === "indexeddb" && pendingItems.length <= 256) {
-        await this.disk.publishRoot(this.commitSequence, targetSlot, slotBytes, pendingItems);
-      } else {
-        await this.writeItems(pendingItems);
-        await this.disk.publishRoot(this.commitSequence, targetSlot, slotBytes);
+      let enteredBarrier = false;
+      try {
+        if (this.disk.backend === "indexeddb" && pendingItems.length <= 256) {
+          enteredBarrier = true;
+          await this.disk.publishRoot(this.commitSequence, targetSlot, slotBytes, pendingItems);
+        } else {
+          await this.writeItems(pendingItems);
+          enteredBarrier = true;
+          await this.disk.publishRoot(this.commitSequence, targetSlot, slotBytes);
+        }
+      } catch (barrierErr) {
+        // Spec §7.1: any unknown barrier completion faults publication and reuse until recovery.
+        if (enteredBarrier) this.publicationFaulted = true;
+        throw barrierErr;
       }
 
       for (const [pbn, bytes] of this.pendingBlocks) {

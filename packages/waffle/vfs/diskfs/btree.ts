@@ -214,12 +214,18 @@ function findChildIndex(children: readonly InternalChild[], key: Uint8Array): nu
   return best;
 }
 
+interface CachedBTreeNode {
+  readonly incarnation: bigint;
+  readonly crc: number;
+  readonly node: BTreeNode;
+}
+
 /**
  * Copy-on-write B+tree over 4 KiB checksummed pages (Spec Section 6).
  * Every mutation returns a new immutable root reference; committed pages are never overwritten.
  */
 export class CowBTree {
-  private readonly cache = new Map<bigint, BTreeNode>();
+  private readonly cache = new Map<bigint, CachedBTreeNode>();
   private readonly maxCachedPages: number;
 
   constructor(
@@ -512,13 +518,16 @@ export class CowBTree {
   private async loadNode(ref: PhysicalRef): Promise<BTreeNode> {
     const cached = this.cache.get(ref.pbn);
     if (cached) {
+      if (cached.incarnation === ref.incarnation && cached.crc === ref.crc >>> 0) {
+        this.cache.delete(ref.pbn);
+        this.cache.set(ref.pbn, cached);
+        return cached.node;
+      }
       this.cache.delete(ref.pbn);
-      this.cache.set(ref.pbn, cached);
-      return cached;
     }
     const page = await this.storage.readNode(ref);
     const decoded = decodeBTreePage(page, ref);
-    this.cacheNode(ref.pbn, decoded);
+    this.cacheNode(ref, decoded);
     return decoded;
   }
 
@@ -526,16 +535,16 @@ export class CowBTree {
     const incarnation = this.storage.nextIncarnation();
     const page = encodeBTreePage(node, incarnation);
     const ref = await this.storage.allocateAndWriteNode(page, incarnation);
-    this.cacheNode(ref.pbn, node);
+    this.cacheNode(ref, node);
     return ref;
   }
 
-  private cacheNode(pbn: bigint, node: BTreeNode): void {
+  private cacheNode(ref: PhysicalRef, node: BTreeNode): void {
     if (this.cache.size >= this.maxCachedPages) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
     }
-    this.cache.set(pbn, node);
+    this.cache.set(ref.pbn, { incarnation: ref.incarnation, crc: ref.crc >>> 0, node });
   }
 }
 

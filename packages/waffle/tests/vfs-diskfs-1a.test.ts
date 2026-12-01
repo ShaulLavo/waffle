@@ -3,10 +3,12 @@ import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../
 import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
+  CowBTree,
   DiskfsDriver,
   FaultingMemoryDisk,
   LifecycleState,
   NULL_PBN,
+  NULL_PHYSICAL_REF,
   SUPERBLOCK_HEADER_LENGTH,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
@@ -311,6 +313,14 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       await expect(cap.sync()).rejects.toThrow();
       // In-memory state rolled back to committed-v1 after failed commit
       expect(dec.decode((await cap.readFile("state.txt")).bytes)).toBe("committed-v1");
+      // Spec §7.1: barrier failure faults publication until reopen/recovery
+      if (fc.name !== "shortWriteNext") {
+        await expectErrno(cap.sync(), Errno.EIO);
+        await expectErrno(
+          cap.open("after-fault.txt", { access: "write", create: true }),
+          Errno.EIO,
+        );
+      }
       await cap.close();
       await drv.release();
 
@@ -338,9 +348,49 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     // Partial failed write rolled back cleanly: file size stays 0 and earlier committed file intact
     expect((await capRoot.stat("huge.bin")).size).toBe(0n);
     expect(dec.decode((await capRoot.readFile("state.txt")).bytes)).toBe("committed-v1");
+    // Staged append hitting ENOSPC rolls back stage size/tail cleanly
+    const oosStage = await cappedDrv.openFileStage({ mode: 0o644 });
+    await cappedDrv.appendFileStage(oosStage, enc.encode("prefix"));
+    const sizeBeforeOos = oosStage.size;
+    await expectErrno(
+      cappedDrv.appendFileStage(oosStage, new Uint8Array(1024 * 1024)),
+      Errno.ENOSPC,
+    );
+    expect(oosStage.size).toBe(sizeBeforeOos);
+    await cappedDrv.abortFileStage(oosStage);
     await huge.close();
     await capRoot.close();
     await cappedDrv.release();
+
+    // CowBTree cache hit must still validate PhysicalRef incarnation and CRC
+    const pages = new Map<bigint, Uint8Array>();
+    let nextPbn = 1n;
+    let nextInc = 1n;
+    const btree = new CowBTree({
+      readNode: async (ref) => {
+        const page = pages.get(ref.pbn);
+        if (!page) throw new CorruptDiskError("CORRUPT_DISK", "missing");
+        return page;
+      },
+      allocateAndWriteNode: async (bytes, incarnation) => {
+        const pbn = nextPbn++;
+        const copy = new Uint8Array(bytes);
+        pages.set(pbn, copy);
+        const view = new DataView(copy.buffer);
+        return { pbn, incarnation, crc: view.getUint32(BLOCK_SIZE - 4, true) };
+      },
+      nextIncarnation: () => nextInc++,
+    });
+    const rootRef = await btree.put(NULL_PHYSICAL_REF, enc.encode("k"), enc.encode("v"));
+    expect(dec.decode((await btree.get(rootRef, enc.encode("k")))!)).toBe("v");
+    await expectCorruptCode(
+      btree.get({ ...rootRef, incarnation: rootRef.incarnation + 99n }, enc.encode("k")),
+      "CORRUPT_DISK",
+    );
+    await expectCorruptCode(
+      btree.get({ ...rootRef, crc: (rootRef.crc ^ 1) >>> 0 }, enc.encode("k")),
+      "CORRUPT_DISK",
+    );
   });
 
   test("monotonic entryVersion across reopen, idempotent stage opId retry, and unlinked RevisionReader", async () => {
