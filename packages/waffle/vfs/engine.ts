@@ -10,6 +10,7 @@ import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
 import {
+  InodeWriteSerializer,
   createOpenFileHandle,
   toPathStat,
   type OfdHost,
@@ -156,6 +157,7 @@ export class VfsEngine {
   private readonly entryBoundRoots = new Set<RootedRegistration>();
   private readonly namespaceListeners = new Set<() => void>();
   private readonly leaseRefs = new WeakMap<CapturedImageLease, number>();
+  private readonly inodeWrites = new InodeWriteSerializer();
   private rootMount: MountNode | undefined;
   private nextMountSeq = 1;
   private nextFsSeq = 1;
@@ -287,7 +289,10 @@ export class VfsEngine {
   }
 
   /** Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`. */
-  async unmount(id: MountId, options?: { readonly detach?: boolean }): Promise<void> {
+  async unmount(
+    id: MountId,
+    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
+  ): Promise<void> {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id);
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id");
@@ -306,12 +311,11 @@ export class VfsEngine {
       if (this.rootMount === node) this.rootMount = undefined;
       this.mounts.delete(id);
       this.notifyNamespaceChange();
-      // Register in detachedMounts BEFORE invalidating watches so synchronous onDispose
-      // releaseMountRef calls find the mount and release its reference count cleanly.
       this.detachedMounts.set(id, node);
       this.watches.invalidateMount(id, "reopened");
       if (node.refCount > 0) return;
       this.detachedMounts.delete(id);
+      await options?.beforeDriverRelease?.();
       await this.finalizeDetachedMount(node);
     });
   }
@@ -644,6 +648,7 @@ export class VfsEngine {
   private ofdHost(): OfdHost {
     return {
       locks: this.locks,
+      inodeWrites: this.inodeWrites,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
       emitWatchMutation: (event) => this.emitMutationAndInvalidate(event),
       emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),

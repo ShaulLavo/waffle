@@ -94,6 +94,34 @@ interface ProcessRecord {
   caller: CallerContext;
   readonly fds: Map<number, VfsOpenFile>;
   nextFd: number;
+  exited: boolean;
+}
+
+/** Shared aggregate scratch byte budget across all lanes in one owner (Spec §10.3: 4 MiB). */
+class ScratchByteBudget {
+  private used = 0;
+
+  constructor(readonly limitBytes: number) {}
+
+  get usedBytes(): number {
+    return this.used;
+  }
+
+  reserve(bytes: number): void {
+    if (bytes <= 0) return;
+    if (this.used + bytes > this.limitBytes) {
+      throw new VfsErrnoError(
+        Errno.ENOMEM,
+        `Aggregate owner write scratch limit (${this.limitBytes} B) exceeded`,
+      );
+    }
+    this.used += bytes;
+  }
+
+  release(bytes: number): void {
+    if (bytes <= 0) return;
+    this.used = Math.max(0, this.used - bytes);
+  }
 }
 
 function cloneCaller(caller: CallerContext): CallerContext {
@@ -141,7 +169,7 @@ export class VfsKernelDispatcher {
   private readonly processes = new Map<number, ProcessRecord>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
-  private readonly maxFramedWriteBytes: number;
+  private readonly scratchBudget: ScratchByteBudget;
   private readonly unsubNamespace: () => void;
   private readonly unsubTerminate: () => void;
   private readonly unsubLaneRelease: () => void;
@@ -157,9 +185,8 @@ export class VfsKernelDispatcher {
       LANE_PAYLOAD_BYTES,
       options.maxFusedReadBytes ?? MAX_FUSED_READ_BYTES,
     );
-    this.maxFramedWriteBytes = Math.max(
-      LANE_PAYLOAD_BYTES,
-      options.maxFramedWriteBytes ?? MAX_FRAMED_WRITE_BYTES,
+    this.scratchBudget = new ScratchByteBudget(
+      Math.max(LANE_PAYLOAD_BYTES, options.maxFramedWriteBytes ?? MAX_FRAMED_WRITE_BYTES),
     );
     this.unsubNamespace = this.engine.onNamespaceChange(() => {
       this.supervisor.bumpNamespaceEpoch();
@@ -170,6 +197,10 @@ export class VfsKernelDispatcher {
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId) => {
       this.detachLane(laneId);
     });
+  }
+
+  get activeScratchBytes(): number {
+    return this.scratchBudget.usedBytes;
   }
 
   /** Attach an admitted lane bound to a kernel-owned process identity and doorbell port. */
@@ -196,15 +227,28 @@ export class VfsKernelDispatcher {
     };
   }
 
-  /** Update kernel-owned authenticated credentials (including supplementary groups) for `pid`. */
+  /**
+   * Update kernel-owned authenticated credentials (including supplementary groups) for `pid`
+   * and atomically bump `namespaceEpoch` so guest stat caches cannot serve stale results.
+   */
   setProcessCaller(pid: number, caller: CallerContext): void {
     const normalized = cloneCaller({ ...caller, pid });
     const existing = this.processes.get(pid);
     if (existing) {
+      if (existing.exited) {
+        throw new VfsErrnoError(Errno.EBADF, `Process ${pid} has already exited`);
+      }
       existing.caller = normalized;
-      return;
+    } else {
+      this.processes.set(pid, {
+        pid,
+        caller: normalized,
+        fds: new Map(),
+        nextFd: 3,
+        exited: false,
+      });
     }
-    this.processes.set(pid, { pid, caller: normalized, fds: new Map(), nextFd: 3 });
+    this.supervisor.bumpNamespaceEpoch();
   }
 
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
@@ -214,15 +258,19 @@ export class VfsKernelDispatcher {
     this.retireLaneState(state, true);
   }
 
-  /** Close every open descriptor owned by `pid` on process exit. */
+  /** Retire all lanes bound to `pid`, mark the process exited, and close every FD it owns. */
   async closeProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
-    if (!proc) return;
-    this.processes.delete(pid);
-    for (const file of proc.fds.values()) {
+    if (!proc || proc.exited) return;
+    proc.exited = true;
+    for (const state of Array.from(this.attached.values())) {
+      if (state.pid === pid) this.retireLaneState(state, true);
+    }
+    const files = Array.from(proc.fds.values());
+    proc.fds.clear();
+    for (const file of files) {
       await file.close().catch(() => {});
     }
-    proc.fds.clear();
   }
 
   /** Inspect active open FD count for a process (diagnostic/test helper). */
@@ -237,17 +285,19 @@ export class VfsKernelDispatcher {
     this.unsubNamespace();
     this.unsubTerminate();
     this.unsubLaneRelease();
-    this.retireAllLanes(false);
-    await Promise.allSettled(Array.from(this.inFlightPromises));
+    // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
+    // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
+    this.retireAllLanes(true);
     await this.closeAllProcesses();
+    await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
   private async handleOwnerTermination(): Promise<void> {
     if (this.terminated) return;
     this.terminated = true;
     this.retireAllLanes(false);
-    await Promise.allSettled(Array.from(this.inFlightPromises));
     await this.closeAllProcesses();
+    await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
   private retireAllLanes(wakeGuest: boolean): void {
@@ -579,9 +629,11 @@ export class VfsKernelDispatcher {
   }
 
   /**
-   * Multi-frame write / pwrite staged under a bounded transport admission cap and applied as ONE
-   * atomic `file.write()` syscall (single append placement, single O_SYNC, single cursor advance).
-   * Arbitrates cancellation strictly BEFORE requesting and BEFORE accepting every input frame.
+   * Multi-frame regular write / pwrite (Spec §10.2–§10.3):
+   * - Streams arbitrary sizes (e.g. 10 MiB = 160 x 64 KiB frames) without a whole-write buffer.
+   * - Charges active 64 KiB frame scratch against the owner's aggregate 4 MiB ScratchByteBudget.
+   * - Serializes per-inode/OFD mutations so append placement is chosen once and O_SYNC crosses once.
+   * - Arbitrates cancellation strictly BEFORE accepting each next frame and preserves accepted prefixes.
    */
   private async handleWrite(
     state: AttachedLaneState,
@@ -593,51 +645,56 @@ export class VfsKernelDispatcher {
     if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count");
     }
-    if (totalExpected > this.maxFramedWriteBytes) {
-      throw new VfsErrnoError(
-        Errno.ERANGE,
-        `Write size ${totalExpected} exceeds transport limit ${this.maxFramedWriteBytes}`,
-      );
-    }
     if (totalExpected === 0) {
       this.finishOk(state, 0n, 0);
       return;
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
-    const staged = await this.collectStagedWrite(state, req.payload, totalExpected, signal);
-    if (!staged) return;
-    if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write cancelled before commit");
-    const isPwrite = req.opcode === VfsOpcode.PWRITE;
-    const written = isPwrite
-      ? await file.write(staged, { offset: req.arg1 })
-      : await file.write(staged);
-    this.finishOk(state, BigInt(written), 0);
-  }
+    const scratchCharge = Math.min(totalExpected, LANE_PAYLOAD_BYTES);
+    this.scratchBudget.reserve(scratchCharge);
+    try {
+      let remaining = totalExpected;
+      let firstChunk: Uint8Array | undefined =
+        req.payload.byteLength > totalExpected
+          ? req.payload.subarray(0, totalExpected)
+          : req.payload;
+      let frameSeq = 2;
+      let acceptedFrames = 0;
 
-  private async collectStagedWrite(
-    state: AttachedLaneState,
-    firstChunk: Uint8Array,
-    totalExpected: number,
-    signal: AbortSignal,
-  ): Promise<Uint8Array | undefined> {
-    if (firstChunk.byteLength >= totalExpected) {
-      return firstChunk.subarray(0, totalExpected);
+      const pullFrame = async (): Promise<Uint8Array | undefined> => {
+        if (remaining <= 0) return undefined;
+        if (firstChunk !== undefined) {
+          const chunk = firstChunk;
+          firstChunk = undefined;
+          if (signal.aborted) return undefined;
+          remaining -= chunk.byteLength;
+          acceptedFrames++;
+          return chunk;
+        }
+        if (signal.aborted) return undefined;
+        const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal);
+        if (!next || next.byteLength === 0) return undefined;
+        const take = Math.min(next.byteLength, remaining);
+        remaining -= take;
+        acceptedFrames++;
+        return take === next.byteLength ? next : next.subarray(0, take);
+      };
+
+      const isPwrite = req.opcode === VfsOpcode.PWRITE;
+      const written = await file.writeFramed(
+        pullFrame,
+        isPwrite ? { offset: req.arg1 } : undefined,
+      );
+      if (written === 0 && acceptedFrames === 0 && signal.aborted) {
+        throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
+      }
+      if (this.canAdmit(state)) {
+        this.finishOk(state, BigInt(written), 0);
+      }
+    } finally {
+      this.scratchBudget.release(scratchCharge);
     }
-    const staged = new Uint8Array(totalExpected);
-    staged.set(firstChunk, 0);
-    let collected = firstChunk.byteLength;
-    let frameSeq = 2;
-    while (collected < totalExpected) {
-      if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write cancelled before next frame");
-      const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal);
-      if (!next) return undefined;
-      if (next.byteLength === 0) break;
-      const take = Math.min(next.byteLength, totalExpected - collected);
-      staged.set(next.subarray(0, take), collected);
-      collected += take;
-    }
-    return collected === totalExpected ? staged : staged.subarray(0, collected);
   }
 
   private async handleSeek(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -868,44 +925,50 @@ export class VfsKernelDispatcher {
 
     const stream = await this.engine.openFusedReadStream(req.payload, maxBytes, req.caller);
     try {
-      const headerBuf = new Uint8Array(1024);
-      const headerLen = encodeEntryVersion(stream.version, headerBuf, 0);
-      const fileTotal = Number(stream.size);
-      const firstRoom = LANE_PAYLOAD_BYTES - headerLen;
-      const firstTake = Math.min(firstRoom, fileTotal);
-      state.view.payload.set(headerBuf.subarray(0, headerLen), 0);
-      let fileOff = 0;
-      if (firstTake > 0) {
-        const chunkBuf = new Uint8Array(firstTake);
-        const n = await stream.readChunk(chunkBuf, 0n);
-        state.view.payload.set(chunkBuf.subarray(0, n), headerLen);
-        fileOff += n;
-      }
-      const firstFrameLen = headerLen + fileOff;
-      if (fileOff >= fileTotal) {
-        this.finishOk(state, BigInt(fileOff), firstFrameLen);
-        return;
-      }
-      let frameSeq = 1;
-      if (!(await this.sendFrameToGuest(state, frameSeq++, firstFrameLen, false))) return;
-      const scratch = new Uint8Array(Math.min(LANE_PAYLOAD_BYTES, fileTotal - fileOff));
-      while (fileOff < fileTotal) {
-        if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
-        const want = Math.min(scratch.byteLength, fileTotal - fileOff);
-        const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff));
-        if (n === 0) break;
-        state.view.payload.set(scratch.subarray(0, n), 0);
-        fileOff += n;
-        if (fileOff >= fileTotal) {
-          this.finishOk(state, BigInt(fileOff), n);
-          return;
-        }
-        if (!(await this.sendFrameToGuest(state, frameSeq++, n, false))) return;
-      }
-      this.finishOk(state, BigInt(fileOff), 0);
+      await this.streamFusedReply(state, stream, signal);
     } finally {
       await stream.close();
     }
+  }
+
+  private async streamFusedReply(
+    state: AttachedLaneState,
+    stream: Awaited<ReturnType<VfsEngine["openFusedReadStream"]>>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const headerBuf = new Uint8Array(1024);
+    const headerLen = encodeEntryVersion(stream.version, headerBuf, 0);
+    const fileTotal = Number(stream.size);
+    const firstTake = Math.min(LANE_PAYLOAD_BYTES - headerLen, fileTotal);
+    state.view.payload.set(headerBuf.subarray(0, headerLen), 0);
+    let fileOff = 0;
+    if (firstTake > 0) {
+      const chunkBuf = new Uint8Array(firstTake);
+      const n = await stream.readChunk(chunkBuf, 0n);
+      state.view.payload.set(chunkBuf.subarray(0, n), headerLen);
+      fileOff += n;
+    }
+    if (fileOff >= fileTotal) {
+      this.finishOk(state, BigInt(fileOff), headerLen + fileOff);
+      return;
+    }
+    let frameSeq = 1;
+    if (!(await this.sendFrameToGuest(state, frameSeq++, headerLen + fileOff, false))) return;
+    const scratch = new Uint8Array(Math.min(LANE_PAYLOAD_BYTES, fileTotal - fileOff));
+    while (fileOff < fileTotal) {
+      if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
+      const want = Math.min(scratch.byteLength, fileTotal - fileOff);
+      const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff));
+      if (n === 0) break;
+      state.view.payload.set(scratch.subarray(0, n), 0);
+      fileOff += n;
+      if (fileOff >= fileTotal) {
+        this.finishOk(state, BigInt(fileOff), n);
+        return;
+      }
+      if (!(await this.sendFrameToGuest(state, frameSeq++, n, false))) return;
+    }
+    this.finishOk(state, BigInt(fileOff), 0);
   }
 
   private async sendFrameToGuest(
@@ -933,8 +996,7 @@ export class VfsKernelDispatcher {
     frameSeq: number,
     signal: AbortSignal,
   ): Promise<Uint8Array | undefined> {
-    if (!this.canAdmit(state)) return undefined;
-    if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write cancelled before next frame");
+    if (!this.canAdmit(state) || signal.aborted) return undefined;
     const ctrl = state.view.ctrl;
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
     Atomics.store(ctrl, WORD_FRAME_SEQ, frameSeq);
@@ -943,9 +1005,20 @@ export class VfsKernelDispatcher {
     wakeLaneWaiters(ctrl);
     await this.waitForLaneTransition(state, LaneState.FRAME_FROM_GUEST, signal);
     if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return undefined;
-    // Arbitrate cancellation strictly BEFORE accepting or snapshotting the next input frame!
+    // Mutually exclusive cancellation arbitration against guest's CAS(FRAME_TO_GUEST -> FRAME_FROM_GUEST):
     if (signal.aborted || Atomics.load(ctrl, WORD_CANCEL) !== 0) {
-      throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting input frame");
+      const prev = Atomics.compareExchange(
+        ctrl,
+        WORD_STATE,
+        LaneState.FRAME_TO_GUEST,
+        LaneState.IN_PROGRESS,
+      );
+      // Whether kernel won CAS (guest hasn't posted frame yet) or guest already posted frame,
+      // do not accept further frames once cancelled; guest CAS cannot overwrite terminal DONE!
+      if (prev === LaneState.FRAME_TO_GUEST || prev === LaneState.FRAME_FROM_GUEST) {
+        Atomics.store(ctrl, WORD_STATE, LaneState.IN_PROGRESS);
+      }
+      return undefined;
     }
     this.assertGuestContinuationMatch(state, frameSeq);
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
@@ -1025,6 +1098,9 @@ export class VfsKernelDispatcher {
   private ensureProcess(caller: CallerContext): ProcessRecord {
     const existing = this.processes.get(caller.pid);
     if (existing) {
+      if (existing.exited) {
+        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has exited`);
+      }
       existing.caller = cloneCaller(caller);
       return existing;
     }
@@ -1033,6 +1109,7 @@ export class VfsKernelDispatcher {
       caller: cloneCaller(caller),
       fds: new Map(),
       nextFd: 3,
+      exited: false,
     };
     this.processes.set(caller.pid, created);
     return created;
@@ -1040,17 +1117,19 @@ export class VfsKernelDispatcher {
 
   private getProcessCaller(pid: number): CallerContext {
     const proc = this.processes.get(pid);
-    return proc ? cloneCaller(proc.caller) : cloneCaller({ ...ROOT_CALLER, pid });
+    if (!proc || proc.exited) {
+      throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
+    }
+    return cloneCaller(proc.caller);
   }
 
   private installFd(pid: number, file: VfsOpenFile): number {
     if (this.closed || this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
     }
-    let proc = this.processes.get(pid);
-    if (!proc) {
-      proc = { pid, caller: cloneCaller({ ...ROOT_CALLER, pid }), fds: new Map(), nextFd: 3 };
-      this.processes.set(pid, proc);
+    const proc = this.processes.get(pid);
+    if (!proc || proc.exited) {
+      throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
     }
     const fd = proc.nextFd++;
     proc.fds.set(fd, file);
@@ -1058,7 +1137,9 @@ export class VfsKernelDispatcher {
   }
 
   private requireFd(pid: number, fd: number): VfsOpenFile {
-    const file = this.processes.get(pid)?.fds.get(fd);
+    const proc = this.processes.get(pid);
+    if (!proc || proc.exited) throw new VfsErrnoError(Errno.EBADF, "Process has exited");
+    const file = proc.fds.get(fd);
     if (!file) throw new VfsErrnoError(Errno.EBADF, "Bad file descriptor");
     return file;
   }

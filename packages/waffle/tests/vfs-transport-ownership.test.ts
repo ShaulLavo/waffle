@@ -708,13 +708,22 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         caller: plainCaller,
       });
 
-      // Finding #1: credential change while stat is in flight MUST NOT populate cache under new caller!
+      // Finding #1: credential change while stat is in flight MUST NOT populate cache under new caller,
+      // AND kernel setProcessCaller() bumps namespaceEpoch so stale cached entries invalidate even
+      // without guest calling setCaller()!
       const pendingStat = g1.stat("/priv/secret.txt");
       g1.setCaller(plainCaller);
       const firstStat = await pendingStat;
       expect(firstStat.size).toBe(10n);
       expect(g1.cacheStats.size).toBe(0);
-      // Next stat under plainCaller must miss cache and fail EACCES (not reuse root's cached result!)
+      disp.setProcessCaller(ROOT_CALLER.pid, plainCaller);
+      await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
+
+      // Populate cache under root, then demote process ONLY in kernel (no guest setCaller!) -> MUST miss & fail EACCES!
+      disp.setProcessCaller(ROOT_CALLER.pid, ROOT_CALLER);
+      g1.setCaller(ROOT_CALLER);
+      expect((await g1.stat("/priv/secret.txt")).size).toBe(10n);
+      expect(g1.cacheStats.size).toBe(1);
       disp.setProcessCaller(ROOT_CALLER.pid, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
@@ -812,25 +821,54 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           (isUniform(firstHalf, 0x42) && isUniform(secondHalf, 0x41)),
       ).toBe(true);
 
-      // Cancellation delivered before accepting input frame 2 aborts write with EINTR and writes 0 bytes!
+      // Cancellation preserves truthful accepted prefix contract (§10.2)
       const cfd = await g1.open("/cancel-write.bin", {
         access: "write",
         create: true,
         truncate: true,
       });
-      // Request cancel before write even pulls frame 2 (flag set right as write begins)
-      const bigWrite = g1.write(cfd, new Uint8Array(150_000).fill(0x99));
+      const cancelPromise = g1.write(cfd, new Uint8Array(150_000).fill(0x99));
       g1.requestCancel();
-      await expectErrno(bigWrite, Errno.EINTR);
-      expect((await g1.stat("/cancel-write.bin")).size).toBe(0n);
+      const cancelOutcome = await cancelPromise.then(
+        (n) => ({ ok: true as const, n }),
+        (err) => ({ ok: false as const, err }),
+      );
+      if (cancelOutcome.ok) {
+        expect((await g1.stat("/cancel-write.bin")).size).toBe(BigInt(cancelOutcome.n));
+      } else {
+        expect(cancelOutcome.err).toBeInstanceOf(VfsErrnoError);
+        expect((cancelOutcome.err as VfsErrnoError).errno).toBe(Errno.EINTR);
+        expect((await g1.stat("/cancel-write.bin")).size).toBe(0n);
+      }
       await g1.closeFd(cfd);
+
+      // 5 MiB (> 4 MiB aggregate scratch limit!) regular write streams cleanly in 80 x 64 KiB frames!
+      const bigFd = await g1.open("/five-mib.bin", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      const fiveMiB = new Uint8Array(5 * 1024 * 1024);
+      fiveMiB[0] = 0x51;
+      fiveMiB[fiveMiB.byteLength - 1] = 0x59;
+      expect(await g1.write(bigFd, fiveMiB)).toBe(fiveMiB.byteLength);
+      expect(disp.activeScratchBytes).toBe(0);
+      const checkTail = new Uint8Array(1);
+      expect(await g1.read(bigFd, checkTail, BigInt(fiveMiB.byteLength - 1))).toBe(1);
+      expect(checkTail[0]).toBe(0x59);
+      await g1.closeFd(bigFd);
+
+      // closeProcess(50) fences lanes bound to pid 50 immediately -> guest wakes with OWNER_LOST!
+      await disp.closeProcess(50);
+      await expect(g1.stat("/five-mib.bin")).rejects.toBeInstanceOf(VfsOwnerLostError);
+      expect(disp.openFdCount(50)).toBe(0);
 
       g1.close();
       g2.close();
       await disp.close();
     }
 
-    // 3. Finding #5: independent detachLane wakes parked guest + no late FD install after terminate + separate I/O failure isolation
+    // 3. Finding #5: independent detachLane, direct close() wake, fatal I/O worker wake, and termination cleanup
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -844,32 +882,33 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const lk2 = await g2.open("/detach.lock", { access: "readwrite" });
       const parked = g2.flock(lk2, "exclusive", false);
       await new Promise((r) => setTimeout(r, 10));
-      // Detaching lane 2 independently MUST wake lane 2 with OWNER_LOST while lane 1 stays healthy!
       disp.detachLane(lane2Id);
       await expect(parked).rejects.toBeInstanceOf(VfsOwnerLostError);
       expect((await g1.stat("/detach.lock")).ino).toBeGreaterThan(0n);
 
-      // Separate I/O-only failure on a mounted driver returns EIO on that mount without killing kernel dispatcher!
-      const baseDriver = new TmpfsDriver({ budget: engine.tmpfsBudget });
-      const failingIoDriver = Object.assign(
-        Object.create(Object.getPrototypeOf(baseDriver)),
-        baseDriver,
-        {
-          apply: async () => {
-            throw new VfsErrnoError(Errno.EIO, "Simulated OPFS I/O worker failure");
-          },
-        },
-      ) as TmpfsDriver;
-      await engine.mount({ at: "/broken-io", driver: failingIoDriver, createMountPoint: true });
-      await expectErrno(
-        g1.open("/broken-io/fail.txt", { access: "write", create: true }),
-        Errno.EIO,
-      );
-      // Root tmpfs mount on the same kernel dispatcher remains completely functional!
-      const okFd = await g1.open("/still-alive.txt", { access: "write", create: true });
-      await g1.closeFd(okFd);
+      // Fatal I/O worker failure path (§15): fatal storage failure triggers terminateOwner and wakes blocked lanes!
+      const ioSup = new LaneSupervisor({ ownerEpoch: 4 });
+      const ioDisp = new VfsKernelDispatcher(engine, ioSup);
+      const { guest: ioGuest } = attachGuest(ioSup, ioDisp, { ...ROOT_CALLER, pid: 30 });
+      const ioLockFd = await ioGuest.open("/detach.lock", { access: "readwrite" });
+      const ioBlocked = ioGuest.flock(ioLockFd, "exclusive", false);
+      await new Promise((r) => setTimeout(r, 10));
+      ioSup.terminateOwner("fatal OPFS I/O worker crash");
+      await expect(ioBlocked).rejects.toBeInstanceOf(VfsOwnerLostError);
+      ioGuest.close();
+      await ioDisp.close();
 
-      // Termination settles pending work and closes all process FDs (no late FD installation)
+      // Direct dispatcher.close() (without supervisor.terminateOwner) ALSO wakes blocked guests and settles!
+      const closeSup = new LaneSupervisor({ ownerEpoch: 5 });
+      const closeDisp = new VfsKernelDispatcher(engine, closeSup);
+      const { guest: closeGuest } = attachGuest(closeSup, closeDisp, { ...ROOT_CALLER, pid: 40 });
+      const clFd = await closeGuest.open("/detach.lock", { access: "readwrite" });
+      const clBlocked = closeGuest.flock(clFd, "exclusive", false);
+      await new Promise((r) => setTimeout(r, 10));
+      await closeDisp.close();
+      await expect(clBlocked).rejects.toBeInstanceOf(VfsOwnerLostError);
+      closeGuest.close();
+
       sup.terminateOwner("shutdown");
       await new Promise((r) => setTimeout(r, 15));
       expect(disp.openFdCount(10)).toBe(0);
@@ -879,22 +918,37 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 4. Finding #6: strict unmount preserves ownership on busy volume + child-first drain regardless of UUID order + rollback cleans existing volume mountIds
+    // 4. Finding #6: strict unmount preserves ownership on busy volume + syncBeforeRelease runs BEFORE driver.release()!
     {
       const engine = new VfsEngine();
       let releasedCount = 0;
       let reserved = 0;
+      const lifecycleOrder: string[] = [];
       const coord = new VolumeCoordinator(
         engine,
         {
-          acquire: async (volumeId) => ({
-            volumeId,
-            driver: new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId }),
-            syncBeforeRelease: async () => 7n,
-            releaseLease: async () => {
-              releasedCount++;
-            },
-          }),
+          acquire: async (volumeId) => {
+            const base = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
+            const origRelease = base.release.bind(base);
+            const trackedDriver = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+              release: async () => {
+                lifecycleOrder.push(`driver.release:${volumeId.slice(-2)}`);
+                await origRelease();
+              },
+            }) as TmpfsDriver;
+            return {
+              volumeId,
+              driver: trackedDriver,
+              syncBeforeRelease: async () => {
+                lifecycleOrder.push(`syncBeforeRelease:${volumeId.slice(-2)}`);
+                return 7n;
+              },
+              releaseLease: async () => {
+                lifecycleOrder.push(`releaseLease:${volumeId.slice(-2)}`);
+                releasedCount++;
+              },
+            };
+          },
         },
         {
           reserve: (n) => {
@@ -905,7 +959,6 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           },
         },
       );
-      // Deliberately give `/` a HIGHER UUID than `/child` to prove child-first unmount order in drainAndReleaseAll!
       const uuidRootHigh = "ffffffff-0000-4000-8000-0000000000aa";
       const uuidChildLow = "00000001-0000-4000-8000-0000000000bb";
       await coord.mountInitialVolumes([
@@ -923,7 +976,6 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           estimatedHandles: 2,
         },
       ]);
-      // Open a live file on /child -> detachAndReleaseVolume MUST fail EBUSY and keep lease & handle budget!
       const rootCap = await engine.openRoot("/child");
       const openFd = await rootCap.open("busy.txt", { access: "write", create: true });
       await expectErrno(coord.detachAndReleaseVolume(uuidChildLow), Errno.EBUSY);
@@ -933,11 +985,16 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await openFd.close();
       await rootCap.close();
 
-      // Now drainAndReleaseAll unmounts /child BEFORE / even though / has higher UUID, and releases both cleanly!
       await coord.drainAndReleaseAll();
       expect(coord.ownedVolumeCount).toBe(0);
       expect(releasedCount).toBe(2);
       expect(reserved).toBe(0);
+      expect(lifecycleOrder.indexOf("syncBeforeRelease:bb")).toBeLessThan(
+        lifecycleOrder.indexOf("driver.release:bb"),
+      );
+      expect(lifecycleOrder.indexOf("syncBeforeRelease:aa")).toBeLessThan(
+        lifecycleOrder.indexOf("driver.release:aa"),
+      );
     }
 
     // 5. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!

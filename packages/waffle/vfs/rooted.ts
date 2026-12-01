@@ -505,9 +505,23 @@ export interface FusedReadStream {
   close(): Promise<void>;
 }
 
+async function tryCaptureRevisionOrUndefined(
+  mount: RootedMountView,
+  caller: CallerContext,
+  ino: InodeId,
+) {
+  try {
+    return await mount.driver.captureRevision(caller, ino);
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) return undefined;
+    throw err;
+  }
+}
+
 /**
  * Open a single-revision streaming reader for the fused readFile RPC (Spec §10.2).
- * Streams chunks directly from one pinned revision without allocating a whole-file owner buffer.
+ * Revision-capable drivers stream directly from one pinned revision (zero whole-file buffers);
+ * non-revision virtual drivers capture one bounded atomic snapshot matching the version header.
  */
 export async function openFusedRevisionStream(
   mount: RootedMountView,
@@ -516,14 +530,20 @@ export async function openFusedRevisionStream(
   caller: CallerContext,
   onReleaseMount: () => Promise<void>,
 ): Promise<FusedReadStream> {
-  if (target.inode.kind !== "file") {
+  let mountReleased = false;
+  const releaseMountOnce = async (): Promise<void> => {
+    if (mountReleased) return;
+    mountReleased = true;
     await onReleaseMount();
+  };
+  if (target.inode.kind !== "file") {
+    await releaseMountOnce();
     throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   }
   try {
     checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
-    try {
-      const rev = await mount.driver.captureRevision(caller, target.inode.ino);
+    const rev = await tryCaptureRevisionOrUndefined(mount, caller, target.inode.ino);
+    if (rev) {
       if (rev.size > BigInt(maxBytes)) {
         mount.driver.releaseRevision(rev);
         throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
@@ -542,30 +562,31 @@ export async function openFusedRevisionStream(
           if (closed) return;
           closed = true;
           mount.driver.releaseRevision(rev);
-          await onReleaseMount();
+          await releaseMountOnce();
         },
       };
-    } catch (err) {
-      if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
     }
     if (target.inode.size > BigInt(maxBytes)) {
       throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
     }
-    mount.driver.retainOpen(target.inode.ino);
-    let closed = false;
+    const snapBuf = new Uint8Array(Number(target.inode.size));
+    const snapLen = await mount.driver.readRange(caller, target.inode.ino, 0n, snapBuf);
+    const snapshot = snapLen === snapBuf.byteLength ? snapBuf : snapBuf.subarray(0, snapLen);
+    await releaseMountOnce();
     return {
-      size: target.inode.size,
+      size: BigInt(snapshot.byteLength),
       version: toPathStat(target.inode, target.entryVersion).version,
-      readChunk: (into, offset) => mount.driver.readRange(caller, target.inode.ino, offset, into),
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        mount.driver.releaseOpen(target.inode.ino);
-        await onReleaseMount();
+      readChunk: async (into, offset) => {
+        const start = Number(offset);
+        if (start >= snapshot.byteLength) return 0;
+        const n = Math.min(into.byteLength, snapshot.byteLength - start);
+        into.set(snapshot.subarray(start, start + n), 0);
+        return n;
       },
+      close: async () => {},
     };
   } catch (err) {
-    await onReleaseMount();
+    await releaseMountOnce();
     throw err;
   }
 }

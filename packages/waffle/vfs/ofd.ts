@@ -42,6 +42,15 @@ export interface VfsOpenFile {
     options?: { readonly offset?: bigint; readonly signal?: AbortSignal },
   ): Promise<number>;
   write(bytes: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  /**
+   * Multi-frame write serializing per-inode/OFD mutations across all frames: chooses append
+   * placement once, streams bounded chunks without a whole-write buffer, preserves truthful
+   * accepted prefixes on mid-stream cancellation/error, and crosses O_SYNC once.
+   */
+  writeFramed(
+    pullFrame: () => Promise<Uint8Array | undefined>,
+    options?: { readonly offset?: bigint },
+  ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
   sync(): Promise<SyncResult>;
@@ -90,8 +99,29 @@ export interface SharedOfdState {
   cursorChain: Promise<void>;
 }
 
+/** Per-inode write serializer so multi-frame writes/appends never interleave on the same inode. */
+export class InodeWriteSerializer {
+  private readonly chains = new Map<string, Promise<void>>();
+
+  run<T>(fsId: string, inode: InodeId, fn: () => Promise<T>): Promise<T> {
+    const key = `${fsId}:${inode.toString(16)}`;
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chains.set(key, tail);
+    void tail.finally(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    });
+    return next;
+  }
+}
+
 export interface OfdHost {
   readonly locks: VfsLockManager;
+  readonly inodeWrites: InodeWriteSerializer;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
   emitWatchMutation(event: MutationWatchEvent): Promise<void>;
   emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void>;
@@ -267,7 +297,34 @@ export function createOpenFileHandle(
         return withInFlight(() => writeToOfd(host, shared, caller, bytes, opts.offset));
       }
       return withInFlight(() =>
-        runOnCursorQueue(shared, () => writeToOfd(host, shared, caller, bytes, undefined)),
+        runOnCursorQueue(shared, () =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            writeToOfd(host, shared, caller, bytes, undefined),
+          ),
+        ),
+      );
+    },
+    writeFramed: (pullFrame, opts) => {
+      ensureOpen();
+      if (shared.access === "read") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
+      }
+      if (shared.ptyHandle) {
+        return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame));
+      }
+      if (opts?.offset !== undefined) {
+        return withInFlight(() =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset),
+          ),
+        );
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, () =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            streamWriteToOfd(host, shared, caller, pullFrame, undefined),
+          ),
+        ),
       );
     },
     seek: (offset, whence) =>
@@ -472,14 +529,125 @@ async function streamFromOfdLoop(
       ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
       : await shared.mount.driver.readRange(caller, shared.inode, curOffset, slice);
     if (n === 0) break;
+    const isFinal = totalSent + n >= available || n < want;
+    const keepGoing = await onChunk(slice.subarray(0, n), isFinal);
+    if (!keepGoing && !isFinal) break;
     totalSent += n;
     curOffset += BigInt(n);
     if (advanceCursor) shared.offset = curOffset;
-    const isFinal = totalSent >= available || n < want;
-    const keepGoing = await onChunk(slice.subarray(0, n), isFinal);
-    if (!keepGoing || isFinal) break;
+    if (isFinal) break;
   }
   return totalSent;
+}
+
+async function writePtyFramed(
+  pty: DevfsPtyHandle,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+): Promise<number> {
+  let total = 0;
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    total += await pty.write(chunk);
+  }
+  return total;
+}
+
+async function streamWriteToOfd(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+  explicitOffset: bigint | undefined,
+): Promise<number> {
+  if (shared.mount.driver.writeDevice) {
+    const rec = await shared.mount.driver.getattr(caller, shared.inode);
+    if (rec.kind === "device") {
+      return writeDeviceFramed(shared.mount.driver, caller, shared.inode, pullFrame);
+    }
+  }
+  assertWritableMount(shared.mount.flags);
+  const useAppend = explicitOffset === undefined && shared.append;
+  const baseOffset = useAppend
+    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
+    : (explicitOffset ?? shared.offset);
+  let totalAccepted = 0;
+  let lastMutationSeq = 0n;
+  let lastInode: InodeRecord | undefined;
+  let mutated = false;
+
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    let applied;
+    try {
+      applied = await host.runSerializedMutation(() =>
+        shared.mount.driver.apply(caller, {
+          kind: "write",
+          inode: shared.inode,
+          offset: baseOffset + BigInt(totalAccepted),
+          bytes: chunk,
+          append: false,
+        }),
+      );
+    } catch (err) {
+      if (totalAccepted > 0) break;
+      throw err;
+    }
+    const count = applied.bytesWritten ?? 0;
+    totalAccepted += count;
+    if (explicitOffset === undefined) shared.offset = baseOffset + BigInt(totalAccepted);
+    if (applied.inode && count > 0 && !applied.noMutation) {
+      lastMutationSeq = applied.mutationSeq;
+      lastInode = applied.inode;
+      mutated = true;
+    }
+    if (count < chunk.byteLength) break;
+  }
+
+  await finalizeFramedWrite(host, shared, mutated, lastInode, lastMutationSeq);
+  return totalAccepted;
+}
+
+async function writeDeviceFramed(
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+): Promise<number> {
+  let total = 0;
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    total += await driver.writeDevice!(caller, inode, chunk);
+  }
+  return total;
+}
+
+async function finalizeFramedWrite(
+  host: OfdHost,
+  shared: SharedOfdState,
+  mutated: boolean,
+  lastInode: InodeRecord | undefined,
+  lastMutationSeq: bigint,
+): Promise<void> {
+  if (mutated && lastInode) {
+    await host.emitWatchMutation({
+      mountId: shared.mount.id,
+      driver: shared.mount.driver,
+      mutation: lastMutationSeq,
+      kind: "modify",
+      entryKind: lastInode.kind,
+      file: lastInode.fileIdentity,
+      inode: shared.inode,
+    });
+  }
+  if (shared.syncOnWrite && mutated) {
+    const synced = await shared.mount.driver.sync(lastMutationSeq);
+    if (synced.kind === "durable") {
+      await host.emitWatchDurable(shared.mount.driver, synced);
+    }
+  }
 }
 
 async function writeToOfd(

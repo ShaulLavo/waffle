@@ -158,8 +158,9 @@ export class VolumeCoordinator {
 
   /**
    * Cooperative drain of all owned volumes (Spec §9.2):
-   * Blocks new admissions, strictly unmounts all attachments deepest-child-first, syncs settled state,
-   * and releases physical leases in reverse acquisition order. Preserves ownership on any failure.
+   * Blocks new admissions, strictly unmounts all attachments deepest-child-first while syncing
+   * each volume strictly BEFORE its final unmount releases the driver, then releases leases in
+   * reverse acquisition order. Preserves ownership records and handle charges on any failure.
    */
   drainAndReleaseAll(): Promise<ReadonlyMap<VolumeId, bigint>> {
     return this.runTransition(async () => {
@@ -170,17 +171,32 @@ export class VolumeCoordinator {
           allMounts.push({ rec, att });
         }
       }
-      // Strictly unmount deepest child paths before parent paths so parent unmounts never fail EBUSY.
+      const watermarks = new Map<VolumeId, bigint>();
+      // Strictly unmount deepest child paths first; on a volume's final mount, run syncBeforeRelease
+      // after detaching admissions and strictly BEFORE driver.release() closes the disk!
       allMounts.sort((a, b) => b.att.depth - a.att.depth);
       for (const item of allMounts) {
-        await this.engine.unmount(item.att.id);
+        const isFinalMountForVol = item.rec.mounts.size === 1;
+        await this.engine.unmount(
+          item.att.id,
+          isFinalMountForVol
+            ? {
+                beforeDriverRelease: async () => {
+                  const wm = item.rec.lease.syncBeforeRelease
+                    ? await item.rec.lease.syncBeforeRelease()
+                    : 0n;
+                  watermarks.set(item.rec.volumeId, wm);
+                },
+              }
+            : undefined,
+        );
         item.rec.mounts.delete(item.att.id);
       }
 
-      const watermarks = new Map<VolumeId, bigint>();
       const ids = this.acquisitionOrder.toReversed();
       for (const volumeId of ids) {
-        const wm = await this.syncAndReleaseDetachedVolume(volumeId);
+        const existingWm = watermarks.get(volumeId);
+        const wm = await this.releaseDetachedVolume(volumeId, existingWm);
         watermarks.set(volumeId, wm);
       }
       return watermarks;
@@ -289,23 +305,35 @@ export class VolumeCoordinator {
     newlyAcquired: readonly OwnedVolumeRecord[],
     totalHandles: number,
   ): Promise<void> {
+    // Only remove mount records that ACTUALLY unmount cleanly; keep any busy mount & its lease live!
     for (let i = addedMounts.length - 1; i >= 0; i--) {
       const entry = addedMounts[i]!;
-      await this.engine.unmount(entry.mountId).catch(() => {});
-      entry.rec.mounts.delete(entry.mountId);
+      try {
+        await this.engine.unmount(entry.mountId);
+        entry.rec.mounts.delete(entry.mountId);
+      } catch {
+        // Mount became busy before rollback could unwind it — retain attachment, lease & handle charge!
+      }
     }
-    let releasedHandles = 0;
+    let retainedHandles = 0;
     for (let i = newlyAcquired.length - 1; i >= 0; i--) {
       const rec = newlyAcquired[i]!;
-      this.owned.delete(rec.volumeId);
-      const ordIdx = this.acquisitionOrder.lastIndexOf(rec.volumeId);
-      if (ordIdx >= 0) this.acquisitionOrder.splice(ordIdx, 1);
-      await rec.lease.releaseLease().catch(() => {});
-      releasedHandles += rec.reservedHandles;
+      if (rec.mounts.size > 0) {
+        retainedHandles += rec.reservedHandles;
+        continue;
+      }
+      try {
+        await rec.lease.releaseLease();
+        this.owned.delete(rec.volumeId);
+        const ordIdx = this.acquisitionOrder.lastIndexOf(rec.volumeId);
+        if (ordIdx >= 0) this.acquisitionOrder.splice(ordIdx, 1);
+      } catch {
+        retainedHandles += rec.reservedHandles;
+      }
     }
-    const unacquiredHandles = totalHandles - releasedHandles;
-    if (releasedHandles + unacquiredHandles > 0) {
-      this.handleBudget?.release(releasedHandles + unacquiredHandles);
+    const releasableHandles = totalHandles - retainedHandles;
+    if (releasableHandles > 0) {
+      this.handleBudget?.release(releasableHandles);
     }
   }
 
@@ -313,21 +341,41 @@ export class VolumeCoordinator {
     const rec = this.owned.get(volumeId);
     if (!rec) throw new VfsErrnoError(Errno.ENOENT, `Volume ${volumeId} is not owned`);
     const attachments = Array.from(rec.mounts.values()).sort((a, b) => b.depth - a.depth);
-    for (const att of attachments) {
-      // Strict unmount: fails EBUSY if child mounts or open OFDs/rooted handles still exist!
-      await this.engine.unmount(att.id);
+    let syncedWatermark: bigint | undefined;
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i]!;
+      const isLast = i === attachments.length - 1;
+      // Strict unmount: fails EBUSY if child mounts or open handles exist; syncs BEFORE driver.release()!
+      await this.engine.unmount(
+        att.id,
+        isLast
+          ? {
+              beforeDriverRelease: async () => {
+                syncedWatermark = rec.lease.syncBeforeRelease
+                  ? await rec.lease.syncBeforeRelease()
+                  : 0n;
+              },
+            }
+          : undefined,
+      );
       rec.mounts.delete(att.id);
     }
-    return this.syncAndReleaseDetachedVolume(volumeId);
+    return this.releaseDetachedVolume(volumeId, syncedWatermark);
   }
 
-  private async syncAndReleaseDetachedVolume(volumeId: VolumeId): Promise<bigint> {
+  private async releaseDetachedVolume(
+    volumeId: VolumeId,
+    alreadySyncedWatermark: bigint | undefined,
+  ): Promise<bigint> {
     const rec = this.owned.get(volumeId);
     if (!rec) throw new VfsErrnoError(Errno.ENOENT, `Volume ${volumeId} is not owned`);
     if (rec.mounts.size > 0) {
       throw new VfsErrnoError(Errno.EBUSY, `Volume ${volumeId} still has mounted attachments`);
     }
-    const watermark = rec.lease.syncBeforeRelease ? await rec.lease.syncBeforeRelease() : 0n;
+    let watermark = alreadySyncedWatermark;
+    if (watermark === undefined) {
+      watermark = rec.lease.syncBeforeRelease ? await rec.lease.syncBeforeRelease() : 0n;
+    }
     await rec.lease.releaseLease();
     this.owned.delete(volumeId);
     const ordIdx = this.acquisitionOrder.lastIndexOf(volumeId);

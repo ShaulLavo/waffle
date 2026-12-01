@@ -823,17 +823,30 @@ export class VfsGuestClient {
     return reply;
   }
 
-  private ackReadFrame(inc: number, expectedSeq: number, onBytes: (len: number) => void): void {
+  private ackReadFrame(
+    inc: number,
+    expectedSeq: number,
+    onChunk: (chunk: Uint8Array) => void,
+  ): boolean {
     this.assertOwnerLive();
     this.assertFrameMatch(inc, expectedSeq);
     const len = Math.max(
       0,
       Math.min(LANE_PAYLOAD_BYTES, Atomics.load(this.view.ctrl, WORD_FRAME_LEN)),
     );
-    onBytes(len);
+    const copy = this.view.payload.slice(0, len);
     Atomics.store(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
-    Atomics.store(this.view.ctrl, WORD_STATE, LaneState.IN_PROGRESS);
+    // Mutually exclusive CAS so guest ACK can never overwrite a concurrent terminal DONE/OWNER_LOST!
+    const prev = Atomics.compareExchange(
+      this.view.ctrl,
+      WORD_STATE,
+      LaneState.FRAME_TO_GUEST,
+      LaneState.IN_PROGRESS,
+    );
+    if (prev !== LaneState.FRAME_TO_GUEST) return false;
+    onChunk(copy);
     this.ringDoorbell();
+    return true;
   }
 
   private collectReadChunksSync(inc: number): Uint8Array[] {
@@ -843,7 +856,7 @@ export class VfsGuestClient {
       const st = this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.ackReadFrame(inc, seq++, (len) => chunks.push(this.view.payload.slice(0, len)));
+      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) break;
     }
     const term = this.unwrapSimple(this.collectTerminalReply(inc));
     if (term.payload.byteLength > 0) chunks.push(term.payload);
@@ -857,7 +870,7 @@ export class VfsGuestClient {
       const st = await this.waitForNonActiveAsync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.ackReadFrame(inc, seq++, (len) => chunks.push(this.view.payload.slice(0, len)));
+      if (!this.ackReadFrame(inc, seq++, (chunk) => chunks.push(chunk))) break;
     }
     const term = this.unwrapSimple(this.collectTerminalReply(inc));
     if (term.payload.byteLength > 0) chunks.push(term.payload);
@@ -883,9 +896,10 @@ export class VfsGuestClient {
       const st = this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.ackReadFrame(inc, seq++, (len) =>
-        scatterIntoIovecs(this.view.payload, len, iovecs, cursor),
+      const acked = this.ackReadFrame(inc, seq++, (chunk) =>
+        scatterIntoIovecs(chunk, chunk.byteLength, iovecs, cursor),
       );
+      if (!acked) break;
     }
     return this.finishReadIovecs(inc, iovecs, cursor);
   }
@@ -900,9 +914,10 @@ export class VfsGuestClient {
       const st = await this.waitForNonActiveAsync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.ackReadFrame(inc, seq++, (len) =>
-        scatterIntoIovecs(this.view.payload, len, iovecs, cursor),
+      const acked = this.ackReadFrame(inc, seq++, (chunk) =>
+        scatterIntoIovecs(chunk, chunk.byteLength, iovecs, cursor),
       );
+      if (!acked) break;
     }
     return this.finishReadIovecs(inc, iovecs, cursor);
   }
@@ -912,14 +927,22 @@ export class VfsGuestClient {
     expectedSeq: number,
     iovecs: readonly Uint8Array[],
     cursor: IovecCursor,
-  ): void {
+  ): boolean {
     this.assertOwnerLive();
     this.assertFrameMatch(inc, expectedSeq);
     const nextLen = gatherFromIovecs(iovecs, cursor, this.view.payload, LANE_PAYLOAD_BYTES);
     Atomics.store(this.view.ctrl, WORD_FRAME_LEN, nextLen);
     Atomics.store(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
-    Atomics.store(this.view.ctrl, WORD_STATE, LaneState.FRAME_FROM_GUEST);
+    // Mutually exclusive CAS so guest input frame can never overwrite concurrent terminal DONE!
+    const prev = Atomics.compareExchange(
+      this.view.ctrl,
+      WORD_STATE,
+      LaneState.FRAME_TO_GUEST,
+      LaneState.FRAME_FROM_GUEST,
+    );
+    if (prev !== LaneState.FRAME_TO_GUEST) return false;
     this.ringDoorbell();
+    return true;
   }
 
   private beginWriteStream(
@@ -959,7 +982,7 @@ export class VfsGuestClient {
       const st = this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.sendNextWriteFrame(inc, seq++, iovecs, cursor);
+      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) break;
     }
     return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
   }
@@ -978,7 +1001,7 @@ export class VfsGuestClient {
       const st = await this.waitForNonActiveAsync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       if (st !== LaneState.FRAME_TO_GUEST) break;
-      this.sendNextWriteFrame(inc, seq++, iovecs, cursor);
+      if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) break;
     }
     return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
   }
