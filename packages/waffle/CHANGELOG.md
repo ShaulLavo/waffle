@@ -1,5 +1,11 @@
 # @waffle-os/runtime
 
+## 0.0.167
+
+### Patch Changes
+
+- 705fe30: Classify directories opened via Node WASI `path_open` without `O_DIRECTORY` using `fd_fdstat_get` so `DescriptorTable` records them as `directory` rather than `file`.
+
 ## 0.0.166
 
 ### Patch Changes
