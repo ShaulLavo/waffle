@@ -77,6 +77,7 @@ export type MountSpec = { readonly createMountPoint?: boolean } & (
       readonly type: "tmpfs";
       readonly maxBytes?: number;
       readonly rootMode?: number;
+      readonly allowSharedMapping?: boolean;
     }
   | {
       readonly at: BytePath;

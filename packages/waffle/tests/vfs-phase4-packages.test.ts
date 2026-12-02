@@ -22,6 +22,7 @@ import {
 import type { AcquiredVolumeLease, VolumeLeaseProvider } from "../vfs/ownership/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
 import { createVfsRuntime } from "../vfs/public/index.js";
+import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext, type VolumeId } from "../vfs/types.js";
 import { makeConstWasm, runConstModule } from "./vfs-test-helpers.js";
@@ -586,6 +587,335 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
       await serverSock2.close();
     } finally {
       await processTable.exitAll();
+    }
+  });
+
+  test("Round 2 regressions: diskfs orphan-clear & multi-placeholder nlink, stage reads/EXDEV, shm budget/revision-fence, rollback opId, predecessor GC, and strict offline closure", async () => {
+    const disks = new Map<VolumeId, FaultingMemoryDisk>([
+      ["r2-disk-vol", new FaultingMemoryDisk()],
+      ["r2-wpkg-vol", new FaultingMemoryDisk()],
+    ]);
+    const drivers = new Map<VolumeId, DiskfsDriver>();
+    const leaseProvider = makeMemoryLeaseProvider(disks, drivers);
+
+    // 1. Diskfs orphan clear + multi-placeholder hardlink nlink + stage reads + EXDEV + tmpfs metadataSeq
+    const rt1 = await createVfsRuntime(
+      {
+        mounts: [
+          { at: "/", type: "tmpfs" },
+          { at: "/sys", type: "diskfs", workspace: "r2-disk-vol", createMountPoint: true },
+        ],
+      },
+      { leaseProvider },
+    );
+    const rootTmp = await rt1.filesystem.root("/");
+    const sysRoot = await rt1.filesystem.root("/sys");
+    try {
+      // Create sealed store file on diskfs
+      const sf = await sysRoot.stageFile({ mode: 0o644 });
+      await sf.write(enc.encode("sealed-shared-payload"));
+      await sf.finish();
+      await sf.seal();
+      await sysRoot.replaceFile("store-obj", sf, {
+        exclusive: true,
+        durability: "durable",
+        operation: "r2-store-obj",
+      });
+      const origStat = await sysRoot.stat("store-obj", { follow: false });
+
+      // Stage two external linkFrom placeholders `a` and `b` + stage-local hardlink `c` -> `a`
+      const ts = await sysRoot.stageTree();
+      await ts.root.linkFrom(sysRoot, "store-obj", "a");
+      await ts.root.linkFrom(sysRoot, "store-obj", "b");
+      await ts.root.linkFrom(ts.root, "a", "c");
+
+      // Cross-mount linkFrom from rootTmp into diskfs TreeStage must fail EXDEV
+      await expectErrno(ts.root.linkFrom(rootTmp, ".", "cross"), Errno.EXDEV);
+
+      // Stage reads on `a` must resolve real linked bytes and fileIdentity
+      const stagedStat = await ts.root.stat("a", { follow: false });
+      expect(stagedStat.size).toBe(21n);
+      expect(stagedStat.version.file).toBe(origStat.version.file);
+      const stagedRead = await ts.root.readFile("a");
+      expect(dec.decode(stagedRead.bytes)).toBe("sealed-shared-payload");
+
+      // Unlink the last external name WHILE TreeStage holds its pin -> creates open orphan!
+      await sysRoot.unlink("store-obj");
+      const sealed = await ts.seal();
+      await sysRoot.publishTree("pub-tree", sealed, {
+        exclusive: true,
+        durability: "durable",
+        operation: "r2-pub-tree",
+      });
+    } finally {
+      await rootTmp.close();
+      await sysRoot.close();
+      await rt1.dispose();
+    }
+
+    // Reopen diskfs (triggers crash recovery orphan sweep!) and verify inode survived with exact nlink === 3n!
+    const rt1b = await createVfsRuntime(
+      {
+        mounts: [
+          { at: "/", type: "tmpfs" },
+          { at: "/sys", type: "diskfs", workspace: "r2-disk-vol", createMountPoint: true },
+        ],
+      },
+      { leaseProvider },
+    );
+    const sys1b = await rt1b.filesystem.root("/sys");
+    try {
+      const stA = await sys1b.stat("pub-tree/a", { follow: false });
+      const stB = await sys1b.stat("pub-tree/b", { follow: false });
+      const stC = await sys1b.stat("pub-tree/c", { follow: false });
+      expect(stA.ino).toBe(stB.ino);
+      expect(stB.ino).toBe(stC.ino);
+      expect(stA.nlink).toBe(3n);
+      expect(dec.decode((await sys1b.readFile("pub-tree/c")).bytes)).toBe("sealed-shared-payload");
+
+      // Tmpfs external link updates metadataVersion so pre-publish ifVersion fails ESTALE
+      const tmpRoot = await rt1b.filesystem.root("/");
+      try {
+        const tf = await tmpRoot.stageFile({ mode: 0o644 });
+        await tf.write(enc.encode("tmp-sealed"));
+        await tf.finish();
+        await tf.seal();
+        await tmpRoot.replaceFile("t-obj", tf, {
+          exclusive: true,
+          durability: "visible",
+          operation: "r2-tmp-obj",
+        });
+        const beforeLink = await tmpRoot.stat("t-obj", { follow: false });
+        const tmpStage = await tmpRoot.stageTree();
+        await tmpStage.root.linkFrom(tmpRoot, "t-obj", "x");
+        const tmpSealed = await tmpStage.seal();
+        await tmpRoot.publishTree("t-pub", tmpSealed, {
+          exclusive: true,
+          durability: "visible",
+          operation: "r2-tmp-pub",
+        });
+        const afterLink = await tmpRoot.stat("t-obj", { follow: false });
+        expect(afterLink.version.metadata).not.toBe(beforeLink.version.metadata);
+      } finally {
+        await tmpRoot.close();
+      }
+    } finally {
+      await sys1b.close();
+      await rt1b.dispose();
+    }
+
+    // 2. Shared-memory promotion budget accounting, failed mmap non-mutation, and immutable revision rejection
+    const budget = new TmpfsBudget(64 * 1024);
+    const runDriver = new TmpfsDriver({ budget, allowSharedMapping: true });
+    const shmEngine = new VfsEngine();
+    await shmEngine.mount({ at: "/", driver: new TmpfsDriver() });
+    await shmEngine.mount({ at: "/run", driver: runDriver, createMountPoint: true });
+    const shmProcs = new KernelProcessTable(shmEngine);
+    const p = shmProcs.createProcess({ pid: 901 });
+    const baselineBudget = budget.used;
+    try {
+      const f = await shmEngine.openPath(
+        "/run/bud-test",
+        { access: "readwrite", create: true, mode: 0o755 },
+        ROOT_CALLER,
+      );
+      await f.write(makeConstWasm(7), { offset: 0n });
+      const fd = p.fds.install(new CanonicalOfd({ kind: "vfs", file: f }));
+
+      // Out-of-range MAP_SHARED must throw EINVAL WITHOUT promoting the file
+      await expectErrno(
+        mapProcessDescriptor(p.fds.require(fd), {
+          offset: 0n,
+          length: 9999,
+          prot: MappingProt.READ | MappingProt.WRITE,
+          flags: MappingFlags.SHARED,
+        }),
+        Errno.EINVAL,
+      );
+      // Still unpromoted -> openRevision succeeds!
+      const runRoot = await shmEngine.openRoot("/run");
+      try {
+        const revBefore = await runRoot.openRevision("bud-test");
+        await revBefore.close();
+
+        // Valid MAP_SHARED promotes and keeps bytes charged against TmpfsBudget!
+        const map = await mapProcessDescriptor(p.fds.require(fd), {
+          offset: 0n,
+          length: 36,
+          prot: MappingProt.READ | MappingProt.WRITE,
+          flags: MappingFlags.SHARED,
+        });
+        expect(budget.used).toBeGreaterThanOrEqual(36);
+
+        // Promoted shared memory rejects immutable revision & executable admission!
+        await expectErrno(runRoot.openRevision("bud-test"), Errno.ENOTSUP);
+        const cache = new VfsCompileCache();
+        await expectErrno(
+          cache.admitExecutable(shmEngine, "/run/bud-test", ROOT_CALLER),
+          Errno.ENOTSUP,
+        );
+
+        // Ordinary read() and MAP_PRIVATE still work cleanly on promoted file
+        const priv = await mapProcessDescriptor(p.fds.require(fd), {
+          offset: 0n,
+          length: 12,
+          prot: MappingProt.READ,
+          flags: MappingFlags.PRIVATE,
+        });
+        expect(priv.view.byteLength).toBe(12);
+        priv.unmap();
+
+        // Unlinking + closing while mapped keeps budget charged until unmap()!
+        await runRoot.unlink("bud-test");
+        await p.fds.close(fd);
+        expect(budget.used).toBe(baselineBudget + 36);
+        map.unmap();
+        expect(budget.used).toBe(baselineBudget);
+      } finally {
+        await runRoot.close();
+      }
+    } finally {
+      await shmProcs.exitAll();
+    }
+
+    // 3. Fresh manager rollback without opId collision, ownership/symlink validation, pre-CAS entrypoint check,
+    //    actual predecessor protection in GC, and strict offline readiness + surviving-receipt missing-active
+    const rt2 = await createVfsRuntime(
+      {
+        mounts: [
+          { at: "/", type: "tmpfs" },
+          { at: "/sys", type: "diskfs", workspace: "r2-wpkg-vol", createMountPoint: true },
+        ],
+      },
+      { leaseProvider },
+    );
+    const wpkgRoot = await rt2.filesystem.root("/sys");
+    try {
+      const mgrA = new WpkgGenerationManager(wpkgRoot, { durability: "durable" });
+      // Reject non-zero uid and escaping symlinks
+      await expectErrno(
+        mgrA.prepareGeneration({
+          generationId: "bad-uid",
+          packages: [{ name: "p", version: "1.0" }],
+          files: [{ path: "bin/a", bytes: enc.encode("x"), mode: 0o644, uid: 1000 }],
+        }),
+        Errno.EPERM,
+      );
+      await expectErrno(
+        mgrA.prepareGeneration({
+          generationId: "bad-sym",
+          packages: [{ name: "p", version: "1.0" }],
+          files: [{ path: "bin/a", bytes: enc.encode("x"), mode: 0o644 }],
+          symlinks: [{ path: "bin/esc", target: "../../outside" }],
+        }),
+        Errno.EPERM,
+      );
+
+      await mgrA.prepareGeneration({
+        generationId: "gen-A",
+        packages: [{ name: "app", version: "1.0" }],
+        files: [{ path: "bin/app.wasm", bytes: makeConstWasm(1), mode: 0o755 }],
+        createdAt: 100,
+      });
+      await mgrA.prepareGeneration({
+        generationId: "gen-B",
+        packages: [{ name: "app", version: "2.0" }],
+        files: [{ path: "bin/app.wasm", bytes: makeConstWasm(2), mode: 0o755 }],
+        createdAt: 200,
+      });
+
+      // Pre-CAS entrypoint check: incompatible `/bin` directory fails WITHOUT activating `.wpkg/active`
+      await wpkgRoot.mkdir("bin", { mode: 0o755 });
+      await expectErrno(mgrA.activateGeneration("gen-A"), Errno.EEXIST);
+      expect(await mgrA.getActiveGenerationId()).toBeUndefined();
+      await wpkgRoot.rmdir("bin");
+
+      // Activate A -> B, then use a FRESH manager instance to roll back to A (must NOT collide opId!)
+      await mgrA.activateGeneration("gen-A");
+      await mgrA.activateGeneration("gen-B");
+      const mgrFresh = new WpkgGenerationManager(wpkgRoot, { durability: "durable" });
+      await mgrFresh.rollbackGeneration("gen-A");
+      expect(await mgrFresh.getActiveGenerationId()).toBe("gen-A");
+
+      // Activate B again (predecessor = A), prepare newer inactive C, run default GC -> MUST keep A & retire C!
+      await mgrFresh.activateGeneration("gen-B");
+      await mgrFresh.prepareGeneration({
+        generationId: "gen-C",
+        packages: [{ name: "app", version: "3.0" }],
+        files: [{ path: "bin/app.wasm", bytes: makeConstWasm(3), mode: 0o755 }],
+        createdAt: 999,
+      });
+      const gcRes = await mgrFresh.gcGenerations();
+      expect(gcRes.retainedGenerations).toContain("gen-A");
+      expect(gcRes.retainedGenerations).toContain("gen-B");
+      expect(gcRes.retiredGenerations).toContain("gen-C");
+
+      // Strict offline readiness: reject incomplete asset roles and explicit coopCoepVerified: false
+      const assets = new Map<string, Uint8Array>([
+        ["/", enc.encode("<html>")],
+        ["/rt.js", enc.encode("rt")],
+        ["/wk.js", enc.encode("wk")],
+      ]);
+      const store: OfflineAssetStore = { readAsset: async (u) => assets.get(u) };
+      await expectErrno(
+        prepareOfflineReadyReceipt({
+          root: wpkgRoot,
+          manager: mgrFresh,
+          assetStore: store,
+          assets: [{ url: "/", role: "shell" }],
+          buildId: "b1",
+          abi: "wasi1",
+          crossOriginIsolated: true,
+        }),
+        Errno.EINVAL,
+      );
+      await expectErrno(
+        prepareOfflineReadyReceipt({
+          root: wpkgRoot,
+          manager: mgrFresh,
+          assetStore: store,
+          assets: [
+            { url: "/", role: "shell" },
+            { url: "/rt.js", role: "runtime" },
+            { url: "/wk.js", role: "worker" },
+          ],
+          buildId: "b1",
+          abi: "wasi1",
+          crossOriginIsolated: true,
+          coopCoepVerified: false,
+        }),
+        Errno.EPERM,
+      );
+
+      // Issue valid offline receipt, then remove ONLY `.wpkg/active` -> invalidated (`missingState: false`), NOT eviction!
+      await prepareOfflineReadyReceipt({
+        root: wpkgRoot,
+        manager: mgrFresh,
+        assetStore: store,
+        assets: [
+          { url: "/", role: "shell" },
+          { url: "/rt.js", role: "runtime" },
+          { url: "/wk.js", role: "worker" },
+        ],
+        buildId: "b1",
+        abi: "wasi1",
+        crossOriginIsolated: true,
+      });
+      await wpkgRoot.unlink(".wpkg/active");
+      const missingActive = await verifyOfflineReady({
+        root: wpkgRoot,
+        manager: mgrFresh,
+        assetStore: store,
+        expectedBuildId: "b1",
+        expectedAbi: "wasi1",
+        crossOriginIsolated: true,
+      });
+      expect(missingActive.ready).toBe(false);
+      expect(missingActive.missingState).toBe(false);
+      expect(missingActive.reasons).toContain("active-generation-missing");
+    } finally {
+      await wpkgRoot.close();
+      await rt2.dispose();
     }
   });
 });

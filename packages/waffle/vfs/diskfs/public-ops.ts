@@ -5,6 +5,7 @@ import { assertUnsealedDirectory, assertUnsealedForContent } from "../permission
 import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
+  MAX_FILE_SIZE,
   ROOT_CALLER,
   type CommitReceipt,
   type DirectoryCursor,
@@ -22,7 +23,7 @@ import {
   type DiskInode,
 } from "./codec.js";
 import { Sha256Hasher } from "./crc32.js";
-import type { ExtentDisk } from "./disk.js";
+import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
   CorruptDiskError,
   FORMAT_MAJOR_V1,
@@ -51,8 +52,20 @@ import {
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
-function nowNs(): bigint {
+export function nowNs(): bigint {
   return BigInt(Date.now()) * 1_000_000n;
+}
+
+export function assertValidFileRange(offset: bigint, length: bigint): bigint {
+  if (offset < 0n || length < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file offset");
+  const end = offset + length;
+  if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
+  return end;
+}
+
+export function compareWriteItems(a: ExtentWriteBatchItem, b: ExtentWriteBatchItem): number {
+  if (a.address.extent !== b.address.extent) return a.address.extent - b.address.extent;
+  return a.address.block - b.address.block;
 }
 
 export type VolumeBootstrapResult =
@@ -481,6 +494,25 @@ async function rekeyStageBlocks(
   return copiedBlocks * BigInt(BLOCK_SIZE / 512);
 }
 
+function encodeReplaceSymlinkExtra(
+  targetBytes: Uint8Array,
+  options: { readonly exclusive?: boolean; readonly expectEntry?: EntryVersion },
+): Uint8Array {
+  const casParts = [
+    options.exclusive ? "1" : "0",
+    options.expectEntry?.file ?? "",
+    options.expectEntry?.entry ?? "",
+    options.expectEntry?.content ?? "",
+    options.expectEntry?.metadata ?? "",
+  ].join("\0");
+  const casBytes = opBindingEncoder.encode(casParts);
+  const out = new Uint8Array(4 + targetBytes.byteLength + casBytes.byteLength);
+  new DataView(out.buffer).setUint32(0, targetBytes.byteLength, true);
+  out.set(targetBytes, 4);
+  out.set(casBytes, 4 + targetBytes.byteLength);
+  return out;
+}
+
 /** Atomically replace a symlink entry (never following final name) and persist a durable receipt. */
 export async function applyDiskfsReplaceSymlinkWithReceipt(
   host: DiskfsStageHost,
@@ -499,7 +531,7 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     "replaceSymlink",
     parentIno,
     name,
-    targetBytes,
+    encodeReplaceSymlinkExtra(targetBytes, options),
     options.linkChainTag,
   );
   if (options.opId !== undefined) {
@@ -622,11 +654,13 @@ export async function applyDiskfsPublishSealedTree(
   }
 
   const copiedNonDirs = new Map<InodeId, DiskInode>();
+  const destInodesByDestId = new Map<InodeId, DiskInode>();
   const rootDirNode = await copyTmpfsDirToDiskfsSealed(
     host,
     source,
     source.rootInode,
     copiedNonDirs,
+    destInodesByDestId,
     options.externalLinks,
   );
   const entrySeq = await host.attachEntry(parent, name, rootDirNode);
@@ -719,6 +753,7 @@ async function copyTmpfsDirToDiskfsSealed(
   source: TmpfsDriver,
   srcDirIno: InodeId,
   copiedNonDirs: Map<InodeId, DiskInode>,
+  destInodesByDestId: Map<InodeId, DiskInode>,
   externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>,
 ): Promise<DiskInode> {
   const srcRec = await source.getattr(ROOT_CALLER, srcDirIno);
@@ -754,6 +789,7 @@ async function copyTmpfsDirToDiskfsSealed(
         source,
         childRec,
         copiedNonDirs,
+        destInodesByDestId,
         externalLinks,
       );
       await host.attachEntry(dirNode, entry.name, childNode);
@@ -774,20 +810,37 @@ async function copyTmpfsNodeToDiskfsSealed(
   source: TmpfsDriver,
   srcRec: InodeRecord,
   copiedNonDirs: Map<InodeId, DiskInode>,
+  destInodesByDestId: Map<InodeId, DiskInode>,
   externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>,
 ): Promise<DiskInode> {
   if (srcRec.kind === "directory") {
-    return copyTmpfsDirToDiskfsSealed(host, source, srcRec.ino, copiedNonDirs, externalLinks);
+    return copyTmpfsDirToDiskfsSealed(
+      host,
+      source,
+      srcRec.ino,
+      copiedNonDirs,
+      destInodesByDestId,
+      externalLinks,
+    );
   }
   const existing = copiedNonDirs.get(srcRec.ino);
   if (existing) {
-    existing.nlink++;
-    await host.putInode(existing);
-    return existing;
+    const canonical = destInodesByDestId.get(existing.ino) ?? existing;
+    canonical.nlink++;
+    canonical.ctimeNs = nowNs();
+    canonical.metadataVersion++;
+    await host.putInode(canonical);
+    return canonical;
   }
   const extLink = externalLinks?.get(srcRec.ino);
   if (extLink) {
-    return linkExistingSealedDiskInode(host, srcRec.ino, extLink, copiedNonDirs);
+    return linkExistingSealedDiskInode(
+      host,
+      srcRec.ino,
+      extLink,
+      copiedNonDirs,
+      destInodesByDestId,
+    );
   }
 
   const now = nowNs();
@@ -850,10 +903,15 @@ async function linkExistingSealedDiskInode(
   srcIno: InodeId,
   extLink: SealedExternalLinkRef,
   copiedNonDirs: Map<InodeId, DiskInode>,
+  destInodesByDestId: Map<InodeId, DiskInode>,
 ): Promise<DiskInode> {
-  const target = await host.requireInode(extLink.targetIno).catch(() => {
-    throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode no longer exists");
-  });
+  let target = destInodesByDestId.get(extLink.targetIno);
+  if (!target) {
+    target = await host.requireInode(extLink.targetIno).catch(() => {
+      throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode no longer exists");
+    });
+    destInodesByDestId.set(target.ino, target);
+  }
   if (host.toRecord(target).fileIdentity !== extLink.fileIdentity) {
     throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode identity mismatch");
   }
@@ -867,6 +925,13 @@ async function linkExistingSealedDiskInode(
   target.ctimeNs = nowNs();
   target.metadataVersion++;
   await host.putInode(target);
+  // Clear any open-orphan entry in the same transaction so releasing the pin or crash
+  // recovery cannot reclaim an inode that now has a live durable directory link.
+  const orphanKey = encodeU64Key(KeyTag.ORPHAN, target.ino);
+  if (await host.btree.get(host.roots.openOrphans, orphanKey)) {
+    host.roots.openOrphans = await host.btree.delete(host.roots.openOrphans, orphanKey);
+    host.onOrphanRemoved();
+  }
   copiedNonDirs.set(srcIno, target);
   return target;
 }
@@ -913,7 +978,9 @@ export async function reclaimDetachedSubtreeIfDir(
 ): Promise<boolean> {
   const raw = await host.btree.get(host.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
   if (!raw) return true;
-  if (decodeInode(raw).kind !== "directory") {
+  const decoded = decodeInode(raw);
+  if (decoded.nlink > 0n) return true;
+  if (decoded.kind !== "directory") {
     if (host.isInodePinned(ino)) return false;
     await host.deleteInodeAndBlocks(ino);
     return true;

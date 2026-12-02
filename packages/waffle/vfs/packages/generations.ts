@@ -7,6 +7,7 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const STORE_CHUNK_BYTES = 64 * 1024;
 const GENERATION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export interface PackageFileSpec {
   /** Generation-relative path, e.g. `bin/app.wasm` or `usr/share/app/theme.txt`. */
@@ -152,13 +153,82 @@ function normalizeGenerationRelativePath(raw: string): string {
   return joined;
 }
 
+function assertValidMode(mode: number): number {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid file mode ${String(mode)}`);
+  }
+  return mode;
+}
+
+function assertRootOwnership(uid: number | undefined, gid: number | undefined): void {
+  if ((uid !== undefined && uid !== 0) || (gid !== undefined && gid !== 0)) {
+    throw new VfsErrnoError(
+      Errno.EPERM,
+      "Public RootedFilesystem staging supports only root-owned (uid=0, gid=0) package entries",
+    );
+  }
+}
+
+function assertValidSymlinkTargetInGeneration(linkPath: string, target: string): void {
+  if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid symlink target at '${linkPath}'`);
+  }
+  if (target.startsWith("/")) {
+    throw new VfsErrnoError(
+      Errno.EPERM,
+      `Absolute symlink target '${target}' at '${linkPath}' escapes sealed generation closure`,
+    );
+  }
+  const parentParts = linkPath.split("/").slice(0, -1);
+  let depth = parentParts.length;
+  for (const seg of target.split("/")) {
+    if (seg.length === 0 || seg === ".") continue;
+    if (seg === "..") {
+      depth--;
+      if (depth < 0) {
+        throw new VfsErrnoError(
+          Errno.EPERM,
+          `Symlink target '${target}' at '${linkPath}' escapes sealed generation root`,
+        );
+      }
+      continue;
+    }
+    depth++;
+  }
+}
+
+function registerPathWithoutConflicts(
+  path: string,
+  leafPaths: Set<string>,
+  dirPrefixes: Set<string>,
+): void {
+  if (leafPaths.has(path) || dirPrefixes.has(path)) {
+    throw new VfsErrnoError(Errno.EEXIST, `Conflicting or duplicate generation path '${path}'`);
+  }
+  const parts = path.split("/");
+  let prefix = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    prefix = i === 0 ? parts[i]! : `${prefix}/${parts[i]!}`;
+    if (leafPaths.has(prefix)) {
+      throw new VfsErrnoError(
+        Errno.ENOTDIR,
+        `Path '${path}' conflicts with non-directory ancestor '${prefix}'`,
+      );
+    }
+    dirPrefixes.add(prefix);
+  }
+  leafPaths.add(path);
+}
+
 /**
  * Compute store object ID incorporating BOTH SHA-256 content digest AND sealed attributes
  * (mode, uid, gid) so identical bytes with different execute bits never share one inode (Spec §11.1).
  */
 export function computeStoreObjectId(sha256: string, mode: number, uid = 0, gid = 0): string {
-  const modeOctal = (mode & 0o7777).toString(8).padStart(4, "0");
-  return `${sha256.toLowerCase()}-m${modeOctal}-u${uid >>> 0}-g${gid >>> 0}`;
+  const validMode = assertValidMode(mode);
+  assertRootOwnership(uid, gid);
+  const modeOctal = validMode.toString(8).padStart(4, "0");
+  return `${sha256.toLowerCase()}-m${modeOctal}-u0-g0`;
 }
 
 function computeClosureDigest(
@@ -244,21 +314,107 @@ async function writeChunkedToStage(
   }
 }
 
+function parseManifestPackage(item: unknown): { readonly name: string; readonly version: string } {
+  if (!item || typeof item !== "object") {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid package record in manifest.json");
+  }
+  const rec = item as Record<string, unknown>;
+  if (
+    typeof rec.name !== "string" ||
+    rec.name.length === 0 ||
+    typeof rec.version !== "string" ||
+    rec.version.length === 0
+  ) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid package name/version in manifest.json");
+  }
+  return { name: rec.name, version: rec.version };
+}
+
+function parseManifestFile(
+  item: unknown,
+  leafPaths: Set<string>,
+  dirPrefixes: Set<string>,
+): GenerationManifestFile {
+  if (!item || typeof item !== "object") {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid file record in manifest.json");
+  }
+  const rec = item as Record<string, unknown>;
+  if (
+    typeof rec.path !== "string" ||
+    typeof rec.objectId !== "string" ||
+    typeof rec.sha256 !== "string" ||
+    typeof rec.mode !== "number" ||
+    typeof rec.size !== "number"
+  ) {
+    throw new VfsErrnoError(Errno.EINVAL, "Malformed file entry in manifest.json");
+  }
+  const path = normalizeGenerationRelativePath(rec.path);
+  if (!SHA256_HEX_RE.test(rec.sha256)) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid sha256 in manifest.json for '${path}'`);
+  }
+  const mode = assertValidMode(rec.mode);
+  if (!Number.isSafeInteger(rec.size) || rec.size < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid size in manifest.json for '${path}'`);
+  }
+  if (rec.objectId !== computeStoreObjectId(rec.sha256, mode, 0, 0)) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid objectId in manifest.json for '${path}'`);
+  }
+  registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
+  return { path, objectId: rec.objectId, sha256: rec.sha256, mode, size: rec.size };
+}
+
+function parseManifestSymlink(
+  item: unknown,
+  leafPaths: Set<string>,
+  dirPrefixes: Set<string>,
+): PackageSymlinkSpec {
+  if (!item || typeof item !== "object") {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid symlink record in manifest.json");
+  }
+  const rec = item as Record<string, unknown>;
+  if (typeof rec.path !== "string" || typeof rec.target !== "string") {
+    throw new VfsErrnoError(Errno.EINVAL, "Malformed symlink entry in manifest.json");
+  }
+  const path = normalizeGenerationRelativePath(rec.path);
+  assertValidSymlinkTargetInGeneration(path, rec.target);
+  registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
+  return { path, target: rec.target };
+}
+
 function parseGenerationManifest(bytes: Uint8Array): GenerationManifest {
-  const parsed = JSON.parse(dec.decode(bytes)) as Partial<GenerationManifest>;
+  const parsed = JSON.parse(dec.decode(bytes)) as Record<string, unknown> | null;
   if (
     !parsed ||
+    typeof parsed !== "object" ||
     parsed.schema !== 1 ||
     typeof parsed.generationId !== "string" ||
     typeof parsed.createdAt !== "number" ||
+    !Number.isFinite(parsed.createdAt) ||
     !Array.isArray(parsed.packages) ||
     !Array.isArray(parsed.files) ||
     !Array.isArray(parsed.symlinks) ||
-    typeof parsed.closureDigest !== "string"
+    typeof parsed.closureDigest !== "string" ||
+    !SHA256_HEX_RE.test(parsed.closureDigest)
   ) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid generation manifest.json");
   }
-  return parsed as GenerationManifest;
+  assertValidGenerationId(parsed.generationId);
+  const leafPaths = new Set<string>();
+  const dirPrefixes = new Set<string>();
+  const packages = parsed.packages.map((item) => parseManifestPackage(item));
+  const files = parsed.files.map((item) => parseManifestFile(item, leafPaths, dirPrefixes));
+  const symlinks = parsed.symlinks.map((item) =>
+    parseManifestSymlink(item, leafPaths, dirPrefixes),
+  );
+  return {
+    schema: 1,
+    generationId: parsed.generationId,
+    createdAt: parsed.createdAt,
+    packages,
+    files,
+    symlinks,
+    closureDigest: parsed.closureDigest,
+  };
 }
 
 function generationIdFromActiveLink(targetBytes: Uint8Array): string {
@@ -281,6 +437,7 @@ export class WpkgGenerationManager {
   private readonly root: RootedFilesystem;
   private readonly durability: Durability;
   private readonly manageEntrypointSymlinks: boolean;
+  private readonly instanceNonce = crypto.randomUUID().slice(0, 8);
   private opCounter = 0;
 
   constructor(root: RootedFilesystem, options: WpkgGenerationManagerOptions = {}) {
@@ -291,7 +448,7 @@ export class WpkgGenerationManager {
 
   private nextOpId(prefix: string): string {
     this.opCounter++;
-    return `${prefix}-${this.opCounter}`;
+    return `${prefix}-${this.instanceNonce}-${this.opCounter}`;
   }
 
   /** Serialize activation, preparation, rollback, and GC through `/.wpkg/lock` (Spec §11.1). */
@@ -321,6 +478,17 @@ export class WpkgGenerationManager {
       throw new VfsErrnoError(Errno.EINVAL, ".wpkg/active is not a symlink");
     }
     return generationIdFromActiveLink(await this.root.readlink(".wpkg/active"));
+  }
+
+  /** Return the durably recorded immediate predecessor generation ID from `.wpkg/previous`, if any. */
+  async getPreviousGenerationId(): Promise<string | undefined> {
+    const st = await statOrUndefined(this.root, ".wpkg/previous", false);
+    if (!st || st.kind !== "symlink") return undefined;
+    try {
+      return generationIdFromActiveLink(await this.root.readlink(".wpkg/previous"));
+    } catch {
+      return undefined;
+    }
   }
 
   /** Read and parse `manifest.json` from a published generation directory. */
@@ -381,13 +549,29 @@ export class WpkgGenerationManager {
   /** Verify that a generation directory is sealed and every declared file/symlink matches its digest. */
   async verifyGenerationClosure(generationId: string): Promise<ClosureVerificationResult> {
     assertValidGenerationId(generationId);
+    const wpkgStat = await statOrUndefined(this.root, ".wpkg", false);
+    const gensStat = await statOrUndefined(this.root, ".wpkg/generations", false);
     const genPath = `.wpkg/generations/${generationId}`;
     const genStat = await statOrUndefined(this.root, genPath, false);
-    if (!genStat || genStat.kind !== "directory") {
+    if (
+      wpkgStat?.kind !== "directory" ||
+      gensStat?.kind !== "directory" ||
+      genStat?.kind !== "directory"
+    ) {
       return { valid: false, generationId, reasons: ["generation-directory-missing"] };
     }
     const reasons: string[] = [];
     if (!genStat.treeSealed) reasons.push("generation-not-tree-sealed");
+
+    const manifestPath = `${genPath}/manifest.json`;
+    const manifestStat = await statOrUndefined(this.root, manifestPath, false);
+    if (!manifestStat || manifestStat.kind !== "file" || !manifestStat.inodeSealed) {
+      return {
+        valid: false,
+        generationId,
+        reasons: reasons.concat("manifest-unsealed-or-missing"),
+      };
+    }
 
     let manifest: GenerationManifest;
     let manifestDigest: string;
@@ -417,15 +601,39 @@ export class WpkgGenerationManager {
     };
   }
 
+  private async verifySealedAncestors(
+    genPath: string,
+    relPath: string,
+    verifiedDirs: Set<string>,
+    reasons: string[],
+  ): Promise<boolean> {
+    const parts = relPath.split("/");
+    let cur = genPath;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = `${cur}/${parts[i]!}`;
+      if (verifiedDirs.has(cur)) continue;
+      const st = await statOrUndefined(this.root, cur, false);
+      if (!st || st.kind !== "directory" || !st.treeSealed) {
+        reasons.push(`unconfined-ancestor:${relPath}`);
+        return false;
+      }
+      verifiedDirs.add(cur);
+    }
+    return true;
+  }
+
   private async verifyManifestEntries(
     genPath: string,
     manifest: GenerationManifest,
     reasons: string[],
   ): Promise<void> {
+    const verifiedDirs = new Set<string>([genPath]);
     for (const file of manifest.files) {
+      if (!(await this.verifySealedAncestors(genPath, file.path, verifiedDirs, reasons))) continue;
       await this.verifySingleManifestFile(`${genPath}/${file.path}`, file, reasons);
     }
     for (const sym of manifest.symlinks) {
+      if (!(await this.verifySealedAncestors(genPath, sym.path, verifiedDirs, reasons))) continue;
       await this.verifySingleManifestSymlink(`${genPath}/${sym.path}`, sym, reasons);
     }
   }
@@ -441,6 +649,7 @@ export class WpkgGenerationManager {
       return;
     }
     if (!st.inodeSealed) reasons.push(`unsealed-file:${file.path}`);
+    if (st.uid !== 0 || st.gid !== 0) reasons.push(`ownership-mismatch:${file.path}`);
     if ((st.mode & 0o7777) !== (file.mode & 0o7777)) {
       reasons.push(`mode-mismatch:${file.path}`);
     }
@@ -463,6 +672,7 @@ export class WpkgGenerationManager {
       reasons.push(`missing-symlink:${sym.path}`);
       return;
     }
+    if (!st.inodeSealed) reasons.push(`unsealed-symlink:${sym.path}`);
     const actual = dec.decode(await this.root.readlink(fullPath));
     if (actual !== sym.target) {
       reasons.push(`symlink-target-mismatch:${sym.path}`);
@@ -472,31 +682,23 @@ export class WpkgGenerationManager {
   private async prepareGenerationLocked(spec: PackageGenerationSpec): Promise<PreparedGeneration> {
     assertValidGenerationId(spec.generationId);
     const opPrefix = spec.operationPrefix ?? `wpkg-prep-${spec.generationId}`;
-    const seenPaths = new Set<string>();
+    const leafPaths = new Set<string>();
+    const dirPrefixes = new Set<string>();
     const normalizedFiles = spec.files
       .map((file) => {
         const path = normalizeGenerationRelativePath(file.path);
-        if (seenPaths.has(path)) {
-          throw new VfsErrnoError(Errno.EEXIST, `Duplicate generation path '${path}'`);
-        }
-        seenPaths.add(path);
-        return {
-          path,
-          bytes: file.bytes,
-          mode: file.mode & 0o7777,
-          uid: file.uid ?? 0,
-          gid: file.gid ?? 0,
-        };
+        const mode = assertValidMode(file.mode);
+        assertRootOwnership(file.uid, file.gid);
+        registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
+        return { path, bytes: file.bytes, mode, uid: 0, gid: 0 };
       })
       .toSorted((a, b) => compareStrings(a.path, b.path));
 
     const normalizedSymlinks = (spec.symlinks ?? [])
       .map((sym) => {
         const path = normalizeGenerationRelativePath(sym.path);
-        if (seenPaths.has(path)) {
-          throw new VfsErrnoError(Errno.EEXIST, `Duplicate generation path '${path}'`);
-        }
-        seenPaths.add(path);
+        assertValidSymlinkTargetInGeneration(path, sym.target);
+        registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
         return { path, target: sym.target };
       })
       .toSorted((a, b) => compareStrings(a.path, b.path));
@@ -646,7 +848,12 @@ export class WpkgGenerationManager {
         `Existing store entry '${storePath}' is not a sealed file`,
       );
     }
-    if ((stat.mode & 0o7777) !== (expectedMode & 0o7777) || stat.size !== BigInt(expectedSize)) {
+    if (
+      stat.uid !== 0 ||
+      stat.gid !== 0 ||
+      (stat.mode & 0o7777) !== (expectedMode & 0o7777) ||
+      stat.size !== BigInt(expectedSize)
+    ) {
       throw new VfsErrnoError(Errno.EIO, `Existing store entry '${storePath}' metadata mismatch`);
     }
     if ((await hashFileBounded(this.root, storePath)) !== expectedDigest) {
@@ -688,6 +895,19 @@ export class WpkgGenerationManager {
       );
     }
 
+    // Validate and establish stable generation-agnostic entrypoints BEFORE switching `.wpkg/active`
+    // so an incompatible existing `/bin` or `/usr` directory fails before any durable CAS commit.
+    if (this.manageEntrypointSymlinks) {
+      await this.ensureEntrypointSymlink("usr", ".wpkg/active/usr");
+      await this.ensureEntrypointSymlink("bin", ".wpkg/active/bin");
+    }
+
+    // Durably record the actual predecessor generation before switching `.wpkg/active` so default
+    // GC always protects the real rollback target even if newer inactive generations exist.
+    if (previousGenerationId && previousGenerationId !== generationId) {
+      await this.recordPreviousGeneration(previousGenerationId);
+    }
+
     const expectedVersion = options?.expectedActiveVersion ?? activeStat?.version;
     const opId = options?.operation ?? this.nextOpId(`wpkg-activate-${generationId}`);
     const target = `generations/${generationId}`;
@@ -703,11 +923,6 @@ export class WpkgGenerationManager {
           operation: opId,
         });
 
-    if (this.manageEntrypointSymlinks) {
-      await this.ensureEntrypointSymlink("usr", ".wpkg/active/usr");
-      await this.ensureEntrypointSymlink("bin", ".wpkg/active/bin");
-    }
-
     const durableReceipt = publication.durability === "durable" ? publication.receipt : undefined;
     return {
       generationId,
@@ -717,6 +932,27 @@ export class WpkgGenerationManager {
       publication,
       durableReceipt,
     };
+  }
+
+  private async recordPreviousGeneration(previousGenerationId: string): Promise<void> {
+    const prevTarget = `generations/${previousGenerationId}`;
+    const existing = await statOrUndefined(this.root, ".wpkg/previous", false);
+    if (existing) {
+      if (existing.kind !== "symlink") {
+        throw new VfsErrnoError(Errno.EINVAL, ".wpkg/previous is not a symlink");
+      }
+      await this.root.replaceSymlink(".wpkg/previous", prevTarget, {
+        ifVersion: existing.version,
+        durability: this.durability,
+        operation: this.nextOpId(`wpkg-prev-${previousGenerationId}`),
+      });
+      return;
+    }
+    await this.root.replaceSymlink(".wpkg/previous", prevTarget, {
+      exclusive: true,
+      durability: this.durability,
+      operation: this.nextOpId(`wpkg-prev-${previousGenerationId}`),
+    });
   }
 
   private async ensureEntrypointSymlink(name: string, target: string): Promise<void> {
@@ -749,10 +985,23 @@ export class WpkgGenerationManager {
     const retainCount = Math.max(0, Math.floor(options?.retainRollbackCount ?? 1));
     const opPrefix = options?.operationPrefix ?? "wpkg-gc";
     const activeId = await this.getActiveGenerationId();
+    const previousId = await this.getPreviousGenerationId();
     const keepSet = new Set<string>(options?.pinnedGenerationIds ?? []);
     if (activeId) keepSet.add(activeId);
 
     const allGenIds = await listDirNames(this.root, ".wpkg/generations");
+    const allGenSet = new Set(allGenIds);
+    let remainingRollbackSlots = retainCount;
+    if (
+      remainingRollbackSlots > 0 &&
+      previousId &&
+      allGenSet.has(previousId) &&
+      !keepSet.has(previousId)
+    ) {
+      keepSet.add(previousId);
+      remainingRollbackSlots--;
+    }
+
     const candidates: { readonly id: string; readonly createdAt: number }[] = [];
     for (const id of allGenIds) {
       if (keepSet.has(id)) continue;
@@ -760,7 +1009,7 @@ export class WpkgGenerationManager {
       candidates.push({ id, createdAt });
     }
     candidates.sort(compareCandidatesDesc);
-    for (const item of candidates.slice(0, retainCount)) {
+    for (const item of candidates.slice(0, remainingRollbackSlots)) {
       keepSet.add(item.id);
     }
 

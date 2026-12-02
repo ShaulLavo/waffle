@@ -6,7 +6,12 @@ import { attachOpfsIoWorkerPort } from "../vfs/diskfs/opfs-io-worker.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { VfsCompileCache, execProcessImage } from "../vfs/exec/index.js";
-import { KernelProcessTable } from "../vfs/kernel/index.js";
+import {
+  KernelProcessTable,
+  MappingFlags,
+  MappingProt,
+  mapProcessDescriptor,
+} from "../vfs/kernel/index.js";
 import type { AcquiredVolumeLease, VolumeLeaseProvider } from "../vfs/ownership/index.js";
 import {
   WpkgGenerationManager,
@@ -15,7 +20,7 @@ import {
   type OfflineAssetStore,
 } from "../vfs/packages/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
-import { createVfsRuntime } from "../vfs/public/index.js";
+import { createVfsRuntime, type VfsRuntime } from "../vfs/public/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext, type VolumeId } from "../vfs/types.js";
@@ -23,6 +28,8 @@ import { makeConstWasm, runConstModule } from "./vfs-test-helpers.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const CACHE_NAME = "waffle-vfs-qual-v1";
+const WORKER_URL = "/vfs-qual-worker.js";
 
 export { attachOpfsIoWorkerPort };
 
@@ -30,9 +37,6 @@ export interface BrowserQualificationParams {
   readonly backend: "opfs" | "indexeddb";
   readonly phase: "prepare" | "reopen-offline";
   readonly volumeName: string;
-  readonly opfsWorkerUrl: string;
-  readonly guestWorkerUrl: string;
-  readonly offlineAssets: readonly { readonly url: string; readonly body: string }[];
 }
 
 export interface BrowserQualificationResult {
@@ -40,20 +44,55 @@ export interface BrowserQualificationResult {
   readonly phase: "prepare" | "reopen-offline";
   readonly crossOriginIsolated: boolean;
   readonly hasSharedArrayBuffer: boolean;
+  readonly serviceWorkerControlled: boolean;
   readonly storagePersisted: boolean | undefined;
   readonly generationId: string;
   readonly wasmReturnValue: number;
   readonly sabGuestVerified?: boolean;
+  readonly waylandRunShmVerified?: boolean;
   readonly archiveVerified?: boolean;
   readonly offlineVerified?: boolean;
 }
 
-function makeAssetStore(
-  entries: readonly { readonly url: string; readonly body: string }[],
-): OfflineAssetStore {
-  const map = new Map<string, Uint8Array>();
-  for (const item of entries) map.set(item.url, enc.encode(item.body));
-  return { readAsset: async (url) => map.get(url) };
+function makeCacheStorageAssetStore(): OfflineAssetStore {
+  return {
+    async readAsset(url: string): Promise<Uint8Array | undefined> {
+      const cache = await caches.open(CACHE_NAME);
+      const match = await cache.match(url);
+      if (!match) return undefined;
+      return new Uint8Array(await match.arrayBuffer());
+    },
+  };
+}
+
+async function ensureServiceWorkerReady(): Promise<boolean> {
+  if (!("serviceWorker" in navigator)) {
+    throw new Error("Service Worker API unavailable");
+  }
+  const reg = await navigator.serviceWorker.register("/vfs-qual-sw.js", { scope: "/" });
+  await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Timed out waiting for SW controller")),
+        10_000,
+      );
+      const onChange = () => {
+        clearTimeout(timer);
+        navigator.serviceWorker.removeEventListener("controllerchange", onChange);
+        resolve();
+      };
+      navigator.serviceWorker.addEventListener("controllerchange", onChange);
+      if (reg.waiting) reg.waiting.postMessage({ kind: "skip-waiting" });
+    });
+  }
+  const cache = await caches.open(CACHE_NAME);
+  for (const url of ["/", "/vfs-qual.js", WORKER_URL]) {
+    if (!(await cache.match(url))) {
+      throw new Error(`Service Worker cache missing ${url}`);
+    }
+  }
+  return Boolean(navigator.serviceWorker.controller);
 }
 
 async function openBrowserExtentDisk(params: {
@@ -61,7 +100,6 @@ async function openBrowserExtentDisk(params: {
   readonly volumeName: string;
   readonly create: boolean;
   readonly incarnation: number;
-  readonly opfsWorkerUrl: string;
 }): Promise<{ readonly disk: ExtentDisk; readonly close: () => Promise<void> }> {
   if (params.backend === "indexeddb") {
     const idb = await IndexedDbExtentDisk.open({
@@ -71,7 +109,7 @@ async function openBrowserExtentDisk(params: {
     return { disk: idb, close: () => idb.close() };
   }
 
-  const worker = new Worker(params.opfsWorkerUrl, { type: "module" });
+  const worker = new Worker(WORKER_URL, { type: "module" });
   const channel = new MessageChannel();
   worker.postMessage({ kind: "attach-opfs", port: channel.port2 }, [channel.port2]);
   try {
@@ -150,7 +188,7 @@ function makeLeaseProvider(
   };
 }
 
-/** Guest Worker entry point executing synchronous SAB `Atomics.wait` VFS syscalls. */
+/** Guest Worker entry point executing synchronous SAB `Atomics.wait` VFS syscalls + `/run` shm creation. */
 export async function runSabGuestWorkerEntry(msg: {
   readonly laneId: number;
   readonly sab: SharedArrayBuffer;
@@ -161,6 +199,7 @@ export async function runSabGuestWorkerEntry(msg: {
   readonly fileBytes: string;
   readonly assetBytes: string;
   readonly readdirCount: number;
+  readonly runShmFd: number;
 }> {
   const client = new VfsGuestClient({
     laneId: msg.laneId,
@@ -170,7 +209,7 @@ export async function runSabGuestWorkerEntry(msg: {
     caller: { pid: 700, uid: 0, gid: 0, umask: 0o022 },
   });
   try {
-    // Synchronous blocking Atomics.wait write + read against real OPFS/IDB diskfs!
+    // Synchronous blocking Atomics.wait write + read against real OPFS/IDB diskfs.
     const fd = client.openSync("/sys/sab-probe.txt", {
       access: "readwrite",
       create: true,
@@ -183,7 +222,7 @@ export async function runSabGuestWorkerEntry(msg: {
     const readN = client.readvSync(fd, [buf], 0n);
     client.closeFdSync(fd);
 
-    // Capability-relative OPENAT + READDIR_FD through waffle:resources!
+    // Capability-relative OPENAT + READDIR_FD through waffle:resources.
     const entries = await client.readdirFd(msg.resourceFd, "usr/share/demo");
     const assetFd = await client.openAt(msg.resourceFd, "usr/share/demo/greeting.txt", {
       access: "read",
@@ -192,20 +231,92 @@ export async function runSabGuestWorkerEntry(msg: {
     const assetN = await client.read(assetFd, assetBuf);
     await client.closeFd(assetFd);
 
+    // Wayland guest pattern: create file in `/run`, seed payload, unlink while FD remains open.
+    const runShmFd = client.openSync("/run/wl-guest-buffer", {
+      access: "readwrite",
+      create: true,
+      truncate: true,
+      mode: 0o600,
+    });
+    client.writevSync(runShmFd, [enc.encode("wl-frame-0000")]);
+    await client.unlink("/run/wl-guest-buffer");
+
     return {
       fileBytes: dec.decode(buf.subarray(0, readN)),
       assetBytes: dec.decode(assetBuf.subarray(0, assetN)),
       readdirCount: entries.length,
+      runShmFd,
     };
   } finally {
     client.close();
   }
 }
 
+async function verifyGuestWaylandRunShm(
+  engine: VfsEngine,
+  processTable: KernelProcessTable,
+  guestPid: number,
+  runShmFd: number,
+): Promise<boolean> {
+  const compositor = processTable.createProcess({ pid: 701 });
+  const listener = processTable.sockets.createSocket("stream");
+  await listener.bind(engine, ROOT_CALLER, "/run/wayland-0");
+  listener.listen(4);
+  const clientSock = processTable.sockets.createSocket("stream");
+  const acceptPromise = listener.accept();
+  await clientSock.connect(engine, ROOT_CALLER, "/run/wayland-0");
+  const accepted = await acceptPromise;
+  let guestMap: Awaited<ReturnType<typeof mapProcessDescriptor>> | undefined;
+  let compMap: Awaited<ReturnType<typeof mapProcessDescriptor>> | undefined;
+  try {
+    const guestTable = processTable.requireProcess(guestPid).fds;
+    const guestEntry = guestTable.require(runShmFd);
+    guestMap = await mapProcessDescriptor(guestEntry, {
+      offset: 0n,
+      length: 13,
+      prot: MappingProt.READ | MappingProt.WRITE,
+      flags: MappingFlags.SHARED,
+    });
+    const ancillary = guestTable.exportAncillary([runShmFd]);
+    await clientSock.sendMsg(enc.encode("commit"), ancillary);
+    const recv = await accepted.socket.recvMsg(16);
+    if (dec.decode(recv.data) !== "commit" || recv.ancillary.length !== 1) {
+      throw new Error("Wayland SCM_RIGHTS transfer failed");
+    }
+    const [compFd] = await compositor.fds.importAncillary(recv.ancillary);
+    if (compFd === undefined) throw new Error("Failed to import Wayland SCM_RIGHTS FD");
+    const compEntry = compositor.fds.require(compFd);
+    compMap = await mapProcessDescriptor(compEntry, {
+      offset: 0n,
+      length: 13,
+      prot: MappingProt.READ | MappingProt.WRITE,
+      flags: MappingFlags.SHARED,
+    });
+    guestMap.view.set(enc.encode("wl-frame-9999"), 0);
+    const observed = dec.decode(compMap.view.slice());
+    if (observed !== "wl-frame-9999") {
+      throw new Error(`Wayland shared-map coherence mismatch: ${observed}`);
+    }
+    const compRes = compEntry.ofd.resource;
+    if (compRes.kind !== "vfs") throw new Error("Expected VFS resource on transferred FD");
+    const readBack = new Uint8Array(13);
+    await compRes.file.read(readBack, { offset: 0n });
+    if (dec.decode(readBack) !== "wl-frame-9999") {
+      throw new Error(`Wayland read() coherence mismatch: ${dec.decode(readBack)}`);
+    }
+    return true;
+  } finally {
+    compMap?.unmap();
+    guestMap?.unmap();
+    await clientSock.close();
+    await accepted.socket.close();
+    await listener.close();
+  }
+}
+
 async function runSabGuestQualification(
   driver: DiskfsDriver,
-  guestWorkerUrl: string,
-): Promise<boolean> {
+): Promise<{ readonly sabGuestVerified: boolean; readonly waylandRunShmVerified: boolean }> {
   const engine = new VfsEngine();
   const processTable = new KernelProcessTable(engine);
   const procfs = new ProcfsDriver(processTable.createProcfsHooks());
@@ -229,12 +340,13 @@ async function runSabGuestQualification(
   );
   const execRes = await execProcessImage(processTable, 700, admitted, { comm: "browser-app" });
 
-  const worker = new Worker(guestWorkerUrl, { type: "module" });
+  const worker = new Worker(WORKER_URL, { type: "module" });
   try {
     const result = await new Promise<{
       readonly fileBytes: string;
       readonly assetBytes: string;
       readonly readdirCount: number;
+      readonly runShmFd: number;
     }>((resolve, reject) => {
       worker.onmessage = (
         ev: MessageEvent<{
@@ -243,6 +355,7 @@ async function runSabGuestQualification(
             readonly fileBytes: string;
             readonly assetBytes: string;
             readonly readdirCount: number;
+            readonly runShmFd: number;
           };
         }>,
       ) => {
@@ -271,12 +384,40 @@ async function runSabGuestQualification(
     if (result.readdirCount < 1) {
       throw new Error(`READDIR_FD count mismatch: ${result.readdirCount}`);
     }
-    return true;
+    const waylandRunShmVerified = await verifyGuestWaylandRunShm(
+      engine,
+      processTable,
+      700,
+      result.runShmFd,
+    );
+    return { sabGuestVerified: true, waylandRunShmVerified };
   } finally {
-    worker.terminate();
+    // Fence and wake any blocked Atomics.wait lane BEFORE terminating its Worker!
+    supervisor.terminateOwner();
     dispatcher.detachLane(lane.view.laneId);
     mc.port1.close();
+    worker.terminate();
     await processTable.exitAll();
+  }
+}
+
+async function verifyPublicRuntimeRunPromotion(runtime: VfsRuntime): Promise<void> {
+  const runRoot = await runtime.filesystem.root("/run");
+  try {
+    const f = await runRoot.open("public-rt-probe", {
+      access: "readwrite",
+      create: true,
+      truncate: true,
+      mode: 0o600,
+    });
+    try {
+      await f.write(enc.encode("rt-run-ok"));
+    } finally {
+      await f.close();
+    }
+    await runRoot.unlink("public-rt-probe");
+  } finally {
+    await runRoot.close();
   }
 }
 
@@ -334,37 +475,48 @@ export async function runVfsBrowserQualification(
       ? await navigator.storage.persisted().catch(() => undefined)
       : undefined;
 
+  const serviceWorkerControlled =
+    params.phase === "prepare"
+      ? await ensureServiceWorkerReady()
+      : Boolean(navigator.serviceWorker?.controller);
+  if (!serviceWorkerControlled) {
+    throw new Error(`Expected Service Worker controller in phase ${params.phase}`);
+  }
+
   const opened = await openBrowserExtentDisk({
     backend: params.backend,
     volumeName: params.volumeName,
     create: params.phase === "prepare",
     incarnation: params.phase === "prepare" ? 1 : 2,
-    opfsWorkerUrl: params.opfsWorkerUrl,
   });
 
-  let liveDriver: DiskfsDriver | undefined;
-  const leaseProvider = makeLeaseProvider(
-    params.volumeName,
-    opened.disk,
-    params.phase === "prepare",
-    (d) => {
-      liveDriver = d;
-    },
-  );
-  const runtime = await createVfsRuntime(
-    {
-      mounts: [
-        { at: "/", type: "tmpfs" },
-        { at: "/sys", type: "diskfs", workspace: params.volumeName, createMountPoint: true },
-      ],
-    },
-    { leaseProvider },
-  );
-  const sysRoot = await runtime.filesystem.root("/sys");
-  const manager = new WpkgGenerationManager(sysRoot, { durability: "durable" });
-  const assetStore = makeAssetStore(params.offlineAssets);
-
+  let runtime: VfsRuntime | undefined;
+  let sysRoot: Awaited<ReturnType<VfsRuntime["filesystem"]["root"]>> | undefined;
   try {
+    let liveDriver: DiskfsDriver | undefined;
+    const leaseProvider = makeLeaseProvider(
+      params.volumeName,
+      opened.disk,
+      params.phase === "prepare",
+      (d) => {
+        liveDriver = d;
+      },
+    );
+    runtime = await createVfsRuntime(
+      {
+        mounts: [
+          { at: "/", type: "tmpfs" },
+          { at: "/run", type: "tmpfs", createMountPoint: true },
+          { at: "/sys", type: "diskfs", workspace: params.volumeName, createMountPoint: true },
+        ],
+      },
+      { leaseProvider },
+    );
+    await verifyPublicRuntimeRunPromotion(runtime);
+    sysRoot = await runtime.filesystem.root("/sys");
+    const manager = new WpkgGenerationManager(sysRoot, { durability: "durable" });
+    const assetStore = makeCacheStorageAssetStore();
+
     if (params.phase === "prepare") {
       await manager.prepareGeneration({
         generationId: "browser-g1",
@@ -383,16 +535,21 @@ export async function runVfsBrowserQualification(
         root: sysRoot,
         manager,
         assetStore,
-        assets: params.offlineAssets.map((a) => ({ url: a.url, role: "runtime" as const })),
+        assets: [
+          { url: "/", role: "shell" },
+          { url: "/vfs-qual.js", role: "runtime" },
+          { url: WORKER_URL, role: "worker" },
+        ],
         buildId: "waffle-vfs-p4",
         abi: "wasi_snapshot_preview1",
         crossOriginIsolated: coi,
+        coopCoepVerified: coi,
         storagePersisted,
         durableCommitSequence: act.durableReceipt?.commit,
       });
 
       const archiveVerified = await verifyArchiveRoundTrip(liveDriver!, params.volumeName);
-      const sabGuestVerified = await runSabGuestQualification(liveDriver!, params.guestWorkerUrl);
+      const guestRes = await runSabGuestQualification(liveDriver!);
       const wasmBytes = (await sysRoot.readFile("bin/app.wasm")).bytes;
       const mod = await WebAssembly.compile(new Uint8Array(wasmBytes));
       return {
@@ -400,15 +557,17 @@ export async function runVfsBrowserQualification(
         phase: params.phase,
         crossOriginIsolated: coi,
         hasSharedArrayBuffer: hasSab,
+        serviceWorkerControlled,
         storagePersisted,
         generationId: "browser-g1",
         wasmReturnValue: runConstModule(mod),
-        sabGuestVerified,
+        sabGuestVerified: guestRes.sabGuestVerified,
+        waylandRunShmVerified: guestRes.waylandRunShmVerified,
         archiveVerified,
       };
     }
 
-    // Phase "reopen-offline": network disabled! Verify offline receipt + admit & run Wasm from persisted disk!
+    // Phase "reopen-offline": freshly navigated offline page booted from Service Worker Cache API!
     const verified = await verifyOfflineReady({
       root: sysRoot,
       manager,
@@ -436,14 +595,15 @@ export async function runVfsBrowserQualification(
       phase: params.phase,
       crossOriginIsolated: coi,
       hasSharedArrayBuffer: hasSab,
+      serviceWorkerControlled,
       storagePersisted,
       generationId: verified.receipt!.generationId,
       wasmReturnValue,
       offlineVerified: true,
     };
   } finally {
-    await sysRoot.close().catch(() => {});
-    await runtime.dispose().catch(() => {});
+    if (sysRoot) await sysRoot.close().catch(() => {});
+    if (runtime) await runtime.dispose().catch(() => {});
     await opened.close().catch(() => {});
   }
 }

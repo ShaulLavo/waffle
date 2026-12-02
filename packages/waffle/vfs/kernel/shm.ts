@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsOpenFile } from "../ofd.js";
+import type { SharedMemoryBudgetHooks } from "../types.js";
 import { FD_RIGHT_READ, FD_RIGHT_WRITE, type ProcessFdEntry } from "./ofd.js";
 import { PollEvent } from "./readiness.js";
 
@@ -34,6 +35,8 @@ export interface MemfdOptions {
   readonly initialBytes?: number;
   /** Use fixed-size `SharedArrayBuffer` backing for cross-worker coherent shared memory. */
   readonly shared?: boolean;
+  /** Optional memory-budget hooks (used when promoted from `/run` tmpfs so bytes stay accounted). */
+  readonly budget?: SharedMemoryBudgetHooks;
 }
 
 export interface ActiveMapping {
@@ -72,6 +75,8 @@ export class KernelMemfd {
 
   private buffer: ArrayBuffer | SharedArrayBuffer;
   private byteSize: number;
+  private readonly budget: SharedMemoryBudgetHooks | undefined;
+  private chargedBytes = 0;
   private offset = 0n;
   private seals: number;
   private totalSharedMaps = 0;
@@ -91,11 +96,24 @@ export class KernelMemfd {
     }
     this.maxBytes = maxBytes;
     this.byteSize = initialBytes;
+    this.budget = options.budget;
     this.isSharedBuffer = Boolean(options.shared);
-    // Exact-size allocation only (never pre-reserve a large growable SharedArrayBuffer on iOS Safari)
-    this.buffer = this.isSharedBuffer
-      ? new SharedArrayBuffer(initialBytes)
-      : new ArrayBuffer(initialBytes);
+    if (initialBytes > 0) {
+      this.budget?.reserve(initialBytes);
+      this.chargedBytes = initialBytes;
+    }
+    try {
+      // Exact-size allocation only (never pre-reserve a large growable SharedArrayBuffer on iOS Safari)
+      this.buffer = this.isSharedBuffer
+        ? new SharedArrayBuffer(initialBytes)
+        : new ArrayBuffer(initialBytes);
+    } catch (err) {
+      if (this.chargedBytes > 0) {
+        this.budget?.release(this.chargedBytes);
+        this.chargedBytes = 0;
+      }
+      throw err;
+    }
     this.seals = options.allowSealing === false ? MemfdSeal.SEAL : 0;
   }
 
@@ -181,10 +199,20 @@ export class KernelMemfd {
         "Cannot reallocate memfd backing while shared mappings are active",
       );
     }
-    const nextBuf = this.isSharedBuffer ? new SharedArrayBuffer(target) : new ArrayBuffer(target);
-    new Uint8Array(nextBuf).set(new Uint8Array(this.buffer, 0, this.byteSize), 0);
+    this.budget?.reserve(target);
+    let nextBuf: ArrayBuffer | SharedArrayBuffer;
+    try {
+      nextBuf = this.isSharedBuffer ? new SharedArrayBuffer(target) : new ArrayBuffer(target);
+      new Uint8Array(nextBuf).set(new Uint8Array(this.buffer, 0, this.byteSize), 0);
+    } catch (err) {
+      this.budget?.release(target);
+      throw err;
+    }
+    const oldCharged = this.chargedBytes;
     this.buffer = nextBuf;
+    this.chargedBytes = target;
     this.exposedSharedSab = false;
+    if (oldCharged > 0) this.budget?.release(oldCharged);
   }
 
   seek(delta: bigint, whence: "start" | "current" | "end"): bigint {
@@ -313,6 +341,7 @@ export class KernelMemfd {
         if (this.totalSharedMaps === 0 && this.buffer instanceof ArrayBuffer) {
           this.buffer = detachArrayBuffer(this.buffer);
         }
+        this.releaseBudgetIfDormant();
       },
     };
   }
@@ -327,6 +356,14 @@ export class KernelMemfd {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.releaseBudgetIfDormant();
+  }
+
+  private releaseBudgetIfDormant(): void {
+    if (!this.closed || this.totalSharedMaps > 0 || this.chargedBytes === 0) return;
+    const bytes = this.chargedBytes;
+    this.chargedBytes = 0;
+    this.budget?.release(bytes);
   }
 }
 
@@ -397,15 +434,26 @@ async function mapVfsOpenFile(
       throw new VfsErrnoError(Errno.EACCES, "Writable MAP_SHARED requires O_RDWR");
     }
     if (file.promoteToSharedBacking) {
-      const memfd = file.promoteToSharedBacking((initial) => {
-        const promoted = new KernelMemfd({
-          name: "run-shm",
-          shared: typeof SharedArrayBuffer !== "undefined",
-        });
-        if (initial.byteLength > 0) promoted.write(initial, 0n);
-        return promoted;
+      return file.promoteToSharedBacking<KernelMemfd, ActiveMapping>({
+        maxBytes: DEFAULT_MEMFD_MAX_BYTES,
+        validateRange: (fileSize) => {
+          if (req.offset > fileSize || req.offset + BigInt(req.length) > fileSize) {
+            throw new VfsErrnoError(Errno.EINVAL, "Mapping range exceeds file size");
+          }
+        },
+        createBacking: (initial, budget) => {
+          const promoted = new KernelMemfd({
+            name: "run-shm",
+            initialBytes: initial.byteLength,
+            maxBytes: DEFAULT_MEMFD_MAX_BYTES,
+            shared: typeof SharedArrayBuffer !== "undefined",
+            budget,
+          });
+          if (initial.byteLength > 0) promoted.write(initial, 0n);
+          return promoted;
+        },
+        onReady: (memfd) => memfd.map(req),
       });
-      return memfd.map(req);
     }
     throw new VfsErrnoError(
       Errno.ENOTSUP,

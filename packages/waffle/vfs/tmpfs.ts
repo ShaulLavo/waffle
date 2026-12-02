@@ -30,6 +30,7 @@ import {
   type PreparedMutation,
   type ReadlinkResult,
   type SharedMemoryBacking,
+  type SharedMemoryPromotionRequest,
   type SyncResult,
   type VolumeId,
 } from "./types.js";
@@ -323,17 +324,16 @@ export class TmpfsDriver implements FilesystemDriver {
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     const node = this.requireInode(inode);
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-    let pages: Map<number, CowPage>;
     if (node.sharedBacking) {
-      const snap = new Uint8Array(Number(node.sharedBacking.size));
-      if (snap.byteLength > 0) node.sharedBacking.read(snap, 0n);
-      pages = this.buildFreshPages(snap);
-    } else {
-      pages = new Map<number, CowPage>();
-      for (const [pageIdx, cow] of node.pages) {
-        cow.refs++;
-        pages.set(pageIdx, cow);
-      }
+      throw new VfsErrnoError(
+        Errno.ENOTSUP,
+        "Cannot capture immutable revision of shared-memory-promoted file",
+      );
+    }
+    const pages = new Map<number, CowPage>();
+    for (const [pageIdx, cow] of node.pages) {
+      cow.refs++;
+      pages.set(pageIdx, cow);
     }
     const token = this.nextRevisionToken++;
     const contentVersion = this.formatContentVersion(node.contentSeq);
@@ -413,10 +413,10 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   /** Atomically promote an eligible `/run` tmpfs file to canonical shared memory (Spec §11.4). */
-  promoteToSharedBacking<T extends SharedMemoryBacking>(
+  promoteToSharedBacking<T extends SharedMemoryBacking, R>(
     inode: InodeId,
-    createBacking: (initialBytes: Uint8Array) => T,
-  ): T {
+    request: SharedMemoryPromotionRequest<T, R>,
+  ): R {
     if (!this.allowSharedMapping) {
       throw new VfsErrnoError(
         Errno.ENOTSUP,
@@ -428,14 +428,35 @@ export class TmpfsDriver implements FilesystemDriver {
     if (node.inodeSealed || node.revisionRefs > 0) {
       throw new VfsErrnoError(Errno.EPERM, "Cannot promote sealed or revision-pinned tmpfs file");
     }
-    if (node.sharedBacking) return node.sharedBacking as T;
-    const initial = new Uint8Array(Number(node.size));
-    if (initial.byteLength > 0) readSparsePages(node.pages, 0n, initial, initial.byteLength);
-    const backing = createBacking(initial);
-    for (const cow of node.pages.values()) this.releaseCowPage(cow);
-    node.pages.clear();
-    node.sharedBacking = backing;
-    return backing;
+    if (node.sharedBacking) {
+      request.validateRange(node.sharedBacking.size);
+      return request.onReady(node.sharedBacking as T);
+    }
+    if (node.size > BigInt(request.maxBytes)) {
+      throw new VfsErrnoError(Errno.EFBIG, "Shared-memory promotion exceeds memfd maxBytes");
+    }
+    request.validateRange(node.size);
+    const sizeNum = Number(node.size);
+    this.budget.reserve(sizeNum);
+    let tempReserved = sizeNum;
+    let backing: T | undefined;
+    let committed = false;
+    try {
+      const initial = new Uint8Array(sizeNum);
+      if (sizeNum > 0) readSparsePages(node.pages, 0n, initial, sizeNum);
+      backing = request.createBacking(initial, this.budget);
+      this.budget.release(tempReserved);
+      tempReserved = 0;
+      const result = request.onReady(backing);
+      for (const cow of node.pages.values()) this.releaseCowPage(cow);
+      node.pages.clear();
+      node.sharedBacking = backing;
+      committed = true;
+      return result;
+    } finally {
+      if (tempReserved > 0) this.budget.release(tempReserved);
+      if (!committed && backing) void backing.close();
+    }
   }
 
   /** Internal owner-authorized metadata/seal restore for archive import & sealed publish (§16.2). */
@@ -643,6 +664,11 @@ export class TmpfsDriver implements FilesystemDriver {
         attachedExternal,
       );
       const seq = this.attachEntry(parent, key, nameCopy, clonedRoot);
+      const extNow = nowNs();
+      for (const link of attachedExternal) {
+        link.target.metadataSeq++;
+        link.target.ctimeNs = extNow;
+      }
       this.mutationSeq++;
       const rec = this.toRecord(clonedRoot);
       return {

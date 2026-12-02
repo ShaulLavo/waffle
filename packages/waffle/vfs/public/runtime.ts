@@ -149,7 +149,14 @@ export async function createVfsRuntime(
           spec.maxBytes !== undefined
             ? new TmpfsBudget(Math.min(spec.maxBytes, aggregateTmpfsBytes))
             : engine!.tmpfsBudget;
-        driver = new TmpfsDriver({ budget, rootMode: spec.rootMode ?? 0o755 });
+        const mountPathText =
+          typeof spec.at === "string" ? spec.at : new TextDecoder().decode(spec.at);
+        const isRunMount = mountPathText.replace(/\/+$/u, "") === "/run";
+        driver = new TmpfsDriver({
+          budget,
+          rootMode: spec.rootMode ?? 0o755,
+          allowSharedMapping: spec.allowSharedMapping ?? isRunMount,
+        });
       } else if (spec.type === "procfs") {
         driver = new ProcfsDriver({
           listPids: () => [],
