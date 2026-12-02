@@ -4,6 +4,7 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { SharedOfdState } from "./ofd.js";
 import {
   ACCESS_EXEC,
+  ACCESS_READ,
   ACCESS_WRITE,
   checkInodeAccess,
   computeCreationAttributes,
@@ -595,4 +596,106 @@ export async function traverseMountedChildren<
     curVersion = `mount:${curMount.id}:${curMount.rootInode.toString(16)}`;
   }
   return { mount: curMount, inode: curInode, entryVersion: curVersion };
+}
+
+/** Compute a stable directory entry version tag for `(mount, inode)`. */
+export async function computeEntryVersionForDir<
+  M extends WalkableMountNode & { readonly id: MountId },
+>(mount: M, inode: InodeId, caller: CallerContext): Promise<string> {
+  if (inode === mount.rootInode) return `mount:${mount.id}:${inode.toString(16)}`;
+  const parentLink = await mount.driver.getDirectoryParent(inode);
+  if (!parentLink) return `dir:${mount.id}:${inode.toString(16)}`;
+  const found = await mount.driver.lookup(caller, parentLink.parent, parentLink.name);
+  if (found && found.inode.ino === inode) return found.entryVersion;
+  return `dir:${mount.id}:${inode.toString(16)}`;
+}
+
+/** Resolve `(parent directory, leaf name)` for creation/mutation operations. */
+export async function resolveParentAndLeafTarget<
+  M extends WalkableMountNode & { readonly flags: MountFlags },
+>(params: {
+  readonly rawPath: Uint8Array;
+  readonly rootMount: M;
+  readonly rootDir: InodeId;
+  readonly startMount: M;
+  readonly startDir: InodeId;
+  readonly caller: CallerContext;
+  readonly resolveExistingParent: (
+    parentBytes: Uint8Array,
+  ) => Promise<{ readonly mount: M; readonly inode: InodeRecord; readonly linkChainTag: string }>;
+}): Promise<{
+  readonly mount: M;
+  readonly parent: InodeRecord;
+  readonly leaf: Uint8Array;
+  readonly trailingSlash: boolean;
+  readonly linkChainTag: string;
+}> {
+  const parsed = parseBytePath(params.rawPath);
+  if (parsed.components.length === 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Operation requires a non-root entry path");
+  }
+  const leaf = parsed.components[parsed.components.length - 1]!;
+  validateEntryName(leaf);
+  const parentComps = parsed.components.slice(0, -1);
+  let mount: M;
+  let parent: InodeRecord;
+  let linkChainTag = "";
+  if (parentComps.length === 0) {
+    mount = parsed.absolute ? params.rootMount : params.startMount;
+    const dirIno = parsed.absolute ? params.rootDir : params.startDir;
+    parent = await mount.driver.getattr(params.caller, dirIno);
+  } else {
+    const parentBytes = joinPathComponents(parentComps, parsed.absolute);
+    const parentTarget = await params.resolveExistingParent(parentBytes);
+    mount = parentTarget.mount;
+    parent = parentTarget.inode;
+    linkChainTag = parentTarget.linkChainTag;
+  }
+  if (parent.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Parent path is not a directory");
+  }
+  checkInodeAccess(params.caller, parent, ACCESS_EXEC, mount.flags);
+  return {
+    mount,
+    parent,
+    leaf,
+    trailingSlash: parsed.trailingSlash,
+    linkChainTag,
+  };
+}
+
+function accessMaskFor(access: OpenOptions["access"]): number {
+  if (access === "read") return ACCESS_READ;
+  if (access === "write") return ACCESS_WRITE;
+  return ACCESS_READ | ACCESS_WRITE;
+}
+
+/** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
+export function validateOpenTarget(params: {
+  readonly inode: InodeRecord;
+  readonly mountFlags: MountFlags;
+  readonly hasImageLease: boolean;
+  readonly createdNow: boolean;
+  readonly options: OpenOptions;
+  readonly caller: CallerContext;
+}): void {
+  const wantsWrite = params.options.access === "write" || params.options.access === "readwrite";
+  if (params.inode.kind === "symlink") {
+    throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
+  }
+  if (params.inode.kind === "directory" && (wantsWrite || params.options.truncate)) {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
+  }
+  if (params.hasImageLease && (wantsWrite || params.options.truncate)) {
+    throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
+  }
+  if (params.createdNow) return;
+  const effectiveFlags =
+    params.inode.kind === "device" ? { ...params.mountFlags, readOnly: false } : params.mountFlags;
+  checkInodeAccess(
+    params.caller,
+    params.inode,
+    accessMaskFor(params.options.access),
+    effectiveFlags,
+  );
 }

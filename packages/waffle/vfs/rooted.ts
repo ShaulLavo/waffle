@@ -36,7 +36,9 @@ import {
   type MountFlags,
   type MountId,
   type OpenOptions,
+  type PathStat,
   type RootedCommonOperations,
+  type VolumeId,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 

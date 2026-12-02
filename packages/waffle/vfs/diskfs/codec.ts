@@ -437,3 +437,12 @@ export function verifyDataBlock(bytes: Uint8Array, ref: PhysicalRef): void {
     throw new CorruptDiskError("CORRUPT_DISK", "Data block CRC mismatch");
   }
 }
+
+/** Format a 32-byte digest as lowercase hex. */
+export function digestToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}

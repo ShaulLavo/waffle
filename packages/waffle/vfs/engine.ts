@@ -13,6 +13,7 @@ import {
   buildSharedOfdState,
   captureMountAncestorAnchors,
   captureVerifiedImageLease,
+  computeEntryVersionForDir,
   createFileInMissingParent,
   createIntermediateDirectory,
   createSocketInodeInParent,
@@ -20,9 +21,11 @@ import {
   reconstructCanonicalDirPath,
   reconstructInodeDisplayPath,
   resolveMagicSymlinkTarget,
+  resolveParentAndLeafTarget,
   revalidateEntryRootsForDriver,
   stepMountDotDot,
   traverseMountedChildren,
+  validateOpenTarget,
 } from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
@@ -129,12 +132,6 @@ interface ResolvePolicy {
   readonly retainMagicLease?: boolean;
   readonly absoluteSymlinks: "in-root" | "reject";
   readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
-}
-
-function accessMaskFor(access: OpenOptions["access"]): number {
-  if (access === "read") return ACCESS_READ;
-  if (access === "write") return ACCESS_WRITE;
-  return ACCESS_READ | ACCESS_WRITE;
 }
 
 export interface MountDriverOptions {
@@ -1186,7 +1183,7 @@ export class VfsEngine {
     policy.onMountVisit?.(curMount.driver.kind);
     const curInode = parsed.absolute ? policy.rootDir : policy.startDir;
     const curRecord = await curMount.driver.getattr(policy.caller, curInode);
-    const curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
+    const curEntryVersion = await computeEntryVersionForDir(curMount, curInode, policy.caller);
     let curImageLease: CapturedImageLease | undefined;
     const dropHeldLease = async (): Promise<void> => {
       if (!curImageLease) return;
@@ -1251,7 +1248,7 @@ export class VfsEngine {
         policy.onMountVisit?.(curMount.driver.kind);
         curInode = climbed.inode;
         curRecord = await curMount.driver.getattr(policy.caller, curInode);
-        curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
+        curEntryVersion = await computeEntryVersionForDir(curMount, curInode, policy.caller);
         continue;
       }
 
@@ -1345,19 +1342,6 @@ export class VfsEngine {
     };
   }
 
-  private async computeEntryVersionForDir(
-    mount: MountNode,
-    inode: InodeId,
-    caller: CallerContext,
-  ): Promise<string> {
-    if (inode === mount.rootInode) return `mount:${mount.id}:${inode.toString(16)}`;
-    const parentLink = await mount.driver.getDirectoryParent(inode);
-    if (!parentLink) return `dir:${mount.id}:${inode.toString(16)}`;
-    const found = await mount.driver.lookup(caller, parentLink.parent, parentLink.name);
-    if (found && found.inode.ino === inode) return found.entryVersion;
-    return `dir:${mount.id}:${inode.toString(16)}`;
-  }
-
   private async followSymlinkStep(
     curMount: MountNode,
     curDir: InodeId,
@@ -1396,7 +1380,7 @@ export class VfsEngine {
       queue,
     );
     const record = await nextMount.driver.getattr(policy.caller, nextInode);
-    const entryVersion = await this.computeEntryVersionForDir(nextMount, nextInode, policy.caller);
+    const entryVersion = await computeEntryVersionForDir(nextMount, nextInode, policy.caller);
     return {
       mount: nextMount,
       inode: nextInode,
@@ -1414,7 +1398,7 @@ export class VfsEngine {
     return stepMountDotDot(mount, inode, policy.rootMount, policy.rootDir, policy.confineToMount);
   }
 
-  private async resolveParentAndLeaf(
+  private resolveParentAndLeaf(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
   ): Promise<{
@@ -1424,41 +1408,16 @@ export class VfsEngine {
     readonly trailingSlash: boolean;
     readonly linkChainTag: string;
   }> {
-    const parsed = parseBytePath(rawPath);
-    if (parsed.components.length === 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Operation requires a non-root entry path");
-    }
-    const leaf = parsed.components[parsed.components.length - 1]!;
-    validateEntryName(leaf);
-    const parentComps = parsed.components.slice(0, -1);
-    let parentTarget: ExistingTarget;
-    if (parentComps.length === 0) {
-      const m = parsed.absolute ? policy.rootMount : policy.startMount;
-      const dirIno = parsed.absolute ? policy.rootDir : policy.startDir;
-      const rec = await m.driver.getattr(policy.caller, dirIno);
-      parentTarget = {
-        kind: "existing",
-        mount: m,
-        inode: rec,
-        entryVersion: "",
-        linkChainTag: "",
-        trailingSlash: false,
-      };
-    } else {
-      const parentBytes = joinPathComponents(parentComps, parsed.absolute);
-      parentTarget = await this.resolveExisting(parentBytes, { ...policy, followFinal: true });
-    }
-    if (parentTarget.inode.kind !== "directory") {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Parent path is not a directory");
-    }
-    checkInodeAccess(policy.caller, parentTarget.inode, ACCESS_EXEC, parentTarget.mount.flags);
-    return {
-      mount: parentTarget.mount,
-      parent: parentTarget.inode,
-      leaf,
-      trailingSlash: parsed.trailingSlash,
-      linkChainTag: parentTarget.linkChainTag,
-    };
+    return resolveParentAndLeafTarget({
+      rawPath,
+      rootMount: policy.rootMount,
+      rootDir: policy.rootDir,
+      startMount: policy.startMount,
+      startDir: policy.startDir,
+      caller: policy.caller,
+      resolveExistingParent: (parentBytes) =>
+        this.resolveExisting(parentBytes, { ...policy, followFinal: true }),
+    });
   }
 
   private async openUnderPolicy(
@@ -1528,29 +1487,15 @@ export class VfsEngine {
     const { target, createdNow } = resolved;
     let leaseTransferred = false;
     try {
-      if (target.inode.kind === "symlink") {
-        throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
-      }
-      if (target.inode.kind === "directory" && (wantsWrite || options.truncate)) {
-        throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
-      }
-      // Reject writes/truncates on a captured executable image lease BEFORE applying any mutation!
-      if (target.imageLease && (wantsWrite || options.truncate)) {
-        throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
-      }
-
+      validateOpenTarget({
+        inode: target.inode,
+        mountFlags: target.mount.flags,
+        hasImageLease: target.imageLease !== undefined,
+        createdNow,
+        options,
+        caller: policy.caller,
+      });
       const isDevice = target.inode.kind === "device";
-      if (!createdNow) {
-        const effectiveFlags = isDevice
-          ? { ...target.mount.flags, readOnly: false }
-          : target.mount.flags;
-        checkInodeAccess(
-          policy.caller,
-          target.inode,
-          accessMaskFor(options.access),
-          effectiveFlags,
-        );
-      }
 
       // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
       this.retainMountRef(target.mount.id);
