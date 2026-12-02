@@ -528,7 +528,7 @@ class StrictJsonParser {
     }
     while (true) {
       this.skipWs();
-      const key = this.parseString();
+      const key = this.parseString(true);
       if (map.has(key)) {
         throw new ArchiveError("INVALID_CONTROL", `Duplicate JSON key: ${key}`);
       }
@@ -554,7 +554,7 @@ class StrictJsonParser {
 
   private parseValue(depth: number): unknown {
     const ch = this.text.charCodeAt(this.pos);
-    if (ch === 0x22) return this.parseString();
+    if (ch === 0x22) return this.parseString(false);
     if (ch === 0x7b) return this.parseObject(depth);
     if (ch === 0x74) return this.parseLiteral("true", true);
     if (ch === 0x66) return this.parseLiteral("false", false);
@@ -570,28 +570,97 @@ class StrictJsonParser {
     return value;
   }
 
-  private parseString(): string {
+  private parseString(isObjectKey: boolean): string {
     if (this.text.charCodeAt(this.pos) !== 0x22) {
       throw new ArchiveError("INVALID_CONTROL", "Expected JSON string");
     }
-    const start = this.pos;
     this.pos++;
+    let out = "";
     while (this.pos < this.text.length) {
       const ch = this.text.charCodeAt(this.pos);
       if (ch === 0x22) {
         this.pos++;
-        return JSON.parse(this.text.slice(start, this.pos)) as string;
+        return out;
       }
       if (ch === 0x5c) {
-        this.pos += 2;
+        if (isObjectKey) {
+          throw new ArchiveError("INVALID_CONTROL", "Escapes are forbidden in control object keys");
+        }
+        out += this.parseEscape();
         continue;
       }
-      if (ch < 0x20) {
-        throw new ArchiveError("INVALID_CONTROL", "Unescaped control char in JSON string");
+      if (ch < 0x20 || (ch >= 0xd800 && ch <= 0xdfff)) {
+        throw new ArchiveError("INVALID_CONTROL", "Invalid control char or lone surrogate in JSON");
       }
+      out += this.text[this.pos]!;
       this.pos++;
     }
     throw new ArchiveError("INVALID_CONTROL", "Unterminated JSON string");
+  }
+
+  private parseEscape(): string {
+    this.pos++; // skip '\'
+    if (this.pos >= this.text.length) {
+      throw new ArchiveError("INVALID_CONTROL", "Truncated JSON string escape");
+    }
+    const esc = this.text.charCodeAt(this.pos++);
+    switch (esc) {
+      case 0x22:
+        return '"';
+      case 0x5c:
+        return "\\";
+      case 0x2f:
+        return "/";
+      case 0x62:
+        return "\b";
+      case 0x66:
+        return "\f";
+      case 0x6e:
+        return "\n";
+      case 0x72:
+        return "\r";
+      case 0x74:
+        return "\t";
+      case 0x75:
+        return this.parseUnicodeEscape();
+      default:
+        throw new ArchiveError("INVALID_CONTROL", "Invalid JSON escape sequence");
+    }
+  }
+
+  private parseUnicodeEscape(): string {
+    const code = this.readHex4();
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new ArchiveError("INVALID_CONTROL", "Lone low surrogate in JSON string");
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (
+        this.pos + 2 > this.text.length ||
+        this.text.charCodeAt(this.pos) !== 0x5c ||
+        this.text.charCodeAt(this.pos + 1) !== 0x75
+      ) {
+        throw new ArchiveError("INVALID_CONTROL", "Lone high surrogate in JSON string");
+      }
+      this.pos += 2;
+      const low = this.readHex4();
+      if (low < 0xdc00 || low > 0xdfff) {
+        throw new ArchiveError("INVALID_CONTROL", "Invalid surrogate pair in JSON string");
+      }
+      return String.fromCharCode(code, low);
+    }
+    return String.fromCharCode(code);
+  }
+
+  private readHex4(): number {
+    if (this.pos + 4 > this.text.length) {
+      throw new ArchiveError("INVALID_CONTROL", "Truncated \\uXXXX escape");
+    }
+    const hex = this.text.slice(this.pos, this.pos + 4);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+      throw new ArchiveError("INVALID_CONTROL", `Invalid \\uXXXX hex escape: ${hex}`);
+    }
+    this.pos += 4;
+    return Number.parseInt(hex, 16);
   }
 
   private parseStrictU32(): number {
@@ -664,8 +733,15 @@ function decodeMetadata(raw: unknown): ArchiveMetadata {
     ["mode", "uid", "gid", "atimeNs", "mtimeNs", "ctimeNs", "inodeSeal", "treeSeal"],
     "metadata",
   );
+  const mode = requireU32(raw.get("mode"), "metadata.mode");
+  if (mode > 0o7777) {
+    throw new ArchiveError(
+      "INVALID_CONTROL",
+      `metadata.mode exceeds permission/special bits: ${mode}`,
+    );
+  }
   return {
-    mode: requireU32(raw.get("mode"), "metadata.mode"),
+    mode,
     uid: requireU32(raw.get("uid"), "metadata.uid"),
     gid: requireU32(raw.get("gid"), "metadata.gid"),
     atimeNs: parseCanonicalI64(raw.get("atimeNs"), "metadata.atimeNs"),

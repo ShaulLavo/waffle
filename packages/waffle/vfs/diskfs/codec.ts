@@ -83,6 +83,8 @@ export interface ReceiptRecord {
   readonly bindingDigest: Uint8Array;
   /** Original committed entry version returned on idempotent replay/reconcile. */
   readonly entryVersion: EntryVersion;
+  /** Durable effect kind persisted for reconcile() across reopen (§12). */
+  readonly effect?: "published" | "detached-tree";
 }
 
 export interface ExtentStateRecord {
@@ -258,6 +260,7 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
   if (rec.bindingDigest.byteLength !== 32) {
     throw new CorruptDiskError("CORRUPT_DISK", "Receipt bindingDigest must be 32 bytes (SHA-256)");
   }
+  const effectFlag = rec.effect === "detached-tree" ? 1 : 0;
   const total =
     28 +
     rec.fingerprint.byteLength +
@@ -266,7 +269,8 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
     fBytes.byteLength +
     eBytes.byteLength +
     cBytes.byteLength +
-    mBytes.byteLength;
+    mBytes.byteLength +
+    (effectFlag !== 0 ? 1 : 0);
   const out = new Uint8Array(total);
   const view = new DataView(out.buffer);
   view.setBigUint64(0, rec.commitSequence, true);
@@ -284,6 +288,7 @@ export function encodeReceipt(rec: ReceiptRecord): Uint8Array {
     out.set(part, pos);
     pos += part.byteLength;
   }
+  if (effectFlag !== 0) out[pos] = effectFlag;
   return out;
 }
 
@@ -313,6 +318,14 @@ export function decodeReceipt(bytes: Uint8Array): ReceiptRecord {
     fields.push(utf8Decoder.decode(bytes.subarray(pos, pos + len)));
     pos += len;
   }
+  let effect: "published" | "detached-tree" = "published";
+  if (pos + 1 === bytes.byteLength) {
+    const flag = bytes[pos++]!;
+    if (flag !== 0 && flag !== 1) {
+      throw new CorruptDiskError("CORRUPT_DISK", `Unknown receipt effect flag: ${flag}`);
+    }
+    effect = flag === 1 ? "detached-tree" : "published";
+  }
   if (pos !== bytes.byteLength) {
     throw new CorruptDiskError("CORRUPT_DISK", "Trailing bytes in receipt record");
   }
@@ -328,6 +341,7 @@ export function decodeReceipt(bytes: Uint8Array): ReceiptRecord {
       content: fields[2]!,
       metadata: fields[3]!,
     },
+    effect,
   };
 }
 

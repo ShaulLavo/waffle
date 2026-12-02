@@ -1,4 +1,4 @@
-import type { InodeId } from "../types.js";
+import { ROOT_CALLER, type FilesystemDriver, type InodeId } from "../types.js";
 import type { ArchiveMetadata } from "./format.js";
 
 const PAGE_BYTES = 4096;
@@ -61,6 +61,86 @@ export class MemoryPageSpillBacking implements PageSpillBacking {
 
   async clear(): Promise<void> {
     this.pages.clear();
+  }
+}
+
+let nextSpillSeq = 1;
+const spillEnc = new TextEncoder();
+
+/**
+ * Unlinked-orphan driver-backed spill store (Spec §16.2):
+ * Spills evicted 4 KiB pages into an unlinked temporary inode on the target `FilesystemDriver`
+ * (disk-backed on `DiskfsDriver`), keeping ZERO evicted pages in JS heap memory and releasing
+ * every temporary block automatically on `clear()` or crash recovery!
+ */
+export class DriverFileSpillBacking implements PageSpillBacking {
+  private tempIno: InodeId | undefined;
+  private readonly writtenPages = new Set<number>();
+  evictions = 0;
+  reloads = 0;
+
+  constructor(private readonly driver: FilesystemDriver) {}
+
+  async writePage(pageIndex: number, page: Uint8Array): Promise<void> {
+    const ino = await this.ensureTempInode();
+    this.evictions++;
+    await this.driver.apply(ROOT_CALLER, {
+      kind: "write",
+      inode: ino,
+      offset: BigInt(pageIndex) * BigInt(PAGE_BYTES),
+      bytes: page,
+      append: false,
+    });
+    this.writtenPages.add(pageIndex);
+  }
+
+  async readPage(pageIndex: number): Promise<Uint8Array | undefined> {
+    if (this.tempIno === undefined || !this.writtenPages.has(pageIndex)) return undefined;
+    const buf = new Uint8Array(PAGE_BYTES);
+    const n = await this.driver.readRange(
+      ROOT_CALLER,
+      this.tempIno,
+      BigInt(pageIndex) * BigInt(PAGE_BYTES),
+      buf,
+    );
+    if (n <= 0) return undefined;
+    this.reloads++;
+    return buf;
+  }
+
+  async clear(): Promise<void> {
+    this.writtenPages.clear();
+    if (this.tempIno === undefined) return;
+    const ino = this.tempIno;
+    this.tempIno = undefined;
+    this.driver.releaseOpen(ino);
+  }
+
+  private async ensureTempInode(): Promise<InodeId> {
+    if (this.tempIno !== undefined) return this.tempIno;
+    const name = spillEnc.encode(`.waffle-archive-spill-${nextSpillSeq++}-${Date.now()}`);
+    const created = await this.driver.apply(ROOT_CALLER, {
+      kind: "create",
+      parent: this.driver.rootInode,
+      name,
+      nodeKind: "file",
+      mode: 0o600,
+      uid: 0,
+      gid: 0,
+      exclusive: true,
+    });
+    const ino = created.inode!.ino;
+    this.driver.retainOpen(ino);
+    // Immediately unlink while open-retained so the spill file is invisible in the namespace
+    // and automatically reclaimed on `clear()` (`releaseOpen`) or crash recovery!
+    await this.driver.apply(ROOT_CALLER, {
+      kind: "unlink",
+      parent: this.driver.rootInode,
+      name,
+      expectTargetIno: ino,
+    });
+    this.tempIno = ino;
+    return ino;
   }
 }
 

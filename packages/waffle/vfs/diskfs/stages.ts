@@ -59,6 +59,9 @@ export interface FileStageHandle {
 export interface StageCommitOptions {
   readonly exclusive?: boolean;
   readonly expectEntry?: EntryVersion;
+  readonly ifSize?: bigint;
+  readonly ifSingleLink?: boolean;
+  readonly sealed?: boolean;
   readonly opId?: string;
   readonly fingerprint?: Uint8Array;
 }
@@ -309,6 +312,17 @@ export async function applyStageCommitMutations(
   if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with staged file");
   }
+  if (options.ifSize !== undefined || options.ifSingleLink) {
+    const existingNode = existingRaw
+      ? await host.requireInode(decodeDirEntry(existingRaw).targetIno)
+      : undefined;
+    if (options.ifSize !== undefined && (!existingNode || existingNode.size !== options.ifSize)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target file size mismatch (ifSize)");
+    }
+    if (options.ifSingleLink && existingNode && existingNode.nlink > 1n) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target has multiple hardlinks (ifSingleLink)");
+    }
+  }
 
   const node = await host.requireInode(stage.inode);
   // Do NOT clear stage.tailUsed until after commitFileStage succeeds so rollback keeps tail intact!
@@ -328,6 +342,7 @@ export async function applyStageCommitMutations(
 
   node.size = stage.size;
   node.nlink = 1n;
+  if (options.sealed) node.inodeSealed = true;
   const now = nowNs();
   node.mtimeNs = now;
   node.ctimeNs = now;
@@ -468,7 +483,7 @@ async function writeStageDataBlock(
   host.markDirty();
 }
 
-async function recordStageReceipt(
+export async function recordOperationReceipt(
   host: DiskfsStageHost,
   opId: string,
   fingerprint: Uint8Array,
@@ -476,6 +491,7 @@ async function recordStageReceipt(
   targetIno: InodeId,
   mutationSeq: bigint,
   entryVersion: EntryVersion,
+  effect: "published" | "detached-tree" = "published",
 ): Promise<void> {
   const key = encodeOpIdKey(opId);
   const existing = await host.btree.get(host.roots.receipts, key);
@@ -499,6 +515,28 @@ async function recordStageReceipt(
       fingerprint,
       bindingDigest,
       entryVersion,
+      effect,
     }),
+  );
+}
+
+async function recordStageReceipt(
+  host: DiskfsStageHost,
+  opId: string,
+  fingerprint: Uint8Array,
+  bindingDigest: Uint8Array,
+  targetIno: InodeId,
+  mutationSeq: bigint,
+  entryVersion: EntryVersion,
+): Promise<void> {
+  return recordOperationReceipt(
+    host,
+    opId,
+    fingerprint,
+    bindingDigest,
+    targetIno,
+    mutationSeq,
+    entryVersion,
+    "published",
   );
 }

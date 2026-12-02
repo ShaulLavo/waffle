@@ -131,6 +131,77 @@ export class VolumeCoordinator {
     return Array.from(this.owned.keys());
   }
 
+  /**
+   * Deduplicate and acquire initial volume leases in canonical unsigned 16-byte UUID order
+   * WITHOUT installing mounts yet, so the caller can install mixed tmpfs/diskfs/procfs/devfs
+   * mounts in exact caller order (Spec §12). Unwinds leases in reverse order on failure.
+   */
+  acquireInitialLeases(
+    specs: readonly PersistentVolumeSpec[],
+    options: { readonly tryOnly?: boolean } = {},
+  ): Promise<void> {
+    return this.runTransition(() => this.acquireInitialLeasesLocked(specs, options));
+  }
+
+  /** Attach one mount for a volume whose lease was already acquired by `acquireInitialLeases()`. */
+  attachAcquiredVolume(spec: PersistentVolumeSpec): Promise<MountInfo> {
+    return this.runTransition(async () => {
+      if (this.draining) throw new VfsErrnoError(Errno.EBUSY, "Runtime is draining");
+      const rec = this.owned.get(spec.volumeId);
+      if (!rec) {
+        throw new VfsErrnoError(Errno.ENOENT, `Volume ${spec.volumeId} lease is not owned`);
+      }
+      const info = await this.engine.mount({
+        at: spec.mountAt,
+        driver: rec.lease.driver,
+        type: "diskfs",
+        readOnly: Boolean(spec.readOnly),
+        noexec: Boolean(spec.noexec),
+        nodev: Boolean(spec.nodev),
+        createMountPoint: Boolean(spec.createMountPoint),
+      });
+      rec.mounts.set(info.id, { id: info.id, depth: mountPathDepth(spec.mountAt) });
+      return info;
+    });
+  }
+
+  /**
+   * Unmount a single mount attachment by ID. If it belongs to an owned volume and is that
+   * volume's final attachment, syncs settled state before driver release and releases the
+   * physical lease + handle budget. Returns `true` if owned by this coordinator.
+   */
+  unmountMountById(mountId: MountId, options?: { readonly detach?: boolean }): Promise<boolean> {
+    return this.runTransition(async () => {
+      let ownerRec: OwnedVolumeRecord | undefined;
+      for (const rec of this.owned.values()) {
+        if (rec.mounts.has(mountId)) {
+          ownerRec = rec;
+          break;
+        }
+      }
+      if (!ownerRec) return false;
+      const isFinal = ownerRec.mounts.size === 1;
+      await this.engine.unmount(mountId, {
+        ...(options?.detach !== undefined ? { detach: options.detach } : {}),
+        ...(isFinal
+          ? {
+              beforeDriverRelease: async () => {
+                const wm = ownerRec.lease.syncBeforeRelease
+                  ? await ownerRec.lease.syncBeforeRelease()
+                  : 0n;
+                ownerRec.syncedWatermark = wm;
+              },
+            }
+          : {}),
+      });
+      ownerRec.mounts.delete(mountId);
+      if (isFinal) {
+        await this.releaseDetachedVolume(ownerRec.volumeId, ownerRec.syncedWatermark);
+      }
+      return true;
+    });
+  }
+
   /** Serialized boot-time multi-volume mount. */
   mountInitialVolumes(
     specs: readonly PersistentVolumeSpec[],
@@ -217,14 +288,64 @@ export class VolumeCoordinator {
     return res;
   }
 
-  private async mountInitialVolumesLocked(
+  private async acquireInitialLeasesLocked(
     specs: readonly PersistentVolumeSpec[],
     options: { readonly tryOnly?: boolean },
-  ): Promise<readonly MountInfo[]> {
+  ): Promise<void> {
     if (this.draining) throw new VfsErrnoError(Errno.EBUSY, "Runtime is draining");
-    if (specs.length === 0) return [];
-    const mustTryOnly = Boolean(options.tryOnly) || this.owned.size > 0;
+    if (specs.length === 0) return;
+    const newlyAcquired: OwnedVolumeRecord[] = [];
+    let totalHandles = 0;
+    try {
+      totalHandles = await this.acquireCanonicalBatch(specs, options, newlyAcquired);
+    } catch (err) {
+      await this.rollbackPartialMount([], newlyAcquired, totalHandles);
+      throw err;
+    }
+  }
 
+  private async acquireCanonicalBatch(
+    specs: readonly PersistentVolumeSpec[],
+    options: { readonly tryOnly?: boolean },
+    newlyAcquired: OwnedVolumeRecord[],
+  ): Promise<number> {
+    const mustTryOnly = Boolean(options.tryOnly) || this.owned.size > 0;
+    const toAcquire = this.collectUniqueToAcquire(specs);
+    let totalHandles = 0;
+    for (const item of toAcquire) totalHandles += item.handles;
+    if (totalHandles > 0) this.handleBudget?.reserve(totalHandles);
+    try {
+      for (const item of toAcquire) {
+        const lease = await this.provider.acquire(item.volumeId, {
+          tryOnly: mustTryOnly,
+          readOnly: item.readOnly,
+        });
+        const rec: OwnedVolumeRecord = {
+          volumeId: item.volumeId,
+          uuidBytes: item.uuidBytes,
+          lease,
+          reservedHandles: item.handles,
+          mounts: new Map(),
+          syncedWatermark: undefined,
+        };
+        newlyAcquired.push(rec);
+        this.owned.set(item.volumeId, rec);
+        this.acquisitionOrder.push(item.volumeId);
+      }
+      return totalHandles;
+    } catch (err) {
+      await this.rollbackPartialMount([], newlyAcquired, totalHandles);
+      newlyAcquired.length = 0;
+      throw err;
+    }
+  }
+
+  private collectUniqueToAcquire(specs: readonly PersistentVolumeSpec[]): {
+    readonly volumeId: VolumeId;
+    readonly uuidBytes: Uint8Array;
+    readOnly: boolean;
+    handles: number;
+  }[] {
     const unique = new Map<
       VolumeId,
       {
@@ -251,38 +372,24 @@ export class VolumeCoordinator {
         if (!spec.readOnly) prev.readOnly = false;
       }
     }
-
-    const toAcquire = Array.from(unique.values())
+    return Array.from(unique.values())
       .filter((item) => !this.owned.has(item.volumeId))
       .sort(
         (a, b) => compareBytes(a.uuidBytes, b.uuidBytes) || a.volumeId.localeCompare(b.volumeId),
       );
+  }
 
-    let totalHandles = 0;
-    for (const item of toAcquire) totalHandles += item.handles;
-    if (totalHandles > 0) this.handleBudget?.reserve(totalHandles);
-
+  private async mountInitialVolumesLocked(
+    specs: readonly PersistentVolumeSpec[],
+    options: { readonly tryOnly?: boolean },
+  ): Promise<readonly MountInfo[]> {
+    if (this.draining) throw new VfsErrnoError(Errno.EBUSY, "Runtime is draining");
+    if (specs.length === 0) return [];
     const newlyAcquired: OwnedVolumeRecord[] = [];
     const addedMounts: { readonly rec: OwnedVolumeRecord; readonly mountId: MountId }[] = [];
+    let totalHandles = 0;
     try {
-      for (const item of toAcquire) {
-        const lease = await this.provider.acquire(item.volumeId, {
-          tryOnly: mustTryOnly,
-          readOnly: item.readOnly,
-        });
-        const rec: OwnedVolumeRecord = {
-          volumeId: item.volumeId,
-          uuidBytes: item.uuidBytes,
-          lease,
-          reservedHandles: item.handles,
-          mounts: new Map(),
-          syncedWatermark: undefined,
-        };
-        newlyAcquired.push(rec);
-        this.owned.set(item.volumeId, rec);
-        this.acquisitionOrder.push(item.volumeId);
-      }
-
+      totalHandles = await this.acquireCanonicalBatch(specs, options, newlyAcquired);
       const orderedMounts = orderRootFirst(specs);
       const infos: MountInfo[] = [];
       for (const spec of orderedMounts) {

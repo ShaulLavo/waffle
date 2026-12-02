@@ -1,5 +1,6 @@
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
+import { Sha256Hasher } from "../diskfs/crc32.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { VfsEngine } from "../engine.js";
 import { RuntimeViewClient, RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -40,7 +41,7 @@ import type {
 
 /**
  * Page-wide single-runtime guard (Spec §12): reserved synchronously BEFORE the first `await`
- * in `createVfsRuntime()`, released on init failure or `dispose()`.
+ * in `createVfsRuntime()`, released on any sync/async init failure or `dispose()`.
  */
 let activeRuntimeGuard = false;
 
@@ -74,79 +75,99 @@ export async function createVfsRuntime(
   }
   activeRuntimeGuard = true;
 
-  const ownerId = Symbol("waffle-vfs-runtime");
-  const aggregateTmpfsBytes = options.filesystemBudget?.tmpfsBytes ?? DEFAULT_TMPFS_MAX_BYTES;
-  const engine = new VfsEngine({ tmpfsBudget: new TmpfsBudget(aggregateTmpfsBytes) });
-  const supervisor = new LaneSupervisor();
-  const viewHost = new RuntimeViewHost(engine, supervisor);
-  const receiptsByVolume = new Map<VolumeId, Map<OperationId, OperationReceipt>>();
-  const driversByMountId = new Map<string, FilesystemDriver>();
-  const driversByVolumeId = new Map<VolumeId, FilesystemDriver>();
-  const openRoots = new Set<RootedFilesystem>();
-
-  const coordinator = deps.leaseProvider
-    ? new VolumeCoordinator(engine, deps.leaseProvider)
-    : undefined;
-
-  const installedMountIds: string[] = [];
-  let disposed = false;
-
-  const getReceiptMap = (vol: VolumeId): Map<OperationId, OperationReceipt> => {
-    let map = receiptsByVolume.get(vol);
-    if (!map) {
-      map = new Map();
-      receiptsByVolume.set(vol, map);
-    }
-    return map;
-  };
-
-  const resolveUuid = (workspace: WorkspaceId): Uint8Array => {
-    if (deps.resolveWorkspaceUuid) return deps.resolveWorkspaceUuid(workspace);
-    const hex = workspace.replace(/-/g, "");
-    if (hex.length === 32 && /^[0-9a-fA-F]{32}$/.test(hex)) {
-      return parseUuidBytes(workspace);
-    }
-    const out = new Uint8Array(16);
-    const enc = encodeBytePath(workspace);
-    for (let i = 0; i < enc.byteLength; i++) {
-      out[i & 15] = (out[i & 15]! + enc[i]!) & 0xff;
-    }
-    return out;
-  };
-
-  const installNonDiskMount = async (spec: MountSpec): Promise<MountInfo> => {
-    if (spec.type === "diskfs") {
-      throw new VfsErrnoError(Errno.EINVAL, "Internal error: diskfs handled by VolumeCoordinator");
-    }
-    let driver: FilesystemDriver;
-    if (spec.type === "tmpfs") {
-      const budget =
-        spec.maxBytes !== undefined
-          ? new TmpfsBudget(Math.min(spec.maxBytes, aggregateTmpfsBytes))
-          : engine.tmpfsBudget;
-      driver = new TmpfsDriver({ budget, rootMode: spec.rootMode ?? 0o755 });
-    } else if (spec.type === "procfs") {
-      driver = new ProcfsDriver({
-        listPids: () => [],
-        getProcess: () => undefined,
-      });
-    } else {
-      driver = new DevfsDriver();
-    }
-    const info = await engine.mount({
-      at: spec.at,
-      driver,
-      ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
-    });
-    driversByMountId.set(info.id, driver);
-    if (info.volume) driversByVolumeId.set(info.volume, driver);
-    installedMountIds.push(info.id);
-    return info;
-  };
+  let supervisor: LaneSupervisor | undefined;
+  let engine: VfsEngine | undefined;
+  let coordinator: VolumeCoordinator | undefined;
+  const installedNonDiskMountIds: string[] = [];
 
   try {
+    const ownerId = Symbol("waffle-vfs-runtime");
+    const aggregateTmpfsBytes = options.filesystemBudget?.tmpfsBytes ?? DEFAULT_TMPFS_MAX_BYTES;
+    engine = new VfsEngine({ tmpfsBudget: new TmpfsBudget(aggregateTmpfsBytes) });
+    supervisor = new LaneSupervisor();
+    const viewHost = new RuntimeViewHost(engine, supervisor);
+    const receiptsByVolume = new Map<VolumeId, Map<OperationId, OperationReceipt>>();
+    const driversByMountId = new Map<string, FilesystemDriver>();
+    const driversByVolumeId = new Map<VolumeId, FilesystemDriver>();
+    const openRoots = new Set<RootedFilesystem>();
+
+    coordinator = deps.leaseProvider
+      ? new VolumeCoordinator(engine, deps.leaseProvider)
+      : undefined;
+    let disposed = false;
+
+    const getReceiptMap = (vol: VolumeId): Map<OperationId, OperationReceipt> => {
+      let map = receiptsByVolume.get(vol);
+      if (!map) {
+        map = new Map();
+        receiptsByVolume.set(vol, map);
+      }
+      return map;
+    };
+
+    const resolveUuid = (workspace: WorkspaceId): Uint8Array => {
+      if (deps.resolveWorkspaceUuid) return deps.resolveWorkspaceUuid(workspace);
+      const hex = workspace.replace(/-/g, "");
+      if (hex.length === 32 && /^[0-9a-fA-F]{32}$/.test(hex)) {
+        return parseUuidBytes(workspace);
+      }
+      // Collision-resistant SHA-256 prefix for non-UUID workspace identifiers.
+      const hasher = new Sha256Hasher();
+      hasher.update(encodeBytePath(workspace));
+      return hasher.digest().subarray(0, 16);
+    };
+
+    const registerMountDriver = (info: MountInfo, driver: FilesystemDriver): void => {
+      driversByMountId.set(info.id, driver);
+      if (info.volume) driversByVolumeId.set(info.volume, driver);
+    };
+
+    const installNonDiskMount = async (spec: MountSpec): Promise<MountInfo> => {
+      if (spec.type === "diskfs") {
+        throw new VfsErrnoError(
+          Errno.EINVAL,
+          "Internal error: diskfs handled by VolumeCoordinator",
+        );
+      }
+      let driver: FilesystemDriver;
+      if (spec.type === "tmpfs") {
+        const budget =
+          spec.maxBytes !== undefined
+            ? new TmpfsBudget(Math.min(spec.maxBytes, aggregateTmpfsBytes))
+            : engine!.tmpfsBudget;
+        driver = new TmpfsDriver({ budget, rootMode: spec.rootMode ?? 0o755 });
+      } else if (spec.type === "procfs") {
+        driver = new ProcfsDriver({
+          listPids: () => [],
+          getProcess: () => undefined,
+        });
+      } else {
+        driver = new DevfsDriver();
+      }
+      const info = await engine!.mount({
+        at: spec.at,
+        driver,
+        ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
+      });
+      registerMountDriver(info, driver);
+      installedNonDiskMountIds.push(info.id);
+      return info;
+    };
+
+    const toPersistentSpec = (
+      s: Extract<MountSpec, { readonly type: "diskfs" }>,
+    ): PersistentVolumeSpec => ({
+      volumeId: s.workspace,
+      uuidBytes: resolveUuid(s.workspace),
+      mountAt: s.at,
+      ...(s.readOnly !== undefined ? { readOnly: s.readOnly } : {}),
+      ...(s.noexec !== undefined ? { noexec: s.noexec } : {}),
+      ...(s.nodev !== undefined ? { nodev: s.nodev } : {}),
+      ...(s.createMountPoint !== undefined ? { createMountPoint: s.createMountPoint } : {}),
+    });
+
     const specs = options.mounts ? orderRootFirst(options.mounts) : DEFAULT_BOOT_MOUNTS;
-    if (specs.length === 0 || normalizeMountTarget(specs[0]!.at) !== "/") {
+    if (specs.length === 0 || !isRootMountPath(specs[0]!.at)) {
       throw new VfsErrnoError(Errno.EINVAL, "Runtime mounts must include root '/'");
     }
 
@@ -155,252 +176,238 @@ export async function createVfsRuntime(
     );
     const tryOnly = options.workspaceOwnership?.onBusy !== "wait";
 
-    const registerMountDriver = (info: MountInfo): void => {
-      const drv = engine.getDriverForMount(info.id);
-      if (!drv) return;
-      driversByMountId.set(info.id, drv);
-      if (info.volume) driversByVolumeId.set(info.volume, drv);
-    };
-
-    const installInitialMounts = async (): Promise<void> => {
-      if (diskSpecs.length === 0) {
-        for (const spec of specs) await installNonDiskMount(spec);
-        return;
-      }
+    // Step 1 (§12): Acquire deduplicated initial diskfs leases FIRST in canonical UUID order.
+    if (diskSpecs.length > 0) {
       if (!coordinator) {
         throw new VfsErrnoError(
           Errno.ENOTSUP,
           "diskfs mount requested without a configured workspace leaseProvider",
         );
       }
-      const persistentSpecs: PersistentVolumeSpec[] = diskSpecs.map((s) => ({
-        volumeId: s.workspace,
-        uuidBytes: resolveUuid(s.workspace),
-        mountAt: s.at,
-        ...(s.readOnly !== undefined ? { readOnly: s.readOnly } : {}),
-        ...(s.noexec !== undefined ? { noexec: s.noexec } : {}),
-        ...(s.nodev !== undefined ? { nodev: s.nodev } : {}),
-        ...(s.createMountPoint !== undefined ? { createMountPoint: s.createMountPoint } : {}),
-      }));
-      const rootSpec = specs[0]!;
-      if (rootSpec.type !== "diskfs") {
-        await installNonDiskMount(rootSpec);
-      }
-      const mountedDisk = await coordinator.mountInitialVolumes(persistentSpecs, { tryOnly });
-      for (const info of mountedDisk) registerMountDriver(info);
-      for (const spec of specs) {
-        if (spec.type === "diskfs" || spec === rootSpec) continue;
+      await coordinator.acquireInitialLeases(diskSpecs.map(toPersistentSpec), { tryOnly });
+    }
+
+    const installInitialMount = async (spec: MountSpec): Promise<void> => {
+      if (spec.type !== "diskfs") {
         await installNonDiskMount(spec);
+        return;
       }
+      const info = await coordinator!.attachAcquiredVolume(toPersistentSpec(spec));
+      const drv = engine!.getDriverForMount(info.id);
+      if (drv) registerMountDriver(info, drv);
     };
 
-    await installInitialMounts();
-  } catch (err) {
-    // Unwind mounts and leases in reverse order and release the single-runtime guard!
-    for (let i = installedMountIds.length - 1; i >= 0; i--) {
-      try {
-        await engine.unmount(installedMountIds[i]!, { detach: true });
-      } catch {
-        // Best-effort unwind
-      }
+    // Step 2 (§12): Install EVERY mount strictly in caller order (with `/` first)!
+    for (const spec of specs) {
+      await installInitialMount(spec);
     }
-    if (coordinator) {
-      try {
-        await coordinator.drainAndReleaseAll();
-      } catch {
-        // Best-effort unwind
-      }
-    }
-    supervisor.terminateOwner("Runtime bootstrap failed");
-    activeRuntimeGuard = false;
-    throw err;
-  }
 
-  let viewCounter = 0;
+    let viewCounter = 0;
 
-  const filesystem: Filesystem = {
-    async root(path: BytePath, rootOpts?: RootOptions): Promise<RootedFilesystem> {
-      assertNotDisposed(disposed);
-      const inner = await engine.openRoot(path, rootOpts);
-      const driver = driversByMountId.get(inner.mountId) ?? engine.getDriverForMount(inner.mountId);
-      if (!driver) {
-        await inner.close();
-        throw new VfsErrnoError(Errno.ENOENT, `Mount driver unavailable for ${inner.mountId}`);
-      }
-      const handle = new PublicRootedHandle(
-        ownerId,
-        engine,
-        inner,
-        driver,
-        getReceiptMap(inner.volume),
-        path,
-      );
-      openRoots.add(handle);
-      const origClose = handle.close.bind(handle);
-      handle.close = async () => {
-        openRoots.delete(handle);
-        await origClose();
-      };
-      return handle;
-    },
-    async sync(): Promise<readonly SyncResult[]> {
-      assertNotDisposed(disposed);
-      const results: SyncResult[] = [];
-      for (const info of engine.listMounts()) {
-        if (info.type === "bind") continue;
-        const root = await engine.openRoot(info.at);
+    const filesystem: Filesystem = {
+      async root(path: BytePath, rootOpts?: RootOptions): Promise<RootedFilesystem> {
+        assertNotDisposed(disposed);
+        const inner = await engine!.openRoot(path, rootOpts);
+        const driver =
+          driversByMountId.get(inner.mountId) ?? engine!.getDriverForMount(inner.mountId);
+        if (!driver) {
+          await inner.close();
+          throw new VfsErrnoError(Errno.ENOENT, `Mount driver unavailable for ${inner.mountId}`);
+        }
+        const handle = new PublicRootedHandle(
+          ownerId,
+          engine!,
+          inner,
+          driver,
+          getReceiptMap(inner.volume),
+        );
+        openRoots.add(handle);
+        const origClose = handle.close.bind(handle);
+        handle.close = async () => {
+          openRoots.delete(handle);
+          await origClose();
+        };
+        return handle;
+      },
+      async sync(): Promise<readonly SyncResult[]> {
+        assertNotDisposed(disposed);
+        const results: SyncResult[] = [];
+        for (const info of engine!.listMounts()) {
+          if (info.type === "bind") continue;
+          const root = await engine!.openRoot(info.at);
+          try {
+            results.push(await root.sync());
+          } finally {
+            await root.close();
+          }
+        }
+        return results;
+      },
+      async reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
+        assertNotDisposed(disposed);
+        const stored = receiptsByVolume.get(volume)?.get(operation);
+        if (stored) return { status: "committed", receipt: stored };
+        const driver = driversByVolumeId.get(volume);
+        if (!driver) return { status: "unknown", reason: "unavailable" };
+        const rootInfo = engine!.listMounts().find((m) => m.volume === volume);
+        if (!rootInfo) return { status: "unknown", reason: "unavailable" };
+        const root = await filesystem.root(rootInfo.at);
         try {
-          results.push(await root.sync());
+          return await root.reconcile(operation);
         } finally {
           await root.close();
         }
-      }
-      return results;
-    },
-    async reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
-      assertNotDisposed(disposed);
-      const stored = receiptsByVolume.get(volume)?.get(operation);
-      if (stored) return { status: "committed", receipt: stored };
-      const driver = driversByVolumeId.get(volume);
-      if (!driver) return { status: "unknown", reason: "unavailable" };
-      const rootInfo = engine.listMounts().find((m) => m.volume === volume);
-      if (!rootInfo) return { status: "unknown", reason: "unavailable" };
-      const root = await filesystem.root(rootInfo.at);
-      try {
-        return await root.reconcile(operation);
-      } finally {
-        await root.close();
-      }
-    },
-  };
+      },
+    };
 
-  const mounts: MountManager = {
-    list(): readonly MountInfo[] {
-      return engine.listMounts();
-    },
-    async mount(spec: MountSpec): Promise<MountInfo> {
-      assertNotDisposed(disposed);
-      if (spec.type !== "diskfs") return installNonDiskMount(spec);
-      if (!coordinator) {
-        throw new VfsErrnoError(Errno.ENOTSUP, "diskfs mount requires a workspace leaseProvider");
-      }
-      const info = await coordinator.mountDynamicVolume({
-        volumeId: spec.workspace,
-        uuidBytes: resolveUuid(spec.workspace),
-        mountAt: spec.at,
-        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        ...(spec.noexec !== undefined ? { noexec: spec.noexec } : {}),
-        ...(spec.nodev !== undefined ? { nodev: spec.nodev } : {}),
-        ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
-      });
-      const drv = engine.getDriverForMount(info.id);
-      if (drv) {
-        driversByMountId.set(info.id, drv);
-        if (info.volume) driversByVolumeId.set(info.volume, drv);
-      }
-      return info;
-    },
-    async bind(
-      source: RootedFilesystem,
-      at: BytePath,
-      bindOptions: { readonly readOnly: boolean },
-    ): Promise<MountInfo> {
-      assertNotDisposed(disposed);
-      const internals = getOwnedRootedInternals(source, ownerId);
-      const info = await engine.bindMount(internals.inner, at, bindOptions);
-      driversByMountId.set(info.id, internals.driver);
-      return info;
-    },
-    async unmount(id: string, unmountOptions?: { readonly detach?: boolean }): Promise<void> {
-      assertNotDisposed(disposed);
-      await engine.unmount(id, unmountOptions);
-      driversByMountId.delete(id);
-    },
-  };
-
-  return {
-    filesystem,
-    mounts,
-    createViewPort(grants: RuntimeViewGrants): MessagePort {
-      assertNotDisposed(disposed);
-      let fsGrant: { readonly rootPath: BytePath; readonly writable: boolean } | undefined;
-      if (grants.filesystem) {
-        const internals = getOwnedRootedInternals(grants.filesystem.root, ownerId);
-        fsGrant = { rootPath: internals.getRootPath(), writable: grants.filesystem.writable };
-      }
-      const channel = new MessageChannel();
-      const viewId = `view-${++viewCounter}`;
-      const terminals = (grants.terminals ?? []).map((t) => ({ id: t.id }));
-      const surfaces = (grants.surfaces ?? []).map((s) => ({ id: s.id }));
-
-      void (async () => {
-        if (!fsGrant) {
-          channel.port1.postMessage({ kind: "view-init", terminals, surfaces, hasFs: false });
-          return;
+    const mounts: MountManager = {
+      list(): readonly MountInfo[] {
+        return engine!.listMounts();
+      },
+      async mount(spec: MountSpec): Promise<MountInfo> {
+        assertNotDisposed(disposed);
+        if (spec.type !== "diskfs") return installNonDiskMount(spec);
+        if (!coordinator) {
+          throw new VfsErrnoError(Errno.ENOTSUP, "diskfs mount requires a workspace leaseProvider");
         }
-        try {
-          const { clientPort } = await viewHost.openScopedView({
-            viewId,
-            rootPath: fsGrant.rootPath,
-            readOnly: !fsGrant.writable,
-            caller: ROOT_CALLER,
-            absoluteSymlinks: "reject",
-          });
-          channel.port1.postMessage(
-            { kind: "view-init", terminals, surfaces, hasFs: true, fsPort: clientPort },
-            [clientPort],
+        const info = await coordinator.mountDynamicVolume(toPersistentSpec(spec));
+        const drv = engine!.getDriverForMount(info.id);
+        if (drv) registerMountDriver(info, drv);
+        return info;
+      },
+      async bind(
+        source: RootedFilesystem,
+        at: BytePath,
+        bindOptions: { readonly readOnly: boolean },
+      ): Promise<MountInfo> {
+        assertNotDisposed(disposed);
+        const internals = getOwnedRootedInternals(source, ownerId);
+        if (internals.engine !== engine) {
+          throw new VfsErrnoError(
+            Errno.EBADF,
+            "Cannot bind a root from a staging or foreign engine",
           );
-        } catch (err) {
-          channel.port1.postMessage({
-            kind: "view-error",
-            message: err instanceof Error ? err.message : String(err),
-          });
         }
-      })();
-      return channel.port2;
-    },
-    async dispose(): Promise<void> {
-      if (disposed) return;
-      disposed = true;
-      try {
-        await viewHost.revokeAll();
-        for (const handle of Array.from(openRoots)) {
-          try {
-            await handle.close();
-          } catch {
-            // Best-effort close of caller-retained roots during runtime disposal
-          }
-        }
-        openRoots.clear();
-        supervisor.terminateOwner("Runtime disposed");
-        // Unmount non-diskfs child mounts deepest-first BEFORE draining diskfs volumes so child
-        // mounts (e.g. /tmp, /proc, /dev mounted atop a diskfs root) never block volume release!
-        const nonDiskMounts = engine
-          .listMounts()
-          .filter((m) => m.type !== "diskfs")
-          .toSorted((a, b) => b.at.byteLength - a.at.byteLength);
-        for (const info of nonDiskMounts) {
-          try {
-            await engine.unmount(info.id, { detach: true });
-          } catch {
-            // Best-effort cleanup during dispose
-          }
-        }
+        const info = await engine!.bindMount(internals.inner, at, bindOptions);
+        driversByMountId.set(info.id, internals.driver);
+        return info;
+      },
+      async unmount(id: string, unmountOptions?: { readonly detach?: boolean }): Promise<void> {
+        assertNotDisposed(disposed);
         if (coordinator) {
-          await coordinator.drainAndReleaseAll();
-        }
-        for (const info of engine.listMounts().toReversed()) {
-          try {
-            await engine.unmount(info.id, { detach: true });
-          } catch {
-            // Best-effort cleanup during dispose
+          const handled = await coordinator.unmountMountById(id, unmountOptions);
+          if (handled) {
+            driversByMountId.delete(id);
+            return;
           }
         }
-      } finally {
-        activeRuntimeGuard = false;
-      }
-    },
-  };
+        await engine!.unmount(id, unmountOptions);
+        driversByMountId.delete(id);
+      },
+    };
+
+    return {
+      filesystem,
+      mounts,
+      createViewPort(grants: RuntimeViewGrants): MessagePort {
+        assertNotDisposed(disposed);
+        const channel = new MessageChannel();
+        const viewId = `view-${++viewCounter}`;
+        const terminals = (grants.terminals ?? []).map((t) => ({ id: t.id }));
+        const surfaces = (grants.surfaces ?? []).map((s) => ({ id: s.id }));
+
+        if (!grants.filesystem) {
+          channel.port1.postMessage({ kind: "view-init", terminals, surfaces, hasFs: false });
+          return channel.port2;
+        }
+
+        const internals = getOwnedRootedInternals(grants.filesystem.root, ownerId);
+        if (internals.engine !== engine) {
+          channel.port1.close();
+          channel.port2.close();
+          throw new VfsErrnoError(
+            Errno.EBADF,
+            "Cannot grant a RuntimeView from a staging or foreign RootedFilesystem",
+          );
+        }
+        if (internals.isClosed()) {
+          channel.port1.close();
+          channel.port2.close();
+          throw new VfsErrnoError(Errno.EBADF, "Cannot grant a RuntimeView from a closed root");
+        }
+
+        // Bind DIRECTLY to the granted capability without re-resolving any path string!
+        const { clientPort } = viewHost.openScopedViewFromRoot(viewId, internals.inner, {
+          readOnly: !grants.filesystem.writable,
+          caller: ROOT_CALLER,
+        });
+        internals.onClose(() => {
+          void viewHost.revokeView(viewId);
+        });
+        channel.port1.postMessage(
+          { kind: "view-init", terminals, surfaces, hasFs: true, fsPort: clientPort },
+          [clientPort],
+        );
+        return channel.port2;
+      },
+      async dispose(): Promise<void> {
+        if (disposed) return;
+        disposed = true;
+        try {
+          await viewHost.revokeAll();
+          for (const handle of Array.from(openRoots)) {
+            try {
+              await handle.close();
+            } catch {
+              // Best-effort close of caller-retained roots during runtime disposal
+            }
+          }
+          openRoots.clear();
+          supervisor!.terminateOwner("Runtime disposed");
+          // Unmount non-diskfs child mounts deepest-first BEFORE draining diskfs volumes!
+          const nonDiskMounts = engine!
+            .listMounts()
+            .filter((m) => m.type !== "diskfs")
+            .toSorted((a, b) => b.at.byteLength - a.at.byteLength);
+          for (const info of nonDiskMounts) {
+            try {
+              await engine!.unmount(info.id, { detach: true });
+            } catch {
+              // Best-effort cleanup during dispose
+            }
+          }
+          if (coordinator) {
+            await coordinator.drainAndReleaseAll();
+          }
+          for (const info of engine!.listMounts().toReversed()) {
+            try {
+              await engine!.unmount(info.id, { detach: true });
+            } catch {
+              // Best-effort cleanup during dispose
+            }
+          }
+        } finally {
+          activeRuntimeGuard = false;
+        }
+      },
+    };
+  } catch (err) {
+    if (engine) {
+      await bestEffortUnmountAll(engine, installedNonDiskMountIds.toReversed());
+    }
+    if (coordinator) {
+      await coordinator.drainAndReleaseAll().catch(() => undefined);
+    }
+    supervisor?.terminateOwner("Runtime bootstrap failed");
+    activeRuntimeGuard = false;
+    throw err;
+  }
+}
+
+async function bestEffortUnmountAll(engine: VfsEngine, ids: readonly string[]): Promise<void> {
+  for (const id of ids) {
+    await engine.unmount(id, { detach: true }).catch(() => undefined);
+  }
 }
 
 /** Connect a `MessagePort` issued by `runtime.createViewPort()` into a `RuntimeView`. */
@@ -491,17 +498,18 @@ function createRemoteViewRootedFilesystem(client: RuntimeViewClient): RootedFile
 }
 
 function orderRootFirst(specs: readonly MountSpec[]): readonly MountSpec[] {
-  const rootIdx = specs.findIndex((s) => normalizeMountTarget(s.at) === "/");
+  const rootIdx = specs.findIndex((s) => isRootMountPath(s.at));
   if (rootIdx <= 0) return specs;
   return [specs[rootIdx]!].concat(specs.slice(0, rootIdx), specs.slice(rootIdx + 1));
 }
 
-const utf8Decoder = new TextDecoder();
-
-function normalizeMountTarget(path: BytePath): string {
-  const str = utf8Decoder.decode(encodeBytePath(path));
-  if (str === "" || str === "/") return "/";
-  return str.replace(/\/+$/, "") || "/";
+function isRootMountPath(path: BytePath): boolean {
+  const raw = encodeBytePath(path);
+  if (raw.byteLength === 0) return true;
+  for (let i = 0; i < raw.byteLength; i++) {
+    if (raw[i] !== 0x2f) return false;
+  }
+  return true;
 }
 
 function assertNotDisposed(disposed: boolean): void {

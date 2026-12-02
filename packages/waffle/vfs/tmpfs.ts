@@ -102,7 +102,7 @@ interface TmpInode {
   treeSealed: boolean;
   openRefs: number;
   revisionRefs: number;
-  readonly pages: Map<number, CowPage>;
+  pages: Map<number, CowPage>;
   readonly entries: Map<string, TmpDirEntry>;
   readonly sortedEntries: TmpDirEntry[];
   sharedSnapshot: CowDirSnapshot | undefined;
@@ -492,6 +492,285 @@ export class TmpfsDriver implements FilesystemDriver {
     node.inodeSealed = meta.inodeSeal;
     node.treeSealed = meta.treeSeal;
     node.metadataSeq++;
+  }
+
+  /** Seal every inode and directory in this driver (used by TreeStage.seal()). */
+  sealAllInodes(): void {
+    for (const node of this.inodes.values()) {
+      node.inodeSealed = true;
+      if (node.kind === "directory") node.treeSealed = true;
+      node.metadataSeq++;
+    }
+  }
+
+  /**
+   * Atomically publish a fresh regular file inode at `(parentIno, name)` with zero visible temp
+   * files, atomic precondition verification, hardlink preservation, and optional inode sealing.
+   */
+  publishStagedFile(
+    parentIno: InodeId,
+    name: Uint8Array,
+    bytes: Uint8Array,
+    options: {
+      readonly mode: number;
+      readonly uid?: number;
+      readonly gid?: number;
+      readonly exclusive?: boolean;
+      readonly expectEntry?: EntryVersion;
+      readonly ifSize?: bigint;
+      readonly ifSingleLink?: boolean;
+      readonly sealed?: boolean;
+    },
+  ): {
+    readonly mutationSeq: bigint;
+    readonly inode: InodeRecord;
+    readonly entryVersion: EntryVersion;
+  } {
+    validateEntryName(name);
+    const parent = this.requireDirectory(parentIno);
+    this.assertLinkedDirectory(parent);
+    assertUnsealedDirectory(this.toRecord(parent));
+    const key = bytesToKey(name);
+    const existing = parent.entries.get(key);
+    this.assertPublishPreconditions(parentIno, existing, options);
+    if (existing && existing.inode.kind === "directory") {
+      throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory with a regular file");
+    }
+
+    const nameCopy = new Uint8Array(name);
+    const pages = this.buildFreshPages(bytes);
+    const entryCharge = ENTRY_OVERHEAD_BYTES + nameCopy.byteLength;
+    try {
+      this.budget.reserve(INODE_OVERHEAD_BYTES + entryCharge);
+    } catch (err) {
+      for (const cow of pages.values()) this.releaseCowPage(cow);
+      throw err;
+    }
+
+    const child = this.createInode("file", options.mode, options.uid ?? 0, options.gid ?? 0);
+    child.pages = pages;
+    child.size = BigInt(bytes.byteLength);
+    child.inodeSealed = Boolean(options.sealed);
+    if (existing) this.detachEntry(parent, existing);
+    const seq = this.attachEntry(parent, key, nameCopy, child);
+    this.mutationSeq++;
+    const rec = this.toRecord(child);
+    return {
+      mutationSeq: this.mutationSeq,
+      inode: rec,
+      entryVersion: {
+        file: rec.fileIdentity,
+        content: rec.contentVersion,
+        metadata: rec.metadataVersion,
+        entry: this.formatEntryVersion(parentIno, seq),
+      },
+    };
+  }
+
+  /**
+   * Atomically replace an existing unsealed regular file's contents in place without exposing
+   * intermediate truncated state to concurrent readers (Spec §12).
+   */
+  replaceFileContent(
+    parentIno: InodeId,
+    name: Uint8Array,
+    bytes: Uint8Array,
+    options: {
+      readonly expectEntry?: EntryVersion;
+      readonly ifSize?: bigint;
+      readonly ifSingleLink?: boolean;
+    },
+  ): {
+    readonly mutationSeq: bigint;
+    readonly inode: InodeRecord;
+    readonly entryVersion: EntryVersion;
+  } {
+    validateEntryName(name);
+    const parent = this.requireDirectory(parentIno);
+    const existing = parent.entries.get(bytesToKey(name));
+    if (!existing) throw new VfsErrnoError(Errno.ENOENT, "replaceContent target does not exist");
+    if (existing.inode.kind !== "file") {
+      throw new VfsErrnoError(Errno.EISDIR, "replaceContent requires a regular file");
+    }
+    this.assertPublishPreconditions(parentIno, existing, options);
+    assertUnsealedForContent(this.toRecord(existing.inode));
+
+    const freshPages = this.buildFreshPages(bytes);
+    const target = existing.inode;
+    const oldPages = target.pages;
+    target.pages = freshPages;
+    target.size = BigInt(bytes.byteLength);
+    const now = nowNs();
+    target.mtimeNs = now;
+    target.ctimeNs = now;
+    target.contentSeq++;
+    target.metadataSeq++;
+    for (const cow of oldPages.values()) this.releaseCowPage(cow);
+    this.mutationSeq++;
+    const rec = this.toRecord(target);
+    return {
+      mutationSeq: this.mutationSeq,
+      inode: rec,
+      entryVersion: {
+        file: rec.fileIdentity,
+        content: rec.contentVersion,
+        metadata: rec.metadataVersion,
+        entry: this.formatEntryVersion(parentIno, existing.entryVersion),
+      },
+    };
+  }
+
+  /**
+   * Atomically clone and attach a sealed directory tree at `(parentIno, name)` (exclusive only).
+   * Every cloned node is sealed (`inodeSealed = true`, directories `treeSealed = true`) BEFORE
+   * attaching to `parent`, so failures leave zero partial entries visible.
+   */
+  publishSealedTree(
+    parentIno: InodeId,
+    name: Uint8Array,
+    source: TmpfsDriver,
+    exclusive: boolean,
+  ): {
+    readonly mutationSeq: bigint;
+    readonly inode: InodeRecord;
+    readonly entryVersion: EntryVersion;
+  } {
+    validateEntryName(name);
+    if (!exclusive) throw new VfsErrnoError(Errno.EINVAL, "publishTree requires exclusive: true");
+    const parent = this.requireDirectory(parentIno);
+    this.assertLinkedDirectory(parent);
+    assertUnsealedDirectory(this.toRecord(parent));
+    const key = bytesToKey(name);
+    if (parent.entries.has(key)) {
+      throw new VfsErrnoError(Errno.EEXIST, "publishTree destination already exists");
+    }
+
+    const allocated: TmpInode[] = [];
+    const nameCopy = new Uint8Array(name);
+    const rootEntryCharge = ENTRY_OVERHEAD_BYTES + nameCopy.byteLength;
+    let reservedRootEntry = false;
+    try {
+      this.budget.reserve(rootEntryCharge);
+      reservedRootEntry = true;
+      const clonedRoot = this.cloneSealedSubtreeFrom(source, source.rootInode, allocated);
+      const seq = this.attachEntry(parent, key, nameCopy, clonedRoot);
+      this.mutationSeq++;
+      const rec = this.toRecord(clonedRoot);
+      return {
+        mutationSeq: this.mutationSeq,
+        inode: rec,
+        entryVersion: {
+          file: rec.fileIdentity,
+          content: rec.contentVersion,
+          metadata: rec.metadataVersion,
+          entry: this.formatEntryVersion(parentIno, seq),
+        },
+      };
+    } catch (err) {
+      if (reservedRootEntry) this.budget.release(rootEntryCharge);
+      for (const node of allocated) {
+        this.inodes.delete(node.ino);
+        this.releaseNodeMemory(node);
+      }
+      throw err;
+    }
+  }
+
+  private assertPublishPreconditions(
+    parentIno: InodeId,
+    existing: TmpDirEntry | undefined,
+    options: {
+      readonly exclusive?: boolean;
+      readonly expectEntry?: EntryVersion;
+      readonly ifSize?: bigint;
+      readonly ifSingleLink?: boolean;
+    },
+  ): void {
+    if (options.exclusive && existing) {
+      throw new VfsErrnoError(Errno.EEXIST, "Target already exists (exclusive: true)");
+    }
+    if (options.expectEntry) {
+      this.assertFullEntryVersion(parentIno, existing, options.expectEntry);
+    }
+    if (options.ifSize !== undefined && (!existing || existing.inode.size !== options.ifSize)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target file size mismatch (ifSize)");
+    }
+    if (options.ifSingleLink && existing && existing.inode.nlink > 1n) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target has multiple hardlinks (ifSingleLink)");
+    }
+  }
+
+  private buildFreshPages(bytes: Uint8Array): Map<number, CowPage> {
+    const pages = new Map<number, CowPage>();
+    const totalPages = Math.ceil(bytes.byteLength / BLOCK_SIZE);
+    try {
+      for (let p = 0; p < totalPages; p++) {
+        this.budget.reserve(BLOCK_SIZE);
+        const pageBytes = new Uint8Array(BLOCK_SIZE);
+        const start = p * BLOCK_SIZE;
+        pageBytes.set(bytes.subarray(start, Math.min(bytes.byteLength, start + BLOCK_SIZE)), 0);
+        pages.set(p, { bytes: pageBytes, refs: 1 });
+      }
+      return pages;
+    } catch (err) {
+      for (const cow of pages.values()) this.releaseCowPage(cow);
+      throw err;
+    }
+  }
+
+  private cloneSealedSubtreeFrom(
+    source: TmpfsDriver,
+    srcDirIno: InodeId,
+    allocated: TmpInode[],
+  ): TmpInode {
+    const srcDir = source.requireInode(srcDirIno);
+    this.budget.reserve(INODE_OVERHEAD_BYTES);
+    const dstDir = this.createInode("directory", srcDir.mode, srcDir.uid, srcDir.gid);
+    dstDir.inodeSealed = true;
+    dstDir.treeSealed = true;
+    allocated.push(dstDir);
+    for (const entry of srcDir.sortedEntries) {
+      const childCopy = this.cloneSealedNodeFrom(source, entry.inode, allocated);
+      const nameCopy = new Uint8Array(entry.name);
+      this.budget.reserve(ENTRY_OVERHEAD_BYTES + nameCopy.byteLength);
+      this.attachEntry(dstDir, bytesToKey(nameCopy), nameCopy, childCopy);
+    }
+    return dstDir;
+  }
+
+  private cloneSealedNodeFrom(
+    source: TmpfsDriver,
+    srcNode: TmpInode,
+    allocated: TmpInode[],
+  ): TmpInode {
+    if (srcNode.kind === "directory") {
+      return this.cloneSealedSubtreeFrom(source, srcNode.ino, allocated);
+    }
+    if (srcNode.kind === "symlink") {
+      const targetCopy = new Uint8Array(srcNode.symlinkTarget ?? new Uint8Array(0));
+      this.budget.reserve(INODE_OVERHEAD_BYTES + targetCopy.byteLength);
+      const dst = this.createInode("symlink", srcNode.mode, srcNode.uid, srcNode.gid);
+      dst.symlinkTarget = targetCopy;
+      dst.size = BigInt(targetCopy.byteLength);
+      dst.inodeSealed = true;
+      allocated.push(dst);
+      return dst;
+    }
+    this.budget.reserve(INODE_OVERHEAD_BYTES);
+    const dst = this.createInode(srcNode.kind, srcNode.mode, srcNode.uid, srcNode.gid);
+    allocated.push(dst);
+    if (srcNode.kind === "file") {
+      const raw = new Uint8Array(Number(srcNode.size));
+      for (const [pageIdx, cow] of srcNode.pages) {
+        const start = pageIdx * BLOCK_SIZE;
+        if (start >= raw.byteLength) continue;
+        raw.set(cow.bytes.subarray(0, Math.min(BLOCK_SIZE, raw.byteLength - start)), start);
+      }
+      dst.pages = this.buildFreshPages(raw);
+      dst.size = srcNode.size;
+    }
+    dst.inodeSealed = true;
+    return dst;
   }
 
   async release(): Promise<void> {

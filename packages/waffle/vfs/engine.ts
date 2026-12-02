@@ -27,11 +27,13 @@ import {
 import { ProcfsDriver } from "./procfs.js";
 import {
   createRootedHandle,
+  followPublishFinalSymlinks,
   openFusedRevisionStream,
   verifyAnchorChain,
   type EntryAnchor,
   type FusedReadStream,
   type RootedHost,
+  type RootedPublishContext,
   type RootedRegistration,
   type VfsRootedFilesystem,
 } from "./rooted.js";
@@ -626,6 +628,69 @@ export class VfsEngine {
       seen.add(mount.driver);
       await this.emitWatchDurable(mount.driver, receipt);
     }
+  }
+
+  /** Execute an atomic rooted publish/retire operation inside the serialized mutation queue. */
+  async runRootedPublish<T>(
+    rooted: VfsRootedFilesystem,
+    path: BytePath,
+    options: { readonly followFinalSymlink: boolean; readonly requireParentWrite?: boolean },
+    fn: (ctx: RootedPublishContext) => Promise<T>,
+  ): Promise<T> {
+    const reg = this.resolveRegisteredRoot(rooted);
+    return this.runSerializedMutation(async () => {
+      await reg.assertLive();
+      const mount = this.requireActiveMount(reg.mountId);
+      if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
+      const policy = this.confinedPolicy(
+        mount,
+        reg.rootInode,
+        reg.caller,
+        true,
+        reg.absoluteSymlinks,
+      );
+      const initial = await this.resolveParentAndLeaf(encodeBytePath(path), policy);
+      const target = options.followFinalSymlink
+        ? await followPublishFinalSymlinks(
+            { ...initial, driver: initial.mount.driver },
+            reg.caller,
+            policy.absoluteSymlinks,
+            async (cur, nextPath) => {
+              const res = await this.resolveParentAndLeaf(nextPath, {
+                ...policy,
+                startMount: cur.mount,
+                startDir: cur.parent.ino,
+              });
+              return { ...res, driver: res.mount.driver };
+            },
+          )
+        : initial;
+      if (options.requireParentWrite !== false) {
+        checkInodeAccess(reg.caller, target.parent, ACCESS_WRITE | ACCESS_EXEC, target.mount.flags);
+      }
+      const result = await fn({
+        mountId: target.mount.id,
+        driver: target.mount.driver,
+        parent: target.parent,
+        leaf: target.leaf,
+        trailingSlash: target.trailingSlash,
+        linkChainTag: target.linkChainTag,
+        emitMutation: (kind, entryKind, inode, file, mutation, parentInode, name) =>
+          this.emitMutationAndInvalidate({
+            mountId: target.mount.id,
+            driver: target.mount.driver,
+            mutation,
+            kind,
+            entryKind,
+            file,
+            inode,
+            parentInode,
+            name,
+          }),
+      });
+      await this.revalidateEntryBoundRoots(mount.driver);
+      return result;
+    });
   }
 
   private emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void> {

@@ -1,10 +1,4 @@
 export {
-  PublicRootedHandle,
-  assertValidEntryCondition,
-  getOwnedRootedInternals,
-  type PublicRootedInternals,
-} from "./handles.js";
-export {
   connectVfsRuntimeView,
   createVfsRuntime,
   isVfsRuntimeActive,

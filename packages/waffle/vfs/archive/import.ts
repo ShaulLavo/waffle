@@ -93,7 +93,10 @@ export async function importWorkspaceArchive(
     options.maxInodeMapPages ?? 16,
     options.inodeMapBacking,
   );
-  const metaLog = new PagedMetadataRestoreLog(8, options.metadataLogBacking);
+  const metaLog = new PagedMetadataRestoreLog(
+    Math.min(8, options.maxInodeMapPages ?? 8),
+    options.metadataLogBacking,
+  );
 
   const ctx: ImportContext = {
     target,
@@ -223,6 +226,9 @@ async function handleRootDirectory(ctx: ImportContext, payload: Uint8Array): Pro
       "Root DIRECTORY must have inodeId=1, parentId=0, and empty name",
     );
   }
+  if (dir.metadata.treeSeal && !dir.metadata.inodeSeal) {
+    throw new ArchiveError("INVALID_SEAL", "Directory with treeSeal must also have inodeSeal");
+  }
   ctx.nextArchiveId = 2n;
   ctx.inodes = 1n;
   countImportEntry(ctx);
@@ -306,6 +312,9 @@ function assertCompatibleSeal(
   isDir: boolean,
   meta: ArchiveMetadata,
 ): void {
+  if (isDir && meta.treeSeal && !meta.inodeSeal) {
+    throw new ArchiveError("INVALID_SEAL", "Directory with treeSeal must also have inodeSeal");
+  }
   if (!parentTreeSealed) return;
   if (isDir && (!meta.treeSeal || !meta.inodeSeal)) {
     throw new ArchiveError("INVALID_SEAL", "Child directory inside sealed tree must be sealed");
@@ -537,12 +546,32 @@ async function applyCreateUnique(
   }
 }
 
+interface RestorableMetadataDriver {
+  restoreArchiveMetadata(inode: InodeId, metadata: ArchiveMetadata): Promise<void> | void;
+}
+
+function hasArchiveMetadataRestorer(
+  driver: FilesystemDriver,
+): driver is FilesystemDriver & RestorableMetadataDriver {
+  return (
+    "restoreArchiveMetadata" in driver &&
+    typeof (driver as unknown as RestorableMetadataDriver).restoreArchiveMetadata === "function"
+  );
+}
+
 async function applyRestoredMetadataReverse(ctx: ImportContext): Promise<void> {
+  const driverRestorer = hasArchiveMetadataRestorer(ctx.target.driver)
+    ? ctx.target.driver
+    : undefined;
   for (let i = ctx.metaLog.size - 1; i >= 0; i--) {
     checkAborted(ctx.signal);
     const item = await ctx.metaLog.get(i);
     if (ctx.target.restoreMetadata) {
       await ctx.target.restoreMetadata(item.targetIno, item.metadata);
+      continue;
+    }
+    if (driverRestorer) {
+      await driverRestorer.restoreArchiveMetadata(item.targetIno, item.metadata);
       continue;
     }
     await ctx.target.driver.apply(ROOT_CALLER, {
@@ -592,8 +621,8 @@ class BoundedStreamReader {
     while (filled < byteLength) {
       checkAborted(this.signal);
       if (!this.pending || this.offset >= this.pending.byteLength) {
-        const next = await this.reader.read();
-        if (next.done) {
+        const next = await this.readWithAbort();
+        if (next.done || !next.value) {
           this.eof = true;
           throw new ArchiveError("TRUNCATED", "Unexpected EOF while reading archive frame");
         }
@@ -601,9 +630,11 @@ class BoundedStreamReader {
         this.offset = 0;
         if (this.pending.byteLength === 0) continue;
       }
-      const avail = this.pending.byteLength - this.offset;
+      const pending = this.pending;
+      if (!pending) continue;
+      const avail = pending.byteLength - this.offset;
       const take = Math.min(avail, byteLength - filled);
-      out.set(this.pending.subarray(this.offset, this.offset + take), filled);
+      out.set(pending.subarray(this.offset, this.offset + take), filled);
       this.offset += take;
       filled += take;
     }
@@ -617,12 +648,12 @@ class BoundedStreamReader {
     if (this.eof) return;
     while (true) {
       checkAborted(this.signal);
-      const next = await this.reader.read();
+      const next = await this.readWithAbort();
       if (next.done) {
         this.eof = true;
         return;
       }
-      if (next.value.byteLength > 0) {
+      if (next.value && next.value.byteLength > 0) {
         throw new ArchiveError("TRAILING_DATA", "Unexpected trailing bytes after END frame");
       }
     }
@@ -630,5 +661,30 @@ class BoundedStreamReader {
 
   async cancel(): Promise<void> {
     await this.reader.cancel();
+  }
+
+  private async readWithAbort(): Promise<{ readonly done: boolean; readonly value?: Uint8Array }> {
+    const signal = this.signal;
+    if (!signal) return this.reader.read();
+    checkAborted(signal);
+    return new Promise<{ readonly done: boolean; readonly value?: Uint8Array }>(
+      (resolve, reject) => {
+        const onAbort = (): void => {
+          void this.reader.cancel().catch(() => undefined);
+          reject(new ArchiveError("ABORTED", "Archive import aborted"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.reader.read().then(
+          (res) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      },
+    );
   }
 }

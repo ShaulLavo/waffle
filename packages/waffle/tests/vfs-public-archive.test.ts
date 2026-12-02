@@ -5,6 +5,7 @@ import {
   type ArchiveErrorCode,
   ArchiveError,
   ArchiveFrameKind,
+  DriverFileSpillBacking,
   MemoryPageSpillBacking,
   bytesToHexLower,
   encodeBase64Url,
@@ -1025,5 +1026,605 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
     // Sanity check base64url canonical encoder round-trip
     expect(encodeBase64Url(new Uint8Array([0xff, 0x00, 0xab]))).toBe("_wCr");
+  });
+
+  test("Round 2: diskfs seals, TreeStage FD revocation, cross-reopen reconcile, followFinalSymlink, and raw non-UTF-8 byte paths", async () => {
+    const env = makeInMemoryWorkspaceEnv();
+    const ws = await env.catalog.createRecord("r2-diskfs");
+    const workspaces = createWorkspacesApi({
+      catalog: env.catalog,
+      leaseProvider: env.leaseProvider,
+      removalBackend: env.removalBackend,
+      coordinationChannel: env.coordinationChannel,
+    });
+
+    // Session 1: exercise durable sealed replaceFile, replaceContent, replaceSymlink,
+    // TreeStage FD revocation + publishTree, followFinalSymlink, and raw non-UTF-8 paths!
+    const s1 = await workspaces.open(ws.id);
+    const fs1 = s1.filesystem;
+
+    // 1. Sealed replaceFile on diskfs preserves inodeSealed!
+    const sFile = await fs1.stageFile({ mode: 0o644 });
+    await sFile.write(enc.encode("immutable-diskfs"));
+    await sFile.finish();
+    await sFile.seal();
+    const pubSealed = await fs1.replaceFile("sealed.txt", sFile, {
+      operation: "r2-op-sealed",
+      exclusive: true,
+      durability: "durable",
+    });
+    expect(pubSealed.receipt.effect).toBe("published");
+    await expectErrno(fs1.open("sealed.txt", { access: "write", truncate: true }), Errno.EPERM);
+
+    // 2. Durable replaceContent (in-place CoW re-keying preserving file identity)
+    const uFile = await fs1.stageFile();
+    await uFile.write(enc.encode("initial-data"));
+    await uFile.finish();
+    const origPub = await fs1.replaceFile("mutable.txt", uFile, {
+      operation: "r2-op-mut-init",
+      exclusive: true,
+      durability: "durable",
+    });
+    const rcStage = await fs1.stageFile();
+    await rcStage.write(enc.encode("updated-content-payload"));
+    await rcStage.finish();
+    const rcPub = await fs1.replaceContent("mutable.txt", rcStage, {
+      operation: "r2-op-rc",
+      ifVersion: origPub.version,
+      durability: "durable",
+    });
+    expect(rcPub.version.file).toBe(origPub.version.file);
+    expect(dec.decode((await fs1.readFile("mutable.txt")).bytes)).toBe("updated-content-payload");
+
+    // 3. Durable replaceSymlink + followFinalSymlink: true replacing target while keeping symlink!
+    await fs1.replaceSymlink("link-to-mut", "mutable.txt", {
+      operation: "r2-op-sym",
+      exclusive: true,
+      durability: "durable",
+    });
+    const followedStat = await fs1.stat("link-to-mut", { follow: true });
+    const ffStage = await fs1.stageFile();
+    await ffStage.write(enc.encode("via-symlink-target"));
+    await ffStage.finish();
+    await fs1.replaceFile("link-to-mut", ffStage, {
+      operation: "r2-op-follow",
+      ifVersion: followedStat.version,
+      followFinalSymlink: true,
+      durability: "durable",
+    });
+    expect(dec.decode(await fs1.readlink("link-to-mut"))).toBe("mutable.txt");
+    expect(dec.decode((await fs1.readFile("mutable.txt")).bytes)).toBe("via-symlink-target");
+
+    // 4. TreeStage.seal() closes pre-opened FDs so post-seal writes fail with EBADF!
+    const ts = await fs1.stageTree();
+    const badName = new Uint8Array([0x7a, 0xff]);
+    const preOpen = await ts.root.open(badName, {
+      access: "write",
+      create: true,
+      exclusive: true,
+    });
+    await preOpen.write(enc.encode("clean"));
+    const sealedTree = await ts.seal();
+    await expectErrno(
+      Promise.resolve().then(() => preOpen.write(enc.encode("EVIL"))),
+      Errno.EBADF,
+    );
+
+    // 5. Raw non-UTF-8 byte paths on diskfs: parent dir + replaceFile + publishTree!
+    const rawDir = new Uint8Array([0x64, 0xfe]);
+    await fs1.mkdir(rawDir);
+    const rawFile = new Uint8Array([0x64, 0xfe, 0x2f, 0x66, 0xff]);
+    const rawStage = await fs1.stageFile();
+    await rawStage.write(enc.encode("raw-bytes-ok"));
+    await rawStage.finish();
+    await fs1.replaceFile(rawFile, rawStage, {
+      operation: "r2-op-raw",
+      exclusive: true,
+      durability: "durable",
+    });
+    expect(dec.decode((await fs1.readFile(rawFile)).bytes)).toBe("raw-bytes-ok");
+
+    const rawTreePath = new Uint8Array([0x64, 0xfe, 0x2f, 0x70, 0xee]);
+    const treePub = await fs1.publishTree(rawTreePath, sealedTree, {
+      operation: "r2-op-tree-pub",
+      exclusive: true,
+      durability: "durable",
+    });
+    const rawChildPath = new Uint8Array([0x64, 0xfe, 0x2f, 0x70, 0xee, 0x2f, 0x7a, 0xff]);
+    expect(dec.decode((await fs1.readFile(rawChildPath)).bytes)).toBe("clean");
+    // Published tree file MUST be sealed on diskfs!
+    await expectErrno(fs1.open(rawChildPath, { access: "write", truncate: true }), Errno.EPERM);
+
+    await s1.close();
+
+    // Session 2 (fresh reopen): verify seals persist, reconcile ALL durable ops, and unpublishTree works after reopen!
+    const s2 = await workspaces.open(ws.id);
+    const fs2 = s2.filesystem;
+    await expectErrno(fs2.open("sealed.txt", { access: "write", truncate: true }), Errno.EPERM);
+    await expectErrno(fs2.open(rawChildPath, { access: "write", truncate: true }), Errno.EPERM);
+
+    for (const op of [
+      "r2-op-sealed",
+      "r2-op-rc",
+      "r2-op-sym",
+      "r2-op-follow",
+      "r2-op-raw",
+      "r2-op-tree-pub",
+    ]) {
+      const rec = await fs2.reconcile(op);
+      expect(rec.status).toBe("committed");
+      if (rec.status === "committed") expect(rec.receipt.effect).toBe("published");
+    }
+
+    // unpublishTree MUST work from a fresh reopened handle (persisted treeSealed, not in-memory Set!)
+    const retired = await fs2.unpublishTree(rawTreePath, {
+      operation: "r2-op-tree-retire",
+      ifVersion: treePub.version,
+      durability: "durable",
+    });
+    expect(retired.effect).toBe("detached-tree");
+    await expectErrno(fs2.stat(rawTreePath, { follow: false }), Errno.ENOENT);
+    await s2.close();
+
+    // Session 3: verify RetirementReceipt survives reopen in reconcile()!
+    const s3 = await workspaces.open(ws.id);
+    const recRetire = await s3.reconcile("r2-op-tree-retire");
+    expect(recRetire.status).toBe("committed");
+    if (recRetire.status === "committed") {
+      expect(recRetire.receipt.effect).toBe("detached-tree");
+    }
+    await s3.close();
+  });
+
+  test("Round 2: scoped RuntimeView confinement & revocation, mixed mount ordering, diskfs mounts.unmount, and tmpfs raw-byte/reconcile semantics", async () => {
+    const env = makeInMemoryWorkspaceEnv();
+    const ws = await env.catalog.createRecord("r2-mixed-mount");
+
+    // Verify internal helpers are NOT exported from public/index.ts!
+    const publicExports = await import("../vfs/public/index.js");
+    expect("PublicRootedHandle" in publicExports).toBe(false);
+    expect("getOwnedRootedInternals" in publicExports).toBe(false);
+
+    // Mixed mount ordering: [/ tmpfs, /mnt tmpfs, /mnt/ws diskfs] MUST install in caller order!
+    const rt = await createVfsRuntime(
+      {
+        mounts: [
+          { at: "/", type: "tmpfs" },
+          { at: "/mnt", type: "tmpfs", createMountPoint: true },
+          { at: "/mnt/ws", type: "diskfs", workspace: ws.id, createMountPoint: true },
+        ],
+      },
+      { leaseProvider: env.leaseProvider },
+    );
+    try {
+      const mountPaths = rt.mounts.list().map((m) => dec.decode(m.at));
+      expect(mountPaths).toEqual(["/", "/mnt", "/mnt/ws"]);
+
+      const wsRoot = await rt.filesystem.root("/mnt/ws");
+      const stg = await wsRoot.stageFile();
+      await stg.write(enc.encode("on-disk"));
+      await stg.finish();
+      await wsRoot.replaceFile("probe.txt", stg, {
+        operation: "op-mixed",
+        exclusive: true,
+        durability: "durable",
+      });
+      await wsRoot.close();
+
+      // tmpfs reconcile returns unknown/unavailable, and raw non-UTF-8 byte paths work on tmpfs!
+      const root = await rt.filesystem.root("/");
+      expect(await root.reconcile("any-op")).toEqual({ status: "unknown", reason: "unavailable" });
+      const rawDir = new Uint8Array([0x61, 0xff]);
+      await root.mkdir(rawDir);
+      const rawStage = await root.stageFile();
+      await rawStage.write(enc.encode("tmpfs-raw"));
+      await rawStage.finish();
+      await root.replaceFile(new Uint8Array([0x61, 0xff, 0x2f, 0x62, 0xfe]), rawStage, {
+        operation: "op-tmpfs-raw",
+        exclusive: true,
+        durability: "visible",
+      });
+      expect(
+        dec.decode((await root.readFile(new Uint8Array([0x61, 0xff, 0x2f, 0x62, 0xfe]))).bytes),
+      ).toBe("tmpfs-raw");
+
+      // Scoped RuntimeView security:
+      // 1. TreeStage.root belongs to a separate staging engine -> createViewPort MUST reject with EBADF!
+      const treeStage = await root.stageTree();
+      expect(() =>
+        rt.createViewPort({ filesystem: { root: treeStage.root, writable: true } }),
+      ).toThrow(VfsErrnoError);
+      await treeStage.abort();
+
+      // 2. Narrow subdir root confines view, survives rename without following replaced path, and revokes on root.close()!
+      const secFd = await root.open("secret.txt", {
+        access: "write",
+        create: true,
+        exclusive: true,
+      });
+      await secFd.write(enc.encode("top-secret"));
+      await secFd.close();
+      await root.mkdir("sandbox");
+      const subFd = await root.open("sandbox/hello.txt", {
+        access: "write",
+        create: true,
+        exclusive: true,
+      });
+      await subFd.write(enc.encode("allowed"));
+      await subFd.close();
+
+      const narrowRoot = await rt.filesystem.root("/sandbox", { binding: "inode" });
+      const port = rt.createViewPort({ filesystem: { root: narrowRoot, writable: true } });
+      const view = await connectVfsRuntimeView(port);
+      expect(dec.decode((await view.filesystem!.readFile("hello.txt")).bytes)).toBe("allowed");
+      await expectErrno(view.filesystem!.stat("../secret.txt"), Errno.ENOENT);
+
+      // Rename /sandbox -> /sandbox-moved and place a decoy /sandbox; view stays bound to original inode!
+      await root.rename("sandbox", "sandbox-moved");
+      await root.mkdir("sandbox");
+      expect(dec.decode((await view.filesystem!.readFile("hello.txt")).bytes)).toBe("allowed");
+
+      // Closing the granted root revokes the view immediately with VfsOwnerLostError!
+      await narrowRoot.close();
+      await expect(view.filesystem!.readFile("hello.txt")).rejects.toThrow("revoked");
+      view.disconnect();
+
+      // mounts.unmount() on diskfs syncs & releases the lease cleanly, and dispose() succeeds!
+      const diskMount = rt.mounts.list().find((m) => dec.decode(m.at) === "/mnt/ws")!;
+      expect(env.leased.has(ws.id)).toBe(true);
+      await rt.mounts.unmount(diskMount.id);
+      expect(env.leased.has(ws.id)).toBe(false);
+
+      await root.close();
+    } finally {
+      await rt.dispose();
+    }
+    expect(env.leased.size).toBe(0);
+  });
+
+  test("Round 2: export backpressure & lease release, default diskfs import seals/spill/cleanup, stalled abort, strict JSON/metadata, and wait signal", async () => {
+    const env = makeInMemoryWorkspaceEnv();
+    const workspaces = createWorkspacesApi({
+      catalog: env.catalog,
+      leaseProvider: env.leaseProvider,
+      removalBackend: env.removalBackend,
+      coordinationChannel: env.coordinationChannel,
+    });
+
+    // 1. Export failing on invalid limits releases workspace lease cleanly!
+    const ws1 = await workspaces.create({ name: "export-fail" });
+    await expectArchiveCode(
+      collectStream(workspaces.export(ws1.id, { limits: { maxEntries: 0 } })),
+      "LIMIT_EXCEEDED",
+    );
+    expect(env.leased.has(ws1.id)).toBe(false);
+    const reopenAfterFail = await workspaces.open(ws1.id);
+    await reopenAfterFail.close();
+
+    // 2. Pull-driven export backpressure: reading 1 chunk MUST NOT read all pages of a 512 KiB file!
+    const bpDriver = new TmpfsDriver();
+    const created = await bpDriver.apply(ROOT_CALLER, {
+      kind: "create",
+      parent: bpDriver.rootInode,
+      name: enc.encode("big.bin"),
+      nodeKind: "file",
+      mode: 0o644,
+      uid: 0,
+      gid: 0,
+      exclusive: true,
+    });
+    await bpDriver.apply(ROOT_CALLER, {
+      kind: "write",
+      inode: created.inode!.ino,
+      offset: 0n,
+      bytes: new Uint8Array(512 * 1024).fill(0x5a),
+      append: false,
+    });
+    let readPagesCalls = 0;
+    const origReadPages = bpDriver.readPages.bind(bpDriver);
+    bpDriver.readPages = async (rev, start, count) => {
+      readPagesCalls++;
+      return origReadPages(rev, start, count);
+    };
+    const bpStream = exportWorkspaceArchive({ driver: bpDriver, sourceUuid: "bp", commit: 1n });
+    const bpReader = bpStream.getReader();
+    const firstChunk = await bpReader.read();
+    expect(firstChunk.done).toBe(false);
+    expect(readPagesCalls).toBeLessThanOrEqual(2);
+    await bpReader.cancel();
+
+    // 3. Default diskfs workspaces.import preserves treeSealed, inodeSealed, historical ctimeNs, and root uid/gid!
+    const srcDriver = new TmpfsDriver();
+    const histTime = 1_700_000_000_123_456n;
+    srcDriver.restoreArchiveMetadata(srcDriver.rootInode, {
+      mode: 0o755,
+      uid: 42,
+      gid: 99,
+      atimeNs: histTime,
+      mtimeNs: histTime,
+      ctimeNs: histTime,
+      inodeSeal: false,
+      treeSeal: false,
+    });
+    const dirRes = await srcDriver.apply(ROOT_CALLER, {
+      kind: "create",
+      parent: srcDriver.rootInode,
+      name: enc.encode("sealed-dir"),
+      nodeKind: "directory",
+      mode: 0o755,
+      uid: 42,
+      gid: 99,
+      exclusive: true,
+    });
+    const fileRes = await srcDriver.apply(ROOT_CALLER, {
+      kind: "create",
+      parent: dirRes.inode!.ino,
+      name: enc.encode("item.txt"),
+      nodeKind: "file",
+      mode: 0o644,
+      uid: 42,
+      gid: 99,
+      exclusive: true,
+    });
+    await srcDriver.apply(ROOT_CALLER, {
+      kind: "write",
+      inode: fileRes.inode!.ino,
+      offset: 0n,
+      bytes: enc.encode("sealed-archive-payload"),
+      append: false,
+    });
+    srcDriver.restoreArchiveMetadata(fileRes.inode!.ino, {
+      mode: 0o644,
+      uid: 42,
+      gid: 99,
+      atimeNs: histTime,
+      mtimeNs: histTime,
+      ctimeNs: histTime,
+      inodeSeal: true,
+      treeSeal: false,
+    });
+    srcDriver.restoreArchiveMetadata(dirRes.inode!.ino, {
+      mode: 0o755,
+      uid: 42,
+      gid: 99,
+      atimeNs: histTime,
+      mtimeNs: histTime,
+      ctimeNs: histTime,
+      inodeSeal: true,
+      treeSeal: true,
+    });
+
+    const archiveBytes = await collectStream(
+      exportWorkspaceArchive({ driver: srcDriver, sourceUuid: "src-seal", commit: 5n }),
+    );
+    const imported = await workspaces.import(streamFromBytes(archiveBytes, 256), {
+      name: "imported-diskfs",
+    });
+    const impSess = await workspaces.open(imported.id);
+    const rootSt = await impSess.filesystem.stat(".");
+    expect(rootSt.uid).toBe(42);
+    expect(rootSt.gid).toBe(99);
+    const dirSt = await impSess.filesystem.stat("sealed-dir");
+    expect(dirSt.ctimeNs).toBe(histTime);
+    // Sealed directory rejects creating or unlinking children (treeSealed === true)!
+    await expectErrno(impSess.filesystem.mkdir("sealed-dir/blocked"), Errno.EPERM);
+    await expectErrno(impSess.filesystem.unlink("sealed-dir/item.txt"), Errno.EPERM);
+    const fileSt = await impSess.filesystem.stat("sealed-dir/item.txt");
+    expect(fileSt.ctimeNs).toBe(histTime);
+    // Sealed file rejects content writes and metadata mutations (inodeSealed === true)!
+    await expectErrno(impSess.filesystem.chmod("sealed-dir/item.txt", 0o600), Errno.EPERM);
+    await expectErrno(
+      impSess.filesystem.open("sealed-dir/item.txt", { access: "write", truncate: true }),
+      Errno.EPERM,
+    );
+    await impSess.close();
+
+    // 4. Real DriverFileSpillBacking spills evicted 4 KiB pages to an unlinked temp file on diskfs!
+    const spillDisk = new FaultingMemoryDisk();
+    const spillDriver = await DiskfsDriver.open(spillDisk, {
+      formatIfEmpty: true,
+      volumeId: "spill-vol",
+    });
+    const inodeSpill = new DriverFileSpillBacking(spillDriver);
+    const metaSpill = new DriverFileSpillBacking(spillDriver);
+    const manySrc = new TmpfsDriver();
+    for (let i = 0; i < 600; i++) {
+      await manySrc.apply(ROOT_CALLER, {
+        kind: "create",
+        parent: manySrc.rootInode,
+        name: enc.encode(`f-${i}`),
+        nodeKind: "file",
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        exclusive: true,
+      });
+    }
+    const manyBytes = await collectStream(
+      exportWorkspaceArchive({ driver: manySrc, sourceUuid: "many", commit: 1n }),
+    );
+    await importWorkspaceArchive(
+      streamFromBytes(manyBytes, 4096),
+      {
+        driver: spillDriver,
+        commitDurable: async () => {
+          const r = await spillDriver.sync(0n);
+          return r.kind === "durable"
+            ? r
+            : { kind: "durable", volume: spillDriver.volumeId, commit: 1n, throughMutation: 1n };
+        },
+        abortCleanup: async () => {},
+      },
+      {
+        inodeMapBacking: inodeSpill,
+        metadataLogBacking: metaSpill,
+        maxInodeMapPages: 2,
+      },
+    );
+    expect(inodeSpill.evictions).toBeGreaterThan(0);
+    expect(metaSpill.evictions).toBeGreaterThan(0);
+    expect(metaSpill.reloads).toBeGreaterThan(0);
+    // Unlinked spill file MUST NOT leave any visible entry in the target root directory!
+    let visibleCount = 0;
+    let cur: { afterName?: Uint8Array } = {};
+    while (true) {
+      const dirPage = await spillDriver.readDirectory(ROOT_CALLER, spillDriver.rootInode, cur, 256);
+      visibleCount += dirPage.entries.length;
+      if (dirPage.done || !dirPage.nextCursor) break;
+      cur = dirPage.nextCursor;
+    }
+    expect(visibleCount).toBe(600);
+    await spillDriver.release();
+
+    // 5. Failed workspaces.import cleans up draft catalog + tombstones draft volume without leaking leases!
+    await expectArchiveCode(
+      workspaces.import(streamFromBytes(enc.encode("NOT-AN-ARCHIVE")), { name: "bad-draft" }),
+      "INVALID_MAGIC",
+    );
+    expect(env.drafts.size).toBe(0);
+    expect(env.leased.size).toBe(0);
+
+    // 6. Stalled import stream aborts promptly when AbortSignal fires!
+    const makeTmpTarget = () => {
+      const driver = new TmpfsDriver();
+      return {
+        driver,
+        commitDurable: async (): Promise<CommitReceipt> => ({
+          kind: "durable",
+          volume: driver.volumeId,
+          commit: 1n,
+          throughMutation: 1n,
+        }),
+        abortCleanup: async () => {},
+      };
+    };
+    const stallAc = new AbortController();
+    const stalledStream = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {
+          // Intentionally never resolves until cancelled/aborted
+        });
+      },
+    });
+    setTimeout(() => stallAc.abort(), 20);
+    await expectArchiveCode(
+      importWorkspaceArchive(stalledStream, makeTmpTarget(), {
+        signal: stallAc.signal,
+      }),
+      "ABORTED",
+    );
+
+    // 7. Strict JSON parser & metadata validation:
+    // key escape \u0066ormat, invalid escape \x (ArchiveError, NOT SyntaxError), lone surrogate,
+    // mode > 0o7777, and root treeSeal && !inodeSeal!
+    const runRaw = (rawBytes: Uint8Array) =>
+      importWorkspaceArchive(streamFromBytes(rawBytes, 64), makeTmpTarget());
+    const wrapOneFrame = (kind: Parameters<typeof encodeFrame>[0], jsonStr: string) => {
+      const f = encodeFrame(kind, enc.encode(jsonStr));
+      return buildArchiveBytes([f], { entries: 0n, inodes: 0n, logicalBytes: 0n, storedBytes: 0n });
+    };
+    await expectArchiveCode(
+      runRaw(
+        wrapOneFrame(
+          ArchiveFrameKind.MANIFEST,
+          `{"\\u0066ormat":"${ARCHIVE_FORMAT_V1}","sourceUuid":"u","features":0,"commit":"1"}`,
+        ),
+      ),
+      "INVALID_CONTROL",
+    );
+    await expectArchiveCode(
+      runRaw(
+        wrapOneFrame(
+          ArchiveFrameKind.MANIFEST,
+          `{"format":"${ARCHIVE_FORMAT_V1}","sourceUuid":"\\x","features":0,"commit":"1"}`,
+        ),
+      ),
+      "INVALID_CONTROL",
+    );
+    await expectArchiveCode(
+      runRaw(
+        wrapOneFrame(
+          ArchiveFrameKind.MANIFEST,
+          `{"format":"${ARCHIVE_FORMAT_V1}","sourceUuid":"\\ud800","features":0,"commit":"1"}`,
+        ),
+      ),
+      "INVALID_CONTROL",
+    );
+
+    const goodManifest = encodeManifestFrame({
+      format: ARCHIVE_FORMAT_V1,
+      sourceUuid: "u",
+      features: 0,
+      commit: 1n,
+    });
+    const badModeRoot = encodeFrame(
+      ArchiveFrameKind.DIRECTORY,
+      enc.encode(
+        `{"inodeId":"1","parentId":"0","name":"","metadata":{"mode":4096,"uid":0,"gid":0,"atimeNs":"0","mtimeNs":"0","ctimeNs":"0","inodeSeal":false,"treeSeal":false}}`,
+      ),
+    );
+    await expectArchiveCode(
+      runRaw(
+        buildArchiveBytes([goodManifest, badModeRoot], {
+          entries: 1n,
+          inodes: 1n,
+          logicalBytes: 0n,
+          storedBytes: 0n,
+        }),
+      ),
+      "INVALID_CONTROL",
+    );
+
+    const badSealRoot = encodeDirectoryFrame({
+      inodeId: 1n,
+      parentId: 0n,
+      name: new Uint8Array(0),
+      metadata: {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        atimeNs: 0n,
+        mtimeNs: 0n,
+        ctimeNs: 0n,
+        inodeSeal: false,
+        treeSeal: true,
+      },
+    });
+    await expectArchiveCode(
+      runRaw(
+        buildArchiveBytes([goodManifest, badSealRoot], {
+          entries: 1n,
+          inodes: 1n,
+          logicalBytes: 0n,
+          storedBytes: 0n,
+        }),
+      ),
+      "INVALID_SEAL",
+    );
+
+    // 8. open({ onBusy: "wait", signal }) honors AbortSignal while waiting for a pending lease!
+    const waitWorkspaces = createWorkspacesApi({
+      catalog: env.catalog,
+      leaseProvider: {
+        acquire(volumeId, opts) {
+          if (!opts.tryOnly && env.leased.has(volumeId)) {
+            return new Promise(() => {
+              // Simulates Web Locks waiting on a held lease
+            });
+          }
+          return env.leaseProvider.acquire(volumeId, opts);
+        },
+      },
+      removalBackend: env.removalBackend,
+      coordinationChannel: env.coordinationChannel,
+    });
+    const holder = await waitWorkspaces.open(ws1.id);
+    const waitAc = new AbortController();
+    setTimeout(() => waitAc.abort(), 20);
+    await expectErrno(
+      waitWorkspaces.open(ws1.id, { onBusy: "wait", signal: waitAc.signal }),
+      Errno.EINTR,
+    );
+    await holder.close();
   });
 });

@@ -1,4 +1,4 @@
-import { clampDirPageLimit, encodeBytePath } from "./bytes.js";
+import { clampDirPageLimit, encodeBytePath, parseBytePath } from "./bytes.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
   createRevisionReader,
@@ -21,6 +21,7 @@ import {
 import {
   DEFAULT_READ_FILE_MAX_BYTES,
   MAX_READ_FILE_MAX_BYTES,
+  SYMLOOP_MAX,
   type BytePath,
   type CallerContext,
   type CommitReceipt,
@@ -79,6 +80,66 @@ export interface RootedResolvedTarget {
   readonly trailingSlash: boolean;
 }
 
+export interface RootedPublishContext {
+  readonly mountId: MountId;
+  readonly driver: FilesystemDriver;
+  readonly parent: InodeRecord;
+  readonly leaf: Uint8Array;
+  readonly trailingSlash: boolean;
+  readonly linkChainTag: string;
+  emitMutation(
+    kind: "create" | "modify" | "remove",
+    entryKind: InodeRecord["kind"],
+    inode: InodeId,
+    fileIdentity: string,
+    mutationSeq: bigint,
+    parentInode: InodeId,
+    name: Uint8Array,
+  ): Promise<void>;
+}
+
+/** Follow final symlink chain for rooted publish operations (bounded by SYMLOOP_MAX). */
+export async function followPublishFinalSymlinks<
+  T extends {
+    readonly driver: FilesystemDriver;
+    readonly parent: InodeRecord;
+    readonly leaf: Uint8Array;
+    readonly trailingSlash: boolean;
+    readonly linkChainTag: string;
+  },
+>(
+  initial: T,
+  caller: CallerContext,
+  absoluteSymlinks: "in-root" | "reject",
+  resolveNext: (cur: T, target: Uint8Array) => Promise<T>,
+): Promise<T> {
+  let cur = initial;
+  let chain = cur.linkChainTag;
+  let hops = 0;
+  while (true) {
+    const found = await cur.driver.lookup(caller, cur.parent.ino, cur.leaf);
+    if (!found || found.inode.kind !== "symlink") {
+      return { ...cur, linkChainTag: chain };
+    }
+    hops++;
+    if (hops > SYMLOOP_MAX) {
+      throw new VfsErrnoError(Errno.ELOOP, "Too many levels of symbolic links");
+    }
+    const link = await cur.driver.readlink(caller, found.inode.ino);
+    if (link.magicLink) throw new VfsErrnoError(Errno.EACCES, "Magic links are forbidden");
+    const linkParsed = parseBytePath(link.target);
+    if (linkParsed.absolute && absoluteSymlinks === "reject") {
+      throw new VfsErrnoError(Errno.EACCES, "Absolute symlink rejected by root policy");
+    }
+    if (linkParsed.components.length === 0) {
+      throw new VfsErrnoError(Errno.EISDIR, "Symlink resolves to directory");
+    }
+    chain += `>${found.entryVersion}`;
+    cur = await resolveNext(cur, link.target);
+    chain += cur.linkChainTag;
+  }
+}
+
 export interface RootedParentAndLeaf {
   readonly mountId: MountId;
   readonly parent: InodeRecord;
@@ -92,6 +153,7 @@ export interface RootedRegistration {
   readonly mountId: MountId;
   readonly rootInode: InodeId;
   readonly anchors: readonly EntryAnchor[] | undefined;
+  readonly absoluteSymlinks: "in-root" | "reject";
   readonly caller: CallerContext;
   readonly isClosed: () => boolean;
   readonly markExpired: () => void;
@@ -446,6 +508,7 @@ export function createRootedHandle(
     mountId: mount.id,
     rootInode,
     anchors,
+    absoluteSymlinks,
     caller,
     isClosed: () => closed,
     markExpired: () => {

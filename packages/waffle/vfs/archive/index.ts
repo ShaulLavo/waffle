@@ -70,6 +70,7 @@ export {
   type ArchiveImportTarget,
 } from "./import.js";
 export {
+  DriverFileSpillBacking,
   MemoryPageSpillBacking,
   PagedArchiveInodeMap,
   PagedEntryKind,

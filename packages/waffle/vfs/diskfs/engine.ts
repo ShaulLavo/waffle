@@ -1,5 +1,7 @@
+import type { ArchiveMetadata } from "../archive/format.js";
 import { clampDirPageLimit } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -70,6 +72,18 @@ import {
 } from "./keys.js";
 import { applyDiskfsMutation, type DiskfsMutationHost } from "./mutations.js";
 import {
+  applyDiskfsPublishSealedTree,
+  applyDiskfsReplaceContent,
+  applyDiskfsReplaceSymlinkWithReceipt,
+  applyDiskfsUnpublishSealedTree,
+  restoreDiskfsArchiveMetadata,
+  type DiskfsPublicOpResult,
+  type DiskfsPublishTreeOptions,
+  type DiskfsReplaceContentOptions,
+  type DiskfsReplaceSymlinkOptions,
+  type DiskfsUnpublishTreeOptions,
+} from "./public-ops.js";
+import {
   cloneRoots,
   createEmptyRoots,
   decodeRootRecord,
@@ -87,6 +101,7 @@ import {
   sweepRecoveryTrees,
   type DiskfsStageHost,
   type FileStageHandle,
+  type StageCommitOptions,
 } from "./stages.js";
 
 export type { FileStageHandle } from "./stages.js";
@@ -761,21 +776,22 @@ export class DiskfsDriver implements FilesystemDriver {
     });
   }
 
+  /** Current monotonic mutation sequence on this volume (never fabricated from wall clock). */
+  currentMutationSeq(): bigint {
+    return this.mutationSeq;
+  }
+
   /** Atomically publish a streamed FileStage into `(parentIno, name)` with optional opId receipt. */
   async commitFileStage(
     stage: FileStageHandle,
     parentIno: InodeId,
     name: Uint8Array,
-    options: {
-      readonly exclusive?: boolean;
-      readonly expectEntry?: EntryVersion;
-      readonly opId?: string;
-      readonly fingerprint?: Uint8Array;
-    } = {},
+    options: StageCommitOptions & { readonly durable?: boolean } = {},
   ): Promise<{
     readonly targetIno: InodeId;
     readonly inode?: InodeRecord;
     readonly entryVersion: EntryVersion;
+    readonly mutationSeq: bigint;
     readonly receipt: CommitReceipt;
   }> {
     this.assertWritable();
@@ -804,11 +820,13 @@ export class DiskfsDriver implements FilesystemDriver {
               targetIno: idempotent.targetIno,
               inode: current,
               entryVersion: idempotent.entryVersion,
+              mutationSeq: idempotent.receipt.throughMutation,
               receipt: idempotent.receipt,
             }
           : {
               targetIno: idempotent.targetIno,
               entryVersion: idempotent.entryVersion,
+              mutationSeq: idempotent.receipt.throughMutation,
               receipt: idempotent.receipt,
             };
       }
@@ -816,8 +834,8 @@ export class DiskfsDriver implements FilesystemDriver {
         applyStageCommitMutations(this.stageHost(), stage, parentIno, name, options),
       );
       this.dirty = true;
-      await this.commitInternal();
-      // Only clear stage state AFTER commitInternal() durably succeeds!
+      const receipt = await this.finishPublicDiskfsCommit(options.durable !== false);
+      // Only clear stage state AFTER mutation (and optional durable barrier) succeeds
       stage.tailUsed = 0;
       stage.closed = true;
       this.activeStages.delete(stage.stageId);
@@ -825,14 +843,107 @@ export class DiskfsDriver implements FilesystemDriver {
         targetIno: committedStage.inode.ino,
         inode: committedStage.inode,
         entryVersion: committedStage.entryVersion,
-        receipt: {
-          kind: "durable",
-          volume: this.volumeId,
-          commit: this.commitSequence,
-          throughMutation: this.committed.mutationSeq,
-        },
+        mutationSeq: this.mutationSeq,
+        receipt,
       };
     });
+  }
+
+  /** Internal owner-authorized archive metadata/seal restoration (§16.2). */
+  async restoreArchiveMetadata(ino: InodeId, meta: ArchiveMetadata): Promise<void> {
+    this.assertWritable();
+    await this.runSerializedCommit(() => {
+      this.assertWritable();
+      return this.withOpRollback(() => restoreDiskfsArchiveMetadata(this.stageHost(), ino, meta));
+    });
+  }
+
+  /** Atomically replace an existing file's content from a finished FileStage via CoW B+tree re-keying. */
+  replaceContentFromStage(
+    stage: FileStageHandle,
+    parentIno: InodeId,
+    name: Uint8Array,
+    options: DiskfsReplaceContentOptions,
+  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+    return this.runDiskfsPublicOp(
+      options.durable !== false,
+      () => {
+        if (stage.closed || !this.activeStages.has(stage.stageId)) {
+          throw new VfsErrnoError(Errno.EBADF, "FileStage is closed");
+        }
+        return applyDiskfsReplaceContent(this.stageHost(), stage, parentIno, name, options);
+      },
+      () => {
+        stage.tailUsed = 0;
+        stage.closed = true;
+        this.activeStages.delete(stage.stageId);
+      },
+    );
+  }
+
+  /** Atomically replace a symlink entry and persist a durable opId receipt. */
+  replaceSymlinkWithReceipt(
+    parentIno: InodeId,
+    name: Uint8Array,
+    targetBytes: Uint8Array,
+    options: DiskfsReplaceSymlinkOptions,
+  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+    return this.runDiskfsPublicOp(options.durable !== false, () =>
+      applyDiskfsReplaceSymlinkWithReceipt(this.stageHost(), parentIno, name, targetBytes, options),
+    );
+  }
+
+  /** Atomically publish a sealed directory tree into `(parentIno, name)` with durable opId receipt. */
+  publishSealedTree(
+    parentIno: InodeId,
+    name: Uint8Array,
+    source: TmpfsDriver,
+    options: DiskfsPublishTreeOptions,
+  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+    return this.runDiskfsPublicOp(options.durable !== false, () =>
+      applyDiskfsPublishSealedTree(this.stageHost(), parentIno, name, source, options),
+    );
+  }
+
+  /** Atomically retire a published `treeSealed` directory with durable `detached-tree` receipt. */
+  unpublishSealedTree(
+    parentIno: InodeId,
+    name: Uint8Array,
+    options: DiskfsUnpublishTreeOptions,
+  ): Promise<{
+    readonly mutationSeq: bigint;
+    readonly targetIno: InodeId;
+    readonly removed: EntryVersion;
+    readonly receipt: CommitReceipt;
+  }> {
+    return this.runDiskfsPublicOp(true, () =>
+      applyDiskfsUnpublishSealedTree(this.stageHost(), parentIno, name, options),
+    );
+  }
+
+  private runDiskfsPublicOp<T extends object>(
+    durable: boolean,
+    fn: () => Promise<T>,
+    onCommitted?: () => void,
+  ): Promise<T & { readonly receipt: CommitReceipt }> {
+    this.assertWritable();
+    return this.runSerializedCommit(async () => {
+      this.assertWritable();
+      const res = await this.withOpRollback(fn);
+      const receipt = await this.finishPublicDiskfsCommit(durable);
+      onCommitted?.();
+      return { ...res, receipt };
+    });
+  }
+
+  private async finishPublicDiskfsCommit(durable: boolean): Promise<CommitReceipt> {
+    if (durable) await this.commitInternal();
+    return {
+      kind: "durable",
+      volume: this.volumeId,
+      commit: this.commitSequence,
+      throughMutation: durable ? this.committed.mutationSeq : this.mutationSeq,
+    };
   }
 
   /** Abort an uncommitted FileStage and release its stage record. */
