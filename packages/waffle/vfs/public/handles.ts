@@ -9,6 +9,8 @@ import type { VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
+  DEFAULT_READ_FILE_MAX_BYTES,
+  MAX_READ_FILE_MAX_BYTES,
   ROOT_CALLER,
   type BytePath,
   type CommitReceipt,
@@ -89,8 +91,7 @@ interface TreeStageInternals {
   readonly openFiles: Set<VfsOpenFile>;
   readonly externalLinks: Map<InodeId, SealedExternalLinkRef>;
   readonly retainedInodes: InodeId[];
-  activeOps: number;
-  readonly drainWaiters: (() => void)[];
+  opChain: Promise<void>;
   pinsReleased: boolean;
   state: "open" | "sealing" | "sealed" | "aborting" | "aborted";
 }
@@ -263,32 +264,13 @@ export class PublicRootedHandle implements RootedFilesystem {
     return ext ? { st, ext } : { st };
   }
 
-  async stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat> {
-    const { st, ext } = await this.resolveExternalLink(path, options?.follow ?? true);
-    if (!ext || !this.treeStageLinkContext) return st;
-    const live = await this.treeStageLinkContext.parentDriver.getattr(ROOT_CALLER, ext.targetIno);
-    return {
-      ino: live.ino,
-      dev: live.dev,
-      kind: live.kind,
-      mode: live.mode,
-      uid: live.uid,
-      gid: live.gid,
-      nlink: live.nlink,
-      size: live.size,
-      blocks: live.blocks,
-      atimeNs: live.atimeNs,
-      mtimeNs: live.mtimeNs,
-      ctimeNs: live.ctimeNs,
-      inodeSealed: live.inodeSealed,
-      treeSealed: live.treeSealed,
-      version: {
-        file: live.fileIdentity,
-        entry: st.version.entry,
-        content: live.contentVersion,
-        metadata: live.metadataVersion,
-      },
-    };
+  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat> {
+    return this.runInStageIfActive(async () => {
+      const { st, ext } = await this.resolveExternalLink(path, options?.follow ?? true);
+      if (!ext || !this.treeStageLinkContext) return st;
+      const live = await this.treeStageLinkContext.parentDriver.getattr(ROOT_CALLER, ext.targetIno);
+      return buildExternalPathStat(live, st.version.entry);
+    });
   }
 
   open(path: BytePath, options: OpenOptions): Promise<OpenFile> {
@@ -297,28 +279,32 @@ export class PublicRootedHandle implements RootedFilesystem {
     );
   }
 
-  async openRevision(path: BytePath): Promise<RevisionReader> {
-    const { ext } = await this.resolveExternalLink(path, true);
-    if (!ext || !this.treeStageLinkContext) {
-      return wrapRevisionReader(await this.internals.inner.openRevision(path));
-    }
-    return openExternalRevisionReader(this.treeStageLinkContext.parentDriver, ext.targetIno);
+  openRevision(path: BytePath): Promise<RevisionReader> {
+    return this.runInStageIfActive(async () => {
+      const { ext } = await this.resolveExternalLink(path, true);
+      if (!ext || !this.treeStageLinkContext) {
+        return wrapRevisionReader(await this.internals.inner.openRevision(path));
+      }
+      return openExternalRevisionReader(this.treeStageLinkContext.parentDriver, ext.targetIno);
+    });
   }
 
-  async readFile(
+  readFile(
     path: BytePath,
     options?: { readonly maxBytes?: number },
   ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
-    const { st, ext } = await this.resolveExternalLink(path, true);
-    if (!ext || !this.treeStageLinkContext) {
-      return this.internals.inner.readFile(path, options);
-    }
-    return readExternalLinkedFile(
-      this.treeStageLinkContext.parentDriver,
-      ext.targetIno,
-      st.version.entry,
-      options?.maxBytes,
-    );
+    return this.runInStageIfActive(async () => {
+      const { st, ext } = await this.resolveExternalLink(path, true);
+      if (!ext || !this.treeStageLinkContext) {
+        return this.internals.inner.readFile(path, options);
+      }
+      return readExternalLinkedFile(
+        this.treeStageLinkContext.parentDriver,
+        ext.targetIno,
+        st.version.entry,
+        options?.maxBytes,
+      );
+    });
   }
 
   mkdir(
@@ -364,50 +350,63 @@ export class PublicRootedHandle implements RootedFilesystem {
     existing: BytePath,
     destination: BytePath,
   ): Promise<void> {
-    return stageCtx.runStageOp(async () => {
-      const stat = await srcInternals.inner.stat(existing, { follow: false });
-      if (stat.kind === "directory") {
-        throw new VfsErrnoError(Errno.EPERM, "Cannot hardlink directory into TreeStage");
+    return stageCtx.runStageOp(() =>
+      this.linkSealedIntoTreeStageSerialized(stageCtx, srcInternals, existing, destination),
+    );
+  }
+
+  private async linkSealedIntoTreeStageSerialized(
+    stageCtx: TreeStageLinkContext,
+    srcInternals: PublicRootedInternals,
+    existing: BytePath,
+    destination: BytePath,
+  ): Promise<void> {
+    const stat = await srcInternals.inner.stat(existing, { follow: false });
+    if (stat.kind !== "file") {
+      throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom requires a sealed regular file");
+    }
+    if (!stat.inodeSealed) {
+      throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom rejects unsealed external aliases");
+    }
+    stageCtx.parentDriver.retainOpen(stat.ino);
+    let committed = false;
+    let placeholderCreated = false;
+    try {
+      const live = await stageCtx.parentDriver.getattr(ROOT_CALLER, stat.ino);
+      if (live.fileIdentity !== stat.version.file || !live.inodeSealed) {
+        throw new VfsErrnoError(Errno.ESTALE, "Sealed store inode changed during linkFrom");
       }
-      if (!stat.inodeSealed) {
-        throw new VfsErrnoError(
-          Errno.EPERM,
-          "TreeStage linkFrom rejects unsealed external aliases",
-        );
+      const placeholder = await this.internals.inner.open(destination, {
+        access: "write",
+        create: true,
+        exclusive: true,
+        mode: stat.mode & 0o7777,
+      });
+      placeholderCreated = true;
+      const placeholderIno = placeholder.inode;
+      await placeholder.close();
+      stageCtx.stagingDriver.sealInode(placeholderIno);
+      stageCtx.externalLinks.set(placeholderIno, {
+        targetIno: stat.ino,
+        fileIdentity: stat.version.file,
+      });
+      stageCtx.retainedInodes.push(stat.ino);
+      committed = true;
+    } finally {
+      if (!committed) {
+        await this.rollbackExternalPlaceholder(stageCtx, destination, stat.ino, placeholderCreated);
       }
-      // Pin the sealed store inode on the parent mount before creating the stage placeholder,
-      // verifying it still exists with the exact fileIdentity after pinning.
-      stageCtx.parentDriver.retainOpen(stat.ino);
-      let committed = false;
-      let placeholderCreated = false;
-      try {
-        const live = await stageCtx.parentDriver.getattr(ROOT_CALLER, stat.ino);
-        if (live.fileIdentity !== stat.version.file || !live.inodeSealed) {
-          throw new VfsErrnoError(Errno.ESTALE, "Sealed store inode changed during linkFrom");
-        }
-        const placeholder = await this.internals.inner.open(destination, {
-          access: "write",
-          create: true,
-          exclusive: true,
-          mode: stat.mode & 0o7777,
-        });
-        placeholderCreated = true;
-        const placeholderIno = placeholder.inode;
-        await placeholder.close();
-        stageCtx.stagingDriver.sealInode(placeholderIno);
-        stageCtx.externalLinks.set(placeholderIno, {
-          targetIno: stat.ino,
-          fileIdentity: stat.version.file,
-        });
-        stageCtx.retainedInodes.push(stat.ino);
-        committed = true;
-      } finally {
-        if (!committed) {
-          if (placeholderCreated) await this.internals.inner.unlink(destination).catch(() => {});
-          stageCtx.parentDriver.releaseOpen(stat.ino);
-        }
-      }
-    });
+    }
+  }
+
+  private async rollbackExternalPlaceholder(
+    stageCtx: TreeStageLinkContext,
+    destination: BytePath,
+    targetIno: InodeId,
+    placeholderCreated: boolean,
+  ): Promise<void> {
+    if (placeholderCreated) await this.internals.inner.unlink(destination).catch(() => {});
+    stageCtx.parentDriver.releaseOpen(targetIno);
   }
 
   symlink(target: BytePath, destination: BytePath): Promise<void> {
@@ -522,32 +521,29 @@ export class PublicRootedHandle implements RootedFilesystem {
       openFiles,
       externalLinks,
       retainedInodes,
-      activeOps: 0,
-      drainWaiters: [],
+      opChain: Promise.resolve(),
       pinsReleased: false,
       state: "open",
     };
-    const waitForStageDrain = (): Promise<void> => {
-      if (state.activeOps === 0) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        state.drainWaiters.push(resolve);
-      });
-    };
-    const runStageOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    // Serialize ALL stage reads, mutations, seal, and abort strictly FIFO so no read or
+    // lifecycle transition can observe an unregistered placeholder or drop a live pin early.
+    const runStageOp = <T>(fn: () => Promise<T>): Promise<T> => {
       if (state.state !== "open") {
-        throw new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open");
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open"));
       }
-      state.activeOps++;
-      try {
-        return await fn();
-      } finally {
-        state.activeOps--;
-        if (state.activeOps === 0 && state.drainWaiters.length > 0) {
-          const waiters = state.drainWaiters.splice(0);
-          for (const wake of waiters) wake();
+      const next = state.opChain.then(async () => {
+        if (state.state !== "open") {
+          throw new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open");
         }
-      }
+        return fn();
+      });
+      state.opChain = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
     };
+    const waitForStageDrain = (): Promise<void> => state.opChain;
     const releasePins = (): void => {
       if (state.pinsReleased) return;
       state.pinsReleased = true;
@@ -1000,78 +996,10 @@ export class PublicRootedHandle implements RootedFilesystem {
         this.internals.inner,
         path,
         { followFinalSymlink: false },
-        async (ctx) => {
-          if (sealed.state !== "sealed") {
-            throw new VfsErrnoError(
-              Errno.EINVAL,
-              `SealedTree cannot publish in state ${sealed.state}`,
-            );
-          }
-          if (ctx.driver instanceof DiskfsDriver) {
-            const pub = await ctx.driver.publishSealedTree(
-              ctx.parent.ino,
-              ctx.leaf,
-              sealed.snapshot,
-              {
-                exclusive: true,
-                ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
-                opId: options.operation,
-                durable: options.durability === "durable",
-                ...(sealed.externalLinks.size > 0 ? { externalLinks: sealed.externalLinks } : {}),
-              },
-            );
-            sealed.state = "consumed";
-            const version = pub.entryVersion;
-            await ctx.emitMutation(
-              "create",
-              "directory",
-              pub.targetIno,
-              version.file,
-              pub.mutationSeq,
-              ctx.parent.ino,
-              ctx.leaf,
-            );
-            if (options.durability === "durable") durableCommit = pub.receipt;
-            return this.buildPublication(
-              options.operation,
-              options.durability,
-              version,
-              pub.mutationSeq,
-              durableCommit,
-            );
-          }
-          if (!(ctx.driver instanceof TmpfsDriver)) {
-            throw new VfsErrnoError(
-              Errno.ENOTSUP,
-              `publishTree not supported on ${ctx.driver.kind}`,
-            );
-          }
-          const pub = ctx.driver.publishSealedTree(
-            ctx.parent.ino,
-            ctx.leaf,
-            sealed.snapshot,
-            true,
-            sealed.externalLinks.size > 0 ? sealed.externalLinks : undefined,
-          );
-          sealed.state = "consumed";
-          const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
-          await ctx.emitMutation(
-            "create",
-            "directory",
-            pub.inode.ino,
-            version.file,
-            pub.mutationSeq,
-            ctx.parent.ino,
-            ctx.leaf,
-          );
-          return this.buildPublication(
-            options.operation,
-            options.durability,
-            version,
-            pub.mutationSeq,
-            undefined,
-          );
-        },
+        (ctx) =>
+          this.executeSealedTreePublish(ctx, sealed, options, (commit) => {
+            durableCommit = commit;
+          }),
       );
     } finally {
       finishSealedTreePublish(sealed);
@@ -1081,6 +1009,73 @@ export class PublicRootedHandle implements RootedFilesystem {
       await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
     }
     return result;
+  }
+
+  private async executeSealedTreePublish<D extends Durability>(
+    ctx: Parameters<Parameters<VfsEngine["runRootedPublish"]>[3]>[0],
+    sealed: SealedTreeInternals,
+    options: TreePublishOptions<D>,
+    onDurableCommit: (commit: CommitReceipt | undefined) => void,
+  ): Promise<Publication<D>> {
+    if (sealed.state !== "sealed") {
+      throw new VfsErrnoError(Errno.EINVAL, `SealedTree cannot publish in state ${sealed.state}`);
+    }
+    if (ctx.driver instanceof DiskfsDriver) {
+      const pub = await ctx.driver.publishSealedTree(ctx.parent.ino, ctx.leaf, sealed.snapshot, {
+        exclusive: true,
+        ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+        opId: options.operation,
+        durable: options.durability === "durable",
+        ...(sealed.externalLinks.size > 0 ? { externalLinks: sealed.externalLinks } : {}),
+      });
+      sealed.state = "consumed";
+      await ctx.emitMutation(
+        "create",
+        "directory",
+        pub.targetIno,
+        pub.entryVersion.file,
+        pub.mutationSeq,
+        ctx.parent.ino,
+        ctx.leaf,
+      );
+      const durableCommit = options.durability === "durable" ? pub.receipt : undefined;
+      onDurableCommit(durableCommit);
+      return this.buildPublication(
+        options.operation,
+        options.durability,
+        pub.entryVersion,
+        pub.mutationSeq,
+        durableCommit,
+      );
+    }
+    if (!(ctx.driver instanceof TmpfsDriver)) {
+      throw new VfsErrnoError(Errno.ENOTSUP, `publishTree not supported on ${ctx.driver.kind}`);
+    }
+    const pub = ctx.driver.publishSealedTree(
+      ctx.parent.ino,
+      ctx.leaf,
+      sealed.snapshot,
+      true,
+      sealed.externalLinks.size > 0 ? sealed.externalLinks : undefined,
+    );
+    sealed.state = "consumed";
+    const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
+    await ctx.emitMutation(
+      "create",
+      "directory",
+      pub.inode.ino,
+      version.file,
+      pub.mutationSeq,
+      ctx.parent.ino,
+      ctx.leaf,
+    );
+    return this.buildPublication(
+      options.operation,
+      options.durability,
+      version,
+      pub.mutationSeq,
+      undefined,
+    );
   }
 
   async unpublishTree(
@@ -1306,12 +1301,49 @@ export async function reconcileOperationOnDriver(
   return { status: "committed", receipt: published };
 }
 
+function buildExternalPathStat(
+  live: Awaited<ReturnType<FilesystemDriver["getattr"]>>,
+  entryVersion: string,
+): PathStat {
+  return {
+    ino: live.ino,
+    dev: live.dev,
+    kind: live.kind,
+    mode: live.mode,
+    uid: live.uid,
+    gid: live.gid,
+    nlink: live.nlink,
+    size: live.size,
+    blocks: live.blocks,
+    atimeNs: live.atimeNs,
+    mtimeNs: live.mtimeNs,
+    ctimeNs: live.ctimeNs,
+    inodeSealed: live.inodeSealed,
+    treeSealed: live.treeSealed,
+    version: {
+      file: live.fileIdentity,
+      entry: entryVersion,
+      content: live.contentVersion,
+      metadata: live.metadataVersion,
+    },
+  };
+}
+
 async function openExternalRevisionReader(
   driver: FilesystemDriver,
   targetIno: InodeId,
 ): Promise<RevisionReader> {
-  const live = await driver.getattr(ROOT_CALLER, targetIno);
-  const rev = await driver.captureRevision(ROOT_CALLER, targetIno);
+  // Retain an independent open pin for this reader so TreeStage abort/release cannot reclaim targetIno early.
+  driver.retainOpen(targetIno);
+  let rev: Awaited<ReturnType<FilesystemDriver["captureRevision"]>>;
+  let live: Awaited<ReturnType<FilesystemDriver["getattr"]>>;
+  try {
+    live = await driver.getattr(ROOT_CALLER, targetIno);
+    rev = await driver.captureRevision(ROOT_CALLER, targetIno);
+  } catch (err) {
+    driver.releaseOpen(targetIno);
+    throw err;
+  }
   let closed = false;
   return {
     version: {
@@ -1324,9 +1356,8 @@ async function openExternalRevisionReader(
       if (closed) throw new VfsErrnoError(Errno.EBADF, "RevisionReader is closed");
       if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
       if (offset >= rev.size || into.byteLength === 0) return 0;
-      const avail = Number(
-        rev.size - offset < BigInt(into.byteLength) ? rev.size - offset : BigInt(into.byteLength),
-      );
+      const rem = rev.size - offset;
+      const avail = Number(rem < BigInt(into.byteLength) ? rem : BigInt(into.byteLength));
       const blockBig = BigInt(BLOCK_SIZE);
       const startPage = offset / blockBig;
       const pageOff = Number(offset % blockBig);
@@ -1346,6 +1377,7 @@ async function openExternalRevisionReader(
       if (closed) return;
       closed = true;
       driver.releaseRevision(rev);
+      driver.releaseOpen(targetIno);
     },
   };
 }
@@ -1354,8 +1386,12 @@ async function readExternalLinkedFile(
   driver: FilesystemDriver,
   targetIno: InodeId,
   entryVersion: string,
-  maxBytes = 16 * 1024 * 1024,
+  requestedMaxBytes?: number,
 ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
+  const maxBytes = requestedMaxBytes ?? DEFAULT_READ_FILE_MAX_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_READ_FILE_MAX_BYTES) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid maxBytes (${maxBytes})`);
+  }
   const reader = await openExternalRevisionReader(driver, targetIno);
   try {
     if (reader.size > BigInt(maxBytes)) {

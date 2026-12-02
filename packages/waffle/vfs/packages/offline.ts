@@ -7,6 +7,7 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const OFFLINE_RECEIPT_PATH = ".wpkg/offline-receipt.json";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const GENERATION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const VALID_ROLES = new Set<OfflineAssetDescriptor["role"]>([
   "shell",
   "runtime",
@@ -160,7 +161,14 @@ function isSha256Hex(v: unknown): v is string {
 function isValidReceiptHeader(parsed: Record<string, unknown>): boolean {
   if (parsed.schema !== 1 || !Array.isArray(parsed.assets)) return false;
   if (!isNonEmptyString(parsed.buildId) || !isNonEmptyString(parsed.abi)) return false;
-  if (!isNonEmptyString(parsed.generationId)) return false;
+  if (
+    !isNonEmptyString(parsed.generationId) ||
+    !GENERATION_ID_RE.test(parsed.generationId) ||
+    parsed.generationId === "." ||
+    parsed.generationId === ".."
+  ) {
+    return false;
+  }
   if (!isSha256Hex(parsed.manifestDigest) || !isSha256Hex(parsed.closureDigest)) return false;
   if (!isSha256Hex(parsed.assetClosureDigest) || !isSha256Hex(parsed.receiptDigest)) return false;
   if (typeof parsed.crossOriginIsolated !== "boolean") return false;
@@ -317,9 +325,7 @@ export async function prepareOfflineReadyReceipt(options: PrepareOfflineReceiptO
   try {
     await stage.write(payload);
     await stage.finish();
-    const opId =
-      options.operation ??
-      `wpkg-offline-${activeId}-${options.buildId}-${crypto.randomUUID().slice(0, 8)}`;
+    const opId = options.operation ?? `wpkg-offline-${crypto.randomUUID()}`;
     const publication = await options.root.replaceFile(OFFLINE_RECEIPT_PATH, stage, {
       durability: "durable",
       operation: opId,
@@ -343,8 +349,6 @@ export async function verifyOfflineReady(options: {
   readonly expectedBuildId: string;
   readonly expectedAbi: string;
   readonly crossOriginIsolated: boolean;
-  /** Set when workspace-open reported a freshly created/evicted origin volume. */
-  readonly originEvicted?: boolean;
 }): Promise<OfflineVerificationResult> {
   const reasons: string[] = [];
   if (!options.crossOriginIsolated) {
@@ -409,9 +413,10 @@ export async function verifyOfflineReady(options: {
 
   const activeId = await options.manager.getActiveGenerationId();
   if (!activeId) {
+    // Receipt survived on disk, so this is an invalidated workspace rather than origin eviction.
     return {
       ready: false,
-      missingState: Boolean(options.originEvicted),
+      missingState: false,
       receipt,
       reasons: reasons.concat("active-generation-missing"),
     };

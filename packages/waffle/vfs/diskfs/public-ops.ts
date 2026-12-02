@@ -498,8 +498,11 @@ function encodeReplaceSymlinkExtra(
   targetBytes: Uint8Array,
   options: { readonly exclusive?: boolean; readonly expectEntry?: EntryVersion },
 ): Uint8Array {
+  let conditionKind = "unconditional";
+  if (options.exclusive) conditionKind = "exclusive";
+  else if (options.expectEntry) conditionKind = "ifVersion";
   const casParts = [
-    options.exclusive ? "1" : "0",
+    conditionKind,
     options.expectEntry?.file ?? "",
     options.expectEntry?.entry ?? "",
     options.expectEntry?.content ?? "",

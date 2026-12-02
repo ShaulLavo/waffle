@@ -765,12 +765,14 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
         expect(priv.view.byteLength).toBe(12);
         priv.unmap();
 
-        // Unlinking + closing while mapped keeps budget charged until unmap()!
+        // Unlinking + closing while mapped keeps budget charged. Because SharedArrayBuffer cannot be
+        // detached in JS, the exposed SAB stays charged even after logical unmap() while view lives!
         await runRoot.unlink("bud-test");
         await p.fds.close(fd);
         expect(budget.used).toBe(baselineBudget + 36);
         map.unmap();
-        expect(budget.used).toBe(baselineBudget);
+        expect(budget.used).toBe(baselineBudget + 36);
+        expect(map.view.byteLength).toBe(36);
       } finally {
         await runRoot.close();
       }
@@ -778,8 +780,8 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
       await shmProcs.exitAll();
     }
 
-    // 3. Fresh manager rollback without opId collision, ownership/symlink validation, pre-CAS entrypoint check,
-    //    actual predecessor protection in GC, and strict offline readiness + surviving-receipt missing-active
+    // 3. Fresh manager rollback without opId collision, ownership/symlink-chain/manifest validation,
+    //    pre-CAS entrypoint check, crash/failure-safe predecessor GC, and strict offline closure
     const rt2 = await createVfsRuntime(
       {
         mounts: [
@@ -792,7 +794,7 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
     const wpkgRoot = await rt2.filesystem.root("/sys");
     try {
       const mgrA = new WpkgGenerationManager(wpkgRoot, { durability: "durable" });
-      // Reject non-zero uid and escaping symlinks
+      // Reject non-zero uid, escaping symlinks, chained symlink escapes, and invalid manifests
       await expectErrno(
         mgrA.prepareGeneration({
           generationId: "bad-uid",
@@ -809,6 +811,35 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
           symlinks: [{ path: "bin/esc", target: "../../outside" }],
         }),
         Errno.EPERM,
+      );
+      await expectErrno(
+        mgrA.prepareGeneration({
+          generationId: "bad-chain",
+          packages: [{ name: "p", version: "1.0" }],
+          files: [{ path: "bin/a", bytes: enc.encode("x"), mode: 0o644 }],
+          symlinks: [
+            { path: "a/up", target: ".." },
+            { path: "escape", target: "a/up/../other/bin/app.wasm" },
+          ],
+        }),
+        Errno.EPERM,
+      );
+      await expectErrno(
+        mgrA.prepareGeneration({
+          generationId: "bad-pkg",
+          packages: [{ name: "", version: "1.0" }],
+          files: [{ path: "bin/a", bytes: enc.encode("x"), mode: 0o644 }],
+        }),
+        Errno.EINVAL,
+      );
+      await expectErrno(
+        mgrA.prepareGeneration({
+          generationId: "bad-time",
+          packages: [{ name: "p", version: "1.0" }],
+          files: [{ path: "bin/a", bytes: enc.encode("x"), mode: 0o644 }],
+          createdAt: Number.NaN,
+        }),
+        Errno.EINVAL,
       );
 
       await mgrA.prepareGeneration({
@@ -837,7 +868,8 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
       await mgrFresh.rollbackGeneration("gen-A");
       expect(await mgrFresh.getActiveGenerationId()).toBe("gen-A");
 
-      // Activate B again (predecessor = A), prepare newer inactive C, run default GC -> MUST keep A & retire C!
+      // Activate B again (predecessor = A), prepare newer inactive C; a failed CAS activation of C
+      // must NOT overwrite `.wpkg/previous`, so default GC STILL retains A & retires C!
       await mgrFresh.activateGeneration("gen-B");
       await mgrFresh.prepareGeneration({
         generationId: "gen-C",
@@ -845,6 +877,18 @@ describe("VFS Phase 4: Sealed Package Generations, Offline Closure & Wayland /ru
         files: [{ path: "bin/app.wasm", bytes: makeConstWasm(3), mode: 0o755 }],
         createdAt: 999,
       });
+      await expectErrno(
+        mgrFresh.activateGeneration("gen-C", {
+          expectedActiveVersion: {
+            file: "stale",
+            entry: "stale",
+            content: "stale",
+            metadata: "stale",
+          },
+        }),
+        Errno.ESTALE,
+      );
+      expect(await mgrFresh.getPreviousGenerationId()).toBe("gen-A");
       const gcRes = await mgrFresh.gcGenerations();
       expect(gcRes.retainedGenerations).toContain("gen-A");
       expect(gcRes.retainedGenerations).toContain("gen-B");

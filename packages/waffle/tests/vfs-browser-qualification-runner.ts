@@ -31,6 +31,18 @@ globalThis.onmessage = async (ev) => {
     attachOpfsIoWorkerPort(ev.data.port);
     return;
   }
+  if (ev.data?.kind === "write-wl-shm") {
+    try {
+      const bytes = new TextEncoder().encode(ev.data.text);
+      new Uint8Array(ev.data.sab, ev.data.byteOffset, bytes.byteLength).set(bytes, 0);
+      globalThis.postMessage({ result: true });
+    } catch (err) {
+      globalThis.postMessage({
+        error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+      });
+    }
+    return;
+  }
   if (ev.data?.kind !== "run-sab-guest") return;
   try {
     const result = await runSabGuestWorkerEntry(ev.data);

@@ -51,6 +51,10 @@ export interface ActiveMapping {
 }
 
 const DEFAULT_MEMFD_MAX_BYTES = 16 * 1024 * 1024;
+const EXPOSED_SAB_FINALIZER =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<() => void>((release) => release())
+    : undefined;
 let nextMemfdId = 1n;
 
 /** Detach all previously handed-out JS views on `buf` while preserving its exact bytes. */
@@ -208,11 +212,16 @@ export class KernelMemfd {
       this.budget?.release(target);
       throw err;
     }
+    const oldBuf = this.buffer;
     const oldCharged = this.chargedBytes;
+    const wasExposed = this.exposedSharedSab;
     this.buffer = nextBuf;
     this.chargedBytes = target;
     this.exposedSharedSab = false;
-    if (oldCharged > 0) this.budget?.release(oldCharged);
+    if (oldCharged > 0) {
+      if (wasExposed) this.deferExposedSabRelease(oldBuf, oldCharged);
+      else this.budget?.release(oldCharged);
+    }
   }
 
   seek(delta: bigint, whence: "start" | "current" | "end"): bigint {
@@ -363,7 +372,19 @@ export class KernelMemfd {
     if (!this.closed || this.totalSharedMaps > 0 || this.chargedBytes === 0) return;
     const bytes = this.chargedBytes;
     this.chargedBytes = 0;
+    if (this.exposedSharedSab) {
+      this.deferExposedSabRelease(this.buffer, bytes);
+      return;
+    }
     this.budget?.release(bytes);
+  }
+
+  private deferExposedSabRelease(buf: ArrayBuffer | SharedArrayBuffer, bytes: number): void {
+    const budget = this.budget;
+    if (!budget || bytes <= 0 || !EXPOSED_SAB_FINALIZER) return;
+    EXPOSED_SAB_FINALIZER.register(buf, () => {
+      budget.release(bytes);
+    });
   }
 }
 

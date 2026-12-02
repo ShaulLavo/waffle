@@ -169,7 +169,10 @@ function assertRootOwnership(uid: number | undefined, gid: number | undefined): 
   }
 }
 
-function assertValidSymlinkTargetInGeneration(linkPath: string, target: string): void {
+const MAX_SYMLINK_EXPANSIONS = 40;
+const TRANSITION_RECORD_PATH = ".wpkg/transition.json";
+
+function assertValidSymlinkTargetSyntax(linkPath: string, target: string): void {
   if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
     throw new VfsErrnoError(Errno.EINVAL, `Invalid symlink target at '${linkPath}'`);
   }
@@ -179,22 +182,58 @@ function assertValidSymlinkTargetInGeneration(linkPath: string, target: string):
       `Absolute symlink target '${target}' at '${linkPath}' escapes sealed generation closure`,
     );
   }
-  const parentParts = linkPath.split("/").slice(0, -1);
-  let depth = parentParts.length;
-  for (const seg of target.split("/")) {
-    if (seg.length === 0 || seg === ".") continue;
-    if (seg === "..") {
-      depth--;
-      if (depth < 0) {
-        throw new VfsErrnoError(
-          Errno.EPERM,
-          `Symlink target '${target}' at '${linkPath}' escapes sealed generation root`,
-        );
-      }
-      continue;
+}
+
+function resolveSymlinkStep(
+  resolved: string[],
+  remaining: string[],
+  symlinkMap: ReadonlyMap<string, string>,
+  linkPath: string,
+  expansions: { count: number },
+): void {
+  const seg = remaining.shift()!;
+  if (seg.length === 0 || seg === ".") return;
+  if (seg === "..") {
+    if (resolved.length === 0) {
+      throw new VfsErrnoError(
+        Errno.EPERM,
+        `Symlink chain from '${linkPath}' escapes sealed generation root`,
+      );
     }
-    depth++;
+    resolved.pop();
+    return;
   }
+  resolved.push(seg);
+  const candidate = resolved.join("/");
+  const target = symlinkMap.get(candidate);
+  if (target === undefined) return;
+  expansions.count++;
+  if (expansions.count > MAX_SYMLINK_EXPANSIONS) {
+    throw new VfsErrnoError(Errno.ELOOP, `Symlink loop or excessive chain at '${linkPath}'`);
+  }
+  assertValidSymlinkTargetSyntax(candidate, target);
+  resolved.pop();
+  remaining.unshift(...target.split("/"));
+}
+
+function assertSymlinkClosureWithinGeneration(symlinks: readonly PackageSymlinkSpec[]): void {
+  const symlinkMap = new Map<string, string>();
+  for (const sym of symlinks) {
+    assertValidSymlinkTargetSyntax(sym.path, sym.target);
+    symlinkMap.set(sym.path, sym.target);
+  }
+  for (const sym of symlinks) {
+    const resolved = sym.path.split("/").slice(0, -1);
+    const remaining = sym.target.split("/");
+    const expansions = { count: 0 };
+    while (remaining.length > 0) {
+      resolveSymlinkStep(resolved, remaining, symlinkMap, sym.path, expansions);
+    }
+  }
+}
+
+function assertValidSymlinkTargetInGeneration(linkPath: string, target: string): void {
+  assertValidSymlinkTargetSyntax(linkPath, target);
 }
 
 function registerPathWithoutConflicts(
@@ -406,6 +445,7 @@ function parseGenerationManifest(bytes: Uint8Array): GenerationManifest {
   const symlinks = parsed.symlinks.map((item) =>
     parseManifestSymlink(item, leafPaths, dirPrefixes),
   );
+  assertSymlinkClosureWithinGeneration(symlinks);
   return {
     schema: 1,
     generationId: parsed.generationId,
@@ -437,7 +477,6 @@ export class WpkgGenerationManager {
   private readonly root: RootedFilesystem;
   private readonly durability: Durability;
   private readonly manageEntrypointSymlinks: boolean;
-  private readonly instanceNonce = crypto.randomUUID().slice(0, 8);
   private opCounter = 0;
 
   constructor(root: RootedFilesystem, options: WpkgGenerationManagerOptions = {}) {
@@ -448,7 +487,8 @@ export class WpkgGenerationManager {
 
   private nextOpId(prefix: string): string {
     this.opCounter++;
-    return `${prefix}-${this.instanceNonce}-${this.opCounter}`;
+    const safePrefix = prefix.slice(0, 64);
+    return `${safePrefix}-${crypto.randomUUID()}-${this.opCounter}`;
   }
 
   /** Serialize activation, preparation, rollback, and GC through `/.wpkg/lock` (Spec §11.1). */
@@ -480,12 +520,40 @@ export class WpkgGenerationManager {
     return generationIdFromActiveLink(await this.root.readlink(".wpkg/active"));
   }
 
-  /** Return the durably recorded immediate predecessor generation ID from `.wpkg/previous`, if any. */
+  /** Return the durably recorded immediate predecessor generation ID (crash-safe across transition). */
   async getPreviousGenerationId(): Promise<string | undefined> {
+    const activeId = await this.getActiveGenerationId();
+    const transition = await this.readTransitionRecord();
+    if (
+      transition &&
+      activeId !== undefined &&
+      transition.to === activeId &&
+      transition.from !== activeId
+    ) {
+      return transition.from;
+    }
     const st = await statOrUndefined(this.root, ".wpkg/previous", false);
     if (!st || st.kind !== "symlink") return undefined;
     try {
-      return generationIdFromActiveLink(await this.root.readlink(".wpkg/previous"));
+      const prev = generationIdFromActiveLink(await this.root.readlink(".wpkg/previous"));
+      return prev === activeId ? undefined : prev;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readTransitionRecord(): Promise<
+    { readonly from: string; readonly to: string } | undefined
+  > {
+    try {
+      const { bytes } = await this.root.readFile(TRANSITION_RECORD_PATH);
+      const parsed = JSON.parse(dec.decode(bytes)) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed.from !== "string" || typeof parsed.to !== "string") {
+        return undefined;
+      }
+      assertValidGenerationId(parsed.from);
+      assertValidGenerationId(parsed.to);
+      return { from: parsed.from, to: parsed.to };
     } catch {
       return undefined;
     }
@@ -702,6 +770,15 @@ export class WpkgGenerationManager {
         return { path, target: sym.target };
       })
       .toSorted((a, b) => compareStrings(a.path, b.path));
+    assertSymlinkClosureWithinGeneration(normalizedSymlinks);
+
+    const validatedPackages = spec.packages
+      .map((pkg) => parseManifestPackage(pkg))
+      .toSorted(comparePackageSpecs);
+    const createdAt = spec.createdAt ?? Date.now();
+    if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid generation createdAt (${String(createdAt)})`);
+    }
 
     const manifestFiles: GenerationManifestFile[] = [];
     let reusedStoreObjects = 0;
@@ -727,12 +804,11 @@ export class WpkgGenerationManager {
       });
     }
 
-    const sortedPackages = spec.packages.toSorted(comparePackageSpecs);
     const manifest: GenerationManifest = {
       schema: 1,
       generationId: spec.generationId,
-      createdAt: spec.createdAt ?? Date.now(),
-      packages: sortedPackages,
+      createdAt,
+      packages: validatedPackages,
       files: manifestFiles,
       symlinks: normalizedSymlinks,
       closureDigest: computeClosureDigest(manifestFiles, normalizedSymlinks),
@@ -895,6 +971,18 @@ export class WpkgGenerationManager {
       );
     }
 
+    // Validate caller-provided expectedActiveVersion BEFORE mutating any durable state.
+    if (
+      options?.expectedActiveVersion !== undefined &&
+      (!activeStat ||
+        activeStat.version.file !== options.expectedActiveVersion.file ||
+        activeStat.version.entry !== options.expectedActiveVersion.entry ||
+        activeStat.version.content !== options.expectedActiveVersion.content ||
+        activeStat.version.metadata !== options.expectedActiveVersion.metadata)
+    ) {
+      throw new VfsErrnoError(Errno.ESTALE, "Active generation version mismatch");
+    }
+
     // Validate and establish stable generation-agnostic entrypoints BEFORE switching `.wpkg/active`
     // so an incompatible existing `/bin` or `/usr` directory fails before any durable CAS commit.
     if (this.manageEntrypointSymlinks) {
@@ -902,14 +990,19 @@ export class WpkgGenerationManager {
       await this.ensureEntrypointSymlink("bin", ".wpkg/active/bin");
     }
 
-    // Durably record the actual predecessor generation before switching `.wpkg/active` so default
-    // GC always protects the real rollback target even if newer inactive generations exist.
-    if (previousGenerationId && previousGenerationId !== generationId) {
-      await this.recordPreviousGeneration(previousGenerationId);
+    // Record the pending transition `{ from, to }` WITHOUT overwriting `.wpkg/previous` yet:
+    // if the active CAS fails or crashes before commit, `.wpkg/previous` stays intact;
+    // if we crash right after the active CAS commits, `transition.to === active` recovers `from`.
+    const switchFrom =
+      previousGenerationId !== undefined && previousGenerationId !== generationId
+        ? previousGenerationId
+        : undefined;
+    if (switchFrom !== undefined) {
+      await this.writeTransitionRecord(switchFrom, generationId);
     }
 
     const expectedVersion = options?.expectedActiveVersion ?? activeStat?.version;
-    const opId = options?.operation ?? this.nextOpId(`wpkg-activate-${generationId}`);
+    const opId = options?.operation ?? this.nextOpId("wpkg-activate");
     const target = `generations/${generationId}`;
     const publication = expectedVersion
       ? await this.root.replaceSymlink(".wpkg/active", target, {
@@ -923,6 +1016,10 @@ export class WpkgGenerationManager {
           operation: opId,
         });
 
+    if (switchFrom !== undefined) {
+      await this.recordPreviousGeneration(switchFrom);
+    }
+
     const durableReceipt = publication.durability === "durable" ? publication.receipt : undefined;
     return {
       generationId,
@@ -932,6 +1029,23 @@ export class WpkgGenerationManager {
       publication,
       durableReceipt,
     };
+  }
+
+  private async writeTransitionRecord(from: string, to: string): Promise<void> {
+    const payload = enc.encode(JSON.stringify({ from, to }));
+    const stage = await this.root.stageFile({ mode: 0o644 });
+    let published = false;
+    try {
+      await stage.write(payload);
+      await stage.finish();
+      await this.root.replaceFile(TRANSITION_RECORD_PATH, stage, {
+        durability: this.durability,
+        operation: this.nextOpId("wpkg-transition"),
+      });
+      published = true;
+    } finally {
+      if (!published) await stage.abort().catch(() => {});
+    }
   }
 
   private async recordPreviousGeneration(previousGenerationId: string): Promise<void> {

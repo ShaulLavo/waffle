@@ -7,6 +7,7 @@ import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { VfsCompileCache, execProcessImage } from "../vfs/exec/index.js";
 import {
+  CanonicalOfd,
   KernelProcessTable,
   MappingFlags,
   MappingProt,
@@ -20,6 +21,7 @@ import {
   type OfflineAssetStore,
 } from "../vfs/packages/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
+import { getOwnedRootedInternals } from "../vfs/public/handles.js";
 import { createVfsRuntime, type VfsRuntime } from "../vfs/public/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
@@ -65,6 +67,22 @@ function makeCacheStorageAssetStore(): OfflineAssetStore {
   };
 }
 
+function waitForServiceWorkerController(reg: ServiceWorkerRegistration): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Timed out waiting for SW controller")),
+      10_000,
+    );
+    const onChange = () => {
+      clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener("controllerchange", onChange);
+      resolve();
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", onChange);
+    if (reg.waiting) reg.waiting.postMessage({ kind: "skip-waiting" });
+  });
+}
+
 async function ensureServiceWorkerReady(): Promise<boolean> {
   if (!("serviceWorker" in navigator)) {
     throw new Error("Service Worker API unavailable");
@@ -72,19 +90,7 @@ async function ensureServiceWorkerReady(): Promise<boolean> {
   const reg = await navigator.serviceWorker.register("/vfs-qual-sw.js", { scope: "/" });
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller) {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error("Timed out waiting for SW controller")),
-        10_000,
-      );
-      const onChange = () => {
-        clearTimeout(timer);
-        navigator.serviceWorker.removeEventListener("controllerchange", onChange);
-        resolve();
-      };
-      navigator.serviceWorker.addEventListener("controllerchange", onChange);
-      if (reg.waiting) reg.waiting.postMessage({ kind: "skip-waiting" });
-    });
+    await waitForServiceWorkerController(reg);
   }
   const cache = await caches.open(CACHE_NAME);
   for (const url of ["/", "/vfs-qual.js", WORKER_URL]) {
@@ -252,9 +258,25 @@ export async function runSabGuestWorkerEntry(msg: {
   }
 }
 
+function postToGuestWorker<T>(
+  worker: Worker,
+  message: unknown,
+  transfer: Transferable[] = [],
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    worker.onmessage = (ev: MessageEvent<{ readonly error?: string; readonly result?: T }>) => {
+      if (ev.data.error) reject(new Error(ev.data.error));
+      else if (ev.data.result !== undefined) resolve(ev.data.result);
+    };
+    worker.onerror = (ev) => reject(new Error(ev.message || "Guest worker error"));
+    worker.postMessage(message, transfer);
+  });
+}
+
 async function verifyGuestWaylandRunShm(
   engine: VfsEngine,
   processTable: KernelProcessTable,
+  guestWorker: Worker,
   guestPid: number,
   runShmFd: number,
 ): Promise<boolean> {
@@ -292,7 +314,13 @@ async function verifyGuestWaylandRunShm(
       prot: MappingProt.READ | MappingProt.WRITE,
       flags: MappingFlags.SHARED,
     });
-    guestMap.view.set(enc.encode("wl-frame-9999"), 0);
+    // Have the GUEST WORKER itself write directly into the promoted SharedArrayBuffer mapping!
+    await postToGuestWorker<boolean>(guestWorker, {
+      kind: "write-wl-shm",
+      sab: guestMap.view.buffer,
+      byteOffset: guestMap.view.byteOffset,
+      text: "wl-frame-9999",
+    });
     const observed = dec.decode(compMap.view.slice());
     if (observed !== "wl-frame-9999") {
       throw new Error(`Wayland shared-map coherence mismatch: ${observed}`);
@@ -342,39 +370,23 @@ async function runSabGuestQualification(
 
   const worker = new Worker(WORKER_URL, { type: "module" });
   try {
-    const result = await new Promise<{
+    const result = await postToGuestWorker<{
       readonly fileBytes: string;
       readonly assetBytes: string;
       readonly readdirCount: number;
       readonly runShmFd: number;
-    }>((resolve, reject) => {
-      worker.onmessage = (
-        ev: MessageEvent<{
-          readonly error?: string;
-          readonly result?: {
-            readonly fileBytes: string;
-            readonly assetBytes: string;
-            readonly readdirCount: number;
-            readonly runShmFd: number;
-          };
-        }>,
-      ) => {
-        if (ev.data.error) reject(new Error(ev.data.error));
-        else if (ev.data.result) resolve(ev.data.result);
-      };
-      worker.onerror = (ev) => reject(new Error(ev.message || "Guest worker error"));
-      worker.postMessage(
-        {
-          kind: "run-sab-guest",
-          laneId: lane.view.laneId,
-          sab: lane.view.sab,
-          port: mc.port2,
-          ownerEpoch: 1,
-          resourceFd: execRes.resourceFd!,
-        },
-        [mc.port2],
-      );
-    });
+    }>(
+      worker,
+      {
+        kind: "run-sab-guest",
+        laneId: lane.view.laneId,
+        sab: lane.view.sab,
+        port: mc.port2,
+        ownerEpoch: 1,
+        resourceFd: execRes.resourceFd!,
+      },
+      [mc.port2],
+    );
     if (result.fileBytes !== "sab-sync-ok") {
       throw new Error(`SAB sync read mismatch: ${result.fileBytes}`);
     }
@@ -387,36 +399,49 @@ async function runSabGuestQualification(
     const waylandRunShmVerified = await verifyGuestWaylandRunShm(
       engine,
       processTable,
+      worker,
       700,
       result.runShmFd,
     );
     return { sabGuestVerified: true, waylandRunShmVerified };
   } finally {
-    // Fence and wake any blocked Atomics.wait lane BEFORE terminating its Worker!
-    supervisor.terminateOwner();
-    dispatcher.detachLane(lane.view.laneId);
-    mc.port1.close();
+    // Single awaited shutdown path: fences/wakes all lanes, closes all FDs/processes, awaits in-flight ops.
+    await dispatcher.close();
     worker.terminate();
-    await processTable.exitAll();
   }
 }
 
 async function verifyPublicRuntimeRunPromotion(runtime: VfsRuntime): Promise<void> {
   const runRoot = await runtime.filesystem.root("/run");
+  const internals = getOwnedRootedInternals(runRoot);
+  const procs = new KernelProcessTable(internals.engine);
+  const p = procs.createProcess({ pid: 880 });
+  let map: Awaited<ReturnType<typeof mapProcessDescriptor>> | undefined;
   try {
-    const f = await runRoot.open("public-rt-probe", {
-      access: "readwrite",
-      create: true,
-      truncate: true,
-      mode: 0o600,
+    const file = await internals.engine.openPath(
+      "/run/public-rt-shm",
+      { access: "readwrite", create: true, truncate: true, mode: 0o600 },
+      ROOT_CALLER,
+    );
+    await file.write(enc.encode("rt-run-ok"), { offset: 0n });
+    await runRoot.unlink("public-rt-shm");
+    const fd = p.fds.install(new CanonicalOfd({ kind: "vfs", file }));
+    // Fails with ENOTSUP if createVfsRuntime failed to enable allowSharedMapping on `/run`!
+    map = await mapProcessDescriptor(p.fds.require(fd), {
+      offset: 0n,
+      length: 9,
+      prot: MappingProt.READ | MappingProt.WRITE,
+      flags: MappingFlags.SHARED,
     });
-    try {
-      await f.write(enc.encode("rt-run-ok"));
-    } finally {
-      await f.close();
+    map.view.set(enc.encode("RT-RUN-OK"), 0);
+    const buf = new Uint8Array(9);
+    await file.read(buf, { offset: 0n });
+    if (dec.decode(buf) !== "RT-RUN-OK") {
+      throw new Error(`Public runtime /run promotion coherence mismatch: ${dec.decode(buf)}`);
     }
-    await runRoot.unlink("public-rt-probe");
   } finally {
+    map?.unmap();
+    await procs.exitAll();
     await runRoot.close();
   }
 }
