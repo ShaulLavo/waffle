@@ -11,6 +11,7 @@ export { RuntimeViewClient, RuntimeViewHost, type RuntimeViewScope } from "./run
 export {
   DEFAULT_TAKEOVER_GRACE_MS,
   TakeoverCoordinator,
+  TakeoverDeclinedError,
   createBroadcastCoordinationChannel,
   type CoordinationChannel,
   type CoordinationMessage,

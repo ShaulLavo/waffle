@@ -1,5 +1,7 @@
+import type { ArchiveMetadata } from "../archive/format.js";
 import { clampDirPageLimit } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -49,7 +51,6 @@ import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
   BLOCKS_PER_EXTENT,
-  CorruptDiskError,
   EXTENT_SIZE,
   FORMAT_MAJOR_V1,
   LifecycleState,
@@ -60,8 +61,6 @@ import {
   SUPPORTED_RO_COMPAT_FEATURES,
   bytesToUuid,
   encodeSuperblockSlot,
-  isAllZeroBytes,
-  selectSuperblock,
   unpackPbn,
   type PhysicalRef,
   type SuperblockEnvelope,
@@ -87,13 +86,21 @@ import {
 } from "./keys.js";
 import { applyDiskfsMutation, type DiskfsMutationHost } from "./mutations.js";
 import {
-  cloneRoots,
-  createEmptyRoots,
-  decodeRootRecord,
-  encodeRootRecord,
-  type DiskfsRoots,
-  type RootRecord,
-} from "./root-record.js";
+  applyDiskfsPublishSealedTree,
+  applyDiskfsReplaceContent,
+  applyDiskfsReplaceSymlinkWithReceipt,
+  applyDiskfsUnpublishSealedTree,
+  bootstrapDiskfsVolume,
+  finalizeDiskfsPublicCommit,
+  restoreDiskfsArchiveMetadata,
+  type DiskfsPublicCommitMeta,
+  type DiskfsPublicOpResult,
+  type DiskfsPublishTreeOptions,
+  type DiskfsReplaceContentOptions,
+  type DiskfsReplaceSymlinkOptions,
+  type DiskfsUnpublishTreeOptions,
+} from "./public-ops.js";
+import { cloneRoots, encodeRootRecord, type DiskfsRoots, type RootRecord } from "./root-record.js";
 import {
   appendToFileStage,
   applyStageCommitMutations,
@@ -104,6 +111,7 @@ import {
   sweepRecoveryTrees,
   type DiskfsStageHost,
   type FileStageHandle,
+  type StageCommitOptions,
 } from "./stages.js";
 
 export type { FileStageHandle } from "./stages.js";
@@ -166,14 +174,6 @@ function assertValidFileRange(offset: bigint, length: bigint): bigint {
   const end = offset + length;
   if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
   return end;
-}
-
-function randomUuidBytes(): Uint8Array {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  return bytes;
 }
 
 function compareWriteItems(a: ExtentWriteBatchItem, b: ExtentWriteBatchItem): number {
@@ -268,114 +268,31 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Open an existing diskfs volume or format a fresh one when `formatIfEmpty: true`. */
   static async open(disk: ExtentDisk, options: DiskfsOpenOptions = {}): Promise<DiskfsDriver> {
-    const slot0 = new Uint8Array(BLOCK_SIZE);
-    const slot1 = new Uint8Array(BLOCK_SIZE);
-    await disk.readMeta(0, slot0);
-    await disk.readMeta(1, slot1);
-
-    // Spec §6.1: only treat genuinely all-zero slots as empty; corrupt non-empty disks MUST fail CORRUPT_DISK.
-    if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
-      if (!options.formatIfEmpty) {
-        throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
-      }
-      if (disk.readOnly || options.readOnly) {
-        throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
-      }
-      return DiskfsDriver.formatFresh(disk, options);
-    }
-
-    const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
-    const { envelope, activeSlot: slot, forcedReadOnly } = selection;
-    if (envelope.lifecycle !== LifecycleState.ACTIVE) {
-      throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
-    }
-    const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-
-    // Spec §6.1: never silently roll back when the newest valid envelope points to a missing/corrupt root.
-    const rootPage = new Uint8Array(BLOCK_SIZE);
-    try {
-      await disk.read(unpackPbn(envelope.rootRef.pbn), rootPage);
-    } catch (err) {
-      if (err instanceof CorruptDiskError) throw err;
-      throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
-    }
-    const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
-    if (rootRecord.highWaterMark !== envelope.highWaterMark) {
-      throw new CorruptDiskError(
-        "CORRUPT_DISK",
-        "Superblock highWaterMark does not match root record",
+    const boot = await bootstrapDiskfsVolume(disk, options);
+    if (boot.fresh) {
+      const driver = new DiskfsDriver(disk, boot.uuid, 1, 0n, boot.rootRecord, false, options);
+      driver.roots.inodes = await driver.btree.put(
+        driver.roots.inodes,
+        encodeU64Key(KeyTag.INODE, 1n),
+        encodeInode(boot.rootInode),
       );
+      driver.dirty = true;
+      await driver.commitInternal();
+      return driver;
     }
-
     const driver = new DiskfsDriver(
       disk,
-      envelope.uuid,
-      slot,
-      envelope.commitSequence,
-      rootRecord,
-      effectiveReadOnly,
+      boot.uuid,
+      boot.activeSlot,
+      boot.commitSequence,
+      boot.rootRecord,
+      boot.effectiveReadOnly,
       options,
     );
-    await driver.initAllocatorFromRoots(rootRecord);
-
-    if (!effectiveReadOnly) {
+    await driver.initAllocatorFromRoots(boot.rootRecord);
+    if (!boot.effectiveReadOnly) {
       await driver.runCrashRecovery();
     }
-    return driver;
-  }
-
-  private static async formatFresh(
-    disk: ExtentDisk,
-    options: DiskfsOpenOptions,
-  ): Promise<DiskfsDriver> {
-    let uuid: Uint8Array;
-    if (options.expectedUuid) {
-      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
-        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
-      }
-      uuid = new Uint8Array(options.expectedUuid);
-    } else {
-      uuid = randomUuidBytes();
-    }
-    const initialRecord: RootRecord = {
-      version: FORMAT_MAJOR_V1,
-      incarnation: 1n,
-      nextIno: 2n,
-      nextIncarnation: 2n,
-      mutationSeq: 0n,
-      ownerEpoch: 1n,
-      allocatedBlocks: 0n,
-      highWaterMark: 0n,
-      roots: createEmptyRoots(),
-    };
-    const driver = new DiskfsDriver(disk, uuid, 1, 0n, initialRecord, false, options);
-    const now = nowNs();
-    const rootInode: DiskInode = {
-      ino: 1n,
-      generation: 1n,
-      kind: "directory",
-      mode: (options.rootMode ?? 0o755) & 0o7777,
-      uid: options.uid ?? 0,
-      gid: options.gid ?? 0,
-      nlink: 2n,
-      size: 0n,
-      blocks: 0n,
-      atimeNs: now,
-      mtimeNs: now,
-      ctimeNs: now,
-      contentVersion: 1n,
-      metadataVersion: 1n,
-      dirRevision: 1n,
-      inodeSealed: false,
-      treeSealed: false,
-    };
-    driver.roots.inodes = await driver.btree.put(
-      driver.roots.inodes,
-      encodeU64Key(KeyTag.INODE, 1n),
-      encodeInode(rootInode),
-    );
-    driver.dirty = true;
-    await driver.commitInternal();
     return driver;
   }
 
@@ -815,22 +732,24 @@ export class DiskfsDriver implements FilesystemDriver {
     });
   }
 
+  /** Current monotonic mutation sequence on this volume (never fabricated from wall clock). */
+  currentMutationSeq(): bigint {
+    return this.mutationSeq;
+  }
+
   /** Atomically publish a streamed FileStage into `(parentIno, name)` with optional opId receipt. */
   async commitFileStage(
     stage: FileStageHandle,
     parentIno: InodeId,
     name: Uint8Array,
-    options: {
-      readonly exclusive?: boolean;
-      readonly expectEntry?: EntryVersion;
-      readonly opId?: string;
-      readonly fingerprint?: Uint8Array;
-    } = {},
+    options: StageCommitOptions & { readonly durable?: boolean } = {},
   ): Promise<{
     readonly targetIno: InodeId;
     readonly inode?: InodeRecord;
     readonly entryVersion: EntryVersion;
+    readonly mutationSeq: bigint;
     readonly receipt: CommitReceipt;
+    readonly replayed: boolean;
   }> {
     this.assertWritable();
     return this.runSerializedCommit(async () => {
@@ -853,25 +772,21 @@ export class DiskfsDriver implements FilesystemDriver {
           current.fileIdentity === idempotent.entryVersion.file &&
           current.contentVersion === idempotent.entryVersion.content &&
           current.metadataVersion === idempotent.entryVersion.metadata;
-        return matchesVersion
-          ? {
-              targetIno: idempotent.targetIno,
-              inode: current,
-              entryVersion: idempotent.entryVersion,
-              receipt: idempotent.receipt,
-            }
-          : {
-              targetIno: idempotent.targetIno,
-              entryVersion: idempotent.entryVersion,
-              receipt: idempotent.receipt,
-            };
+        return {
+          targetIno: idempotent.targetIno,
+          ...(matchesVersion ? { inode: current } : {}),
+          entryVersion: idempotent.entryVersion,
+          mutationSeq: idempotent.receipt.throughMutation,
+          receipt: idempotent.receipt,
+          replayed: true,
+        };
       }
       const committedStage = await this.withOpRollback(() =>
         applyStageCommitMutations(this.stageHost(), stage, parentIno, name, options),
       );
       this.dirty = true;
-      await this.commitInternal();
-      // Only clear stage state AFTER commitInternal() durably succeeds!
+      const receipt = await this.finishPublicDiskfsCommit(options.durable !== false);
+      // Only clear stage state AFTER mutation (and optional durable barrier) succeeds
       stage.tailUsed = 0;
       stage.closed = true;
       this.activeStages.delete(stage.stageId);
@@ -879,14 +794,115 @@ export class DiskfsDriver implements FilesystemDriver {
         targetIno: committedStage.inode.ino,
         inode: committedStage.inode,
         entryVersion: committedStage.entryVersion,
-        receipt: {
-          kind: "durable",
-          volume: this.volumeId,
-          commit: this.commitSequence,
-          throughMutation: this.committed.mutationSeq,
-        },
+        mutationSeq: this.mutationSeq,
+        receipt,
+        replayed: false,
       };
     });
+  }
+
+  /** Internal owner-authorized archive metadata/seal restoration (§16.2). */
+  async restoreArchiveMetadata(ino: InodeId, meta: ArchiveMetadata): Promise<void> {
+    this.assertWritable();
+    await this.runSerializedCommit(() => {
+      this.assertWritable();
+      return this.withOpRollback(() => restoreDiskfsArchiveMetadata(this.stageHost(), ino, meta));
+    });
+  }
+
+  /** Atomically replace an existing file's content from a finished FileStage via CoW B+tree re-keying. */
+  replaceContentFromStage(
+    stage: FileStageHandle,
+    parentIno: InodeId,
+    name: Uint8Array,
+    options: DiskfsReplaceContentOptions,
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
+    return this.runDiskfsPublicOp(
+      options.durable !== false,
+      () => {
+        if (stage.closed || !this.activeStages.has(stage.stageId)) {
+          throw new VfsErrnoError(Errno.EBADF, "FileStage is closed");
+        }
+        return applyDiskfsReplaceContent(this.stageHost(), stage, parentIno, name, options);
+      },
+      () => {
+        stage.tailUsed = 0;
+        stage.closed = true;
+        this.activeStages.delete(stage.stageId);
+      },
+    );
+  }
+
+  /** Atomically replace a symlink entry and persist a durable opId receipt. */
+  replaceSymlinkWithReceipt(
+    parentIno: InodeId,
+    name: Uint8Array,
+    targetBytes: Uint8Array,
+    options: DiskfsReplaceSymlinkOptions,
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
+    return this.runDiskfsPublicOp(options.durable !== false, () =>
+      applyDiskfsReplaceSymlinkWithReceipt(this.stageHost(), parentIno, name, targetBytes, options),
+    );
+  }
+
+  /** Atomically publish a sealed directory tree into `(parentIno, name)` with durable opId receipt. */
+  publishSealedTree(
+    parentIno: InodeId,
+    name: Uint8Array,
+    source: TmpfsDriver,
+    options: DiskfsPublishTreeOptions,
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
+    return this.runDiskfsPublicOp(options.durable !== false, () =>
+      applyDiskfsPublishSealedTree(this.stageHost(), parentIno, name, source, options),
+    );
+  }
+
+  /** Atomically retire a published `treeSealed` directory with durable `detached-tree` receipt. */
+  unpublishSealedTree(
+    parentIno: InodeId,
+    name: Uint8Array,
+    options: DiskfsUnpublishTreeOptions,
+  ): Promise<
+    {
+      readonly mutationSeq: bigint;
+      readonly targetIno: InodeId;
+      readonly removed: EntryVersion;
+    } & DiskfsPublicCommitMeta
+  > {
+    return this.runDiskfsPublicOp(true, () =>
+      applyDiskfsUnpublishSealedTree(this.stageHost(), parentIno, name, options),
+    );
+  }
+
+  private runDiskfsPublicOp<T extends { readonly mutationSeq: bigint }>(
+    durable: boolean,
+    fn: () => Promise<T>,
+    onCommitted?: () => void,
+  ): Promise<T & DiskfsPublicCommitMeta> {
+    this.assertWritable();
+    return this.runSerializedCommit(async () => {
+      this.assertWritable();
+      const res = await this.withOpRollback(fn);
+      const meta = await finalizeDiskfsPublicCommit(
+        this.volumeId,
+        this.commitSequence,
+        durable,
+        res,
+        (d) => this.finishPublicDiskfsCommit(d),
+      );
+      onCommitted?.();
+      return { ...res, ...meta };
+    });
+  }
+
+  private async finishPublicDiskfsCommit(durable: boolean): Promise<CommitReceipt> {
+    if (durable) await this.commitInternal();
+    return {
+      kind: "durable",
+      volume: this.volumeId,
+      commit: this.commitSequence,
+      throughMutation: durable ? this.committed.mutationSeq : this.mutationSeq,
+    };
   }
 
   /** Abort an uncommitted FileStage and release its stage record. */
@@ -906,6 +922,10 @@ export class DiskfsDriver implements FilesystemDriver {
     expectedFingerprint: Uint8Array,
   ): Promise<ReceiptRecord | undefined> {
     return reconcileOpReceipt(this.btree, this.committed.roots.receipts, opId, expectedFingerprint);
+  }
+
+  get isReleased(): boolean {
+    return this.released;
   }
 
   async release(): Promise<void> {

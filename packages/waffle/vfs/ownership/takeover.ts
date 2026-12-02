@@ -3,6 +3,14 @@ import type { VolumeId } from "../types.js";
 
 export const DEFAULT_TAKEOVER_GRACE_MS = 1_500;
 
+export class TakeoverDeclinedError extends VfsErrnoError {
+  readonly reason: "flush-failed" | "unresponsive";
+  constructor(reason: "flush-failed" | "unresponsive", message: string) {
+    super(Errno.EBUSY, message);
+    this.reason = reason;
+  }
+}
+
 export type CoordinationMessage =
   | {
       readonly kind: "takeover-request";
@@ -140,7 +148,10 @@ export class TakeoverCoordinator {
       const deadline = Date.now() + graceMs;
       while (Date.now() < deadline) {
         if (busyFailure !== undefined) {
-          throw new VfsErrnoError(Errno.EBUSY, `Cooperative takeover declined: ${busyFailure}`);
+          throw new TakeoverDeclinedError(
+            "flush-failed",
+            `Cooperative takeover declined: ${busyFailure}`,
+          );
         }
         const attempt = await tryAcquireUnlessBusy(tryAcquire);
         if (attempt.ok) {
@@ -169,8 +180,8 @@ export class TakeoverCoordinator {
         };
       } catch (err) {
         if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) {
-          throw new VfsErrnoError(
-            Errno.EBUSY,
+          throw new TakeoverDeclinedError(
+            "unresponsive",
             `Volume ${volumeId} remained busy after ${graceMs} ms takeover grace`,
           );
         }

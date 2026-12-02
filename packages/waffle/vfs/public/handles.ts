@@ -1,0 +1,1082 @@
+import { encodeBytePath } from "../bytes.js";
+import { DiskfsDriver } from "../diskfs/engine.js";
+import type { FileStageHandle } from "../diskfs/stages.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import { VfsEngine } from "../engine.js";
+import type { VfsOpenFile, VfsRevisionReader } from "../ofd.js";
+import type { VfsRootedFilesystem } from "../rooted.js";
+import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
+import {
+  ROOT_CALLER,
+  type BytePath,
+  type CommitReceipt,
+  type DirectoryEntry,
+  type EntryVersion,
+  type FilesystemDriver,
+  type MountId,
+  type OpenOptions,
+  type PathStat,
+  type SyncResult,
+  type VolumeId,
+  type WatchBatch,
+} from "../types.js";
+import type {
+  Durability,
+  DurableReceipt,
+  FileStage,
+  OpenFile,
+  OperationId,
+  OperationReceipt,
+  Publication,
+  PublishOptions,
+  ReconcileResult,
+  ReplaceContentOptions,
+  RetirementReceipt,
+  RevisionReader,
+  RootedFilesystem,
+  SealedTree,
+  SymlinkPublishOptions,
+  TreePublishOptions,
+  TreeStage,
+} from "./types.js";
+
+export interface PublicRootedInternals {
+  readonly ownerId: symbol;
+  readonly mountId: MountId;
+  readonly volume: VolumeId;
+  readonly inner: VfsRootedFilesystem;
+  readonly engine: VfsEngine;
+  readonly driver: FilesystemDriver;
+  readonly receipts: Map<OperationId, OperationReceipt>;
+  readonly isClosed: () => boolean;
+  readonly onClose: (listener: () => void) => () => void;
+}
+
+interface FileStageInternals {
+  readonly ownerId: symbol;
+  readonly mountId: MountId;
+  readonly volume: VolumeId;
+  readonly mode: number;
+  state: "writing" | "finished" | "sealed" | "consumed" | "aborted";
+  readonly diskfsHandle: FileStageHandle | undefined;
+  readonly diskfsDriver: DiskfsDriver | undefined;
+  readonly chunks: Uint8Array[];
+  totalBytes: number;
+}
+
+interface TreeStageInternals {
+  readonly ownerId: symbol;
+  readonly mountId: MountId;
+  readonly volume: VolumeId;
+  readonly stagingDriver: TmpfsDriver;
+  readonly stagingEngine: VfsEngine;
+  readonly stagingRoot: PublicRootedHandle;
+  readonly openFiles: Set<VfsOpenFile>;
+  state: "open" | "sealed" | "aborted";
+}
+
+interface SealedTreeInternals {
+  readonly ownerId: symbol;
+  readonly mountId: MountId;
+  readonly volume: VolumeId;
+  readonly identity: string;
+  readonly snapshot: TmpfsDriver;
+  state: "sealed" | "consumed" | "released";
+}
+
+const ROOTED_REGISTRY = new WeakMap<RootedFilesystem, PublicRootedInternals>();
+const FILE_STAGE_REGISTRY = new WeakMap<FileStage, FileStageInternals>();
+const TREE_STAGE_REGISTRY = new WeakMap<TreeStage, TreeStageInternals>();
+const SEALED_TREE_REGISTRY = new WeakMap<SealedTree, SealedTreeInternals>();
+
+let nextTreeIdentitySeq = 1n;
+
+export function getOwnedRootedInternals(
+  handle: RootedFilesystem,
+  expectedOwner?: symbol,
+): PublicRootedInternals {
+  const internals = ROOTED_REGISTRY.get(handle);
+  if (!internals || (expectedOwner !== undefined && internals.ownerId !== expectedOwner)) {
+    throw new VfsErrnoError(Errno.EBADF, "Handle is not an owner-issued RootedFilesystem");
+  }
+  return internals;
+}
+
+export function assertValidEntryCondition(options: {
+  readonly ifVersion?: EntryVersion;
+  readonly exclusive?: boolean;
+}): void {
+  if (options.ifVersion !== undefined && options.exclusive !== undefined) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      "EntryCondition forbids combining ifVersion with exclusive",
+    );
+  }
+}
+
+function assertValidOperationId(operation: OperationId): void {
+  if (typeof operation !== "string" || operation.length === 0 || operation.length > 256) {
+    throw new VfsErrnoError(Errno.EINVAL, "operation must be a non-empty string (<= 256 chars)");
+  }
+}
+
+function assertDurabilitySupported(driver: FilesystemDriver, durability: Durability): void {
+  if (durability === "durable" && driver.kind !== "diskfs") {
+    throw new VfsErrnoError(
+      Errno.ENOTSUP,
+      `Durability 'durable' is not supported on ${driver.kind} mounts`,
+    );
+  }
+}
+
+function unwrapExpectEntry(
+  ifVersion: EntryVersion | undefined,
+  linkChainTag: string,
+): EntryVersion | undefined {
+  if (!ifVersion) return undefined;
+  if (!linkChainTag) return ifVersion;
+  if (!ifVersion.entry.endsWith(linkChainTag)) {
+    throw new VfsErrnoError(Errno.ESTALE, "Target symlink chain changed (ifVersion)");
+  }
+  return {
+    ...ifVersion,
+    entry: ifVersion.entry.slice(0, -linkChainTag.length),
+  };
+}
+
+function wrapEntryVersion(version: EntryVersion, linkChainTag: string): EntryVersion {
+  if (!linkChainTag) return version;
+  return { ...version, entry: `${version.entry}${linkChainTag}` };
+}
+
+function wrapOpenFile(file: VfsOpenFile, tracked?: Set<VfsOpenFile>): OpenFile {
+  if (tracked) tracked.add(file);
+  return {
+    stat: () => file.stat(),
+    read: (into, opts) => file.read(into, opts),
+    write: (bytes, opts) => file.write(bytes, opts),
+    seek: (offset, whence) => file.seek(offset, whence),
+    truncate: (size) => file.truncate(size),
+    sync: () => file.sync(),
+    lock: (req) => file.lock(req),
+    duplicate: async () => wrapOpenFile(await file.duplicate(), tracked),
+    close: async () => {
+      tracked?.delete(file);
+      await file.close();
+    },
+  };
+}
+
+function wrapRevisionReader(reader: VfsRevisionReader): RevisionReader {
+  return {
+    get version() {
+      return reader.version;
+    },
+    get size() {
+      return reader.size;
+    },
+    read: (into, offset) => reader.read(into, offset),
+    close: () => reader.close(),
+  };
+}
+
+export class PublicRootedHandle implements RootedFilesystem {
+  readonly volume: VolumeId;
+  private readonly internals: PublicRootedInternals;
+  private readonly closeListeners = new Set<() => void>();
+  private readonly trackedOpenFiles: Set<VfsOpenFile> | undefined;
+  private closed = false;
+
+  constructor(
+    ownerId: symbol,
+    engine: VfsEngine,
+    inner: VfsRootedFilesystem,
+    driver: FilesystemDriver,
+    receipts: Map<OperationId, OperationReceipt>,
+    _rootPath?: BytePath,
+    trackedOpenFiles?: Set<VfsOpenFile>,
+  ) {
+    this.volume = inner.volume;
+    this.trackedOpenFiles = trackedOpenFiles;
+    this.internals = {
+      ownerId,
+      mountId: inner.mountId,
+      volume: inner.volume,
+      inner,
+      engine,
+      driver,
+      receipts,
+      isClosed: () => this.closed,
+      onClose: (listener: () => void) => {
+        if (this.closed) {
+          listener();
+          return () => {};
+        }
+        this.closeListeners.add(listener);
+        return () => {
+          this.closeListeners.delete(listener);
+        };
+      },
+    };
+    ROOTED_REGISTRY.set(this, this.internals);
+  }
+
+  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat> {
+    return this.internals.inner.stat(path, options);
+  }
+
+  async open(path: BytePath, options: OpenOptions): Promise<OpenFile> {
+    return wrapOpenFile(await this.internals.inner.open(path, options), this.trackedOpenFiles);
+  }
+
+  async openRevision(path: BytePath): Promise<RevisionReader> {
+    return wrapRevisionReader(await this.internals.inner.openRevision(path));
+  }
+
+  readFile(
+    path: BytePath,
+    options?: { readonly maxBytes?: number },
+  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
+    return this.internals.inner.readFile(path, options);
+  }
+
+  mkdir(
+    path: BytePath,
+    options?: { readonly mode?: number; readonly recursive?: boolean },
+  ): Promise<void> {
+    return this.internals.inner.mkdir(path, options);
+  }
+
+  link(existing: BytePath, destination: BytePath): Promise<void> {
+    return this.internals.inner.link(existing, destination);
+  }
+
+  async linkFrom(
+    source: RootedFilesystem,
+    existing: BytePath,
+    destination: BytePath,
+  ): Promise<void> {
+    const srcInternals = getOwnedRootedInternals(source, this.internals.ownerId);
+    return this.internals.inner.linkFrom(srcInternals.inner, existing, destination);
+  }
+
+  symlink(target: BytePath, destination: BytePath): Promise<void> {
+    return this.internals.inner.symlink(target, destination);
+  }
+
+  readlink(path: BytePath): Promise<Uint8Array> {
+    return this.internals.inner.readlink(path);
+  }
+
+  chmod(
+    path: BytePath,
+    mode: number,
+    options?: { readonly ifVersion?: EntryVersion },
+  ): Promise<EntryVersion> {
+    return this.internals.inner.chmod(path, mode, options);
+  }
+
+  setTimes(
+    path: BytePath,
+    times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
+    options?: { readonly follow?: boolean },
+  ): Promise<void> {
+    return this.internals.inner.setTimes(path, times, options);
+  }
+
+  async stageFile(options?: { readonly mode?: number }): Promise<FileStage> {
+    const mode = options?.mode ?? 0o644;
+    let diskfsHandle: FileStageHandle | undefined;
+    let diskfsDriver: DiskfsDriver | undefined;
+    if (this.internals.driver instanceof DiskfsDriver) {
+      diskfsDriver = this.internals.driver;
+      diskfsHandle = await diskfsDriver.openFileStage({ mode });
+    }
+    const state: FileStageInternals = {
+      ownerId: this.internals.ownerId,
+      mountId: this.internals.mountId,
+      volume: this.volume,
+      mode,
+      state: "writing",
+      diskfsHandle,
+      diskfsDriver,
+      chunks: [],
+      totalBytes: 0,
+    };
+
+    const stage: FileStage = {
+      async write(chunk: Uint8Array): Promise<void> {
+        if (state.state !== "writing") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `Cannot write to FileStage in state ${state.state}`,
+          );
+        }
+        if (state.diskfsDriver && state.diskfsHandle) {
+          // Stream directly to diskfs stage blocks without buffering copies in RAM
+          await state.diskfsDriver.appendFileStage(state.diskfsHandle, chunk);
+          state.totalBytes += chunk.byteLength;
+          return;
+        }
+        state.chunks.push(chunk.slice());
+        state.totalBytes += chunk.byteLength;
+      },
+      async finish(): Promise<void> {
+        if (state.state !== "writing") {
+          throw new VfsErrnoError(Errno.EINVAL, `Cannot finish FileStage in state ${state.state}`);
+        }
+        state.state = "finished";
+      },
+      async seal(): Promise<void> {
+        if (state.state !== "finished") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `FileStage.seal() requires a finished stage (current: ${state.state})`,
+          );
+        }
+        state.state = "sealed";
+      },
+      async abort(): Promise<void> {
+        if (state.state === "consumed" || state.state === "aborted") return;
+        state.state = "aborted";
+        state.chunks.length = 0;
+        if (state.diskfsDriver && state.diskfsHandle) {
+          await state.diskfsDriver.abortFileStage(state.diskfsHandle);
+        }
+      },
+    };
+    FILE_STAGE_REGISTRY.set(stage, state);
+    return stage;
+  }
+
+  async stageTree(): Promise<TreeStage> {
+    const stagingDriver = new TmpfsDriver({
+      budget: new TmpfsBudget(16 * 1024 * 1024),
+      rootMode: 0o755,
+    });
+    const stagingEngine = new VfsEngine();
+    await stagingEngine.mount({ at: "/", driver: stagingDriver });
+    const innerRoot = await stagingEngine.openRoot("/");
+    const openFiles = new Set<VfsOpenFile>();
+    const stagingRoot = new PublicRootedHandle(
+      this.internals.ownerId,
+      stagingEngine,
+      innerRoot,
+      stagingDriver,
+      new Map(),
+      "/",
+      openFiles,
+    );
+
+    const state: TreeStageInternals = {
+      ownerId: this.internals.ownerId,
+      mountId: this.internals.mountId,
+      volume: this.volume,
+      stagingDriver,
+      stagingEngine,
+      stagingRoot,
+      openFiles,
+      state: "open",
+    };
+
+    const treeStage: TreeStage = {
+      get root(): RootedFilesystem {
+        return state.stagingRoot;
+      },
+      async seal(): Promise<SealedTree> {
+        if (state.state !== "open") {
+          throw new VfsErrnoError(Errno.EINVAL, `TreeStage cannot seal in state ${state.state}`);
+        }
+        state.state = "sealed";
+        // Close all pre-opened FDs, seal every staging inode, and close the staging root
+        await closeTrackedOpenFiles(state.openFiles);
+        state.stagingDriver.sealAllInodes();
+        await state.stagingRoot.close();
+        const identity = `sealed-tree-${nextTreeIdentitySeq++}`;
+        const sealedInternals: SealedTreeInternals = {
+          ownerId: state.ownerId,
+          mountId: state.mountId,
+          volume: state.volume,
+          identity,
+          snapshot: state.stagingDriver,
+          state: "sealed",
+        };
+        const sealed: SealedTree = {
+          identity,
+          async release(): Promise<void> {
+            if (sealedInternals.state === "released") return;
+            sealedInternals.state = "released";
+          },
+        };
+        SEALED_TREE_REGISTRY.set(sealed, sealedInternals);
+        return sealed;
+      },
+      async abort(): Promise<void> {
+        if (state.state !== "open") return;
+        state.state = "aborted";
+        await closeTrackedOpenFiles(state.openFiles);
+        await state.stagingRoot.close();
+      },
+    };
+    TREE_STAGE_REGISTRY.set(treeStage, state);
+    return treeStage;
+  }
+
+  async replaceFile<D extends Durability>(
+    path: BytePath,
+    stage: FileStage,
+    options: PublishOptions<D>,
+  ): Promise<Publication<D>> {
+    assertValidOperationId(options.operation);
+    assertValidEntryCondition(options);
+    assertDurabilitySupported(this.internals.driver, options.durability);
+    const stageState = this.assertOwnedFileStage(stage);
+    if (stageState.state !== "finished" && stageState.state !== "sealed") {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `replaceFile requires a finished or sealed FileStage (current: ${stageState.state})`,
+      );
+    }
+
+    const sealedStage = stageState.state === "sealed";
+    const followFinal = options.followFinalSymlink ?? false;
+    let durableCommit: CommitReceipt | undefined;
+
+    const result = await this.internals.engine.runRootedPublish(
+      this.internals.inner,
+      path,
+      { followFinalSymlink: followFinal },
+      async (ctx) => {
+        if (ctx.trailingSlash) {
+          throw new VfsErrnoError(Errno.EINVAL, "replaceFile target cannot have trailing slash");
+        }
+        // Re-check stage state INSIDE the serialized mutation lock so concurrent replaceFile/replaceContent cannot double-consume!
+        if (stageState.state !== "finished" && stageState.state !== "sealed") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `replaceFile requires a finished or sealed FileStage (current: ${stageState.state})`,
+          );
+        }
+        const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag);
+        if (stageState.diskfsDriver && stageState.diskfsHandle) {
+          const committed = await stageState.diskfsDriver.commitFileStage(
+            stageState.diskfsHandle,
+            ctx.parent.ino,
+            ctx.leaf,
+            {
+              ...(options.exclusive !== undefined ? { exclusive: options.exclusive } : {}),
+              ...(expectEntry !== undefined ? { expectEntry } : {}),
+              ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
+              ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
+              ...(sealedStage ? { sealed: true } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+              opId: options.operation,
+              durable: options.durability === "durable",
+            },
+          );
+          stageState.state = "consumed";
+          const version = committed.entryVersion;
+          if (!committed.replayed) {
+            await ctx.emitMutation(
+              "create",
+              "file",
+              committed.targetIno,
+              version.file,
+              committed.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+            if (options.durability === "durable") durableCommit = committed.receipt;
+          }
+          return this.buildPublication(
+            options.operation,
+            options.durability,
+            version,
+            committed.mutationSeq,
+            options.durability === "durable" ? committed.receipt : undefined,
+            committed.replayed,
+          );
+        }
+        if (!(ctx.driver instanceof TmpfsDriver)) {
+          throw new VfsErrnoError(Errno.ENOTSUP, `replaceFile not supported on ${ctx.driver.kind}`);
+        }
+        const payload = concatChunks(stageState.chunks, stageState.totalBytes);
+        const published = ctx.driver.publishStagedFile(ctx.parent.ino, ctx.leaf, payload, {
+          mode: stageState.mode,
+          ...(options.exclusive !== undefined ? { exclusive: options.exclusive } : {}),
+          ...(expectEntry !== undefined ? { expectEntry } : {}),
+          ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
+          ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
+          ...(sealedStage ? { sealed: true } : {}),
+        });
+        stageState.state = "consumed";
+        stageState.chunks.length = 0;
+        const version = wrapEntryVersion(published.entryVersion, ctx.linkChainTag);
+        await ctx.emitMutation(
+          "create",
+          "file",
+          published.inode.ino,
+          version.file,
+          published.mutationSeq,
+          ctx.parent.ino,
+          ctx.leaf,
+        );
+        return this.buildPublication(
+          options.operation,
+          options.durability,
+          version,
+          published.mutationSeq,
+          undefined,
+        );
+      },
+    );
+
+    if (durableCommit) {
+      await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
+    }
+    return result;
+  }
+
+  async replaceContent<D extends Durability>(
+    path: BytePath,
+    stage: FileStage,
+    options: ReplaceContentOptions<D>,
+  ): Promise<Publication<D>> {
+    assertValidOperationId(options.operation);
+    if ((options as { exclusive?: unknown }).exclusive !== undefined) {
+      throw new VfsErrnoError(Errno.EINVAL, "replaceContent does not accept exclusive");
+    }
+    assertDurabilitySupported(this.internals.driver, options.durability);
+    const stageState = this.assertOwnedFileStage(stage);
+    if (stageState.state === "sealed") {
+      throw new VfsErrnoError(Errno.EINVAL, "replaceContent rejects a sealed FileStage");
+    }
+    if (stageState.state !== "finished") {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `replaceContent requires a finished FileStage (current: ${stageState.state})`,
+      );
+    }
+
+    const followFinal = options.followFinalSymlink ?? true;
+    let durableCommit: CommitReceipt | undefined;
+
+    const result = await this.internals.engine.runRootedPublish(
+      this.internals.inner,
+      path,
+      { followFinalSymlink: followFinal, requireParentWrite: false },
+      async (ctx) => {
+        if (ctx.trailingSlash) {
+          throw new VfsErrnoError(Errno.EINVAL, "replaceContent target cannot have trailing slash");
+        }
+        // Re-check stage state INSIDE the serialized mutation lock so concurrent publications cannot double-consume!
+        if (stageState.state !== "finished") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `replaceContent requires a finished FileStage (current: ${stageState.state})`,
+          );
+        }
+        const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag);
+        if (stageState.diskfsDriver && stageState.diskfsHandle) {
+          const updated = await stageState.diskfsDriver.replaceContentFromStage(
+            stageState.diskfsHandle,
+            ctx.parent.ino,
+            ctx.leaf,
+            {
+              ...(expectEntry !== undefined ? { expectEntry } : {}),
+              ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
+              ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+              opId: options.operation,
+              durable: options.durability === "durable",
+            },
+          );
+          stageState.state = "consumed";
+          const version = updated.entryVersion;
+          if (!updated.replayed) {
+            await ctx.emitMutation(
+              "modify",
+              "file",
+              updated.targetIno,
+              version.file,
+              updated.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+          }
+          if (options.durability === "durable" && updated.durableCommitted) {
+            durableCommit = updated.durableWatermark ?? updated.receipt;
+          }
+          return this.buildPublication(
+            options.operation,
+            options.durability,
+            version,
+            updated.mutationSeq,
+            options.durability === "durable" ? updated.receipt : undefined,
+            updated.replayed,
+          );
+        }
+        if (!(ctx.driver instanceof TmpfsDriver)) {
+          throw new VfsErrnoError(
+            Errno.ENOTSUP,
+            `replaceContent not supported on ${ctx.driver.kind}`,
+          );
+        }
+        const payload = concatChunks(stageState.chunks, stageState.totalBytes);
+        const updated = ctx.driver.replaceFileContent(ctx.parent.ino, ctx.leaf, payload, {
+          ...(expectEntry !== undefined ? { expectEntry } : {}),
+          ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
+          ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
+        });
+        stageState.state = "consumed";
+        stageState.chunks.length = 0;
+        const version = wrapEntryVersion(updated.entryVersion, ctx.linkChainTag);
+        await ctx.emitMutation(
+          "modify",
+          "file",
+          updated.inode.ino,
+          version.file,
+          updated.mutationSeq,
+          ctx.parent.ino,
+          ctx.leaf,
+        );
+        return this.buildPublication(
+          options.operation,
+          options.durability,
+          version,
+          updated.mutationSeq,
+          undefined,
+        );
+      },
+    );
+
+    if (durableCommit) {
+      await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
+    }
+    return result;
+  }
+
+  async replaceSymlink<D extends Durability>(
+    path: BytePath,
+    target: BytePath,
+    options: SymlinkPublishOptions<D>,
+  ): Promise<Publication<D>> {
+    assertValidOperationId(options.operation);
+    assertValidEntryCondition(options);
+    assertDurabilitySupported(this.internals.driver, options.durability);
+
+    const targetBytes = encodeBytePath(target);
+    let durableCommit: CommitReceipt | undefined;
+
+    const result = await this.internals.engine.runRootedPublish(
+      this.internals.inner,
+      path,
+      { followFinalSymlink: false },
+      async (ctx) => {
+        if (ctx.trailingSlash) {
+          throw new VfsErrnoError(Errno.ENOTDIR, "Symlink destination cannot have trailing slash");
+        }
+        const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag);
+        if (ctx.driver instanceof DiskfsDriver) {
+          const updated = await ctx.driver.replaceSymlinkWithReceipt(
+            ctx.parent.ino,
+            ctx.leaf,
+            targetBytes,
+            {
+              ...(options.exclusive !== undefined ? { exclusive: options.exclusive } : {}),
+              ...(expectEntry !== undefined ? { expectEntry } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+              opId: options.operation,
+              durable: options.durability === "durable",
+            },
+          );
+          const version = updated.entryVersion;
+          if (!updated.replayed) {
+            await ctx.emitMutation(
+              "create",
+              "symlink",
+              updated.targetIno,
+              version.file,
+              updated.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+          }
+          if (options.durability === "durable" && updated.durableCommitted) {
+            durableCommit = updated.durableWatermark ?? updated.receipt;
+          }
+          return this.buildPublication(
+            options.operation,
+            options.durability,
+            version,
+            updated.mutationSeq,
+            options.durability === "durable" ? updated.receipt : undefined,
+            updated.replayed,
+          );
+        }
+        const applied = await ctx.driver.apply(ROOT_CALLER, {
+          kind: "replaceSymlink",
+          parent: ctx.parent.ino,
+          name: ctx.leaf,
+          target: targetBytes,
+          uid: 0,
+          gid: 0,
+          exclusive: options.exclusive === true,
+          ...(expectEntry !== undefined ? { expectEntry } : {}),
+        });
+        const inode = applied.inode!;
+        const version = wrapEntryVersion(
+          {
+            file: inode.fileIdentity,
+            entry: applied.entryVersion!,
+            content: inode.contentVersion,
+            metadata: inode.metadataVersion,
+          },
+          ctx.linkChainTag,
+        );
+        await ctx.emitMutation(
+          "create",
+          "symlink",
+          inode.ino,
+          version.file,
+          applied.mutationSeq,
+          ctx.parent.ino,
+          ctx.leaf,
+        );
+        return this.buildPublication(
+          options.operation,
+          options.durability,
+          version,
+          applied.mutationSeq,
+          undefined,
+        );
+      },
+    );
+
+    if (durableCommit) {
+      await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
+    }
+    return result;
+  }
+
+  async publishTree<D extends Durability>(
+    path: BytePath,
+    tree: SealedTree,
+    options: TreePublishOptions<D>,
+  ): Promise<Publication<D>> {
+    assertValidOperationId(options.operation);
+    if (options.exclusive !== true) {
+      throw new VfsErrnoError(Errno.EINVAL, "publishTree requires exclusive: true");
+    }
+    assertDurabilitySupported(this.internals.driver, options.durability);
+    const sealed = SEALED_TREE_REGISTRY.get(tree);
+    if (
+      !sealed ||
+      sealed.ownerId !== this.internals.ownerId ||
+      sealed.mountId !== this.internals.mountId
+    ) {
+      throw new VfsErrnoError(Errno.EXDEV, "SealedTree does not belong to this mount");
+    }
+    if (sealed.state !== "sealed") {
+      throw new VfsErrnoError(Errno.EINVAL, `SealedTree cannot publish in state ${sealed.state}`);
+    }
+
+    let durableCommit: CommitReceipt | undefined;
+    const result = await this.internals.engine.runRootedPublish(
+      this.internals.inner,
+      path,
+      { followFinalSymlink: false },
+      async (ctx) => {
+        if (sealed.state !== "sealed") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `SealedTree cannot publish in state ${sealed.state}`,
+          );
+        }
+        if (ctx.driver instanceof DiskfsDriver) {
+          const pub = await ctx.driver.publishSealedTree(
+            ctx.parent.ino,
+            ctx.leaf,
+            sealed.snapshot,
+            {
+              exclusive: true,
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+              opId: options.operation,
+              durable: options.durability === "durable",
+            },
+          );
+          sealed.state = "consumed";
+          const version = pub.entryVersion;
+          await ctx.emitMutation(
+            "create",
+            "directory",
+            pub.targetIno,
+            version.file,
+            pub.mutationSeq,
+            ctx.parent.ino,
+            ctx.leaf,
+          );
+          if (options.durability === "durable") durableCommit = pub.receipt;
+          return this.buildPublication(
+            options.operation,
+            options.durability,
+            version,
+            pub.mutationSeq,
+            durableCommit,
+          );
+        }
+        if (!(ctx.driver instanceof TmpfsDriver)) {
+          throw new VfsErrnoError(Errno.ENOTSUP, `publishTree not supported on ${ctx.driver.kind}`);
+        }
+        const pub = ctx.driver.publishSealedTree(ctx.parent.ino, ctx.leaf, sealed.snapshot, true);
+        sealed.state = "consumed";
+        const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
+        await ctx.emitMutation(
+          "create",
+          "directory",
+          pub.inode.ino,
+          version.file,
+          pub.mutationSeq,
+          ctx.parent.ino,
+          ctx.leaf,
+        );
+        return this.buildPublication(
+          options.operation,
+          options.durability,
+          version,
+          pub.mutationSeq,
+          undefined,
+        );
+      },
+    );
+
+    if (durableCommit) {
+      await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
+    }
+    return result;
+  }
+
+  async unpublishTree(
+    path: BytePath,
+    options: {
+      readonly operation: OperationId;
+      readonly ifVersion: EntryVersion;
+      readonly durability: "durable";
+    },
+  ): Promise<RetirementReceipt> {
+    assertValidOperationId(options.operation);
+    if (options.durability !== "durable") {
+      throw new VfsErrnoError(Errno.EINVAL, "unpublishTree requires durability: 'durable'");
+    }
+    assertDurabilitySupported(this.internals.driver, "durable");
+
+    let durableCommit: CommitReceipt | undefined;
+    const receipt = await this.internals.engine.runRootedPublish(
+      this.internals.inner,
+      path,
+      { followFinalSymlink: false },
+      async (ctx) => {
+        if (!(ctx.driver instanceof DiskfsDriver)) {
+          throw new VfsErrnoError(Errno.ENOTSUP, "unpublishTree requires a durable diskfs mount");
+        }
+        const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag)!;
+        const retired = await ctx.driver.unpublishSealedTree(ctx.parent.ino, ctx.leaf, {
+          expectEntry,
+          ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
+          opId: options.operation,
+        });
+        durableCommit = retired.receipt;
+        await ctx.emitMutation(
+          "remove",
+          "directory",
+          retired.targetIno,
+          options.ifVersion.file,
+          retired.mutationSeq,
+          ctx.parent.ino,
+          ctx.leaf,
+        );
+        const rec: RetirementReceipt = {
+          kind: "durable",
+          volume: retired.receipt.volume,
+          commit: retired.receipt.commit,
+          throughMutation: retired.receipt.throughMutation,
+          effect: "detached-tree",
+          operation: options.operation,
+          removed: options.ifVersion,
+          retirement: `retire-${retired.receipt.commit}-${options.operation}`,
+        };
+        this.internals.receipts.set(options.operation, rec);
+        return rec;
+      },
+    );
+
+    if (durableCommit) {
+      await this.internals.engine.notifyDurableCommit(this.volume, durableCommit);
+    }
+    return receipt;
+  }
+
+  rename(
+    from: BytePath,
+    to: BytePath,
+    options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
+  ): Promise<void> {
+    return this.internals.inner.rename(from, to, options);
+  }
+
+  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean> {
+    return this.internals.inner.unlink(path, options);
+  }
+
+  rmdir(path: BytePath): Promise<void> {
+    return this.internals.inner.rmdir(path);
+  }
+
+  readdir(
+    path: BytePath,
+    options?: { readonly pageEntries?: number },
+  ): AsyncIterable<readonly DirectoryEntry[]> {
+    return this.internals.inner.readdir(path, options);
+  }
+
+  watch(options?: {
+    readonly recursive?: boolean;
+    readonly signal?: AbortSignal;
+  }): AsyncIterable<WatchBatch> {
+    return this.internals.inner.watch(options);
+  }
+
+  async reconcile(operation: OperationId): Promise<ReconcileResult> {
+    assertValidOperationId(operation);
+    const stored = this.internals.receipts.get(operation);
+    if (stored) {
+      return { status: "committed", receipt: stored };
+    }
+    return reconcileOperationOnDriver(this.volume, this.internals.driver, operation);
+  }
+
+  sync(): Promise<SyncResult> {
+    return this.internals.inner.sync();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const listener of Array.from(this.closeListeners)) {
+      listener();
+    }
+    this.closeListeners.clear();
+    if (this.trackedOpenFiles) {
+      await closeTrackedOpenFiles(this.trackedOpenFiles);
+    }
+    await this.internals.inner.close();
+  }
+
+  private assertOwnedFileStage(stage: FileStage): FileStageInternals {
+    const state = FILE_STAGE_REGISTRY.get(stage);
+    if (
+      !state ||
+      state.ownerId !== this.internals.ownerId ||
+      state.mountId !== this.internals.mountId
+    ) {
+      throw new VfsErrnoError(Errno.EXDEV, "FileStage does not belong to this mount");
+    }
+    return state;
+  }
+
+  private buildPublication<D extends Durability>(
+    operation: OperationId,
+    durability: D,
+    version: EntryVersion,
+    mutationSeq: bigint,
+    commitReceipt: CommitReceipt | undefined,
+    replayed = false,
+  ): Publication<D> {
+    if (durability === "visible") {
+      return {
+        durability: "visible",
+        version,
+        mutation: mutationSeq,
+      } as Publication<D>;
+    }
+    if (!commitReceipt || commitReceipt.kind !== "durable") {
+      throw new VfsErrnoError(Errno.EIO, "Durable publication failed to earn a durable commit");
+    }
+    const existing = replayed ? this.internals.receipts.get(operation) : undefined;
+    const receipt: DurableReceipt =
+      existing && existing.effect === "published"
+        ? existing
+        : {
+            kind: "durable",
+            volume: commitReceipt.volume,
+            commit: commitReceipt.commit,
+            throughMutation: commitReceipt.throughMutation,
+            effect: "published",
+            operation,
+            version,
+          };
+    if (!existing) {
+      this.internals.receipts.set(operation, receipt);
+    }
+    return {
+      durability: "durable",
+      version: receipt.version,
+      mutation: receipt.throughMutation,
+      receipt,
+    } as Publication<D>;
+  }
+}
+
+async function closeTrackedOpenFiles(openFiles: Set<VfsOpenFile>): Promise<void> {
+  for (const fd of Array.from(openFiles)) {
+    openFiles.delete(fd);
+    await fd.close().catch(() => {});
+  }
+}
+
+/** Query durable operation receipt directly against a specific volume's driver (immune to stacked mounts). */
+export async function reconcileOperationOnDriver(
+  volume: VolumeId,
+  driver: FilesystemDriver,
+  operation: OperationId,
+): Promise<ReconcileResult> {
+  assertValidOperationId(operation);
+  if (!(driver instanceof DiskfsDriver) || driver.isReleased) {
+    return { status: "unknown", reason: "unavailable" };
+  }
+  const diskRec = await driver.reconcile(operation, new Uint8Array(0));
+  if (!diskRec) return { status: "not-committed" };
+  if (diskRec.effect === "detached-tree") {
+    const retirement: RetirementReceipt = {
+      kind: "durable",
+      volume,
+      commit: diskRec.commitSequence,
+      throughMutation: diskRec.mutationSeq,
+      effect: "detached-tree",
+      operation,
+      removed: diskRec.entryVersion,
+      retirement: `retire-${diskRec.commitSequence}-${operation}`,
+    };
+    return { status: "committed", receipt: retirement };
+  }
+  const published: DurableReceipt = {
+    kind: "durable",
+    volume,
+    commit: diskRec.commitSequence,
+    throughMutation: diskRec.mutationSeq,
+    effect: "published",
+    operation,
+    version: diskRec.entryVersion,
+  };
+  return { status: "committed", receipt: published };
+}
+
+function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
