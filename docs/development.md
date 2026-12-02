@@ -174,18 +174,16 @@ fallback. A failure stays blocking. Playwright WebKit proves only WebSocket and 
 Each case checks exact bytes, pending and terminal errors, half-close, helper and runtime disposal,
 client closure, and zero remaining relay admissions and target sockets.
 
-To prepare the same WebSocket fixture for a later actual Safari run, use the existing manual driver:
+Safari runs the same WebSocket relay profile through the complete network command's native entry
+on a separately qualified Darwin host:
 
 ```sh
-bun packages/waffle/tooling/workspace-safari-runner.ts --relay-prepare /work/tmp/waffle-relay-safari
-# Transfer the prepared directory to the Mac, then run there:
-bun /path/to/waffle-relay-safari/runner.mjs --relay-run /path/to/waffle-relay-safari
+NETWORK_SCRATCH_ROOT=/absolute/short/scratch IOS_UDID=<exact-simulator-uuid> \
+  bun packages/waffle/tests/network-browser-runner.ts ios-safari --result /absolute/network.json
 ```
 
-The portable directory includes the browser bundles and WASM fixtures. It needs Bun and enabled
-Safari WebDriver, not a repository install or native WebTransport peers. The driver owns its Safari
-session, local relay and target listeners. Remove the prepared directory after retaining the small report.
-Actual Safari, iPhone and deployed remote UDP acceptance remain separate checks.
+[The native entry](network-browser-runner.md#native-entry) lists its prerequisites and result files.
+Desktop Safari and deployed remote UDP acceptance remain separate checks.
 
 Reporter controls prepare their shared framework bootstrap once, then run Chromium and WebKit in separate serial commands. Each command keeps the existing ten-minute supervisor limit. An outer interruption fails the control even when an expected negative failure was already present.
 

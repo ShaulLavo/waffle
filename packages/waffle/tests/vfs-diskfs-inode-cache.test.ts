@@ -1,0 +1,129 @@
+import { describe, expect, test } from "bun:test";
+import type { CowBTree } from "../vfs/diskfs/btree.js";
+import { encodeInode, type DiskInode } from "../vfs/diskfs/codec.js";
+import type { PhysicalRef } from "../vfs/diskfs/format.js";
+import { DiskInodeCache } from "../vfs/diskfs/inode-cache.js";
+
+const ROOT = {} as PhysicalRef;
+
+function inode(ino: bigint, mode: number): DiskInode {
+  return {
+    ino,
+    generation: 1n,
+    kind: "file",
+    mode,
+    uid: 1000,
+    gid: 1000,
+    nlink: 1n,
+    size: 0n,
+    blocks: 0n,
+    atimeNs: 0n,
+    mtimeNs: 0n,
+    ctimeNs: 0n,
+    contentVersion: 1n,
+    metadataVersion: 1n,
+    dirRevision: 0n,
+    inodeSealed: false,
+    treeSealed: false,
+  };
+}
+
+/** A B-tree whose reads finish only when the test says so, returning what the old root held. */
+function gatedTree(): {
+  readonly btree: CowBTree;
+  readonly reads: () => number;
+  release(raw: Uint8Array | undefined): void;
+} {
+  let pending: ((raw: Uint8Array | undefined) => void) | undefined;
+  let reads = 0;
+  const btree = {
+    getRaw: () => {
+      reads++;
+      return new Promise<Uint8Array | undefined>((resolve) => {
+        pending = resolve;
+      });
+    },
+  } as unknown as CowBTree;
+  return {
+    btree,
+    reads: () => reads,
+    release(raw) {
+      pending?.(raw);
+      pending = undefined;
+    },
+  };
+}
+
+function immediateTree(rows: ReadonlyMap<bigint, DiskInode>): {
+  readonly btree: CowBTree;
+  readonly reads: () => number;
+} {
+  let reads = 0;
+  const btree = {
+    getRaw: (_root: PhysicalRef, key: Uint8Array) => {
+      reads++;
+      const ino = new DataView(key.buffer, key.byteOffset + 1, 8).getBigUint64(0, false);
+      const node = rows.get(ino);
+      return Promise.resolve(node ? encodeInode(node) : undefined);
+    },
+  } as unknown as CowBTree;
+  return { btree, reads: () => reads };
+}
+
+describe("DiskInodeCache generation gate", () => {
+  test("a read that started before a mutation cannot overwrite the newer inode", async () => {
+    const cache = new DiskInodeCache();
+    const tree = gatedTree();
+    const late = cache.load(tree.btree, ROOT, 7n);
+    cache.remember(inode(7n, 0o600));
+    tree.release(encodeInode(inode(7n, 0o644)));
+    expect((await late)?.mode).toBe(0o644);
+    const after = await cache.load(tree.btree, ROOT, 7n);
+    expect(after?.mode).toBe(0o600);
+    expect(tree.reads()).toBe(1);
+  });
+
+  test("a read that straddles a rollback cannot repopulate rolled-back metadata", async () => {
+    const cache = new DiskInodeCache();
+    const tree = gatedTree();
+    const late = cache.load(tree.btree, ROOT, 9n);
+    cache.clear();
+    tree.release(encodeInode(inode(9n, 0o777)));
+    await late;
+    const reread = cache.load(tree.btree, ROOT, 9n);
+    expect(tree.reads()).toBe(2);
+    tree.release(encodeInode(inode(9n, 0o600)));
+    expect((await reread)?.mode).toBe(0o600);
+  });
+
+  test("a read that straddles a delete does not resurrect the inode", async () => {
+    const cache = new DiskInodeCache();
+    const tree = gatedTree();
+    const late = cache.load(tree.btree, ROOT, 11n);
+    cache.delete(11n);
+    tree.release(encodeInode(inode(11n, 0o644)));
+    await late;
+    const reread = cache.load(tree.btree, ROOT, 11n);
+    expect(tree.reads()).toBe(2);
+    tree.release(undefined);
+    expect(await reread).toBeUndefined();
+  });
+
+  test("concurrent misses with no write in between are all cached", async () => {
+    const cache = new DiskInodeCache();
+    const rows = new Map([
+      [3n, inode(3n, 0o600)],
+      [4n, inode(4n, 0o640)],
+    ]);
+    const tree = immediateTree(rows);
+    const [a, b] = await Promise.all([
+      cache.load(tree.btree, ROOT, 3n),
+      cache.load(tree.btree, ROOT, 4n),
+    ]);
+    expect(a?.mode).toBe(0o600);
+    expect(b?.mode).toBe(0o640);
+    await cache.load(tree.btree, ROOT, 3n);
+    await cache.load(tree.btree, ROOT, 4n);
+    expect(tree.reads()).toBe(2);
+  });
+});

@@ -57,6 +57,7 @@ export function fileTimeNow(): FileTime {
 }
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
+  dev?: number;
   ino: number;
   nlink: number;
   size: number;
@@ -65,6 +66,11 @@ export interface FileStat {
   ctime: FileTime;
   /** Absent means unsupported, not mode zero. */
   mode?: number;
+}
+export interface RetainIntent {
+  readonly access: "read" | "write" | "readwrite";
+  readonly sync?: boolean;
+  readonly nonblock?: boolean;
 }
 export interface DirectoryEntry {
   name: string;
@@ -153,7 +159,7 @@ export function retainCooperativePath(
 export interface FileSystem {
   preopen(path: string): FileHandle;
   /** One retain/release pair per open description; duplicates share that lifetime. */
-  retain(handle: FileHandle): void;
+  retain(handle: FileHandle, intent?: RetainIntent): void;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.

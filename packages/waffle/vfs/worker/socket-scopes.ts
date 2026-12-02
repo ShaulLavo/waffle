@@ -13,9 +13,12 @@ const WASI_ENOENT = 44;
 const WASI_ENOTCAPABLE = 76;
 
 interface RetainedDirEntry {
+  /** Bound to the directory inode, so renames never redirect it. */
   readonly root: VfsRootedFilesystem;
   readonly mountId: MountId;
   readonly ino: InodeId;
+  /** The lease plus every scope opened from it; the root closes when the last one releases. */
+  refs: number;
 }
 
 interface SocketBindingEntry {
@@ -25,7 +28,7 @@ interface SocketBindingEntry {
 }
 
 interface SocketScopeEntry {
-  readonly root: VfsRootedFilesystem;
+  readonly dir: RetainedDirEntry;
   readonly ref: RetainedDirRef;
   readonly rootIno: number;
   readonly caller: CallerContext;
@@ -60,6 +63,11 @@ function normalizeScopeRelative(rawPath: string): Uint8Array {
   return bytes.subarray(start);
 }
 
+async function releaseDir(entry: RetainedDirEntry): Promise<void> {
+  entry.refs--;
+  if (entry.refs === 0) await entry.root.close().catch(() => {});
+}
+
 function processHoldsDirectory(
   processTable: KernelProcessTable,
   pid: number,
@@ -78,6 +86,31 @@ function processHoldsDirectory(
     }
   }
   return false;
+}
+
+function isReplacedEntryError(err: unknown): boolean {
+  if (!isVfsErrnoError(err)) return false;
+  return err.errno === Errno.ENOENT || err.errno === Errno.ESTALE || err.errno === Errno.EEXIST;
+}
+
+/**
+ * Unlink `leaf` only while it is still the socket `ino`. The observed entry version is the
+ * condition of the unlink mutation itself, so a replacement made after the check survives.
+ * Resolves false when the entry is gone or no longer that socket.
+ */
+export async function unlinkSocketEntry(
+  parent: VfsRootedFilesystem,
+  leaf: Uint8Array,
+  ino: InodeId,
+): Promise<boolean> {
+  try {
+    const current = await parent.stat(leaf, { follow: false });
+    if (current.kind !== "socket" || current.ino !== ino) return false;
+    return await parent.unlink(leaf, { ifVersion: current.version });
+  } catch (err) {
+    if (isReplacedEntryError(err)) return false;
+    throw err;
+  }
 }
 
 /**
@@ -110,9 +143,9 @@ export class SocketScopeRegistry {
   }
 
   async openDirHandle(path: string): Promise<{ readonly handle: number; readonly ino: number }> {
-    const root = await this.engine.openRoot(encodeBytePath(path));
+    const root = await this.engine.openRoot(encodeBytePath(path), { binding: "inode" });
     const handle = this.nextDirHandleId++;
-    this.dirHandles.set(handle, { root, mountId: root.mountId, ino: root.rootInode });
+    this.dirHandles.set(handle, { root, mountId: root.mountId, ino: root.rootInode, refs: 1 });
     return { handle, ino: Number(root.rootInode) };
   }
 
@@ -120,7 +153,7 @@ export class SocketScopeRegistry {
     const entry = this.dirHandles.get(handle);
     if (!entry) return;
     this.dirHandles.delete(handle);
-    await entry.root.close().catch(() => {});
+    await releaseDir(entry);
   }
 
   async openScope(
@@ -133,16 +166,17 @@ export class SocketScopeRegistry {
     if (!processHoldsDirectory(this.processTable, pid, dir.mountId, dir.ino)) {
       throw new VfsErrnoError(Errno.EPERM, "Guest process does not hold directory capability");
     }
-    const livePath = await this.engine.reconstructRetainedDirPath({
-      mountId: dir.mountId,
-      dirIno: dir.ino,
-    });
-    const root = await this.engine.openRoot(livePath);
-    const rootIno = this.canonicalRootKey(root.mountId, root.rootInode);
+    const live = await dir.root.stat(".");
+    if (live.nlink === 0n) throw new VfsErrnoError(Errno.ENOENT, "Directory has been removed");
+    if (!this.dirHandles.has(dirHandle)) throw new VfsErrnoError(Errno.EPERM, "Lease released");
+    // Share the authenticated directory's own capability: nothing is re-resolved by path, so
+    // a rename after the check cannot substitute another directory.
+    dir.refs++;
+    const rootIno = this.canonicalRootKey(dir.mountId, dir.ino);
     const scopeId = this.nextScopeId++;
     this.scopes.set(scopeId, {
-      root,
-      ref: { mountId: root.mountId, dirIno: root.rootInode },
+      dir,
+      ref: { mountId: dir.mountId, dirIno: dir.ino },
       rootIno,
       caller,
       bindings: new Map(),
@@ -163,7 +197,14 @@ export class SocketScopeRegistry {
         .wasiOpsHost()
         .openParentRoot(rel, scope.caller, scope.ref, false);
       parentRoot = parent.parentRoot;
-      const created = await this.engine.createSocketNode(rel, scope.caller, scope.ref, true);
+      // Create the leaf inside the pinned parent, never by re-walking `rel`: the binding's
+      // recorded parent is the directory the socket was created in.
+      const created = await this.engine.createSocketNode(
+        parent.leaf,
+        scope.caller,
+        { mountId: parentRoot.mountId, dirIno: parentRoot.rootInode },
+        true,
+      );
       const bindingId = this.nextBindingId++;
       scope.bindings.set(bindingId, {
         parentRoot,
@@ -211,22 +252,11 @@ export class SocketScopeRegistry {
       return 0;
     }
     try {
-      const current = await entry.parentRoot.stat(entry.leaf, { follow: false });
-      if (current.kind !== "socket" || current.ino !== entry.ino) {
-        scope.bindings.delete(bindingId);
-        await entry.parentRoot.close().catch(() => {});
-        return WASI_ENOENT;
-      }
-      await entry.parentRoot.unlink(entry.leaf);
+      const removed = await unlinkSocketEntry(entry.parentRoot, entry.leaf, entry.ino);
       scope.bindings.delete(bindingId);
       await entry.parentRoot.close().catch(() => {});
-      return 0;
+      return removed ? 0 : WASI_ENOENT;
     } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
-        scope.bindings.delete(bindingId);
-        await entry.parentRoot.close().catch(() => {});
-        return WASI_ENOENT;
-      }
       return mapScopeError(err);
     }
   }
@@ -240,7 +270,7 @@ export class SocketScopeRegistry {
     for (const entry of bindings) {
       await entry.parentRoot.close().catch(() => {});
     }
-    await scope.root.close().catch(() => {});
+    await releaseDir(scope.dir);
   }
 
   async closeAll(): Promise<void> {

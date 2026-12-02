@@ -148,10 +148,10 @@ async function pageWatch(fs: SharedFilesystem, path: string, probe: string, recu
     }
     return batches.shift();
   };
-  for (let attempt = 0; !batches.length; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     if (attempt > 100) throw new Error("page watch never armed");
     await fs.writeFile(probe, new Uint8Array([attempt & 0xff]));
-    await next(20);
+    if (await next(20)) break;
   }
   batches.length = 0;
   return { handle, next, closed: () => closed };

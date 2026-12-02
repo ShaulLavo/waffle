@@ -43,6 +43,7 @@ type RuntimeNetworkOwner = Awaited<
 >;
 
 import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
+import type { MountManager, RuntimeViewGrants } from "./vfs/public/types.js";
 import type {
   BrowserProcessBroker,
   BrowserProcessBrokerOptions,
@@ -127,6 +128,8 @@ export type RuntimeFilesystem = Omit<
   | "beginRuntimeDispose"
   | "stopWatches"
   | "discardFd"
+  | "mounts"
+  | "createViewPort"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -243,6 +246,10 @@ export interface Runtime {
   readonly programs: RuntimePrograms;
   readonly hostIdentity: RuntimeHostIdentity | null;
   readonly filesystem: RuntimeFilesystem;
+  /** The kernel namespace's mount table (Spec §12). */
+  readonly mounts: MountManager;
+  /** Issue a scoped RuntimeView port for owner-issued grants; see `connectRuntimeView`. */
+  createViewPort(grants: RuntimeViewGrants): MessagePort;
   /** Shared before process activation so synchronous worker stubs can reserve identities. */
   readonly identities: ProcessIdentityAllocator;
   readonly disposed: boolean;
@@ -307,6 +314,9 @@ const filesystemCapabilities = {
   writeFileDurable: "async",
   remove: "async",
   move: "async",
+  root: "async",
+  sync: "async",
+  reconcile: "async",
   state: "readonly",
   machineId: "readonly",
   vfs: "readonly",
@@ -576,6 +586,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const assertLive = () => {
     if (disposed) throw new Error("Runtime is disposed");
   };
+  const liveCall = <T>(operation: () => Promise<T>): Promise<T> => {
+    if (disposed) return Promise.reject(new Error("Runtime is disposed"));
+    return operation();
+  };
   // One loader per source function, so a program registered at several paths compiles once.
   const sourceModules = new WeakMap<object, Executable["module"]>();
   const sourceModule = (
@@ -728,6 +742,18 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return programCollection.view;
     },
     filesystem: borrowedFilesystem,
+    mounts: Object.freeze<MountManager>({
+      list: () => filesystem.mounts.list(),
+      mount: (spec) => liveCall(() => filesystem.mounts.mount(spec)),
+      bind: (source, at, bindOptions) =>
+        liveCall(() => filesystem.mounts.bind(source, at, bindOptions)),
+      unmount: (id, unmountOptions) =>
+        liveCall(() => filesystem.mounts.unmount(id, unmountOptions)),
+    }),
+    createViewPort(grants) {
+      assertLive();
+      return filesystem.createViewPort(grants);
+    },
     identities,
     get disposed() {
       return disposed;

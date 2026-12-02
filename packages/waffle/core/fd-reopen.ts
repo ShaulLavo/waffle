@@ -7,10 +7,31 @@ import {
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createMachineIdFile } from "./devices.js";
-import type { FileStat, FileSystem, ResolvedPath } from "./filesystem.js";
+import type { FileStat, FileSystem, ResolvedPath, RetainIntent } from "./filesystem.js";
 import { releaseOriginOfd } from "./open-file.js";
 import { normalize } from "./path.js";
-import { descriptorFlagError, FDFLAG_APPEND } from "./fd-flags.js";
+import {
+  descriptorFlagError,
+  FDFLAG_APPEND,
+  FDFLAG_DSYNC,
+  FDFLAG_NONBLOCK,
+  FDFLAG_RSYNC,
+  FDFLAG_SYNC,
+} from "./fd-flags.js";
+
+function retainIntent(base: bigint, fdflags: number): RetainIntent | undefined {
+  const read = (base & READ) !== 0n;
+  const write = (base & WRITE) !== 0n;
+  if (!read && !write) return undefined;
+  let access: RetainIntent["access"] = "read";
+  if (read && write) access = "readwrite";
+  else if (write) access = "write";
+  return {
+    access,
+    sync: (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0,
+    nonblock: (fdflags & FDFLAG_NONBLOCK) !== 0,
+  };
+}
 
 export type DescriptorPath =
   | { source: number }
@@ -116,7 +137,7 @@ export function openInode(
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }
-  fs.retain(handle);
+  fs.retain(handle, retainIntent(base, fdflags));
   const resource =
     kind === "directory"
       ? ({ kind, handle } as const)
@@ -195,8 +216,17 @@ function searchEntry(fs: FileSystem, entry: PathEntry): number {
   return typeof result === "number" ? result : 0;
 }
 
-function sameInode(fs: FileSystem, a: number, b: number): boolean {
-  return a === b || fs.stat(a).ino === fs.stat(b).ino;
+/** The device a backend reports beside a mount-local inode number, when it reports one. */
+function deviceOf(stat: FileStat): number | undefined {
+  return stat.dev;
+}
+
+/** Inode numbers are mount-local: two handles name one inode only when device and inode match. */
+export function sameInode(fs: FileSystem, a: number, b: number): boolean {
+  if (a === b) return true;
+  const left = fs.stat(a);
+  const right = fs.stat(b);
+  return left.ino === right.ino && deviceOf(left) === deviceOf(right);
 }
 
 /** The directories whose entry `name` the virtual namespace replaces. */
@@ -421,11 +451,7 @@ export function resolveDescriptorPath(
 ): DescriptorPath | number | undefined {
   if (directory.resource.kind !== "directory") return undefined;
   const handle = directory.resource.handle;
-  if (
-    !rooted &&
-    directory.preopen !== "/" &&
-    fs.stat(handle).ino !== fs.stat(fs.preopen("/")).ino
-  ) {
+  if (!rooted && directory.preopen !== "/" && !sameInode(fs, handle, fs.preopen("/"))) {
     if (!hasMachineId || !path.includes("machine-id")) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;

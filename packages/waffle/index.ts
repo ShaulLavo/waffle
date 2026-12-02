@@ -1,4 +1,33 @@
 export { createRuntime } from "./runtime.js";
+export { connectVfsRuntimeView as connectRuntimeView } from "./vfs/public/runtime.js";
+export type {
+  DurableReceipt,
+  FileStage,
+  MountManager,
+  MountSpec,
+  OpenFile,
+  OperationId,
+  OperationReceipt,
+  ReconcileResult,
+  RetirementReceipt,
+  RevisionReader,
+  RootedFilesystem,
+  RuntimeView,
+  RuntimeViewGrants,
+  SealedTree,
+  TreeStage,
+} from "./vfs/public/types.js";
+export type {
+  BytePath,
+  CommitReceipt,
+  EntryVersion,
+  InodeVersion,
+  MountInfo,
+  RootOptions,
+  SyncResult,
+  WatchBatch,
+  WatchChange,
+} from "./vfs/types.js";
 export { probeRuntimeSupport, type RuntimeSupport, type RuntimeSupportOptions } from "./support.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
 export {

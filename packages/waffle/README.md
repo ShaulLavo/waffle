@@ -46,11 +46,10 @@ try {
 | --- | --- |
 | `@waffle-os/runtime` | `createRuntime()`, `probeRuntimeSupport()`, filesystem, `spawn()` / `run()`, signals, memory budgets |
 | `@waffle-os/runtime/vite` | Vite plugin for isolation headers and worker bundling |
-| `@waffle-os/runtime/workspaces` | Idle workspace listing, seeding, recovery, and deletion without loading `runtime.ts` |
+| `@waffle-os/runtime/workspaces` | Create, list, open, take over, remove, export and import IndexedDB workspaces without loading `runtime.ts` |
 | `@waffle-os/runtime/programs` | `installPrograms()`, `defineProgramPackage()`, custom program catalogs |
 | `@waffle-os/runtime/preview` | Page-side preview router for in-tab guest HTTP servers |
 | `@waffle-os/runtime/preview/sw` | DOM-free Service Worker preview bridge |
-| `@waffle-os/runtime/search` | Parallel worker-backed workspace text and glob search |
 | `@waffle-os/runtime/network` | Standalone lazy Rust `wasm32` network module loader and `NetConnect` types |
 
 ## Links

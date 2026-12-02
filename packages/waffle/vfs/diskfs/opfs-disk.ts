@@ -104,6 +104,8 @@ export class OpfsExtentDisk implements ExtentDisk {
   private nextId = 1;
   private closed = false;
   private _faulted = false;
+  /** Terminal I/O-worker loss: every pending and later request rejects with it. */
+  private lost: Error | undefined;
 
   private constructor(
     port: MessagePort,
@@ -126,6 +128,25 @@ export class OpfsExtentDisk implements ExtentDisk {
       this.pending.delete(msg.id);
       entry.resolve(msg);
     };
+    this.port.onmessageerror = () => {
+      this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker sent an unreadable message"));
+    };
+    // Browsers that report a closed entangled port: the I/O worker or its port went away.
+    this.port.addEventListener("close", () => {
+      if (!this.closed) this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker port closed"));
+    });
+  }
+
+  /**
+   * Latch the loss of the OPFS I/O worker: reject every pending request and every later one,
+   * so no disk operation waits on a worker that can no longer answer.
+   */
+  fail(error: Error): void {
+    if (this.lost) return;
+    this.lost = error;
+    this._faulted = true;
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
   }
 
   get faulted(): boolean {
@@ -328,10 +349,16 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "reclaim-extent", extent });
   }
 
+  /** Close the volume. A failed close (or an earlier worker loss) rejects after cleanup. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).catch(() => {});
+    const failure: unknown =
+      this.lost ??
+      (await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      ));
     for (const [id, entry] of this.pending) {
       this.pending.delete(id);
       entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
@@ -339,9 +366,11 @@ export class OpfsExtentDisk implements ExtentDisk {
     this.port.close();
     this.extraHandleBudget?.release(this.reservedHandles);
     this.runtimeHandleBudget.release(this.reservedHandles);
+    if (failure) throw failure;
   }
 
   private assertOpen(): void {
+    if (this.lost) throw this.lost;
     if (this.closed) throw new VfsErrnoError(Errno.EIO, "OPFS disk is closed");
   }
 
@@ -360,6 +389,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     req: OpfsIoRequest,
     transfer: Transferable[] = [],
   ): Promise<Extract<OpfsIoResponse, { ok: true }>> {
+    if (this.lost) throw this.lost;
     const id = this.nextId++;
     const payload = { ...req, id } as OpfsIoRequest;
     const response = await new Promise<OpfsIoResponse>((resolve, reject) => {

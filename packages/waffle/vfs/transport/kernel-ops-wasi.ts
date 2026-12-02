@@ -127,6 +127,15 @@ async function withParentAt<T>(
   }
 }
 
+/** `name/` must resolve, through any final link, to a directory (POSIX path resolution). */
+async function requireTrailingDirectory(parent: ParentAt): Promise<void> {
+  if (!parent.trailingSlash) return;
+  const st = await parent.parentRoot.stat(parent.leaf, { follow: true });
+  if (st.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+  }
+}
+
 /** The two-path form: source beneath `req.arg0`, destination beneath `req.arg1`. */
 function withParentPair<T>(
   host: Phase2DispatchHost,
@@ -408,9 +417,10 @@ async function handleChmodAt(
   req: Phase2OpRequest,
 ): Promise<void> {
   const mode = Number(req.arg1) & 0o7777;
-  await withParentAt(host, pid, req, req.payload, (parent) =>
-    parent.parentRoot.chmod(parent.leaf, mode),
-  );
+  await withParentAt(host, pid, req, req.payload, async (parent) => {
+    await requireTrailingDirectory(parent);
+    await parent.parentRoot.chmod(parent.leaf, mode);
+  });
   host.finishOk(0n, 0);
 }
 
@@ -426,9 +436,13 @@ async function handleSetTimesAt(
     ...(hasAtime ? { atimeNs: req.arg1 } : {}),
     ...(hasMtime ? { mtimeNs: req.arg2 } : {}),
   };
-  await withParentAt(host, pid, req, req.payload, (parent) =>
-    parent.parentRoot.setTimes(parent.leaf, times, { follow }),
-  );
+  await withParentAt(host, pid, req, req.payload, async (parent) => {
+    await requireTrailingDirectory(parent);
+    // A trailing slash names the directory the final link reaches, as path resolution does.
+    await parent.parentRoot.setTimes(parent.leaf, times, {
+      follow: follow || parent.trailingSlash,
+    });
+  });
   host.finishOk(0n, 0);
 }
 

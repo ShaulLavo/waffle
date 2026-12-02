@@ -63,9 +63,11 @@ function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
   return "file";
 }
 
-export function pathStatToFileStat(stat: PathStat): FileStat {
+/** `dev` rides beside the mount-local `ino` so identity checks compare both. */
+export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: number } {
   return {
     kind: vfsKindToWasiKind(stat.kind),
+    dev: Number(stat.dev),
     ino: Number(stat.ino),
     nlink: Number(stat.nlink),
     size: Number(stat.size),
@@ -83,54 +85,24 @@ function wasiFileTypeByte(kind: FileStat["kind"]): number {
   return 4;
 }
 
-interface DirentRecord {
+/** One `fd_readdir` record: a 24-byte header, then the name bytes. */
+export interface WasiDirent {
   readonly cookie: bigint;
   readonly ino: bigint;
   readonly kind: FileStat["kind"];
   readonly nameBytes: Uint8Array;
 }
 
-/** Encode sorted directory entries after `cookie` into WASI Preview1 `fd_readdir` bytes. */
-export function encodeWasiDirectoryPage(
-  entries: readonly VfsDirectoryEntry[],
-  cookie: bigint,
-  byteLength: number,
-  selfIno: bigint,
-  parentIno: bigint,
-): Uint8Array {
-  if (byteLength <= 0) return new Uint8Array(0);
-  const records: DirentRecord[] = [];
+export function toWasiDirent(cookie: bigint, entry: VfsDirectoryEntry): WasiDirent {
+  return { cookie, ino: entry.ino, kind: vfsKindToWasiKind(entry.kind), nameBytes: entry.name };
+}
+
+/** Encode records into at most `byteLength` bytes of WASI Preview1 `fd_readdir` output; the last
+ * record may be cut short, which tells the guest to ask again from the previous cookie. */
+export function encodeWasiDirents(records: readonly WasiDirent[], byteLength: number): Uint8Array {
   let total = 0;
-  if (cookie < 1n) {
-    records.push({
-      cookie: 1n,
-      ino: selfIno,
-      kind: "directory",
-      nameBytes: new Uint8Array([46]),
-    });
-    total += 25;
-  }
-  if (cookie < 2n && total < byteLength) {
-    records.push({
-      cookie: 2n,
-      ino: parentIno,
-      kind: "directory",
-      nameBytes: new Uint8Array([46, 46]),
-    });
-    total += 26;
-  }
-  const startIndex = cookie >= 3n ? Number(cookie - 2n) : 0;
-  for (let i = startIndex; i < entries.length && total < byteLength; i++) {
-    const entry = entries[i]!;
-    records.push({
-      cookie: BigInt(i + 3),
-      ino: entry.ino,
-      kind: vfsKindToWasiKind(entry.kind),
-      nameBytes: entry.name,
-    });
-    total += 24 + entry.name.byteLength;
-  }
-  const out = new Uint8Array(Math.min(byteLength, total));
+  for (const rec of records) total += 24 + rec.nameBytes.byteLength;
+  const out = new Uint8Array(Math.max(0, Math.min(byteLength, total)));
   const view = new DataView(out.buffer);
   let off = 0;
   for (const rec of records) {
@@ -144,7 +116,7 @@ function writeDirentRecord(
   out: Uint8Array,
   view: DataView,
   offset: number,
-  rec: DirentRecord,
+  rec: WasiDirent,
 ): number {
   const remaining = out.byteLength - offset;
   const headerBuf = remaining < 24 ? new Uint8Array(24) : out;

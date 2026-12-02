@@ -1,0 +1,202 @@
+import {
+  FilesystemError,
+  LOCK_EX,
+  LOCK_NB,
+  LOCK_SH,
+  LOCK_UN,
+  F_RDLCK,
+  F_WRLCK,
+  F_UNLCK,
+  type CooperativePath,
+  type CooperativeResolveOptions,
+} from "../../core/filesystem.js";
+import { isCanonicalPath } from "../../core/path-bytes.js";
+import { ExecutionUnwind } from "../../core/unwind.js";
+import { VfsErrnoError } from "../errno.js";
+import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
+import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
+
+const MAX_DIR_COOKIES = 4096;
+
+/** Cookies one open directory has handed out, each naming the entry it resumes after. */
+export interface DirCursor {
+  readonly names: Map<bigint, Uint8Array>;
+  next: bigint;
+}
+
+export function splitParentAndLeaf(path: string): {
+  readonly parent: string;
+  readonly leaf: string;
+  readonly trailingSlash: boolean;
+  readonly terminalDot: boolean;
+} {
+  const trailingSlash = path.length > 1 && path.endsWith("/");
+  let end = path.length;
+  while (end > 1 && path.charCodeAt(end - 1) === 47) end--;
+  const trimmed = path.slice(0, end);
+  const slash = trimmed.lastIndexOf("/");
+  const leaf = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  let parent = "";
+  if (slash === 0) parent = "/";
+  else if (slash > 0) parent = trimmed.slice(0, slash);
+  const terminalDot = leaf === "." || leaf === "..";
+  return { parent, leaf, trailingSlash, terminalDot };
+}
+
+export function joinRel(parent: string, name: string): string {
+  if (!parent || parent === ".") return name;
+  if (parent === "/") return `/${name}`;
+  return `${parent}/${name}`;
+}
+
+/** Drop only empty and `.` components: `..` after a symlink names the link target's parent, so
+ * the kernel walk resolves it, never lexical folding. */
+export function preopenPath(path: string): string {
+  const parts = path.split("/").filter((part) => part !== "" && part !== ".");
+  return `/${parts.join("/")}`;
+}
+
+/** Host string ingress rejects alternate spellings of the same bytes before any mutation. */
+export function canonical(...paths: readonly string[]): boolean {
+  return paths.every(isCanonicalPath);
+}
+
+export function mapErrno(err: unknown): number {
+  if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
+  if (err instanceof FilesystemError) return err.errno;
+  return 29;
+}
+
+/** A fatal signal unwinds through a lock wait; it is control flow, never a lock errno. */
+export function lockErrno(err: unknown): number {
+  if (err instanceof ExecutionUnwind) throw err;
+  return mapErrno(err);
+}
+
+export function matchCooperativeSpecial(
+  norm: string,
+  options: CooperativeResolveOptions,
+): CooperativePath | null {
+  if (norm === "/dev/null") return { kind: "null" };
+  if (norm === "/etc/machine-id" && options.machineId) return { kind: "machine-id" };
+  if (options.expectedAlias === null) return null;
+  let prefix = "";
+  if (norm.startsWith("/dev/fd/")) prefix = "/dev/fd/";
+  else if (norm.startsWith("/proc/self/fd/")) prefix = "/proc/self/fd/";
+  if (!prefix) return null;
+  const tail = norm.slice(prefix.length);
+  if (!/^\d+$/.test(tail)) return null;
+  const fd = Number(tail);
+  if (!Number.isSafeInteger(fd) || fd !== options.expectedAlias) return null;
+  return { kind: "alias", logical: fd };
+}
+
+export function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {
+  const base = op & ~LOCK_NB;
+  if (base === LOCK_UN) return "unlock";
+  if (base === LOCK_SH) return "shared";
+  if (base === LOCK_EX) return "exclusive";
+  return null;
+}
+
+export function decodeRangeLockType(type: number): "unlock" | "shared" | "exclusive" | null {
+  if (type === F_UNLCK) return "unlock";
+  if (type === F_RDLCK) return "shared";
+  if (type === F_WRLCK) return "exclusive";
+  return null;
+}
+
+export function copySliceIntoChunks(
+  src: Uint8Array,
+  offset: number,
+  chunks: readonly Uint8Array[],
+): number {
+  let pos = offset;
+  let copied = 0;
+  for (const dst of chunks) {
+    if (pos >= src.byteLength) break;
+    const take = Math.min(dst.byteLength, src.byteLength - pos);
+    if (take <= 0) continue;
+    dst.set(src.subarray(pos, pos + take), 0);
+    pos += take;
+    copied += take;
+  }
+  return copied;
+}
+
+export function copyChunksPrefix(chunks: readonly Uint8Array[], length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let off = 0;
+  for (const c of chunks) {
+    if (off >= length) break;
+    const take = Math.min(c.byteLength, length - off);
+    if (take <= 0) continue;
+    out.set(c.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
+
+export function pushDirent(
+  records: WasiDirent[],
+  cookie: bigint,
+  ino: bigint,
+  name: Uint8Array,
+): number {
+  records.push({ cookie, ino, kind: "directory", nameBytes: name });
+  return 24 + name.byteLength;
+}
+
+/** Issue a cookie per entry while room remains; returns the room left. */
+export function takeDirents(
+  cursor: DirCursor,
+  entries: readonly VfsDirectoryEntry[],
+  room: number,
+  records: WasiDirent[],
+): number {
+  for (const entry of entries) {
+    if (room <= 0) break;
+    const cookie = cursor.next++;
+    cursor.names.set(cookie, entry.name);
+    if (cursor.names.size > MAX_DIR_COOKIES) cursor.names.delete(cursor.names.keys().next().value!);
+    records.push(toWasiDirent(cookie, entry));
+    room -= 24 + entry.name.byteLength;
+  }
+  return room;
+}
+
+/** Cache entries grouped by descriptor incarnation, so closing one drops exactly its entries. */
+export class ScopedCache<V> {
+  private readonly scopes = new Map<number, Map<string, V>>();
+  private size = 0;
+
+  constructor(private readonly limit: number) {}
+
+  get(scope: number | undefined, key: string): V | undefined {
+    return scope === undefined ? undefined : this.scopes.get(scope)?.get(key);
+  }
+
+  set(scope: number | undefined, key: string, value: V): void {
+    if (scope === undefined) return;
+    if (this.size >= this.limit) this.clear();
+    let bucket = this.scopes.get(scope);
+    if (!bucket) {
+      bucket = new Map();
+      this.scopes.set(scope, bucket);
+    }
+    if (!bucket.has(key)) this.size++;
+    bucket.set(key, value);
+  }
+
+  drop(scope: number): void {
+    const bucket = this.scopes.get(scope);
+    if (!bucket) return;
+    this.size -= bucket.size;
+    this.scopes.delete(scope);
+  }
+
+  clear(): void {
+    this.scopes.clear();
+    this.size = 0;
+  }
+}

@@ -1,4 +1,9 @@
 export {
+  createBrowserWorkspacesApi,
+  workspaces,
+  type BrowserWorkspacesOptions,
+} from "./vfs/public/browser-workspaces.js";
+export {
   createWorkspacesApi,
   type WorkspaceCatalogStore,
   type WorkspacesBackendDeps,

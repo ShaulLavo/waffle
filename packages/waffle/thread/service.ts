@@ -90,6 +90,8 @@ export class ThreadService {
     { readonly client: VfsGuestClient; readonly sab: SharedArrayBuffer }
   >();
   private readonly tails = new WeakMap<Resource, Promise<unknown>>();
+  /** Kernel requests still on a lane; cancellation retires only after each settles. */
+  private readonly remote = new Set<Promise<unknown>>();
   private readonly cancelled = Promise.withResolvers<void>();
   private phase: "open" | "draining" = "open";
   private retirement: Promise<void> | undefined;
@@ -185,7 +187,11 @@ export class ThreadService {
     revokeFilesystem(this.options.filesystem.connection);
     for (const { sab } of this.threadClients.values()) wakeVfsLaneLost({ sab });
     this.cancelled.resolve();
-    this.retirement = Promise.resolve();
+    this.retirement = this.retireRemote();
+  }
+
+  private async retireRemote(): Promise<void> {
+    while (this.remote.size) await Promise.allSettled(Array.from(this.remote));
   }
 
   async drain(): Promise<void> {
@@ -412,23 +418,13 @@ export class ThreadService {
   ) {
     this.live();
     try {
-      const fs = this.options.filesystem;
-      const client = this.threadClients.get(operation.tid)?.client;
+      const pending = this.remoteCall(operation, name, args, data);
+      this.remote.add(pending);
       let value: any;
-      if (name === "stat") value = await fs.statAsync(args[0] as number, client);
-      else if (name === "read") {
-        value = await fs.readAsync(args[0] as number, args[1] as number, args[2] as number, client);
-      } else if (name === "write") {
-        value = await fs.writeAsync(
-          args[0] as number,
-          data ?? new Uint8Array(0),
-          args[1] as number,
-          client,
-        );
-      } else if (name === "append") {
-        value = await fs.appendAsync(args[0] as number, data ?? new Uint8Array(0), client);
-      } else {
-        throw new FilesystemError(58, `Unsupported thread op: ${name}`);
+      try {
+        value = await pending;
+      } finally {
+        this.remote.delete(pending);
       }
       if (writeLease) {
         writeLease.commit(value);
@@ -442,6 +438,23 @@ export class ThreadService {
       if (error instanceof FilesystemError) throw error;
       throw new FilesystemError(11);
     }
+  }
+
+  private remoteCall(
+    operation: Operation,
+    name: string,
+    args: unknown[],
+    data?: Uint8Array,
+  ): Promise<any> {
+    const fs = this.options.filesystem;
+    const client = this.threadClients.get(operation.tid)?.client;
+    const bytes = data ?? new Uint8Array(0);
+    if (name === "stat") return fs.statAsync(args[0] as number, client);
+    if (name === "read")
+      return fs.readAsync(args[0] as number, args[1] as number, args[2] as number, client);
+    if (name === "write") return fs.writeAsync(args[0] as number, bytes, args[1] as number, client);
+    if (name === "append") return fs.appendAsync(args[0] as number, bytes, client);
+    return Promise.reject(new FilesystemError(58, `Unsupported thread op: ${name}`));
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {

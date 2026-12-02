@@ -1,5 +1,22 @@
-import { VfsErrnoError, type ErrnoCode } from "../errno.js";
-import type { CallerContext, PathStat } from "../types.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
+import type {
+  MountManager,
+  MountSpec,
+  OperationId,
+  ReconcileResult,
+  RootedFilesystem,
+  RuntimeViewGrants,
+} from "../public/types.js";
+import { VfsOwnerLostError } from "../transport/lane-layout.js";
+import type {
+  BytePath,
+  CallerContext,
+  MountInfo,
+  PathStat,
+  RootOptions,
+  SyncResult,
+  VolumeId,
+} from "../types.js";
 import {
   UnsupportedFormatError,
   type AdmittedGuestLane,
@@ -8,6 +25,9 @@ import {
   type KernelWorkerInitConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type MountTableResult,
+  type RemoteObjectRef,
+  type RemoteValue,
   type SerializedDirectoryEntry,
 } from "./protocol.js";
 
@@ -24,8 +44,14 @@ export class VfsWorkerHostClient {
   private readonly ownsWorker: boolean;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
+  /** Page proxies of kernel objects, mapped back to their kernel handle. */
+  private readonly remoteHandles = new WeakMap<object, number>();
   private nextId = 1;
   private disposed = false;
+  private fatal: Error | undefined;
+  private mountTable: readonly MountInfo[] = [];
+  /** Called once when the kernel Worker is lost; the client is already fenced by then. */
+  onFatal: ((error: Error) => void) | undefined;
 
   private constructor(worker: Worker, ownsWorker: boolean) {
     this.worker = worker;
@@ -53,10 +79,34 @@ export class VfsWorkerHostClient {
       entry.reject(decodeWorkerError(msg));
     };
     this.worker.onerror = (event: ErrorEvent) => {
-      const err = new Error(event.message || "VFS Kernel Worker crashed");
-      for (const entry of this.pending.values()) entry.reject(err);
-      this.pending.clear();
+      this.fail(new VfsOwnerLostError(event.message || "VFS Kernel Worker crashed"));
     };
+    this.worker.onmessageerror = () => {
+      this.fail(new VfsOwnerLostError("VFS Kernel Worker sent an unreadable message"));
+    };
+  }
+
+  /** The terminal failure, once the kernel Worker or its storage worker is lost. */
+  get failure(): Error | undefined {
+    return this.fatal;
+  }
+
+  /**
+   * Terminal failure fence: reject every pending and every later request, end every watch,
+   * and report the loss once. Idempotent.
+   */
+  fail(error: Error): void {
+    if (this.fatal) return;
+    this.fatal = error;
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
+    const listeners = Array.from(this.watchListeners);
+    this.watchListeners.clear();
+    for (const [watchId, listener] of listeners) {
+      listener({ type: "watch-event", watchId, kind: "closed", events: [] });
+    }
+    if (this.ownsWorker) this.worker.terminate();
+    this.onFatal?.(error);
   }
 
   static create(
@@ -75,7 +125,10 @@ export class VfsWorkerHostClient {
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
     }
-    const ready = (client.call({ type: "init", config }, transfer) as Promise<void>).catch(
+    const ready = client.call({ type: "init", config }, transfer).then(
+      (mounts) => {
+        client.mountTable = mounts as readonly MountInfo[];
+      },
       (err: unknown) => {
         if (ownsWorker) worker.terminate();
         throw err;
@@ -149,13 +202,13 @@ export class VfsWorkerHostClient {
       readonly exclusive?: boolean;
       readonly mode?: number;
     } = {},
-  ): Promise<void> {
+  ): Promise<{ readonly durable: boolean }> {
     return this.call({
       type: "writeFile",
       path,
       bytes,
       ...definedOptions(options),
-    }) as Promise<void>;
+    }) as Promise<{ readonly durable: boolean }>;
   }
 
   mkdir(
@@ -305,10 +358,70 @@ export class VfsWorkerHostClient {
     return this.call({ type: "closeSocketScope", scopeId }) as Promise<void>;
   }
 
-  sync(): Promise<void> {
-    return this.call({ type: "sync" }) as Promise<void>;
+  sync(): Promise<readonly SyncResult[]> {
+    return this.call({ type: "sync" }) as Promise<readonly SyncResult[]>;
   }
 
+  /** Kernel barrier: resolves once every admitted host and guest request has settled. */
+  drain(): Promise<void> {
+    return this.call({ type: "drain" }) as Promise<void>;
+  }
+
+  async root(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {
+    const value = (await this.call({
+      type: "rootOpen",
+      path,
+      ...(options ? { options } : {}),
+    })) as RemoteValue;
+    return this.revive(value) as RootedFilesystem;
+  }
+
+  reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
+    return this.call({ type: "reconcile", volume, operation }) as Promise<ReconcileResult>;
+  }
+
+  /** `MountManager` over the kernel's mount table; `list()` reads the last published table. */
+  readonly mounts: MountManager = {
+    list: () => this.mountTable,
+    mount: (spec: MountSpec) => this.mountCall({ type: "mountAdd", spec }),
+    bind: (source, at, options) =>
+      this.mountCall({
+        type: "mountBind",
+        source: this.handleOf(source),
+        at,
+        readOnly: options.readOnly,
+      }),
+    unmount: async (mountId, options) => {
+      await this.mountCall({
+        type: "mountRemove",
+        mountId,
+        ...(options?.detach !== undefined ? { detach: options.detach } : {}),
+      });
+    },
+  };
+
+  /**
+   * Issue a RuntimeView port synchronously. The kernel answers on it: a view bound directly
+   * to the granted owner-issued root, or a refusal `connectRuntimeView` rejects with.
+   */
+  createViewPort(grants: RuntimeViewGrants): MessagePort {
+    const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
+    const channel = new MessageChannel();
+    void this.call(
+      {
+        type: "viewPort",
+        port: channel.port1,
+        writable: grants.filesystem?.writable ?? false,
+        terminals: Array.from(grants.terminals ?? [], (t) => ({ id: t.id })),
+        surfaces: Array.from(grants.surfaces ?? [], (s) => ({ id: s.id })),
+        ...(root !== undefined ? { root } : {}),
+      },
+      [channel.port1],
+    ).catch(() => channel.port2.close());
+    return channel.port2;
+  }
+
+  /** Dispose the kernel. Its barrier or disk-close failure rejects after the Worker stops. */
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
@@ -319,10 +432,120 @@ export class VfsWorkerHostClient {
     }
   }
 
+  private async mountCall(body: DistributiveOmit<KernelWorkerRequest, "id">): Promise<MountInfo> {
+    const result = (await this.call(body)) as MountTableResult<MountInfo>;
+    this.mountTable = result.mounts;
+    return result.value;
+  }
+
+  private handleOf(value: unknown): number {
+    const handle =
+      typeof value === "object" && value !== null ? this.remoteHandles.get(value) : undefined;
+    if (handle === undefined) {
+      throw new VfsErrnoError(Errno.EBADF, "Handle is not an owner-issued RootedFilesystem");
+    }
+    return handle;
+  }
+
+  private revive(value: RemoteValue): unknown {
+    if (value.kind === "value") return value.value;
+    if (value.kind === "read") return value.bytes;
+    return this.remoteObject(value.ref);
+  }
+
+  /** A page proxy whose methods call the kernel object; `then` stays absent so it never awaits. */
+  private remoteObject(ref: RemoteObjectRef): object {
+    const props: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(ref.props)) props[name] = this.revive(value);
+    const methods = new Map<string, (...args: unknown[]) => unknown>();
+    const proxy: object = new Proxy(props, {
+      get: (target, key) => {
+        if (typeof key === "symbol") return undefined;
+        if (key in target) return target[key];
+        if (key === "then") return undefined;
+        let method = methods.get(key);
+        if (!method) {
+          method = this.remoteMethod(ref.handle, key);
+          methods.set(key, method);
+        }
+        return method;
+      },
+    });
+    this.remoteHandles.set(proxy, ref.handle);
+    return proxy;
+  }
+
+  private remoteMethod(handle: number, name: string): (...args: unknown[]) => unknown {
+    if (name === "watch" || name === "readdir") {
+      return (...args: unknown[]) => this.remoteIterable(handle, name, args);
+    }
+    if (name === "read") {
+      return async (into: unknown, ...rest: unknown[]) => {
+        const target = into as Uint8Array;
+        const bytes = (await this.callRemote(
+          handle,
+          name,
+          [{ remoteReadLength: target.byteLength }].concat(rest as never[]),
+        )) as Uint8Array;
+        target.set(bytes);
+        return bytes.byteLength;
+      };
+    }
+    return (...args: unknown[]) => this.callRemote(handle, name, args);
+  }
+
+  /** `readdir`/`watch` return synchronously; the kernel iterator opens on the first `next`. */
+  private remoteIterable(handle: number, name: string, args: readonly unknown[]): object {
+    const options = (args[args.length - 1] ?? {}) as { readonly signal?: AbortSignal };
+    const signal = name === "watch" ? options.signal : undefined;
+    const sent =
+      name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
+    let opened: Promise<number> | undefined;
+    const open = () => {
+      opened ??= this.callRemote(handle, name, sent).then((it) => this.handleOf(it));
+      return opened;
+    };
+    const finish = async () => {
+      const it = await open();
+      await this.callRemote(it, "return", []).catch(() => {});
+      return { done: true as const, value: undefined };
+    };
+    signal?.addEventListener("abort", () => void finish(), { once: true });
+    const iterator = {
+      next: async () => {
+        if (signal?.aborted) return finish();
+        return this.callRemote(await open(), "next", []);
+      },
+      return: finish,
+      [Symbol.asyncIterator]: () => iterator,
+    };
+    return iterator;
+  }
+
+  private async callRemote(
+    handle: number,
+    method: string,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    const wire = Array.from(args, (arg) => {
+      const remote =
+        typeof arg === "object" && arg !== null ? this.remoteHandles.get(arg) : undefined;
+      return remote === undefined ? arg : { remoteHandle: remote };
+    });
+    const value = (await this.call({
+      type: "objectCall",
+      handle,
+      method,
+      args: wire,
+    })) as RemoteValue;
+    return this.revive(value);
+  }
+
   private call(
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
   ): Promise<unknown> {
+    if (this.fatal) return Promise.reject(this.fatal);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });

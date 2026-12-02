@@ -37,7 +37,7 @@ const persistSnippet = `import { createRuntime } from "@waffle-os/runtime";
 
 const runtime = createRuntime({
   filesystem: {
-    storage: "opfs",
+    storage: "indexeddb",
     name: "workspace",
     onBusy: "wait", // Wait for another tab to release the workspace lease
   },

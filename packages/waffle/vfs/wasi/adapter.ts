@@ -1,9 +1,6 @@
 import {
   FilesystemError,
-  LOCK_EX,
   LOCK_NB,
-  LOCK_SH,
-  LOCK_UN,
   F_RDLCK,
   F_WRLCK,
   F_UNLCK,
@@ -23,6 +20,7 @@ import {
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
+  type RetainIntent,
   type SocketBinding,
   type WatchBatch,
   type WatchEvent,
@@ -30,10 +28,9 @@ import {
 } from "../../core/filesystem.js";
 import { validateMachineId } from "../../core/devices.js";
 import { normalize } from "../../core/path.js";
-import { ExecutionUnwind } from "../../core/unwind.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
-import { decodePathBytes, encodePathBytes, isCanonicalPath } from "../../core/path-bytes.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
+import { Errno } from "../errno.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
@@ -52,11 +49,29 @@ import {
 } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
 import {
+  canonical,
+  copyChunksPrefix,
+  copySliceIntoChunks,
+  decodeFlockOp,
+  decodeRangeLockType,
+  joinRel,
+  lockErrno,
+  mapErrno,
+  matchCooperativeSpecial,
+  preopenPath,
+  pushDirent,
+  ScopedCache,
+  splitParentAndLeaf,
+  takeDirents,
+  type DirCursor,
+} from "./adapter-helpers.js";
+import {
   encodeProbePayload,
-  encodeWasiDirectoryPage,
+  encodeWasiDirents,
   pathStatToFileStat,
   posixToWasiErrno,
   vfsEntriesToWasi,
+  type WasiDirent,
 } from "./errno-map.js";
 
 const MAX_TRANSIENT_HANDLES = 256;
@@ -65,6 +80,8 @@ const MAX_CACHED_FILE_BYTES = 64 * 1024;
 const MAX_FILE_CONTENT_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_READDIR_CACHE = 128;
 const MAX_PATH_STR_CACHE = 1024;
+const DOT = new Uint8Array([46]);
+const DOT_DOT = new Uint8Array([46, 46]);
 
 type HandleRecord =
   | {
@@ -99,55 +116,6 @@ export interface VfsWasiFileSystemOptions {
   readonly machineId?: string;
 }
 
-function splitParentAndLeaf(path: string): {
-  readonly parent: string;
-  readonly leaf: string;
-  readonly trailingSlash: boolean;
-  readonly terminalDot: boolean;
-} {
-  const trailingSlash = path.length > 1 && path.endsWith("/");
-  let end = path.length;
-  while (end > 1 && path.charCodeAt(end - 1) === 47) end--;
-  const trimmed = path.slice(0, end);
-  const slash = trimmed.lastIndexOf("/");
-  const leaf = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
-  let parent = "";
-  if (slash === 0) parent = "/";
-  else if (slash > 0) parent = trimmed.slice(0, slash);
-  const terminalDot = leaf === "." || leaf === "..";
-  return { parent, leaf, trailingSlash, terminalDot };
-}
-
-function joinRel(parent: string, name: string): string {
-  if (!parent || parent === ".") return name;
-  if (parent === "/") return `/${name}`;
-  return `${parent}/${name}`;
-}
-
-/** Drop only empty and `.` components: `..` after a symlink names the link target's parent, so
- * the kernel walk resolves it, never lexical folding. */
-function preopenPath(path: string): string {
-  const parts = path.split("/").filter((part) => part !== "" && part !== ".");
-  return `/${parts.join("/")}`;
-}
-
-/** Host string ingress rejects alternate spellings of the same bytes before any mutation. */
-function canonical(...paths: readonly string[]): boolean {
-  return paths.every(isCanonicalPath);
-}
-
-function mapErrno(err: unknown): number {
-  if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
-  if (err instanceof FilesystemError) return err.errno;
-  return 29;
-}
-
-/** A fatal signal unwinds through a lock wait; it is control flow, never a lock errno. */
-function lockErrno(err: unknown): number {
-  if (err instanceof ExecutionUnwind) throw err;
-  return mapErrno(err);
-}
-
 /**
  * Synchronous WASI Preview1 + `runtime_fs` v4 `FileSystem` adapter backed by `VfsGuestClient`.
  * Preserves Phase 0 hot-path wins: `namespaceEpoch` guest-local stat/ENOENT cache, single-RPC
@@ -163,11 +131,17 @@ export class VfsWasiFileSystem implements FileSystem {
   private readonly transientQueue: FileHandle[] = [];
   private nextHandle = 1;
   private statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
-  private readonly statCache = new Map<string, CachedStatAt>();
-  private readonly probeCache = new Map<string, number>();
+  // Directory-relative caches are scoped by descriptor incarnation, never the numeric kernel
+  // FD: the kernel hands the lowest free number to the next open, so a closed directory's
+  // lookups must not answer for whatever directory reuses its number.
+  private readonly incarnations = new Map<number, number>();
+  private nextIncarnation = 1;
+  private readonly statCache = new ScopedCache<CachedStatAt>(MAX_STAT_CACHE);
+  private readonly probeCache = new ScopedCache<number>(MAX_STAT_CACHE);
   private readonly readdirCache = new Map<number, VfsDirectoryEntry[]>();
-  private readonly realpathCache = new Map<string, string>();
-  private readonly readlinkCache = new Map<string, string>();
+  private readonly dirCursors = new Map<number, DirCursor>();
+  private readonly realpathCache = new ScopedCache<string>(MAX_PATH_STR_CACHE);
+  private readonly readlinkCache = new ScopedCache<string>(MAX_PATH_STR_CACHE);
   private readonly fileContentCache = new Map<string, Uint8Array>();
   private fileContentCacheBytes = 0;
 
@@ -185,7 +159,9 @@ export class VfsWasiFileSystem implements FileSystem {
     const key = preopenPath(path);
     const cached = this.preopens.get(key);
     if (cached !== undefined && this.handles.has(cached)) return cached;
-    const fd = this.client.openSync(encodePathBytes(key), { access: "read", directory: true });
+    const fd = this.adoptFd(
+      this.client.openSync(encodePathBytes(key), { access: "read", directory: true }),
+    );
     const handle = this.registerOpen(fd, "directory");
     this.preopens.set(key, handle);
     return handle;
@@ -217,7 +193,7 @@ export class VfsWasiFileSystem implements FileSystem {
   importHandle(transferId: bigint, kind: FileStat["kind"] = "file"): FileHandle {
     const reply = this.client.invokeSync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n);
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    return this.registerOpen(Number(reply.res), kind);
+    return this.registerOpen(this.adoptFd(Number(reply.res)), kind);
   }
 
   discardHandle(transferId: bigint): void {
@@ -271,7 +247,8 @@ export class VfsWasiFileSystem implements FileSystem {
     this.client.close();
   }
 
-  retain(handle: FileHandle): void {
+  /** `intent` is the access the new open description asked for; the kernel OFD always grants it. */
+  retain(handle: FileHandle, intent?: RetainIntent): void {
     const rec = this.handles.get(handle);
     if (!rec) throw new FilesystemError(8, "Invalid file handle");
     if (rec.kind === "open") {
@@ -294,7 +271,7 @@ export class VfsWasiFileSystem implements FileSystem {
       return;
     }
     const isDir = rec.stat.kind === "directory";
-    const fd = this.openForRetain(rec.dirFd, rec.relPath, isDir, rec.follow, rec.rooted);
+    const fd = this.openForRetain(rec.dirFd, rec.relPath, isDir, rec.follow, rec.rooted, intent);
     this.handles.set(handle, {
       kind: "open",
       fd,
@@ -315,12 +292,7 @@ export class VfsWasiFileSystem implements FileSystem {
     rec.refCount--;
     if (rec.refCount > 0) return;
     this.handles.delete(handle);
-    this.readdirCache.delete(rec.fd);
-    try {
-      this.client.closeFdSync(rec.fd);
-    } catch {
-      // Best-effort cleanup on close
-    }
+    this.closeKernelFd(rec.fd);
   }
 
   resolve(
@@ -436,9 +408,10 @@ export class VfsWasiFileSystem implements FileSystem {
     const dirFd = this.requireDirFd(directory);
     if (dirFd === null) return 8;
     const epoch = this.syncCacheEpoch();
-    const cacheKey = `${dirFd}:${rooted ? 1 : 0}:${path}`;
+    const scope = this.incarnations.get(dirFd);
+    const cacheKey = `${rooted ? 1 : 0}:${path}`;
     if (epoch !== NAMESPACE_EPOCH_DISABLED) {
-      const hit = this.realpathCache.get(cacheKey);
+      const hit = this.realpathCache.get(scope, cacheKey);
       if (hit !== undefined && this.client.currentNamespaceEpoch === epoch) return hit;
     }
     const reply = this.client.invokeSync(
@@ -452,8 +425,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
     const resolved = decodePathBytes(reply.payload);
     if (epoch !== NAMESPACE_EPOCH_DISABLED && this.client.currentNamespaceEpoch === epoch) {
-      if (this.realpathCache.size >= MAX_PATH_STR_CACHE) this.realpathCache.clear();
-      this.realpathCache.set(cacheKey, resolved);
+      this.realpathCache.set(scope, cacheKey, resolved);
     }
     return resolved;
   }
@@ -511,9 +483,10 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec || rec.kind !== "transient") throw new FilesystemError(28, "Not a symlink handle");
     const epoch = this.syncCacheEpoch();
-    const cacheKey = `${rec.dirFd}:${rec.rooted ? 1 : 0}:${rec.relPath}`;
+    const scope = this.incarnations.get(rec.dirFd);
+    const cacheKey = `${rec.rooted ? 1 : 0}:${rec.relPath}`;
     if (epoch !== NAMESPACE_EPOCH_DISABLED) {
-      const hit = this.readlinkCache.get(cacheKey);
+      const hit = this.readlinkCache.get(scope, cacheKey);
       if (hit !== undefined && this.client.currentNamespaceEpoch === epoch) return hit;
     }
     const reply = this.client.invokeSync(
@@ -527,8 +500,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
     const target = decodePathBytes(reply.payload);
     if (epoch !== NAMESPACE_EPOCH_DISABLED && this.client.currentNamespaceEpoch === epoch) {
-      if (this.readlinkCache.size >= MAX_PATH_STR_CACHE) this.readlinkCache.clear();
-      this.readlinkCache.set(cacheKey, target);
+      this.readlinkCache.set(scope, cacheKey, target);
     }
     return target;
   }
@@ -784,12 +756,51 @@ export class VfsWasiFileSystem implements FileSystem {
     return vfsEntriesToWasi(this.collectAllEntries(fd), decodePathBytes);
   }
 
+  /** Only as many entries as `byteLength` can hold are fetched. Cookies past `..` name the entry
+   * they follow, so deleting or adding an earlier entry mid-scan neither skips nor repeats one. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle");
-    const st = this.stat(handle);
-    const all = this.collectAllEntries(fd);
-    return encodeWasiDirectoryPage(all, cookie, byteLength, BigInt(st.ino), BigInt(st.ino));
+    if (byteLength <= 0) return new Uint8Array(0);
+    const records: WasiDirent[] = [];
+    let room = byteLength;
+    if (cookie < 2n) {
+      const selfIno = BigInt(this.stat(handle).ino);
+      if (cookie < 1n) room -= pushDirent(records, 1n, selfIno, DOT);
+      if (room > 0) room -= pushDirent(records, 2n, this.parentIno(fd, selfIno), DOT_DOT);
+    }
+    if (room > 0) this.appendDirents(fd, cookie, room, records);
+    return encodeWasiDirents(records, byteLength);
+  }
+
+  /** `..` is the real parent; `/` is its own parent. */
+  private parentIno(fd: number, selfIno: bigint): bigint {
+    const res = this.statAtCached(fd, "..", false, true);
+    if (typeof res === "number" || res.kind !== "stat") return selfIno;
+    return res.stat.ino;
+  }
+
+  /** Entries after `cookie`, fetched in pages just large enough to fill `room` bytes. */
+  private appendDirents(fd: number, cookie: bigint, room: number, records: WasiDirent[]): void {
+    const cursor = this.dirCursor(fd);
+    let after = cookie < 3n ? undefined : cursor.names.get(cookie);
+    if (cookie >= 3n && after === undefined) throw new FilesystemError(28, "Unknown dir cookie");
+    for (;;) {
+      // Every record takes at least 25 bytes, so this many entries fill the room.
+      const page = this.readDirPageRaw(fd, after, Math.min(256, Math.ceil(room / 25) + 1));
+      room = takeDirents(cursor, page.entries, room, records);
+      if (room <= 0 || !page.hasMore || page.entries.length === 0) return;
+      after = page.entries[page.entries.length - 1]!.name;
+    }
+  }
+
+  private dirCursor(fd: number): DirCursor {
+    const scope = this.incarnations.get(fd) ?? 0;
+    let cursor = this.dirCursors.get(scope);
+    if (cursor) return cursor;
+    cursor = { names: new Map(), next: 3n };
+    if (scope !== 0) this.dirCursors.set(scope, cursor);
+    return cursor;
   }
 
   create(
@@ -872,7 +883,7 @@ export class VfsWasiFileSystem implements FileSystem {
     // Newly created handle starts at refCount 0: WASI openInode calls retain() (+1 -> 1) and
     // fd_close calls release() (-1 -> 0, closing kernel FD). Direct callers calling release()
     // without retain() also drop <= 0 and close cleanly.
-    const handle = this.registerOpen(Number(reply.res), "file", 0);
+    const handle = this.registerOpen(this.adoptFd(Number(reply.res)), "file", 0);
     this.transientQueue.push(handle);
     this.evictTransients();
     return handle;
@@ -1069,9 +1080,7 @@ export class VfsWasiFileSystem implements FileSystem {
         this.handles.delete(oldest);
       } else if (existing.refCount === 0) {
         this.handles.delete(oldest);
-        try {
-          this.client.closeFdSync(existing.fd);
-        } catch {}
+        this.closeKernelFd(existing.fd);
       }
     }
   }
@@ -1169,6 +1178,7 @@ export class VfsWasiFileSystem implements FileSystem {
     isDir: boolean,
     follow: boolean,
     rooted: boolean,
+    intent: RetainIntent | undefined,
   ): number {
     if (isDir) {
       return this.openRelativeFd(dirFd, relPath, {
@@ -1178,21 +1188,20 @@ export class VfsWasiFileSystem implements FileSystem {
         rooted,
       });
     }
+    // Every open description that reopens this inode shares the handle, so take read-write when
+    // the caller may hold it. Otherwise open exactly the access asked for: a write-only file
+    // opens for writing, never read-only.
+    const options = {
+      noFollow: !follow,
+      rooted,
+      sync: intent?.sync === true,
+      nonblock: intent?.nonblock === true,
+    };
     try {
-      return this.openRelativeFd(dirFd, relPath, {
-        access: "readwrite",
-        noFollow: !follow,
-        rooted,
-      });
+      return this.openRelativeFd(dirFd, relPath, { ...options, access: "readwrite" });
     } catch (err) {
-      if (err instanceof FilesystemError && (err.errno === 2 || err.errno === 69)) {
-        return this.openRelativeFd(dirFd, relPath, {
-          access: "read",
-          noFollow: !follow,
-          rooted,
-        });
-      }
-      throw err;
+      if (!(err instanceof FilesystemError) || (err.errno !== 2 && err.errno !== 69)) throw err;
+      return this.openRelativeFd(dirFd, relPath, { ...options, access: intent?.access ?? "read" });
     }
   }
 
@@ -1204,6 +1213,8 @@ export class VfsWasiFileSystem implements FileSystem {
       readonly directory?: boolean;
       readonly noFollow?: boolean;
       readonly rooted?: boolean;
+      readonly sync?: boolean;
+      readonly nonblock?: boolean;
     },
   ): number {
     let flags = 0;
@@ -1212,6 +1223,8 @@ export class VfsWasiFileSystem implements FileSystem {
     if (options.directory) flags |= OpenFlagBit.DIRECTORY;
     if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
     if (options.rooted) flags |= OpenFlagBit.ROOTED;
+    if (options.sync) flags |= OpenFlagBit.SYNC;
+    if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       flags,
@@ -1221,7 +1234,32 @@ export class VfsWasiFileSystem implements FileSystem {
       encodePathBytes(relPath),
     );
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    return Number(reply.res);
+    return this.adoptFd(Number(reply.res));
+  }
+
+  /** A descriptor the kernel just handed out starts a new incarnation. */
+  private adoptFd(fd: number): number {
+    this.incarnations.set(fd, this.nextIncarnation++);
+    return fd;
+  }
+
+  /** Close a kernel descriptor and drop every cache entry its incarnation scoped. */
+  private closeKernelFd(fd: number): void {
+    const scope = this.incarnations.get(fd);
+    this.incarnations.delete(fd);
+    if (scope !== undefined) {
+      this.statCache.drop(scope);
+      this.probeCache.drop(scope);
+      this.realpathCache.drop(scope);
+      this.readlinkCache.drop(scope);
+      this.readdirCache.delete(scope);
+      this.dirCursors.delete(scope);
+    }
+    try {
+      this.client.closeFdSync(fd);
+    } catch {
+      // Best-effort cleanup on close
+    }
   }
 
   private clearEpochCaches(epoch: number): void {
@@ -1248,9 +1286,10 @@ export class VfsWasiFileSystem implements FileSystem {
     rooted: boolean,
   ): CachedStatAt | number {
     const epoch = this.syncCacheEpoch();
-    const key = `${dirFd}:${follow ? 1 : 0}:${rooted ? 1 : 0}:${path}`;
+    const scope = this.incarnations.get(dirFd);
+    const key = `${follow ? 1 : 0}:${rooted ? 1 : 0}:${path}`;
     if (epoch !== NAMESPACE_EPOCH_DISABLED) {
-      const hit = this.statCache.get(key);
+      const hit = this.statCache.get(scope, key);
       if (hit && this.client.currentNamespaceEpoch === epoch) return hit;
     }
     const flags = (follow ? StatFlagBit.FOLLOW : 0) | (rooted ? StatFlagBit.ROOTED : 0);
@@ -1271,20 +1310,24 @@ export class VfsWasiFileSystem implements FileSystem {
         kind: "enoent",
         parentExists: (reply.replyFlags & ReplyFlagBit.PARENT_EXISTS) !== 0,
       };
-      if (cacheable) this.putStatCache(key, entry, reply.replyEpoch);
+      if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
       return entry;
     }
     if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
     const stat = decodePathStat(reply.payload);
     const entry: CachedStatAt = { kind: "stat", stat };
-    if (cacheable) this.putStatCache(key, entry, reply.replyEpoch);
+    if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
     return entry;
   }
 
-  private putStatCache(key: string, value: CachedStatAt, epoch: number): void {
+  private putStatCache(
+    scope: number | undefined,
+    key: string,
+    value: CachedStatAt,
+    epoch: number,
+  ): void {
     if (epoch !== this.statCacheEpoch) this.clearEpochCaches(epoch);
-    if (this.statCache.size >= MAX_STAT_CACHE) this.statCache.clear();
-    this.statCache.set(key, value);
+    this.statCache.set(scope, key, value);
   }
 
   private tryCachedProbe(
@@ -1293,9 +1336,9 @@ export class VfsWasiFileSystem implements FileSystem {
     wantedStatus: number,
     rooted: boolean,
   ): number | undefined {
+    const scope = this.incarnations.get(dirFd);
     for (let i = 0; i < paths.length; i++) {
-      const key = `${dirFd}:${rooted ? 1 : 0}:${paths[i]!}`;
-      const status = this.probeCache.get(key);
+      const status = this.probeCache.get(scope, `${rooted ? 1 : 0}:${paths[i]!}`);
       if (status === undefined) return undefined;
       if (status === wantedStatus) return i;
     }
@@ -1310,19 +1353,19 @@ export class VfsWasiFileSystem implements FileSystem {
     epoch: number,
   ): void {
     if (epoch !== this.statCacheEpoch) this.clearEpochCaches(epoch);
-    if (this.probeCache.size + statuses.byteLength >= MAX_STAT_CACHE) this.probeCache.clear();
+    const scope = this.incarnations.get(dirFd);
     for (let i = 0; i < statuses.byteLength && i < paths.length; i++) {
       const st = statuses[i]!;
-      if (st !== ProbeStatus.ERROR) {
-        this.probeCache.set(`${dirFd}:${rooted ? 1 : 0}:${paths[i]!}`, st);
-      }
+      if (st !== ProbeStatus.ERROR)
+        this.probeCache.set(scope, `${rooted ? 1 : 0}:${paths[i]!}`, st);
     }
   }
 
   private collectAllEntries(fd: number): VfsDirectoryEntry[] {
     const epoch = this.syncCacheEpoch();
-    if (epoch !== NAMESPACE_EPOCH_DISABLED) {
-      const hit = this.readdirCache.get(fd);
+    const scope = this.incarnations.get(fd);
+    if (epoch !== NAMESPACE_EPOCH_DISABLED && scope !== undefined) {
+      const hit = this.readdirCache.get(scope);
       if (hit && this.client.currentNamespaceEpoch === epoch) return hit;
     }
     const out: VfsDirectoryEntry[] = [];
@@ -1333,9 +1376,13 @@ export class VfsWasiFileSystem implements FileSystem {
       if (!page.hasMore || page.entries.length === 0) break;
       afterName = page.entries[page.entries.length - 1]!.name;
     }
-    if (epoch !== NAMESPACE_EPOCH_DISABLED && this.client.currentNamespaceEpoch === epoch) {
+    if (
+      scope !== undefined &&
+      epoch !== NAMESPACE_EPOCH_DISABLED &&
+      this.client.currentNamespaceEpoch === epoch
+    ) {
       if (this.readdirCache.size >= MAX_READDIR_CACHE) this.readdirCache.clear();
-      this.readdirCache.set(fd, out);
+      this.readdirCache.set(scope, out);
     }
     return out;
   }
@@ -1486,68 +1533,4 @@ export class VfsWasiFileSystem implements FileSystem {
       },
     };
   }
-}
-
-function matchCooperativeSpecial(
-  norm: string,
-  options: CooperativeResolveOptions,
-): CooperativePath | null {
-  if (norm === "/dev/null") return { kind: "null" };
-  if (norm === "/etc/machine-id" && options.machineId) return { kind: "machine-id" };
-  if (options.expectedAlias === null) return null;
-  let prefix = "";
-  if (norm.startsWith("/dev/fd/")) prefix = "/dev/fd/";
-  else if (norm.startsWith("/proc/self/fd/")) prefix = "/proc/self/fd/";
-  if (!prefix) return null;
-  const tail = norm.slice(prefix.length);
-  if (!/^\d+$/.test(tail)) return null;
-  const fd = Number(tail);
-  if (!Number.isSafeInteger(fd) || fd !== options.expectedAlias) return null;
-  return { kind: "alias", logical: fd };
-}
-
-function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {
-  const base = op & ~LOCK_NB;
-  if (base === LOCK_UN) return "unlock";
-  if (base === LOCK_SH) return "shared";
-  if (base === LOCK_EX) return "exclusive";
-  return null;
-}
-
-function decodeRangeLockType(type: number): "unlock" | "shared" | "exclusive" | null {
-  if (type === F_UNLCK) return "unlock";
-  if (type === F_RDLCK) return "shared";
-  if (type === F_WRLCK) return "exclusive";
-  return null;
-}
-
-function copySliceIntoChunks(
-  src: Uint8Array,
-  offset: number,
-  chunks: readonly Uint8Array[],
-): number {
-  let pos = offset;
-  let copied = 0;
-  for (const dst of chunks) {
-    if (pos >= src.byteLength) break;
-    const take = Math.min(dst.byteLength, src.byteLength - pos);
-    if (take <= 0) continue;
-    dst.set(src.subarray(pos, pos + take), 0);
-    pos += take;
-    copied += take;
-  }
-  return copied;
-}
-
-function copyChunksPrefix(chunks: readonly Uint8Array[], length: number): Uint8Array {
-  const out = new Uint8Array(length);
-  let off = 0;
-  for (const c of chunks) {
-    if (off >= length) break;
-    const take = Math.min(c.byteLength, length - off);
-    if (take <= 0) continue;
-    out.set(c.subarray(0, take), off);
-    off += take;
-  }
-  return out;
 }

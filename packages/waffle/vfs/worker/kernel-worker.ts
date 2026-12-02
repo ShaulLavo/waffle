@@ -7,11 +7,37 @@ import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
+import { RuntimeViewHost } from "../ownership/runtime-view.js";
 import { ProcfsDriver } from "../procfs.js";
+import {
+  PublicRootedHandle,
+  getOwnedRootedInternals,
+  reconcileOperationOnDriver,
+} from "../public/handles.js";
+import type {
+  MountSpec,
+  OperationId,
+  OperationReceipt,
+  ReconcileResult,
+  RootedFilesystem,
+} from "../public/types.js";
+import type { RootedPublishContext, VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
-import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js";
+import {
+  ROOT_CALLER,
+  type BytePath,
+  type CallerContext,
+  type CommitReceipt,
+  type EntryVersion,
+  type InodeId,
+  type MountInfo,
+  type PathStat,
+  type RootOptions,
+  type VolumeId,
+  type WatchBatch,
+} from "../types.js";
 import { rejectLegacyIndexedDbWorkspace, rejectLegacyOpfsWorkspace } from "./legacy-format.js";
 import {
   UnsupportedFormatError,
@@ -21,11 +47,18 @@ import {
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type MountTableResult,
+  type RemoteHandleArg,
+  type RemoteObjectRef,
+  type RemoteReadArg,
+  type RemoteValue,
 } from "./protocol.js";
-import { SocketScopeRegistry } from "./socket-scopes.js";
+import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 
+const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_GUEST_UID = 1000;
 const DEFAULT_GUEST_GID = 1000;
+const MAX_WRITE_SYMLINK_HOPS = 40;
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
@@ -44,6 +77,192 @@ interface MountedDiskHandle {
   readonly closeDisk: () => Promise<void>;
 }
 
+type HandledRequest = {
+  readonly response: KernelWorkerResponse;
+  readonly transfer?: Transferable[];
+};
+
+/** Public Spec §12 members the page may invoke on a kernel object; nothing TS-private. */
+const REMOTE_METHODS = new Set([
+  "stat",
+  "open",
+  "openRevision",
+  "readFile",
+  "mkdir",
+  "link",
+  "linkFrom",
+  "symlink",
+  "readlink",
+  "chmod",
+  "setTimes",
+  "stageFile",
+  "stageTree",
+  "replaceFile",
+  "replaceContent",
+  "replaceSymlink",
+  "publishTree",
+  "unpublishTree",
+  "rename",
+  "unlink",
+  "rmdir",
+  "readdir",
+  "watch",
+  "reconcile",
+  "sync",
+  "close",
+  "read",
+  "write",
+  "seek",
+  "truncate",
+  "lock",
+  "duplicate",
+  "finish",
+  "seal",
+  "abort",
+  "release",
+  "next",
+  "return",
+]);
+const REMOTE_PROPS = ["volume", "version", "size", "identity", "root"] as const;
+const RELEASING_METHODS = new Set(["close", "release", "abort", "return"]);
+
+function isRemotable(value: unknown): value is object {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record[Symbol.asyncIterator as unknown as string] === "function") return true;
+  return ["close", "release", "abort"].some((name) => typeof record[name] === "function");
+}
+
+/**
+ * Kernel objects (roots, stages, trees, open files, iterators) held for the page by handle.
+ * Arguments name page proxies by handle; results that carry methods come back as handles.
+ */
+class RemoteObjectTable {
+  private readonly objects = new Map<number, object>();
+  private nextHandle = 1;
+
+  encode(value: unknown): RemoteValue {
+    if (!isRemotable(value)) return { kind: "value", value };
+    const iterable = (value as Partial<AsyncIterable<unknown>>)[Symbol.asyncIterator];
+    const target = iterable ? iterable.call(value) : value;
+    const handle = this.nextHandle++;
+    this.objects.set(handle, target);
+    const props: Record<string, RemoteValue> = {};
+    const record = value as Record<string, unknown>;
+    for (const name of REMOTE_PROPS) {
+      if (!(name in record) || typeof record[name] === "function") continue;
+      props[name] = this.encode(record[name]);
+    }
+    const ref: RemoteObjectRef = { handle, props, iterator: iterable !== undefined };
+    return { kind: "remote", ref };
+  }
+
+  get(handle: number): object {
+    const value = this.objects.get(handle);
+    if (!value) throw new VfsErrnoError(Errno.EBADF, "Unknown or released kernel object");
+    return value;
+  }
+
+  release(handle: number): void {
+    this.objects.delete(handle);
+  }
+
+  async call(handle: number, method: string, args: readonly unknown[]): Promise<RemoteValue> {
+    if (!REMOTE_METHODS.has(method)) {
+      throw new VfsErrnoError(Errno.ENOTSUP, `Kernel object has no public method ${method}`);
+    }
+    const target = this.get(handle) as Record<string, unknown>;
+    const fn = target[method];
+    if (typeof fn !== "function") {
+      throw new VfsErrnoError(Errno.ENOTSUP, `Kernel object has no method ${method}`);
+    }
+    const readInto = readBuffer(args[0]);
+    const resolved = Array.from(args, (arg, index) =>
+      index === 0 && readInto ? readInto : this.resolveArg(arg),
+    );
+    const result: unknown = await (fn as (...a: unknown[]) => unknown).apply(target, resolved);
+    if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
+    if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
+    return this.encode(result);
+  }
+
+  private resolveArg(arg: unknown): unknown {
+    if (typeof arg !== "object" || arg === null || !("remoteHandle" in arg)) return arg;
+    return this.get(Number((arg as RemoteHandleArg).remoteHandle));
+  }
+
+  /** Close what the page left open, so mounts and stages release before disks close. */
+  async closeAll(): Promise<void> {
+    const remaining = Array.from(this.objects.values());
+    this.objects.clear();
+    for (const value of remaining) await closeRemote(value);
+  }
+}
+
+function readBuffer(arg: unknown): Uint8Array | undefined {
+  if (typeof arg !== "object" || arg === null || !("remoteReadLength" in arg)) return undefined;
+  const length = Number((arg as RemoteReadArg).remoteReadLength);
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid read length");
+  }
+  return new Uint8Array(length);
+}
+
+function isFinishedStep(method: string, result: unknown): boolean {
+  return method === "next" && (result as IteratorResult<unknown> | undefined)?.done === true;
+}
+
+async function closeRemote(value: object): Promise<void> {
+  const record = value as Record<string, unknown>;
+  for (const name of ["close", "abort", "return"]) {
+    const fn = record[name];
+    if (typeof fn !== "function") continue;
+    // Caller-retained objects close best-effort: their owner already dropped them.
+    await Promise.resolve()
+      .then(() => (fn as () => unknown).call(value))
+      .catch(() => {});
+    return;
+  }
+}
+
+function bytePathText(path: BytePath): string {
+  return typeof path === "string" ? path : decodePathBytes(path);
+}
+
+function toHostWatchEvents(
+  batch: WatchBatch,
+  filterFile: string | undefined,
+): HostWatchNotification["events"] | undefined {
+  if (batch.kind !== "changes") return undefined;
+  const matched =
+    filterFile === undefined ? batch.changes : batch.changes.filter((ch) => ch.file === filterFile);
+  if (matched.length === 0) return undefined;
+  return matched.map((ch) => ({
+    type:
+      ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
+    name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
+  }));
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hasErrno(err: unknown, errno: number): boolean {
+  return isVfsErrnoError(err) && err.errno === errno;
+}
+
+/** An entry replaced or removed after it was read: a conditional mutation must not apply. */
+function isConditionLost(err: unknown): boolean {
+  if (!isVfsErrnoError(err)) return false;
+  const lost: readonly number[] = [Errno.ENOENT, Errno.ESTALE, Errno.EEXIST, Errno.EINVAL];
+  return lost.includes(err.errno);
+}
+
 /**
  * Authoritative single-owner VFS Kernel Worker runtime (Spec Sections 3, 9, 10, 14 Phase 5).
  * Owns one `VfsEngine`, one `VfsSupervisor`, one `VfsKernelDispatcher`, and all mounted disks
@@ -55,13 +274,21 @@ export class VfsKernelWorkerHost {
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
-  private readonly tmpfsBudget = new TmpfsBudget(512 * 1024 * 1024);
+  private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
   private readonly ioWorkers: Worker[] = [];
   private readonly hostWatches = new Map<number, AbortController>();
   private nextHostWatchId = 1;
   private readonly emitEvent: ((msg: HostWatchNotification) => void) | undefined;
   private readonly unsubAutoSync: () => void;
+  private readonly ownerId = Symbol("waffle-kernel-worker");
+  private readonly remote = new RemoteObjectTable();
+  private readonly receipts = new Map<VolumeId, Map<OperationId, OperationReceipt>>();
+  private readonly viewHost: RuntimeViewHost;
+  /** Admitted host requests; `drain` and `dispose` join them before they answer. */
+  private readonly hostOps = new Set<Promise<void>>();
+  private config: KernelWorkerInitConfig = { mounts: [] };
+  private nextViewId = 1;
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
@@ -77,6 +304,7 @@ export class VfsKernelWorkerHost {
       useWaitAsyncDoorbell: true,
     });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
+    this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
       this.scheduleBackgroundSync();
     });
@@ -92,23 +320,34 @@ export class VfsKernelWorkerHost {
     }, 40);
   }
 
-  async handleRequest(
-    req: KernelWorkerRequest,
-  ): Promise<{ readonly response: KernelWorkerResponse; readonly transfer?: Transferable[] }> {
+  async handleRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+    const task = this.dispatchRequest(req);
+    if (req.type !== "drain" && req.type !== "dispose") {
+      const settled = task.then(
+        () => {},
+        () => {},
+      );
+      this.hostOps.add(settled);
+      void settled.finally(() => this.hostOps.delete(settled));
+    }
     try {
-      return await this.dispatchRequest(req);
+      return await task;
     } catch (err) {
       return { response: formatErrorResponse(req.id, err) };
     }
   }
 
-  private async dispatchRequest(
-    req: KernelWorkerRequest,
-  ): Promise<{ readonly response: KernelWorkerResponse; readonly transfer?: Transferable[] }> {
+  /** Join every admitted host request and every admitted guest lane request. */
+  private async joinAdmitted(): Promise<void> {
+    while (this.hostOps.size > 0) await Promise.allSettled(Array.from(this.hostOps));
+    await this.dispatcher.drain();
+  }
+
+  private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
-      return { response: { id: req.id, ok: true } };
+      return { response: { id: req.id, ok: true, result: this.engine.listMounts() } };
     }
     if (req.type === "dispose") {
       await this.dispose();
@@ -120,6 +359,43 @@ export class VfsKernelWorkerHost {
     if (!this.initialized || this.disposed) {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
+    if (req.type === "drain") {
+      await this.joinAdmitted();
+      return { response: { id: req.id, ok: true } };
+    }
+    const result = await this.dispatchSpecRequest(req);
+    if (result) return result;
+    return this.dispatchHostRequest(req);
+  }
+
+  /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
+  private async dispatchSpecRequest(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
+    switch (req.type) {
+      case "rootOpen":
+        return ok(req.id, this.remote.encode(await this.openPublicRoot(req.path, req.options)));
+      case "objectCall":
+        return ok(req.id, await this.remote.call(req.handle, req.method, req.args));
+      case "objectRelease":
+        this.remote.release(req.handle);
+        return ok(req.id);
+      case "reconcile":
+        return ok(req.id, await this.reconcile(req.volume, req.operation));
+      case "mountAdd":
+        return ok(req.id, this.withMounts(await this.mountSpec(req.spec)));
+      case "mountBind":
+        return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
+      case "mountRemove":
+        await this.unmountById(req.mountId, req.detach ?? false);
+        return ok(req.id, this.withMounts(undefined));
+      case "viewPort":
+        this.openViewPort(req);
+        return ok(req.id);
+      default:
+        return undefined;
+    }
+  }
+
+  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     switch (req.type) {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
@@ -130,7 +406,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true } };
       }
       case "detachLane":
-        this.supervisor.releaseLane(req.laneId);
+        await this.dispatcher.detachLaneSettled(req.laneId);
         return { response: { id: req.id, ok: true } };
       case "exitProcess":
         await this.processTable.exitProcess(req.pid);
@@ -146,14 +422,14 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: bytes } };
       }
       case "writeFile": {
-        await this.writeWholeFile(
+        const durable = await this.writeWholeFile(
           req.path,
           req.bytes,
           req.durable ?? false,
           req.mode ?? 0o644,
           req.exclusive ?? false,
         );
-        return { response: { id: req.id, ok: true } };
+        return { response: { id: req.id, ok: true, result: { durable } } };
       }
       case "mkdir": {
         await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755);
@@ -260,16 +536,121 @@ export class VfsKernelWorkerHost {
         await this.socketScopes.closeScope(req.scopeId);
         return { response: { id: req.id, ok: true } };
       }
-      case "sync": {
-        await this.engine.syncAll();
-        return { response: { id: req.id, ok: true } };
-      }
+      case "sync":
+        return ok(req.id, await this.engine.syncAll());
+    }
+    throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`);
+  }
+
+  private async openPublicRoot(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {
+    const inner = await this.engine.openRoot(path, options ?? {});
+    return this.wrapRoot(inner);
+  }
+
+  private async wrapRoot(inner: VfsRootedFilesystem): Promise<PublicRootedHandle> {
+    const driver = this.engine.getDriverForMount(inner.mountId);
+    if (!driver) {
+      await inner.close();
+      throw new VfsErrnoError(Errno.ENOENT, `Mount driver unavailable for ${inner.mountId}`);
+    }
+    let receipts = this.receipts.get(inner.volume);
+    if (!receipts) {
+      receipts = new Map();
+      this.receipts.set(inner.volume, receipts);
+    }
+    return new PublicRootedHandle(this.ownerId, this.engine, inner, driver, receipts);
+  }
+
+  private async reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
+    const stored = this.receipts.get(volume)?.get(operation);
+    if (stored) return { status: "committed", receipt: stored };
+    const mount = this.engine.listMounts().find((info) => info.volume === volume);
+    const driver = mount ? this.engine.getDriverForMount(mount.id) : undefined;
+    if (!driver) return { status: "unknown", reason: "unavailable" };
+    return reconcileOperationOnDriver(volume, driver, operation);
+  }
+
+  private withMounts<T>(value: T): MountTableResult<T> {
+    return { value, mounts: this.engine.listMounts() };
+  }
+
+  private mountSpec(spec: MountSpec): Promise<MountInfo> {
+    const base = {
+      at: bytePathText(spec.at),
+      ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
+    };
+    if (spec.type !== "diskfs") return this.mountOne({ ...spec, ...base }, this.config);
+    return this.mountDiskfs(
+      {
+        ...base,
+        type: "diskfs",
+        workspace: spec.workspace,
+        backend: this.config.diskBackend ?? "indexeddb",
+        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+        ...(spec.noexec !== undefined ? { noexec: spec.noexec } : {}),
+        ...(spec.nodev !== undefined ? { nodev: spec.nodev } : {}),
+      },
+      this.config,
+    );
+  }
+
+  private ownedRoot(handle: number): ReturnType<typeof getOwnedRootedInternals> {
+    const internals = getOwnedRootedInternals(
+      this.remote.get(handle) as RootedFilesystem,
+      this.ownerId,
+    );
+    if (internals.isClosed()) throw new VfsErrnoError(Errno.EBADF, "Root is closed");
+    return internals;
+  }
+
+  private bindRoot(source: number, at: BytePath, readOnly: boolean): Promise<MountInfo> {
+    return this.engine.bindMount(this.ownedRoot(source).inner, at, { readOnly });
+  }
+
+  private async unmountById(mountId: string, detach: boolean): Promise<void> {
+    const driver = this.engine.getDriverForMount(mountId);
+    await this.engine.unmount(mountId, { detach });
+    const stillMounted = this.engine
+      .listMounts()
+      .some((info) => this.engine.getDriverForMount(info.id) === driver);
+    const index = this.mountedDisks.findIndex((disk) => disk.driver === driver);
+    if (stillMounted || index < 0) return;
+    const [disk] = this.mountedDisks.splice(index, 1);
+    await disk!.closeDisk();
+  }
+
+  /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
+  private openViewPort(req: Extract<KernelWorkerRequest, { readonly type: "viewPort" }>): void {
+    const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces };
+    if (req.root === undefined) {
+      req.port.postMessage({ ...init, hasFs: false });
+      return;
+    }
+    try {
+      const internals = this.ownedRoot(req.root);
+      const viewId = `view-${this.nextViewId++}`;
+      const { clientPort } = this.viewHost.openScopedViewFromRoot(viewId, internals.inner, {
+        readOnly: !req.writable,
+        caller: ROOT_CALLER,
+      });
+      internals.onClose(() => {
+        void this.viewHost.revokeView(viewId);
+      });
+      req.port.postMessage({ ...init, hasFs: true, fsPort: clientPort }, [clientPort]);
+    } catch (err) {
+      req.port.postMessage({
+        kind: "view-error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      req.port.close();
     }
   }
 
   private async init(config: KernelWorkerInitConfig): Promise<void> {
     if (this.initialized)
       throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker already initialized");
+    this.config = config;
+    if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
     for (const spec of mounts) {
       await this.mountOne(spec, config);
@@ -283,7 +664,7 @@ export class VfsKernelWorkerHost {
   private async mountOne(
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
-  ): Promise<void> {
+  ): Promise<MountInfo> {
     if (spec.type === "tmpfs") {
       const driver = new TmpfsDriver({
         volumeId: `tmpfs:${spec.at}`,
@@ -296,39 +677,36 @@ export class VfsKernelWorkerHost {
           ? { allowSharedMapping: spec.allowSharedMapping }
           : {}),
       });
-      await this.engine.mount({
+      return this.engine.mount({
         at: spec.at,
         driver,
         type: "tmpfs",
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
       });
-      return;
     }
     if (spec.type === "procfs") {
-      await this.engine.mount({
+      return this.engine.mount({
         at: spec.at,
         driver: new ProcfsDriver(this.processTable.createProcfsHooks()),
         type: "procfs",
         createMountPoint: spec.createMountPoint ?? true,
       });
-      return;
     }
     if (spec.type === "devfs") {
-      await this.engine.mount({
+      return this.engine.mount({
         at: spec.at,
         driver: new DevfsDriver(),
         type: "devfs",
         createMountPoint: spec.createMountPoint ?? true,
       });
-      return;
     }
-    await this.mountDiskfs(spec, config);
+    return this.mountDiskfs(spec, config);
   }
 
   private async mountDiskfs(
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
-  ): Promise<void> {
+  ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
     const backend = spec.backend ?? "opfs";
     if (backend === "indexeddb") {
@@ -349,18 +727,12 @@ export class VfsKernelWorkerHost {
         gid: DEFAULT_GUEST_GID,
       });
       this.mountedDisks.push({ driver, closeDisk: () => disk.close() });
-      await this.engine.mount({
-        at: spec.at,
-        driver,
-        type: "diskfs",
-        readOnly: spec.readOnly ?? false,
-        createMountPoint: spec.createMountPoint ?? spec.at !== "/",
-      });
-      return;
+      return this.attachDiskfs(spec, driver);
     }
     await rejectLegacyOpfsWorkspace(workspace);
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
     let port: MessagePort;
+    let ioWorker: Worker | undefined;
     if (spec.opfsPort) {
       port = spec.opfsPort;
     } else {
@@ -369,7 +741,7 @@ export class VfsKernelWorkerHost {
           ? new URL("#opfs-io", globalThis.location.href).href
           : new URL("../diskfs/opfs-io-worker.ts", import.meta.url).href;
       const ioWorkerUrl = config.opfsIoWorkerUrl ?? selfHref;
-      const ioWorker = new Worker(ioWorkerUrl, { type: "module", name: "waffle-opfs-io" });
+      ioWorker = new Worker(ioWorkerUrl, { type: "module", name: "waffle-opfs-io" });
       this.ioWorkers.push(ioWorker);
       const channel = new MessageChannel();
       ioWorker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
@@ -382,6 +754,10 @@ export class VfsKernelWorkerHost {
       create: !spec.readOnly,
       ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
     });
+    // A lost I/O worker fails the disk terminally: no disk request waits on it again.
+    const lost = () => disk.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed"));
+    ioWorker?.addEventListener("error", lost);
+    ioWorker?.addEventListener("messageerror", lost);
     const driver = await DiskfsDriver.open(disk, {
       volumeId: `diskfs:${workspace}`,
       formatIfEmpty: !spec.readOnly,
@@ -391,15 +767,24 @@ export class VfsKernelWorkerHost {
     this.mountedDisks.push({
       driver,
       closeDisk: async () => {
-        await disk.close();
-        port.close();
+        try {
+          await disk.close();
+        } finally {
+          port.close();
+        }
       },
     });
-    await this.engine.mount({
+    return this.attachDiskfs(spec, driver);
+  }
+
+  private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
+    return this.engine.mount({
       at: spec.at,
       driver,
       type: "diskfs",
       readOnly: spec.readOnly ?? false,
+      noexec: spec.noexec ?? false,
+      nodev: spec.nodev ?? false,
       createMountPoint: spec.createMountPoint ?? spec.at !== "/",
     });
   }
@@ -453,28 +838,145 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  /**
+   * Replace `path` atomically: the new bytes are staged off-namespace and published in one kernel
+   * mutation, so watchers see one change on the leaf and a failed, short or quota-limited write
+   * leaves the previous contents intact. An existing file swaps its contents in place, keeping
+   * its inode, links, mode and owner, as `open(O_TRUNC)` does. A durable request is refused up front on a volatile mount (tmpfs cannot earn a
+   * receipt) and resolves true only when the publish carries a durable commit receipt. Device
+   * and synthetic files have no replaceable contents and are written in place.
+   */
   private async writeWholeFile(
     path: string,
     bytes: Uint8Array,
     durable: boolean,
     mode: number,
     exclusive = false,
+  ): Promise<boolean> {
+    const target = await this.writeTarget(path, exclusive);
+    if (isDirectoryLeaf(lastComponent(target))) {
+      await this.engine.statPath(target);
+      throw new VfsErrnoError(exclusive ? Errno.EEXIST : Errno.EISDIR, `Directory: ${path}`);
+    }
+    const parent = await this.engine.openParentRootForPath(target, HOST_CREATE_CALLER);
+    try {
+      if (parent.trailingSlash) throw new VfsErrnoError(Errno.EISDIR, `Not a file path: ${path}`);
+      const driver = this.engine.getDriverForMount(parent.mountId);
+      if (durable && !(driver instanceof DiskfsDriver)) {
+        throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`);
+      }
+      if (!(driver instanceof DiskfsDriver) && !(driver instanceof TmpfsDriver)) {
+        await this.writeInPlace(target, bytes, mode, exclusive);
+        return false;
+      }
+      const publish = { root: parent.parentRoot, leaf: parent.leaf, bytes, mode, exclusive };
+      if (driver instanceof TmpfsDriver) {
+        await this.publishTmpfs(driver, publish);
+        return false;
+      }
+      return await this.publishDiskfs(driver, publish, durable);
+    } finally {
+      await parent.parentRoot.close();
+    }
+  }
+
+  private async publishTmpfs(driver: TmpfsDriver, publish: HostPublish): Promise<void> {
+    await this.engine.runRootedPublish(
+      publish.root,
+      publish.leaf,
+      { followFinalSymlink: false },
+      async (ctx) => {
+        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+        const replace = await replacesExisting(ctx, publish);
+        const published = replace
+          ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
+          : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
+        await emitHostPublish(ctx, replace, published.inode.ino, published);
+      },
+    );
+  }
+
+  private async publishDiskfs(
+    driver: DiskfsDriver,
+    publish: HostPublish,
+    durable: boolean,
+  ): Promise<boolean> {
+    const stage = await driver.openFileStage(newFile(publish));
+    let durableCommitted = false;
+    let watermark: CommitReceipt | undefined;
+    try {
+      if (publish.bytes.byteLength > 0) await driver.appendFileStage(stage, publish.bytes);
+      await this.engine.runRootedPublish(
+        publish.root,
+        publish.leaf,
+        { followFinalSymlink: false },
+        async (ctx) => {
+          if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+          const replace = await replacesExisting(ctx, publish);
+          const committed = replace
+            ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
+            : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
+                exclusive: true,
+                durable,
+              });
+          await emitHostPublish(ctx, replace, committed.targetIno, committed);
+          durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
+          watermark =
+            ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
+            committed.receipt;
+        },
+      );
+    } catch (err) {
+      await driver.abortFileStage(stage).catch(() => {});
+      throw err;
+    }
+    if (!durable || !watermark) return false;
+    await this.engine.notifyDurableCommit(driver.volumeId, watermark);
+    return durableCommitted && watermark.kind === "durable";
+  }
+
+  private async writeInPlace(
+    target: Uint8Array,
+    bytes: Uint8Array,
+    mode: number,
+    exclusive: boolean,
   ): Promise<void> {
     const file = await this.engine.openPath(
-      encodeBytePath(path),
+      target,
       { access: "write", create: true, exclusive, truncate: !exclusive, mode },
       HOST_CREATE_CALLER,
     );
     try {
-      let off = 0;
-      while (off < bytes.byteLength) {
+      for (let off = 0; off < bytes.byteLength;) {
         const n = await file.write(bytes.subarray(off), { offset: BigInt(off) });
-        if (n <= 0) break;
+        if (n <= 0) throw new VfsErrnoError(Errno.EIO, "Short write");
         off += n;
       }
-      if (durable) await file.sync();
     } finally {
       await file.close();
+    }
+  }
+
+  /**
+   * The entry a write replaces. Final symlinks are followed and a dangling one names the file to
+   * create, as `open(O_CREAT)` does; an exclusive create never follows one.
+   */
+  private async writeTarget(path: string, exclusive: boolean): Promise<Uint8Array> {
+    let target = encodeBytePath(path);
+    if (exclusive) return target;
+    for (let hops = 0; hops < MAX_WRITE_SYMLINK_HOPS; hops++) {
+      if ((await this.entryKind(target)) !== "symlink") return target;
+      target = symlinkReferent(target, await this.engine.readlinkPath(target));
+    }
+    throw new VfsErrnoError(Errno.ELOOP, `Too many symlinks writing ${path}`);
+  }
+
+  private async entryKind(path: Uint8Array): Promise<string | undefined> {
+    try {
+      return (await this.engine.statPath(path, { follow: false })).kind;
+    } catch (err) {
+      if (hasErrno(err, Errno.ENOENT)) return undefined;
+      throw err;
     }
   }
 
@@ -562,11 +1064,8 @@ export class VfsKernelWorkerHost {
       if (parent.trailingSlash) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash");
       }
-      const current = await parent.parentRoot.stat(parent.leaf, { follow: false });
-      if (current.kind !== "socket" || Number(current.ino) !== expectedIno) {
-        throw new VfsErrnoError(Errno.ENOENT, "Socket binding no longer matches path");
-      }
-      await parent.parentRoot.unlink(parent.leaf);
+      const removed = await unlinkSocketEntry(parent.parentRoot, parent.leaf, BigInt(expectedIno));
+      if (!removed) throw new VfsErrnoError(Errno.ENOENT, "Socket binding no longer matches path");
     } finally {
       await parent.parentRoot.close();
     }
@@ -634,22 +1133,36 @@ export class VfsKernelWorkerHost {
     recursive: boolean,
     ifContent?: Uint8Array,
   ): Promise<void> {
-    if (ifContent !== undefined) {
-      const st = await this.engine.statPath(encodeBytePath(path), { follow: false });
-      if (st.kind !== "file") {
-        throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove requires a regular file");
-      }
-      const current = await this.readWholeFile(path);
-      if (current.byteLength !== ifContent.byteLength) {
-        throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove content mismatch");
-      }
-      for (let i = 0; i < current.byteLength; i++) {
-        if (current[i] !== ifContent[i]) {
-          throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove content mismatch");
-        }
-      }
+    if (ifContent === undefined) {
+      await this.removeEntryRecursive(path, recursive);
+      return;
     }
-    await this.removeEntryRecursive(path, recursive);
+    if (!(await this.removeIfContent(path, ifContent))) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove did not match");
+    }
+  }
+
+  /**
+   * Remove a regular file only if it still holds `expected`. The version read with the bytes
+   * conditions the unlink itself, so a write or replacement after the read keeps the entry.
+   */
+  private async removeIfContent(path: string, expected: Uint8Array): Promise<boolean> {
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
+    try {
+      if (parent.trailingSlash) return false;
+      const st = await parent.parentRoot.stat(parent.leaf, { follow: false });
+      if (st.kind !== "file") return false;
+      const current = await parent.parentRoot.readFile(parent.leaf, {
+        maxBytes: Math.max(1, expected.byteLength),
+      });
+      if (!bytesEqual(current.bytes, expected)) return false;
+      return await parent.parentRoot.unlink(parent.leaf, { ifVersion: current.version });
+    } catch (err) {
+      if (isConditionLost(err) || hasErrno(err, Errno.ERANGE)) return false;
+      throw err;
+    } finally {
+      await parent.parentRoot.close();
+    }
   }
 
   private async removeEntryRecursive(path: string, recursive: boolean): Promise<void> {
@@ -757,23 +1270,7 @@ export class VfsKernelWorkerHost {
   ): Promise<void> {
     try {
       for await (const batch of root.watch({ recursive, signal })) {
-        if (batch.kind === "gap") {
-          this.emitEvent?.({ type: "watch-event", watchId, kind: "overflow", events: [] });
-          continue;
-        }
-        if (batch.kind !== "changes") continue;
-        const matched =
-          filterFile === undefined
-            ? batch.changes
-            : batch.changes.filter((ch) => ch.file === filterFile);
-        if (matched.length === 0) continue;
-        const events = matched.map((ch) => ({
-          type: (ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename"
-            ? "rename"
-            : "change") as "change" | "rename",
-          name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
-        }));
-        this.emitEvent?.({ type: "watch-event", watchId, kind: "events", events });
+        this.emitWatchBatch(watchId, batch, filterFile);
       }
     } catch {
       // Aborted or unmounted
@@ -784,6 +1281,15 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  private emitWatchBatch(watchId: number, batch: WatchBatch, filterFile: string | undefined): void {
+    if (batch.kind === "gap") {
+      this.emitEvent?.({ type: "watch-event", watchId, kind: "overflow", events: [] });
+      return;
+    }
+    const events = toHostWatchEvents(batch, filterFile);
+    if (events) this.emitEvent?.({ type: "watch-event", watchId, kind: "events", events });
+  }
+
   private closeHostWatch(watchId: number): void {
     const ac = this.hostWatches.get(watchId);
     if (!ac) return;
@@ -791,6 +1297,10 @@ export class VfsKernelWorkerHost {
     ac.abort();
   }
 
+  /**
+   * Seal admission, join every admitted host and guest request, then release descriptors, run
+   * the final persistence barrier and close the disks. Barrier and close failures reject.
+   */
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
@@ -799,20 +1309,104 @@ export class VfsKernelWorkerHost {
       clearTimeout(this.bgSyncTimer);
       this.bgSyncTimer = undefined;
     }
+    const failures: unknown[] = [];
+    const attempt = async (step: () => Promise<unknown>) => {
+      try {
+        await step();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    await attempt(() => this.joinAdmitted());
     for (const ac of this.hostWatches.values()) ac.abort();
     this.hostWatches.clear();
-    await this.socketScopes.closeAll().catch(() => {});
-    await this.dispatcher.close().catch(() => {});
-    if (this.mountedDisks.length > 0) {
-      await this.engine.syncAll().catch(() => {});
-    }
+    await this.remote.closeAll();
+    await attempt(() => this.viewHost.revokeAll());
+    await attempt(() => this.socketScopes.closeAll());
+    await attempt(() => this.dispatcher.close());
+    if (this.initialized) await attempt(() => this.engine.syncAll());
     for (const mounted of this.mountedDisks.splice(0).reverse()) {
-      await mounted.closeDisk().catch(() => {});
+      await attempt(() => mounted.closeDisk());
     }
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed");
   }
+}
+
+interface HostPublish {
+  readonly root: VfsRootedFilesystem;
+  readonly leaf: Uint8Array;
+  readonly bytes: Uint8Array;
+  readonly mode: number;
+  readonly exclusive: boolean;
+}
+
+/** A host-created file belongs to the default guest user so guest programs can rewrite it. */
+function newFile(publish: HostPublish) {
+  return { mode: publish.mode, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID, exclusive: true };
+}
+
+/** Decided under the mutation lock: an existing regular file keeps its inode. */
+async function replacesExisting(ctx: RootedPublishContext, publish: HostPublish): Promise<boolean> {
+  if (publish.exclusive) return false;
+  const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
+  if (found?.inode.kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
+  }
+  return found !== undefined;
+}
+
+function emitHostPublish(
+  ctx: RootedPublishContext,
+  replace: boolean,
+  ino: InodeId,
+  published: { readonly mutationSeq: bigint; readonly entryVersion: EntryVersion },
+): Promise<void> {
+  return ctx.emitMutation(
+    replace ? "modify" : "create",
+    "file",
+    ino,
+    published.entryVersion.file,
+    published.mutationSeq,
+    ctx.parent.ino,
+    ctx.leaf,
+  );
+}
+
+function isDirectoryLeaf(leaf: Uint8Array): boolean {
+  if (leaf.byteLength === 0) return true;
+  if (leaf.byteLength > 2 || leaf[0] !== 0x2e) return false;
+  return leaf.byteLength === 1 || leaf[1] === 0x2e;
+}
+
+/** The final component of `path`, ignoring trailing slashes; empty for the root. */
+function lastComponent(path: Uint8Array): Uint8Array {
+  let end = path.byteLength;
+  while (end > 0 && path[end - 1] === 0x2f) end--;
+  return path.subarray(path.lastIndexOf(0x2f, end - 1) + 1, end);
+}
+
+/** Where a symlink at `link` points: absolute targets as-is, relative ones from its directory. */
+function symlinkReferent(link: Uint8Array, target: Uint8Array): Uint8Array {
+  if (target[0] === 0x2f) return target;
+  let end = link.byteLength;
+  while (end > 1 && link[end - 1] === 0x2f) end--;
+  const slash = link.lastIndexOf(0x2f, end - 1);
+  return concatBytes(link.subarray(0, slash + 1), target);
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function ok(id: number, result?: unknown): HandledRequest {
+  return { response: { id, ok: true, result } };
 }
 
 function defaultMounts(): readonly KernelWorkerMountConfig[] {

@@ -136,6 +136,20 @@ export interface VfsConnection extends VfsIdentity {
 
 export const VFS_OWNER_STATE_SLOTS = 4096;
 
+/** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
+export type LaneAllocator = () => SharedArrayBuffer;
+
+function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
+  const sab = allocateLane ? allocateLane() : new SharedArrayBuffer(LANE_TOTAL_BYTES);
+  if (sab.byteLength !== LANE_TOTAL_BYTES) throw new RangeError("VFS lane has the wrong size");
+  const ctrl = new Int32Array(sab, 0, 64);
+  Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
+  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
+  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  return sab;
+}
+
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
 export function createIdentityAllocator(): SharedArrayBuffer {
   const sab = new SharedArrayBuffer(8);
@@ -159,18 +173,16 @@ export function allocateVfsIdentity(options: {
   readonly posixOwner?: number;
   readonly machineId?: string;
   readonly caller?: Partial<CallerContext>;
+  /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
+  readonly allocateLane?: LaneAllocator;
 }): VfsIdentity {
+  // Allocate before taking ids, so a refused reservation consumes nothing.
+  const sab = initializeLane(options.allocateLane, options.ownerEpoch);
   const counter = new Int32Array(options.allocator);
   const laneId = Atomics.add(counter, 0, 1);
   const pid = Atomics.add(counter, 1, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
   const posixOwner = options.posixOwner ?? pid;
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  const ctrl = new Int32Array(sab, 0, 64);
-  Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
-  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-  Atomics.store(ctrl, WORD_OWNER_EPOCH, options.ownerEpoch);
-  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
   Atomics.store(new Int32Array(ownerStates), owner, 1);
   const sections = new SharedArrayBuffer(4);
@@ -212,15 +224,13 @@ export function createProcessVfsIdentity(parent: VfsIdentity, posixOwner?: numbe
 }
 
 /** Create a sibling VFS lane identity for another thread in the same process (`pid`). */
-export function createSiblingVfsIdentity(parent: VfsIdentity): VfsIdentity {
+export function createSiblingVfsIdentity(
+  parent: VfsIdentity,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
+  const sab = initializeLane(allocateLane, parent.ownerEpoch);
   const counter = new Int32Array(parent.allocator);
   const laneId = Atomics.add(counter, 0, 1);
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  const ctrl = new Int32Array(sab, 0, 64);
-  Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
-  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-  Atomics.store(ctrl, WORD_OWNER_EPOCH, parent.ownerEpoch);
-  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
   return {
     owner: parent.owner,
     posixOwner: parent.posixOwner,

@@ -1,4 +1,5 @@
-import type { CallerContext, DirectoryEntry } from "../types.js";
+import type { BytePath, CallerContext, DirectoryEntry, MountInfo, RootOptions } from "../types.js";
+import type { MountSpec } from "../public/types.js";
 
 export class UnsupportedFormatError extends Error {
   override readonly name = "UnsupportedFormatError";
@@ -19,14 +20,44 @@ export interface KernelWorkerMountConfig {
   readonly rootMode?: number;
   readonly createMountPoint?: boolean;
   readonly allowSharedMapping?: boolean;
+  readonly noexec?: boolean;
+  readonly nodev?: boolean;
   readonly opfsPort?: MessagePort;
 }
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
   readonly opfsIoWorkerUrl?: string;
-  readonly machineId?: string;
   readonly onBusy?: "error" | "wait";
+  /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
+  readonly tmpfsBytes?: number;
+  /** Backend for diskfs volumes mounted later through `runtime.mounts.mount()`. */
+  readonly diskBackend?: "opfs" | "indexeddb";
+}
+
+/** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
+export interface RemoteObjectRef {
+  readonly handle: number;
+  /** The object's data members (`volume`, `version`, `size`, `identity`, `root`). */
+  readonly props: Readonly<Record<string, RemoteValue>>;
+  /** An async iterator (`readdir`, `watch`), driven with `next` and `return`. */
+  readonly iterator: boolean;
+}
+
+/** One value crossing the kernel boundary: plain data, a kernel object, or read bytes. */
+export type RemoteValue =
+  | { readonly kind: "value"; readonly value: unknown }
+  | { readonly kind: "remote"; readonly ref: RemoteObjectRef }
+  | { readonly kind: "read"; readonly bytes: Uint8Array };
+
+/** Marks an argument that names a page-held proxy, resolved back to its kernel object. */
+export interface RemoteHandleArg {
+  readonly remoteHandle: number;
+}
+
+/** Replaces a caller-owned read buffer: the kernel reads into its own buffer of this length. */
+export interface RemoteReadArg {
+  readonly remoteReadLength: number;
 }
 
 export interface AdmittedGuestLane {
@@ -161,7 +192,57 @@ export type KernelWorkerRequest =
     }
   | { readonly id: number; readonly type: "closeSocketScope"; readonly scopeId: number }
   | { readonly id: number; readonly type: "sync" }
+  | { readonly id: number; readonly type: "drain" }
+  | {
+      readonly id: number;
+      readonly type: "rootOpen";
+      readonly path: BytePath;
+      readonly options?: RootOptions;
+    }
+  | {
+      readonly id: number;
+      readonly type: "objectCall";
+      readonly handle: number;
+      readonly method: string;
+      readonly args: readonly unknown[];
+    }
+  | { readonly id: number; readonly type: "objectRelease"; readonly handle: number }
+  | {
+      readonly id: number;
+      readonly type: "reconcile";
+      readonly volume: string;
+      readonly operation: string;
+    }
+  | { readonly id: number; readonly type: "mountAdd"; readonly spec: MountSpec }
+  | {
+      readonly id: number;
+      readonly type: "mountBind";
+      readonly source: number;
+      readonly at: BytePath;
+      readonly readOnly: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: "mountRemove";
+      readonly mountId: string;
+      readonly detach?: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: "viewPort";
+      readonly port: MessagePort;
+      readonly root?: number;
+      readonly writable: boolean;
+      readonly terminals: readonly { readonly id: string }[];
+      readonly surfaces: readonly { readonly id: string }[];
+    }
   | { readonly id: number; readonly type: "dispose" };
+
+/** Results that change the namespace carry the new mount table for `MountManager.list()`. */
+export interface MountTableResult<T> {
+  readonly value: T;
+  readonly mounts: readonly MountInfo[];
+}
 
 export interface HostWatchNotification {
   readonly type: "watch-event";

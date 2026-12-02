@@ -129,6 +129,8 @@ interface AttachedLaneState {
   frameExpectedState: number;
   cancelController: AbortController | undefined;
   unsubCancel: (() => void) | undefined;
+  /** The request this lane is executing, joined before its detach is acknowledged. */
+  activeTask: Promise<void> | undefined;
 }
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
@@ -261,9 +263,10 @@ export class VfsKernelDispatcher {
     this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
       this.wasiExt.closeProcessWatches(pid);
       for (const state of Array.from(this.attached.values())) {
-        if (state.pid === pid && state.processGeneration === generation) {
-          this.retireLaneState(state, true);
-        }
+        if (state.pid !== pid || state.processGeneration !== generation) continue;
+        this.retireLaneState(state, true);
+        // An exited process keeps no lane registration: its budget slot returns at once.
+        this.supervisor.releaseLane(state.view.laneId);
       }
     });
   }
@@ -293,6 +296,7 @@ export class VfsKernelDispatcher {
       frameExpectedState: LaneState.IDLE,
       cancelController: undefined,
       unsubCancel: undefined,
+      activeTask: undefined,
     };
     state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
       if (!state.active || state.cancelController === undefined) return;
@@ -336,6 +340,24 @@ export class VfsKernelDispatcher {
     const state = this.attached.get(laneId);
     if (!state) return;
     this.retireLaneState(state, true);
+  }
+
+  /**
+   * Release `laneId` and wait for the request it was executing, so an acknowledged detach
+   * proves the lane can no longer mutate kernel state.
+   */
+  async detachLaneSettled(laneId: number): Promise<void> {
+    const task = this.attached.get(laneId)?.activeTask;
+    this.supervisor.releaseLane(laneId);
+    this.detachLane(laneId);
+    await task;
+  }
+
+  /** Wait until every admitted guest request, including ones admitted while waiting, settles. */
+  async drain(): Promise<void> {
+    while (this.inFlightPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightPromises));
+    }
   }
 
   /** Retire all lanes bound to `pid`, mark the process exited, release POSIX locks, and close all FDs. */
@@ -514,9 +536,11 @@ export class VfsKernelDispatcher {
     if (claimed !== LaneState.REQUEST_READY) return;
     state.active = true;
     const task = this.runRequest(state);
+    state.activeTask = task;
     this.inFlightPromises.add(task);
     void task.finally(() => {
       this.inFlightPromises.delete(task);
+      if (state.activeTask === task) state.activeTask = undefined;
     });
   }
 
