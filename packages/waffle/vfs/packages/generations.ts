@@ -1,7 +1,8 @@
+import { encodeBytePath, isDot, isDotDot, joinPathComponents, parseBytePath } from "../bytes.js";
 import { Sha256Hasher } from "../diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { Durability, OpenFile, Publication, RootedFilesystem } from "../public/types.js";
-import type { CommitReceipt, EntryVersion } from "../types.js";
+import type { BytePath, CommitReceipt, EntryVersion } from "../types.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -337,7 +338,7 @@ async function listDirNames(root: RootedFilesystem, path: string): Promise<strin
 
 async function statOrUndefined(
   root: RootedFilesystem,
-  path: string,
+  path: BytePath,
   follow = false,
 ): Promise<Awaited<ReturnType<RootedFilesystem["stat"]>> | undefined> {
   try {
@@ -809,12 +810,18 @@ export class WpkgGenerationManager {
     sym: PackageSymlinkSpec,
     reasons: string[],
   ): Promise<void> {
-    const resolved = sym.path.split("/").slice(0, -1);
-    const remaining = sym.target.split("/");
+    const genPrefix = parseBytePath(encodeBytePath(genPath)).components;
+    const resolved = Array.from(parseBytePath(encodeBytePath(sym.path)).components.slice(0, -1));
+    const parsedInitial = parseBytePath(encodeBytePath(sym.target));
+    if (parsedInitial.absolute) {
+      reasons.push(`symlink-escapes-generation:${sym.path}`);
+      return;
+    }
+    const remaining = Array.from(parsedInitial.components);
     const expansions = { count: 1 };
     while (remaining.length > 0) {
       const keepGoing = await this.stepPublishedSymlinkResolution(
-        genPath,
+        genPrefix,
         sym.path,
         resolved,
         remaining,
@@ -826,16 +833,16 @@ export class WpkgGenerationManager {
   }
 
   private async stepPublishedSymlinkResolution(
-    genPath: string,
+    genPrefix: readonly Uint8Array[],
     linkPath: string,
-    resolved: string[],
-    remaining: string[],
+    resolved: Uint8Array[],
+    remaining: Uint8Array[],
     expansions: { count: number },
     reasons: string[],
   ): Promise<boolean> {
     const seg = remaining.shift()!;
-    if (seg.length === 0 || seg === ".") return true;
-    if (seg === "..") {
+    if (seg.byteLength === 0 || isDot(seg)) return true;
+    if (isDotDot(seg)) {
       if (resolved.length === 0) {
         reasons.push(`symlink-escapes-generation:${linkPath}`);
         return false;
@@ -844,12 +851,12 @@ export class WpkgGenerationManager {
       return true;
     }
     resolved.push(seg);
-    const candidatePath = `${genPath}/${resolved.join("/")}`;
-    const st = await statOrUndefined(this.root, candidatePath, false);
+    const candidateBytes = joinPathComponents(genPrefix.concat(resolved), false);
+    const st = await statOrUndefined(this.root, candidateBytes, false);
     if (!st) return false;
     if (st.kind === "symlink") {
       return this.expandPublishedSymlinkTarget(
-        candidatePath,
+        candidateBytes,
         linkPath,
         resolved,
         remaining,
@@ -866,10 +873,10 @@ export class WpkgGenerationManager {
   }
 
   private async expandPublishedSymlinkTarget(
-    candidatePath: string,
+    candidateBytes: Uint8Array,
     linkPath: string,
-    resolved: string[],
-    remaining: string[],
+    resolved: Uint8Array[],
+    remaining: Uint8Array[],
     expansions: { count: number },
     reasons: string[],
   ): Promise<boolean> {
@@ -878,13 +885,20 @@ export class WpkgGenerationManager {
       reasons.push(`symlink-loop:${linkPath}`);
       return false;
     }
-    const target = dec.decode(await this.root.readlink(candidatePath));
-    if (target.length === 0 || target.includes("\0") || target.startsWith("/")) {
+    const rawTarget = await this.root.readlink(candidateBytes);
+    let parsedTarget: ReturnType<typeof parseBytePath>;
+    try {
+      parsedTarget = parseBytePath(rawTarget);
+    } catch {
+      reasons.push(`symlink-escapes-generation:${linkPath}`);
+      return false;
+    }
+    if (parsedTarget.absolute) {
       reasons.push(`symlink-escapes-generation:${linkPath}`);
       return false;
     }
     resolved.pop();
-    remaining.unshift(...target.split("/"));
+    remaining.unshift(...parsedTarget.components);
     return true;
   }
 

@@ -77,6 +77,7 @@ interface TreeStageLinkContext {
   readonly stagingDriver: TmpfsDriver;
   readonly externalLinks: Map<InodeId, SealedExternalLinkRef>;
   readonly retainedInodes: InodeId[];
+  readonly openIterators: Set<AsyncIterator<readonly DirectoryEntry[]>>;
   runStageOp<T>(fn: () => Promise<T>): Promise<T>;
 }
 
@@ -89,6 +90,7 @@ interface TreeStageInternals {
   readonly stagingEngine: VfsEngine;
   readonly stagingRoot: PublicRootedHandle;
   readonly openFiles: Set<VfsOpenFile>;
+  readonly openIterators: Set<AsyncIterator<readonly DirectoryEntry[]>>;
   readonly externalLinks: Map<InodeId, SealedExternalLinkRef>;
   readonly retainedInodes: InodeId[];
   opChain: Promise<void>;
@@ -507,6 +509,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     await stagingEngine.mount({ at: "/", driver: stagingDriver });
     const innerRoot = await stagingEngine.openRoot("/");
     const openFiles = new Set<VfsOpenFile>();
+    const openIterators = new Set<AsyncIterator<readonly DirectoryEntry[]>>();
     const externalLinks = new Map<InodeId, SealedExternalLinkRef>();
     const retainedInodes: InodeId[] = [];
     const parentDriver = this.internals.driver;
@@ -519,6 +522,7 @@ export class PublicRootedHandle implements RootedFilesystem {
       stagingEngine,
       stagingRoot: undefined as unknown as PublicRootedHandle,
       openFiles,
+      openIterators,
       externalLinks,
       retainedInodes,
       opChain: Promise.resolve(),
@@ -564,6 +568,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         stagingDriver,
         externalLinks,
         retainedInodes,
+        openIterators,
         runStageOp,
       },
     );
@@ -579,7 +584,8 @@ export class PublicRootedHandle implements RootedFilesystem {
         }
         state.state = "sealing";
         await waitForStageDrain();
-        // Close all pre-opened FDs, seal every staging inode, and close the staging root
+        // Close all pre-opened FDs and directory cursors, seal every staging inode, and close the staging root
+        await closeTrackedIterators(state.openIterators);
         await closeTrackedOpenFiles(state.openFiles);
         state.stagingDriver.sealAllInodes();
         await state.stagingRoot.close();
@@ -615,6 +621,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         if (state.state !== "open") return;
         state.state = "aborting";
         await waitForStageDrain();
+        await closeTrackedIterators(state.openIterators);
         await closeTrackedOpenFiles(state.openFiles);
         await state.stagingRoot.close();
         state.state = "aborted";
@@ -1198,9 +1205,14 @@ export class PublicRootedHandle implements RootedFilesystem {
     options?: { readonly pageEntries?: number },
   ): AsyncIterable<readonly DirectoryEntry[]> {
     if (!this.treeStageLinkContext) return this.internals.inner.readdir(path, options);
-    const runOp = this.treeStageLinkContext.runStageOp;
-    const inner = this.internals.inner;
-    return createSerializedReaddirIterable(runOp, inner, path, options);
+    const { runStageOp, openIterators } = this.treeStageLinkContext;
+    return createSerializedReaddirIterable(
+      runStageOp,
+      openIterators,
+      this.internals.inner,
+      path,
+      options,
+    );
   }
 
   watch(options?: {
@@ -1291,30 +1303,67 @@ export class PublicRootedHandle implements RootedFilesystem {
   }
 }
 
-async function collectReaddirPages(
+function createSerializedReaddirIterator(
+  runOp: <T>(fn: () => Promise<T>) => Promise<T>,
+  openIterators: Set<AsyncIterator<readonly DirectoryEntry[]>>,
   inner: VfsRootedFilesystem,
   path: BytePath,
   options?: { readonly pageEntries?: number },
-): Promise<(readonly DirectoryEntry[])[]> {
-  const collected: (readonly DirectoryEntry[])[] = [];
-  for await (const page of inner.readdir(path, options)) {
-    collected.push(page);
-  }
-  return collected;
+): AsyncIterator<readonly DirectoryEntry[]> {
+  let innerIter: AsyncIterator<readonly DirectoryEntry[]> | undefined;
+  let closed = false;
+  const pullOnePage = (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
+    if (!innerIter) {
+      innerIter = inner.readdir(path, options)[Symbol.asyncIterator]();
+      openIterators.add(innerIter);
+    }
+    return innerIter.next();
+  };
+  const closeIter = async (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
+    if (closed) return { value: undefined, done: true };
+    closed = true;
+    if (!innerIter) return { value: undefined, done: true };
+    const it = innerIter;
+    innerIter = undefined;
+    openIterators.delete(it);
+    await it.return?.().catch(() => {});
+    return { value: undefined, done: true };
+  };
+  return {
+    async next(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+      if (closed) return { value: undefined, done: true };
+      const step = await runOp(pullOnePage);
+      if (step.done) await closeIter();
+      return step;
+    },
+    return: closeIter,
+    async throw(err?: unknown): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+      await closeIter();
+      throw err;
+    },
+  };
 }
 
 function createSerializedReaddirIterable(
   runOp: <T>(fn: () => Promise<T>) => Promise<T>,
+  openIterators: Set<AsyncIterator<readonly DirectoryEntry[]>>,
   inner: VfsRootedFilesystem,
   path: BytePath,
   options?: { readonly pageEntries?: number },
 ): AsyncIterable<readonly DirectoryEntry[]> {
   return {
-    async *[Symbol.asyncIterator](): AsyncIterator<readonly DirectoryEntry[]> {
-      const pages = await runOp(() => collectReaddirPages(inner, path, options));
-      for (const page of pages) yield page;
-    },
+    [Symbol.asyncIterator]: () =>
+      createSerializedReaddirIterator(runOp, openIterators, inner, path, options),
   };
+}
+
+async function closeTrackedIterators(
+  openIterators: Set<AsyncIterator<readonly DirectoryEntry[]>>,
+): Promise<void> {
+  for (const iter of Array.from(openIterators)) {
+    openIterators.delete(iter);
+    await iter.return?.().catch(() => {});
+  }
 }
 
 function finishSealedTreePublish(sealed: SealedTreeInternals): void {
