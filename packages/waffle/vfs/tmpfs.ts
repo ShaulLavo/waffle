@@ -465,6 +465,35 @@ export class TmpfsDriver implements FilesystemDriver {
     node.ctimeNs = nowNs();
   }
 
+  /** Internal owner-authorized metadata/seal restore for archive import & sealed publish (§16.2). */
+  restoreArchiveMetadata(
+    inode: InodeId,
+    meta: {
+      readonly mode: number;
+      readonly uid: number;
+      readonly gid: number;
+      readonly atimeNs: bigint;
+      readonly mtimeNs: bigint;
+      readonly ctimeNs: bigint;
+      readonly inodeSeal: boolean;
+      readonly treeSeal: boolean;
+    },
+  ): void {
+    const node = this.requireInode(inode);
+    if (meta.treeSeal && node.kind !== "directory") {
+      throw new VfsErrnoError(Errno.EINVAL, "treeSeal is only valid on directories");
+    }
+    node.mode = meta.mode & 0o7777;
+    node.uid = meta.uid >>> 0;
+    node.gid = meta.gid >>> 0;
+    node.atimeNs = meta.atimeNs;
+    node.mtimeNs = meta.mtimeNs;
+    node.ctimeNs = meta.ctimeNs;
+    node.inodeSealed = meta.inodeSeal;
+    node.treeSealed = meta.treeSeal;
+    node.metadataSeq++;
+  }
+
   async release(): Promise<void> {
     if (this.released) return;
     this.released = true;

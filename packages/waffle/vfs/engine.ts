@@ -339,6 +339,11 @@ export class VfsEngine {
     return Array.from(this.mounts.values(), (node) => this.toMountInfo(node));
   }
 
+  /** Internal lookup of the backing driver for an active mount ID. */
+  getDriverForMount(id: MountId): FilesystemDriver | undefined {
+    return this.mounts.get(id)?.driver;
+  }
+
   /** Boot standard ephemeral layout with reverse-order unwind on failure. */
   async mountDefaultEphemeral(options?: {
     readonly procfs?: ProcfsDriver;

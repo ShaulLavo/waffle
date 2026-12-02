@@ -1,0 +1,403 @@
+import { Sha256Hasher } from "../diskfs/crc32.js";
+import type { ArchiveLimits } from "../public/types.js";
+import {
+  BLOCK_SIZE,
+  ROOT_CALLER,
+  type DirectoryCursor,
+  type DirectoryEntry,
+  type FilesystemDriver,
+  type InodeId,
+  type InodeRecord,
+} from "../types.js";
+import {
+  ARCHIVE_FORMAT_V1,
+  ARCHIVE_MAGIC,
+  ARCHIVE_MAX_DATA_CHUNK_BYTES,
+  ArchiveError,
+  bytesToHexLower,
+  encodeDataFrame,
+  encodeDirectoryFrame,
+  encodeEndFrame,
+  encodeFifoFrame,
+  encodeFileEndFrame,
+  encodeFileFrame,
+  encodeHardlinkFrame,
+  encodeHoleFrame,
+  encodeManifestFrame,
+  encodeSymlinkFrame,
+  resolveArchiveLimits,
+  type ArchiveMetadata,
+} from "./format.js";
+
+export interface ArchiveExportSource {
+  readonly driver: FilesystemDriver;
+  readonly sourceUuid: string;
+  readonly commit: bigint;
+}
+
+export interface ArchiveExportOptions {
+  readonly signal?: AbortSignal;
+  readonly limits?: Partial<ArchiveLimits>;
+}
+
+interface DirFrameState {
+  readonly sourceIno: InodeId;
+  readonly archiveId: bigint;
+  cursor: DirectoryCursor | undefined;
+  batch: readonly DirectoryEntry[];
+  batchIndex: number;
+  done: boolean;
+}
+
+const PAGES_PER_READ_BATCH = Math.floor(ARCHIVE_MAX_DATA_CHUNK_BYTES / BLOCK_SIZE); // 15 * 4096 = 61,440 <= 65,520
+
+export function exportWorkspaceArchive(
+  source: ArchiveExportSource,
+  options: ArchiveExportOptions = {},
+): ReadableStream<Uint8Array> {
+  const limits = resolveArchiveLimits(options.limits);
+  const signal = options.signal;
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const hasher = new Sha256Hasher();
+      const emit = (chunk: Uint8Array, hashIt = true): void => {
+        checkAborted(signal);
+        if (hashIt) hasher.update(chunk);
+        controller.enqueue(chunk);
+      };
+
+      try {
+        checkAborted(signal);
+        const state: ExportState = {
+          driver: source.driver,
+          limits,
+          signal,
+          emit,
+          seenNonDir: new Map<InodeId, bigint>(),
+          nextArchiveId: 1n,
+          entries: 0n,
+          inodes: 0n,
+          logicalBytes: 0n,
+          storedBytes: 0n,
+        };
+
+        emit(ARCHIVE_MAGIC);
+        emit(
+          encodeManifestFrame({
+            format: ARCHIVE_FORMAT_V1,
+            sourceUuid: source.sourceUuid,
+            features: 0,
+            commit: source.commit,
+          }),
+        );
+
+        const rootRec = await source.driver.getattr(ROOT_CALLER, source.driver.rootInode);
+        if (rootRec.kind !== "directory") {
+          throw new ArchiveError("INVALID_ORDER", "Source root inode is not a directory");
+        }
+        const rootArchiveId = allocateInodeId(state);
+        countEntry(state);
+        emit(
+          encodeDirectoryFrame({
+            inodeId: rootArchiveId,
+            parentId: 0n,
+            name: new Uint8Array(0),
+            metadata: recordToArchiveMetadata(rootRec),
+          }),
+        );
+
+        const stack: DirFrameState[] = [
+          {
+            sourceIno: rootRec.ino,
+            archiveId: rootArchiveId,
+            cursor: undefined,
+            batch: [],
+            batchIndex: 0,
+            done: false,
+          },
+        ];
+
+        await walkAndEmitTree(state, stack);
+
+        const sha256 = bytesToHexLower(hasher.digest());
+        emit(
+          encodeEndFrame({
+            entries: state.entries,
+            inodes: state.inodes,
+            logicalBytes: state.logicalBytes,
+            storedBytes: state.storedBytes,
+            sha256,
+          }),
+          false,
+        );
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+}
+
+interface ExportState {
+  readonly driver: FilesystemDriver;
+  readonly limits: ArchiveLimits;
+  readonly signal: AbortSignal | undefined;
+  readonly emit: (chunk: Uint8Array, hashIt?: boolean) => void;
+  readonly seenNonDir: Map<InodeId, bigint>;
+  nextArchiveId: bigint;
+  entries: bigint;
+  inodes: bigint;
+  logicalBytes: bigint;
+  storedBytes: bigint;
+}
+
+async function walkAndEmitTree(state: ExportState, stack: DirFrameState[]): Promise<void> {
+  while (stack.length > 0) {
+    checkAborted(state.signal);
+    const top = stack[stack.length - 1]!;
+    if (top.batchIndex >= top.batch.length) {
+      if (top.done) {
+        stack.pop();
+        continue;
+      }
+      const page = await state.driver.readDirectory(
+        ROOT_CALLER,
+        top.sourceIno,
+        top.cursor ?? {},
+        128,
+      );
+      top.batch = page.entries;
+      top.batchIndex = 0;
+      top.cursor = page.nextCursor;
+      top.done = page.done;
+      if (top.batch.length === 0) continue;
+    }
+    const entry = top.batch[top.batchIndex++]!;
+    await emitDirectoryChild(state, top.archiveId, entry, stack);
+  }
+}
+
+async function emitDirectoryChild(
+  state: ExportState,
+  parentArchiveId: bigint,
+  entry: DirectoryEntry,
+  stack: DirFrameState[],
+): Promise<void> {
+  const rec = await state.driver.getattr(ROOT_CALLER, entry.ino);
+  if (rec.kind === "directory") {
+    const dirId = allocateInodeId(state);
+    countEntry(state);
+    state.emit(
+      encodeDirectoryFrame({
+        inodeId: dirId,
+        parentId: parentArchiveId,
+        name: entry.name,
+        metadata: recordToArchiveMetadata(rec),
+      }),
+    );
+    stack.push({
+      sourceIno: rec.ino,
+      archiveId: dirId,
+      cursor: undefined,
+      batch: [],
+      batchIndex: 0,
+      done: false,
+    });
+    return;
+  }
+
+  if (rec.kind !== "file" && rec.kind !== "symlink" && rec.kind !== "fifo") {
+    throw new ArchiveError(
+      "UNSUPPORTED_ENTRY",
+      `Unsupported persistent entry type '${rec.kind}' in workspace export`,
+    );
+  }
+
+  const priorId = state.seenNonDir.get(rec.ino);
+  if (priorId !== undefined) {
+    countEntry(state);
+    state.emit(
+      encodeHardlinkFrame({
+        parentId: parentArchiveId,
+        name: entry.name,
+        targetInodeId: priorId,
+      }),
+    );
+    return;
+  }
+
+  const archiveId = allocateInodeId(state);
+  state.seenNonDir.set(rec.ino, archiveId);
+  countEntry(state);
+
+  if (rec.kind === "symlink") {
+    const link = await state.driver.readlink(ROOT_CALLER, rec.ino);
+    state.emit(
+      encodeSymlinkFrame({
+        inodeId: archiveId,
+        parentId: parentArchiveId,
+        name: entry.name,
+        metadata: recordToArchiveMetadata(rec),
+        target: link.target,
+      }),
+    );
+    return;
+  }
+
+  if (rec.kind === "fifo") {
+    state.emit(
+      encodeFifoFrame({
+        inodeId: archiveId,
+        parentId: parentArchiveId,
+        name: entry.name,
+        metadata: recordToArchiveMetadata(rec),
+      }),
+    );
+    return;
+  }
+
+  await emitRegularFile(state, archiveId, parentArchiveId, entry.name, rec);
+}
+
+async function emitRegularFile(
+  state: ExportState,
+  archiveId: bigint,
+  parentArchiveId: bigint,
+  name: Uint8Array,
+  rec: InodeRecord,
+): Promise<void> {
+  const revision = await state.driver.captureRevision(ROOT_CALLER, rec.ino);
+  try {
+    const size = revision.size;
+    if (state.logicalBytes + size > state.limits.maxLogicalBytes) {
+      throw new ArchiveError("LIMIT_EXCEEDED", "Archive maxLogicalBytes exceeded during export");
+    }
+    state.logicalBytes += size;
+    state.emit(
+      encodeFileFrame({
+        inodeId: archiveId,
+        parentId: parentArchiveId,
+        name,
+        metadata: recordToArchiveMetadata(rec),
+        size,
+      }),
+    );
+    await streamFilePayload(state, archiveId, revision, size);
+    state.emit(encodeFileEndFrame({ inodeId: archiveId, finalOffset: size }));
+  } finally {
+    state.driver.releaseRevision(revision);
+  }
+}
+
+async function streamFilePayload(
+  state: ExportState,
+  archiveId: bigint,
+  revision: Awaited<ReturnType<FilesystemDriver["captureRevision"]>>,
+  size: bigint,
+): Promise<void> {
+  const totalPages = Number((size + BigInt(BLOCK_SIZE - 1)) / BigInt(BLOCK_SIZE));
+  let offset = 0n;
+  let pendingHoleStart: bigint | undefined;
+  let pendingHoleLen = 0n;
+  let pageCursor = 0;
+
+  const flushHole = (): void => {
+    if (pendingHoleStart === undefined || pendingHoleLen === 0n) return;
+    state.emit(encodeHoleFrame(archiveId, pendingHoleStart, pendingHoleLen));
+    pendingHoleStart = undefined;
+    pendingHoleLen = 0n;
+  };
+
+  while (pageCursor < totalPages) {
+    checkAborted(state.signal);
+    const batchCount = Math.min(PAGES_PER_READ_BATCH, totalPages - pageCursor);
+    const pages = await state.driver.readPages(revision, BigInt(pageCursor), batchCount);
+    let dataStartOffset = -1n;
+    const dataChunks: Uint8Array[] = [];
+    let dataBytes = 0;
+
+    const flushData = (): void => {
+      if (dataBytes === 0 || dataStartOffset < 0n) return;
+      const merged = mergeChunks(dataChunks, dataBytes);
+      if (state.storedBytes + BigInt(merged.byteLength) > state.limits.maxStoredBytes) {
+        throw new ArchiveError("LIMIT_EXCEEDED", "Archive maxStoredBytes exceeded during export");
+      }
+      state.storedBytes += BigInt(merged.byteLength);
+      state.emit(encodeDataFrame(archiveId, dataStartOffset, merged));
+      dataStartOffset = -1n;
+      dataChunks.length = 0;
+      dataBytes = 0;
+    };
+
+    for (let i = 0; i < pages.length; i++) {
+      const remaining = size - offset;
+      const sliceLen = remaining < BigInt(BLOCK_SIZE) ? Number(remaining) : BLOCK_SIZE;
+      const slice = pages[i]!.subarray(0, sliceLen);
+      if (isAllZero(slice)) {
+        flushData();
+        pendingHoleStart = pendingHoleStart ?? offset;
+        pendingHoleLen += BigInt(sliceLen);
+      } else {
+        flushHole();
+        dataStartOffset = dataStartOffset < 0n ? offset : dataStartOffset;
+        dataChunks.push(slice);
+        dataBytes += sliceLen;
+      }
+      offset += BigInt(sliceLen);
+    }
+    flushData();
+    pageCursor += batchCount;
+  }
+  flushHole();
+}
+
+function mergeChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+function isAllZero(buf: Uint8Array): boolean {
+  for (let i = 0; i < buf.byteLength; i++) {
+    if (buf[i] !== 0) return false;
+  }
+  return true;
+}
+
+function allocateInodeId(state: ExportState): bigint {
+  const id = state.nextArchiveId++;
+  state.inodes++;
+  return id;
+}
+
+function countEntry(state: ExportState): void {
+  state.entries++;
+  if (state.entries > BigInt(state.limits.maxEntries)) {
+    throw new ArchiveError("LIMIT_EXCEEDED", "Archive maxEntries exceeded during export");
+  }
+}
+
+function recordToArchiveMetadata(rec: InodeRecord): ArchiveMetadata {
+  return {
+    mode: rec.mode & 0o7777,
+    uid: rec.uid >>> 0,
+    gid: rec.gid >>> 0,
+    atimeNs: rec.atimeNs,
+    mtimeNs: rec.mtimeNs,
+    ctimeNs: rec.ctimeNs,
+    inodeSeal: rec.inodeSealed,
+    treeSeal: rec.treeSealed,
+  };
+}
+
+function checkAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new ArchiveError("ABORTED", "Archive export aborted");
+  }
+}
