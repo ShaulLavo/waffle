@@ -1,1091 +1,824 @@
 import { validateMachineId } from "../core/devices.js";
-import { FILESYSTEM_REQUEST_LIMITS, type FilesystemRequestPool } from "../fs/request-memory.js";
-import {
-  localMemory,
-  localPublication,
-  type PublicationConfiguration,
-} from "../fs/publication-internal.js";
-import { MemoryBudget } from "../fs/shared/memory-budget.js";
-import type { OperationBinding } from "./operations/protocol.js";
-import {
-  RuntimeFilesystemWatches,
-  noWatchCallbacks,
-  type FilesystemWatchHandle,
-  type FilesystemWatchOptions,
-} from "../fs/watch/runtime-watch.js";
-import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
-import {
-  isRevoked,
-  mergeSegmentDirectories,
-  CONNECTION_SHARED_BYTES,
-  DEFAULT_SHARED_MAX_BYTES,
-  MAX_CONNECTION_OWNERS,
-  SHARED_SEGMENT_BYTES,
-  FilesystemError,
-  createFilesystemConnection,
-  createFilesystemIdentity,
-  createProcessFilesystemIdentity,
-  connectFilesystemIdentity,
-  revokeFilesystemService,
-  revokeFilesystem,
-  reapFilesystem,
-  waitForFilesystemQuiescence,
-  type FilesystemIdentity,
-  type FilesystemConnection,
-} from "../fs/protocol.js";
-import { mutationValue, type PublicationAdmission } from "../fs/publication.js";
-import {
-  reportRuntimeStartup,
-  isWorkerStartupMessage,
-  type RuntimeStartupObserver,
-} from "../fs/startup.js";
-import { createWorkspaceVfs } from "../fs/workspace/workspace.js";
-import type { WorkspaceVfs } from "../fs/workspace/workspace-types.js";
-import { FilesystemClient, resolveWriteFileMode, type WriteFileMode } from "../fs/client.js";
-import { rootedBinding } from "../fs/rooted.js";
-import {
-  rootedFilesystem,
-  rootedResult,
-  type PathStat,
-  type RootedFilesystem,
-  type StatOptions,
-} from "../fs/rooted-api.js";
-import { FilesystemWatch } from "../fs/watch.js";
-export type { PathStat, StatOptions } from "../fs/rooted-api.js";
-import {
-  FileSizeLimitError,
-  isReadFileLimitExceeded,
-  validateMaxBytesOption,
-  type ReadFileOptions,
-} from "../fs/read-file.js";
-export { FileSizeLimitError, type ReadFileOptions } from "../fs/read-file.js";
+import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
+import { normalize } from "../core/path.js";
+import { allocateSharedControl } from "../memory/control.js";
+import type { Headroom, RuntimeReservations } from "../memory/reservations.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import {
   DurableWriteError,
-  WRITE_FILE_DURABLE,
-  type DurableWriteOutcome,
+  FileSizeLimitError,
+  UnsupportedFormatError,
+  VfsError,
+  allocateVfsIdentity,
+  createIdentityAllocator,
+  createOwnerStatesBuffer,
+  createSiblingVfsIdentity,
+  fsErrno,
+  getVfsDescriptor,
+  isVfsIdentityRevoked,
+  reapVfsIdentity,
+  revokeVfsIdentity,
+  waitForVfsQuiescence,
+  wakeVfsLaneLost,
   type DurableWriteReceipt,
-} from "../fs/durable-write.js";
+  type FilesystemWatchHandle,
+  type FilesystemWatchOptions,
+  type ReadFileOptions,
+  type RuntimeStartupObserver,
+  type VfsConnection,
+  type VfsDescriptor,
+  type VfsIdentity,
+  type WriteFileMode,
+  type WriteFileOptions,
+} from "../vfs/runtime-bridge.js";
+import type { PathStat as VfsPathStat } from "../vfs/types.js";
+import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
+import type { OperationBinding } from "./operations/protocol.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
-export type { WriteFileMode } from "../fs/client.js";
-export { type DurableWriteReceipt } from "../fs/durable-write.js";
+export interface StatOptions {
+  readonly follow?: boolean;
+}
 
-import { vfsImplementation } from "../fs/vfs-internal.js";
-import {
-  resolveVfs,
-  VfsError,
-  type VfsDescriptor,
-  type VfsErrorCode,
-  type VfsSelection,
-  type VfsWhenBusy,
-} from "../fs/vfs.js";
-export { VfsError } from "../fs/vfs.js";
-export type { VfsDescriptor } from "../fs/vfs.js";
+export interface PathStat {
+  readonly kind: "file" | "dir" | "socket" | "symlink";
+  readonly ino: number;
+  readonly nlink: number;
+  readonly size: number;
+  readonly atime: number;
+  readonly mtime: number;
+  readonly ctime: number;
+  readonly mode: number;
+  /** The link text when `kind` is `"symlink"`. */
+  readonly target?: string;
+}
 
 export interface DirectoryHandleLease {
-  readonly handle: import("../core/filesystem.js").FileHandle;
+  readonly handle: FileHandle;
   release(): void;
 }
+
+/** @public Lifecycle status reported by the shared filesystem state observer. */
 export type SharedFilesystemStatus = "opening" | "waiting" | "ready" | "failed" | "disposed";
+
 export interface SharedFilesystemState {
   readonly status: SharedFilesystemStatus;
   readonly error?: Error;
-  /** Monotonic time in the page's time origin, recorded by the worker at lock grant. */
   readonly lockGrantedAt?: number;
 }
+
 export type SharedFilesystemStateObserver = (
   state: SharedFilesystemState,
 ) => void | PromiseLike<void>;
 
-export interface SharedFilesystemOptions {
-  mode?: VfsSelection["mode"];
-  whenBusy?: VfsWhenBusy;
-  /** Allocate all-writer namespace history before the filesystem worker starts. */
-  workspace?: boolean;
-  [localPublication]?: PublicationConfiguration;
-  [localMemory]?: MemoryBudget;
-  worker?: WorkerSource;
-  name?: string;
-  /** Optional explicit 32-char lowercase hex machine-id(5) served via virtual `/etc/machine-id`. */
-  machineId?: string;
-  /** Called when state changes or the workspace lock is first granted. */
-  onStateChange?: SharedFilesystemStateObserver;
-}
+/** @public Storage engine selector for the runtime filesystem root. */
+export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto";
 
-const defaultFilesystemWorker = () =>
-  new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
+export interface SharedFilesystemOptions {
+  /** Storage engine for `/`: `"opfs"`, `"indexeddb"`, `"memory"`, or `"auto"` (default `"memory"`). */
+  readonly storage?: StorageKind;
+  /** Persistent workspace identifier (used when `storage` is `"opfs"` or `"indexeddb"`). */
+  readonly name?: string;
+  /** Behavior when another live owner holds the persistent workspace lease. */
+  readonly onBusy?: "error" | "wait";
+  /** Custom worker source (URL, string, or factory) for the VFS Kernel Worker. */
+  readonly worker?: WorkerSource;
+  /** Optional explicit 32-char lowercase hex machine-id(5) served via `/etc/machine-id`. */
+  readonly machineId?: string;
+  /** Called whenever lifecycle state changes. */
+  readonly onStateChange?: SharedFilesystemStateObserver;
+}
 
 export type ResolvedEntry = { readonly path: string } & (
   | { readonly kind: "file" | "dir" | "socket" }
   | { readonly kind: "symlink"; readonly target: string }
 );
-/** Times in whole milliseconds since 1970. */
+
 interface EntryStat {
   ino: number;
   mtime: number;
   ctime: number;
 }
+
 type LeafEntry = EntryStat &
   ({ kind: "file" } | { kind: "socket" } | { kind: "symlink"; target: string });
+
 export interface RemoveCondition {
-  /** Remove only a regular file whose bytes equal these. */
   readonly ifContent: Uint8Array;
 }
+
 export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
-/** @public Message shown when another tab takes ownership of a workspace. */
-export const WORKSPACE_TAKEN_OVER =
-  "This workspace was opened in another tab. Reload to continue here.";
-/** @public Message shown when a workspace takeover loses uncommitted changes. */
-export const UNSAVED_CHANGES_LOST =
-  "Unsaved changes in this tab weren't kept. Copy them before reloading.";
-/** Keep concurrent host requests well below the transport outstanding quota so overflow `take`
- * follow-ups (up to one per active call) and concurrent workspace/watch traffic never exhaust it. */
-const MAX_CONCURRENT_REQUESTS = Math.max(1, Math.floor(FILESYSTEM_REQUEST_LIMITS.outstanding / 4));
-function workerError(data: unknown): Error | undefined {
-  if (
-    !data ||
-    typeof data !== "object" ||
-    !("type" in data) ||
-    data.type !== "filesystem-error" ||
-    !("message" in data) ||
-    typeof data.message !== "string"
-  )
-    return;
-  const detail = data as { name?: string; code?: VfsErrorCode; vfs?: string };
-  const error =
-    detail.name === "VfsError" && detail.code && typeof detail.vfs === "string"
-      ? new VfsError(detail.code, detail.vfs, data.message)
-      : new Error(`Filesystem worker failed: ${data.message}`);
-  if (detail.name) Object.assign(error, { name: detail.name });
-  if (detail.code) Object.assign(error, { code: detail.code });
-  if ("stack" in data && typeof data.stack === "string")
-    error.stack = `${error.message}\n${data.stack}`;
-  return error;
-}
-function cleanupAfterFailure(actions: readonly (() => void)[]): void {
-  for (const cleanup of actions) {
-    try {
-      cleanup();
-    } catch {}
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+const defaultFilesystemWorker = (): Worker =>
+  new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
+
+function resolveStorageKind(requested: StorageKind | undefined): "opfs" | "indexeddb" | "memory" {
+  if (requested === "opfs" || requested === "indexeddb" || requested === "memory") {
+    return requested;
   }
+  if (requested === "auto") {
+    if (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function") {
+      return "opfs";
+    }
+    if (typeof indexedDB !== "undefined") return "indexeddb";
+  }
+  return "memory";
 }
-/** Page-side API: never blocks the UI thread and owns no tree. Mutations complete in memory;
- * drain orders service requests, while flush checkpoints their data and metadata to storage.
- * Operations issued during opening/waiting remain pending until ownership and recovery finish.
+
+function deriveOpfsWorker(source: WorkerSource | undefined): {
+  readonly worker?: Worker;
+  readonly port?: MessagePort;
+} {
+  let url: URL | undefined;
+  if (typeof source === "string") {
+    url = new URL(source, globalThis.location?.href ?? import.meta.url);
+  } else if (source instanceof URL) {
+    url = new URL(source.href);
+  } else if (source === undefined) {
+    url = new URL("./fs-worker.ts", import.meta.url);
+  }
+  if (!url) return {};
+  url.hash = "#opfs-io";
+  const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
+  const channel = new MessageChannel();
+  worker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
+  return { worker, port: channel.port1 };
+}
+
+/** A memory root has no workspace identity to derive from: it gets one random id for its
+ * lifetime, shared by every lane (docs/host-abi.md). */
+function machineIdFor(
+  explicit: string | undefined,
+  storage: "opfs" | "indexeddb" | "memory",
+): string | undefined {
+  if (explicit !== undefined) return validateMachineId(explicit);
+  if (storage !== "memory") return undefined;
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
+  if (kind === "directory") return "dir";
+  if (kind === "symlink") return "symlink";
+  if (kind === "socket") return "socket";
+  return "file";
+}
+
+function toPublicPathStat(st: VfsPathStat): PathStat {
+  return {
+    kind: mapKind(st.kind),
+    ino: Number(st.ino),
+    nlink: Number(st.nlink),
+    size: Number(st.size),
+    atime: Number(st.atimeNs / 1_000_000n),
+    mtime: Number(st.mtimeNs / 1_000_000n),
+    ctime: Number(st.ctimeNs / 1_000_000n),
+    mode: st.mode,
+  };
+}
+
+function normalizeError(err: unknown, storage: string): Error {
+  if (err instanceof UnsupportedFormatError) {
+    return new VfsError("UNSUPPORTED_FORMAT", storage, err.message, { cause: err });
+  }
+  if (err instanceof VfsError) return err;
+  if (isVfsErrnoError(err) && err.errno === Errno.EBUSY) {
+    return new VfsError("WORKSPACE_BUSY", storage, err.message, { cause: err });
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function parentDirOf(path: string): string {
+  const norm = normalize(path);
+  const idx = norm.lastIndexOf("/");
+  if (idx <= 0) return "/";
+  return norm.slice(0, idx);
+}
+
+/**
+ * Page-side async filesystem façade backed by the authoritative `VfsKernelWorker`.
+ * Owns no filesystem tree on the main thread; every mutation and guest lane routes
+ * through the single kernel owner worker.
  */
 export class SharedFilesystem {
-  readonly client: FilesystemClient;
   readonly vfs: VfsDescriptor;
-  readonly workspace: WorkspaceVfs | undefined;
-  private worker: Worker;
-  private writes: Promise<unknown> = Promise.resolve();
-  private activeRequests = 0;
-  private requestWaiters: (((acquired: boolean) => void) | undefined)[] = [];
-  private requestWaiterHead = 0;
-  private socketAttachments = new Set<(error: Error) => void>();
-  private fatal: Error | undefined;
-  private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
-  private watches?: RuntimeFilesystemWatches;
-  private readonly readyWaiters = new Set<(state: SharedFilesystemState) => void>();
-  private startupComplete = false;
-  private cancellableStartup = false;
-  private stopped = false;
-  private readonly requestPool: FilesystemRequestPool;
-  private clientStopped = false;
-  private disposal?: Promise<void>;
-  private finishDisposal?: (error?: Error, released?: boolean) => void;
-  private _ownershipRetained = false;
+  readonly host: VfsWorkerHostClient;
+  readonly rootIdentity: VfsIdentity;
+  readonly machineId: string | undefined;
   ownershipLost = false;
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
+
+  private readonly allocator = createIdentityAllocator();
+  private readonly ownerStates = createOwnerStatesBuffer();
+  private readonly rootRevocation = allocateSharedControl(4);
+  private readonly ownerEpoch = 1;
+  private readonly readyPromise: Promise<void>;
+  private readonly opfsIoWorker: Worker | undefined;
+  private readonly kernelWorker: Worker;
+  private readonly activeWatches = new Set<() => void>();
+  private readonly siblingLanes = new Map<number, Set<VfsIdentity>>();
+  private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
+  private disposed = false;
+  private fatal: Error | undefined;
+  private disposal: Promise<void> | undefined;
+
   constructor(
     options: SharedFilesystemOptions = {},
     onStartupStage?: RuntimeStartupObserver,
-    reservations?: RuntimeReservations,
+    _reservations?: RuntimeReservations,
   ) {
-    const explicitMachineId =
-      options.machineId !== undefined ? validateMachineId(options.machineId) : undefined;
-    const projectionBudget = options[localMemory];
-    if (projectionBudget !== undefined && !(projectionBudget instanceof MemoryBudget))
-      throw new TypeError("localMemory requires a same-realm MemoryBudget");
-    if (projectionBudget !== undefined && options.workspace !== true)
-      throw new TypeError("localMemory requires workspace: true");
-    const selection = resolveVfs(options, Reflect.get(options, vfsImplementation));
-    if (options.workspace === true && selection.whenBusy === "attach")
-      throw new VfsError(
-        "INVALID_VFS_SETTINGS",
-        selection.descriptor.implementation,
-        'workspace: true cannot be combined with whenBusy: "attach"',
-      );
-    this.vfs = selection.descriptor;
+    const storage = resolveStorageKind(options.storage);
+    this.machineId = machineIdFor(options.machineId, storage);
     this.onStateChange = options.onStateChange;
-    this.cancellableStartup = this.vfs.persistent;
-    const construction = reservations
-      ? {
-          shared: reservations.buffer("filesystem-root", {
-            kind: "fixed-buffer" as const,
-            length: bytes(CONNECTION_SHARED_BYTES),
-          }),
-          arenas: reservations.arenas,
-          allocateShared: (length: number, maximum?: number) =>
-            reservations.buffer(
-              length === MAX_CONNECTION_OWNERS * 4 ? "owner-states" : "control",
-              maximum !== undefined && maximum !== length
-                ? {
-                    kind: "growable-buffer" as const,
-                    initial: length,
-                    maximum: bytes(maximum),
-                  }
-                : { kind: "fixed-buffer" as const, length: bytes(length) },
-            ),
-          allocatePublication: (length: number) =>
-            reservations.buffer("workspace-publication", {
-              kind: "fixed-buffer" as const,
-              length: bytes(length),
-            }),
-        }
-      : undefined;
-    // The filesystem owner builds data segments later, in its own agent, where this page's
-    // ledger cannot see them. Admit the whole advertised extra capacity now, once, in the place
-    // the segment buffers used to be charged: after the root and before any consumer starts.
-    const withdrawCapacity =
-      construction && reservations
-        ? reservations.dataCapacity(
-            construction.shared,
-            bytes(DEFAULT_SHARED_MAX_BYTES - SHARED_SEGMENT_BYTES),
-          )
-        : undefined;
-    // Allocate transport before starting a consumer, and own both endpoints until transfer.
-    const connection = this.createConnection(options, construction, withdrawCapacity);
-    this.requestPool = connection.pool;
-    let worker: Worker | undefined;
-    let client: FilesystemClient | undefined;
-    let transferred = false;
+    this.vfs = getVfsDescriptor(storage);
+    const workspace = options.name ?? "waffle-workspace";
+    // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
+    this.rootIdentity = this.createIdentity();
+    const opfsSpawn = storage === "opfs" ? deriveOpfsWorker(options.worker) : {};
+    this.opfsIoWorker = opfsSpawn.worker;
+    const rootMount: KernelWorkerMountConfig =
+      storage === "memory"
+        ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
+        : {
+            at: "/",
+            type: "diskfs",
+            workspace,
+            backend: storage,
+            ...(opfsSpawn.port ? { opfsPort: opfsSpawn.port } : {}),
+          };
+    const mounts: readonly KernelWorkerMountConfig[] = [
+      rootMount,
+      {
+        at: "/run",
+        type: "tmpfs",
+        rootMode: 0o755,
+        createMountPoint: true,
+        allowSharedMapping: true,
+      },
+      { at: "/proc", type: "procfs", createMountPoint: true },
+      { at: "/dev", type: "devfs", createMountPoint: true },
+    ];
+    let worker: Worker;
     try {
-      this.worker = worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
-      reportRuntimeStartup(onStartupStage, "filesystem-worker-created");
-      this.client = client = new FilesystemClient(connection.client, {
-        connect: (identity) => this.connect(identity),
-      });
-      if (explicitMachineId !== undefined) client.shared.setMachineId(explicitMachineId);
-      this.workspace = options.workspace ? createWorkspaceVfs(client, projectionBudget) : undefined;
-      worker.addEventListener("message", (event) => this.receiveMessage(event, onStartupStage));
-      worker.addEventListener("error", (event) => {
-        event.preventDefault();
-        const error = new Error(`Filesystem worker failed: ${event.message || "uncaught error"}`);
-        if (this.disposal) this.finishDisposal?.(error);
-        else this.fail(error);
-      });
-      worker.addEventListener("messageerror", () => {
-        const error = new Error("Filesystem worker message could not be decoded");
-        if (this.disposal) this.finishDisposal?.(error);
-        else this.fail(error);
-      });
-      const message: {
-        connect: FilesystemConnection;
-        name?: string;
-        machineId?: string;
-        mode: VfsDescriptor["mode"];
-        implementation: VfsDescriptor["implementation"];
-        whenBusy?: "takeover" | "wait" | "attach";
-        observeStartup?: true;
-      } = {
-        connect: connection.server,
-        name: options.name,
-        machineId: explicitMachineId,
-        mode: this.vfs.mode,
-        implementation: this.vfs.implementation,
-        whenBusy: selection.whenBusy,
-      };
-      if (onStartupStage) message.observeStartup = true;
-      reportRuntimeStartup(onStartupStage, "filesystem-connect-requested");
-      transferred = this.postServiceConnection(connection.server, message, [
-        connection.server.port,
-      ]);
+      worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
     } catch (error) {
-      // Constructor failure must not escape an ownerless worker or untransferred channel.
-      // Cleanup failures cannot replace the startup error or prevent subsequent cleanup.
-      cleanupAfterFailure([
-        () => revokeFilesystemService(connection.client),
-        () => client?.dispose(),
-        () => connection.client.port.close(),
-        () => {
-          if (!transferred) connection.server.port.close();
-        },
-        () => worker?.terminate(),
-        () => withdrawCapacity?.(),
-      ]);
+      // The kernel Worker would have owned the OPFS I/O Worker and its port.
+      opfsSpawn.worker?.terminate();
+      opfsSpawn.port?.close();
       throw error;
     }
-  }
-  private postServiceConnection(
-    connection: FilesystemConnection,
-    message: unknown,
-    transfers: Transferable[],
-  ): true {
-    const sender = this.requestPool.retainServiceSender(connection.requests, connection.port);
-    try {
-      this.worker.postMessage(message, transfers);
-      sender.transferred = true;
-    } catch (error) {
-      this.requestPool.cancelServiceSender(connection.requests, connection.port);
-      throw error;
-    }
-    return true;
-  }
-  /** A tree whose construction fails holds no capacity promise either. */
-  private createConnection(
-    options: SharedFilesystemOptions,
-    construction: Parameters<typeof createFilesystemConnection>[2],
-    withdrawCapacity: (() => void) | undefined,
-  ) {
-    try {
-      return createFilesystemConnection(
-        undefined,
-        options[localPublication] ?? (options.workspace ? { workspace: true } : undefined),
-        construction,
-      );
-    } catch (error) {
-      withdrawCapacity?.();
-      throw error;
-    }
+    this.kernelWorker = worker;
+    const { client, ready } = VfsWorkerHostClient.create(
+      {
+        mounts,
+        ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
+        ...(options.onBusy !== undefined ? { onBusy: options.onBusy } : {}),
+      },
+      { worker },
+    );
+    this.host = client;
+    onStartupStage?.("opening");
+    this.readyPromise = ready.then(
+      () => {
+        if (this.disposed) return;
+        // Only persistent workspaces take the cross-tab writer lock.
+        this.transitionState(
+          this.vfs.persistent
+            ? { status: "ready", lockGrantedAt: performance.now() }
+            : { status: "ready" },
+        );
+        onStartupStage?.("ready");
+      },
+      (err: unknown) => {
+        const mapped = normalizeError(err, this.vfs.implementation);
+        this.fatal = mapped;
+        this.kernelWorker.terminate();
+        this.opfsIoWorker?.terminate();
+        this.transitionState({ status: "failed", error: mapped });
+        onStartupStage?.("failed", mapped);
+        throw mapped;
+      },
+    );
+    this.readyPromise.catch(() => {});
   }
 
   get state(): SharedFilesystemState {
     return this._state;
   }
-  async ready(signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    const { status, error } = this.state;
-    if (status === "ready") return;
-    if (status === "failed" || status === "disposed")
-      throw error ?? new Error("Filesystem is disposed");
-    const pending = Promise.withResolvers<void>();
-    const observe = (state: SharedFilesystemState) => {
-      if (state.status === "ready") pending.resolve();
-      if (state.status === "failed" || state.status === "disposed")
-        pending.reject(state.error ?? new Error("Filesystem is disposed"));
-    };
-    const abort = () => pending.reject(signal?.reason);
-    this.readyWaiters.add(observe);
-    signal?.addEventListener("abort", abort, { once: true });
-    try {
-      await pending.promise;
-    } finally {
-      this.readyWaiters.delete(observe);
-      signal?.removeEventListener("abort", abort);
-    }
-  }
-  /** Stable 32-char lowercase hex machine-id(5) served via virtual `/etc/machine-id`. */
-  get machineId(): string | undefined {
-    return this.client.machineId;
-  }
-  /** True when the filesystem worker/storage ownership could not be confirmed released. */
-  ownershipRetained(): boolean {
-    return this._ownershipRetained;
-  }
-  /** Latch disposal in a shared-host worker before Runtime.dispose() awaits filesystem.drain(). */
-  beginRuntimeDispose(): void {
-    if (this.stopped || this.vfs.multiTab !== "shared-host") return;
-    try {
-      this.worker.postMessage({ beginDispose: true });
-    } catch {
-      /* worker already terminated */
-    }
-  }
-  private receiveMessage(event: MessageEvent, onStartupStage?: RuntimeStartupObserver): void {
-    if (event.data?.type === "filesystem-disposed") {
-      if (this.joinedReady() && "error" in event.data && typeof event.data.error !== "string")
-        return;
-      const released = typeof event.data.released === "boolean" ? event.data.released : undefined;
-      this.finishDisposal?.(
-        typeof event.data.error === "string" ? new Error(event.data.error) : undefined,
-        released,
-      );
-      return;
-    }
-    if (this.stopped || (this.disposal && !this.joinedReady())) return;
-    if (event.data?.type === "filesystem-ownership-lost") {
-      if (this.vfs.multiTab === "shared-host") {
-        this.loseOwnership();
-        return;
-      }
-      this.ownershipLost = true;
-      this.fail(new Error(`${WORKSPACE_TAKEN_OVER} ${UNSAVED_CHANGES_LOST}`));
-      this.onOwnershipLost?.();
-      return;
-    }
-    const error = workerError(event.data);
-    if (error) {
-      const released = typeof event.data?.released === "boolean" ? event.data.released : undefined;
-      this.fail(error, released);
-      return;
-    }
-    if (this.disposal) return;
-    if (
-      event.data?.type === "filesystem-state" &&
-      (event.data.status === "waiting" || event.data.status === "ready")
-    ) {
-      if (event.data.status === "ready") this.startupComplete = true;
-      this.setState(event.data.status);
-      return;
-    }
-    if (!isWorkerStartupMessage(event.data)) return;
-    const { stage, timestamp } = event.data;
-    if (stage === "filesystem-lock-acquired")
-      this.setState(this._state.status, this._state.error, timestamp - performance.timeOrigin);
-    reportRuntimeStartup(onStartupStage, stage, timestamp);
-  }
-  private setState(status: SharedFilesystemStatus, error?: Error, grant?: number): void {
-    const previous = this._state;
-    const lockGrantedAt = previous.lockGrantedAt ?? grant;
-    if (
-      previous.status === status &&
-      previous.error === error &&
-      previous.lockGrantedAt === lockGrantedAt
-    )
-      return;
-    const state = Object.freeze({
-      status,
-      ...(error === undefined ? {} : { error }),
-      ...(lockGrantedAt === undefined ? {} : { lockGrantedAt }),
+
+  /** Wait for readiness. Rejects on startup failure, or with `signal.reason` on abort. */
+  ready(signal?: AbortSignal): Promise<void> {
+    if (!signal) return this.readyPromise;
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      void this.readyPromise
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", abort));
     });
-    this._state = state;
-    this.watches?.stateChanged(state);
-    for (const notify of this.readyWaiters) notify(state);
-    try {
-      const pending = this.onStateChange?.(state);
-      if (pending) void Promise.resolve(pending).catch(() => {});
-    } catch {
-      /* State observers cannot own filesystem startup or teardown. */
-    }
-  }
-  private canCleanDisposeAfterOwnershipLoss(): boolean {
-    return this.ownershipLost && this.vfs.multiTab === "shared-host" && !this._ownershipRetained;
-  }
-  private loseOwnership(): void {
-    this.ownershipLost = true;
-    const error = new Error(`${WORKSPACE_TAKEN_OVER} ${UNSAVED_CHANGES_LOST}`);
-    for (const cancel of this.socketAttachments) cancel(error);
-    this.fatal ??= error;
-    this.abortQueuedRequests();
-    if (!this.stopped) {
-      revokeFilesystemService(this.client.connection);
-      if (!this.joinedReady()) this.stop();
-    }
-    if (!this.disposal) this.setState("failed", this.fatal);
-    this.onOwnershipLost?.();
-  }
-  private fail(error: Error, released?: boolean): void {
-    for (const cancel of this.socketAttachments) cancel(error);
-    if (this.stopped) return;
-    if (released === false) {
-      this._ownershipRetained = true;
-      this.fatal ??= error;
-      if (this.disposal) {
-        this.finishDisposal?.(error, false);
-        return;
-      }
-      revokeFilesystemService(this.client.connection);
-      this.stopClient();
-      this.setState("failed", this.fatal);
-      return;
-    }
-    if (this.disposal && this.joinedReady()) {
-      this.finishDisposal?.(error, released);
-      return;
-    }
-    this.fatal ??= error;
-    if (this.joinedReady()) {
-      this.disposeReady(this.fatal);
-      this.setState("failed", this.fatal);
-      return;
-    }
-    // A process does not inherit its parent's lifetime. Publish the separate service-wide
-    // revocation so even unpublished independent identities wake when this worker dies.
-    revokeFilesystemService(this.client.connection);
-    this.stop();
-    // A failed observer can dispose reentrantly. Stop first, so it cannot start a startup
-    // abort handshake with the worker that this failure is about to terminate.
-    this.setState("failed", this.fatal);
-  }
-  private stop(): void {
-    if (this.stopped) return;
-    this.stopped = true;
-    try {
-      this.stopClient();
-    } finally {
-      this.worker.terminate();
-    }
-  }
-  private stopClient(): void {
-    if (this.clientStopped) return;
-    this.clientStopped = true;
-    this.abortQueuedRequests();
-    void this.workspace?.close().catch(() => {});
-    this.client.dispose();
-  }
-  private assertLive(): void {
-    if (this.fatal) throw this.fatal;
-    if (this.disposal && this.joinedReady()) throw new FilesystemError(11);
-  }
-  async directoryHandle(path: string): Promise<DirectoryHandleLease> {
-    this.assertLive();
-    const root = await this.request("preopen", ["/"]);
-    const resolved = await this.request("resolve", [root, path.replace(/^\/+/, "") || ".", true]);
-    if (typeof resolved === "number") throw new FilesystemError(resolved);
-    if (resolved.node === undefined) throw new FilesystemError(44);
-    this.client.retain(resolved.node);
-    try {
-      const stat = await this.request("stat", [resolved.node]);
-      if (stat.kind !== "directory") throw new FilesystemError(54);
-    } catch (error) {
-      this.client.release(resolved.node);
-      throw error;
-    }
-    let retained = true;
-    return {
-      handle: resolved.node,
-      release: () => {
-        if (!retained) return;
-        retained = false;
-        if (!this.clientStopped) this.client.release(resolved.node);
-      },
-    };
-  }
-  async attachSocketScope(
-    guest: FilesystemIdentity,
-    directory: number,
-  ): Promise<{ client: FilesystemClient; root: number; rootIno: number }> {
-    this.assertLive();
-    if (isRevoked(guest)) throw new FilesystemError(11);
-    const identity = createProcessFilesystemIdentity(guest);
-    delete identity.residentPublication;
-    let pair;
-    try {
-      pair = connectFilesystemIdentity(identity, this.requestPool, undefined, null);
-    } catch (error) {
-      if (error instanceof FilesystemError && error.errno === 11) throw error;
-      throw new FilesystemError(76);
-    }
-    let client: FilesystemClient | undefined;
-    let channel: MessageChannel | undefined;
-    let transferred = false;
-    try {
-      client = new FilesystemClient(pair.client);
-      const reply = (channel = new MessageChannel());
-      const attached = await this.socketAttachment(reply.port1, () => {
-        transferred = this.postServiceConnection(
-          pair.server,
-          {
-            connect: pair.server,
-            socketScope: {
-              guest: { owner: guest.owner, sections: guest.sections },
-              directory,
-            },
-            reply: reply.port2,
-          },
-          [pair.server.port, reply.port2],
-        );
-      });
-      client.adopt(attached.reservation);
-      return { client, root: attached.root, rootIno: attached.rootIno };
-    } catch (error) {
-      cleanupAfterFailure([
-        () => client?.dispose(),
-        () => pair.client.port.close(),
-        () => {
-          if (!transferred) pair.server.port.close();
-        },
-        () => channel?.port1.close(),
-        () => channel?.port2.close(),
-      ]);
-      if (isRevoked(guest)) throw new FilesystemError(11);
-      throw error;
-    }
-  }
-  private socketAttachment(
-    port: MessagePort,
-    send: () => void,
-  ): Promise<{
-    root: number;
-    rootIno: number;
-    reservation: import("../fs/protocol.js").FilesystemReservation;
-  }> {
-    let resolve!: (value: {
-      root: number;
-      rootIno: number;
-      reservation: import("../fs/protocol.js").FilesystemReservation;
-    }) => void;
-    let reject!: (error: Error) => void;
-    const result = new Promise<{
-      root: number;
-      rootIno: number;
-      reservation: import("../fs/protocol.js").FilesystemReservation;
-    }>((done, failed) => {
-      resolve = done;
-      reject = failed;
-    });
-    const finish = (error?: Error) => {
-      port.close();
-      this.socketAttachments.delete(finish);
-      if (error) reject(error);
-    };
-    this.socketAttachments.add(finish);
-    port.onmessage = ({ data }) => {
-      finish();
-      if (data.error) reject(new FilesystemError(data.error));
-      else resolve(data.value);
-    };
-    try {
-      send();
-    } catch (error) {
-      finish(error instanceof Error ? error : new Error(String(error)));
-    }
-    return result;
   }
 
-  createIdentity(): FilesystemIdentity {
-    this.assertLive();
-    return createFilesystemIdentity(this.client.connection);
-  }
-  fork(): FilesystemConnection {
-    this.assertLive();
-    return this.client.fork();
-  }
-  connect(identity: FilesystemIdentity, headroom: Headroom | null = null): FilesystemConnection {
-    return this.#connect(identity, headroom);
-  }
-  /** Trusted broker path. The binding goes only to the dedicated service Worker. */
-  connectObserved(
-    identity: FilesystemIdentity,
-    headroom: Headroom | null | undefined,
-    operations: OperationBinding,
-  ): FilesystemConnection {
-    return this.#connect(identity, headroom ?? null, operations);
-  }
-  #connect(
-    identity: FilesystemIdentity,
-    headroom: Headroom | null,
-    operations?: OperationBinding,
-  ): FilesystemConnection {
-    this.assertLive();
-    // An identity can be older than the tree: a blocked guest creates its child's identity from
-    // its own directory. This page attaches every announced segment, so a child starts with all
-    // of those and reads them directly even if it never returns to its event loop.
-    const current = {
-      ...identity,
-      segments: mergeSegmentDirectories(this.client.connection.segments, identity.segments),
-    };
-    const connection = connectFilesystemIdentity(current, this.requestPool, undefined, headroom);
-    try {
-      const message = operations
-        ? { connect: connection.server, operations }
-        : { connect: connection.server };
-      this.postServiceConnection(connection.server, message, [connection.server.port]);
-    } catch (error) {
-      cleanupAfterFailure([
-        () => connection.client.port.close(),
-        () => connection.server.port.close(),
-      ]);
-      throw error;
-    }
-    return connection.client;
-  }
-  /** Cancellation is immediate, but terminate() does not establish worker death. */
-  revoke(connection: FilesystemIdentity): void {
-    revokeFilesystem(connection);
-    this.client.sweep();
-  }
-  /** A guest exit acknowledgement or the admission fence below proves filesystem quiescence. */
-  reap(connection: FilesystemIdentity): void {
-    reapFilesystem(connection);
-    this.client.sweep();
-  }
-  /** Revoke immediately, then wait for host critical sections before physical termination. */
-  async quiesce(connection: FilesystemIdentity): Promise<void> {
-    await waitForFilesystemQuiescence(connection);
-    this.reap(connection);
-  }
-  private requestAbortError(): Error | undefined {
-    if (this.fatal) return this.fatal;
-    if (this.disposal || this.stopped || this.clientStopped) return new FilesystemError(11);
-    const transport = this.client.transportError();
-    if (transport) return transport;
-    if (isRevoked(this.client.connection)) return new FilesystemError(11);
-    return undefined;
-  }
-  private dequeueRequestWaiter(): ((acquired: boolean) => void) | undefined {
-    if (!this.requestWaiters || this.requestWaiterHead >= this.requestWaiters.length)
-      return undefined;
-    const waiter = this.requestWaiters[this.requestWaiterHead];
-    this.requestWaiters[this.requestWaiterHead] = undefined;
-    this.requestWaiterHead++;
-    if (this.requestWaiterHead >= this.requestWaiters.length) {
-      this.requestWaiters.length = 0;
-      this.requestWaiterHead = 0;
-    } else if (
-      this.requestWaiterHead >= 64 &&
-      this.requestWaiterHead * 2 >= this.requestWaiters.length
-    ) {
-      this.requestWaiters = this.requestWaiters.slice(this.requestWaiterHead);
-      this.requestWaiterHead = 0;
-    }
-    return waiter;
-  }
-  private abortQueuedRequests(): void {
-    if (!this.requestWaiters || this.requestWaiterHead >= this.requestWaiters.length) return;
-    const waiters = this.requestWaiters;
-    const start = this.requestWaiterHead;
-    this.requestWaiters = [];
-    this.requestWaiterHead = 0;
-    for (let index = start; index < waiters.length; index++) {
-      waiters[index]?.(false);
-    }
-  }
-  private acquireRequestSlot(): Promise<void> | undefined {
-    const aborted = this.requestAbortError();
-    if (aborted) throw aborted;
-    if (this.activeRequests < MAX_CONCURRENT_REQUESTS) {
-      this.activeRequests++;
-      return undefined;
-    }
-    return this.waitForRequestSlot();
-  }
-  private async waitForRequestSlot(): Promise<void> {
-    const acquired = await new Promise<boolean>((resolve) => {
-      this.requestWaiters.push(resolve);
+  createIdentity(): VfsIdentity {
+    return allocateVfsIdentity({
+      allocator: this.allocator,
+      ownerEpoch: this.ownerEpoch,
+      rootRevocation: this.rootRevocation,
+      ownerStates: this.ownerStates,
+      caller: { uid: 1000, gid: 1000, umask: 0o022 },
+      ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
     });
-    if (!acquired) throw this.requestAbortError() ?? new FilesystemError(11);
-    const aborted = this.requestAbortError();
-    if (!aborted) return;
-    this.releaseRequestSlot();
-    throw aborted;
   }
-  private releaseRequestSlot(): void {
-    if (this.requestAbortError()) {
-      this.activeRequests--;
-      this.abortQueuedRequests();
-      return;
+
+  connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
+    if (this.disposed || isVfsIdentityRevoked(identity)) {
+      throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const next = this.dequeueRequestWaiter();
-    if (next) {
-      next(true);
-      return;
-    }
-    this.activeRequests--;
-  }
-  private async request(
-    operation: string,
-    args: unknown[] = [],
-    bytes?: Uint8Array,
-    publication?: PublicationAdmission,
-  ): Promise<any> {
-    this.assertLive();
-    const waiting = this.acquireRequestSlot();
-    if (waiting) await waiting;
-    try {
-      return await this.client.asyncCall(operation, args, bytes, publication);
-    } catch (error) {
-      // Revocation wakes pending requests with ECANCELED. The page owns the worker's
-      // actual failure, such as unavailable or corrupt browser storage.
-      this.assertLive();
-      throw error;
-    } finally {
-      this.releaseRequestSlot();
-    }
-  }
-  private mutate(operation: string, args: unknown[], bytes?: Uint8Array): Promise<any> {
-    const admission = this.client.shared.publication
-      ? this.client[localPublication](
-          operation === WRITE_FILE_DURABLE ? "writeFile" : operation,
-          args,
-          bytes ?? new Uint8Array(),
-        )
-      : undefined;
-    const owned = admission?.kind === "admitted" ? admission.input : bytes;
-    const publication = admission?.kind === "admitted" ? admission.admission : undefined;
-    const result = this.writes
-      .then(() =>
-        admission?.kind === "duplicate"
-          ? mutationValue(admission.receipt.result)
-          : this.request(operation, args, owned, publication),
-      )
-      .finally(() => {
-        if (publication) this.client.cancelPublication(publication);
+    const channel = new MessageChannel();
+    void this.host
+      .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
+      .catch(() => {
+        revokeVfsIdentity(identity);
       });
-    // Keep ordering after an error; the returned promise delivers the failure to its caller.
-    this.writes = result.catch(() => {});
-    return result;
+    return { ...identity, port: channel.port2 };
   }
-  /** Wait for this page's queued mutations, without waiting for background persistence. */
-  async drain(): Promise<void> {
-    await this.writes;
-    this.assertLive();
+
+  connectObserved(
+    identity: VfsIdentity,
+    headroom: Headroom | null = null,
+    _operations?: OperationBinding,
+  ): VfsConnection {
+    return this.connect(identity, headroom);
   }
-  /** A save is durable only once both data and metadata have reached storage. */
-  async flush(path?: string): Promise<void> {
-    await this.drain();
-    await this.request("flush", path === undefined ? [] : [path]);
+
+  connectSibling(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
+    if (this.disposed || isVfsIdentityRevoked(identity)) {
+      throw new FilesystemError(11, "Filesystem is revoked or disposed");
+    }
+    const sibling = createSiblingVfsIdentity(identity);
+    let set = this.siblingLanes.get(identity.pid);
+    if (!set) {
+      set = new Set();
+      this.siblingLanes.set(identity.pid, set);
+    }
+    set.add(sibling);
+    const channel = new MessageChannel();
+    void this.host
+      .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
+      .catch(() => {
+        wakeVfsLaneLost(sibling);
+      });
+    return { ...sibling, port: channel.port2 };
   }
-  /** Walk the actual tree before canonicalizing; metadata only, without reading file contents. */
-  async resolvePath(path: string): Promise<ResolvedEntry | undefined> {
-    await this.drain();
-    return this.request("resolvePath", [path]);
+
+  detachSibling(sibling: VfsIdentity): void {
+    const set = this.siblingLanes.get(sibling.pid);
+    if (set) {
+      set.delete(sibling);
+      if (set.size === 0) this.siblingLanes.delete(sibling.pid);
+    }
+    wakeVfsLaneLost(sibling);
+    void this.host.detachGuestLane(sibling.laneId).catch(() => {});
   }
-  /** Read metadata for a single path without reading file bytes or listing directory children. */
-  async stat(path: string, options?: StatOptions): Promise<PathStat | undefined> {
-    await this.drain();
-    return this.request("statPath", [path, options?.follow !== false]);
+
+  fork(): VfsConnection {
+    return this.connect(this.createIdentity());
   }
-  /** Bind the named directory and its filesystem incarnation in the owner. */
-  async bindRoot(path: string): Promise<RootedFilesystem> {
-    await this.drain();
-    const binding = await rootedResult(async () =>
-      rootedBinding(await this.request("bindRoot", [path])),
-    );
-    return rootedFilesystem(
-      binding,
-      async (operation, args) => {
-        await this.drain();
-        return this.request(operation, args);
-      },
-      (operation, args, bytes) => this.mutate(operation, args, bytes),
-      (args, bytes) => this.durableWrite(args, bytes),
-    );
+
+  revoke(identity: VfsIdentity): void {
+    revokeVfsIdentity(identity);
+    for (const sibling of this.siblingLanes.get(identity.pid) ?? []) {
+      wakeVfsLaneLost(sibling);
+    }
+    void this.host.detachGuestLane(identity.laneId).catch(() => {});
   }
-  watch(path = "/", options: FilesystemWatchOptions = noWatchCallbacks): FilesystemWatchHandle {
-    this.watches ??= new RuntimeFilesystemWatches(
-      { open: () => this.openRootWatch(), stat: (name) => this.stat(name) },
-      this.state,
-    );
-    return this.watches.watch(path, options);
+
+  reap(identity: VfsIdentity): void {
+    reapVfsIdentity(identity);
+    const siblings = this.siblingLanes.get(identity.pid);
+    if (siblings) {
+      this.siblingLanes.delete(identity.pid);
+      for (const sibling of siblings) wakeVfsLaneLost(sibling);
+    }
+    void this.host.exitProcess(identity.pid).catch(() => {});
   }
-  private async openRootWatch(): Promise<FilesystemWatch> {
-    const root = await this.request("preopen", ["/"]);
-    const id: number = await this.request("watchOpen", [root, true]);
-    return new FilesystemWatch(
-      {
-        connection: this.client.connection,
-        shared: this.client.shared,
-        asyncCall: (operation, args) => this.request(operation, args),
-      },
-      id,
-    );
+
+  /** Revoke, join admitted filesystem sections, then release the kernel lane and process. */
+  async quiesce(identity: VfsIdentity): Promise<void> {
+    const siblings = this.siblingLanes.get(identity.pid);
+    if (siblings) {
+      this.siblingLanes.delete(identity.pid);
+      for (const sibling of siblings) wakeVfsLaneLost(sibling);
+    }
+    await waitForVfsQuiescence(identity);
+    if (siblings) {
+      await Promise.all(
+        Array.from(siblings, (sibling) =>
+          this.host.detachGuestLane(sibling.laneId).catch(() => {}),
+        ),
+      );
+    }
+    await this.host.detachGuestLane(identity.laneId).catch(() => {});
+    await this.host.exitProcess(identity.pid).catch(() => {});
   }
-  stopWatches(): Promise<void> | undefined {
-    return this.watches?.stop(this.fatal ?? new Error("Filesystem is disposed"));
+
+  discardFd(transferId: bigint): void {
+    void this.host.discardFd(transferId).catch(() => {});
   }
+
+  beginRuntimeDispose(): void {
+    Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
+    this.stopWatches();
+  }
+
+  stopWatches(): void {
+    for (const stop of Array.from(this.activeWatches)) stop();
+    this.activeWatches.clear();
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
+    this.disposal = this.performDispose();
+    return this.disposal;
+  }
+
+  private async performDispose(): Promise<void> {
+    this.disposed = true;
+    this.beginRuntimeDispose();
+    try {
+      // A failed startup already terminated the kernel Worker; it cannot answer dispose.
+      if (!this.fatal) await this.host.dispose().catch(() => {});
+    } finally {
+      // The facade created the kernel Worker, so it owns its termination.
+      this.kernelWorker.terminate();
+      this.opfsIoWorker?.terminate();
+      this.transitionState({ status: "disposed" });
+    }
+  }
+
+  /** Metadata for one path without reading file bytes; `undefined` when it does not exist. */
+  async stat(path: string, options: StatOptions = {}): Promise<PathStat | undefined> {
+    await this.readyPromise;
+    const norm = normalize(path);
+    let stat: PathStat;
+    try {
+      stat = toPublicPathStat(await this.host.stat(norm, options.follow ?? true));
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+      throw err;
+    }
+    if (stat.kind !== "symlink") return stat;
+    return { ...stat, target: await this.host.readlink(norm) };
+  }
+
   async lookup(path: string): Promise<Entry | undefined> {
-    await this.drain();
-    return this.request("lookup", [path]);
+    await this.readyPromise;
+    const norm = normalize(path);
+    let st: VfsPathStat;
+    try {
+      st = await this.host.stat(norm, false);
+    } catch (err) {
+      if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
+        return undefined;
+      }
+      throw err;
+    }
+    const base: EntryStat = {
+      ino: Number(st.ino),
+      mtime: Number(st.mtimeNs / 1_000_000n),
+      ctime: Number(st.ctimeNs / 1_000_000n),
+    };
+    if (st.kind === "symlink") {
+      const target = await this.host.readlink(norm);
+      return { ...base, kind: "symlink", target };
+    }
+    if (st.kind === "socket") return { ...base, kind: "socket" };
+    if (st.kind !== "directory") return { ...base, kind: "file" };
+    const entries = await this.host.readdir(norm);
+    const children = new Map<string, EntryMetadata>();
+    for (const child of entries) {
+      if (child.kind === "symlink") {
+        const target = await this.host.readlink(
+          norm === "/" ? `/${child.name}` : `${norm}/${child.name}`,
+        );
+        children.set(child.name, {
+          ino: Number(child.ino),
+          mtime: base.mtime,
+          ctime: base.ctime,
+          kind: "symlink",
+          target,
+        });
+        continue;
+      }
+      const mapped = mapKind(child.kind);
+      const entryKind = mapped === "symlink" ? "file" : mapped;
+      children.set(child.name, {
+        ino: Number(child.ino),
+        mtime: base.mtime,
+        ctime: base.ctime,
+        kind: entryKind,
+      });
+    }
+    return { ...base, kind: "dir", children };
   }
-  async readFile(path: string, options?: ReadFileOptions): Promise<Uint8Array | undefined> {
-    const maxBytes = validateMaxBytesOption(options);
-    await this.drain();
-    const result: unknown = await this.request(
-      "readFile",
-      maxBytes === undefined ? [path] : [path, maxBytes],
-    );
-    if (maxBytes !== undefined && isReadFileLimitExceeded(result))
-      throw new FileSizeLimitError(path, maxBytes);
-    return result as Uint8Array | undefined;
+
+  /** Walk the path in the kernel; lexical `..` cancellation is not resolution. */
+  async resolvePath(path: string): Promise<ResolvedEntry | undefined> {
+    await this.readyPromise;
+    try {
+      return await this.host.resolvePath(path);
+    } catch (err) {
+      if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+      throw err;
+    }
   }
-  async readText(path: string): Promise<string | undefined> {
-    const bytes = await this.readFile(path);
-    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+
+  async readFile(path: string, options: ReadFileOptions = {}): Promise<Uint8Array | undefined> {
+    if (
+      options.maxBytes !== undefined &&
+      (!Number.isInteger(options.maxBytes) || options.maxBytes < 0)
+    ) {
+      throw new RangeError(`maxBytes must be a non-negative integer, got ${options.maxBytes}`);
+    }
+    options.signal?.throwIfAborted();
+    await this.readyPromise;
+    options.signal?.throwIfAborted();
+    const norm = normalize(path);
+    try {
+      const bytes = await this.host.readFile(norm, options.maxBytes);
+      options.signal?.throwIfAborted();
+      return bytes;
+    } catch (err) {
+      if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
+        return undefined;
+      }
+      if (isVfsErrnoError(err) && err.errno === Errno.ERANGE && options.maxBytes !== undefined) {
+        const st = await this.stat(norm);
+        throw new FileSizeLimitError(norm, st?.size ?? options.maxBytes + 1, options.maxBytes);
+      }
+      throw err;
+    }
   }
+
+  async readText(path: string, options: ReadFileOptions = {}): Promise<string | undefined> {
+    const bytes = await this.readFile(path, options);
+    return bytes === undefined ? undefined : textDecoder.decode(bytes);
+  }
+
   async listFiles(path = "/"): Promise<string[]> {
-    await this.drain();
-    return this.request("listFiles", [path]);
+    await this.readyPromise;
+    try {
+      return Array.from(await this.host.listFiles(normalize(path)));
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return [];
+      throw err;
+    }
   }
-  mkdirp(path: string): Promise<void> {
-    return this.mutate("mkdirp", [path]);
+
+  async mkdirp(path: string): Promise<void> {
+    await this.readyPromise;
+    const target = path.startsWith("/") ? path : `/${path}`;
+    await this.host.mkdir(target, { recursive: true, mode: 0o755 });
   }
-  writeFile(path: string, text: string | Uint8Array, mode: WriteFileMode = false): Promise<void> {
-    const { append, exclusive } = resolveWriteFileMode(mode);
-    return this.mutate(
-      "writeFile",
-      [path, append, exclusive],
-      typeof text === "string" ? new TextEncoder().encode(text) : text,
-    );
+
+  async writeFile(
+    path: string,
+    content: Uint8Array | string,
+    options?: WriteFileOptions | WriteFileMode,
+  ): Promise<void> {
+    await this.readyPromise;
+    const norm = normalize(path);
+    const parent = parentDirOf(norm);
+    if (parent !== "/") {
+      await this.host.mkdir(parent, { recursive: true, mode: 0o755 });
+    }
+    const bytes = typeof content === "string" ? textEncoder.encode(content) : content;
+    const durable = typeof options === "object" && options !== null ? options.durable : false;
+    const mode = typeof options === "string" ? options : options?.mode;
+    const exclusive =
+      mode === "exclusive" ||
+      (typeof options === "object" && options !== null && options.exclusive === true);
+    try {
+      await this.host.writeFile(norm, bytes, { durable, exclusive });
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
+        throw new FilesystemError(20, `File exists: ${norm}`);
+      }
+      throw err;
+    }
   }
-  /** Write and wait for the owning filesystem to durably commit this exact mutation. */
+
   async writeFileDurable(
     path: string,
-    text: string | Uint8Array,
-    mode: WriteFileMode = false,
+    content: Uint8Array | string,
+    options: WriteFileOptions = {},
   ): Promise<DurableWriteReceipt> {
-    const { append, exclusive } = resolveWriteFileMode(mode);
-    const bytes = typeof text === "string" ? new TextEncoder().encode(text) : new Uint8Array(text);
-    return this.durableWrite([path, append, exclusive], bytes);
-  }
-  private async durableWrite(args: unknown[], bytes: Uint8Array): Promise<DurableWriteReceipt> {
-    if (!this.vfs.persistent) throw new FilesystemError(58);
-    let result: DurableWriteOutcome;
+    const norm = normalize(path);
     try {
-      result = await this.mutate(WRITE_FILE_DURABLE, args, bytes);
-    } catch (error) {
-      if (this.ownershipLost) throw new DurableWriteError("OWNER_LOST");
-      throw error;
+      await this.writeFile(norm, content, { ...options, durable: true });
+      return { path: norm, durable: true };
+    } catch (err) {
+      throw new DurableWriteError(norm, err instanceof Error ? err.message : String(err), {
+        cause: err,
+      });
     }
-    if ("code" in result) {
-      throw new DurableWriteError(result.code, result.appliedVersion, result.errno);
+  }
+
+  async remove(path: string, condition?: RemoveCondition): Promise<boolean> {
+    if (
+      condition !== undefined &&
+      condition.ifContent !== undefined &&
+      !(condition.ifContent instanceof Uint8Array)
+    ) {
+      throw new TypeError("remove condition ifContent must be a Uint8Array");
     }
-    if ("errno" in result) {
-      if (result.appliedVersion !== undefined) {
-        throw new DurableWriteError("CHECKPOINT_FAILED", result.appliedVersion, result.errno);
+    const expected =
+      condition?.ifContent !== undefined ? new Uint8Array(condition.ifContent) : undefined;
+    await this.readyPromise;
+    const norm = normalize(path);
+    try {
+      await this.host.remove(norm, {
+        recursive: true,
+        ...(expected !== undefined ? { ifContent: expected } : {}),
+      });
+      return true;
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false;
+      if (
+        isVfsErrnoError(err) &&
+        condition?.ifContent !== undefined &&
+        err.errno === Errno.EAGAIN
+      ) {
+        return false;
       }
-      throw new FilesystemError(result.errno);
+      throw err;
     }
-    return result;
   }
-  /** Removes the entry at `path` (recursively for a directory), without following a final
-   * symlink. With `ifContent`, it removes only a regular file whose bytes equal it, checked and
-   * removed in one filesystem step. Resolves false when nothing was removed. */
-  remove(path: string, condition?: RemoveCondition): Promise<boolean> {
-    if (condition === undefined) return this.mutate("remove", [path]);
-    if (!(condition?.ifContent instanceof Uint8Array))
-      return Promise.reject(new TypeError("remove ifContent must be a Uint8Array"));
-    // Own the expected bytes now; the mutation is queued behind earlier writes.
-    return this.mutate("remove", [path, true], new Uint8Array(condition.ifContent));
-  }
+
   async move(from: string, to: string): Promise<void> {
-    const error = await this.mutate("move", [from, to]);
-    if (error) throw new Error(`rename failed: errno ${error}`);
-  }
-  private joinedReady(): boolean {
-    return (
-      this.startupComplete &&
-      !this.client.connection.residentPublication &&
-      (this.workspace !== undefined || (this.vfs.persistent && !this.client.connection.publication))
-    );
-  }
-  private disposeReady(failure?: Error): Promise<void> {
-    let resolve!: () => void;
-    let reject!: (reason: unknown) => void;
-    this.disposal = new Promise<void>((done, failed) => {
-      resolve = done;
-      reject = failed;
-    }).then(
-      () => {
-        this._ownershipRetained = false;
-        this.stop();
-        this.requestPool.releaseRetired();
-        this.setState("disposed");
-      },
-      (reason: unknown) => {
-        this.fatal ??= reason instanceof Error ? reason : new Error("Filesystem disposal failed");
-        this.setState("failed", this.fatal);
-        throw reason;
-      },
-    );
-    // A worker failure can own this rejection before the caller asks for disposal.
-    void this.disposal.catch(() => {});
-    revokeFilesystemService(this.client.connection);
-    this.abortQueuedRequests();
-    const quiescence = waitForFilesystemQuiescence(this.client.connection);
-    void quiescence.catch((reason) => {
-      this._ownershipRetained = true;
-      reject(reason);
-    });
-    this.finishDisposal = (error, released) => {
-      if (error) {
-        if (released === true) {
-          void quiescence.then(
-            () => {
-              this._ownershipRetained = false;
-              this.stop();
-              this.requestPool.releaseRetired();
-              reject(error);
-            },
-            (fenceError) => {
-              this._ownershipRetained = true;
-              reject(fenceError);
-            },
-          );
-          return;
-        }
-        this._ownershipRetained = true;
-        reject(error);
-        return;
-      }
-      // Do not adopt a pending fence: a later failure must still reject this owner.
-      void quiescence.then(
-        () => resolve(),
-        (fenceError) => {
-          this._ownershipRetained = true;
-          reject(fenceError);
-        },
-      );
-    };
-    if (failure) {
-      this._ownershipRetained = true;
-      reject(failure);
-      return this.disposal;
+    await this.readyPromise;
+    const dst = normalize(to);
+    const parent = parentDirOf(dst);
+    if (parent !== "/") {
+      await this.host.mkdir(parent, { recursive: true, mode: 0o755 });
     }
+    await this.host.rename(normalize(from), dst);
+  }
+
+  async flush(_path?: string): Promise<void> {
+    await this.readyPromise;
+    await this.host.sync();
+  }
+
+  async drain(): Promise<void> {
+    await this.readyPromise;
+  }
+
+  async directoryHandle(path: string): Promise<DirectoryHandleLease> {
+    await this.readyPromise;
+    const target = path.startsWith("/") ? path : `/${path}`;
+    let opened: { readonly handle: number; readonly ino: number };
     try {
-      this.worker.postMessage({ dispose: true });
-    } catch (error) {
-      this._ownershipRetained = true;
-      reject(error);
-    }
-    return this.disposal;
-  }
-  /** Revoke synchronously. Ready joined storage retains its original owner until the
-   * service ACK and root section fence. Startup cancellation still awaits its abort ACK. */
-  dispose(): Promise<void> {
-    for (const cancel of this.socketAttachments) cancel(new FilesystemError(11));
-    if (this.disposal) return this.disposal;
-    if (this._ownershipRetained) {
-      revokeFilesystemService(this.client.connection);
-      this.stopClient();
-      const error = this.fatal ?? new Error("Filesystem storage ownership is retained");
-      this.disposal = Promise.reject(error);
-      void this.disposal.catch(() => {});
-      return this.disposal;
-    }
-    if (this.joinedReady() && !this.stopped)
-      return this.disposeReady(this.canCleanDisposeAfterOwnershipLoss() ? undefined : this.fatal);
-    let finish!: (error?: Error, released?: boolean) => void;
-    this.disposal = new Promise<void>((resolve, reject) => {
-      finish = (error, released) => {
-        if (released === false) {
-          this._ownershipRetained = true;
-          this.stopClient();
-          const failure = error ?? new Error("Filesystem storage ownership is retained");
-          this.fatal ??= failure;
-          this.setState("failed", this.fatal);
-          reject(failure);
-          return;
-        }
-        this._ownershipRetained = false;
-        this.stop();
-        if (error) {
-          this.fatal ??= error;
-          this.setState("failed", this.fatal);
-          reject(error);
-          return;
-        }
-        this.requestPool.releaseRetired();
-        resolve();
-      };
-    });
-    this.finishDisposal = finish;
-    this.setState("disposed");
-    revokeFilesystemService(this.client.connection);
-    this.abortQueuedRequests();
-    if (this.stopped || this.startupComplete || !this.cancellableStartup) finish();
-    else {
-      // Wake pending operations now; the worker is retained only to abort/close startup.
-      this.stopClient();
-      try {
-        this.worker.postMessage({ dispose: true });
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)));
+      opened = await this.host.openDirHandle(target);
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
+        throw new FilesystemError(44, `No such directory: ${path}`);
       }
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOTDIR) {
+        throw new FilesystemError(54, `Not a directory: ${path}`);
+      }
+      throw err;
     }
-    return this.disposal;
+    let released = false;
+    const host = this.host;
+    return {
+      handle: opened.handle,
+      release() {
+        if (released) return;
+        released = true;
+        void host.closeDirHandle(opened.handle).catch(() => {});
+      },
+    };
+  }
+
+  watch(path: string, options: FilesystemWatchOptions = {}): FilesystemWatchHandle {
+    const norm = normalize(path);
+    const recursive = options.recursive ?? true;
+    let closed = false;
+    let closeRemote: (() => Promise<void>) | undefined;
+    let resolveClosed!: () => void;
+    const closedPromise = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      this.activeWatches.delete(finish);
+      if (closeRemote) void closeRemote().catch(() => {});
+      options.onClose?.();
+      resolveClosed();
+    };
+    this.activeWatches.add(finish);
+    let seq = 1n;
+    const deliver = (msg: HostWatchNotification) => {
+      if (closed) return;
+      let batch: WatchBatch;
+      if (msg.kind === "overflow") {
+        batch = { kind: "overflow", events: [] };
+      } else if (msg.kind === "closed") {
+        batch = { kind: "closed", events: [] };
+      } else {
+        batch = {
+          kind: "events",
+          events: msg.events.map((e) => ({ type: e.type, id: seq++, name: e.name })),
+        };
+      }
+      options.onBatch?.(batch);
+      options.onEvent?.(batch);
+      if (msg.kind === "closed") finish();
+    };
+    void this.readyPromise
+      .then(async () => {
+        if (closed) return;
+        const handle = await this.host.watch(norm, recursive, deliver);
+        if (closed) {
+          await handle.close().catch(() => {});
+          return;
+        }
+        closeRemote = handle.close;
+      })
+      .catch((err: unknown) => {
+        if (closed) return;
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        finish();
+      });
+    return {
+      closed: closedPromise,
+      close: finish,
+    };
+  }
+
+  async attachSocketScope(
+    guest: VfsIdentity,
+    directory: number,
+  ): Promise<{
+    readonly client: { asyncCall(op: string, args: unknown[]): Promise<unknown>; dispose(): void };
+    readonly root: FileHandle;
+    readonly rootIno: number;
+  }> {
+    await this.readyPromise;
+    if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+    if (guest.allocator !== this.allocator) throw new FilesystemError(76);
+    let opened: { readonly scopeId: number; readonly rootIno: number };
+    try {
+      opened = await this.host.openSocketScope(guest.pid, directory, guest.caller);
+    } catch (err) {
+      if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+      if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
+      throw err;
+    }
+    const host = this.host;
+    const { scopeId, rootIno } = opened;
+    let disposed = false;
+    return {
+      root: scopeId,
+      rootIno,
+      client: {
+        async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
+          if (operation === "bindSocketPath") {
+            return host.scopeBindSocket(scopeId, String(args[1] ?? ""));
+          }
+          if (operation === "connectSocket") {
+            return host.scopeConnectSocket(scopeId, String(args[1] ?? ""));
+          }
+          if (operation === "unbindSocket") {
+            const binding = args[0];
+            const bindingId =
+              typeof binding === "object" && binding !== null && "node" in binding
+                ? Number((binding as { node: unknown }).node)
+                : 0;
+            const unlink = Boolean(args[3]);
+            return host.scopeUnbindSocket(scopeId, bindingId, unlink);
+          }
+          return { error: 58 };
+        },
+        dispose(): void {
+          if (disposed) return;
+          disposed = true;
+          void host.closeSocketScope(scopeId).catch(() => {});
+        },
+      },
+    };
+  }
+
+  private transitionState(next: SharedFilesystemState): void {
+    this._state = Object.freeze(next);
+    void this.onStateChange?.(this._state);
   }
 }

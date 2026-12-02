@@ -27,7 +27,7 @@ test("tr ordinary-source qualification", { timeout: 60000 }, async (context) => 
   const launched: number[] = [];
   const runtime = api.createRuntime({
     workers: { fs: new URL("fs.mjs", workerRoot) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     onProcessAdmission(event) {
       if (event.stage === "launched") launched.push(event.pid);
     },

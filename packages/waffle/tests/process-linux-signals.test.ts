@@ -1,8 +1,8 @@
 import { controlStore, controlLoad } from "../proc/control.js";
 
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
-import { MemFS } from "../fs/memory";
+import { TestVfs } from "./vfs-test-fs.js";
 type ProcessSignalExit = import("../proc/abi").ProcessSignalExit;
 
 type ProcessError = import("../proc/types").ProcessError;
@@ -41,7 +41,7 @@ function fixture(
     processIdentity: record.processIdentity,
     memory,
     descriptors: record.image.descriptors,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     pid,
     service: supervisor,
     signals: record,
@@ -538,4 +538,14 @@ test("a delayed rearm scan can leave an advisory hint but cannot interrupt job w
     hook.mockRestore();
     f.supervisor.dispose();
   }
+});
+
+const testFilesystems: TestVfs[] = [];
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  testFilesystems.push(fs);
+  return fs;
+}
+afterEach(() => {
+  for (const fs of testFilesystems.splice(0)) fs.close();
 });

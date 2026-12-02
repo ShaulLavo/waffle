@@ -94,7 +94,7 @@ Reflect.set(globalThis, "gitRevParseSmoke", async () => {
   let admissions = 0;
   const runtime = createRuntime({
     workers: { fs: new URL("./fs-worker.js", location.href) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     onProcessAdmission() {
       admissions++;
     },

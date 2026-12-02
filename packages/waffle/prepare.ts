@@ -17,7 +17,7 @@ const required = [
   "dist/browser/net/network.buffer.js",
   "dist/core/index.js",
   "dist/core/memory-views.js",
-  "dist/fs/index.js",
+  "dist/vfs/index.js",
   "dist/workspaces.js",
   "dist/proc/index.js",
   "dist/link/index.js",

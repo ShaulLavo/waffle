@@ -90,7 +90,6 @@ function observeFailureSelection(worker: Worker): void {
     },
   });
 }
-/** @browserEntry */
 export async function openIntegration(
   suppressTransfer = false,
   hold = "",
@@ -195,7 +194,6 @@ export async function openIntegration(
     snapshot: runtime.sharedMemory.snapshot(),
   };
 }
-/** @browserEntry */
 export async function activateDisplay() {
   display = await runtime!.display();
   ensureSurface(0);
@@ -240,7 +238,6 @@ async function root() {
   });
   return service;
 }
-/** @browserEntry */
 export async function launchTriangle(
   args: string[] = [],
   grant: "gpu" | "surface" | "none" = "gpu",
@@ -306,7 +303,6 @@ export async function launchTriangle(
 export function launchScene(args: string[] = [], grant: "gpu" | "surface" | "none" = "gpu") {
   return launchTriangle(args, grant, 0, true, false, "scene");
 }
-/** @browserEntry */
 export function drainTriangle(slot = 0, detailed = true) {
   const run = runs.get(slot)!;
   const bytes = new Uint8Array(8192);
@@ -324,11 +320,9 @@ export function drainTriangle(slot = 0, detailed = true) {
     workers: workers.map(({ url, stopped }) => ({ url, stopped })),
   };
 }
-/** @browserEntry */
 export function feedTriangle(text = "\n", slot = 0) {
   return runs.get(slot)!.input.tryWrite([new TextEncoder().encode(text)]);
 }
-/** @browserEntry */
 export async function stopTriangle(kill = false, slot = 0, feed = true) {
   const run = runs.get(slot)!,
     service = await runtime!.processes(),
@@ -355,11 +349,9 @@ export async function stopTriangle(kill = false, slot = 0, feed = true) {
     authority,
   };
 }
-/** @browserEntry */
 export function pressure() {
   return pressureBurst();
 }
-/** @browserEntry */
 export async function closeIntegration(captureRetirement = false) {
   let snapshot: unknown;
   try {
@@ -395,7 +387,6 @@ export async function closeIntegration(captureRetirement = false) {
   };
 }
 
-/** @browserEntry */
 export async function serviceCommand(
   test:
     | "snapshot"

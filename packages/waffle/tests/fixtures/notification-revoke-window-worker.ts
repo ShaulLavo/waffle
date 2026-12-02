@@ -1,11 +1,11 @@
 // A guest whose park send is held until the page disposes the bridge, so disposal lands
 // between the wait's first checks and its post-park recheck. The patch is installed before
 // the scope module loads, because that module captures MessagePort.prototype.postMessage.
-import type { FilesystemClient } from "../../fs/client.js";
+import type { VfsConnection } from "../../vfs/runtime-bridge.js";
 import type { NotificationConnection } from "../../browser/notification-relay.js";
 
 interface RevokeWindowRequest {
-  readonly filesystem: ConstructorParameters<typeof FilesystemClient>[0];
+  readonly filesystem: VfsConnection;
   readonly notifications: NotificationConnection;
 }
 
@@ -23,8 +23,8 @@ MessagePort.prototype.postMessage = function (this: MessagePort, ...args: never[
 
 globalThis.onmessage = async ({ data }: MessageEvent<RevokeWindowRequest>) => {
   const { NotificationWaitScope } = await import("../../browser/notification-wait.js");
-  const { FilesystemClient } = await import("../../fs/client.js");
-  const fs = new FilesystemClient(data.filesystem);
+  const { VfsRuntimeClient } = await import("../../vfs/runtime-bridge.js");
+  const fs = new VfsRuntimeClient(data.filesystem);
   const scope = new NotificationWaitScope(data.notifications, fs);
   const set = await scope.arm();
   held = data.notifications.state;

@@ -10,7 +10,7 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
   });
   let launched = 0;

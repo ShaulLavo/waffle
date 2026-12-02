@@ -1,5 +1,5 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   bootstrap,
   preview1Executor,
@@ -8,15 +8,25 @@ import {
 } from "../browser/worker.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { Wasi, type WasiOptions } from "../core/wasi.js";
-import { createFilesystemConnection, FilesystemService, MemoryBackend } from "../fs/index.js";
-import { MemFS } from "../fs/memory.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
+import {
+  createTestVfsPair as createFilesystemConnection,
+  TestVfs as MemFS,
+} from "./vfs-test-fs.js";
 import { PipeController } from "../proc/pipes.js";
 import {
   createWorkerProcessTransport,
   workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+const filesystems: MemFS[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
+function testFilesystem(): MemFS {
+  const fs = new MemFS();
+  filesystems.push(fs);
+  return fs;
+}
 const u = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(u(Math.floor(n / 128)));
 const sec = (id: number, bytes: number[]) => [id].concat(u(bytes.length), bytes);
@@ -82,10 +92,7 @@ function guest(instance: WebAssembly.Instance) {
 }
 
 async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerExecutor> = {}) {
-  const service = new FilesystemService(new MemoryBackend());
   const conn = createFilesystemConnection();
-  service.connect(conn.server);
-  transport.data = { filesystem: createFilesystemIdentity() };
   const messages: RuntimeWorkerMessage[] = [];
   try {
     await bootstrap(
@@ -113,7 +120,6 @@ async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerEx
   } finally {
     conn.client.port.close();
     conn.server.port.close();
-    service.dispose();
   }
 }
 
@@ -148,7 +154,7 @@ for (let closedMask = 0; closedMask < 8; closedMask++) {
     const wasi = new Wasi({
       args: [],
       env: {},
-      fs: new MemFS(),
+      fs: testFilesystem(),
       preopens: { "/": "/" },
       stdio,
       namespaces: { runtime_proc: { inherited_fd: () => -44, fd_kind: () => 0 } },

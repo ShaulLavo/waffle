@@ -508,7 +508,7 @@ function openResolvedPath(
   let node = path.node;
   let stat: FileStat | undefined;
   if (node !== undefined) {
-    if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+    if (oflags & O_CREAT && oflags & O_EXCL) return path.trailingSlash ? ENOTDIR : EEXIST;
     stat = state.opts.fs.stat(node);
     if (stat.kind === "symlink") return ELOOP;
     if (stat.kind === "socket") return 60;

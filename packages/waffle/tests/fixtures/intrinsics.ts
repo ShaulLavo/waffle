@@ -1,19 +1,12 @@
 import assert from "node:assert/strict";
 import { DescriptorTable, type Descriptor } from "../../core/descriptors.ts";
-import { FilesystemClient } from "../../fs/client.ts";
-import { MemoryBackend } from "../../fs/backend.ts";
-import { FilesystemService } from "../../fs/service.ts";
-import {
-  connectFilesystemIdentity,
-  createFilesystemConnection,
-  createProcessFilesystemIdentity,
-  releaseFilesystemReservation,
-} from "../../fs/protocol.ts";
 import {
   createFilesystemDescriptorCodec,
   isFilesystemDescriptorToken,
   type FilesystemDescriptorToken,
 } from "../../proc/filesystem-codec.ts";
+import { createProcessVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.ts";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "../vfs-test-fs.ts";
 
 export const Int32Array = globalThis.Int32Array;
 
@@ -57,23 +50,25 @@ function repeatedExports(
 }
 
 async function repeatedFilesystemExports(imported: boolean): Promise<void> {
-  const service = new FilesystemService(new MemoryBackend());
-  const connection = createFilesystemConnection();
-  service.connect(connection.server);
-  const client = new FilesystemClient(connection.client);
+  const rootIdentity = createTestVfsIdentity();
+  const parentLane = connectTestVfsIdentity(rootIdentity);
+  const client = new VfsRuntimeClient(parentLane.client);
   const parent = new DescriptorTable();
   const childTable = new DescriptorTable();
   const tokens: FilesystemDescriptorToken[] = [];
-  let child: FilesystemClient | undefined;
+  let childLane: ReturnType<typeof connectTestVfsIdentity> | undefined;
+  let child: VfsRuntimeClient | undefined;
   try {
-    await client.asyncCall("writeFile", ["/file"], new TextEncoder().encode("abcdef"));
-    const root = await client.asyncCall("preopen", ["/"]);
-    const { node: handle } = await client.asyncCall("resolve", [root, "file"]);
+    client.writeFile("/file", new TextEncoder().encode("abcdef"));
+    const root = client.preopen("/");
+    const resolved = client.resolve(root, "file", true);
+    assert.ok(typeof resolved !== "number" && resolved.node !== undefined);
+    const handle = resolved.node;
     client.retain(handle);
     const fd = parent.open({ kind: "file", handle, offset: 3, append: true }, 7n, 0n, () =>
       client.release(handle),
     );
-    const identity = createProcessFilesystemIdentity(client.connection);
+    const identity = createProcessVfsIdentity(client.connection);
     const exporter = createFilesystemDescriptorCodec(client, identity);
     const descriptor = parent.get(fd);
     assert.ok(descriptor);
@@ -84,15 +79,14 @@ async function repeatedFilesystemExports(imported: boolean): Promise<void> {
     if (!imported) return repeatedExports(exporter, descriptor, token.offset, tokens);
     const received = structuredClone(token);
     assert.ok(received.offset);
-    const childConnection = connectFilesystemIdentity(identity);
-    service.connect(childConnection.server);
-    child = new FilesystemClient(childConnection.client);
+    childLane = connectTestVfsIdentity(identity);
+    child = new VfsRuntimeClient(childLane.client);
     const description = createFilesystemDescriptorCodec(child).import(received, fd);
     const childFd = childTable.add(description, { rightsBase: 7n, rightsInheriting: 0n });
     const childDescriptor = childTable.get(childFd);
     assert.ok(childDescriptor);
     assert.equal(description.resource.kind, "file");
-    const next = createProcessFilesystemIdentity(child.connection);
+    const next = createProcessVfsIdentity(child.connection);
     repeatedExports(
       createFilesystemDescriptorCodec(child, next),
       childDescriptor,
@@ -102,12 +96,13 @@ async function repeatedFilesystemExports(imported: boolean): Promise<void> {
     assert.equal(descriptor.resource.kind === "file" && descriptor.resource.offset, 3);
     assert.equal(descriptor.resource.kind === "file" && descriptor.resource.append, true);
   } finally {
-    for (const token of tokens) releaseFilesystemReservation(token.reservation);
+    for (const token of tokens) client.discardHandle(token.transferId);
     childTable.dispose();
     parent.dispose();
     child?.dispose();
+    childLane?.dispose();
     client.dispose();
-    service.dispose();
+    parentLane.dispose();
   }
 }
 

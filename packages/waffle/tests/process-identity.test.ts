@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { controlStore } from "../proc/control.js";
 import { collectDirectoryProcess, directoryHasProcessSibling } from "../proc/directory.js";

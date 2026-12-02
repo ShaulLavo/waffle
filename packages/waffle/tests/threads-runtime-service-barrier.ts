@@ -1,5 +1,6 @@
 import { threadServiceCommand } from "../thread/service-worker.js";
-import { FilesystemSection, isRevoked, type FilesystemConnection } from "../fs/protocol.js";
+import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.js";
 let section: FilesystemSection | undefined;
 let connection: FilesystemConnection | undefined;

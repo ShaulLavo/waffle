@@ -12,18 +12,15 @@ import {
   RIGHT_FD_TELL,
   RIGHT_FD_FILESTAT_GET,
 } from "../core/rights.ts";
-import { FilesystemClient, type FilesystemCompletion } from "../fs/client.ts";
 import {
-  PAGE,
-  revokeFilesystem,
-  waitForFilesystemQuiescence,
-  reapFilesystem,
-  isRevoked,
-} from "../fs/protocol.ts";
-import {
-  waitForFilesystemTransportRetirement,
-  FilesystemTransportError,
-} from "../fs/request-memory.ts";
+  VfsRuntimeClient as FilesystemClient,
+  VFS_PAGE_BYTES as PAGE,
+  revokeVfsIdentity as revokeFilesystem,
+  isVfsIdentityRevoked as isRevoked,
+  wakeVfsLaneLost,
+  type VfsConnection,
+} from "../vfs/runtime-bridge.ts";
+import { VfsGuestClient } from "../vfs/transport/guest-client.ts";
 import { atomicsLoad, atomicsWaitAsyncFor } from "../proc/intrinsics.ts";
 import type {
   CallKey,
@@ -66,10 +63,10 @@ interface ServiceSafetyReceipt {
 
 type FileResource = Extract<Resource, { kind: "file" }>;
 interface Operation {
+  readonly tid: number;
   readonly pin: Descriptor;
   readonly request: ThreadOperation;
   readonly fdflags: number;
-  readonly completions: Set<FilesystemCompletion>;
   retained: boolean;
 }
 
@@ -88,6 +85,10 @@ export class ThreadService {
   private readonly busyLanes = new Set<number>();
   private readonly failures: unknown[] = [];
   private readonly lanes = new Map<number, number>();
+  private readonly threadClients = new Map<
+    number,
+    { readonly client: VfsGuestClient; readonly sab: SharedArrayBuffer }
+  >();
   private readonly tails = new WeakMap<Resource, Promise<unknown>>();
   private readonly cancelled = Promise.withResolvers<void>();
   private phase: "open" | "draining" = "open";
@@ -132,10 +133,10 @@ export class ThreadService {
     }
     pin.description.retain();
     const operation: Operation = {
+      tid,
       pin: { ...pin },
       request: copied,
       fdflags: "fdflags" in pin.resource ? (pin.resource.fdflags ?? 0) : 0,
-      completions: new Set(),
       retained: false,
     };
     this.operations.add(operation);
@@ -158,14 +159,33 @@ export class ThreadService {
     return result;
   }
 
+  attachThreadLane(tid: number, connection: VfsConnection): void {
+    this.retireThreadLane(tid);
+    const client = new VfsGuestClient({
+      laneId: connection.laneId,
+      sab: connection.sab,
+      doorbellPort: connection.port,
+      ownerEpoch: connection.ownerEpoch,
+      caller: connection.caller,
+    });
+    this.threadClients.set(tid, { client, sab: connection.sab });
+  }
+
+  retireThreadLane(tid: number): void {
+    const existing = this.threadClients.get(tid);
+    if (!existing) return;
+    this.threadClients.delete(tid);
+    wakeVfsLaneLost({ sab: existing.sab });
+    existing.client.close();
+  }
+
   cancelAll(): void {
     if (this.phase !== "open") return;
     this.phase = "draining";
     revokeFilesystem(this.options.filesystem.connection);
+    for (const { sab } of this.threadClients.values()) wakeVfsLaneLost({ sab });
     this.cancelled.resolve();
-    this.retirement = waitForFilesystemTransportRetirement(this.options.filesystem.connection);
-    void this.retirement.catch(() => {});
-    for (const operation of this.operations) this.cancelCompletions(operation);
+    this.retirement = Promise.resolve();
   }
 
   async drain(): Promise<void> {
@@ -202,6 +222,9 @@ export class ThreadService {
     } catch (error) {
       errors.push(error);
     }
+    for (const tid of Array.from(this.threadClients.keys())) {
+      this.retireThreadLane(tid);
+    }
     if (!errors.length) return;
     const error = new AggregateError(errors, "thread canonical disposal failed");
     this.disposal.error = error;
@@ -211,8 +234,6 @@ export class ThreadService {
   private async fence(): Promise<ServiceSafetyReceipt> {
     this.cancelAll();
     await this.drain();
-    await waitForFilesystemQuiescence(this.options.filesystem.connection);
-    reapFilesystem(this.options.filesystem.connection);
     return (this.receipt = Object.freeze({
       directory: this.options.directory,
       pid: this.options.pid,
@@ -390,101 +411,36 @@ export class ThreadService {
     },
   ) {
     this.live();
-    const completion = this.options.filesystem.submit(name, args, data);
-    operation.completions.add(completion);
-    let committedApplied = false;
     try {
-      const value = await completion.value();
+      const fs = this.options.filesystem;
+      const client = this.threadClients.get(operation.tid)?.client;
+      let value: any;
+      if (name === "stat") value = await fs.statAsync(args[0] as number, client);
+      else if (name === "read") {
+        value = await fs.readAsync(args[0] as number, args[1] as number, args[2] as number, client);
+      } else if (name === "write") {
+        value = await fs.writeAsync(
+          args[0] as number,
+          data ?? new Uint8Array(0),
+          args[1] as number,
+          client,
+        );
+      } else if (name === "append") {
+        value = await fs.appendAsync(args[0] as number, data ?? new Uint8Array(0), client);
+      } else {
+        throw new FilesystemError(58, `Unsupported thread op: ${name}`);
+      }
       if (writeLease) {
-        committedApplied = true;
         writeLease.commit(value);
         writeLease.onState?.("settled");
       }
       return value;
     } catch (error) {
-      if (
-        error instanceof FilesystemTransportError ||
-        isRevoked(this.options.filesystem.connection)
-      )
-        this.cancelAll();
-      throw error;
-    } finally {
-      await this.finishRequest(operation, completion, committedApplied, writeLease);
-    }
-  }
-
-  private async finishRequest(
-    operation: Operation,
-    completion: FilesystemCompletion,
-    committedApplied: boolean,
-    writeLease?: {
-      lease: AsyncFileOffsetLease;
-      commit: (value: any) => void;
-      onState?: (state: "settled" | "deferred") => void;
-    },
-  ): Promise<void> {
-    const retiredError = this.phase !== "open" ? await this.tryRetire(operation) : undefined;
-    if (writeLease && !committedApplied) {
-      this.settleWriteLease(operation, completion, writeLease, retiredError === undefined);
-    } else if (retiredError === undefined || committedApplied || completion.backendSettled) {
-      completion.release();
-      operation.completions.delete(completion);
-    }
-    if (retiredError !== undefined) throw retiredError;
-  }
-
-  private settleWriteLease(
-    operation: Operation,
-    completion: FilesystemCompletion,
-    writeLease: {
-      lease: AsyncFileOffsetLease;
-      commit: (value: any) => void;
-      onState?: (state: "settled" | "deferred") => void;
-    },
-    retiredCleanly: boolean,
-  ): void {
-    // Check monotonic backendSettled BEFORE tryConsumeCommitted so a Pending->Complete
-    // transition can never release the completion without applying the committed offset.
-    if (retiredCleanly || completion.backendSettled) {
-      this.consumeCommitted(completion, writeLease.commit);
-      writeLease.onState?.("settled");
-      completion.release();
-      operation.completions.delete(completion);
-      return;
-    }
-    writeLease.onState?.("deferred");
-    this.options.filesystem.trackDeferredWrite(completion, () => {
-      try {
-        this.consumeCommitted(completion, writeLease.commit);
-      } finally {
-        completion.release();
-        operation.completions.delete(completion);
-        writeLease.lease.release();
-      }
-    });
-  }
-
-  private async tryRetire(operation: Operation): Promise<unknown> {
-    try {
-      await this.retire(operation);
-      return undefined;
-    } catch (error) {
-      return error;
-    }
-  }
-
-  private consumeCommitted(
-    completion: FilesystemCompletion,
-    onCommitted: (value: any) => void,
-  ): boolean {
-    try {
-      const committed = completion.tryConsumeCommitted();
-      if (committed === undefined) return false;
-      onCommitted(committed);
-      return true;
-    } catch {
-      // Aborted or failed write: leave offset unchanged before releasing the completion.
-      return false;
+      if (!isRevoked(this.options.filesystem.connection)) throw error;
+      // Revocation fences the lane; its in-flight call surfaces as a cancellation.
+      this.cancelAll();
+      if (error instanceof FilesystemError) throw error;
+      throw new FilesystemError(11);
     }
   }
 
@@ -571,18 +527,6 @@ export class ThreadService {
     } catch (error) {
       operation.retained = true;
       throw error;
-    }
-  }
-
-  private cancelCompletions(operation: Operation): void {
-    for (const completion of operation.completions) {
-      try {
-        completion.cancel();
-      } catch (error) {
-        this.failures.push(error);
-      } finally {
-        completion.notify();
-      }
     }
   }
 

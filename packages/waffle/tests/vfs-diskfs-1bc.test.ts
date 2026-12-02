@@ -130,8 +130,10 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     expect(await rev.read(revCheck, 0n)).toBe(32 * BLOCK_SIZE);
     expect(revCheck.every((b) => b === 0x7c)).toBe(true);
 
-    // Release RevisionReader -> now GC reclaims pinned.bin's 32 data blocks!
+    // Release RevisionReader, commit orphan cleanup, rotate fallback -> now GC reclaims pinned.bin's 32 data blocks!
     await rev.close();
+    await root.sync();
+    await drv.rotateFallbackSlot();
     const gcAfterRelease = await drv.collectGarbage();
     expect(gcAfterRelease.blocksReclaimed).toBeGreaterThanOrEqual(32n);
 
@@ -298,7 +300,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     await pDrv.release();
 
     // Reopen with tight maxBlocks leaving room for recovery reserve but NOT enough to copy 64 blocks!
-    const tightDrv = await DiskfsDriver.open(tightDisk, { maxBlocks: 180n });
+    const tightDrv = await DiskfsDriver.open(tightDisk, { maxBlocks: 130n });
     const pressure = await tightDrv.compact({ targetExtents: [1] });
     expect(pressure.status).toBe("pressure");
     const tEng = new VfsEngine();

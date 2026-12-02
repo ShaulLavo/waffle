@@ -6,7 +6,6 @@ import {
   workerCapabilityControl,
   workerControlModes,
 } from "./worker-capability-controls.js";
-import { retainedWorkerControl, retainedWorkerControlModes } from "./retained-worker-controls.js";
 import { peerControl, peerControlModes } from "./peer-controls.js";
 import { buildFrameworkBootstrap } from "../../build.js";
 import { frameworkDOMControl, frameworkControlModes } from "./framework-dom-controls.js";
@@ -80,7 +79,7 @@ async function reporterControl(
   const result = await runStorage((scratch) => new PlaywrightDriver(engine, scratch), {
     resultPath: join(root, `${mode}.json`),
     scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-    filter: "IndexedDB persists format",
+    filter: "IndexedDB diskfs commit survives",
     assets: {
       "/page.js": page,
       "/worker.js": `(${(mode === "aggregate-error" ? storageWorker : hangWorker).toString()})();`,
@@ -284,10 +283,6 @@ const writeQueues = new WeakMap<ControlResults, Promise<void>>();
 const slowControlPriority = new Map<string, number>(
   [
     "worker-timeout",
-    "peer-storage",
-    "retained-worker-no-handler",
-    "retained-worker-terminated",
-    "retained-worker-replay",
     "peer-inactive-heartbeat",
     "worker-capability-verification-slow-native-close",
     "host-storage-exhausted",
@@ -421,8 +416,6 @@ function collectEngineControls(engine: string, root: string): ControlTask[] {
     add(`command-${mode}`, () => commandControl(engine, mode, root));
   for (const mode of consumerControlModes)
     add(`consumer-${mode}`, () => consumerControl(engine, mode, root));
-  for (const mode of retainedWorkerControlModes)
-    add(mode, () => retainedWorkerControl(engine, mode, root));
   for (const mode of peerControlModes) add(mode, () => peerControl(engine, mode, root));
   for (const mode of hostControlModes) add(`host-${mode}`, () => hostControl(engine, mode, root));
   for (const mode of hostStorageControlModes)

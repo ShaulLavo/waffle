@@ -1,5 +1,7 @@
 # Worker lifecycle and publication command
 
+The publication and cross-tab commands below were deleted with the legacy filesystem in the VFS kernel cutover. The Worker observation bindings in the page runner remain.
+
 Status: Approved. Bindings implemented and source reviewed. The cross-tab native final-exclusive
 check has the accepted known limit below; current CI and merge remain with the parent coordinator.
 

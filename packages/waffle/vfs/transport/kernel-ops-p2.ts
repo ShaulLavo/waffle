@@ -44,7 +44,9 @@ export interface Phase2DispatchHost {
   readonly engine: VfsEngine;
   readonly processTable: KernelProcessTable;
   canAdmit(): boolean;
-  finishOk(res: bigint, payloadLen: number): void;
+  finishOk(res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number): void;
+  finishError(errno: number, replyFlags?: number, replyEpoch?: number): void;
+  currentNamespaceEpoch(): number;
   getPayloadView(): Uint8Array;
   bumpNamespaceEpoch(): void;
 }
@@ -664,7 +666,9 @@ export function createPhase2HostAdapter(
   engine: VfsEngine,
   processTable: KernelProcessTable,
   canAdmit: () => boolean,
-  finishOk: (res: bigint, payloadLen: number) => void,
+  finishOk: (res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number) => void,
+  finishError: (errno: number, replyFlags?: number, replyEpoch?: number) => void,
+  currentNamespaceEpoch: () => number,
   bumpNamespaceEpoch: () => void,
 ): Phase2DispatchHost {
   return {
@@ -672,6 +676,8 @@ export function createPhase2HostAdapter(
     processTable,
     canAdmit,
     finishOk,
+    finishError,
+    currentNamespaceEpoch,
     getPayloadView: () => view.payload,
     bumpNamespaceEpoch,
   };

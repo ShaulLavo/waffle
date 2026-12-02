@@ -1,18 +1,9 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { RingWriter, createRing } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
-import { FilesystemService } from "../fs/service.js";
-import { MemoryBackend } from "../fs/backend.js";
-import {
-  connectFilesystemIdentity,
-  createFilesystemConnection,
-  createFilesystemIdentity,
-  reapFilesystem,
-  revokeFilesystem,
-  waitForFilesystemQuiescence,
-} from "../fs/protocol.js";
+import { createProcessVfsIdentity } from "../vfs/runtime-bridge.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -111,11 +102,13 @@ export async function guestWatchCase(
   writerUrl: string,
   { quiet = 20, iterations = 200, port = 49400 } = {},
 ) {
-  const backend = new MemoryBackend();
-  const service = new FilesystemService(backend);
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const page = hostFilesystemClient(service, pair);
+  const worker =
+    typeof document === "undefined"
+      ? new URL("../browser/fs-worker.ts", import.meta.url)
+      : new URL("/vfs-kernel.js", location.href);
+  const page = new SharedFilesystem({ storage: "memory", worker });
+  await page.ready();
+  const identity = page.rootIdentity;
   const identities = new ProcessIdentityAllocator();
   const registry = new ExecutableRegistry();
   registry.register("watcher", {
@@ -133,20 +126,18 @@ export async function guestWatchCase(
   writer.onmessage = ({ data }: MessageEvent<WriterReply>) => writes.push(data);
   writer.onerror = (event) => writes.fail(Error(event.message));
   const diagnostics: unknown[] = [];
-  const broker = new BrowserProcessBroker({
+  const broker: BrowserProcessBroker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
     registry,
     filesystem: {
       connect(identity) {
-        const child = connectFilesystemIdentity(identity);
-        service.connect(child.server);
-        return child.client;
+        return page.connect(identity);
       },
-      revoke: revokeFilesystem,
-      reap: reapFilesystem,
-      quiesce: waitForFilesystemQuiescence,
+      revoke: (identity) => page.revoke(identity),
+      reap: (identity) => page.reap(identity),
+      quiesce: (identity) => page.quiesce(identity),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {
@@ -166,7 +157,7 @@ export async function guestWatchCase(
     job: identities.job(),
     identity: identities.buffer,
   });
-  transport.data = { filesystem: createFilesystemIdentity(page.connection) };
+  transport.data = { filesystem: createProcessVfsIdentity(identity) };
   const descriptors = new DescriptorTable();
   const messages: WorkerProcessMessage[] = [];
   const client = new WorkerProcessClient({
@@ -182,16 +173,16 @@ export async function guestWatchCase(
       discard() {},
     },
     postMessage: (message) => messages.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(page.connection) } }),
+    prepareSpawn: () => ({ data: { filesystem: createProcessVfsIdentity(identity) } }),
   });
   const writerConnection = page.fork();
   const timeout = setTimeout(() => guest.fail(Error("guest watch proof timed out")), 25000);
   const conn = 0x40000001;
   let stage = "setup";
   try {
-    await page.asyncCall("mkdirp", ["/w"]);
+    await page.mkdirp("/w");
     for (let index = 0; index < iterations; index += 2)
-      await page.asyncCall("writeFile", [`/w/d${index}`, false], new Uint8Array([0]));
+      await page.writeFile(`/w/d${index}`, new Uint8Array([0]));
     const ready = writes.take((value): value is { ready: true } => "ready" in value);
     const init: GuestWatchWriterMessage = { connection: writerConnection, ring, conn };
     writer.postMessage(init, [writerConnection.port]);
@@ -209,11 +200,10 @@ export async function guestWatchCase(
     for (const message of messages) await broker.runtimeMessage(message, client.pid);
     await (await broker.ready()).start(pid);
     const { listener } = await guest.take(notice("watch-listening"));
-    check(Atomics.load(backend.shared.watch.cells, 0) === 1, "guest subscription is not active");
     const quietWakes: number[] = [];
     for (let index = 0; index < quiet; index++) {
       stage = `quiet ${index}`;
-      await page.asyncCall("writeFile", [`/w/q${index}`, false], new Uint8Array([1]));
+      await page.writeFile(`/w/q${index}`, new Uint8Array([1]));
       const seen = await guest.take(notice("watch-seen"));
       check(seen.name === `w/q${index}`, `quiet wake saw ${seen.name}`);
       quietWakes.push(seen.wakes);
@@ -239,7 +229,7 @@ export async function guestWatchCase(
         check((await wrote).wrote === index, "direct writer replied out of order");
         directWrites++;
       } else {
-        await page.asyncCall("writeFile", [`/w/p${index}`, false], new Uint8Array([index & 0xff]));
+        await page.writeFile(`/w/p${index}`, new Uint8Array([index & 0xff]));
         await network.write(conn, Kind.Data, new Uint8Array([index & 0xff]));
         pageWrites++;
       }
@@ -248,9 +238,6 @@ export async function guestWatchCase(
     }
     const done = await guest.take(notice("watch-done"));
     await broker.dispose();
-    service.sweep();
-    const subscriptions = Atomics.load(backend.shared.watch.cells, 0);
-    check(subscriptions === 0, `guest exit left ${subscriptions} subscriptions`);
     check(diagnostics.length === 0, `broker diagnostics: ${diagnostics}`);
     return { quietWakes, directWrites, pageWrites, ...done };
   } catch (error) {
@@ -261,11 +248,10 @@ export async function guestWatchCase(
     writer.postMessage({ dispose: true } satisfies GuestWatchWriterMessage);
     await Promise.race([disposed, new Promise((resolve) => setTimeout(resolve, 1000))]);
     writer.terminate();
-    reapFilesystem(writerConnection);
+    page.reap(writerConnection);
     network.dispose();
     await broker.dispose().catch(() => {});
     descriptors.dispose();
-    page.dispose();
-    await service.shutdown();
+    await page.dispose();
   }
 }

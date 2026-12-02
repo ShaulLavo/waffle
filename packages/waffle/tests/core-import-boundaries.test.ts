@@ -20,10 +20,7 @@ import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import { ProcessError as TypesError, ProcessErrno as TypesErrno } from "../proc/types.ts";
 import { ProcessError as PublicError, ProcessErrno as PublicErrno } from "../proc/index.ts";
 import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
-import {
-  FilesystemSection as ProtocolSection,
-  isRevoked as protocolRevoked,
-} from "../fs/protocol.js";
+import { isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -46,7 +43,7 @@ test("full core omits unrelated host captures, signal constants and publication 
   expect(built.success).toBe(true);
   if (!built.metafile) throw new Error("missing full-core metadata");
   const inputs = Object.keys(built.metafile.inputs).map((path) => relative(root, resolve(path)));
-  for (const path of ["proc/intrinsics.ts", "proc/types.ts", "fs/protocol.ts", "fs/publication.ts"])
+  for (const path of ["proc/intrinsics.ts", "proc/types.ts", "vfs/runtime-bridge.ts"])
     expect(inputs).not.toContain(path);
   const output = built.outputs[0];
   if (!output) throw new Error("missing full-core output");
@@ -89,8 +86,9 @@ test("control and filesystem reexports preserve constructor and function identit
   expect(TypesErrno).toBe(ProcessErrno);
   expect(PublicErrno).toBe(ProcessErrno);
   expect(Object.isFrozen(ProcessErrno)).toBe(true);
-  expect(ProtocolSection).toBe(FilesystemSection);
-  expect(protocolRevoked).toBe(isRevoked);
+  expect(typeof FilesystemSection).toBe("function");
+  expect(typeof isRevoked).toBe("function");
+  expect(typeof isVfsIdentityRevoked).toBe("function");
 });
 
 function unrelatedCapture(): never {

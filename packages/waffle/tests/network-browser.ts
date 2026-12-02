@@ -7,7 +7,7 @@ import {
   type RuntimeNetwork,
   type RuntimeNetworkPathScope,
 } from "../index.js";
-import { FilesystemClient } from "../fs/client.js";
+import { VfsRuntimeClient as FilesystemClient } from "../vfs/runtime-bridge.js";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { preview1ListenerBrowserCases } from "./preview1-listener-browser.js";
 import { networkFlowCases } from "./network-flow-cases.js";
@@ -177,8 +177,8 @@ async function unixCases(runtime: Runtime, make: (scope?: RuntimeNetworkPathScop
   const scope = async () => {
     const filesystem = runtime.filesystem.createIdentity();
     const client = new FilesystemClient(runtime.filesystem.connect(filesystem));
+    // connect() attaches the kernel lane; the page main thread cannot block on a sync preopen.
     clients.push(client);
-    await client.asyncCall("preopen", ["/"]);
     return { filesystem, directory: root.handle };
   };
   try {
@@ -480,7 +480,7 @@ export async function networkBrowserCases(
   const activationCount = () => processActivations;
   const runtime = createRuntime({
     workers: { fs: "/network-fs.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost(options) {
       processActivations++;
       if (phase !== "preview1") throw Error("Networking activated processes");

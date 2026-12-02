@@ -1,7 +1,12 @@
 import { rewriteInterrupts } from "../interrupt/rewriter";
 import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload";
 import { ownInterruptWorker, releaseInterruptWorker } from "./interrupt-browser-control";
-import type { BunBuildSample, InterruptWorkerRequest } from "./fixtures/interrupt-browser-worker";
+import { SharedFilesystem } from "../browser/shared-fs";
+import type {
+  BunBuildRun,
+  BunBuildSample,
+  InterruptWorkerRequest,
+} from "./fixtures/interrupt-browser-worker";
 
 interface Arm {
   name: string;
@@ -31,13 +36,25 @@ function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
+const bunBuildSource = Array.from(
+  { length: 2500 },
+  (_, index) => `export const value${index}: number = ${index};`,
+).join("\n");
+
+/** The harness host serves the kernel Worker bundle at /fs-worker.js beside the artifacts. */
 async function bunBuild(
   module: WebAssembly.Module,
   interrupt: Int32Array,
 ): Promise<BunBuildSample> {
+  const filesystem = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("/fs-worker.js", location.href),
+  });
   const owned = ownInterruptWorker();
   try {
-    return await new Promise<BunBuildSample>((resolve, reject) => {
+    await filesystem.mkdirp("/tmp");
+    await filesystem.writeFile("/work/main.ts", bunBuildSource);
+    const run = await new Promise<BunBuildRun>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("real Bun build timed out")), 30_000);
       owned.worker.onmessage = ({ data }) => {
         clearTimeout(deadline);
@@ -52,18 +69,29 @@ async function bunBuild(
         reject(new Error(event.message));
       };
       try {
-        owned.worker.postMessage({
-          kind: "bun-build",
-          module,
-          interrupt,
-        } satisfies InterruptWorkerRequest);
+        const lane = filesystem.fork();
+        owned.worker.postMessage(
+          {
+            kind: "bun-build",
+            module,
+            interrupt,
+            filesystem: lane,
+          } satisfies InterruptWorkerRequest,
+          [lane.port],
+        );
       } catch (error) {
         clearTimeout(deadline);
         reject(error);
       }
     });
+    const output = await filesystem.readFile("/work/out.js");
+    if (!output) throw new Error("Bun build produced no output");
+    let checksum = 0;
+    for (const byte of output) checksum = (Math.imul(checksum, 31) + byte) | 0;
+    return { ...run, outputBytes: output.length, checksum };
   } finally {
     await releaseInterruptWorker(owned);
+    await filesystem.dispose();
   }
 }
 

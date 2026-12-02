@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { MemFS } from "../fs/memory.ts";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { GuestIO, guestFixture } from "../tooling/vfs-guest.ts";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.ts";
 

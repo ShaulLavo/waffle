@@ -1,8 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
-import { MemFS } from "../fs/memory";
+import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { BrowserProcessBroker, type ProcessFilesystem } from "../browser/process-broker";
-import { createFilesystemIdentity } from "../fs/protocol";
 import { controlLoad, controlStore, packedControl } from "../proc/control";
 import {
   confirmDirectoryProcess,
@@ -70,7 +69,7 @@ function createSupervisorFixture() {
       throw new Error("not launched");
     },
   });
-  const fs = new MemFS();
+  const fs = testFilesystem();
   const memory = new WebAssembly.Memory({ initial: 1 });
   const root = supervisor.createRoot();
   const abiFor = (pid: number) => {
@@ -95,7 +94,7 @@ function createWorkerClient(
 ) {
   const descriptors = new DescriptorTable();
   const memory = new WebAssembly.Memory({ initial: 1 });
-  const fs = new MemFS();
+  const fs = testFilesystem();
   const client = new WorkerProcessClient({
     transport,
     descriptors,
@@ -640,7 +639,7 @@ test("broker signal 0 probes use authoritative directory state and never lazily 
         processIdentity: rootRecord.processIdentity,
         memory: new WebAssembly.Memory({ initial: 1 }),
         descriptors: rootRecord.image.descriptors,
-        fs: new MemFS(),
+        fs: testFilesystem(),
         pid: rootRecord.pid,
         service: supervisor,
         signals: rootRecord,
@@ -862,7 +861,7 @@ test("nonzero supervisor signals keep table authority for transferred jobs and s
       processIdentity: rootRecord.processIdentity,
       memory: new WebAssembly.Memory({ initial: 1 }),
       descriptors: rootRecord.image.descriptors,
-      fs: new MemFS(),
+      fs: testFilesystem(),
       pid: rootRecord.pid,
       service: supervisor,
       signals: rootRecord,
@@ -892,4 +891,14 @@ test("nonzero supervisor signals keep table authority for transferred jobs and s
     rootClient.descriptors.dispose();
     await broker.dispose();
   }
+});
+
+const testFilesystems: TestVfs[] = [];
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  testFilesystems.push(fs);
+  return fs;
+}
+afterEach(() => {
+  for (const fs of testFilesystems.splice(0)) fs.close();
 });

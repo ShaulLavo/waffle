@@ -1,13 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemError } from "../core/filesystem.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS, type Node } from "../fs/memory.js";
-import {
-  filesystemServiceFixture,
-  symlinkSnapshotValue,
-} from "./fixtures/installer-symlinks-support.js";
+import { TestVfs } from "./vfs-test-fs.js";
+import { snapshot } from "./fixtures/installer-symlinks-support.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
-import { ms } from "../testing/fixtures/file-times.js";
 
 const cleanup: (() => void)[] = [];
 const encoder = new TextEncoder();
@@ -17,137 +13,73 @@ afterEach(() => {
   for (const stop of cleanup.splice(0).reverse()) stop();
 });
 
-function resolved(fs: MemFS, path: string, follow = false) {
+function resolved(fs: TestVfs, path: string, follow = false) {
   const value = fs.resolveAbsolute(path, follow);
   if (typeof value === "number") throw new FilesystemError(value);
   return value;
 }
-function handle(fs: MemFS, path: string) {
+function handle(fs: TestVfs, path: string) {
   const value = resolved(fs, path).node;
   if (value === undefined) throw new Error(`missing ${path}`);
   return value;
 }
-function link(fs: MemFS, path: string, target: string) {
+function link(fs: TestVfs, path: string, target: string) {
   expect(fs.symlink(resolved(fs, path), target)).toBe(0);
 }
 function seed() {
-  const fs = new MemFS();
+  const fs = new TestVfs();
+  cleanup.push(() => fs.close());
   fs.writeFile("/a/b/note.txt", "ordinary text");
   fs.writeFile("/a/sibling.txt", "sibling text");
   fs.mkdirp("/empty");
   link(fs, "/link", "a/b");
-  for (const path of ["/", "/a", "/a/b", "/a/b/note.txt", "/a/sibling.txt", "/empty", "/link"])
-    expect(fs.setTimes(handle(fs, path), null, ms(1))).toBe(0);
   return fs;
 }
-function snapshot(fs: MemFS) {
-  const entries: { path: string; node: number; kind: string; mtime: bigint; value: unknown }[] = [];
-  const counts = new Map<number, number>();
-  const visit = (node: Node, path: string) => {
-    counts.set(node.ino, (counts.get(node.ino) ?? 0) + 1);
-    entries.push({
-      path,
-      node: node.ino,
-      kind: node.kind,
-      mtime: node.mtime,
-      value: symlinkSnapshotValue(node),
-    });
-    if (node.kind !== "dir") return;
-    for (const [name, child] of node.children) visit(child, `${path}/${name}`);
-  };
-  visit(fs.root, "");
-  return { entries, links: Array.from(counts) };
-}
-function service(fs: MemFS) {
-  return filesystemServiceFixture(fs, (stop) => cleanup.push(stop));
-}
-
 test.each(["/link/", "/link///"])(
-  "D1 no-follow metadata rejects final separators %s without effects",
+  "D1 resolution retains final separators %s without effects",
   (path) => {
     const fs = seed(),
       before = snapshot(fs),
       root = fs.preopen("/");
     const linkHandle = handle(fs, "/link"),
       referent = handle(fs, "/a/b");
-    expect(fs.resolve(root, path.slice(1), false)).toBe(54);
-    expect(() => fs.lookup(path, false)).toThrow(new FilesystemError(54));
-    expect(resolved(fs, path, true).node).toBe(referent);
-    expect(resolved(fs, "/link").node).toBe(linkHandle);
+    const noFollow = fs.resolve(root, path.slice(1), false);
+    expect(typeof noFollow).toBe("object");
+    if (typeof noFollow === "number") throw new FilesystemError(noFollow);
+    expect(noFollow.trailingSlash).toBe(true);
+    expect(fs.stat(handle(fs, path)).ino).toBe(fs.stat(referent).ino);
+    expect(fs.stat(handle(fs, "/link")).ino).toBe(fs.stat(linkHandle).ino);
     expect(fs.readlink(linkHandle)).toBe("a/b");
-    expect(resolved(fs, "/link/.").node).toBe(referent);
-    expect(resolved(fs, "/link/..").node).toBe(handle(fs, "/a"));
-    expect(resolved(fs, "/a/b/..").node).toBe(handle(fs, "/a"));
+    expect(fs.stat(handle(fs, "/link/.")).ino).toBe(fs.stat(referent).ino);
+    expect(fs.stat(handle(fs, "/link/..")).ino).toBe(fs.stat(handle(fs, "/a")).ino);
+    expect(fs.stat(handle(fs, "/a/b/..")).ino).toBe(fs.stat(handle(fs, "/a")).ino);
     expect(snapshot(fs)).toEqual(before);
   },
 );
 
-test.each(["direct", "plan", "service"])(
-  "D1 %s removal rejects link slash before selecting an edge",
-  async (mode) => {
-    const fs = seed();
-    const remote = mode === "service" ? service(fs) : undefined;
-    const changes: number[] = [],
-      links: number[] = [];
-    if (!remote) {
-      fs.onChange = (node) => changes.push(node.ino);
-      fs.onLinkChange = (_node, delta) => links.push(delta);
-    }
-    const before = snapshot(fs);
-    const remove = async (path: string) => {
-      if (remote) return remote.client.asyncCall("remove", [path]);
-      if (mode === "direct") return fs.remove(path);
-      const prepared = fs.planRemove(path, 100);
-      fs.applyNamespace(prepared.plan);
-      return prepared.result;
-    };
-    await expect(remove("/link///")).rejects.toMatchObject({ errno: 54 });
-    expect(snapshot(fs)).toEqual(before);
-    expect(changes).toEqual([]);
-    expect(links).toEqual([]);
-    expect(await remove("/missing/child")).toBe(false);
-    expect(await remove("/missing")).toBe(false);
-    expect(await remove("/")).toBe(false);
-    expect(await remove("/link/.")).toBe(false);
-    expect(await remove("/link/..")).toBe(false);
-    expect(snapshot(fs)).toEqual(before);
-    expect(await remove("/empty///")).toBe(true);
-    expect(await remove("/link/../sibling.txt")).toBe(true);
-    expect(fs.lookup("/a/sibling.txt")).toBeUndefined();
-    expect(await remove("/link")).toBe(true);
-    expect(fs.lookup("/link", false)).toBeUndefined();
-    expect(new TextDecoder().decode(fs.readFile("/a/b/note.txt"))).toBe("ordinary text");
-  },
-);
-
-test("D1 real service metadata and both move operands reject final link slash atomically", async () => {
-  const fs = seed(),
-    { client } = service(fs);
+test("D1 removal rejects link slash before selecting an edge", () => {
+  const fs = seed();
   const before = snapshot(fs);
-  await expect(client.asyncCall("resolvePath", ["/link/"])).rejects.toMatchObject({ errno: 54 });
-  await expect(client.asyncCall("lookup", ["/link///"])).rejects.toMatchObject({ errno: 54 });
-  expect(await client.asyncCall("move", ["/link/", "/empty/moved"])).toBe(54);
+  expect(fs.removePath(resolved(fs, "/link///"), false)).toBe(54);
   expect(snapshot(fs)).toEqual(before);
-  expect(await client.asyncCall("move", ["/empty", "/link///"])).toBe(54);
+  for (const path of ["/missing/child", "/missing", "/", "/link/.", "/link/.."]) {
+    expect(fs.remove(path)).toBe(false);
+  }
   expect(snapshot(fs)).toEqual(before);
-  expect(await client.asyncCall("resolvePath", ["/link/../sibling.txt"])).toEqual({
-    path: "/a/sibling.txt",
-    kind: "file",
-  });
-  expect(await client.asyncCall("move", ["/link", "/moved"])).toBe(0);
-  expect(fs.readlink(handle(fs, "/moved"))).toBe("a/b");
+  expect(fs.remove("/empty///")).toBe(true);
+  expect(fs.remove("/link/../sibling.txt")).toBe(true);
+  expect(fs.remove("/link")).toBe(true);
   expect(fs.lookup("/link", false)).toBeUndefined();
   expect(new TextDecoder().decode(fs.readFile("/a/b/note.txt"))).toBe("ordinary text");
 });
 
-test("D1 bare rename replaces only the link edge and preserves its former referent", async () => {
-  const fs = seed(),
-    { client } = service(fs);
+test("D1 rename replaces only the link edge and preserves its referent", () => {
+  const fs = seed();
   const referent = fs.stat(handle(fs, "/a/b"));
   const contents = fs.stat(handle(fs, "/a/b/note.txt"));
   const source = fs.lookup("/a/sibling.txt");
   const beforeLinks = snapshot(fs).links;
-  expect(await client.asyncCall("move", ["/a/sibling.txt", "/link"])).toBe(0);
+  expect(fs.rename(resolved(fs, "/a/sibling.txt"), resolved(fs, "/link"))).toBe(0);
   expect(fs.lookup("/link", false)).toBe(source);
   expect(fs.lookup("/a/sibling.txt")).toBeUndefined();
   expect(fs.stat(handle(fs, "/a/b"))).toEqual(referent);
@@ -210,6 +142,12 @@ function fileResource(f: WasiFixture, fd: number) {
   const resource = f.wasi.descriptors.get(fd)?.resource;
   if (resource?.kind !== "file") throw new Error(`missing file descriptor ${fd}`);
   return resource;
+}
+function expectDirectory(f: WasiFixture, fd: number, target: number) {
+  const resource = f.wasi.descriptors.get(fd)?.resource;
+  expect(resource?.kind).toBe("directory");
+  if (resource?.kind !== "directory") throw new Error(`missing directory descriptor ${fd}`);
+  expect(f.fs.stat(resource.handle).ino).toBe(f.fs.stat(target).ino);
 }
 function aliasFixture() {
   const f = wasiFixture();
@@ -343,7 +281,7 @@ test.each([0, 1, 2])(
     expect(f.open("link///", true, oflags)).toBe(0);
     const fd = f.view.getUint32(128, true);
     expect(fd).toBe(4);
-    expect(f.wasi.descriptors.get(fd)?.resource).toEqual({ kind: "directory", handle: referent });
+    expectDirectory(f, fd, referent);
     expect(f.wasi.descriptors.get(fd)?.rightsBase).toBe(READ | WRITE);
     expect(f.wasi.descriptors.get(fd)?.rightsInheriting).toBe(0n);
     expect(snapshot(f.fs)).toEqual(before);
@@ -357,10 +295,7 @@ test.each([
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, false, row.oflags)).toBe(0);
-  expect(f.wasi.descriptors.get(f.view.getUint32(128, true))?.resource).toEqual({
-    kind: "directory",
-    handle: handle(f.fs, "/a/b"),
-  });
+  expectDirectory(f, f.view.getUint32(128, true), handle(f.fs, "/a/b"));
   expect(snapshot(f.fs)).toEqual(before);
 });
 
@@ -386,10 +321,7 @@ test.each([
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, row.follow, 2)).toBe(0);
-  expect(f.wasi.descriptors.get(f.view.getUint32(128, true))?.resource).toEqual({
-    kind: "directory",
-    handle: handle(f.fs, row.target),
-  });
+  expectDirectory(f, f.view.getUint32(128, true), handle(f.fs, row.target));
   expect(snapshot(f.fs)).toEqual(before);
 });
 
@@ -399,10 +331,7 @@ test("r34 ordinary explicit-follow slash uses the existing 40-expansion bound", 
     link(f.fs, `/ordinary${index}`, index === 40 ? "a/b" : `ordinary${index + 1}`);
   const before = snapshot(f.fs);
   expect(f.open("ordinary1/", true, 2)).toBe(0);
-  expect(f.wasi.descriptors.get(f.view.getUint32(128, true))?.resource).toEqual({
-    kind: "directory",
-    handle: handle(f.fs, "/a/b"),
-  });
+  expectDirectory(f, f.view.getUint32(128, true), handle(f.fs, "/a/b"));
   expect(snapshot(f.fs)).toEqual(before);
   rejectOpen(f, "ordinary0/", true, 8, 32);
 });

@@ -22,7 +22,7 @@ export async function bufferNetworkActivation(): Promise<string> {
   };
   const runtime = createRuntime({
     workers: { fs: "/network-fs.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   let host: NetHost | undefined;
   try {

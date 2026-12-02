@@ -1,5 +1,21 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import type { VfsEngine } from "../engine.js";
+
+type AtomicsWaitAsyncFn = (
+  typedArray: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number,
+) => {
+  readonly async: boolean;
+  readonly value: Promise<"ok" | "not-equal" | "timed-out"> | "ok" | "not-equal" | "timed-out";
+};
+
+function getAtomicsWaitAsync(): AtomicsWaitAsyncFn | undefined {
+  const fn = Reflect.get(Atomics, "waitAsync");
+  return typeof fn === "function" ? (fn as AtomicsWaitAsyncFn) : undefined;
+}
 import {
   CanonicalOfd,
   FD_RIGHT_LOCK,
@@ -23,6 +39,8 @@ import {
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
 import { dispatchPhase3Op } from "./kernel-ops-p3.js";
+import { dispatchWasiOp } from "./kernel-ops-wasi.js";
+import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -73,6 +91,8 @@ export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
   readonly processTable?: KernelProcessTable;
+  /** Use Atomics.waitAsync on WORD_DOORBELL_STATE for low-latency Worker wakeups (with MessagePort fallback). */
+  readonly useWaitAsyncDoorbell?: boolean;
 }
 
 export interface AttachLaneOptions {
@@ -104,6 +124,7 @@ interface AttachedLaneState {
   activeIncarnation: number;
   active: boolean;
   detached: boolean;
+  waitAsyncArmed: boolean;
   frameWaiter: (() => void) | undefined;
   frameExpectedState: number;
   cancelController: AbortController | undefined;
@@ -174,7 +195,8 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
   const frameLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
   const auxLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_AUX_LEN)));
   const copyLen = Math.min(LANE_PAYLOAD_BYTES, Math.max(frameLen, frameLen + auxLen));
-  const isWriteOp = opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE;
+  const isWriteOp =
+    opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE || opcode === VfsOpcode.APPEND_FD;
   return {
     incarnation,
     opcode,
@@ -207,6 +229,8 @@ export class VfsKernelDispatcher {
   private readonly unsubTerminate: () => void;
   private readonly unsubLaneRelease: () => void;
   private readonly unsubProcessExit: () => void;
+  private readonly wasiExt = new WasiExtRegistry();
+  private readonly useWaitAsyncDoorbell: boolean;
   private closed = false;
   private terminated = false;
 
@@ -216,6 +240,8 @@ export class VfsKernelDispatcher {
     options: KernelDispatcherOptions = {},
   ) {
     this.processTable = options.processTable ?? new KernelProcessTable(engine);
+    this.useWaitAsyncDoorbell =
+      Boolean(options.useWaitAsyncDoorbell) && getAtomicsWaitAsync() !== undefined;
     this.maxFusedReadBytes = Math.max(
       LANE_PAYLOAD_BYTES,
       options.maxFusedReadBytes ?? MAX_FUSED_READ_BYTES,
@@ -233,6 +259,7 @@ export class VfsKernelDispatcher {
       this.detachLane(laneId);
     });
     this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
+      this.wasiExt.closeProcessWatches(pid);
       for (const state of Array.from(this.attached.values())) {
         if (state.pid === pid && state.processGeneration === generation) {
           this.retireLaneState(state, true);
@@ -261,6 +288,7 @@ export class VfsKernelDispatcher {
       activeIncarnation: 0,
       active: false,
       detached: false,
+      waitAsyncArmed: false,
       frameWaiter: undefined,
       frameExpectedState: LaneState.IDLE,
       cancelController: undefined,
@@ -281,6 +309,11 @@ export class VfsKernelDispatcher {
     port.onmessage = () => {
       this.onDoorbell(state);
     };
+    if (Atomics.load(view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+      queueMicrotask(() => this.onDoorbell(state));
+    } else if (this.useWaitAsyncDoorbell) {
+      this.armWaitAsyncDoorbell(state);
+    }
   }
 
   /**
@@ -315,6 +348,23 @@ export class VfsKernelDispatcher {
     return this.processTable.getProcess(pid)?.fds.size ?? 0;
   }
 
+  discardExportedFd(transferId: bigint): Promise<void> {
+    return this.wasiExt.discardFd(transferId);
+  }
+
+  readExportedFd(transferId: bigint, offset: bigint, length: number): Promise<Uint8Array> {
+    return this.wasiExt.readExportedFd(transferId, offset, length);
+  }
+
+  writeExportedFd(
+    transferId: bigint,
+    offset: bigint,
+    bytes: Uint8Array,
+    append: boolean,
+  ): Promise<{ readonly written: number; readonly offset: bigint }> {
+    return this.wasiExt.writeExportedFd(transferId, offset, bytes, append);
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -326,6 +376,7 @@ export class VfsKernelDispatcher {
     // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
     // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
     this.retireAllLanes(true);
+    await this.wasiExt.closeAll().catch(() => {});
     await this.closeAllProcesses();
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
@@ -334,6 +385,7 @@ export class VfsKernelDispatcher {
     if (this.terminated) return;
     this.terminated = true;
     this.retireAllLanes(false);
+    await this.wasiExt.closeAll().catch(() => {});
     await this.closeAllProcesses();
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
@@ -355,8 +407,12 @@ export class VfsKernelDispatcher {
     waiter?.();
     state.port.onmessage = null;
     state.port.close();
-    if (!wakeGuest) return;
     const ctrl = state.view.ctrl;
+    if (state.waitAsyncArmed) {
+      Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
+      Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
+    }
+    if (!wakeGuest) return;
     Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
     Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
     Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
@@ -391,8 +447,25 @@ export class VfsKernelDispatcher {
         DoorbellState.IDLE,
       );
       if (prev !== DoorbellState.DRAINING) continue;
-      if (!this.laneNeedsAnotherPass(state)) return;
+      if (this.laneNeedsAnotherPass(state)) continue;
+      if (this.useWaitAsyncDoorbell && !this.armWaitAsyncDoorbell(state)) continue;
+      return;
     }
+  }
+
+  /** Arms one Atomics.waitAsync waiter on IDLE; returns false if doorbell already changed. */
+  private armWaitAsyncDoorbell(state: AttachedLaneState): boolean {
+    if (state.waitAsyncArmed || !this.canAdmit(state)) return true;
+    const waitAsync = getAtomicsWaitAsync();
+    if (!waitAsync) return false;
+    const res = waitAsync(state.view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+    if (!res.async || typeof res.value === "string") return false;
+    state.waitAsyncArmed = true;
+    void res.value.then(() => {
+      state.waitAsyncArmed = false;
+      if (!state.detached) this.onDoorbell(state);
+    });
+    return true;
   }
 
   private laneNeedsAnotherPass(state: AttachedLaneState): boolean {
@@ -505,6 +578,7 @@ export class VfsKernelDispatcher {
         return this.handleRead(state, req, signal);
       case VfsOpcode.WRITE:
       case VfsOpcode.PWRITE:
+      case VfsOpcode.APPEND_FD:
         return this.handleWrite(state, req, signal);
       case VfsOpcode.SEEK:
         return this.handleSeek(state, req);
@@ -544,12 +618,17 @@ export class VfsKernelDispatcher {
           this.engine,
           this.processTable,
           () => this.canAdmit(state),
-          (res, len) => this.finishOk(state, res, len),
+          (res, len, replyFlags, replyEpoch) =>
+            this.finishOk(state, res, len, replyFlags, replyEpoch),
+          (errno, replyFlags, replyEpoch) => this.finishError(state, errno, replyFlags, replyEpoch),
+          () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
         );
         const handled =
           (await dispatchPhase2Op(host, state.pid, req, signal)) ||
-          (await dispatchPhase3Op(host, state.pid, req));
+          (await dispatchPhase3Op(host, state.pid, req)) ||
+          (await dispatchWasiOp(host, state.pid, req)) ||
+          (await dispatchWasiExtOp(host, this.wasiExt, state.view.ctrl, state.pid, req));
         if (!handled) {
           throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
         }
@@ -850,13 +929,17 @@ export class VfsKernelDispatcher {
     if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count");
     }
-    if (totalExpected === 0) {
+    const ofd = entry.ofd;
+    const append = req.opcode === VfsOpcode.APPEND_FD;
+    if (append && ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor");
+    }
+    if (totalExpected === 0 && !append) {
       this.finishOk(state, 0n, 0);
       return;
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
-    const ofd = entry.ofd;
     ofd.pinIo();
     try {
       if (ofd.resource.kind !== "vfs") {
@@ -908,6 +991,11 @@ export class VfsKernelDispatcher {
     signal: AbortSignal,
   ): Promise<void> {
     const isPwrite = req.opcode === VfsOpcode.PWRITE;
+    const append = req.opcode === VfsOpcode.APPEND_FD;
+    if (append && totalExpected === 0) {
+      this.finishAppend(state, 0, (await file.stat()).size);
+      return;
+    }
     const canStage = totalExpected <= this.scratchBudget.available();
     const scratchCharge = canStage ? totalExpected : Math.min(totalExpected, LANE_PAYLOAD_BYTES);
 
@@ -923,9 +1011,12 @@ export class VfsKernelDispatcher {
         totalExpected,
         signal,
       );
+      let end = 0n;
       const writeOpts = {
         ...(isPwrite ? { offset: req.arg1 } : {}),
         ...(canStage ? { stageBuffer: buf } : {}),
+        // O_APPEND-style append: EOF placement and the resulting offset chosen under one lock.
+        ...(append ? { append, placed: (offset: bigint) => (end = offset) } : {}),
         nonBlock,
         signal,
       };
@@ -933,12 +1024,22 @@ export class VfsKernelDispatcher {
       if (written === 0 && puller.acceptedCount() === 0 && signal.aborted) {
         throw new VfsErrnoError(Errno.EINTR, "Write cancelled before accepting any bytes");
       }
-      if (this.canAdmit(state)) {
-        this.finishOk(state, BigInt(written), 0);
-      }
+      if (append) this.finishAppend(state, written, end);
+      else if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
     } finally {
       this.scratchBudget.release(scratchCharge);
     }
+  }
+
+  /** Reply to an append with its byte count and the end offset in the first 8 payload bytes. */
+  private finishAppend(state: AttachedLaneState, written: number, end: bigint): void {
+    if (!this.canAdmit(state)) return;
+    new DataView(state.view.payload.buffer, state.view.payload.byteOffset, 8).setBigUint64(
+      0,
+      end,
+      true,
+    );
+    this.finishOk(state, BigInt(written), 8);
   }
 
   private async handleSeek(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1078,6 +1179,7 @@ export class VfsKernelDispatcher {
       req.payload.subarray(0, split),
       req.payload.subarray(split),
       async (fromRes, toRes) => {
+        await validateRenameTrailingSlash(fromRes, toRes);
         await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
           noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
           exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
@@ -1095,6 +1197,9 @@ export class VfsKernelDispatcher {
       req.payload.subarray(0, split),
       req.payload.subarray(split),
       async (srcRes, dstRes) => {
+        if (srcRes.trailingSlash || dstRes.trailingSlash) {
+          throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
+        }
         await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
       },
     );
@@ -1107,6 +1212,9 @@ export class VfsKernelDispatcher {
       this.engine.openParentRootForPath(req.payload.subarray(split), req.caller, cwd),
     );
     try {
+      if (dstRes.trailingSlash) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
+      }
       await dstRes.parentRoot.symlink(req.payload.subarray(0, split), dstRes.leaf);
     } finally {
       await dstRes.parentRoot.close();

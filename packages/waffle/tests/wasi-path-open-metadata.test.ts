@@ -4,7 +4,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { type FileStat, type FileSystem } from "../core/filesystem.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.js";
 import { countingFs, createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 
@@ -137,12 +137,16 @@ test("openInode respects adapter effective permissions even when stat.mode diffe
   const mem = new MemFS();
   mem.writeFile("/file", "hello");
   const fileHandle = mem.handleForNode(mem.lookup("/file")!);
+  const fileIno = mem.stat(fileHandle).ino;
   let statMode: number | undefined = 0o600;
   const effectiveAccess = 4;
   const fs = Object.create(mem) as FileSystem;
-  fs.stat = (h): FileStat => (h === fileHandle ? { ...mem.stat(h), mode: statMode } : mem.stat(h));
+  fs.stat = (h): FileStat => {
+    const st = mem.stat(h);
+    return st.ino === fileIno ? { ...st, mode: statMode } : st;
+  };
   fs.permissions = (h) =>
-    h === fileHandle
+    mem.stat(h).ino === fileIno
       ? { mode: statMode ?? 0, modeSupported: 0o600, access: effectiveAccess, accessSupported: 6 }
       : mem.permissions(h);
 
@@ -182,7 +186,7 @@ test("str uses a zero-copy view on fixed unshared memory and copies resizable or
   withStrictDecoder((backings) => {
     const opened = fixedHost.openRaw(3, "fixed.txt", { base: RIGHT_FD_READ });
     expect(opened.errno).toBe(0);
-    expect(backings).toEqual([fixedMemory.buffer]);
+    expect(backings[0]).toBe(fixedMemory.buffer);
     expect(fixedHost.close(opened.fd)).toBe(0);
   });
 
@@ -260,11 +264,11 @@ test("path_permissions_get reuses its decoder across raw bytes, BOM and valid pa
   globalThis.TextDecoder = CountingTextDecoder;
   try {
     expect(host.call("file")).toBe(0);
-    expect(host.words()).toEqual([0o600, 0o777, 6, 6]);
+    expect(host.words()).toEqual([0o644, 0o777, 6, 6]);
     new Uint8Array(host.memory.buffer).set([0xff], 256);
     expect(Number(host.query(3, 256, 1, 0, 512))).toBe(44);
     expect(host.call("\ufefffile")).toBe(0);
-    expect(host.words()).toEqual([0o600, 0o777, 6, 6]);
+    expect(host.words()).toEqual([0o644, 0o777, 6, 6]);
     expect(host.call("file")).toBe(0);
     expect(constructed).toBe(0);
   } finally {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { adoptLinkPlan, instantiateLinkPlan, prepareLinkPlan } from "../link/index.js";
 import { inspectProfile } from "../link/metadata.js";
 import { PAGE_BYTES } from "../group/protocol.js";

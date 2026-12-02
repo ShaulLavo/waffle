@@ -361,7 +361,7 @@ export function peekDirectoryProcess(
   return undefined;
 }
 /** Read-only logical-PID scan: returns live/zombie members whose job is not sealed. */
-export function peekDirectoryProcessesByLogicalPid(
+function peekDirectoryProcessesByLogicalPid(
   directory: SharedArrayBuffer,
   processId: number,
   callerSlot?: number,

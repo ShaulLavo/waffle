@@ -211,7 +211,12 @@ function virtualShadow(fs: FileSystem, root: number, path: ResolvedPath): boolea
   if (path.parent === undefined) return false;
   for (const directory of shadowedParents(path.name)) {
     const found = fs.resolve(root, directory);
-    if (typeof found !== "number" && found.node === path.parent) return true;
+    if (
+      typeof found !== "number" &&
+      found.node !== undefined &&
+      sameInode(fs, found.node, path.parent)
+    )
+      return true;
   }
   return false;
 }

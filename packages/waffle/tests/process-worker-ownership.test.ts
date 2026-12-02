@@ -1,6 +1,6 @@
 import { fixtureSpawnRequest as request } from "./fixtures/spawn-request.ts";
 
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 import { afterEach, expect, test } from "bun:test";
 import {

@@ -8,14 +8,14 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 
 - [Getting started](getting-started.md): install `@waffle-os/runtime` and `@waffle-os/base`, add the Vite plugin, write a file, and run a WASI command.
 - [How Waffle works](concepts.md): why Waffle targets native WebAssembly instead of CPU emulation, ownership rules, spawn lifecycle, and two-step process kills.
-- [Status and roadmap](status.md): what ships today, measured footprint and latency numbers, browser test matrix, known limits, and planned work (Wafflify `fork()`, JSPI, SAFE storage).
+- [Status and roadmap](status.md): what ships today, measured footprint and latency numbers, browser test matrix, known limits, and planned work (Wafflify `fork()`, JSPI).
 - [Troubleshooting](troubleshooting.md): exact error messages and their fixes.
 
 ## Core subsystems
 
 - [Architecture and package map](architecture.md): redesigned `@waffle-os/runtime` entry points, capability projections, WASI adapter, and subsystem boundaries.
-- [Filesystem modes](vfs.md): `"memory"` and `"fast"` guarantees, IndexedDB and OPFS formats, POSIX modes, lossless byte filenames, advisory/OFD locks, and `VfsError` codes.
-- [Storage ownership and lifecycle](storage.md): multi-tab `whenBusy` policies (`"takeover"`, `"wait"`, `"attach"` failover), `flush()`, `writeFileDurable()` receipts, and `@waffle-os/runtime/workspaces`.
+- [Filesystem storage](vfs.md): the VFS kernel worker, memory, IndexedDB and OPFS roots, workspace leases, formats and guest lanes.
+- [Storage ownership and lifecycle](storage.md): runtime workspace lifetime, the standalone workspaces API, takeover requests, and `WAFDA001` archive export and import.
 - [Processes and IPC](processes.md): PIDs, supervisor, jobs, POSIX signals, cooperative interrupt rewriting, shared-memory pipes, `AF_UNIX` sockets, guest PTYs, WASI threads, memory groups, and dynamic linking.
 - [Networking](network.md): lazy Rust `wasm32` TCP/IP stack, runtime-scoped `127.0.0.1` loopback listeners, listener snapshots, and host-injected outbound relays (`@waffle-os/relay`).
 - [Programs and userland](programs.md): `@waffle-os/base` (35 MIT/BSD commands), opt-in upstream packages (`awk`, `jq`, `bsdtar`, `diffutils`, `python`, `git`, `gh`, `curl`, `procps`), and the automated SPDX and source-first release gate.
@@ -23,7 +23,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 ## Guides
 
 - [Run an installed Wasm command](guides/run-an-installed-command.md): use `runtime.run()` and `runtime.spawn()` with streams, deadlines, signals, and compiled modules.
-- [Persist the filesystem](guides/persist-the-filesystem.md): keep files across reloads with `mode: "fast"`, durable write receipts, multi-tab `"attach"` failover, and idle workspace administration.
+- [Persist the filesystem](guides/persist-the-filesystem.md): keep files across reloads with diskfs.
 - [Install program packages](guides/install-program-packages.md): declare and install WASI program packages onto a runtime with zero eager downloads.
 - [Configure program loading](guides/configure-program-loading.md): mix `preload` and `onDemand`, bound URL downloads, inspect handles, and install trusted host commands.
 - [Run a WASI program](guides/run-a-wasi-program.md): compile a custom WAT/WASI module, register it on a runtime, bind launch sockets, and run it.
@@ -35,8 +35,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Host ABI](host-abi.md): guest WASI and `runtime_*` imports, wait results, startup errors, locks, watches, and permission queries.
 - [Preview URL contract](preview.md): `@waffle-os/runtime/preview` and `@waffle-os/runtime/preview/sw` routing to in-tab guest HTTP servers.
 - [Committed filesystem watches](filesystem-watch.md): recursive `runtime.filesystem.watch()` and low-level watch semantics.
-- [WorkspaceVfs](workspace-vfs.md): read-only snapshots, version leases, and change feeds.
-- [Workspace search](workspace-search.md): pull-driven parallel search over a `WorkspaceVfs` via `@waffle-os/runtime/search`.
+- [Directory pages](directory-pages.md): how WASI `fd_readdir` pages and cookies work.
 - [Permissions](permissions.md): POSIX mode bits (`0777` files, `01777` directories), umask, and effective access checks.
 - [Unix-domain stream sockets](unix-sockets.md): pathname and Linux abstract `AF_UNIX` sockets inside a runtime.
 - [Waiting terminal control](terminal-control.md) and [Terminal lifetime](terminal-lifetime.md): guest PTY sessions and page-side `TerminalAuthority`.
@@ -56,7 +55,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Architecture Decision Records (ADRs)](adr/):
   - [001. Exact-commit Git pins and package distribution](adr/001-install-as-an-exact-commit-git-dependency.md)
   - [002. The page owns one runtime and guests borrow capabilities](adr/002-page-owns-one-runtime.md)
-  - [003. Select filesystem guarantees, not storage backends](adr/003-select-filesystem-guarantees-not-backends.md)
+  - [003. Select filesystem guarantees, not storage backends](adr/003-select-filesystem-guarantees-not-backends.md) (superseded)
   - [004. Load the process service on first spawn](adr/004-load-the-process-service-on-first-spawn.md)
   - [005. Lazy Rust WebAssembly network module](adr/005-lazy-rust-wasm-network.md)
   - [006. Outbound TCP through an injected connector](adr/006-outbound-tcp-through-an-injected-connector.md)

@@ -1,11 +1,10 @@
 import type { Wasi, Stream } from "../../core/index.js";
-import type { FilesystemClient } from "../../fs/client.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import {
-  revokeFilesystem,
-  reapFilesystem,
-  type createProcessFilesystemIdentity,
-} from "../../fs/protocol.js";
+  revokeVfsIdentity as revokeFilesystem,
+  type VfsRuntimeClient as FilesystemClient,
+  type createProcessVfsIdentity as createProcessFilesystemIdentity,
+} from "../../vfs/runtime-bridge.js";
 import {
   arrayAppend,
   listenAbort,
@@ -203,7 +202,6 @@ function releaseTransferFilesystem(
 ): void {
   if (!filesystem) return;
   revokeFilesystem(filesystem);
-  reapFilesystem(filesystem);
 }
 
 function rollbackTransfer(

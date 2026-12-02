@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createRuntime } from "../../../runtime.js";
 import { BrowserProcessBroker } from "../../../browser/process-broker.js";
-import { FilesystemSection } from "../../../fs/protocol.js";
+import { FilesystemSection } from "../../../core/filesystem-section.js";
 import { attachServiceAccess } from "../../../browser/display/service-readers.js";
 import type {
   GpuServiceReply,
@@ -80,9 +80,7 @@ globalThis.Worker = new Proxy(NativeWorker, {
 });
 const runtime = createRuntime({
   workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
-  filesystem: {
-    mode: "memory",
-  },
+  filesystem: { storage: "memory" },
   processHost(options) {
     broker = new BrowserProcessBroker(options);
     return broker;
@@ -179,9 +177,7 @@ try {
   );
   const successor = createRuntime({
     workers: { fs: new URL("../../../browser/fs-worker.ts", import.meta.url) },
-    filesystem: {
-      mode: "memory",
-    },
+    filesystem: { storage: "memory" },
   });
   await successor.dispose();
 } finally {

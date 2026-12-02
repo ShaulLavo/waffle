@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { peerStorageControl } from "./peer-storage-controls.js";
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 import type { HostCase, HostPeer } from "../../testing/page-runner/protocol.js";
@@ -18,7 +17,6 @@ export const peerControlModes = [
   "peer-late-error",
   "peer-inactive-heartbeat",
   "peer-revoked",
-  "peer-storage",
   "peer-assertion",
 ];
 async function drive(
@@ -64,7 +62,6 @@ export async function peerControl(
   mode: string,
   root: string,
 ): Promise<void> {
-  if (mode === "peer-storage") return peerStorageControl(engine, root);
   const built = await Bun.build({
     entrypoints: [join(import.meta.dir, "peer-control-page.ts")],
     target: "browser",

@@ -1,9 +1,5 @@
 import { captureNativeReturn } from "../proc/observation.js";
-import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemService } from "../fs/service.js";
-import { FilesystemClient } from "../fs/client.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   createNotificationBridge,
   type NotificationBridge,
@@ -37,10 +33,13 @@ async function mixedNotificationCase(
   deadlineNews: "timer" | "held",
   networkNews: "together" | "head-first",
 ): Promise<unknown> {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const fs = hostFilesystemClient(service, pair);
+  const worker =
+    typeof document === "undefined"
+      ? new URL("../browser/fs-worker.ts", import.meta.url)
+      : new URL("/vfs-kernel.js", location.href);
+  const fs = new SharedFilesystem({ storage: "memory", worker });
+  await fs.ready();
+  const guestConnection = fs.fork();
   const bridge = createNotificationBridge(helperUrl);
   const guest = new Worker(guestUrl, { type: "module" });
   const transport = createWorkerProcessTransport({ capacity: 4 });
@@ -54,26 +53,13 @@ async function mixedNotificationCase(
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const timers: ReturnType<typeof setTimeout>[] = [];
   try {
-    await fs.asyncCall("writeFile", ["/control", false], new Uint8Array([0]));
-    const root = await fs.asyncCall("preopen", ["/"]);
-    const path = await fs.asyncCall("resolve", [root, "control"]);
-    fs.retain(path.node);
-    const connection = fs.fork();
-    const publish = sourcePublisher(
-      fs,
-      path.node,
-      network,
-      writer,
-      bridge,
-      timers,
-      deadlineNews,
-      networkNews,
-    );
+    await fs.writeFile("/control", new Uint8Array([0]));
+    const publish = sourcePublisher(fs, network, writer, bridge, timers, deadlineNews, networkNews);
     return await runGuest(
       guest,
       {
         phase,
-        filesystem: connection,
+        filesystem: guestConnection,
         notifications: bridge.connection,
         ring,
         process: transport,
@@ -98,8 +84,7 @@ async function mixedNotificationCase(
     reader.close();
     writer.close();
     pipe.dispose();
-    fs.dispose();
-    await service.shutdown();
+    await fs.dispose();
   }
 }
 
@@ -148,8 +133,7 @@ async function publishStage(
 }
 
 function sourcePublisher(
-  fs: FilesystemClient,
-  node: Parameters<FilesystemClient["write"]>[0],
+  fs: SharedFilesystem,
   network: RingWriter,
   writer: PipeEndpoint,
   bridge: NotificationBridge,
@@ -164,9 +148,8 @@ function sourcePublisher(
       return;
     }
     const source = stage.replace("-parked", "");
-    if (source === "fs-service")
-      await fs.asyncCall("writeFile", ["/control", false], new Uint8Array([1]));
-    if (source === "fs-direct") fs.write(node, [new Uint8Array([2])], 0);
+    if (source === "fs-create") await fs.writeFile("/created", new Uint8Array([1]));
+    if (source === "fs-update") await fs.writeFile("/control", new Uint8Array([2]));
     if (source === "network") {
       if (stage === "network-parked" && networkNews === "head-first")
         await network.write(1, Kind.Head, new Uint8Array([123, 125]));

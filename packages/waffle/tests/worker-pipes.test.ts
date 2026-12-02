@@ -2,14 +2,8 @@ import { fixtureSpawnRequest as request } from "./fixtures/spawn-request.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
-import {
-  FilesystemClient,
-  FilesystemService,
-  MemoryBackend,
-  connectFilesystemIdentity,
-  createFilesystemConnection,
-  createProcessFilesystemIdentity,
-} from "../fs/index.js";
+import { connectTestVfsIdentity, createTestVfsConnection } from "./vfs-test-fs.js";
+import { createProcessVfsIdentity, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 
 import type { PipeEndpointHandle, PipePublicationRegistryHandle } from "../proc/pipes.js";
 type PipeController = import("../proc/pipes.js").PipeController;
@@ -850,17 +844,19 @@ test("a parent kill freezes descendant-created pipes not yet known to the broker
 
 test("pipe codec composes actual filesystem transfers without stealing file ownership", async () => {
   const f = pairFixture();
-  const service = new FilesystemService(new MemoryBackend());
-  const connection = createFilesystemConnection();
-  service.connect(connection.server);
-  const filesystem = new FilesystemClient(connection.client);
+  const connection = createTestVfsConnection();
+  const filesystem = new VfsRuntimeClient(connection.client);
   cleanups.push(() => {
     filesystem.dispose();
-    service.dispose();
+    connection.dispose();
   });
-  await filesystem.asyncCall("writeFile", ["/file"], encoder.encode("file contents"));
-  const directory = await filesystem.asyncCall("preopen", ["/"]);
-  const { node } = await filesystem.asyncCall("resolve", [directory, "file"]);
+  filesystem.writeFile("/file", encoder.encode("file contents"));
+  const directory = filesystem.preopen("/");
+  const resolved = filesystem.resolve(directory, "file");
+  if (typeof resolved === "number" || resolved.node === undefined) {
+    throw new Error(`resolve failed: ${String(resolved)}`);
+  }
+  const node = resolved.node;
   filesystem.retain(node);
   const parent = new DescriptorTable();
   cleanups.push(() => parent.dispose());
@@ -873,7 +869,7 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const [reader, writer] = f.host.createPipe();
   const pipeFd = parent.open(writer, 127n, 63n);
   cleanups.push(() => reader.close());
-  const identity = createProcessFilesystemIdentity(filesystem.connection);
+  const identity = createProcessVfsIdentity(filesystem.connection);
   const exporter = f.host.codec(createFilesystemDescriptorCodec(filesystem, identity));
   f.registry.registerProcess(2);
   const file = exporter.export(parent.get(fileFd)!, 2),
@@ -882,10 +878,12 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   expect(isWorkerPipeDescriptorToken(pipe)).toBe(true);
   parent.close(fileFd);
   parent.close(pipeFd);
-  const targetConnection = connectFilesystemIdentity(identity);
-  service.connect(targetConnection.server);
-  const childFilesystem = new FilesystemClient(targetConnection.client);
-  cleanups.push(() => childFilesystem.dispose());
+  const targetConnection = connectTestVfsIdentity(identity);
+  const childFilesystem = new VfsRuntimeClient(targetConnection.client);
+  cleanups.push(() => {
+    childFilesystem.dispose();
+    targetConnection.dispose();
+  });
   const target = new DescriptorTable();
   cleanups.push(() => target.dispose());
   const importer = f.broker.codec(createFilesystemDescriptorCodec(childFilesystem));

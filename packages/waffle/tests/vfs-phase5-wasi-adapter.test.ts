@@ -1,0 +1,121 @@
+import { describe, expect, test } from "bun:test";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import type { AdmittedGuestLane } from "../vfs/worker/protocol.js";
+
+describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
+  test("drives full WASI Preview1 + runtime_fs operations over a real Worker SAB lane", async () => {
+    const host = new VfsKernelWorkerHost();
+    try {
+      const initRes = await host.handleRequest({
+        id: 1,
+        type: "init",
+        config: {
+          mounts: [
+            { at: "/", type: "tmpfs", rootMode: 0o755 },
+            { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
+            {
+              at: "/run",
+              type: "tmpfs",
+              rootMode: 0o755,
+              createMountPoint: true,
+              allowSharedMapping: true,
+            },
+            { at: "/proc", type: "procfs", createMountPoint: true },
+            { at: "/dev", type: "devfs", createMountPoint: true },
+          ],
+        },
+      });
+      expect(initRes.response.ok).toBe(true);
+
+      const admit = await host.handleRequest({ id: 2, type: "admitLane", pid: 42 });
+      expect(admit.response.ok).toBe(true);
+      if (!admit.response.ok) throw new Error(admit.response.message);
+      const lane = admit.response.result as AdmittedGuestLane;
+
+      const workerUrl = new URL("./vfs-phase5-wasi-worker.ts", import.meta.url).href;
+      const worker = new Worker(workerUrl, { type: "module" });
+      try {
+        const result = await new Promise<{
+          ok: boolean;
+          wasiSize?: number;
+          text?: string;
+          error?: string;
+        }>((resolve, reject) => {
+          worker.onmessage = (event: MessageEvent) => resolve(event.data);
+          worker.onerror = (event: ErrorEvent) => reject(new Error(event.message));
+          worker.postMessage(
+            {
+              laneId: lane.laneId,
+              sab: lane.sab,
+              doorbellPort: lane.doorbellPort,
+              ownerEpoch: lane.ownerEpoch,
+              caller: lane.caller,
+            },
+            [lane.doorbellPort],
+          );
+        });
+        if (!result.ok) throw new Error(result.error ?? "Worker failed");
+        expect(result.wasiSize).toBe(19);
+        expect(result.text).toBe("export default 42;\n");
+
+        // Verify host-side readFile, listFiles, conditional remove(ifContent), and host watch
+        const hostRead = await host.handleRequest({ id: 3, type: "readFile", path: "/hello.txt" });
+        expect(hostRead.response.ok).toBe(true);
+        if (hostRead.response.ok) {
+          expect(new TextDecoder().decode(hostRead.response.result as Uint8Array)).toBe("hello");
+        }
+        const filesRes = await host.handleRequest({ id: 4, type: "listFiles", path: "/sub" });
+        expect(filesRes.response.ok).toBe(true);
+        if (filesRes.response.ok) {
+          const files = (filesRes.response.result as readonly string[]).toSorted();
+          expect(files).toEqual(["/sub/item.js", "/sub/watched.txt"]);
+        }
+        const badRemove = await host.handleRequest({
+          id: 5,
+          type: "remove",
+          path: "/hello.txt",
+          ifContent: new TextEncoder().encode("wrong"),
+        });
+        expect(badRemove.response.ok).toBe(false);
+        const goodRemove = await host.handleRequest({
+          id: 6,
+          type: "remove",
+          path: "/hello.txt",
+          ifContent: new TextEncoder().encode("hello"),
+        });
+        expect(goodRemove.response.ok).toBe(true);
+      } finally {
+        worker.terminate();
+      }
+    } finally {
+      await host.dispose();
+    }
+  });
+});
+
+test("guest traversal beneath a preopen crosses mounts without escaping the preopen", async () => {
+  const { SharedFilesystem } = await import("../browser/shared-fs.js");
+  const { VfsRuntimeClient } = await import("../vfs/runtime-bridge.js");
+  const filesystem = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
+  });
+  try {
+    await filesystem.mkdirp("/run/sub");
+    const guest = new VfsRuntimeClient(filesystem.fork());
+    try {
+      const root = guest.preopen("/");
+      for (const path of ["run", "run/sub", "proc", "dev/null"]) {
+        const resolved = guest.resolve(root, path);
+        expect(typeof resolved === "number" ? resolved : resolved.node !== undefined).toBe(true);
+      }
+      const run = guest.preopen("/run");
+      expect(guest.resolve(run, "sub/../..")).toBe(63);
+      expect(guest.resolve(run, "..")).toBe(63);
+    } finally {
+      guest.dispose();
+    }
+  } finally {
+    await filesystem.dispose();
+  }
+});

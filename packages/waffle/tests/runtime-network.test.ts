@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createRuntime, type RuntimeNetworkHelper } from "../index.js";
 import { NetHost } from "../browser/net/host.js";
 import { createRing } from "../browser/net/ring.js";
-import { FilesystemSection } from "../fs/protocol.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 
 function ignoreData() {}
 
@@ -11,10 +11,6 @@ const noFetch = async () => {
 };
 function create() {
   return createRuntime({
-    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: {
-      mode: "memory",
-    },
     processHost() {
       throw Error("Networking activated processes");
     },

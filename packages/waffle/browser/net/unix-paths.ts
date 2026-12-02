@@ -3,16 +3,7 @@
 
 import type { FileHandle, SocketBinding } from "../../core/filesystem.js";
 import type { SocketKey } from "./namespace.js";
-import {
-  EADDRINUSE,
-  EBADF,
-  ECANCELED,
-  EEXIST,
-  EINVAL,
-  ENAMETOOLONG,
-  ENOENT,
-  PATH_LIMIT,
-} from "./unix-status.js";
+import { EBADF, ECANCELED, EINVAL, ENAMETOOLONG, ENOENT, PATH_LIMIT } from "./unix-status.js";
 
 const encoder = new TextEncoder();
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -226,7 +217,7 @@ export function filesystemScope({ client, root, rootIno }: AttachedSocketScope):
       const lease = nextLease++;
       const result: { binding: SocketBinding; name: string } | { error: number } =
         await client.asyncCall("bindSocketPath", [root, path, lease]);
-      if ("error" in result) return result.error === EEXIST ? EADDRINUSE : result.error;
+      if ("error" in result) return result.error;
       const socket: SocketLease = Object.freeze({
         key: Object.freeze({ rootIno, ino: result.binding.ino }),
         path,

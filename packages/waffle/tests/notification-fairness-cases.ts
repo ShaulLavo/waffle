@@ -1,8 +1,6 @@
-import { FilesystemService } from "../fs/service.js";
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
-import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { WORD_WATCH_CELLS_BASE } from "../vfs/transport/lane-layout.js";
 import { PipeController } from "../proc/pipes.js";
 import { createRing, RingReader, RingWriter } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
@@ -80,10 +78,17 @@ async function withTraffic<T>(
   mode: TrafficRequest["mode"],
   run: (resources: TrafficResources) => Promise<T>,
 ): Promise<T> {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const fs = hostFilesystemClient(service, pair);
+  const kernel =
+    typeof document === "undefined"
+      ? new URL("../browser/fs-worker.ts", import.meta.url)
+      : new URL("/vfs-kernel.js", location.href);
+  const fs = new SharedFilesystem({ storage: "memory", worker: kernel });
+  await fs.ready();
+  const connect = () => fs.fork();
+  const watcherConnection = connect();
+  const cells = new Int32Array(watcherConnection.sab, WORD_WATCH_CELLS_BASE * 4, 4);
+  const watcher = new Worker(urls.watch, { type: "module" });
+  const watcherNotices = new Notices(watcher);
   const wake = new Int32Array(new SharedArrayBuffer(4));
   const pipe = new PipeController({ capacity: 8, wake });
   const reader = pipe.retain(1, "read");
@@ -92,7 +97,6 @@ async function withTraffic<T>(
   const progress = new Int32Array(new SharedArrayBuffer(12));
   const producer = new Worker(urls.traffic, { type: "module" });
   const notices = new Notices(producer);
-  let watch: number | undefined;
   let stopped = false;
   const stop = async () => {
     Atomics.store(progress, 0, 1);
@@ -103,10 +107,10 @@ async function withTraffic<T>(
     stopped = true;
   };
   try {
-    await fs.asyncCall("writeFile", ["/traffic", false], new Uint8Array([0]));
-    const root = await fs.asyncCall("preopen", ["/"]);
-    watch = await fs.asyncCall("watchOpen", [root, true]);
-    const connection = fs.fork();
+    await fs.writeFile("/traffic", new Uint8Array([0]));
+    watcher.postMessage(watcherConnection, [watcherConnection.port]);
+    await watcherNotices.wait("ready");
+    const connection = connect();
     producer.postMessage(
       {
         filesystem: connection,
@@ -123,7 +127,7 @@ async function withTraffic<T>(
       Atomics.notify(progress, 2);
       await notices.wait("running");
     };
-    return await run({ fs, ring, wake, progress, start, stop });
+    return await run({ cells, ring, wake, progress, start, stop, connect });
   } finally {
     try {
       await stop();
@@ -133,21 +137,25 @@ async function withTraffic<T>(
       reader.close();
       writer.close();
       pipe.dispose();
-      if (watch !== undefined) await fs.asyncCall("watchClose", [watch]);
-      fs.dispose();
-      await service.shutdown();
+      watcher.postMessage("stop");
+      await watcherNotices.wait("stopped");
+      await watcher.terminate();
+      watcherNotices.close();
+      await fs.dispose();
     }
   }
 }
 
 interface FairnessUrls {
+  watch: string;
   traffic: string;
   probe: string;
   helper: string;
   guest: string;
 }
 interface TrafficResources {
-  fs: ReturnType<typeof hostFilesystemClient>;
+  cells: Int32Array;
+  connect(): ReturnType<SharedFilesystem["fork"]>;
   ring: SharedArrayBuffer;
   wake: Int32Array;
   progress: Int32Array;
@@ -162,7 +170,7 @@ async function relayFairness(urls: FairnessUrls, mode: "queued" | "empty") {
 async function relayTraffic(
   urls: FairnessUrls,
   mode: "queued" | "empty",
-  { fs, ring, wake, progress, start, stop }: TrafficResources,
+  { cells, ring, wake, progress, start, stop }: TrafficResources,
 ) {
   const worker = new Worker(urls.probe, { type: "module" });
   const notices = new Notices(worker);
@@ -175,13 +183,13 @@ async function relayTraffic(
     channel.port2.postMessage({
       type: "arm",
       words: [
-        { cells: fs.shared.watch.cells, index: 3 },
+        { cells: cells, index: 3 },
         { cells: new RingReader(ring).notification, index: 0 },
         { cells: wake, index: 0 },
       ],
     });
     await notices.wait("armed");
-    const sources = [fs.shared.watch.cells, new RingReader(ring).notification, wake];
+    const sources = [cells, new RingReader(ring).notification, wake];
     const values = () => sources.map((cells, index) => Atomics.load(cells, index === 0 ? 3 : 0));
     // A blocked guest parks on the values it observed and parks again after every wake.
     const parker = notificationParker(
@@ -371,7 +379,7 @@ async function deadlineFairness(urls: FairnessUrls) {
 
 async function deadlineTraffic(
   urls: FairnessUrls,
-  { fs, ring, progress, start, stop }: TrafficResources,
+  { connect, ring, progress, start, stop }: TrafficResources,
 ) {
   const guest = new Worker(urls.guest, { type: "module" });
   const notices = new Notices(guest);
@@ -381,7 +389,7 @@ async function deadlineTraffic(
   const replacement = createNotificationBridge(urls.helper);
   const network = new RingWriter(ring);
   try {
-    const connection = fs.fork();
+    const connection = connect();
     guest.postMessage(
       {
         type: "init",
@@ -404,7 +412,7 @@ async function deadlineTraffic(
     notices.close();
     later = new Worker(urls.guest, { type: "module" });
     laterNotices = new Notices(later);
-    const next = fs.fork();
+    const next = connect();
     later.postMessage(
       {
         type: "init",

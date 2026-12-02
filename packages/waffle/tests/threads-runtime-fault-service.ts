@@ -1,6 +1,6 @@
 import { threadServiceCommand } from "../thread/service-worker.ts";
-import { FilesystemSection, isRevoked, type FilesystemConnection } from "../fs/protocol.ts";
-import { closeRequestMemory } from "../fs/request-memory.ts";
+import { FilesystemSection, isRevoked } from "../core/filesystem-section.ts";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.ts";
 import { createSharedControlAllocator, consumedControlBytes } from "../memory/control.ts";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.ts";
 
@@ -37,7 +37,8 @@ async function command(data: ThreadServiceCommand & { fixture?: string }): Promi
   }
   if (data.kind === "drain") {
     self.postMessage({ kind: "fixture-drain-started", revoked: isRevoked(connection) });
-    if (selected === "drain-failure") closeRequestMemory(connection.requests, "protocol");
+    // Kernel lanes carry no shared request memory to corrupt, so inject the drain fault here.
+    if (selected === "drain-failure") throw new Error("invalid control message during drain");
   }
   await threadServiceCommand(data);
   if (data.kind === "drain") self.postMessage({ kind: "fixture-drain-completed" });

@@ -8,8 +8,7 @@ import {
   type NotificationWaitSet,
 } from "../../browser/notification-wait.js";
 import type { NotificationConnection } from "../../browser/notification-relay.js";
-import { FilesystemClient } from "../../fs/client.js";
-import type { FilesystemConnection } from "../../fs/protocol.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { NetHost } from "../../browser/net/host.js";
 import { ProcessABI } from "../../proc/abi.js";
 import { DescriptorTable } from "../../core/descriptors.js";
@@ -18,7 +17,7 @@ import { WorkerProcessClient, type WorkerProcessTransport } from "../../proc/wor
 
 export interface MixedRequest {
   phase: "idle" | "sources";
-  filesystem: FilesystemConnection;
+  filesystem: VfsConnection;
   notifications: NotificationConnection;
   ring: SharedArrayBuffer;
   process: WorkerProcessTransport;
@@ -92,16 +91,16 @@ async function run(
   request: MixedRequest,
 ): Promise<{ done: true; reports: unknown[]; turns: number }> {
   const observer = captureProcessObserver(request.process);
-  const fs = new FilesystemClient(request.filesystem);
+  const fs = new VfsRuntimeClient(request.filesystem);
   const descriptors = new DescriptorTable();
   const network = new NetHost(request.ring, () => {});
   const scope = new NotificationWaitScope(request.notifications, fs);
   let watch: number | undefined;
   try {
     checkProcessObservation(observer);
-    const root = await fs.asyncCall("preopen", ["/"]);
+    const root = fs.preopen("/");
     checkProcessObservation(observer);
-    watch = await fs.asyncCall("watchOpen", [root, true]);
+    watch = fs.watches.open(root, true);
     const service = acquireObservedProcess(
       observer,
       () =>
@@ -138,14 +137,14 @@ async function run(
       checkIdleWaits(set, request.gate);
       return { done: true, reports: [], turns: 0 };
     }
-    fs.call("watchRead", [watch]);
+    fs.watches.read(watch);
     const reports: unknown[] = [];
-    reports.push(waitForSource(set, "filesystem", request.gate, "fs-service"));
-    reports.push(waitParked(set, "filesystem", "fs-service"));
-    check(fs.call("watchRead", [watch]).events.length > 0, "service watch batch missing");
-    reports.push(waitForSource(set, "filesystem", request.gate, "fs-direct"));
-    reports.push(waitParked(set, "filesystem", "fs-direct"));
-    check(fs.call("watchRead", [watch]).events.length > 0, "direct watch batch missing");
+    reports.push(waitForSource(set, "filesystem", request.gate, "fs-create"));
+    reports.push(waitParked(set, "filesystem", "fs-create"));
+    check(fs.watches.read(watch).events.length > 0, "create watch batch missing");
+    reports.push(waitForSource(set, "filesystem", request.gate, "fs-update"));
+    reports.push(waitParked(set, "filesystem", "fs-update"));
+    check(fs.watches.read(watch).events.length > 0, "update watch batch missing");
     const handle = network.fetch('{"url":"https://example.invalid"}');
     reports.push(waitForSource(set, "network", request.gate, "network"));
     reports.push(waitParked(set, "network", "network"));
@@ -202,7 +201,7 @@ async function run(
     scope.dispose();
     network.dispose();
     descriptors.dispose();
-    if (watch !== undefined) await fs.asyncCall("watchClose", [watch]);
+    if (watch !== undefined) fs.watches.close(watch);
     fs.dispose();
   }
 }

@@ -23,6 +23,11 @@ export interface ExtentDisk {
   readonly faulted?: boolean;
   provisionExtent(extent: number): Promise<void>;
   read(address: BlockAddress, into: Uint8Array): Promise<void>;
+  readBatch?(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]>;
+  readAhead?(
+    address: BlockAddress,
+    maxBlocks: number,
+  ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]>;
   write(address: BlockAddress, bytes: Uint8Array): Promise<void>;
   writeBatch?(items: readonly ExtentWriteBatchItem[]): Promise<void>;
   readMeta(slot: 0 | 1, into: Uint8Array): Promise<void>;

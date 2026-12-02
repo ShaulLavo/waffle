@@ -207,6 +207,104 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     into.set(bytes, 0);
   }
 
+  async readBatch(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]> {
+    this.assertOpen();
+    if (addresses.length === 0) return [];
+    return runTx<Uint8Array[]>(this.db, "readonly", undefined, (store, setResult, abortWith) => {
+      const out: Uint8Array[] = [];
+      out.length = addresses.length;
+      let remaining = addresses.length;
+      for (let i = 0; i < addresses.length; i++) {
+        const addr = addresses[i]!;
+        const req = store.get(["block", addr.extent, addr.block]);
+        req.onsuccess = () => {
+          const val = req.result as Uint8Array | ArrayBuffer | undefined;
+          if (!val) {
+            abortWith(
+              new CorruptDiskError(
+                "CORRUPT_DISK",
+                `Missing IDB block e${addr.extent}:${addr.block}`,
+              ),
+            );
+            return;
+          }
+          const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
+          if (bytes.byteLength !== BLOCK_SIZE) {
+            abortWith(
+              new CorruptDiskError("CORRUPT_DISK", `Short IDB block (${bytes.byteLength} B)`),
+            );
+            return;
+          }
+          out[i] = bytes;
+          if (--remaining === 0) setResult(out);
+        };
+      }
+    });
+  }
+
+  async readAhead(
+    address: BlockAddress,
+    maxBlocks: number,
+  ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]> {
+    this.assertOpen();
+    const endBlock = Math.min(BLOCKS_PER_EXTENT - 1, address.block + Math.max(1, maxBlocks) - 1);
+    return runTx<{ readonly block: number; readonly bytes: Uint8Array }[]>(
+      this.db,
+      "readonly",
+      undefined,
+      (store, setResult, abortWith) => {
+        const range = IDBKeyRange.bound(
+          ["block", address.extent, address.block],
+          ["block", address.extent, endBlock],
+        );
+        const keysReq = store.getAllKeys(range);
+        const valsReq = store.getAll(range);
+        let keys: unknown[] | undefined;
+        let vals: unknown[] | undefined;
+        const finish = (): void => {
+          if (!keys || !vals) return;
+          const out: { readonly block: number; readonly bytes: Uint8Array }[] = [];
+          let foundFirst = false;
+          for (let i = 0; i < keys.length && i < vals.length; i++) {
+            const k = keys[i] as [string, number, number];
+            const blk = k[2];
+            const raw = vals[i];
+            const bytes = toBytesOrUndefined(raw);
+            if (!bytes || bytes.byteLength !== BLOCK_SIZE) {
+              if (blk === address.block) {
+                abortWith(
+                  new CorruptDiskError("CORRUPT_DISK", `Short IDB block e${address.extent}:${blk}`),
+                );
+                return;
+              }
+              continue;
+            }
+            if (blk === address.block) foundFirst = true;
+            out.push({ block: blk, bytes });
+          }
+          if (!foundFirst) {
+            abortWith(
+              new CorruptDiskError(
+                "CORRUPT_DISK",
+                `Missing IDB block e${address.extent}:${address.block}`,
+              ),
+            );
+            return;
+          }
+          setResult(out);
+        };
+        keysReq.onsuccess = () => {
+          keys = keysReq.result as unknown[];
+          finish();
+        };
+        valsReq.onsuccess = () => {
+          vals = valsReq.result as unknown[];
+          finish();
+        };
+      },
+    );
+  }
+
   async write(address: BlockAddress, bytes: Uint8Array): Promise<void> {
     await this.writeBatch([{ address, bytes }]);
   }

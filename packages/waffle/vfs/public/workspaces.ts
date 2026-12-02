@@ -274,63 +274,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       id: WorkspaceId,
       options?: { readonly signal?: AbortSignal; readonly limits?: Partial<ArchiveLimits> },
     ): ReadableStream<Uint8Array> {
-      let innerReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-      let releaseLease: (() => Promise<void>) | undefined;
-
-      const releaseOnce = async (): Promise<void> => {
-        const fn = releaseLease;
-        releaseLease = undefined;
-        if (fn) await fn();
-      };
-
-      return new ReadableStream<Uint8Array>(
-        {
-          async start() {
-            const info = await deps.catalog.getRecord(id);
-            if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-            const { exportWorkspaceArchive, resolveArchiveLimits } =
-              await import("../archive/index.js");
-            // Validate archive limits BEFORE acquiring the exclusive lease!
-            resolveArchiveLimits(options?.limits);
-            const lease = await deps.leaseProvider.acquire(id, { tryOnly: true, readOnly: true });
-            releaseLease = () => lease.releaseLease();
-            try {
-              const commit = lease.syncBeforeRelease ? await lease.syncBeforeRelease() : 0n;
-              const stream = exportWorkspaceArchive(
-                { driver: lease.driver, sourceUuid: info.id, commit },
-                options,
-              );
-              innerReader = stream.getReader();
-            } catch (err) {
-              await releaseOnce();
-              throw err;
-            }
-          },
-          async pull(controller) {
-            if (!innerReader) return;
-            try {
-              const next = await innerReader.read();
-              if (next.done) {
-                controller.close();
-                await releaseOnce();
-                return;
-              }
-              controller.enqueue(next.value);
-            } catch (err) {
-              await releaseOnce();
-              throw err;
-            }
-          },
-          async cancel() {
-            try {
-              await innerReader?.cancel();
-            } finally {
-              await releaseOnce();
-            }
-          },
-        },
-        { highWaterMark: 1 },
-      );
+      return exportWorkspaceStream(deps, id, options);
     },
 
     async import(
@@ -403,4 +347,138 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       }
     },
   };
+}
+
+type ArchiveModule = typeof import("../archive/index.js");
+
+interface ExportStreamState {
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  release: (() => Promise<void>) | undefined;
+  pulling: boolean;
+  abandoning: Promise<void> | undefined;
+}
+
+function exportAborted(archive: ArchiveModule): Error {
+  return new archive.ArchiveError("ABORTED", "Archive export aborted");
+}
+
+async function releaseExportLease(state: ExportStreamState): Promise<void> {
+  const release = state.release;
+  state.release = undefined;
+  if (release) await release();
+}
+
+async function closeAbandonedExport(
+  state: ExportStreamState,
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  reason: Error,
+): Promise<void> {
+  try {
+    // Joins any page read already started, which releases its pinned revision.
+    await state.reader?.cancel(reason);
+  } finally {
+    await releaseExportLease(state);
+    controller.error(reason);
+  }
+}
+
+/**
+ * Abandon an export that is not mid-pull: close the archive, drop the lease, then error the
+ * stream, so a consumer never observes the abort while the workspace is still held.
+ */
+function abandonExport(
+  state: ExportStreamState,
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  reason: Error,
+): Promise<void> {
+  if (state.abandoning) return state.abandoning;
+  if (!state.release || state.pulling) return Promise.resolve();
+  state.abandoning = closeAbandonedExport(state, controller, reason);
+  return state.abandoning;
+}
+
+/**
+ * Stream one workspace as a `WAFDA001` archive under the exclusive volume lease. The lease is
+ * never taken for a pre-aborted signal, and an abort while the consumer is idle releases it
+ * without waiting for another pull.
+ */
+function exportWorkspaceStream(
+  deps: WorkspacesBackendDeps,
+  id: WorkspaceId,
+  options: { readonly signal?: AbortSignal; readonly limits?: Partial<ArchiveLimits> } = {},
+): ReadableStream<Uint8Array> {
+  const signal = options.signal;
+  const state: ExportStreamState = {
+    reader: undefined,
+    release: undefined,
+    pulling: false,
+    abandoning: undefined,
+  };
+  let archive: ArchiveModule | undefined;
+
+  return new ReadableStream<Uint8Array>(
+    {
+      async start(controller) {
+        const info = await deps.catalog.getRecord(id);
+        if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+        const loaded = await import("../archive/index.js");
+        archive = loaded;
+        // Validate archive limits and cancellation BEFORE acquiring the exclusive lease.
+        loaded.resolveArchiveLimits(options.limits);
+        if (signal?.aborted) throw exportAborted(loaded);
+        const lease = await deps.leaseProvider.acquire(id, { tryOnly: true, readOnly: true });
+        state.release = () => lease.releaseLease();
+        try {
+          if (signal?.aborted) throw exportAborted(loaded);
+          const commit = lease.syncBeforeRelease ? await lease.syncBeforeRelease() : 0n;
+          const stream = loaded.exportWorkspaceArchive(
+            { driver: lease.driver, sourceUuid: info.id, commit },
+            options,
+          );
+          state.reader = stream.getReader();
+        } catch (err) {
+          await releaseExportLease(state);
+          throw err;
+        }
+        if (!signal) return;
+        const onAbort = (): void => void abandonExport(state, controller, exportAborted(loaded));
+        signal.addEventListener("abort", onAbort, { once: true });
+        const release = state.release;
+        state.release = async () => {
+          signal.removeEventListener("abort", onAbort);
+          await release();
+        };
+      },
+      async pull(controller) {
+        if (state.abandoning) return state.abandoning;
+        if (!state.reader) return;
+        state.pulling = true;
+        try {
+          const next = await state.reader.read();
+          if (next.done) {
+            // Hand the workspace back before the consumer can observe the end of the archive.
+            await releaseExportLease(state);
+            controller.close();
+            return;
+          }
+          controller.enqueue(next.value);
+        } catch (err) {
+          await releaseExportLease(state);
+          throw err;
+        } finally {
+          state.pulling = false;
+        }
+        if (signal?.aborted && archive)
+          await abandonExport(state, controller, exportAborted(archive));
+      },
+      async cancel() {
+        try {
+          await state.reader?.cancel();
+        } finally {
+          await releaseExportLease(state);
+        }
+      },
+    },
+    { highWaterMark: 1 },
+  );
 }

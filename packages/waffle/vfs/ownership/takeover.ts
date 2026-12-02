@@ -35,34 +35,12 @@ export type CoordinationMessage =
 
 /**
  * BroadcastChannel-like coordination transport (Spec §9: carries coordination/status ONLY,
- * never storage authority). Injectable for deterministic tests and wrapped over BroadcastChannel.
+ * never storage authority). Injected by the workspace owner; tests use an in-memory bus.
  */
 export interface CoordinationChannel {
   postMessage(msg: CoordinationMessage): void;
   subscribe(listener: (msg: CoordinationMessage) => void): () => void;
   close(): void;
-}
-
-export function createBroadcastCoordinationChannel(channelName: string): CoordinationChannel {
-  const bc = new BroadcastChannel(channelName);
-  const listeners = new Set<(msg: CoordinationMessage) => void>();
-  bc.onmessage = (ev: MessageEvent) => {
-    const msg = ev.data as CoordinationMessage;
-    for (const fn of listeners) fn(msg);
-  };
-  return {
-    postMessage: (msg) => bc.postMessage(msg),
-    subscribe: (fn) => {
-      listeners.add(fn);
-      return () => {
-        listeners.delete(fn);
-      };
-    },
-    close: () => {
-      listeners.clear();
-      bc.close();
-    },
-  };
 }
 
 export interface OwnerTakeoverResponder {

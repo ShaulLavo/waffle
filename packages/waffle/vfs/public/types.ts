@@ -1,51 +1,21 @@
 import type {
   BytePath,
   CommitReceipt,
-  ContentVersion,
-  DirectoryEntry,
   EntryVersion,
-  FileIdentity,
   InodeStat,
   InodeVersion,
   LockRequest,
-  MetadataVersion,
   MountInfo,
-  NamespaceVersion,
-  NodeKind,
   OpenOptions,
-  PathStat,
   RootOptions,
   RootedCommonOperations,
   SyncResult,
-  VolatileBarrier,
   VolumeId,
-  WatchBatch,
-  WatchChange,
 } from "../types.js";
 
-export type {
-  BytePath,
-  CommitReceipt,
-  ContentVersion,
-  DirectoryEntry,
-  EntryVersion,
-  FileIdentity,
-  InodeStat,
-  InodeVersion,
-  LockRequest,
-  MetadataVersion,
-  MountInfo,
-  NamespaceVersion,
-  NodeKind,
-  OpenOptions,
-  PathStat,
-  RootOptions,
-  SyncResult,
-  VolatileBarrier,
-  VolumeId,
-  WatchBatch,
-  WatchChange,
-};
+export type { CommitReceipt };
+/** @public Named by the generated declaration-acceptance fixture in tests/vfs-public-types.test.ts. */
+export type { EntryVersion };
 
 export type WorkspaceId = string;
 export type OperationId = string;
@@ -91,7 +61,7 @@ export type MountSpec = { readonly createMountPoint?: boolean } & (
   | { readonly at: BytePath; readonly type: "devfs" }
 );
 
-export interface FilesystemBudget {
+interface FilesystemBudget {
   readonly cleanBytes: number;
   readonly dirtyBytes: number;
   readonly metadataBytes: number;
@@ -101,7 +71,7 @@ export interface FilesystemBudget {
   readonly tmpfsBytes: number;
 }
 
-export interface WorkspaceOwnershipOptions {
+interface WorkspaceOwnershipOptions {
   readonly onBusy?: "error" | "wait";
   readonly reloadGraceMs?: number;
   readonly signal?: AbortSignal;
@@ -150,7 +120,7 @@ export interface SealedTree {
   release(): Promise<void>;
 }
 
-export type EntryCondition =
+type EntryCondition =
   | { readonly ifVersion: EntryVersion; readonly exclusive?: never }
   | { readonly exclusive: true; readonly ifVersion?: never }
   | { readonly ifVersion?: never; readonly exclusive?: false };
@@ -184,7 +154,7 @@ export interface TreePublishOptions<D extends Durability> {
   readonly durability: D;
 }
 
-export interface PublicationMap {
+interface PublicationMap {
   readonly visible: {
     readonly durability: "visible";
     readonly version: EntryVersion;
@@ -255,19 +225,19 @@ export interface MountManager {
 }
 
 /** Opaque subsystem-owned capability markers retained from existing non-FS contracts. */
-export interface TerminalCapability {
+interface TerminalCapability {
   readonly id: string;
 }
 
-export interface SurfaceCapability {
+interface SurfaceCapability {
   readonly id: string;
 }
 
-export interface TerminalView {
+interface TerminalView {
   readonly id: string;
 }
 
-export interface SurfaceView {
+interface SurfaceView {
   readonly id: string;
 }
 

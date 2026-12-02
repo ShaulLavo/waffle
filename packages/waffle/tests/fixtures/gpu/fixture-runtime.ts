@@ -17,7 +17,7 @@ export function createGpuFixtureRuntime(
       counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
     }),
     workers: { fs: "/fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost: (options) => new BrowserProcessBroker({ ...options, onError }),
   });
   runtime.registerAdapter("gpu", (context, service) =>

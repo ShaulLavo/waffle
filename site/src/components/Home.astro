@@ -34,24 +34,20 @@ export default defineConfig({
 });`;
 
 const persistSnippet = `import { createRuntime } from "@waffle-os/runtime";
-import { listWorkspaceNames } from "@waffle-os/runtime/workspaces";
-
-// Zero runtime.ts bytes loaded on landing pages
-const saved = await listWorkspaceNames("fast");
 
 const runtime = createRuntime({
   filesystem: {
-    mode: "fast",
-    name: saved[0] ?? "workspace",
-    whenBusy: "attach", // Multi-tab Host/Peer with automatic failover
+    storage: "opfs",
+    name: "workspace",
+    onBusy: "wait", // Wait for another tab to release the workspace lease
   },
 });
 
 const receipt = await runtime.filesystem.writeFileDurable("/note.txt", "saved\\n");
 const watcher = runtime.filesystem.watch("/", {
   recursive: true,
-  onEvents: (events) => console.log(events),
-  onResync: (reason) => console.log("resync:", reason),
+  onBatch: (batch) => console.log(batch),
+  onError: (error) => console.log("watch error:", error),
 });`;
 
 const processesSnippet = `import { createRuntime } from "@waffle-os/runtime";
@@ -146,7 +142,7 @@ const comparisonRows = [
     approach: "Waffle",
     kernel: "Native browser OS kernel",
     userland: "Native Wasm / WASI userland",
-    download: "18.7 KB core (+151 KB VFS)",
+    download: "18.6 KB core (+104 KB VFS worker)",
     speed: "Native browser Wasm speed, zero CPU emulation",
     highlight: true,
   },
@@ -163,9 +159,9 @@ const details = [
   {
     id: "detail-b",
     topic: "filesystem",
-    meta: "sab · multi-tab · locks",
-    title: "Shared-memory VFS and multi-tab storage",
-    text: "Lazy 16 MiB shared segments backed by memory, IndexedDB, or internal OPFS, with multi-tab leader failover, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks on exclusive backends.",
+    meta: "sab lanes · leases · locks",
+    title: "Kernel-owned VFS and persistent workspaces",
+    text: "One kernel worker owns memory, IndexedDB, or OPFS volumes and serves guests over fixed 68 KiB shared-memory lanes, with exclusive workspace leases, durable commit receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks.",
   },
   {
     id: "detail-c",
@@ -331,7 +327,7 @@ const userland = [
   },
   {
     name: "Sprockt",
-    note: "Browser IDE combining Waffle multi-tab storage, Bash, Git, dev servers, and live previews",
+    note: "Browser IDE combining Waffle persistent storage, Bash, Git, dev servers, and live previews",
     license: "App",
     group: "ecosystem",
     kind: "Ecosystem",
@@ -340,8 +336,8 @@ const userland = [
 ];
 
 const shippedItems = [
-  "Published on npm as @waffle-os/runtime with 19 public entry points and Vite plugin",
-  "Shared-memory VFS with memory, IndexedDB, internal OPFS, and multi-tab attach failover",
+  "Published on npm as @waffle-os/runtime with a Vite plugin and explicit worker entries",
+  "Kernel-owned VFS with memory, IndexedDB, and OPFS volumes and exclusive workspace leases",
   "Rooted atomic edits, durable write receipts, recursive watches, POSIX modes, lossless byte filenames, and flock/fcntl locks",
   "Processes, jobs, signals, Wasm interrupt rewriting, 64 KiB pipes, AF_UNIX sockets, and guest PTYs",
   "Lazy Rust wasm32 loopback TCP, Service Worker previews, @waffle-os/relay, and WebGPU display bridge",
@@ -359,11 +355,6 @@ const plannedItems = [
     title: "JSPI suspension paths",
     detail:
       "Optional WebAssembly.Suspending support alongside the universal Atomics.wait worker path. probeRuntimeSupport() on @waffle-os/runtime already probes JSPI availability.",
-  },
-  {
-    title: "SAFE synchronous-durability VFS mode",
-    detail:
-      "Durable-ACK storage mode where every mutation commits before returning. mode: \"safe\" is reserved and throws UNSUPPORTED_VFS today.",
   },
 ];
 ---
@@ -420,7 +411,7 @@ const plannedItems = [
           <p class="hero__lead rise" style="--i:2">
             Waffle gives WebAssembly programs a shared filesystem, real processes, pipes, Unix
             sockets, PTYs, and loopback TCP inside one browser tab.{" "}
-            <strong>18.7 KB gzipped core, zero CPU emulation.</strong>
+            <strong>18.6 KB gzipped core, zero CPU emulation.</strong>
           </p>
           <div class="hero__actions rise" style="--i:3">
             <a class="btn" href={START}>
@@ -660,15 +651,15 @@ const plannedItems = [
       <dl class="stats" aria-label="Measured bundle sizes and operation latencies">
         <div class="stat">
           <dt>WASI core gzipped (bun run size)</dt>
-          <dd>18.7 KB</dd>
+          <dd>18.6 KB</dd>
+        </div>
+        <div class="stat">
+          <dt>VFS kernel worker gzipped</dt>
+          <dd>103.7 KB</dd>
         </div>
         <div class="stat">
           <dt>64 B pipe roundtrip</dt>
           <dd>1.6 &mu;s</dd>
-        </div>
-        <div class="stat">
-          <dt>VFS readFile / writeFile (20 B)</dt>
-          <dd>1.5 / 4.9 &mu;s</dd>
         </div>
         <div class="stat">
           <dt>Minimal WASI _start lifecycle</dt>
@@ -676,9 +667,9 @@ const plannedItems = [
         </div>
       </dl>
       <p class="stats__note">
-        Measured 2026-11-29 on Bun 1.4.4 (Linux x64); timings are in-process Bun microbenchmarks.
-        Shared VFS worker is 151.5 KB gzip and preview service worker is 1.4 KB gzip; process
-        supervisor (103.4 KB gzip), Rust network module (&le; 28 KB gzip), and GPU bridge (4.8 KB
+        Sizes measured 2026-12-02 and timings 2026-11-29 on Bun 1.4.4 (Linux x64); timings are
+        in-process Bun microbenchmarks. The preview service worker is 1.4 KB gzip. The process
+        supervisor (70.7 KB gzip), Rust network module (&le; 28 KB gzip), and GPU bridge (4.7 KB
         display gzip) load lazily on first use.
       </p>
     </div>

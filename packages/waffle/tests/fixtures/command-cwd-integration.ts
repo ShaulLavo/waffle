@@ -1,9 +1,8 @@
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemoryBackend } from "../../fs/backend.js";
-import { createFilesystemIdentity } from "../../fs/protocol.js";
-import { FilesystemService } from "../../fs/service.js";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "../vfs-test-fs.js";
+import { revokeVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.js";
 import { rewriteInterrupts } from "../../interrupt/rewriter.js";
 import { declareModuleMemory } from "../../memory/declarations.js";
 import { SharedMemoryLedger, declareSharedMemoryPlatform } from "../../memory/reservations.js";
@@ -19,7 +18,6 @@ import {
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { execCallerGuest } from "./exec-guest.js";
 import { installExecNodeWorkers } from "./exec-node-host.js";
-import { processFilesystem } from "./process-filesystem.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -126,12 +124,14 @@ export async function runCommandCwdIntegration(
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
-  const backend = new MemoryBackend();
+  const rootFs = createTestVfsIdentity();
+  const disposals: (() => void)[] = [];
+  const rootConn = connectTestVfsIdentity(rootFs);
+  disposals.push(() => rootConn.dispose());
+  const seedClient = new VfsRuntimeClient(rootConn.client);
   for (const [path, contents] of Object.entries(options.files)) {
-    backend.fs.writeFile(path, encoder.encode(contents));
+    seedClient.writeFile(path, encoder.encode(contents));
   }
-  const filesystem = new FilesystemService(backend);
-  const ports: MessagePort[] = [];
   const errors: unknown[] = [];
   const notices: WorkerProcessMessage[] = [];
   const chunks: string[] = [];
@@ -144,7 +144,16 @@ export async function runCommandCwdIntegration(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: processFilesystem(filesystem, reservations, ports),
+    filesystem: {
+      connect(identity) {
+        const connected = connectTestVfsIdentity(identity);
+        disposals.push(() => connected.dispose());
+        return connected.client;
+      },
+      revoke: revokeVfsIdentity,
+      reap: revokeVfsIdentity,
+      async quiesce() {},
+    },
     launch: (context) =>
       broker.launchWorker(context, {
         worker: workerUrl,
@@ -157,7 +166,6 @@ export async function runCommandCwdIntegration(
   });
 
   const descriptors = createStdioDescriptors();
-  const rootFs = createFilesystemIdentity();
   const rootTransport = createWorkerProcessTransport({ identity: identities.buffer, capacity: 16 });
   rootTransport.data = { filesystem: rootFs };
   const client = new WorkerProcessClient({
@@ -165,7 +173,7 @@ export async function runCommandCwdIntegration(
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(rootFs) } }),
+    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity(rootFs) } }),
   });
 
   try {
@@ -210,8 +218,8 @@ export async function runCommandCwdIntegration(
       await broker.dispose();
     } finally {
       descriptors.dispose();
-      filesystem.dispose();
-      for (const port of ports) port.close();
+      seedClient.dispose();
+      for (const dispose of disposals) dispose();
       reservations.dispose();
       restoreWorkers();
     }

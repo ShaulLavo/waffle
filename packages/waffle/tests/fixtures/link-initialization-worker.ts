@@ -1,5 +1,5 @@
 import { Wasi } from "../../core/wasi.js";
-import { MemFS } from "../../fs/memory.js";
+import { noFilesystem } from "./no-filesystem.js";
 import { createGroupMember } from "../../group/member.js";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
 import { instantiateLinkPlan, adoptLinkPlan, type SharedLinkPlan } from "../../link/index.js";
@@ -49,7 +49,7 @@ async function launch(request: MemoryGroupMemberRequest, mark: number, image: Sh
   wasi = new Wasi({
     args: [],
     env: {},
-    fs: new MemFS(),
+    fs: noFilesystem(),
     preopens: {},
     stdout() {},
     stderr() {},

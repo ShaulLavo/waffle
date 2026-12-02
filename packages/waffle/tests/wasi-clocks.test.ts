@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Wasi } from "../core/wasi";
-import { MemFS } from "../fs/memory";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 function host() {
   const wasi = new Wasi({

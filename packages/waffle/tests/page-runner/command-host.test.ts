@@ -82,13 +82,6 @@ for (const actual of [
     });
   });
 }
-test("wrong socket labels retain the returned array and exit 1", async () => {
-  const actual = ["wrong", "labels"];
-  const result = await control(commandAdapter("fs-socket-attachment"), { result: actual });
-  expect(result.exit).toBe(1);
-  expect(Object.values(result.results)).toEqual([actual]);
-  expect(result.failures).toEqual([]);
-});
 for (const list of [
   null,
   {},

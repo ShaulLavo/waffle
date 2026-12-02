@@ -27,7 +27,7 @@ in [PR 339](https://github.com/ShaulLavo/waffle/pull/339), and Runtime thread wo
 There is no demonstrated failure caused by omitted `sharedMemory` reserving too much.
 The conditional Nuxt iOS runs consume Waffle 0.0.110, not PR 272 or current main, and do not
 qualify current main natively. Browser-specific defaults need a real failure, not browser sniffing
-based on assumed capacity. The separate [default-sizing measurement plan](../docs/reservation-defaults-later.md)
+based on assumed capacity. The separate [default-sizing measurement plan](reservation-defaults-later.md)
 does not make automatic mobile defaults required behavior.
 
 Revisit this idea only if an actual iOS or other run fails because omitted `sharedMemory`

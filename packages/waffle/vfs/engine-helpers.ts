@@ -1,7 +1,7 @@
 import { joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
 import type { DevfsDriver, DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
-import type { SharedOfdState } from "./ofd.js";
+import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
   ACCESS_EXEC,
   ACCESS_READ,
@@ -15,6 +15,7 @@ import {
   verifyAnchorChain,
   type EntryAnchor,
   type RootedRegistration,
+  type VfsRootedFilesystem,
 } from "./rooted.js";
 import { TmpfsDriver, type TmpfsBudget } from "./tmpfs.js";
 import {
@@ -28,6 +29,7 @@ import {
   type InodeRecord,
   type MountFlags,
   type MountId,
+  type MountType,
   type OpenOptions,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
@@ -41,6 +43,102 @@ export interface WalkableMountNode {
   readonly parentMount: WalkableMountNode | undefined;
   readonly coveredInode: InodeId | undefined;
   readonly detached?: boolean;
+}
+
+export interface DriverAttachment {
+  readonly fsId: string;
+  readonly driver: FilesystemDriver;
+  readonly coveredInodes: Map<InodeId, number>;
+  refCount: number;
+  released: boolean;
+}
+
+export interface MountNode {
+  readonly id: MountId;
+  readonly type: MountType;
+  readonly driverRef: DriverAttachment;
+  readonly driver: FilesystemDriver;
+  readonly rootInode: InodeId;
+  readonly retainsRootInode: boolean;
+  readonly flags: MountFlags;
+  readonly mountPath: Uint8Array;
+  readonly parentMount: MountNode | undefined;
+  readonly coveredInode: InodeId | undefined;
+  readonly children: Map<InodeId, MountNode>;
+  detached: boolean;
+  unmounting: boolean;
+  refCount: number;
+}
+
+export type UnifiedResolveResult =
+  | {
+      readonly kind: "existing";
+      readonly mount: MountNode;
+      readonly inode: InodeRecord;
+      readonly entryVersion: string;
+      readonly linkChainTag: string;
+      readonly trailingSlash: boolean;
+      readonly imageLease?: CapturedImageLease;
+    }
+  | {
+      readonly kind: "missing";
+      readonly mount: MountNode;
+      readonly parent: InodeRecord;
+      readonly leaf: Uint8Array;
+      readonly linkChainTag: string;
+      readonly trailingSlash: boolean;
+    };
+
+export type ExistingTarget = Extract<UnifiedResolveResult, { readonly kind: "existing" }>;
+
+export interface ResolvePolicy {
+  readonly caller: CallerContext;
+  readonly startMount: MountNode;
+  readonly startDir: InodeId;
+  readonly rootMount: MountNode;
+  readonly rootDir: InodeId;
+  readonly followFinal: boolean;
+  readonly allowMissingLeaf: boolean;
+  readonly createMissingDirsMode?: number;
+  readonly confineToMount: boolean;
+  readonly rejectDotDotEscape?: boolean;
+  readonly allowMagicLinks: boolean;
+  readonly retainMagicLease?: boolean;
+  readonly absoluteSymlinks: "in-root" | "reject" | "reject-eperm";
+  readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
+}
+
+/** Retained mount + directory inode handle backing process `cwd` across renames and unlinks. */
+export interface RetainedDirRef {
+  readonly mountId: MountId;
+  readonly dirIno: InodeId;
+}
+
+export interface WasiEngineHost {
+  resolve(rawPath: Uint8Array, policy: ResolvePolicy): Promise<UnifiedResolveResult>;
+  openUnder(rawPath: Uint8Array, options: OpenOptions, policy: ResolvePolicy): Promise<VfsOpenFile>;
+  policyFor(
+    caller: CallerContext,
+    followFinal: boolean,
+    cwd?: RetainedDirRef,
+    rooted?: boolean,
+  ): ResolvePolicy;
+  getMount(mountId: MountId): MountNode | undefined;
+  retainMountRef(mountId: MountId): void;
+  releaseMountRef(mountId: MountId): Promise<void>;
+  emitMutation(event: MutationWatchEvent): void;
+  runMutation<T>(fn: () => Promise<T>): Promise<T>;
+  openParentRoot(
+    rawPath: Uint8Array,
+    caller: CallerContext,
+    cwd?: RetainedDirRef,
+    rooted?: boolean,
+  ): Promise<{
+    readonly mountId: MountId;
+    readonly parentRoot: VfsRootedFilesystem;
+    readonly leaf: Uint8Array;
+    readonly trailingSlash: boolean;
+  }>;
 }
 
 /**
@@ -79,7 +177,7 @@ export async function reconstructCanonicalDirPath(
 }
 
 /** Capture ancestor entry anchors from `targetInode` up to `mount.rootInode` for entry-bound roots. */
-export async function captureMountAncestorAnchors(
+async function captureMountAncestorAnchors(
   mount: WalkableMountNode,
   targetInode: InodeId,
   caller: CallerContext,
@@ -113,25 +211,37 @@ export async function stepMountDotDot<M extends WalkableMountNode>(
   rootMount: M,
   rootDir: InodeId,
   confineToMount: boolean,
+  rejectDotDotEscape = false,
 ): Promise<{ readonly mount: M; readonly inode: InodeId }> {
   let curMount: M = mount;
   let curInode = inode;
   while (curInode === curMount.rootInode) {
     if (curMount === rootMount && curInode === rootDir) {
+      if (rejectDotDotEscape) {
+        throw new VfsErrnoError(Errno.EPERM, "Path escapes directory capability");
+      }
       return { mount: curMount, inode: curInode };
     }
     if (!curMount.parentMount || curMount.coveredInode === undefined || confineToMount) {
+      if (rejectDotDotEscape) {
+        throw new VfsErrnoError(Errno.EPERM, "Path escapes directory capability");
+      }
       return { mount: curMount, inode: curInode };
     }
     curInode = curMount.coveredInode;
     curMount = curMount.parentMount as M;
   }
   if (curMount === rootMount && curInode === rootDir) {
+    if (rejectDotDotEscape) {
+      throw new VfsErrnoError(Errno.EPERM, "Path escapes directory capability");
+    }
     return { mount: curMount, inode: curInode };
   }
   const parentLink = await curMount.driver.getDirectoryParent(curInode);
-  if (!parentLink) return { mount: curMount, inode: curInode };
-  return { mount: curMount, inode: parentLink.parent };
+  if (parentLink) return { mount: curMount, inode: parentLink.parent };
+  // A removed directory still climbs to the parent it had (docs/host-abi.md, as on Linux).
+  const former = curMount.driver.getRemovedDirectoryParent?.(curInode);
+  return { mount: curMount, inode: former ?? curInode };
 }
 
 /**
@@ -209,7 +319,8 @@ export async function createSocketInodeInParent(
   if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
   if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-  const attrs = computeCreationAttributes(caller, parent, 0o777, "socket");
+  // Waffle binds private sockets (docs/unix-sockets.md): 0600 under umask, where Linux asks 0777.
+  const attrs = computeCreationAttributes(caller, parent, 0o600, "socket");
   try {
     const applied = await mount.driver.apply(caller, {
       kind: "create",
@@ -555,13 +666,16 @@ export function applySymlinkTarget<M extends WalkableMountNode>(
   curDir: InodeId,
   rootMount: M,
   rootDir: InodeId,
-  absoluteSymlinks: "in-root" | "reject",
+  absoluteSymlinks: "in-root" | "reject" | "reject-eperm",
   queue: Uint8Array[],
 ): { readonly nextMount: M; readonly nextInode: InodeId; readonly trailingSlash: boolean } {
   const linkParsed = parseBytePath(targetBytes);
   let nextMount = curMount;
   let nextInode = curDir;
   if (linkParsed.absolute) {
+    if (absoluteSymlinks === "reject-eperm") {
+      throw new VfsErrnoError(Errno.EPERM, "Absolute symlinks are rejected by directory policy");
+    }
     if (absoluteSymlinks === "reject") {
       throw new VfsErrnoError(Errno.EACCES, "Absolute symlinks are rejected by root policy");
     }
@@ -740,6 +854,49 @@ export async function retainAndVerifyRootDirectory<
   } catch (err) {
     if (inodeRetained) params.mount.driver.releaseOpen(params.inode);
     await params.releaseMountRef(params.mount.id);
+    throw err;
+  }
+}
+
+export function incrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
+  map.set(ino, (map.get(ino) ?? 0) + 1);
+}
+
+export function decrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
+  const next = (map.get(ino) ?? 1) - 1;
+  if (next <= 0) map.delete(ino);
+  else map.set(ino, next);
+}
+
+interface ParentLeafTarget {
+  readonly parentRoot: {
+    stat(
+      path: Uint8Array,
+      options?: { readonly follow?: boolean },
+    ): Promise<{ readonly kind: string }>;
+  };
+  readonly leaf: Uint8Array;
+  readonly trailingSlash: boolean;
+}
+
+/** Enforce POSIX trailing-slash directory requirements on rename operands before mutation. */
+export async function validateRenameTrailingSlash(
+  from: ParentLeafTarget,
+  to: ParentLeafTarget,
+): Promise<void> {
+  if (!from.trailingSlash && !to.trailingSlash) return;
+  const fromStat = await from.parentRoot.stat(from.leaf, { follow: false });
+  if (fromStat.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+  }
+  if (!to.trailingSlash) return;
+  try {
+    const toStat = await to.parentRoot.stat(to.leaf, { follow: false });
+    if (toStat.kind !== "directory") {
+      throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+    }
+  } catch (err) {
+    if (err instanceof VfsErrnoError && err.errno === Errno.ENOENT) return;
     throw err;
   }
 }

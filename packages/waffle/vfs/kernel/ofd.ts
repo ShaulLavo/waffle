@@ -15,7 +15,7 @@ export const FD_RIGHT_LOCK = 1n << 5n;
 export const FD_RIGHT_IOCTL = 1n << 6n;
 export const FD_RIGHT_POLL = 1n << 7n;
 export const FD_RIGHT_SOCK = 1n << 8n;
-export const FD_RIGHTS_ALL =
+const FD_RIGHTS_ALL =
   FD_RIGHT_READ |
   FD_RIGHT_WRITE |
   FD_RIGHT_SEEK |
@@ -27,9 +27,9 @@ export const FD_RIGHTS_ALL =
   FD_RIGHT_SOCK;
 
 export const FD_FLAG_CLOEXEC = 1;
-export const STATUS_FLAG_RDONLY = 0x0;
-export const STATUS_FLAG_WRONLY = 0x1;
-export const STATUS_FLAG_RDWR = 0x2;
+const STATUS_FLAG_RDONLY = 0x0;
+const STATUS_FLAG_WRONLY = 0x1;
+const STATUS_FLAG_RDWR = 0x2;
 export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
 export const STATUS_FLAG_SYNC = 0x101000;

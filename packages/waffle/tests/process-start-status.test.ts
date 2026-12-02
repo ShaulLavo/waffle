@@ -2,7 +2,7 @@ import { captureNativeReturn } from "../proc/observation.ts";
 import { expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import type { ProcessService } from "../proc/abi.js";
 
 import type { ProcessContext } from "../proc/types.js";

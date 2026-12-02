@@ -5,7 +5,7 @@ globalThis.onmessage = (event: MessageEvent<WorkerRequest>) => {
   if (event.data.kind === "list") {
     globalThis.postMessage({
       result: {
-        indexeddb: storageTests("/fs-worker.js", "/open-fs-worker.js").map((item) => item.label),
+        indexeddb: storageTests("/fs-worker.js").map((item) => item.label),
         opfs: opfsStorageTests("/fs-worker.js").map((item) => item.label),
       },
     });

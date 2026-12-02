@@ -8,19 +8,11 @@ const runners = [
   "process-recycling",
   "storage",
   "browser-navigation",
-  "publication-cross-tab",
-  "publication",
   "network",
   "network-listener",
   "threads-runtime",
   "link",
-  "safe-staging",
-  "storage-lock",
-  "multitab",
-  "search-executor",
   "guest-watch",
-  "rooted-watch",
-  "filesystem-transport",
   "running-member-reuse",
   "stop-order",
   "wait-async",
@@ -28,17 +20,12 @@ const runners = [
   "interrupt-symbols",
   "gpu",
 ];
-const continuity = "workspace-continuity";
-const rootContinuity = "root-continuity";
-const rootControls = "root-continuity-controls";
 const networkControls = "network-controls";
-const recovery = "recovery-r42";
 const nativeGpu = "gpu-native";
 const asyncGpu = "gpu-async";
 const bootstrapArrival = "bootstrap-arrival";
 const memoryGroup = "memory-group";
-const chromiumOnly = [continuity, rootContinuity, rootControls, networkControls, memoryGroup];
-const socket = "fs-socket";
+const chromiumOnly = [networkControls, memoryGroup];
 const notification = "notification";
 const assetRecovery = "asset-load-recovery";
 const notificationFairness = "notification-fairness";
@@ -49,7 +36,6 @@ const reporterControls = [reporterPrepare, reporterChromium, reporterWebkit];
 const processControls = "process-recycling-controls";
 const gpuAsyncControls = "gpu-async-controls";
 const runtimeIsolatedRunners = chromiumOnly.concat([
-  socket,
   processControls,
   gpuAsyncControls,
   notification,
@@ -64,9 +50,7 @@ function isolatedEngines(runner: string): string {
   if (runner === reporterChromium) return "chromium,--prepared";
   if (runner === reporterWebkit) return "webkit,--prepared";
   if (runner === gpuAsyncControls) return "--ci,chromium,webkit";
-  if (runner === socket) return "firefox";
-  if (runner === rootControls || runner === processControls || runner === networkControls)
-    return "--page-controls,chromium";
+  if (runner === processControls || runner === networkControls) return "--page-controls,chromium";
   return "chromium";
 }
 const splitEngineRunners = ["process-recycling", "storage", "gpu"];
@@ -87,7 +71,6 @@ function expectedRunnerPath(entry: string, name: string | undefined): string {
   if (entry.startsWith("reporter-controls-")) return "tests/page-runner/browser-controls-runner.ts";
   if (entry.startsWith(`${processControls}:`)) return "tests/process-recycling-browser-runner.ts";
   if (entry.startsWith(`${networkControls}:`)) return "tests/network-browser-runner.ts";
-  if (entry.startsWith(`${rootControls}:`)) return `tests/${rootContinuity}-browser-runner.ts`;
   return `${name === "storage" ? "testing" : "tests"}/${name}-browser-runner.ts`;
 }
 function expectedFailureMessage(entry: string): string {
@@ -108,7 +91,7 @@ import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, write
 const names = ${JSON.stringify(runners)};
 ${parallelFinishedHelper}
 const file = process.argv[1].endsWith("/gpu-async-controls-runner.ts") ? "gpu-async-controls" : process.argv[1].includes("/page-runner/") ? "reporter-controls" : process.argv[1].split("/").at(-1).replace("-browser-runner.ts", "");
-const modes = ${JSON.stringify({ "root-continuity": "root-continuity-controls", "process-recycling": "process-recycling-controls", network: networkControls })};
+const modes = ${JSON.stringify({ "process-recycling": "process-recycling-controls", network: networkControls })};
 const reporter = process.argv[2] === "--prepare" ? "reporter-controls-prepare" : "reporter-controls-" + process.argv[2];
 const name = file === "reporter-controls" ? reporter : process.argv[2] === "--page-controls" ? modes[file] : file;
 const engines = process.argv.slice(2).join(",");
@@ -153,7 +136,7 @@ if (isSplitParallel || isPairedParallel) {
 if (process.env.MATRIX_FAIL.split("|").includes(name + ":" + engines)) throw Error("fixture failure");
 `;
 
-const recoveryFixture = `
+const nativeGpuFixture = `
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 const names = ${JSON.stringify(runners)};
 ${parallelFinishedHelper}
@@ -161,20 +144,18 @@ const engines = process.argv.slice(2);
 const scratch = process.env.STORAGE_SCRATCH_ROOT;
 const supervised = Boolean(process.env.WAFFLE_BROWSER_PARENT);
 const ownedScratch = Boolean(scratch && existsSync(scratch) && scratch === process.env.PROCESS_SCRATCH_ROOT);
-appendFileSync("recovery-r42.invocations", JSON.stringify({ engines, supervised, ownedScratch }) + "\\n");
-if (!names.every(parallelFinished)) throw Error("early recovery");
-if (names.some((entry) => existsSync(entry + ".webkit.finished"))) throw Error("late recovery");
-if (!scratch || !statSync(scratch).isDirectory() || realpathSync(scratch) !== scratch) throw Error("recovery scratch not an actual directory");
+appendFileSync("gpu-native.invocations", JSON.stringify({ engines, supervised, ownedScratch }) + "\\n");
+if (!names.every(parallelFinished)) throw Error("early native GPU");
+if (names.some((entry) => existsSync(entry + ".webkit.finished"))) throw Error("late native GPU");
+if (!scratch || !statSync(scratch).isDirectory() || realpathSync(scratch) !== scratch) throw Error("native GPU scratch not an actual directory");
 if (process.platform === "linux") {
-  if (!scratch.startsWith(process.cwd() + "/wb-")) throw Error("recovery scratch not supervisor-owned");
-  if (!readFileSync("/proc/" + process.ppid + "/cmdline", "utf8").includes("/scripts/browser-supervisor.ts")) throw Error("recovery supervisor not running");
-  if (!statSync(process.env.WAFFLE_BROWSER_SHM_ROOT).isDirectory()) throw Error("recovery shared scratch missing");
+  if (!scratch.startsWith(process.cwd() + "/wb-")) throw Error("native GPU scratch not supervisor-owned");
+  if (!readFileSync("/proc/" + process.ppid + "/cmdline", "utf8").includes("/scripts/browser-supervisor.ts")) throw Error("native GPU supervisor not running");
+  if (!statSync(process.env.WAFFLE_BROWSER_SHM_ROOT).isDirectory()) throw Error("native GPU shared scratch missing");
 }
-writeFileSync("recovery-r42.scratch", scratch);
-if (process.env.MATRIX_FAIL?.split("|").includes("recovery-r42:chromium")) throw Error("recovery fixture failure");
+writeFileSync("gpu-native.scratch", scratch);
+if (process.env.MATRIX_FAIL?.split("|").includes("gpu-native:chromium")) throw Error("native GPU fixture failure");
 `;
-
-const nativeGpuFixture = recoveryFixture.replaceAll("recovery-r42", "gpu-native");
 
 const asyncGpuFixture = `
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
@@ -237,13 +218,12 @@ async function matrix(failing: readonly string[]): Promise<void> {
       await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name));
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry);
     for (const runner of runners
-      .concat(chromiumOnly, [socket, notification, assetRecovery, notificationFairness])
-      .filter((name) => name !== rootControls && name !== networkControls))
+      .concat(chromiumOnly, [notification, assetRecovery, notificationFairness])
+      .filter((name) => name !== networkControls))
       await writeFile(
         join(root, runner === "storage" ? "testing" : "tests", `${runner}-browser-runner.ts`),
         fixture,
       );
-    await writeFile(join(root, "tests/recovery-r42-browser-runner.ts"), recoveryFixture);
     await writeFile(join(root, "tests/gpu-native-browser-runner.ts"), nativeGpuFixture);
     await writeFile(join(root, "tests/gpu-async-browser-runner.ts"), asyncGpuFixture);
     await writeFile(
@@ -270,7 +250,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
       cleanupError = error instanceof CommandCleanupError ? error : undefined;
       failure = error;
     }
-    for (const runner of [recovery, nativeGpu]) {
+    for (const runner of [nativeGpu]) {
       const discovery = Bun.file(join(root, `${runner}.invocations`));
       expect(await discovery.exists()).toBe(true);
       const invocations: unknown[] = (await discovery.text())
@@ -337,52 +317,21 @@ for (const runner of runners) {
   }
 }
 
-test("continuity Chromium failure remains blocking in its single supervised invocation", async () => {
-  await matrix([`${continuity}:chromium`]);
-}, 15_000);
-
-test("root continuity Chromium failure remains blocking in its single supervised invocation", async () => {
-  await matrix([`${rootContinuity}:chromium`]);
-}, 15_000);
-
-test("root continuity hosted controls fail independently after the stock command", async () => {
-  await matrix([`${rootControls}:--page-controls,chromium`]);
-}, 15_000);
-
-test("both root continuity modes retain their independent blocking failures", async () => {
-  await matrix([`${rootContinuity}:chromium`, `${rootControls}:--page-controls,chromium`]);
-}, 15_000);
-
 test("browser matrix reports ordered failures after every other suite finishes", async () => {
-  await matrix([
-    `${rootContinuity}:chromium`,
-    "storage:chromium",
-    `${continuity}:chromium`,
-    "safe-staging:chromium,firefox",
-    "network:webkit",
-  ]);
+  await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
 }, 15_000);
 
-test("Chromium-only recovery failure blocks matrix without hiding later WebKit suites", async () => {
-  await matrix([`${recovery}:chromium`]);
-}, 15_000);
-
-test("recovery failure preserves earlier and later suite failures in the aggregate", async () => {
-  await matrix(["storage:firefox", `${recovery}:chromium`, "publication:webkit"]);
+test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
+  await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
 }, 15_000);
 
 test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
   await matrix([
-    `${rootContinuity}:chromium`,
+    `${memoryGroup}:chromium`,
     "network:webkit",
-    `${continuity}:chromium`,
-    `${recovery}:chromium`,
+    `${networkControls}:--page-controls,chromium`,
     "storage:chromium",
   ]);
-}, 15_000);
-
-test("socket Firefox attachment failure remains blocking in its single invocation", async () => {
-  await matrix([`${socket}:firefox`]);
 }, 15_000);
 
 for (const runner of reporterControls)
@@ -400,7 +349,6 @@ async function discoverCommands(
   extraEnv?: Record<string, string | undefined>,
 ): Promise<{
   commands: string[];
-  storageObservers: string[];
   failures: unknown;
   failed: boolean;
   peakConcurrency: number;
@@ -420,15 +368,13 @@ async function discoverCommands(
 import { appendFileSync, writeFileSync } from "node:fs";
 let active = 0;
 let peak = 0;
-export async function runBrowserSuite(command, options) {
+export async function runBrowserSuite(command) {
   active++;
   if (active > peak) {
     peak = active;
     writeFileSync("peak-concurrency.txt", String(peak));
   }
   appendFileSync("commands.jsonl", JSON.stringify(command.slice(1)) + "\\n");
-  if (command[1] === "testing/storage-browser-runner.ts")
-    appendFileSync("storage-observers.txt", command.slice(2).join(",") + "=" + (options.env.STORAGE_LIFECYCLE_OBSERVER ?? "") + "\\n");
   await Bun.sleep(5);
   active--;
   const failed = process.env.MATRIX_FAIL === "gpu-async-controls" ? "tests/page-runner/gpu-async-controls-runner.ts" : "tests/" + process.env.MATRIX_FAIL + "-browser-runner.ts";
@@ -455,16 +401,11 @@ export async function runBrowserSuite(command, options) {
     expect(cleanupError).toBeUndefined();
     const log = Bun.file(join(root, "commands.jsonl"));
     const commands = (await log.exists()) ? (await log.text()).trimEnd().split("\n") : [];
-    const observerLog = Bun.file(join(root, "storage-observers.txt"));
-    const storageObservers = (await observerLog.exists())
-      ? (await observerLog.text()).trimEnd().split("\n")
-      : [];
     const peakFile = Bun.file(join(root, "peak-concurrency.txt"));
     const peakConcurrency = (await peakFile.exists()) ? Number(await peakFile.text()) : 0;
     const failures: unknown = JSON.parse(await readFile(join(root, "failures.json"), "utf8"));
     return {
       commands,
-      storageObservers,
       failures,
       failed: failure instanceof Error,
       peakConcurrency,
@@ -534,7 +475,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(66);
+  expect(full.commands).toHaveLength(45);
   const listenerRunner = "tests/network-listener-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(listenerRunner))).toEqual([
     JSON.stringify([listenerRunner, "chromium", "firefox"]),
@@ -556,10 +497,9 @@ test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired",
     ["testing/storage-browser-runner.ts", "chromium", "firefox"],
     ["testing/storage-browser-runner.ts", "webkit"],
   ]);
-  expect(fixedPort.storageObservers).toEqual(["chromium,firefox=1", "webkit=0"]);
 });
 
-test("the runtime shard preserves batch order and storage observer scope after an early failure", async () => {
+test("the runtime shard preserves batch order after an early failure", async () => {
   const [parallel, serial, reporter, runtime] = await Promise.all([
     discoverCommands("parallel"),
     discoverCommands("serial"),
@@ -575,8 +515,6 @@ test("the runtime shard preserves batch order and storage observer scope after a
   expect(runtime.commands).toEqual(
     parallel.commands.concat(serial.commands.filter((command) => !reporterCommands.has(command))),
   );
-  expect(runtime.storageObservers.slice(0, 2).toSorted()).toEqual(["chromium=1", "firefox=1"]);
-  expect(runtime.storageObservers.slice(2)).toEqual(["webkit=0"]);
 });
 
 test("an unknown CI shard fails before dispatch", async () => {

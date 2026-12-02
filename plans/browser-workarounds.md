@@ -206,7 +206,7 @@ while the underlying behavior persists.
 
 [Named workload qualification (#284)](https://github.com/ShaulLavo/waffle/issues/284) owns broader
 workload and device measurements. See the [thread runner](../docs/threads-runtime-runner.md)
-and [reservation measurements](../docs/reservation-defaults-later.md) for the respective scope.
+and [reservation measurements](reservation-defaults-later.md) for the respective scope.
 [Waffle PR 272](https://github.com/ShaulLavo/waffle/pull/272) is closed as superseded.
 Omitted `sharedMemory` still selects the unbounded default on every engine, with no browser
 classification or startup probe.

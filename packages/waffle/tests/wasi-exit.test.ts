@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Wasi } from "../core";
-import { MemFS } from "../fs/memory";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 function signedLeb(value: number): number[] {
   const bytes: number[] = [];

@@ -8,4 +8,4 @@ export type {
   DirectoryEntry,
   ResolvedPath,
 } from "./filesystem.js";
-export { normalize, dirname, basename } from "./path.js";
+export { normalize, dirname } from "./path.js";

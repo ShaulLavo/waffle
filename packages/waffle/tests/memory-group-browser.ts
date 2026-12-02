@@ -93,7 +93,7 @@ async function harness() {
   };
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     memoryGroups: { members: 4, budgetBytes: 256 * 1024 * 1024, stackBytes: 64 * 1024 },
   });
   const ready = new Map<number, number>();
@@ -619,7 +619,7 @@ async function groupPin(
   report[label] = { pin, before, after: h.snapshot(), sentinel: 73 };
 }
 
-/** @browserEntry Runs the J1 acceptance through the real runtime and Waffle's PIE loader. */
+/** Runs the J1 acceptance through the real runtime and Waffle's PIE loader. */
 export async function memoryGroupBrowser(): Promise<Report> {
   const report: Report = {};
   const h = await harness();

@@ -19,13 +19,13 @@ export const TermiosLFlag = {
 } as const;
 
 /** POSIX termios output flags (c_oflag). */
-export const TermiosOFlag = {
+const TermiosOFlag = {
   OPOST: 0x0001,
   ONLCR: 0x0004,
 } as const;
 
 /** POSIX termios input flags (c_iflag). */
-export const TermiosIFlag = {
+const TermiosIFlag = {
   ICRNL: 0x0100,
 } as const;
 
@@ -46,7 +46,7 @@ export interface PtyWinsize {
   readonly cols: number;
 }
 
-export function defaultTermios(): TermiosState {
+function defaultTermios(): TermiosState {
   return {
     iflag: TermiosIFlag.ICRNL,
     oflag: TermiosOFlag.OPOST | TermiosOFlag.ONLCR,

@@ -48,7 +48,7 @@ export function storageWorker(): void {
     // The runner owns this route; imported backend suites do not assume one exists.
     const hooks = allocationHooks(request);
     const suites = {
-      indexeddb: tests.storageTests("/fs-worker.js", "/open-fs-worker.js", hooks),
+      indexeddb: tests.storageTests("/fs-worker.js", hooks),
       opfs: tests.opfsStorageTests("/fs-worker.js", hooks),
     };
     if (request.kind === "list") {

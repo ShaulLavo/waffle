@@ -1,4 +1,7 @@
-import type { FilesystemConnection, FilesystemIdentity } from "../../fs/protocol.js";
+import type {
+  VfsConnection as FilesystemConnection,
+  VfsIdentity as FilesystemIdentity,
+} from "../../vfs/runtime-bridge.js";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
 import type { MemoryGroupHandle, MemoryGroupPolicyOptions } from "../../group/state.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
@@ -32,9 +35,12 @@ export interface ProcessFilesystem {
     headroom?: Headroom | null,
     operations?: OperationBinding,
   ): FilesystemConnection;
+  connectSibling?(identity: FilesystemIdentity, headroom?: Headroom | null): FilesystemConnection;
+  detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
+  discardFd?(transferId: bigint): void;
   sweep?(): void;
 }
 export interface ProcessController {

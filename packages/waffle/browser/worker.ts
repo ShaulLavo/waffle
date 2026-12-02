@@ -54,10 +54,12 @@ import {
 // Process bootstrap shared by preview1 commands and injected guest executors.
 import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js";
 import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
-import { FilesystemClient } from "../fs/client.js";
-import { isRevoked, revokeFilesystem, type FilesystemConnection } from "../fs/protocol.js";
-import { sharedRevoked } from "../fs/shared.js";
-import { registerResolveObservation } from "../fs/traversal/resolve-observation.js";
+import {
+  VfsRuntimeClient as FilesystemClient,
+  isVfsIdentityRevoked as isRevoked,
+  revokeVfsIdentity as revokeFilesystem,
+  type VfsConnection as FilesystemConnection,
+} from "../vfs/runtime-bridge.js";
 import { Wasi, WasiExit, type Stream } from "../core/index.js";
 import type { TerminalOutputWriter } from "./terminal-output.js";
 import {
@@ -68,7 +70,7 @@ import {
   ownedStreams,
   type PosixTeardownMode,
 } from "./worker/stdio.js";
-import { drainAsyncFileDiagnostic, drainDiagnostic } from "./diagnostic.js";
+import { drainDiagnostic } from "./diagnostic.js";
 import { withFileOffset } from "../core/open-file.js";
 import type { ProcessABI } from "../proc/abi.js";
 
@@ -391,20 +393,11 @@ function workerErrorText(err: unknown): string {
 
 function writeRuntimeDiagnostic(
   error: unknown,
-  wasi: Wasi | null,
-  fs: FilesystemClient,
+  _wasi: Wasi | null,
+  _fs: FilesystemClient,
   write: (data: Uint8Array) => number,
 ): void | Promise<void> {
   const bytes = new TextEncoder().encode(`${describeWorkerError(error)}\n`);
-  const stderr = wasi?.descriptors.get(2);
-  if (
-    stderr &&
-    (stderr.rightsBase & (1n << 6n)) !== 0n &&
-    stderr.resource.kind === "file" &&
-    fs.shared.isDirectDisabled()
-  ) {
-    return drainAsyncFileDiagnostic(fs, stderr.resource, bytes, () => !isRevoked(fs.connection));
-  }
   return drainDiagnostic(bytes, write);
 }
 
@@ -424,8 +417,8 @@ function captureWorkerHost(host: RuntimeWorkerHost) {
   return { postToHost, addListener, removeListener };
 }
 
-function residentPreopens(filesystem: FilesystemConnection): Record<string, string> {
-  return filesystem.residentPublication?.kind === "file" ? {} : { "/": "/" };
+function residentPreopens(_filesystem: FilesystemConnection): Record<string, string> {
+  return { "/": "/" };
 }
 
 function startupControl(connection: NotificationConnection | undefined, fs: FilesystemClient) {
@@ -452,7 +445,7 @@ function loadProcessModules(runtimeProcess: unknown) {
   const client = import("../proc/worker-client.js");
   const host = Promise.all([
     import("../proc/filesystem-codec.js"),
-    import("../fs/protocol.js"),
+    import("../vfs/runtime-bridge.js"),
     import("../proc/worker-pipes.js"),
     import("../proc/abi.js"),
     import("./runtime-terminals.js"),
@@ -586,7 +579,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let requestedSignal: ControlCells | undefined = executor.requestedSignal
     ? new Int32ArrayConstructor(executor.requestedSignal)
     : undefined;
-  const revoked = sharedRevoked(req.filesystem);
+  const revoked = () => isRevoked(req.filesystem);
   let localOutcome: ProcessExit | null = null;
   const detachCollectedProcess = (error: unknown): void => {
     if (!isCollectedProcess(error)) throw error;
@@ -894,24 +887,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     ) {
       attempt(() => executor.diagnostic?.(`${describeWorkerError(result.error)}\n`));
     }
-    if (fs.hasDeferredWrites?.()) {
-      try {
-        await fs.settleDeferredWrites?.();
-      } catch (error) {
-        collect(error);
-      }
-    }
     const released = releaseWorkerResources(replacing, settled, attempt);
-    const { descriptorsReleased } = released;
-    let { filesystemReleased } = released;
-    if (req.filesystem.residentPublication && descriptorsReleased && filesystemReleased) {
-      try {
-        await fs.stopResidentPublication();
-      } catch (error) {
-        collect(error);
-        filesystemReleased = false;
-      }
-    }
+    const { descriptorsReleased, filesystemReleased } = released;
     publishCompletion(
       result,
       replacing,
@@ -1084,7 +1061,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     initializeObservation();
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive);
     const processModules = loadProcessModules(req.runtimeProcess);
-    if (req.filesystem.residentPublication) await fs.attachResidentPublication();
     if (req.startupStderr) {
       const { attachPipeEndpoint } = await import("../proc/pipes.js");
       const endpoint = attachPipeEndpoint(req.startupStderr);
@@ -1295,7 +1271,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (req.runtimeProcess) {
       const [
         { createFilesystemDescriptorCodec },
-        { createProcessFilesystemIdentity },
+        { createProcessVfsIdentity: createProcessFilesystemIdentity },
         { WorkerPipeHost },
         { ProcessABI, ProcessSignalExit },
         { createRuntimeTerminalCodec },
@@ -1435,13 +1411,12 @@ function workerSignalProbe(
 
 async function captureOperations(
   binding: GuestOperationBinding,
-  filesystem: FilesystemConnection,
-  entered: () => boolean,
+  _filesystem: FilesystemConnection,
+  _entered: () => boolean,
 ) {
   try {
     const { createOperationWriters, observePipePoll } = await import("./operations/guest.js");
-    const { pipe, resolve } = createOperationWriters(binding);
-    registerResolveObservation(filesystem, { entered, writer: resolve });
+    const { pipe } = createOperationWriters(binding);
     return { observePipePoll, writer: pipe };
   } catch {
     return undefined;

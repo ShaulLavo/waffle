@@ -11,9 +11,10 @@ import {
   type ParentLink,
   type PreparedMutation,
 } from "../types.js";
-import type { CowBTree } from "./btree.js";
+import type { BTreeEntry, CowBTree } from "./btree.js";
 import {
   INLINE_DATA_MAX_BYTES,
+  assertSymlinkTargetFits,
   decodeDirEntry,
   decodeFileBlock,
   encodeDirEntry,
@@ -47,7 +48,7 @@ export interface DiskfsMutationHost {
   putInode(node: DiskInode): Promise<void>;
   attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
   detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
-  allocateDataBlock(bytes: Uint8Array): Promise<PhysicalRef>;
+  allocateDataBlock(bytes: Uint8Array, owned?: boolean): Promise<PhysicalRef>;
   readDataBlock(ref: PhysicalRef): Promise<Uint8Array>;
   getDirectoryParent(ino: InodeId): Promise<ParentLink | undefined>;
   assertFullEntryVersion(
@@ -221,6 +222,7 @@ async function applySymlink(
   host: DiskfsMutationHost,
   tx: Extract<PreparedMutation, { kind: "symlink" }>,
 ): Promise<AppliedMutation> {
+  assertSymlinkTargetFits(tx.target);
   return insertNewDirEntry(host, tx.parent, tx.name, async () =>
     makeSymlinkInode(host, tx.target, tx.uid, tx.gid),
   );
@@ -231,6 +233,7 @@ async function applyReplaceSymlink(
   tx: Extract<PreparedMutation, { kind: "replaceSymlink" }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.name);
+  assertSymlinkTargetFits(tx.target);
   const parent = await host.requireDirectory(tx.parent);
   if (parent.nlink === 0n) throw new VfsErrnoError(Errno.ENOENT, "Unlinked directory");
   assertUnsealedDirectory(host.toRecord(parent));
@@ -634,7 +637,7 @@ async function promoteInlineToBlock(host: DiskfsMutationHost, node: DiskInode): 
   if (!inline || inline.byteLength === 0) return;
   const page = new Uint8Array(BLOCK_SIZE);
   page.set(inline, 0);
-  const ref = await host.allocateDataBlock(page);
+  const ref = await host.allocateDataBlock(page, true);
   host.roots.fileBlocks = await host.btree.put(
     host.roots.fileBlocks,
     encodeFileBlockKey(node.ino, 0n),
@@ -649,6 +652,7 @@ async function writeBlocksForRange(
   offset: bigint,
   src: Uint8Array,
 ): Promise<void> {
+  const batch: BTreeEntry[] = [];
   let readPos = 0;
   let pos = offset;
   while (readPos < src.byteLength) {
@@ -656,22 +660,22 @@ async function writeBlocksForRange(
     const pageOff = Number(pos % BLOCK_SIZE_BIG);
     const chunk = Math.min(src.byteLength - readPos, BLOCK_SIZE - pageOff);
     const key = encodeFileBlockKey(node.ino, pageIdx);
-    const existingRaw = await host.btree.get(host.roots.fileBlocks, key);
+    const mayExist = pageIdx * BLOCK_SIZE_BIG < node.size;
+    const existingRaw = mayExist ? await host.btree.get(host.roots.fileBlocks, key) : undefined;
     const block = new Uint8Array(BLOCK_SIZE);
     if (existingRaw && (pageOff > 0 || chunk < BLOCK_SIZE)) {
       const oldBlock = await host.readDataBlock(decodeFileBlock(existingRaw).ref);
       block.set(oldBlock, 0);
     }
     block.set(src.subarray(readPos, readPos + chunk), pageOff);
-    const newRef = await host.allocateDataBlock(block);
-    host.roots.fileBlocks = await host.btree.put(
-      host.roots.fileBlocks,
-      key,
-      encodeFileBlock({ ref: newRef }),
-    );
+    const newRef = await host.allocateDataBlock(block, true);
+    batch.push({ key, value: encodeFileBlock({ ref: newRef }) });
     if (!existingRaw) node.blocks += BigInt(BLOCK_SIZE / 512);
     readPos += chunk;
     pos += BigInt(chunk);
+  }
+  if (batch.length > 0) {
+    host.roots.fileBlocks = await host.btree.putSortedBatch(host.roots.fileBlocks, batch);
   }
 }
 
@@ -702,7 +706,7 @@ async function shrinkFileBlocks(
   if (!lastRaw) return;
   const block = new Uint8Array(await host.readDataBlock(decodeFileBlock(lastRaw).ref));
   block.fill(0, tailOffset);
-  const newRef = await host.allocateDataBlock(block);
+  const newRef = await host.allocateDataBlock(block, true);
   host.roots.fileBlocks = await host.btree.put(
     host.roots.fileBlocks,
     lastKey,

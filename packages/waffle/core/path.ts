@@ -19,8 +19,3 @@ export function dirname(path: string): string {
   parts.pop();
   return `/${parts.join("/")}`;
 }
-
-export function basename(path: string): string {
-  const parts = splitPath(path);
-  return parts[parts.length - 1] ?? "";
-}

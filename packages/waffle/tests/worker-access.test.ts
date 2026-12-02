@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
-import { MemFS } from "../fs/memory";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 import type { WorkerProcessMessage } from "../proc/worker-client";
 import { isolatedProcess } from "./fixtures/isolated-process.js";

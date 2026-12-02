@@ -7,12 +7,14 @@ import { BrowserProcessBroker } from "../browser/process-broker.ts";
 import type { RuntimeWorkerRequest } from "../browser/worker.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-  reapFilesystem,
-  waitForFilesystemQuiescence,
-} from "../fs/protocol.ts";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import {
+  revokeVfsIdentity as revokeFilesystem,
+  reapVfsIdentity as reapFilesystem,
+  waitForVfsQuiescence as waitForFilesystemQuiescence,
+} from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { ProcessTable } from "../proc/table.ts";

@@ -88,8 +88,8 @@ Status: **Approved** · Owner direction: 2026-10-18. Evidence decision: 2026-10-
 | **DERIVED [C §§2.5–2.6]** | Live search, `validateIndex({ generation, watermark })`                                                | Bound producer/consumer queues, support cancellation, generation/watermark and stale-result retraction. Gap forces termination/resync. Validation returns valid/stale/gap with persisted format/schema identity.                                                                        |
 | **DERIVED [C §2, O]**     | Shared byte views and flush                                                                            | Pin/lease zero-copy views; copy when retained beyond lease. Future flush may return generation/watermark without inventing public transact. Preserve current `flush(path)` until the matching implementation/caller changes together.                                                   |
 
-Public namespace snapshot/change implementation is documented in
-[WorkspaceVfs snapshot and changes](../docs/workspace-vfs.md). It exposes the
+Public namespace snapshot/change implementation was documented in `docs/workspace-vfs.md`,
+which was deleted with `WorkspaceVfs` in the VFS kernel cutover. It exposed the
 completed-cut handoff and bounded historical projection through the installed
 package and root runtime. This delivery does not complete the remaining §4 APIs
 or certify the full-plan workloads and durability guarantees.
@@ -100,8 +100,8 @@ The public read unit adds current path/ID reads before snapshots, exact-version
 reads with owned full-file leases, and generation-qualified stat. Resident
 versions use page retention and operation-wide COW preflight. Cold versions use
 immutable adapter keys protected from GC. Missing history is explicit, never a
-newer version relabelled as old. The API, limits, and shutdown ownership are in
-[WorkspaceVfs](../docs/workspace-vfs.md).
+newer version relabelled as old. The API, limits, and shutdown ownership were in
+the deleted `docs/workspace-vfs.md`.
 
 This unit does not accept SAFE, a combined runtime/index/cache budget,
 above-RAM endurance, live search, import/export, real Safari, or consumer release.

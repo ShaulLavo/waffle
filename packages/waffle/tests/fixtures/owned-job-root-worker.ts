@@ -1,7 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemFS } from "../../fs/memory.js";
-import { createFilesystemIdentity } from "../../fs/protocol.js";
+import { TestVfs, createTestVfsIdentity } from "../vfs-test-fs.js";
 import { ProcessABI, ProcessSignalExit } from "../../proc/abi.js";
 import { WorkerProcessClient, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import { controlLoad } from "../../proc/control.js";
@@ -24,14 +23,15 @@ const client = new WorkerProcessClient({
     discard() {},
   },
   postMessage: (message) => parentPort!.postMessage(message),
-  prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
+  prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity() } }),
 });
+const fs = new TestVfs();
 const memory = new WebAssembly.Memory({ initial: 1 });
 const abi = new ProcessABI({
   processIdentity: client.processIdentity,
   memory,
   descriptors,
-  fs: new MemFS(),
+  fs,
   service: client,
   pid: client.pid,
   signals: client.signals,
@@ -80,5 +80,6 @@ try {
   parentPort!.postMessage({ kind: "fatal", signal: error.signal });
 } finally {
   descriptors.dispose();
+  fs.close();
   parentPort!.close();
 }

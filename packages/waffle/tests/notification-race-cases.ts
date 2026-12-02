@@ -1,5 +1,5 @@
-import { FilesystemClient } from "../fs/client.js";
-import { createFilesystemConnection, reapFilesystem, revokeFilesystem } from "../fs/protocol.js";
+import { VfsRuntimeClient, reapVfsIdentity, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
+import { createTestVfsPair } from "./vfs-test-fs.js";
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js";
 
 const yieldChannel = new MessageChannel();
@@ -58,7 +58,7 @@ function armed(port: MessagePort): Promise<void> {
 
 /**
  * Exercise idle-to-notified dispatch without another source waking the relay.
- * @browserEntry Loaded dynamically by the browser runner's served bundle.
+ * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRelayRaceCase(
   helperUrl: string,
@@ -139,21 +139,21 @@ async function published(state: Int32Array, sequence: number, ms: number): Promi
 /**
  * A filesystem revoke or reap lands between the guest's readiness check and the relay's lazy
  * registration: the park carries values from before it, and the notify has already passed.
- * @browserEntry Loaded dynamically by the browser runner's served bundle.
+ * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRevokeParkCase(helperUrl: string) {
   const outcomes: string[] = [];
   for (const [name, revoke] of [
-    ["revoke", revokeFilesystem],
-    ["reap", reapFilesystem],
+    ["revoke", revokeVfsIdentity],
+    ["reap", reapVfsIdentity],
   ] as const) {
-    const pair = createFilesystemConnection();
-    const client = new FilesystemClient(pair.client);
-    const cells = client.shared.watch.cells;
+    const pair = createTestVfsPair();
+    const client = new VfsRuntimeClient(pair.client);
+    const cells = client.watches.cells;
     const relay = await relayConnection(helperUrl, [{ cells, index: 3 }]);
     try {
       // A reap follows a revoke; revoke first, so only the reap's own advance can wake here.
-      if (name === "reap") revokeFilesystem(pair.client);
+      if (name === "reap") revokeVfsIdentity(pair.client);
       const observed = Atomics.load(cells, 3);
       const sequence = Atomics.load(relay.state, 0);
       revoke(pair.client);
@@ -174,7 +174,7 @@ export async function notificationRevokeParkCase(helperUrl: string) {
 /**
  * A guest's wait returns (timeout or another wake) and it runs on: its park must not publish
  * on later traffic, and a fresh park must still be woken.
- * @browserEntry Loaded dynamically by the browser runner's served bundle.
+ * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRetiredParkCase(helperUrl: string, rounds = 50) {
   const word = new Int32Array(new SharedArrayBuffer(4));

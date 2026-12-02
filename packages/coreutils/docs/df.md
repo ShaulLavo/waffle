@@ -14,7 +14,8 @@ On accepted Waffle `25d1a324ac1af44301e080b4d7c3275db09b13a4`:
 - `core/wasi.ts` writes preview1 file metadata and reports preopen names. A
   preopen is an access grant, not a mount or a capacity record. Its device value
   does not establish a real mounted-filesystem identity.
-- The syscall-only fixture runs against the real Waffle `Wasi` and `MemFS`.
+- The syscall-only fixture runs against the real Waffle `Wasi` over the real VFS
+  kernel, through the `TestVfs` test filesystem.
   It observes preopen metadata, confirms the absence of guest mount files, and
   checks that an unknown `statvfs` import is rejected. That deliberately invalid
   import is a rejection control, not a proposed ABI.
@@ -33,8 +34,8 @@ Memory allocation budgets are not filesystem capacity.
 ## Waffle-owned prerequisite
 
 Before a guest `df` backend can work, Waffle needs an authoritative filesystem
-usage contract at `core/filesystem.ts`, transported by the filesystem protocol,
-service, and workspace client, and exposed through a documented guest import.
+usage contract at `core/filesystem.ts`, served by the VFS kernel, carried over
+its guest lane protocol, and exposed through a documented guest import.
 It must distinguish unsupported or unknown values from measured zero. A backend
 must supply meaningful units, total blocks, free blocks, blocks available to the
 guest principal, and supported inode totals and free counts. Unavailable fields

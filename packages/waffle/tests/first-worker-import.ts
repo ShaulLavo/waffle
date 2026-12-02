@@ -10,7 +10,7 @@ import { controlLoad, controlWait } from "../proc/control.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { WasiExit } from "../core/wasi.js";
-import { sharedRevoked, revokeFilesystem } from "../fs/index.js";
+import { isVfsIdentityRevoked, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
 import {
   claimOutcome,
   outcomeWord,
@@ -77,8 +77,9 @@ export async function failFirstWorkerImport(
     ExecutionUnwind,
     ProcessReplaced,
     WasiExit,
-    sharedRevoked,
-    revokeFilesystem,
+    sharedRevoked: isVfsIdentityRevoked,
+    isRevoked: isVfsIdentityRevoked,
+    revokeFilesystem: revokeVfsIdentity,
     claimOutcome,
     outcomeWord,
     processOutcome,

@@ -13,7 +13,7 @@ import { WAIT_REGISTRATION_WORDS } from "../interrupt/wait.js";
 import { serializeOutcome } from "../proc/outcome.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../proc/worker-client.js";
 import { ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
-import type { FilesystemConnection } from "../fs/protocol.js";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import {
   createThreadLaneOwner,
   ThreadWaitOwner,
@@ -38,6 +38,7 @@ interface Guest {
   readonly wait: ThreadWaitOwner;
   readonly idle: ReturnType<typeof Promise.withResolvers<void>>;
   readonly ready: ReturnType<typeof Promise.withResolvers<"ready" | "closed">>;
+  readonly siblingFs?: FilesystemConnection;
   phase: "starting" | "running" | "idle" | "stopped" | "retained";
   stopped?: Promise<void>;
 }
@@ -48,6 +49,8 @@ interface OwnerOptions {
   readonly declaration: ThreadModuleDeclaration;
   readonly urls: ThreadLaunchOptions;
   connect(headroom: Headroom | null): FilesystemConnection;
+  connectSibling?(headroom: Headroom | null): FilesystemConnection;
+  detachSibling?(sibling: FilesystemConnection): void;
   filesystemFence(): Promise<void>;
   cleanup(): void;
   nativeReturned(): void;
@@ -323,12 +326,26 @@ export class RuntimeThreadOwner {
     let channel: MessageChannel | undefined;
     let control: BackingContinuation | undefined;
     let posted = false;
+    let siblingFs: FilesystemConnection | undefined;
+    let siblingTransferred = false;
     try {
       channel = new MessageChannel();
       worker = this.createNativeWorker(this.options.urls.guestWorkerUrl);
       const launched = ticket.launched();
       if (this.phase !== "open" || this.winner())
         throw new Error("thread admission sealed during construction");
+      if (this.options.connectSibling) {
+        siblingFs = this.options.connectSibling(ticket.arena);
+        this.service.postMessage(
+          {
+            kind: "thread-lane",
+            tid: thread.tid,
+            filesystem: siblingFs,
+          } satisfies ThreadServiceCommand,
+          [siblingFs.port],
+        );
+        siblingTransferred = true;
+      }
       const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
         launched.controlAllocated(buffer),
       );
@@ -365,6 +382,7 @@ export class RuntimeThreadOwner {
         wait,
         idle: Promise.withResolvers<void>(),
         ready: Promise.withResolvers<"ready" | "closed">(),
+        ...(siblingFs ? { siblingFs } : {}),
         phase: "starting",
       };
       // A bootstrap error can precede the fence that joins this original promise.
@@ -405,6 +423,16 @@ export class RuntimeThreadOwner {
       const cleanup = () => {
         channel?.port1.close();
         channel?.port2.close();
+        if (siblingFs) {
+          if (!siblingTransferred) siblingFs.port.close();
+          this.options.detachSibling?.(siblingFs);
+          if (siblingTransferred && !this.serviceSafe) {
+            this.service.postMessage({
+              kind: "retire-lane",
+              tid: thread.tid,
+            } satisfies ThreadServiceCommand);
+          }
+        }
       };
       if (!worker) {
         cleanup();
@@ -543,6 +571,15 @@ export class RuntimeThreadOwner {
         },
       })
       .then(() => {
+        if (guest.siblingFs) {
+          this.options.detachSibling?.(guest.siblingFs);
+          if (!this.serviceSafe) {
+            this.service.postMessage({
+              kind: "retire-lane",
+              tid: guest.thread.tid,
+            } satisfies ThreadServiceCommand);
+          }
+        }
         guest.phase = "stopped";
         this.guests.delete(guest.thread.tid);
         this.capacity.guests--;

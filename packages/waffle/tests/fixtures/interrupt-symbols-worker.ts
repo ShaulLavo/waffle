@@ -1,6 +1,6 @@
 import { describeWorkerError } from "../../browser/worker.js";
 import { Wasi } from "../../core/wasi.js";
-import { MemFS } from "../../fs/memory.js";
+import { noFilesystem } from "./no-filesystem.js";
 import { adoptLinkPlan, instantiateLinkPlan, type SharedLinkPlan } from "../../link/index.js";
 
 export interface WorkerTrapResult {
@@ -118,7 +118,7 @@ function runLinked(req: Extract<SymbolsWorkerRequest, { mode: "linked" }>): Work
   const wasi = new Wasi({
     args: [],
     env: {},
-    fs: new MemFS(),
+    fs: noFilesystem(),
     preopens: {},
     stdout() {},
     stderr() {},

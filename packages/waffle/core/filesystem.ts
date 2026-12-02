@@ -38,15 +38,13 @@ export function permissionsFor(kind: FileStat["kind"], mode: number): FilePermis
  * cannot hold them exactly, so the guest-facing filesystem keeps them as bigint. */
 export type FileTime = bigint;
 const NS_PER_MS = 1_000_000n;
-export const MAX_FILE_TIME: FileTime = 0xffff_ffff_ffff_ffffn;
 // Captured at load: guest code shares this realm and may replace the global later.
 const bigint = BigInt;
-const number = Number;
 // Writes in the same millisecond reuse one bigint instead of allocating two per write.
 let lastMs = Number.NaN;
 let lastTime: FileTime = 0n;
 /** A whole-millisecond clock reading as a file time. */
-export function msFileTime(ms: number): FileTime {
+function msFileTime(ms: number): FileTime {
   if (ms !== lastMs) {
     lastTime = bigint(ms) * NS_PER_MS;
     lastMs = ms;
@@ -57,14 +55,6 @@ export function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
-/** Whole milliseconds, the unit of the host workspace layer. */
-export function fileTimeMs(time: FileTime): number {
-  return number(time / NS_PER_MS);
-}
-export function isFileTime(value: unknown): value is FileTime {
-  return typeof value === "bigint" && value >= 0n && value <= MAX_FILE_TIME;
-}
-
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
   ino: number;
@@ -105,29 +95,6 @@ export type CooperativePath =
 export interface CooperativePathLease {
   readonly result: CooperativePath;
   release(): void;
-}
-
-export function cooperativeResolveOptions(value: unknown): CooperativeResolveOptions {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value) ||
-    Object.keys(value).length !== 2 ||
-    !Object.hasOwn(value, "expectedAlias") ||
-    !Object.hasOwn(value, "machineId")
-  )
-    throw new FilesystemError(28);
-  const { expectedAlias, machineId } = value as Partial<CooperativeResolveOptions>;
-  if (
-    typeof machineId !== "boolean" ||
-    (expectedAlias !== null &&
-      (typeof expectedAlias !== "number" ||
-        !Number.isInteger(expectedAlias) ||
-        expectedAlias < 0 ||
-        expectedAlias > 0xffff_ffff))
-  )
-    throw new FilesystemError(28);
-  return { expectedAlias, machineId };
 }
 
 export function isCooperativePath(value: unknown): value is CooperativePath {
@@ -280,7 +247,7 @@ export const F_RDLCK = 0;
 export const F_WRLCK = 1;
 export const F_UNLCK = 2;
 
-export interface FileLockRange {
+interface FileLockRange {
   readonly type: 0 | 1 | 2;
   readonly start: number;
   /** Length in bytes; 0 means to EOF (infinity). */
@@ -339,7 +306,7 @@ export type WatchBatch =
   | { readonly kind: "closed"; readonly events: readonly [] };
 
 /** One ready subscription returned by a batched owner drain. */
-export type WatchDrainEntry =
+type WatchDrainEntry =
   | { readonly id: number; readonly batch: WatchBatch }
   | { readonly id: number; readonly errno: number };
 

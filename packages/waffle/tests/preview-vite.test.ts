@@ -182,7 +182,7 @@ test("stock Vite 8 dev and preview use virtual listeners through standalone, emb
     runtime = createRuntime({
       workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
       processHost() {
         throw Error("Preview activated processes");

@@ -1,10 +1,8 @@
 import { expect, test } from "bun:test";
 import { createNotificationBridge } from "../browser/notification-relay.js";
 import { NotificationWaitScope } from "../browser/notification-wait.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemClient } from "../fs/client.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
-import { FilesystemService } from "../fs/service.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { createTestVfsPair } from "./vfs-test-fs.js";
 import { controlledNotificationRelay } from "./fixtures/notification-controlled-relay.js";
 import {
   notificationRetiredParkCase,
@@ -24,10 +22,8 @@ test("a retired park never publishes, and a fresh park after it is woken", async
 });
 
 test("a timed-out guest wait leaves nothing forwarding through quiet and later traffic", async () => {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const fs = new FilesystemClient(pair.client);
+  const pair = createTestVfsPair();
+  const fs = new VfsRuntimeClient(pair.client);
   const bridge = createNotificationBridge(relayUrl);
   const scope = new NotificationWaitScope(bridge.connection, fs);
   try {
@@ -36,7 +32,7 @@ test("a timed-out guest wait leaves nothing forwarding through quiet and later t
     expect(set.wait(observed, performance.now() + 30)).toBe("timed-out");
     expect(Atomics.load(bridge.connection.state, 2)).toBe(0);
     await pause(100);
-    const cells = fs.shared.watch.cells;
+    const cells = fs.watches.cells;
     for (let commit = 0; commit < 20; commit++) {
       Atomics.add(cells, 3, 1);
       Atomics.notify(cells, 3);
@@ -47,7 +43,8 @@ test("a timed-out guest wait leaves nothing forwarding through quiet and later t
     scope.dispose();
     await bridge.dispose();
     fs.dispose();
-    await service.shutdown();
+    pair.client.port.close();
+    pair.server.port.close();
   }
 });
 
@@ -76,10 +73,8 @@ test("a failed claim drops the park, and the guest's next park is woken by a sou
 });
 
 test("a guest's consecutive waits post distinct park ids", async () => {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const fs = new FilesystemClient(pair.client);
+  const pair = createTestVfsPair();
+  const fs = new VfsRuntimeClient(pair.client);
   const bridge = createNotificationBridge(relayUrl);
   // The scope posts through captured natives: record its requests on a proxy channel instead.
   const proxy = new MessageChannel();
@@ -106,7 +101,8 @@ test("a guest's consecutive waits post distinct park ids", async () => {
     proxy.port1.close();
     await bridge.dispose();
     fs.dispose();
-    await service.shutdown();
+    pair.client.port.close();
+    pair.server.port.close();
   }
 });
 
@@ -127,9 +123,7 @@ test("a retired park whose word moved stops waiting until the guest parks again"
 });
 
 test("disposal between a guest's first checks and its post-park recheck reports closed", async () => {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
+  const pair = createTestVfsPair();
   const bridge = createNotificationBridge(relayUrl);
   const worker = new Worker(
     new URL("./fixtures/notification-revoke-window-worker.ts", import.meta.url).href,
@@ -160,10 +154,8 @@ test("disposal between a guest's first checks and its post-park recheck reports 
   } finally {
     clearTimeout(timer);
     worker.terminate();
-    const cleanup = Promise.all([
-      Promise.resolve().then(() => service.shutdown()),
-      Promise.resolve().then(() => bridge.dispose()),
-    ]);
+    pair.server.port.close();
+    const cleanup = Promise.resolve().then(() => bridge.dispose());
     const { promise: cleanupDeadline, reject: expireCleanup } = Promise.withResolvers<never>();
     const cleanupTimer = setTimeout(
       () => expireCleanup(new Error("Notification cleanup did not finish")),

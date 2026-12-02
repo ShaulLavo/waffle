@@ -83,24 +83,27 @@ import type {
 } from "./proc/registry.js";
 import type { ProcessSupervisor } from "./proc/supervisor.js";
 import type { ProcessContext, ProcessHandle } from "./proc/types.js";
-import type { FilesystemIdentity } from "./fs/protocol.js";
-import type { ProcessAdmissionObserver } from "./proc/admission.js";
-import type { RuntimeStartupObserver } from "./fs/startup.js";
-export type { RuntimeStartupStage, RuntimeStartupObserver } from "./fs/startup.js";
-export { FileSizeLimitError } from "./browser/shared-fs.js";
+import type {
+  RuntimeStartupObserver,
+  RuntimeStartupStage,
+  VfsDescriptor,
+  VfsErrorCode,
+  VfsIdentity as FilesystemIdentity,
+} from "./vfs/runtime-bridge.js";
+export type { RuntimeStartupStage, RuntimeStartupObserver, VfsDescriptor, VfsErrorCode };
+export { FileSizeLimitError, getVfsDescriptor, VfsError } from "./vfs/runtime-bridge.js";
 export type {
   SharedFilesystemOptions,
   SharedFilesystemState,
   SharedFilesystemStatus,
   SharedFilesystemStateObserver,
-  ReadFileOptions,
+  StorageKind,
   RemoveCondition,
   StatOptions,
   PathStat,
 } from "./browser/shared-fs.js";
-export { getVfsDescriptor, VfsError } from "./fs/vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./fs/vfs.js";
-export type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
+import type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
+export type { ProcessAdmissionEvent, ProcessAdmissionObserver };
 
 /** Adapter-only ownership of a synchronously accepted consumer before lazy process admission. */
 export interface RuntimeConsumer {
@@ -114,13 +117,16 @@ export interface RuntimeConsumer {
 /** Filesystem authority is borrowed. Only the page runtime can close its service. */
 export type RuntimeFilesystem = Omit<
   SharedFilesystem,
-  | "client"
+  | "host"
+  | "rootIdentity"
   | "dispose"
   | "attachSocketScope"
   | "connectObserved"
+  | "connectSibling"
+  | "detachSibling"
   | "beginRuntimeDispose"
-  | "ownershipRetained"
   | "stopWatches"
+  | "discardFd"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -290,7 +296,6 @@ const filesystemCapabilities = {
   flush: "async",
   resolvePath: "async",
   stat: "async",
-  bindRoot: "async",
   watch: "method",
   lookup: "async",
   readFile: "async",
@@ -302,7 +307,6 @@ const filesystemCapabilities = {
   writeFileDurable: "async",
   remove: "async",
   move: "async",
-  workspace: "readonly",
   state: "readonly",
   machineId: "readonly",
   vfs: "readonly",
@@ -526,7 +530,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     identities = new ProcessIdentityAllocator();
     const settings: SharedFilesystemOptions = {
       ...options.filesystem,
-      mode: options.filesystem?.mode === undefined ? "memory" : options.filesystem.mode,
+      storage: options.filesystem?.storage ?? "memory",
       worker: options.workers?.fs,
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
@@ -948,10 +952,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               operations
                 ? filesystem.connectObserved(identity, headroom, operations)
                 : filesystem.connect(identity, headroom),
+            connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
+            detachSibling: (sibling) => filesystem.detachSibling(sibling),
             revoke: (identity) => filesystem.revoke(identity),
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
-            sweep: () => filesystem.client.sweep(),
+            discardFd: (transferId) => filesystem.discardFd(transferId),
           },
           identities,
           registry: activeRegistry,
@@ -1078,7 +1084,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(
           [
             attempt(() => host?.quiesce()),
-            attempt(() => filesystem.quiesce(filesystem.client.connection)),
+            attempt(() => filesystem.quiesce(filesystem.rootIdentity)),
           ].concat(
             Array.from(consumers, (consumer) =>
               attempt(() => filesystem.quiesce(consumer.filesystem)),
@@ -1119,10 +1125,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         disposalHooks.clear();
         await Promise.all(hooks.map(attempt));
         consumers.clear();
-        const failuresBeforeFilesystemClose = failures.length;
         await attempt(() => filesystem.dispose());
-        if (failures.length !== failuresBeforeFilesystemClose && filesystem.ownershipRetained())
-          throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();
@@ -1141,7 +1144,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       // the normal final filesystem.dispose() then performs the startup abort handshake.
       if (pendingStartup) {
         try {
-          filesystem.revoke(filesystem.client.connection);
+          filesystem.revoke(filesystem.rootIdentity);
         } catch (error) {
           failures.push(error);
         }

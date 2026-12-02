@@ -11,7 +11,11 @@ import { DescriptorTable } from "../core/descriptors.ts";
 import { guestModule, wait32 } from "./threads-guest-module.ts";
 import { bytes, declareSharedMemoryPlatform } from "../memory/index.ts";
 import { consumedControlBytes, type SharedControlGrant } from "../memory/control.ts";
-import { isRevoked, type FilesystemConnection, type FilesystemIdentity } from "../fs/protocol.ts";
+import { isRevoked } from "../core/filesystem-section.ts";
+import type {
+  VfsConnection as FilesystemConnection,
+  VfsIdentity as FilesystemIdentity,
+} from "../vfs/runtime-bridge.ts";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "../thread/guest-worker.ts";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.ts";
 
@@ -92,7 +96,8 @@ function observeService(worker: Worker): void {
   canonical = worker;
   worker.addEventListener("message", ({ data }) => {
     if (typeof data?.kind !== "string") return;
-    if (data.kind === "fixture-failure") failure = data.error;
+    // Keep the first fault: a drain that raced the service-error report fails again later.
+    if (data.kind === "fixture-failure") failure ||= data.error;
     if (data.kind === "fixture-drain-started") assert.equal(data.revoked, true);
     signal(data.kind);
   });
@@ -175,7 +180,7 @@ const runtime = createRuntime({
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   }),
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
   processHost: (options) =>
     new BrowserProcessBroker({
       ...options,

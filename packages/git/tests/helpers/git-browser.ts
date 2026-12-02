@@ -40,7 +40,7 @@ const api = {
   async setup() {
     runtime = createRuntime({
       workers: { fs: "/fs-worker.js" },
-      filesystem: { mode: "memory" },
+      filesystem: { storage: "memory" },
       onProcessAdmission() {
         admissions++;
       },

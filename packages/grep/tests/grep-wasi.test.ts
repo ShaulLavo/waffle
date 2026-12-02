@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "bun:test";
 import { createRuntime } from "@waffle-os/runtime";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import type { Stream } from "../../waffle/core/descriptors.ts";
 import { Wasi } from "../../waffle/core/wasi.ts";
-import { FilesystemClient } from "../../waffle/fs/client.ts";
-import { MemFS } from "../../waffle/fs/memory.ts";
+import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
@@ -68,11 +68,12 @@ async function writeFixtureSymlinks(
     session.runtime.filesystem.connect(session.runtime.filesystem.createIdentity()),
   );
   try {
-    const root = await admin.asyncCall("preopen", ["/"]);
+    const root = admin.preopen("/");
     for (const [relativePath, target] of Object.entries(symlinks)) {
       const fullPath = `${cwd}/${relativePath}`.replace(/^\/+/, "");
-      const resolved = await admin.asyncCall("resolve", [root, fullPath, false]);
-      assert.equal(await admin.asyncCall("symlink", [resolved, target]), 0, `symlink ${fullPath}`);
+      const resolved = admin.resolve(root, fullPath, false);
+      assert.ok(typeof resolved === "object", `resolve ${fullPath}: errno ${String(resolved)}`);
+      assert.equal(admin.symlink(resolved, target), 0, `symlink ${fullPath}`);
     }
   } finally {
     admin.dispose();
@@ -989,7 +990,7 @@ test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [grep] },
   });
@@ -1096,10 +1097,11 @@ function runDirectGrepWithFaultyStdin(
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
   let memory: WebAssembly.Memory | undefined;
+  const fs = new TestVfs();
   const wasi = new Wasi({
     args: ["grep"].concat(args),
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
-    fs: new MemFS(),
+    fs,
     preopens: { "/": "/" },
     stdio: { 0: createFaultyReadPipe(payload, errno) },
     namespaces: {
@@ -1116,14 +1118,19 @@ function runDirectGrepWithFaultyStdin(
     stderr: (chunk) => stderrChunks.push(chunk.slice()),
     sleep() {},
   });
-  const instance = new WebAssembly.Instance(module, wasi.imports(module));
-  memory = instance.exports.memory as WebAssembly.Memory;
-  const status = wasi.start(instance);
-  return {
-    status,
-    stdout: decoder.decode(concatChunks(stdoutChunks)),
-    stderr: decoder.decode(concatChunks(stderrChunks)),
-  };
+  try {
+    const instance = new WebAssembly.Instance(module, wasi.imports(module));
+    memory = instance.exports.memory as WebAssembly.Memory;
+    const status = wasi.start(instance);
+    return {
+      status,
+      stdout: decoder.decode(concatChunks(stdoutChunks)),
+      stderr: decoder.decode(concatChunks(stderrChunks)),
+    };
+  } finally {
+    wasi.descriptors.dispose();
+    fs.close();
+  }
 }
 
 test("mid-stream stdin read failure reports error status 2 and preserves -q match precedence", () => {
@@ -1349,7 +1356,7 @@ async function collectParityResults(): Promise<
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [grep] },
   });

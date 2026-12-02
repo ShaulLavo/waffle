@@ -1,0 +1,404 @@
+import { clampDirPageLimit, joinPathComponents } from "./bytes.js";
+import type { VfsEngine } from "./engine.js";
+import {
+  reconstructCanonicalDirPath,
+  type MountNode,
+  type RetainedDirRef,
+  type WasiEngineHost,
+} from "./engine-helpers.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { namesVirtualMachineId } from "./machine-id-path.js";
+import { toPathStat, type VfsOpenFile } from "./ofd.js";
+import {
+  ACCESS_READ,
+  assertOwnerOrRoot,
+  assertWritableMount,
+  checkInodeAccess,
+  normalizeChmodMode,
+} from "./permissions.js";
+import { ProbeStatus } from "./transport/lane-layout.js";
+import {
+  ROOT_CALLER,
+  SYMLOOP_MAX,
+  type CallerContext,
+  type DirectoryPage,
+  type FilesystemDriver,
+  type OpenOptions,
+  type PathStat,
+} from "./types.js";
+
+const DOT_BYTES = new Uint8Array([0x2e]);
+
+export type StatAtResult =
+  | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }
+  | { readonly kind: "enoent"; readonly parentExists: boolean; readonly cacheable: boolean };
+
+/** Resolve and stat relative to an optional directory ref, reporting parent existence on ENOENT. */
+export async function statAtWithCacheability(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  options: {
+    readonly follow?: boolean;
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<StatAtResult> {
+  const host = engine.wasiOpsHost();
+  const caller = options.caller ?? ROOT_CALLER;
+  let cacheable = true;
+  const onMountVisit = (kind: FilesystemDriver["kind"]): void => {
+    if (kind !== "tmpfs" && kind !== "diskfs") cacheable = false;
+  };
+  const policy = {
+    ...host.policyFor(caller, options.follow ?? true, options.cwd, options.rooted ?? true),
+    allowMissingLeaf: true,
+    onMountVisit,
+  };
+  try {
+    const target = await host.resolve(rawPath, policy);
+    if (target.kind === "missing") {
+      return { kind: "enoent", parentExists: true, cacheable };
+    }
+    return { kind: "stat", stat: toPathStat(target.inode, target.entryVersion), cacheable };
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
+      return { kind: "enoent", parentExists: false, cacheable };
+    }
+    throw err;
+  }
+}
+
+export interface ProbeAtResult {
+  readonly index: number;
+  readonly statuses: Uint8Array;
+  readonly cacheable: boolean;
+}
+
+/** Batched path probe evaluating up to 64 candidate paths in one owner turn. */
+export async function probeAt(
+  engine: VfsEngine,
+  paths: readonly Uint8Array[],
+  wanted: "file" | "directory",
+  options: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+    /** The guest serves a virtual `/etc/machine-id`; a missing path naming it is a file. */
+    readonly virtualMachineId?: boolean;
+  } = {},
+): Promise<ProbeAtResult> {
+  const statuses = new Uint8Array(paths.length);
+  let allCacheable = true;
+  let matched = -1;
+  const virtual = wanted === "file" && options.virtualMachineId === true;
+  for (let i = 0; i < paths.length; i++) {
+    let res = await probeSinglePath(engine, paths[i]!, options);
+    if (virtual && res.status === ProbeStatus.ENOENT)
+      res = await probeVirtual(engine, paths[i]!, res, options);
+    if (!res.cacheable) allCacheable = false;
+    statuses[i] = res.status;
+    const isHit =
+      (wanted === "file" && res.status === ProbeStatus.FILE) ||
+      (wanted === "directory" && res.status === ProbeStatus.DIRECTORY);
+    if (isHit) {
+      matched = i;
+      return { index: matched, statuses: statuses.subarray(0, i + 1), cacheable: allCacheable };
+    }
+  }
+  return { index: matched, statuses, cacheable: allCacheable };
+}
+
+async function probeVirtual(
+  engine: VfsEngine,
+  path: Uint8Array,
+  missing: { readonly status: number; readonly cacheable: boolean },
+  options: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  },
+): Promise<{ readonly status: number; readonly cacheable: boolean }> {
+  const scope = {
+    caller: options.caller ?? ROOT_CALLER,
+    rooted: options.rooted ?? true,
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+  };
+  if (!(await namesVirtualMachineId(engine, path, scope))) return missing;
+  return { status: ProbeStatus.FILE, cacheable: missing.cacheable };
+}
+
+async function probeSinglePath(
+  engine: VfsEngine,
+  path: Uint8Array,
+  options: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  },
+): Promise<{ readonly status: number; readonly cacheable: boolean }> {
+  if (path.byteLength === 0 || (options.cwd !== undefined && path[0] === 0x2f)) {
+    return { status: ProbeStatus.ERROR, cacheable: true };
+  }
+  try {
+    const res = await statAtWithCacheability(engine, path, { ...options, follow: true });
+    if (res.kind === "enoent") {
+      return { status: ProbeStatus.ENOENT, cacheable: res.cacheable };
+    }
+    if (res.stat.kind === "file") return { status: ProbeStatus.FILE, cacheable: res.cacheable };
+    if (res.stat.kind === "directory") {
+      return { status: ProbeStatus.DIRECTORY, cacheable: res.cacheable };
+    }
+    return { status: ProbeStatus.OTHER, cacheable: res.cacheable };
+  } catch {
+    return { status: ProbeStatus.ERROR, cacheable: false };
+  }
+}
+
+/** Open a file or directory relative to an optional directory ref with rooted/confined semantics. */
+export async function openAtDir(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  options: OpenOptions,
+  context: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<VfsOpenFile> {
+  const host = engine.wasiOpsHost();
+  const caller = context.caller ?? ROOT_CALLER;
+  const policy = host.policyFor(caller, !options.noFollow, context.cwd, context.rooted ?? true);
+  return host.openUnder(rawPath, options, policy);
+}
+
+/** Read a symlink target relative to an optional directory ref with rooted/confined semantics. */
+export async function readlinkAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  context: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<Uint8Array> {
+  const host = engine.wasiOpsHost();
+  const caller = context.caller ?? ROOT_CALLER;
+  const policy = host.policyFor(caller, false, context.cwd, context.rooted ?? true);
+  const target = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
+  if (target.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+  return (await target.mount.driver.readlink(caller, target.inode.ino)).target;
+}
+
+/** Change mode bits on an open VFS file descriptor (works even after unlink). */
+export async function fchmodOpenFile(
+  engine: VfsEngine,
+  file: VfsOpenFile,
+  mode: number,
+  caller: CallerContext = ROOT_CALLER,
+): Promise<void> {
+  const host = engine.wasiOpsHost();
+  const mount = requireMount(host, file.mountId);
+  assertWritableMount(mount.flags);
+  await host.runMutation(async () => {
+    const rec = await mount.driver.getattr(caller, file.inode);
+    assertOwnerOrRoot(caller, rec);
+    const normalized = normalizeChmodMode(caller, rec, mode);
+    const applied = await mount.driver.apply(caller, {
+      kind: "chmod",
+      inode: file.inode,
+      mode: normalized,
+    });
+    host.emitMutation({
+      mountId: mount.id,
+      driver: mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "metadata",
+      entryKind: rec.kind,
+      file: rec.fileIdentity,
+      inode: file.inode,
+    });
+  });
+}
+
+/** Update atime/mtime on an open VFS file descriptor (works even after unlink). */
+export async function fsetTimesOpenFile(
+  engine: VfsEngine,
+  file: VfsOpenFile,
+  times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
+  caller: CallerContext = ROOT_CALLER,
+): Promise<void> {
+  const host = engine.wasiOpsHost();
+  const mount = requireMount(host, file.mountId);
+  assertWritableMount(mount.flags);
+  await host.runMutation(async () => {
+    const rec = await mount.driver.getattr(caller, file.inode);
+    assertOwnerOrRoot(caller, rec);
+    const applied = await mount.driver.apply(caller, {
+      kind: "setTimes",
+      inode: file.inode,
+      ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
+      ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),
+    });
+    host.emitMutation({
+      mountId: mount.id,
+      driver: mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "metadata",
+      entryKind: rec.kind,
+      file: rec.fileIdentity,
+      inode: file.inode,
+    });
+  });
+}
+
+/** Enumerate directory entries directly from an open VFS directory descriptor. */
+export async function readdirOpenDir(
+  engine: VfsEngine,
+  file: VfsOpenFile,
+  options: { readonly afterName?: Uint8Array; readonly pageEntries?: number } = {},
+  caller: CallerContext = ROOT_CALLER,
+): Promise<DirectoryPage> {
+  const host = engine.wasiOpsHost();
+  const mount = requireMount(host, file.mountId);
+  const rec = await mount.driver.getattr(caller, file.inode);
+  if (rec.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
+  }
+  checkInodeAccess(caller, rec, ACCESS_READ, mount.flags);
+  const limit = clampDirPageLimit(options.pageEntries ?? 256);
+  return mount.driver.readDirectory(
+    caller,
+    file.inode,
+    options.afterName ? { afterName: options.afterName } : {},
+    limit,
+  );
+}
+
+/** Resolve canonical realpath relative to an optional directory ref (rooted or confined). */
+export async function realpathAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  options: {
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<Uint8Array> {
+  if (rawPath.byteLength === 0) throw new VfsErrnoError(Errno.ENOENT, "Empty path");
+  if (options.cwd !== undefined && rawPath[0] === 0x2f) {
+    throw new VfsErrnoError(Errno.EPERM, "Absolute path not permitted in relative realpath");
+  }
+  const host = engine.wasiOpsHost();
+  const caller = options.caller ?? ROOT_CALLER;
+  const rooted = options.rooted ?? true;
+  const target = await resolveRealpathTarget(host, rawPath, caller, options.cwd, rooted);
+  const canonical = await formatCanonicalTarget(target);
+  if (rooted || !options.cwd) return canonical;
+  return stripConfinedPrefix(host, options.cwd, canonical);
+}
+
+interface RealpathTarget {
+  readonly mount: MountNode;
+  readonly dirIno: bigint;
+  readonly leaf?: Uint8Array;
+}
+
+async function resolveRealpathTarget(
+  host: WasiEngineHost,
+  rawPath: Uint8Array,
+  caller: CallerContext,
+  cwd: RetainedDirRef | undefined,
+  rooted: boolean,
+): Promise<RealpathTarget> {
+  const policy = host.policyFor(caller, true, cwd, rooted);
+  const direct = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
+  if (direct.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+  if (direct.inode.kind === "directory") {
+    return { mount: direct.mount, dirIno: direct.inode.ino };
+  }
+  return resolveLeafThroughSymlinks(host, rawPath, caller, cwd, rooted);
+}
+
+async function resolveLeafThroughSymlinks(
+  host: WasiEngineHost,
+  initialPath: Uint8Array,
+  caller: CallerContext,
+  cwd: RetainedDirRef | undefined,
+  rooted: boolean,
+): Promise<RealpathTarget> {
+  let curPath = initialPath;
+  let curCwd = cwd;
+  for (let depth = 0; depth <= SYMLOOP_MAX; depth++) {
+    const parentInfo = await host.openParentRoot(curPath, caller, curCwd, rooted);
+    try {
+      const mount = requireMount(host, parentInfo.mountId);
+      const found = await mount.driver.lookup(
+        caller,
+        parentInfo.parentRoot.rootInode,
+        parentInfo.leaf,
+      );
+      if (!found) throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+      if (found.inode.kind === "directory") {
+        return { mount, dirIno: found.inode.ino };
+      }
+      if (found.inode.kind !== "symlink") {
+        return { mount, dirIno: parentInfo.parentRoot.rootInode, leaf: parentInfo.leaf };
+      }
+      if (depth === SYMLOOP_MAX) {
+        throw new VfsErrnoError(Errno.ELOOP, "Too many symbolic links");
+      }
+      const link = await mount.driver.readlink(caller, found.inode.ino);
+      curPath = link.target;
+      curCwd = { mountId: mount.id, dirIno: parentInfo.parentRoot.rootInode };
+    } finally {
+      await parentInfo.parentRoot.close();
+    }
+  }
+  throw new VfsErrnoError(Errno.ELOOP, "Too many symbolic links");
+}
+
+async function formatCanonicalTarget(target: RealpathTarget): Promise<Uint8Array> {
+  const dirPath = await reconstructCanonicalDirPath(target.mount, target.dirIno);
+  if (!target.leaf) return dirPath;
+  const isRoot = dirPath.byteLength === 1 && dirPath[0] === 0x2f;
+  const out = new Uint8Array(dirPath.byteLength + (isRoot ? 0 : 1) + target.leaf.byteLength);
+  out.set(dirPath, 0);
+  let pos = dirPath.byteLength;
+  if (!isRoot) out[pos++] = 0x2f;
+  out.set(target.leaf, pos);
+  return out;
+}
+
+async function stripConfinedPrefix(
+  host: WasiEngineHost,
+  cwd: RetainedDirRef,
+  canonical: Uint8Array,
+): Promise<Uint8Array> {
+  const mount = requireMount(host, cwd.mountId);
+  const base = await reconstructCanonicalDirPath(mount, cwd.dirIno);
+  if (bytesEqualSlice(canonical, base, 0, canonical.byteLength)) return DOT_BYTES;
+  const isBaseRoot = base.byteLength === 1 && base[0] === 0x2f;
+  const prefixLen = isBaseRoot ? 1 : base.byteLength + 1;
+  if (canonical.byteLength < prefixLen || !bytesEqualSlice(canonical, base, 0, base.byteLength)) {
+    throw new VfsErrnoError(Errno.EPERM, "Path escapes directory capability");
+  }
+  if (!isBaseRoot && canonical[base.byteLength] !== 0x2f) {
+    throw new VfsErrnoError(Errno.EPERM, "Path escapes directory capability");
+  }
+  return joinPathComponents([canonical.subarray(prefixLen)], false);
+}
+
+function bytesEqualSlice(a: Uint8Array, b: Uint8Array, start: number, len: number): boolean {
+  if (len !== b.byteLength || start + len > a.byteLength) return false;
+  for (let i = 0; i < len; i++) {
+    if (a[start + i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function requireMount(host: WasiEngineHost, mountId: string): MountNode {
+  const mount = host.getMount(mountId);
+  if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Mount is no longer active");
+  return mount;
+}

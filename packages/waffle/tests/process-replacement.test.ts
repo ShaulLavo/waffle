@@ -14,10 +14,10 @@ import type { LinkedWorkerRequest } from "../link/index.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-} from "../fs/protocol.js";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
 import { beginDirectoryAdmission } from "../proc/directory.js";

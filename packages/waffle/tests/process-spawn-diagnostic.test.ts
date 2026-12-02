@@ -1,7 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.ts";
-import { MemFS } from "../fs/memory.ts";
-import { FilesystemError } from "../fs/protocol.ts";
+import { TestVfs } from "./vfs-test-fs.js";
+import { FilesystemError } from "../core/filesystem.js";
 import { ProcessABI, ProcessSignalExit } from "../proc/abi.ts";
 import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
@@ -42,7 +42,7 @@ function fixture() {
     service: supervisor,
     descriptors: supervisor.get(root)!.image.descriptors,
     signals: supervisor.get(root)!,
-    fs: new MemFS(),
+    fs: testFilesystem(),
   });
   new Uint8Array(memory.buffer).set(bytes, 128);
   return { supervisor, root, memory, abi, guest: spawnDiagnosticGuest(abi, memory) };
@@ -305,7 +305,7 @@ test("diagnostic state belongs to each caller even when they share one superviso
     service: f.supervisor,
     descriptors: f.supervisor.get(root)!.image.descriptors,
     signals: f.supervisor.get(root)!,
-    fs: new MemFS(),
+    fs: testFilesystem(),
   });
   const second = spawnDiagnosticGuest(abi, memory);
   new Uint8Array(memory.buffer).set(bytes, 128);
@@ -358,7 +358,7 @@ test("broker admission failures reach a blocked guest through shared storage wit
     service: parent,
     descriptors,
     signals: parent.signals,
-    fs: new MemFS(),
+    fs: testFilesystem(),
   });
   const guest = spawnDiagnosticGuest(abi, memory);
   new Uint8Array(memory.buffer).set(bytes, 128);
@@ -385,4 +385,14 @@ test("broker admission failures reach a blocked guest through shared storage wit
     await broker.dispose();
     descriptors.dispose();
   }
+});
+
+const testFilesystems: TestVfs[] = [];
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  testFilesystems.push(fs);
+  return fs;
+}
+afterEach(() => {
+  for (const fs of testFilesystems.splice(0)) fs.close();
 });

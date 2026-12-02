@@ -1,5 +1,5 @@
 import { waitAsync, waitAsyncBigInt } from "../memory/wait-async.js";
-import type { FilesystemConnection } from "../fs/protocol.js";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import {
   CommandStdioError,
   type HostCommandContext,

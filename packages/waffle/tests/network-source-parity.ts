@@ -41,15 +41,15 @@ function workerOptions(text: string): unknown[] {
 const workerBootOptions = [
   {
     current: canonical(
-      workerOptions('workers: { fs: "/network-fs.js" }, filesystem: { mode: "memory" }'),
+      workerOptions('workers: { fs: "/network-fs.js" }, filesystem: { storage: "memory" }'),
     ),
-    older: workerOptions('filesystem: { workerURL: "/network-fs.js", mode: "memory" }'),
+    older: workerOptions('filesystem: { workerURL: "/network-fs.js", storage: "memory" }'),
   },
   {
     current: canonical(
-      workerOptions('workers: { fs: "/relay-fs.js" }, filesystem: { mode: "memory" }'),
+      workerOptions('workers: { fs: "/relay-fs.js" }, filesystem: { storage: "memory" }'),
     ),
-    older: workerOptions('filesystem: { mode: "memory", workerURL: "/relay-fs.js" }'),
+    older: workerOptions('filesystem: { storage: "memory", workerURL: "/relay-fs.js" }'),
   },
 ];
 

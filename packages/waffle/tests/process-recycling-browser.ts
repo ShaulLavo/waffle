@@ -20,10 +20,33 @@ import { bootstrap, RuntimeWorkerSignal, type RuntimeWorkerMessage } from "../br
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-} from "../fs/protocol.js";
+  allocateVfsIdentity,
+  createIdentityAllocator,
+  createOwnerStatesBuffer,
+  revokeVfsIdentity as revokeFilesystem,
+  type VfsConnection,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
+
+function createFilesystemIdentity(): VfsIdentity {
+  return allocateVfsIdentity({
+    allocator: createIdentityAllocator(),
+    ownerEpoch: 1,
+    rootRevocation: new SharedArrayBuffer(4),
+    ownerStates: createOwnerStatesBuffer(),
+  });
+}
+
+function connectFilesystemIdentity(identity: VfsIdentity): {
+  readonly client: VfsConnection;
+  readonly server: VfsConnection;
+} {
+  const channel = new MessageChannel();
+  return {
+    client: { ...identity, port: channel.port2 },
+    server: { ...identity, port: channel.port1 },
+  };
+}
 import {
   controlAdd,
   controlCas,
@@ -493,9 +516,7 @@ async function bootstrapCheckActive(
   client: WorkerProcessClient,
   state: ReturnType<typeof workerProcessState>,
 ) {
-  const connection = connectFilesystemIdentity(
-    createFilesystemIdentity(undefined, 16 * 1024 * 1024),
-  );
+  const connection = connectFilesystemIdentity(createFilesystemIdentity());
   const messages: RuntimeWorkerMessage[] = [];
   let live = false,
     signal = 0;

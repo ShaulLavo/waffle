@@ -14,7 +14,7 @@ Safari, especially on iOS, reserves the whole `maxByteLength` of a growable `Sha
 
 On WebKit a terminated Worker still parked in an untimed native wait can keep shared backing reserved. [Memory groups](memory-groups.md#lifetime-and-physical-stop) describes the provider futex teardown boundary and its limits.
 
-The filesystem follows it. A new tree holds only its fixed root. The filesystem owner builds each further 16 MiB data segment as a fixed buffer when a page in it is first needed, and a tree that stays small never declares the rest. The request arena is the one growable buffer a connection has: it is the transport every guest needs before it runs, and it is counted at its full maximum.
+The filesystem follows it and has no growable shared backing. Each guest process or thread talks to the VFS kernel worker through one fixed 69,632-byte lane: 4 KiB of control words and a 64 KiB payload area. File data stays in the kernel worker's own memory or in browser storage. The exception is a `/run` file that a guest maps with `MAP_SHARED`, which the kernel moves into a shared region of the file's current size.
 
 ## Explicit bounded declarations
 
@@ -35,20 +35,19 @@ The application asserts the capacity; Waffle does not measure it. The factory re
 
 `createRuntime` accepts only an object issued by that factory. A literal, a spread copy, `null`, or a default-provenance platform read back from an earlier snapshot is refused with `TypeError` before any backing or Worker exists. Only an omitted or `undefined` option selects the default.
 
-| Policy          | Default or explicit unbounded                          | Explicit bounded                 |
-| --------------- | ------------------------------------------------------ | -------------------------------- |
-| Admission       | No limit, unless a native refusal set a cap            | Declared budget                  |
-| Request arena   | 134,316,032 bytes, with a 64 MiB retry on `RangeError` | 64 MiB, no retry                 |
-| Default group   | Growable, 65,536 pages                                 | Fixed, 16,384 pages              |
-| Worker controls | Unbounded                                              | 64 MiB lifetime quota per Worker |
+| Policy          | Default or explicit unbounded               | Explicit bounded                 |
+| --------------- | ------------------------------------------- | -------------------------------- |
+| Admission       | No limit, unless a native refusal set a cap | Declared budget                  |
+| Default group   | Growable, 65,536 pages                      | Fixed, 16,384 pages              |
+| Worker controls | Unbounded                                   | 64 MiB lifetime quota per Worker |
 
 Snapshots report `source: "default"` for omission and `source: "application"` for a declaration. Neither is a measurement.
 
 ## What is charged
 
-The ledger tracks filesystem roots, request arenas, workspace publication buffers, pipe registries, group memories, Waffle control buffers and declared guest memory. It is a reservation budget, not a resident-memory measurement.
+The ledger tracks pipe registries, group memories, Waffle control buffers and declared guest memory. It is a reservation budget, not a resident-memory measurement.
 
-The filesystem's data segments are built later, by the filesystem worker, where the page's ledger cannot see them. The page therefore admits the whole advertised extra capacity once, when the tree is created: one `filesystem-segment` holder with a `capacity-promise` shape for 1,593,835,520 bytes. It is charged in full on every platform, has no buffer behind it and reports `grownBytes: null`. A segment that appears later is not charged again. Standalone low-level filesystem and process construction outside a page runtime remains an explicit trusted embedding boundary.
+VFS lanes are allocated directly at their fixed size and are not recorded in the ledger. Standalone low-level filesystem and process construction outside a page runtime remains an explicit trusted embedding boundary.
 
 The interrupt loader and link-plan loader record memory declarations from the bytes they compile. For cooperative modules you compile yourself, call `declareModuleMemory(module, source)` before launch. This is trusted embedder data on the page, not something a guest can call. A bounded runtime refuses undeclared modules.
 
@@ -56,15 +55,9 @@ The interrupt loader and link-plan loader record memory declarations from the by
 
 ## Pools, physical stops and quotas
 
-Filesystem pools own request arenas. Admission tickets reserve construction headroom but never own a pooled backing. Bounded groups have fixed memory; reuse requires an exact shape and zeroes every guest-addressable byte first. Buffers exposed through `MemoryGroupHandle.buffer()` are never recycled.
+Admission tickets reserve construction headroom but never own a pooled backing. Bounded groups have fixed memory; reuse requires an exact shape and zeroes every guest-addressable byte first. Buffers exposed through `MemoryGroupHandle.buffer()` are never recycled.
 
-Each filesystem connection allocation scans its pool, reuses one safely idle request arena and drops the pool's references to any additional safely idle arenas. Keeping one for immediate reuse avoids allocating another large reservation for sequential connections. Safe idle requires authoritative reap, successful service retirement and zero transport sections. Live, unconfirmed and stranded arenas stay owned. The scan settles abandoned request counts and private bytes, but releasing a reference never refunds backing reservations or debt. Collection receipts remain responsible for accounting.
-
-The scan runs when a connection takes an arena. Successful filesystem disposal also scans and drops every safely retired arena, without keeping an idle cache. Failed disposal leaves the pool intact. Owner reap can precede the service's asynchronous retirement, so disposal retains any arena without that receipt. Ordinary memory disposal does not join service shutdown; its root can still lack retirement when the Worker stops. The root client can also retain its original arena through its connection and allocator. Reference release does not prove immediate garbage collection or native memory reclamation.
-
-Later local file-reference cleanup is permitted for an authoritatively reaped, successfully retired transport with no active sections. This does not admit new requests or suppress message, protocol, or unconfirmed-lifetime errors.
-
-Guest-memory charges return only after successful physical Worker termination and cleanup. Signals, logical exit and filesystem quiescence do not return them. Failed physical stops and stranded arenas remain charged debt.
+Guest-memory charges return only after successful physical Worker termination and cleanup. Signals, logical exit and filesystem quiescence do not return them. Failed physical stops remain charged debt.
 
 Each bounded Worker claims bytes from its own control quota before constructing a control or pipe buffer. A successful physical stop returns unused quota only. Consumed bytes stay as page-lifetime debt, because transferred endpoints can outlive their creator.
 

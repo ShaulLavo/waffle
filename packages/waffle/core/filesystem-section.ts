@@ -1,23 +1,35 @@
 import { FilesystemError } from "./filesystem.js";
 import {
   Int32ArrayConstructor,
-  atomicsLoad,
   atomicsAdd,
+  atomicsLoad,
   atomicsNotify,
-} from "../proc/intrinsics/core.js";
-import type { FilesystemIdentity } from "../fs/protocol.js";
+  typedArrayLength,
+} from "../proc/intrinsics/core.ts";
+import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 
-export function isRevoked(connection: FilesystemIdentity): boolean {
+// Must match vfs/transport/lane-layout.ts. Core imports only vfs types, never vfs runtime code.
+const LANE_WORD_STATE = 0;
+const LANE_WORD_OWNER_EPOCH = 3;
+const LANE_STATE_OWNER_LOST = 4;
+
+export function isRevoked(connection: VfsIdentity): boolean {
+  const ctrl = new Int32ArrayConstructor(connection.sab, 0, 64);
   if (
-    connection.publication &&
-    atomicsLoad(new Int32ArrayConstructor(connection.publication.buffers.control), 0)
-  )
+    atomicsLoad(ctrl, LANE_WORD_OWNER_EPOCH) !== connection.ownerEpoch ||
+    atomicsLoad(ctrl, LANE_WORD_STATE) === LANE_STATE_OWNER_LOST
+  ) {
     return true;
-  if (atomicsLoad(new Int32ArrayConstructor(connection.ownerStates), 0)) return true;
-  for (let index = 0; index < connection.revocations.length; index++)
-    if (atomicsLoad(new Int32ArrayConstructor(connection.revocations[index]!), 0)) return true;
+  }
+  const states = new Int32ArrayConstructor(connection.ownerStates);
+  if (connection.owner < typedArrayLength(states) && atomicsLoad(states, connection.owner) === 2)
+    return true;
+  for (let i = 0; i < connection.revocations.length; i++) {
+    if (atomicsLoad(new Int32ArrayConstructor(connection.revocations[i]!), 0) !== 0) return true;
+  }
   return false;
 }
+
 /** Admission must precede every client lock, pin change or page write. The shared count handles
  * nested synchronous operations and multiple users of one identity. Never hold a section across
  * an await or a call into guest Wasm. Revocation is checked AFTER admission: the supervisor's
@@ -25,7 +37,7 @@ export function isRevoked(connection: FilesystemIdentity): boolean {
 export class FilesystemSection {
   private readonly cells: Int32Array;
   constructor(
-    connection: FilesystemIdentity,
+    connection: VfsIdentity,
     private readonly revoked: () => boolean = () => isRevoked(connection),
   ) {
     this.cells = new Int32ArrayConstructor(connection.sections);

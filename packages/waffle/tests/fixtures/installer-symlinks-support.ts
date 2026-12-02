@@ -1,25 +1,23 @@
-import { MemoryBackend } from "../../fs/backend.js";
-import { FilesystemClient } from "../../fs/client.js";
-import type { MemFS, Node } from "../../fs/memory.js";
-import { createFilesystemConnection } from "../../fs/protocol.js";
-import { FilesystemService } from "../../fs/service.js";
+import type { TestVfs } from "../vfs-test-fs.js";
 
-export function symlinkSnapshotValue(node: Node) {
-  if (node.kind === "file") return Array.from(node.data);
-  if (node.kind === "symlink") return node.target;
-  if (node.kind === "socket") return node.kind;
-  return Array.from(node.children.keys());
-}
-
-export function filesystemServiceFixture(fs: MemFS, cleanup: (stop: () => void) => void) {
-  const backend = new MemoryBackend(fs);
-  const owner = new FilesystemService(backend);
-  cleanup(() => owner.dispose());
-  const connection = createFilesystemConnection();
-  cleanup(() => connection.server.port.close());
-  cleanup(() => connection.client.port.close());
-  const client = new FilesystemClient(connection.client);
-  cleanup(() => client.dispose());
-  owner.connect(connection.server);
-  return { client, backend };
+export function snapshot(fs: TestVfs) {
+  const entries: unknown[] = [];
+  const counts = new Map<number, number>();
+  const visit = (path: string) => {
+    const handle = fs.resolveAbsolute(path, false).node;
+    if (handle === undefined) throw new Error(`missing ${path}`);
+    const stat = fs.stat(handle);
+    counts.set(stat.ino, (counts.get(stat.ino) ?? 0) + 1);
+    let value: unknown;
+    if (stat.kind === "file") value = Array.from(fs.readFile(path) ?? []);
+    if (stat.kind === "symlink") value = fs.readlink(handle);
+    entries.push({ path, stat, value });
+    if (stat.kind !== "directory") return;
+    for (const entry of fs.readdir(fs.preopen(path))) {
+      if (entry.name === "." || entry.name === "..") continue;
+      visit(`${path === "/" ? "" : path}/${entry.name}`);
+    }
+  };
+  visit("/");
+  return { entries, links: Array.from(counts) };
 }

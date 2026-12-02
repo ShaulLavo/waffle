@@ -321,13 +321,12 @@ class Session implements FamilyAcceptanceSession {
     const files = required(this.files, "file descriptor client");
     const slash = path.lastIndexOf("/");
     assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path");
-    const directory: number = await files.asyncCall("preopen", [path.slice(0, slash) || "/"]);
+    const directory = files.preopen(path.slice(0, slash) || "/");
     files.retain(directory);
     try {
-      const { node: handle }: { node: number } = await files.asyncCall("resolve", [
-        directory,
-        path.slice(slash + 1),
-      ]);
+      const resolved = files.resolve(directory, path.slice(slash + 1));
+      assert(typeof resolved === "object" && resolved.node !== undefined, `Cannot open ${path}`);
+      const handle = resolved.node;
       files.retain(handle);
       try {
         const resource =
@@ -720,15 +719,12 @@ async function seedSymlinks(runtime: Runtime, links: readonly (readonly [string,
     runtime.filesystem.connect(runtime.filesystem.createIdentity()),
   );
   try {
-    const root: number = await files.asyncCall("preopen", ["/"]);
+    const root = files.preopen("/");
     files.retain(root);
     for (const [path, target] of links) {
-      const destination: unknown = await files.asyncCall("resolve", [root, path.slice(1)]);
-      assert(
-        destination && typeof destination === "object",
-        `Cannot resolve symlink path: ${path}`,
-      );
-      const status: unknown = await files.asyncCall("symlink", [destination, target]);
+      const destination = files.resolve(root, path.slice(1));
+      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`);
+      const status = files.symlink(destination, target);
       assert(status === 0, `Cannot create symlink: ${path}`);
     }
   } finally {

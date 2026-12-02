@@ -104,31 +104,26 @@ export {
   linkedWorkerHooks,
 } from "../link/index.js";
 export {
-  type FilesystemIdentity,
-  type FilesystemConnection,
   FilesystemError,
-  type FilesystemReservation,
-  FilesystemSection,
-  createFilesystemIdentity,
-  createProcessFilesystemIdentity,
-  connectFilesystemIdentity,
-  createFilesystemConnection,
-  isRevoked,
-  revokeFilesystem,
-  reapFilesystem,
-  waitForFilesystemQuiescence,
-  releaseFilesystemReservation,
-  reserveIdentityCapability,
-  revokeFilesystemService,
-} from "../fs/protocol.js";
-export { FilesystemService } from "../fs/service.js";
-export { type FilesystemBackend, MemoryBackend } from "../fs/backend.js";
+  type WatchBatch,
+  type WatchEvent,
+  type WatchFileSystem,
+} from "../core/filesystem.js";
+export { FilesystemSection } from "../core/filesystem-section.js";
 export {
-  FilesystemCompletion,
-  type FilesystemClientOptions,
-  FilesystemClient,
-} from "../fs/client.js";
-export { type PersistenceBatch, type StorageBackend } from "../fs/storage.js";
+  type VfsIdentity as FilesystemIdentity,
+  type VfsConnection as FilesystemConnection,
+  VfsRuntimeClient as FilesystemClient,
+  allocateVfsIdentity,
+  createIdentityAllocator,
+  createProcessVfsIdentity as createProcessFilesystemIdentity,
+  isVfsIdentityRevoked as isRevoked,
+  revokeVfsIdentity as revokeFilesystem,
+  type WriteFileMode,
+  type WriteFileOptions,
+} from "../vfs/runtime-bridge.js";
+export { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+export { VfsKernelWorkerHost, installVfsKernelWorker } from "../vfs/worker/kernel-worker.js";
 export {
   type ControlCells,
   TaggedCells,
@@ -180,10 +175,10 @@ export {
   terminalControls,
 } from "../browser/runtime-terminals.js";
 export { SharedFilesystem } from "../browser/shared-fs.js";
-export type { WriteFileMode, WriteFileOptions } from "../fs/client.js";
-export { FilesystemWatch, type WatchBatch } from "../fs/watch.js";
 export { DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
-export { fileTimeMs } from "../core/filesystem.js";
+/** Whole milliseconds, the unit of the host workspace layer. */
+export function fileTimeMs(time: bigint): number {
+  return Number(time / 1_000_000n);
+}
 export { type WasiOptions } from "../core/wasi.js";
-export { createWorkspaceVfs } from "../fs/workspace/workspace.js";
 export { WorkerPipeHost } from "../proc/worker-pipes.js";

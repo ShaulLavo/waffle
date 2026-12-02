@@ -16,6 +16,8 @@ import {
   createFileInMissingParent,
   createIntermediateDirectory,
   createSocketInodeInParent,
+  decrementCoveredCount,
+  incrementCoveredCount,
   isInodeDescendantOfRoot,
   reconstructCanonicalDirPath,
   reconstructInodeDisplayPath,
@@ -26,7 +28,15 @@ import {
   stepMountDotDot,
   traverseMountedChildren,
   validateOpenTarget,
+  type DriverAttachment,
+  type ExistingTarget,
+  type MountNode,
+  type ResolvePolicy,
+  type RetainedDirRef,
+  type UnifiedResolveResult,
+  type WasiEngineHost,
 } from "./engine-helpers.js";
+export type { RetainedDirRef, WasiEngineHost } from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
 import {
@@ -72,68 +82,6 @@ import {
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
 
-interface DriverAttachment {
-  readonly fsId: string;
-  readonly driver: FilesystemDriver;
-  readonly coveredInodes: Map<InodeId, number>;
-  refCount: number;
-  released: boolean;
-}
-
-interface MountNode {
-  readonly id: MountId;
-  readonly type: MountType;
-  readonly driverRef: DriverAttachment;
-  readonly driver: FilesystemDriver;
-  readonly rootInode: InodeId;
-  readonly retainsRootInode: boolean;
-  readonly flags: MountFlags;
-  readonly mountPath: Uint8Array;
-  readonly parentMount: MountNode | undefined;
-  readonly coveredInode: InodeId | undefined;
-  readonly children: Map<InodeId, MountNode>;
-  detached: boolean;
-  unmounting: boolean;
-  refCount: number;
-}
-
-type UnifiedResolveResult =
-  | {
-      readonly kind: "existing";
-      readonly mount: MountNode;
-      readonly inode: InodeRecord;
-      readonly entryVersion: string;
-      readonly linkChainTag: string;
-      readonly trailingSlash: boolean;
-      readonly imageLease?: CapturedImageLease;
-    }
-  | {
-      readonly kind: "missing";
-      readonly mount: MountNode;
-      readonly parent: InodeRecord;
-      readonly leaf: Uint8Array;
-      readonly linkChainTag: string;
-      readonly trailingSlash: boolean;
-    };
-
-type ExistingTarget = Extract<UnifiedResolveResult, { readonly kind: "existing" }>;
-
-interface ResolvePolicy {
-  readonly caller: CallerContext;
-  readonly startMount: MountNode;
-  readonly startDir: InodeId;
-  readonly rootMount: MountNode;
-  readonly rootDir: InodeId;
-  readonly followFinal: boolean;
-  readonly allowMissingLeaf: boolean;
-  readonly createMissingDirsMode?: number;
-  readonly confineToMount: boolean;
-  readonly allowMagicLinks: boolean;
-  readonly retainMagicLease?: boolean;
-  readonly absoluteSymlinks: "in-root" | "reject";
-  readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
-}
-
 export interface MountDriverOptions {
   readonly at: BytePath;
   readonly driver: FilesystemDriver;
@@ -148,12 +96,6 @@ export interface VfsEngineOptions {
   readonly tmpfsBudget?: TmpfsBudget;
   readonly locks?: VfsLockManager;
   readonly watches?: VfsWatchManager;
-}
-
-/** Retained mount + directory inode handle backing process `cwd` across renames and unlinks. */
-export interface RetainedDirRef {
-  readonly mountId: MountId;
-  readonly dirIno: InodeId;
 }
 
 /**
@@ -700,12 +642,14 @@ export class VfsEngine {
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
     cwd?: RetainedDirRef,
+    confined = false,
   ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
     return this.runSerializedMutation(async () => {
-      const res = await this.resolveParentAndLeaf(
-        rawPath,
-        this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
-      );
+      const policy =
+        confined && cwd
+          ? this.wasiOpsHost().policyFor(caller, true, cwd, false)
+          : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
+      const res = await this.resolveParentAndLeaf(rawPath, policy);
       return createSocketInodeInParent(
         res.mount,
         res.parent,
@@ -722,11 +666,13 @@ export class VfsEngine {
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
     cwd?: RetainedDirRef,
+    confined = false,
   ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
-    const target = await this.resolveExisting(
-      rawPath,
-      this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
-    );
+    const policy =
+      confined && cwd
+        ? this.wasiOpsHost().policyFor(caller, true, cwd, false)
+        : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
+    const target = await this.resolveExisting(rawPath, policy);
     if (target.inode.kind !== "socket") {
       throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
     }
@@ -834,7 +780,7 @@ export class VfsEngine {
         ? await followPublishFinalSymlinks(
             { ...initial, driver: initial.mount.driver },
             reg.caller,
-            policy.absoluteSymlinks,
+            policy.absoluteSymlinks === "in-root" ? "in-root" : "reject",
             async (cur, nextPath) => {
               const res = await this.resolveParentAndLeaf(nextPath, {
                 ...policy,
@@ -1003,7 +949,8 @@ export class VfsEngine {
     rootInode: InodeId,
     caller: CallerContext,
     followFinal: boolean,
-    absoluteSymlinks: "in-root" | "reject",
+    absoluteSymlinks: "in-root" | "reject" | "reject-eperm",
+    confineToMount = true,
   ): ResolvePolicy {
     return {
       caller,
@@ -1013,7 +960,7 @@ export class VfsEngine {
       rootDir: rootInode,
       followFinal,
       allowMissingLeaf: false,
-      confineToMount: true,
+      confineToMount,
       allowMagicLinks: false,
       absoluteSymlinks,
     };
@@ -1400,7 +1347,14 @@ export class VfsEngine {
     inode: InodeId,
     policy: ResolvePolicy,
   ): Promise<{ readonly mount: MountNode; readonly inode: InodeId }> {
-    return stepMountDotDot(mount, inode, policy.rootMount, policy.rootDir, policy.confineToMount);
+    return stepMountDotDot(
+      mount,
+      inode,
+      policy.rootMount,
+      policy.rootDir,
+      policy.confineToMount,
+      policy.rejectDotDotEscape,
+    );
   }
 
   private resolveParentAndLeaf(
@@ -1615,14 +1569,57 @@ export class VfsEngine {
     }
     throw new VfsErrnoError(Errno.EEXIST, "Concurrent create contention");
   }
-}
 
-function incrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
-  map.set(ino, (map.get(ino) ?? 0) + 1);
-}
-
-function decrementCoveredCount(map: Map<InodeId, number>, ino: InodeId): void {
-  const next = (map.get(ino) ?? 1) - 1;
-  if (next <= 0) map.delete(ino);
-  else map.set(ino, next);
+  /** Internal engine bridge for companion WASI directory-relative operations. */
+  wasiOpsHost(): WasiEngineHost {
+    return {
+      resolve: (rawPath, policy) => this.resolveUnified(rawPath, policy),
+      openUnder: (rawPath, options, policy) => this.openUnderPolicy(rawPath, options, policy),
+      policyFor: (caller, followFinal, cwd, rooted = true) => {
+        if (!rooted && cwd) {
+          const mount = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
+          if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
+          // Ordinary guest traversal stays beneath its directory but crosses mounts (spec §4);
+          // only RootedFilesystem capabilities are confined to their captured mount.
+          return {
+            ...this.confinedPolicy(mount, cwd.dirIno, caller, followFinal, "reject-eperm", false),
+            rejectDotDotEscape: true,
+          };
+        }
+        return this.unconfinedPolicy(this.requireRootMount(), caller, followFinal, cwd);
+      },
+      getMount: (mountId) => this.mounts.get(mountId) ?? this.detachedMounts.get(mountId),
+      retainMountRef: (mountId) => this.retainMountRef(mountId),
+      releaseMountRef: (mountId) => this.releaseMountRef(mountId),
+      emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
+      runMutation: (fn) => this.runSerializedMutation(fn),
+      openParentRoot: async (rawPath, caller, cwd, rooted = true) => {
+        if (rooted || !cwd) return this.openParentRootForPath(rawPath, caller, cwd);
+        const mount = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
+        if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
+        const res = await this.resolveParentAndLeaf(rawPath, {
+          ...this.confinedPolicy(mount, cwd.dirIno, caller, false, "reject-eperm", false),
+          rejectDotDotEscape: true,
+        });
+        this.retainMountRef(res.mount.id);
+        res.mount.driver.retainOpen(res.parent.ino);
+        const { handle, registration } = createRootedHandle(
+          this.rootedHost(),
+          this.toRootedMountView(res.mount),
+          res.parent.ino,
+          undefined,
+          "reject",
+          caller,
+          Symbol("vfs-wasi-parent"),
+        );
+        this.registeredRoots.set(handle, registration);
+        return {
+          mountId: res.mount.id,
+          parentRoot: handle,
+          leaf: res.leaf,
+          trailingSlash: res.trailingSlash,
+        };
+      },
+    };
+  }
 }

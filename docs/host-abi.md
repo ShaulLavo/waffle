@@ -4,57 +4,11 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 
 ## Ownership
 
-`SharedFilesystem` owns the worker, storage backend, identity allocator and service lifetime. A process receives a `FilesystemIdentity` and descriptor bindings; it never receives the page's filesystem owner or its disposal method. `Runtime.dispose()` fences admitted filesystem work, stops consumers only after quiescence, closes owned services last, and releases the duplicate-bundle ownership guard.
+`SharedFilesystem` owns the VFS kernel worker, its storage, the identity allocator and the filesystem's lifetime. A process receives a VFS identity, which carries its own shared-memory lane, and descriptor bindings; it never receives the page's filesystem owner or its disposal method. `Runtime.dispose()` fences admitted filesystem work, stops consumers only after quiescence, closes owned services last, and releases the duplicate-bundle ownership guard.
 
 ## Host filesystem writes
 
-`SharedFilesystem.writeFile(path, data, mode)` accepts the legacy boolean append mode and the
-options form `{ append?: boolean, exclusive?: boolean }`. `{ exclusive: true }` performs an
-atomic create: the service reuses the same exclusive `MemFS.create` path as WASI and returns
-`EEXIST` (errno 20) when the target is an existing file or directory. The filesystem service
-queue serializes the existence check and insertion, so concurrent exclusive writers have one
-winner. Missing parent directories retain the host API's existing `mkdirp` behavior. Append and
-exclusive modes cannot be combined; ordinary writes continue to replace existing file contents.
-The operation is shared by memory, IndexedDB and OPFS backends.
-
-`SharedFilesystem.remove(path)` removes the entry at `path` without following a final
-symlink, recursively for a directory, and resolves `false` when nothing exists there.
-`remove(path, { ifContent })` removes only a regular file whose bytes equal `ifContent`. The
-expected bytes are copied when the call is made. The service compares and removes in one
-planning step under the global mutation lock, reading the file under its own lock, so a host
-write lands wholly before the check (and the remove is skipped) or after it. A guest writing
-through a descriptor it already has open writes to the unlinked file, as after any remove. A
-missing path, a directory, a symlink or different bytes resolve `false` and change nothing.
-A non-`Uint8Array` condition rejects with `TypeError`, and a malformed condition at the service
-boundary fails with `EINVAL` (28). Persistent backends load a cold file's bytes before
-comparing. If the bytes still aren't resident, the call fails with `ENOTSUP` (58) rather than
-removing unchecked.
-
-### Rooted host operations
-
-`runtime.filesystem.bindRoot("/project")` returns a `RootedFilesystem` for the directory at
-that path. The filesystem owner binds the path to the directory identity and workspace
-incarnation. Operations fail with `RootedFilesystemError` code `stale-root` if that directory
-has moved or the path now names a different directory.
-
-Rooted operations take relative paths with no empty, `.` or `..` components. Use `.` to stat
-the bound directory. Resolution follows relative parent links that stay inside the root.
-An absolute link or an upward escape fails with `outside-root`. `stat` and `readFile` follow
-the final link by default. Set `{ follow: false }` to stat the link itself or reject reading
-through it. `writeFile` rejects final links by default. Set `{ follow: true }` to update the
-target of a link that resolves inside the root. `remove` and `move` always act on the final entry.
-
-`readFile` returns the bytes and their version together under the filesystem lock. Pass that
-version as `{ ifVersion }` to `writeFile` to replace the file only if the path still names that
-revision. A changed or missing revision rejects with `conflict`. A successful write returns
-the version it wrote. `{ exclusive: true }` creates a file only when the name is free. `move`
-rejects an occupied destination with `exists`. The owner checks these conditions in the same
-operation that applies the change, including when a guest or an attached tab writes concurrently.
-
-`writeFile` also checks `ifSize` and `ifSingleLink` in the same operation. Use both to replace
-a single-link empty file. Keep the returned version for rollback. `remove(path, { ifVersion })`
-returns `false` when the version differs or the file is missing. Pass `ifVersion` and
-`ifSingleLink` to `writeFile` with empty bytes to clear that same file while it has one link.
+`SharedFilesystem.writeFile` accepts a write mode or options with `mode`, `exclusive`, and `durable`. Exclusive creation fails if the target exists. `remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and requests a sync. Page operations use the VFS worker host client.
 
 ## Process admission
 
@@ -252,7 +206,7 @@ against the **calling process's current descriptor table**, including inherited/
 stdio and fd 3 when the root preopen has moved. They use the same reopen operation,
 while also checking the path-open directory's rights and the requested inheriting rights.
 A missing descriptor returns `ENOENT` (44), not `EBADF`. These are WASI-only virtual names:
-no per-process entries or symlinks are installed in shared MemFS.
+the filesystem does not install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`
@@ -275,8 +229,7 @@ a process's `/` preopen opened the filesystem root (however its path is spelled)
 Preview1 path call resolves the way Linux does inside that namespace. Path arguments are still
 relative to the directory descriptor they name. The decision is taken at guest entry, after
 exec has installed the descriptors it keeps, and holds for the life of the process image even
-if the guest later closes or renumbers the `/` preopen. File-scoped resident workers start with
-no preopen and are never rooted.
+if the guest later closes or renumbers the `/` preopen.
 
 - An absolute link target names a path from `/`, so resolution restarts at the filesystem root.
 - `..` climbs above the directory a call starts from, up to `/`, where it stays. A descriptor
@@ -300,11 +253,11 @@ no preopen and are never rooted.
 Waffle serves a stable, read-only virtual `/etc/machine-id` following `machine-id(5)`: 32 lowercase
 hexadecimal characters plus a trailing newline (33 bytes, regular file, mode `0444`).
 
-- **Stability & source:** Derived deterministically from the filesystem workspace UUID (which
-  persists across browser reloads, restarts, and multi-tab failover on IndexedDB and OPFS backends)
-  or set explicitly via `filesystem.machineId` / `WasiOptions.machineId`. Published lock-free in the
-  shared filesystem root header so all workers and spawned processes observe the same value, and
-  readable from the page via `runtime.filesystem.machineId`.
+- **Source:** Set explicitly via `filesystem.machineId` / `WasiOptions.machineId`. A memory root
+  without one gets a random value for the runtime's lifetime. A persistent root serves the file only
+  when `filesystem.machineId` is set. Every lane the runtime creates carries the same value, so all
+  workers and spawned processes observe it, and the page reads it from
+  `runtime.filesystem.machineId`.
 - **Empty root preserved:** No `/etc` directory or `/etc/machine-id` node is created in the VFS tree.
   `stat("/etc")` still returns `ENOENT` unless a physical `/etc` exists.
 - **Physical override:** Unlike `/dev/null`, a real file or symlink created at `/etc/machine-id`
@@ -822,7 +775,7 @@ therefore asks guests to stop through the process outcome, which they poll:
   old image is stopped inside its exec call, which never returns into guest code once the
   replacement is committed.
 - Threaded (wasi-threads) processes stop through their thread owner instead, which neither
-  selects `SIGKILL` first nor waits for an exit report (plans/group-futex-retirement.md).
+  selects `SIGKILL` first nor waits for an exit report.
 - Then the broker waits, up to about a second, for the worker to report that its guest finished
   (its `exit`, `error`, `cleanup-error` or `observation-error` message, or a worker error), and
   only then calls `terminate()`. A
@@ -1019,11 +972,7 @@ The startup broker and post-entry worker use the same `drainDiagnostic` helper a
 `@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node` without loading browser globals.
 Redirected regular-file stderr uses the same bounded policy: acquire its shared offset
 lock without waiting and use `tryWrite` / `tryAppend` filesystem operations, yielding
-on `EAGAIN` rather than entering a blocking filesystem transaction. When the backend
-disables direct shared-memory file I/O (such as multi-tab attach), `drainAsyncFileDiagnostic`
-submits bounded (`<= 64 KiB`) asynchronous writes under the shared offset lease, bounding
-each stall by `DIAGNOSTIC_STALL_TIMEOUT_MS` while retaining the offset lease until any
-already-dispatched write reports an authoritative commit or abort.
+on `EAGAIN` rather than waiting for the offset lock.
 The execution failure claims its terminal outcome before delivery begins; signals
 arriving during backpressure cannot replace that outcome. Only the synchronous
 runtime-owned diagnostic write can use the still-owned stderr after that claim,
@@ -1190,7 +1139,7 @@ quota charge or backing charge. Unknown, unowned and already group-owned pins re
 dropped at group end, or earlier by `shm_unpin` from any current launched member of that
 same group. Concurrent unpins have one success, then `-EBADF`. `shm_route` and `shm_accept`
 return `-EBADF` for group pins. Reserved, retained, released and replaced incarnations
-gain no request authority. Ordinary member pins and publication authority are unchanged.
+gain no request authority. Ordinary member pins are unchanged.
 
 Pin IDs use the caller's implicit group namespace. Equal numbers in different groups name
 independent pins; no import selects another group's state. All u32 values, including IDs
@@ -1380,6 +1329,8 @@ calls (`path_open_cooperative`, `path_permissions_get`, `path_filestat_set_mode`
 
 - Any non-empty sequence of non-NUL bytes is a valid pathname or symlink target, with `/` (`0x2f`)
   as the only component separator.
+- Persistent workspace volumes store symlink targets of up to 3,840 bytes. A longer target fails
+  with `ENAMETOOLONG` (37) before the directory changes.
 - Non-UTF-8 bytes round-trip through directory listings, `path_readlink`, `path_realpath`, and
   watch records without replacement by `U+FFFD`. Raw bytes such as `0x80` and `0x81` stay distinct
   from each other and from literal UTF-8 `0xef 0xbf 0xbd`.
@@ -1573,84 +1524,15 @@ u32 name_len  raw byte length; 0xffffffff = null (file watch, or overflow)
 u8[name_len]  relative path bytes, '/'-separated, no NUL; zero padding to 4
 ```
 
-The largest record is 8 + 12,288 bytes (4,096 logical pathname units at no more than 3 bytes each), so a
-64 KiB buffer always fits.
+Watch behavior and delivery are implemented by the VFS kernel and WASI adapter. Overflow reports lost events; consumers must refresh their view.
 
-`watch_open` errors: `EBADF` 8 (bad fd), `EINVAL` 28 (fd is not a file or directory, or bad flags),
-`EFAULT` 21. The rest pass through from the service: `EACCES` 2 (read permission, plus search for a
-directory), `ENOENT` 44 (detached node), `EAGAIN` 6 (the root watch allocation/work budget or an incomplete
-notification index), `ENOMEM` 48 (native backing allocation failure), `ENOTSUP` 58 (backend can't watch), and `ECANCELED` 11 (revoked). No
-descriptor rights are required. The authority is the caller's own open description plus the
-service's capability and inode checks.
-
-Each watch keeps its own `observed` copy of the root's commit counter (`cells[3]`, which
-revocation and reap also advance), sampled before
-the open's service call. `watch_read` is scoped to that watch: it copies whole records from the
-watch's local queue, returns `EAGAIN` without a service call when the counter hasn't moved, and
-otherwise updates `observed` and performs one per-watch service read (never draining other
-watches). `watch_next` drains ready watches in bounded batched service replies (`watchDrain`)
-when supported by the active backend role, delivers all buffered batches before starting another
-drain so per-watch guest queues stay bounded, and falls back to per-watch reads when batched
-draining is unavailable. Delivering a type-3 overflow record closes the service subscription.
-The guest watch ID still returns end of stream until `watch_close`. A false `EAGAIN`
-would need exactly 2^32 commits between two reads of one watch.
-
-### Delivery guarantee
-
-> Let process P hold watch W (opened successfully, still open, not ended, connection not revoked).
-> Let mutation M be a filesystem call that **began after `watch_open` returned** and **returned success
-> to its caller**: a WASI call in any guest of the same runtime root, or a settled page
-> `SharedFilesystem`/`FilesystemClient` call. M must change something W reports: the watched node
-> itself, a direct child, or (with RECURSIVE) a descendant reachable through directories readable and
-> searchable from the root, with the root's mode still allowing read (and search, for a directory)
-> and the name within bounds. Then a **drain** of W (consecutive `watch_read` calls by P, the first
-> beginning after M's call returned, continuing until `EAGAIN` or end) returns a record of M's
-> type and name, or an overflow record.
-
-- The unit is the **drain, not one read**. Records queued earlier come first, and a buffer can end
-  before M's record.
-- **Coalescing.** M's event merges with an identical (type, identity, name) event still queued unread
-  in the service. The drain then returns that earlier record, which already stands for M. Events
-  that have moved to P's local queue are not merged, so a later identical event produces another
-  record. Neither one record per write nor an exact count is promised.
-- **Not covered:** an M that overlaps `watch_open` (it may fall into the baseline), failed or uncommitted
-  calls, writes to another root, aliases outside the watched root, persistence or flush completion,
-  ordering between independent writers, and ordering against any non-watch source.
-
-### Readiness
-
-`watch_ready()` is a non-consuming query across this process's registrations. It returns 1
-for local queued records, an unobserved root commit, an ended registration, or a revoked
-filesystem with a registration still present. End and revocation remain ready until the guest
-closes or drops the registrations. No watches, all closed watches, and a filesystem without watch
-support return 0. The query makes no service call, writes no guest memory, and does not change
-ids, queue cursors, observed counters, overflow or end state. It does not clear errors.
-
-A root commit can leave a watch without matching records, so 1 permits `watch_read` to return
-`EAGAIN`; readiness is not a guarantee of a matching event. A guest can query once per turn
-containing watches, skip empty reads when it returns 0, and drain watches before other sources.
-It must query again on later turns, including after reentrant callbacks or writes.
-
-There is no watch poll subscription and no timer. `Wasi.filesystemWatches` exposes the process's
-`GuestWatchReadiness`: `pending()` is true while a watch has local records, or its `observed`
-differs from the counter and it hasn't ended. Under exclusive-owner modes (`!remote`), it is
-false after revocation. Under shared-host `whenBusy: "attach"` mode (`remote: true`),
-`pending()` remains true once after revocation while a watch is open so a blocking poll wakes
-and observes `ECANCELED` on `watch_read`, after which `pending()` returns false so later polls
-do not spin.
-
-- A blocking guest arms its [mixed notification set](#mixed-notification-waits) with its
-  `NetHost`, then calls `NetHost.attachNotifications(set, () => wasi.filesystemWatches)`. `poll`
-  then waits on that set, which already covers `cells[3]`, and returns 1 when a watch is pending.
-  A counter move with no pending watch keeps waiting on the same deadline; a closed set returns 0.
-- A nonblocking host using `NetHost.onNews` also gets its callback when a commit leaves a watch
-  pending. That costs one readiness check per commit in the root.
-- `runtime_proc.poll` is unchanged; a watch never covers or appears in its subscriptions.
-
-`proc_exit` and process descriptor disposal forget the ids locally. The filesystem session's close
-releases the service subscriptions, including after forced termination. Ids are not inherited by
-spawned processes. The service, bounds and overflow rules are in
-[committed filesystem watches](filesystem-watch.md).
+`watch_open` checks read permission on the node, plus search for a directory, once at
+registration as `inotify_add_watch` does (`EACCES` 2), and refuses an unlinked node (`ENOENT` 44).
+A directory watch names entries relative to the directory; an in-scope rename reports the old name
+and then the new one, both as type 2. A file watch follows its node wherever it is linked, through
+renames and unlinks, with a null name. An event identical to the newest unread one merges into it.
+More than 128 unread events on one watch become a single overflow record, which ends that watch.
+A registration that races its process's exit fails and leaves no subscription behind.
 
 ## Advisory file locks
 
@@ -1691,8 +1573,6 @@ Locks are scoped to the **open file description (OFD)**:
   sockets, terminals and `/dev/null` return `EINVAL`.
 - Closing the last descriptor referencing an OFD, or exit/revocation of all sessions holding that
   OFD, releases the lock automatically and wakes queued waiters.
-- Multi-tab `whenBusy: "attach"` storage (`MultiTabBackend`) returns `ENOTSUP` (`58`) rather than
-  granting tab-local locks across tabs.
 - Lock metadata (active flocks, byte-range segments, queued waiters, and unsettled replies) is
   bounded; requests exceeding the limit return `ENOLCK` (`46`) without mutating state. `LOCK_UN`,
   non-splitting `F_UNLCK` (including whole-range unlocks), and descriptor closes always succeed; a
@@ -1720,7 +1600,7 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
   invalid), and write `{ u32 type, i32 pid, i64 start, i64 len }` (`type = F_UNLCK` when no
   conflict exists; `pid = -1` for conflicting OFD locks).
 - Blocking waits (`F_SETLKW`, `F_OFD_SETLKW`, and `fd_flock` without `LOCK_NB`) wait outside the
-  filesystem service's serial mutation queue so lock holders can unlock, close or exit without
+  VFS kernel's mutation path so lock holders can unlock, close or exit without
   stalling. POSIX `F_SETLKW` checks the wait-for graph and returns `EDEADLK` (`16`) on cycles.
 - Handled signals interrupt blocking waits with `EINTR` (`27`); fatal signals unwind through the
   process signal guard; filesystem revocation returns `ECANCELED` (`11`). Cancelled requests that
@@ -1736,30 +1616,3 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 ## Internal network module
 
 The Rust socket module is not a guest import namespace. Its virtual loopback commands and address rules are unchanged by the outbound connector. Trusted embedders use the separate [Network module ABI](network-module.md). Browser instances do not provide OS socket authority.
-
-## Internal filesystem walk operations
-
-Process workers can call `FilesystemClient.walkOpen(directory, plan)`,
-`walkPage(cursor, { grant, maxEntries })`, `walkRelease(grants)` and
-`walkClose(cursor)`. These are service operations, not guest WebAssembly imports
-or page filesystem capabilities. Types live in `fs/walk.ts`; `fs/traversal/glob.ts` provides
-the shared pure glob compiler. The existing session and directory capability
-supply all authority.
-
-Each session admits four walks and at most 256 live file grants across all walks
-and in-flight batches. Each page contains at most 128 entries, and its entire
-packed reply, including the next cursor, fits 64 KiB. Release the exact grant
-tokens through `walkRelease`; ordinary handle retains have separate lifetimes.
-A zero-credit or invalid request leaves the cursor unchanged. Page cursors are
-session-local and single-use. Keep the original cursor for `walkClose` in cleanup;
-closing releases all of that walk's grants, including its final page.
-
-The service snapshots each directory's names and inode identities on entry,
-rechecks ancestor and directory read/search permissions, skips symlinks and
-opaque socket entries, and reports removed or replaced paths as `ENOENT` entries.
-Walk state is bounded to 128 directory frames, 65,536 snapshotted entries and
-1,048,576 name/path UTF-16 units per walk; paths are limited to 4,096 units.
-Traversal errors appear as error entries or fail the page without committing it;
-the caller can close the original cursor. Revocation and reap release all walk
-state. Failed or cancelled reply publication rolls back staged grants and cursor
-changes. Cancelling an already published, unconsumed reply closes its walk.

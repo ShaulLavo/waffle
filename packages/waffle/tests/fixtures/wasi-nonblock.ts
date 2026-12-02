@@ -1,6 +1,6 @@
 import type { Stream } from "../../core/descriptors.js";
 import { Wasi, type WasiOptions } from "../../core/wasi.js";
-import { MemFS } from "../../fs/memory.js";
+import { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { guestFunction, guestModule } from "./publication-wasm.js";
 
 const module = guestModule("wasi_snapshot_preview1", [

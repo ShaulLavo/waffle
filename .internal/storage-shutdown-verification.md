@@ -1,5 +1,7 @@
 # Storage shutdown verification notes
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code and both runners survive only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 Moved from `docs/storage.md`. These are test-run notes for the ordinary ready-shutdown path, not contract text.
 
 Run a bounded ready IndexedDB success proof with one cached Playwright engine:

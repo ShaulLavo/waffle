@@ -82,7 +82,7 @@ class BrowserEmbedding {
       }>
     | undefined;
   static async create() {
-    const filesystem = new SharedFilesystem({ mode: "memory", worker: "/fs-worker.js" });
+    const filesystem = new SharedFilesystem({ storage: "memory", worker: "/fs-worker.js" });
     let pipe: PipeController | undefined;
     let reader: ReturnType<PipeController["retain"]> | undefined;
     let writer: ReturnType<PipeController["retain"]> | undefined;

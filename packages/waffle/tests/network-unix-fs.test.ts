@@ -2,8 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createRuntime, type Runtime, type RuntimeNetwork } from "../index.js";
 import { createRing } from "../browser/net/ring.js";
 import { ERROR, OK } from "../browser/net/protocol.js";
-import { FilesystemClient } from "../fs/client.js";
-import { revokeFilesystem, type FilesystemIdentity } from "../fs/protocol.js";
+import { revokeVfsIdentity, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { DirectoryEntry } from "../core/filesystem.js";
 import { disposeLive, Guest, live, readEnd } from "./network-unix-support.js";
 
@@ -12,17 +11,17 @@ const noFetch = async () => {
 };
 let runtime: Runtime;
 let network: RuntimeNetwork;
-let admin: FilesystemClient;
+let admin: VfsRuntimeClient;
 let adminRoot: number;
 beforeEach(async () => {
   runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   network = await runtime.network();
   await runtime.filesystem.mkdirp("/run/sub");
-  admin = new FilesystemClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
-  adminRoot = await admin.asyncCall("preopen", ["/"]);
+  admin = new VfsRuntimeClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
+  adminRoot = admin.preopen("/");
 });
 afterEach(async () => {
   disposeLive();
@@ -33,10 +32,11 @@ afterEach(async () => {
 /** A guest identity that holds `directory` in its own table, like a preopened process. */
 async function scoped(directory = "/") {
   const identity = runtime.filesystem.createIdentity();
-  const client = new FilesystemClient(runtime.filesystem.connect(identity));
-  const root = await client.asyncCall("preopen", ["/"]);
+  const client = new VfsRuntimeClient(runtime.filesystem.connect(identity));
+  const root = client.preopen("/");
   if (directory !== "/") {
-    const resolved = await client.asyncCall("resolve", [root, directory.slice(1)]);
+    const resolved = client.resolve(root, directory.slice(1));
+    if (typeof resolved === "number" || resolved.node === undefined) throw Error("resolve failed");
     client.retain(resolved.node);
   }
   const lease = await runtime.filesystem.directoryHandle(directory);
@@ -61,13 +61,15 @@ async function code(guest: Guest) {
 }
 
 async function symlink(path: string, target: string) {
-  const resolved = await admin.asyncCall("resolve", [adminRoot, path.slice(1), false]);
-  expect(await admin.asyncCall("symlink", [resolved, target])).toBe(0);
+  const resolved = admin.resolve(adminRoot, path.slice(1), false);
+  if (typeof resolved === "number") throw Error(`resolve: ${resolved}`);
+  expect(admin.symlink(resolved, target)).toBe(0);
 }
 
 async function chmod(path: string, mode: number) {
-  const resolved = await admin.asyncCall("resolve", [adminRoot, path.slice(1), false]);
-  expect(await admin.asyncCall("setMode", [resolved.node, mode])).toBe(0);
+  const resolved = admin.resolve(adminRoot, path.slice(1), false);
+  if (typeof resolved === "number" || resolved.node === undefined) throw Error("resolve failed");
+  expect(admin.setMode(resolved.node, mode)).toBe(0);
 }
 
 test("bind creates a real socket node; close unlinks it by default and keeps it when asked", async () => {
@@ -205,9 +207,9 @@ test("attach rejects a directory the guest does not hold, and a revoked guest", 
   const lease = await runtime.filesystem.directoryHandle("/run");
   live.push({ dispose: () => lease.release() });
   const identity = runtime.filesystem.createIdentity();
-  const client = new FilesystemClient(runtime.filesystem.connect(identity));
+  const client = new VfsRuntimeClient(runtime.filesystem.connect(identity));
   live.push({ dispose: () => client.dispose() });
-  await client.asyncCall("preopen", ["/"]);
+  client.preopen("/");
   const ring = createRing();
   const helper = network.createHelper({
     ring,
@@ -220,7 +222,7 @@ test("attach rejects a directory the guest does not hold, and a revoked guest", 
   expect(await code(guest)).toBe("ENOTCAPABLE");
 
   const revoked = await scoped();
-  revokeFilesystem(revoked.identity as FilesystemIdentity);
+  revokeVfsIdentity(revoked.identity);
   expect(await revoked.call("listenPath", "/run/r.sock")).toBe(ERROR);
   expect(await code(revoked)).toBe("ECANCELED");
   expect(await kind("/run/r.sock")).toBeUndefined();
@@ -231,7 +233,7 @@ test("guest exit after attach does not stop helper cleanup from unlinking", asyn
   const client = await scoped();
   await server.call("listenPath", "/run/exit.sock");
   const conn = await client.call("connectPath", "/run/exit.sock");
-  revokeFilesystem(server.identity);
+  revokeVfsIdentity(server.identity);
   server.helper.dispose();
   expect(await readEnd(client, conn)).toBe(0);
   for (let i = 0; i < 50 && (await kind("/run/exit.sock")); i++) await Bun.sleep(10);
@@ -253,22 +255,22 @@ test("a failed acknowledged close keeps its lease and the owner retries it", asy
   await runtime.dispose();
   runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
-  admin = new FilesystemClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
+  admin = new VfsRuntimeClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
 });
 
 /** Every name under the root with its kind, sockets included. */
 async function tree(handle = adminRoot, path = ""): Promise<string[]> {
-  const entries: DirectoryEntry[] = await admin.asyncCall("readdir", [handle]);
+  const entries: DirectoryEntry[] = admin.readdir(handle);
   let names: string[] = [];
   for (const { name, kind } of entries) {
     if (name === "." || name === "..") continue;
     const child = `${path}/${name}`;
     names.push(`${child} ${kind}`);
     if (kind !== "directory") continue;
-    const resolved = await admin.asyncCall("resolve", [adminRoot, child.slice(1)]);
-    names = names.concat(await tree(resolved.node, child));
+    const directory = admin.preopen(child);
+    names = names.concat(await tree(directory, child));
   }
   return names;
 }

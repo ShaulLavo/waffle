@@ -1,5 +1,5 @@
 import { Wasi, WasiExit } from "../../core/wasi.js";
-import { MemFS } from "../../fs/memory.js";
+import { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { PipeController } from "../../proc/pipes.js";
 import { leb, text, section } from "./publication-wasm.js";
 

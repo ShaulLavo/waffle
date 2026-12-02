@@ -1,8 +1,20 @@
-import { expect, test } from "bun:test";
-import { MemFS, newDir, nodeMetadata } from "../fs/memory.js";
+import { afterEach, expect, test } from "bun:test";
+import { TestVfs } from "./vfs-test-fs.js";
+import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { preview1 } from "./fixtures/rooted-symlinks-guest.js";
+
+const instances: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of instances.splice(0)) fs.close();
+});
+function filesystem() {
+  const fs = new TestVfs();
+  instances.push(fs);
+  return fs;
+}
 
 test("socket nodes have their own kind and private metadata", () => {
-  const fs = new MemFS(newDir());
+  const fs = filesystem();
   const root = fs.preopen("/");
   const path = fs.resolve(root, "listener");
   if (typeof path === "number") throw new Error(`resolve: ${path}`);
@@ -13,10 +25,9 @@ test("socket nodes have their own kind and private metadata", () => {
 
 import { openInode } from "../core/fd-reopen.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemoryBackend } from "../fs/backend.js";
 
 function socketFixture() {
-  const fs = new MemFS();
+  const fs = filesystem();
   const root = fs.preopen("/");
   const path = fs.resolve(root, "listener");
   if (typeof path === "number") throw new Error(`resolve: ${path}`);
@@ -32,12 +43,10 @@ test("socket entries are exclusive, cannot be hard linked, and expose no bytes",
   const target = fs.resolve(root, "hardlink");
   if (typeof target === "number") throw new Error("missing parent");
   expect(fs.link(path, target)).toBe(58);
-  expect(fs.planLink(path, target, 16).result).toBe(58);
   expect(fs.read(node, [new Uint8Array(1)], 0)).toBe(-60);
   expect(fs.write(node, [new Uint8Array([1])], 0)).toBe(-60);
   expect(fs.append(node, [new Uint8Array([1])])).toBe(-60);
   expect(fs.resize(node, 1, true)).toBe(60);
-  expect(nodeMetadata(fs.nodeForHandle(node))).toEqual({ kind: "socket" });
 });
 
 test("ordinary open descriptions cannot treat sockets as regular files", () => {
@@ -52,9 +61,7 @@ test("ordinary open descriptions cannot treat sockets as regular files", () => {
 
 test("socket shared metadata and paginated dirents retain their classification", () => {
   const { fs, node, root } = socketFixture();
-  const backend = new MemoryBackend(fs);
-  expect(backend.execute("stat", [node], new Uint8Array())).toMatchObject({ kind: "socket" });
-  expect(backend.shared.stat(node)).toMatchObject({ kind: "socket", size: 0, mode: 0o600 });
+  expect(fs.stat(node)).toMatchObject({ kind: "socket", size: 0 });
   expect(fs.readdir(root).find((entry) => entry.name === "listener")?.kind).toBe("socket");
   const bytes = fs.readdirPage(root, 0n, 4096);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -76,38 +83,25 @@ test("rename preserves the socket inode and permissions", () => {
   const ino = fs.stat(node).ino;
   expect(fs.setMode(node, 0o400)).toBe(0);
   expect(fs.rename(path, target)).toBe(0);
-  expect(fs.nodeForHandle(node) === fs.lookup("/renamed")).toBe(true);
-  expect(fs.stat(node)).toMatchObject({ ino, kind: "socket", mode: 0o400, nlink: 1 });
+  // Socket handles are path lookups (no fd can open a socket), so re-resolve the new name.
+  expect(fs.lookupHandle("/listener", false)).toBeUndefined();
+  const renamed = fs.lookupHandle("/renamed", false);
+  if (renamed === undefined) throw new Error("renamed socket is missing");
+  expect(fs.stat(renamed)).toMatchObject({ ino, kind: "socket", mode: 0o400, nlink: 1 });
 });
 
-import { metadataGuest } from "./fixtures/metadata-enumeration-r173-wasi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { publicReadFixture } from "./fixtures/workspace-read.js";
-import { exportWorkspaceArchive } from "../fs/workspace/workspace-export.js";
 
 test("preview1 reports SOCKET_STREAM and rejects ordinary path_open", () => {
   const { fs } = socketFixture();
-  const guest = metadataGuest(fs);
+  const guest = preview1(fs);
+  const host = createPathOpenHost(fs);
   try {
-    guest.stat("listener");
-    expect(guest.view.getUint8(4112)).toBe(6);
-    expect(guest.call("path_open", 3, 0, 512, 8, 0, 0n, 0n, 0, 4096)).toBe(60);
+    expect(guest.stat("listener", false)).toBe(6);
+    expect(host.openRaw(3, "listener").errno).toBe(60);
   } finally {
-    guest.wasi.descriptors.dispose();
-  }
-});
-
-test("socket archive export explicitly returns ENOTSUP", async () => {
-  const { fs } = socketFixture();
-  const value = publicReadFixture(new MemoryBackend(fs));
-  try {
-    const consume = async () => {
-      for await (const _chunk of exportWorkspaceArchive(value.workspace)) void _chunk;
-    };
-    const error = await consume().catch((error: unknown) => error);
-    expect(error).toMatchObject({ errno: 58 });
-  } finally {
-    await value.close();
+    guest.dispose();
+    host.wasi.descriptors.dispose();
   }
 });
 

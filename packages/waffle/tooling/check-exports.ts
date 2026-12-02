@@ -9,7 +9,6 @@ const publicExports = [
   "./programs",
   "./preview",
   "./preview/sw",
-  "./search",
   "./network",
   "./vite",
   "./adapter/host",
@@ -20,8 +19,6 @@ const publicExports = [
   "./workers/preview1",
   "./workers/notification",
   "./workers/gpu",
-  "./workers/search",
-  "./workers/search-shard",
   "./tooling",
 ];
 const testingExports = [
@@ -32,10 +29,7 @@ const testingExports = [
   "./testing/page-runner/framework-page",
   "./testing/interrupt",
   "./testing/interrupt-browser-runner-control",
-  "./testing/storage-browser",
-  "./testing/opfs-storage-browser",
   "./testing/storage-runner",
-  "./testing/vfs-selector",
 ];
 
 const root = resolve(import.meta.dir, "..");

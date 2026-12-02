@@ -11,8 +11,8 @@ IOS_UDID=<simulator-udid> bun packages/waffle/testing/storage-browser-runner.ts 
 ```
 
 The runner checks the returned Safari, iOS, Simulator, and device capabilities before
-using the session. It runs the IndexedDB and OPFS factories with both filesystem
-Worker routes. Each case runs in a dedicated Worker in a fresh document. The Worker
+using the session. It runs the IndexedDB and OPFS diskfs cases, each through its own VFS
+kernel Worker. Each case runs in a dedicated Worker in a fresh document. The Worker
 timeout remains 45 seconds.
 
 Read the result outside the disposable scratch directory. The result includes the
@@ -51,28 +51,12 @@ checkout, use the cached Playwright engines:
 bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium webkit --result /absolute/controls.json
 ```
 
-Set `STORAGE_LIFECYCLE_OBSERVER=1` on the desktop storage runner to log native
-IndexedDB and Web Locks lifecycle observations. CI enables it for the parallel
-browser group. The observer adds native queries and promise reactions that can
-change scheduling. A missing event does not prove a lock was released, and a
-passing observed run does not establish what happened in an earlier failure.
-
 These controls test reporting failures, the original Worker timeout, document death,
 and exact-name cleanup without deleting foreign-prefix storage. They do not count
 as an iOS storage-suite run. The standard browser matrix and CI run these controls
 on Chromium and WebKit. Unit and fake-driver controls run under `bun run test`.
 
-## Storage-lock peers
-
-```sh
-IOS_UDID=<udid> bun packages/waffle/tests/storage-lock-browser-runner.ts ios-safari --result /absolute/storage-lock.json
-```
-
-Storage-lock keeps all nineteen original ordered cases, including both backends and the
-retained recovery Worker observation. `STORAGE_LOCK_TEST_FILTER` matches the original
-backend-qualified identity. Filtered runs retain omitted rows and exit 4, not whole-command
-success. Each operation has its original 15-second bound. The command has one 600-second
-clock starting before fixture preparation, not a new clock per case or peer.
+## Peer documents
 
 A host case can call required `host.openPeer()` and retain its returned `HostPeer`.
 Its `script`, `task`, `reload`, and `close` methods bind to that exact document generation.
@@ -89,9 +73,7 @@ and preserves storage debt instead of opening another cleanup session.
 The driver requires same-session new-window, switch-window, refresh, and close-window support.
 The requested tab type is a hint; a valid returned tab or window is accepted.
 An unsupported native operation fails the command. Desktop controls do not prove installed
-Safari support. Case 18 additionally requires a fresh private-port location reply from its
-sole original retained recovery Worker. A timeout, replay, wrong location, or replacement
-fails that row. The original desktop Worker enumeration oracle remains unchanged.
+Safari support.
 
 ## Other page-owned Safari commands
 
@@ -99,11 +81,9 @@ Each command runs its original exported body once and writes its actual result t
 
 ```sh
 IOS_UDID=<udid> bun packages/waffle/tests/guest-watch-browser-runner.ts ios-safari --result /absolute/guest-watch.json
-IOS_UDID=<udid> bun packages/waffle/tests/fs-socket-browser-runner.ts ios-safari --result /absolute/fs-socket-attachment.json
-IOS_UDID=<udid> bun packages/waffle/tests/search-executor-browser-runner.ts ios-safari --result /absolute/search-executor.json
 ```
 
-The new page-runner case clocks reuse the desktop lifecycle bounds of 120, 60, and 600 seconds. Including list, finish, retirement, and cleanup, their total allowances are 510, 450, and 990 seconds. The bodies retain their shorter internal deadlines. All existing desktop engines and CI rows remain blocking.
+The page-runner case clock reuses the desktop lifecycle bound. The body retains its shorter internal deadlines. All existing desktop engines and CI rows remain blocking.
 
 ## Use the host from a Bun consumer
 
@@ -146,7 +126,7 @@ The adapter must select `allocation: ownedDatabase("prompt-costs")`. Prefixes mu
 be nonempty and at most 900 characters. The bound page awaits its allocation ACK
 and reports task completion before the host returns. Allocation shares the task
 slot and setup/body clock. It opens nothing and grants no additional cleanup
-policy. Await the returned name before constructing a FAST runtime, dispose its
+policy. Await the returned name before constructing a persistent runtime, dispose its
 owner before sequential same-name reuse, and finish with `cleanupStorage(ledger)`.
 A failed or late return must not start a constructor. An accepted report whose
 ACK was lost still belongs to the exact ledger, even if the page cannot finish.

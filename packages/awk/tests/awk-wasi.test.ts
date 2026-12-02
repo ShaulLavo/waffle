@@ -231,7 +231,7 @@ test("optional awk registration does not fetch and removal preserves caller file
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [awk] },
   });
@@ -275,7 +275,7 @@ test("real optional awk shares one lazy payload, borrows its runtime, and retire
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [awk.pick("awk")] },
   });

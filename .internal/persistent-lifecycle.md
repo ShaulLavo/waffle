@@ -1,5 +1,7 @@
 # Persistent owner and borrower lifecycle
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 The persistent resident factory has an explicit owner lifetime. Borrower sessions do
 not own that factory. Closing the last borrower does not stop the owner, close its
 IndexedDB connection, or release its bootstrap and continuity guards. A new borrower

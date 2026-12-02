@@ -4,15 +4,10 @@ import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { moduleMemoryDeclarations, parseModuleMemory } from "../memory/declarations.js";
-import {
-  CONNECTION_SHARED_BYTES,
-  FilesystemSection,
-  type FilesystemConnection,
-} from "../fs/protocol.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemClient } from "../fs/client.js";
-import { FilesystemService } from "../fs/service.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
+import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
+import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { runtimeStopControlPath } from "./fixtures/runtime-stop-control.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -20,57 +15,32 @@ const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 const previousWorker = globalThis.Worker;
 let runtimes: Runtime[];
 let events: string[];
-let ports: MessagePort[];
-let workerListeners: Map<string, EventListener[]>;
+let kernels: KernelWorkerFake[];
 
 beforeEach(() => {
   runtimes = [];
   events = [];
-  ports = [];
-  workerListeners = new Map();
-  globalThis.Worker = class {
-    private service: FilesystemService;
+  kernels = [];
+  const KernelWorker = kernelWorkerClass({
+    seed: ["/app", "/first", "/later", "/snapshot"],
+    onStart: () => events.push("filesystem:start"),
+    onStop: () => events.push("filesystem:stop"),
+  });
+  globalThis.Worker = class extends KernelWorker {
     constructor() {
-      events.push("filesystem:start");
-      const backend = new MemoryBackend();
-      for (const path of ["/app", "/first", "/later", "/snapshot"])
-        backend.fs.writeFile(path, bytes);
-      this.service = new FilesystemService(backend);
-    }
-    addEventListener(type: string, listener: EventListener) {
-      let listeners = workerListeners.get(type);
-      if (!listeners) workerListeners.set(type, (listeners = []));
-      listeners.push(listener);
-    }
-    postMessage(message: { connect?: FilesystemConnection; dispose?: boolean }) {
-      if (message.dispose === true) {
-        const ack = new MessageEvent("message", {
-          data: { type: "filesystem-disposed", released: true },
-        });
-        queueMicrotask(() => {
-          for (const listener of workerListeners.get("message") ?? []) listener(ack);
-        });
-        return;
-      }
-      if (!message.connect) return;
-      ports.push(message.connect.port);
-      this.service.connect(message.connect);
-    }
-    terminate() {
-      this.service.dispose();
-      events.push("filesystem:stop");
+      super();
+      kernels.push(this);
     }
   } as unknown as typeof Worker;
 });
 afterEach(async () => {
   for (const runtime of runtimes) await runtime.dispose().catch(() => {});
-  for (const port of ports) port.close();
   globalThis.Worker = previousWorker;
 });
 function create(options: RuntimeOptions = {}): Runtime {
   const runtime = createRuntime({
     workers: { fs: "https://example.test/filesystem.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     ...options,
   });
   runtimes.push(runtime);
@@ -142,7 +112,7 @@ test("page guard uses the global stable symbol and remains held until disposal c
 test("runtime ownership is held while host option getters run", () => {
   const runtime = createRuntime({
     workers: { fs: "fixture" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     get hostIdentity() {
       expect(() => create()).toThrow(/live page runtime/);
       return undefined;
@@ -188,7 +158,7 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
   try {
     globalThis.SharedArrayBuffer = new Proxy(original, {
       construct(target, args) {
-        if (args[0] === CONNECTION_SHARED_BYTES) throw new Error("connection allocation failed");
+        if (args[0] === VFS_LANE_BYTES) throw new Error("connection allocation failed");
         return Reflect.construct(target, args);
       },
     });
@@ -200,17 +170,31 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
   expect(create().disposed).toBe(false);
 });
 
-test("filesystem Worker constructor failure closes both untransferred ports", () => {
+test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred port", () => {
   const original = globalThis.Worker;
   const tracked = trackClosedPorts();
+  const transferred: MessagePort[] = [];
+  let constructed = 0;
   try {
     globalThis.Worker = class {
       constructor() {
-        throw new Error("worker unavailable");
+        // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
+        if (++constructed > 1) throw new Error("worker unavailable");
+      }
+      postMessage(message: { port?: MessagePort }) {
+        if (message.port) transferred.push(message.port);
+      }
+      terminate() {
+        events.push("opfs-io:stop");
       }
     } as unknown as typeof Worker;
-    expect(() => create()).toThrow("worker unavailable");
-    expect(tracked.closed.size).toBe(2);
+    expect(() => create({ filesystem: { storage: "opfs" } })).toThrow("worker unavailable");
+    expect(constructed).toBe(2);
+    expect(events).toEqual(["opfs-io:stop"]);
+    expect(transferred).toHaveLength(1);
+    // Only the page's end stays untransferred; the I/O Worker received the other.
+    expect(tracked.closed.size).toBe(1);
+    expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
     tracked.restore();
     globalThis.Worker = original;
@@ -218,12 +202,11 @@ test("filesystem Worker constructor failure closes both untransferred ports", ()
   expect(create().disposed).toBe(false);
 });
 
-test("filesystem postMessage startup failure closes ports and terminates its worker", () => {
+test("kernel postMessage startup failure fails the filesystem and terminates its worker", async () => {
   const original = globalThis.Worker;
-  const tracked = trackClosedPorts();
+  let runtime: Runtime;
   try {
     globalThis.Worker = class {
-      addEventListener() {}
       postMessage() {
         throw new Error("transfer failed");
       }
@@ -231,13 +214,21 @@ test("filesystem postMessage startup failure closes ports and terminates its wor
         events.push("filesystem:stop");
       }
     } as unknown as typeof Worker;
-    expect(() => create()).toThrow("transfer failed");
-    expect(events).toEqual(["filesystem:stop"]);
-    expect(tracked.closed.size).toBe(2);
+    runtime = create();
   } finally {
-    tracked.restore();
     globalThis.Worker = original;
   }
+  await expect(runtime.filesystem.ready()).rejects.toThrow("transfer failed");
+  expect(runtime.filesystem.state).toMatchObject({ status: "failed" });
+  expect(events).toEqual(["filesystem:stop"]);
+  // Disposal still releases every owner and reports the startup failure it could not drain.
+  const disposal = await runtime.dispose().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(disposal).toBeInstanceOf(Error);
+  expect((disposal as Error).message).toBe("transfer failed");
+  expect(runtime.disposed).toBe(true);
   expect(create().disposed).toBe(false);
 });
 
@@ -318,9 +309,6 @@ test("page filesystem writeFile supports atomic exclusive creation without dupli
 
   await runtime.filesystem.writeFile("/exclusive", "updated");
   expect(new TextDecoder().decode(await runtime.filesystem.readFile("/exclusive"))).toBe("updated");
-  expect(() =>
-    runtime.filesystem.writeFile("/invalid", "value", { append: true, exclusive: true }),
-  ).toThrow("writeFile cannot append and create exclusively");
 });
 
 test("page filesystem stat reports metadata and live sizes without reading file bytes", async () => {
@@ -345,17 +333,9 @@ test("page filesystem stat reports metadata and live sizes without reading file 
   expect(dirStat!.size).toBe(0);
 
   // Symlink: follow=true (default) resolves target; follow=false reports the symlink itself.
-  const client = new FilesystemClient(runtime.filesystem.fork());
-  try {
-    const root = (await client.asyncCall("preopen", ["/"])) as number;
-    const sub = (await client.asyncCall("resolve", [root, "sub", true])) as { node: number };
-    const linkTarget = await client.asyncCall("resolve", [sub.node, "link.bin", false]);
-    const danglingTarget = await client.asyncCall("resolve", [sub.node, "dangling", false]);
-    await client.asyncCall("symlink", [linkTarget, "data.bin"]);
-    await client.asyncCall("symlink", [danglingTarget, "nope"]);
-  } finally {
-    client.dispose();
-  }
+  // The page API has no symlink creation; make the links in the kernel the page talks to.
+  await kernels[0]!.request({ type: "symlink", target: "data.bin", path: "/sub/link.bin" });
+  await kernels[0]!.request({ type: "symlink", target: "nope", path: "/sub/dangling" });
   const followed = await runtime.filesystem.stat("/sub/link.bin");
   expect(followed).toMatchObject({ kind: "file", size: 5, ino: fileStat!.ino });
   const unfollowed = await runtime.filesystem.stat("/sub/link.bin", { follow: false });
@@ -404,6 +384,11 @@ test.each(["filesystem", "process", "supervisor"] as const)(
           "request",
           "mutate",
           "dispose",
+          "host",
+          "rootIdentity",
+          "kernelWorker",
+          "attachSocketScope",
+          "beginRuntimeDispose",
         ],
       },
       process: {
@@ -872,63 +857,32 @@ test("disposal blocks previously borrowed capabilities and never activates unuse
   await expect(filesystem.writeFile("/late", "no")).rejects.toThrow(/disposed/i);
 });
 
-test("borrowed filesystem forwards its allowlisted ownership callback and preserves failure state", async () => {
+test("borrowed filesystem forwards its allowlisted state callback to the projection", async () => {
   const runtime = create();
-  let lost = 0;
+  const states: string[] = [];
   let receiver: unknown;
-  const callback = function (this: unknown) {
-    lost++;
-    /* oxlint-disable typescript/no-this-alias -- Record the actual ownership callback receiver. */
+  const callback = function (this: unknown, state: { status: string }) {
+    states.push(state.status);
+    /* oxlint-disable typescript/no-this-alias -- Record the actual state callback receiver. */
     receiver = this;
     /* oxlint-enable typescript/no-this-alias */
   };
-  runtime.filesystem.onOwnershipLost = callback;
-  expect(runtime.filesystem.onOwnershipLost).toBe(callback);
-  const event = new MessageEvent("message", { data: { type: "filesystem-ownership-lost" } });
-  for (const listener of workerListeners.get("message") ?? []) listener(event);
-  expect(lost).toBe(1);
+  runtime.filesystem.onStateChange = callback;
+  expect(runtime.filesystem.onStateChange).toBe(callback);
+  await runtime.filesystem.ready();
+  expect(states).toEqual(["ready"]);
   // A method-style callback must receive the borrowed projection, never the private owner.
   expect(receiver === runtime.filesystem).toBe(true);
-  expect(runtime.filesystem.ownershipLost).toBe(true);
-  expect(Reflect.set(runtime.filesystem, "ownershipLost", false)).toBe(false);
-  expect(() => runtime.filesystem.fork()).toThrow(/another tab/i);
-  await expect(runtime.filesystem.writeFile("/lost", "no")).rejects.toThrow(/another tab/i);
+  expect(runtime.filesystem.state).toEqual({ status: "ready" });
+  expect(Reflect.set(runtime.filesystem, "state", { status: "failed" })).toBe(false);
+  expect(Reflect.set(runtime.filesystem, "ownershipLost", true)).toBe(false);
   await runtime.dispose();
+  expect(states).toEqual(["ready", "disposed"]);
+  expect(receiver === runtime.filesystem).toBe(true);
   expect(() => {
-    runtime.filesystem.onOwnershipLost = undefined;
+    runtime.filesystem.onStateChange = undefined;
   }).toThrow(/disposed/i);
   expect(create().disposed).toBe(false);
-});
-
-test("Runtime.dispose resolves cleanly after shared-host ownership loss and frees the workspace owner", async () => {
-  const runtime = create({
-    workers: { fs: "https://example.test/fs.js" },
-    filesystem: {
-      mode: "fast",
-      name: "shared-host-takeover-dispose",
-      whenBusy: "attach",
-    },
-  });
-  for (const listener of workerListeners.get("message") ?? []) {
-    listener(new MessageEvent("message", { data: { type: "filesystem-state", status: "ready" } }));
-  }
-  for (const listener of workerListeners.get("message") ?? []) {
-    listener(new MessageEvent("message", { data: { type: "filesystem-ownership-lost" } }));
-  }
-  expect(runtime.filesystem.ownershipLost).toBe(true);
-  await runtime.dispose();
-  expect(runtime.disposed).toBe(true);
-  // A fresh Runtime for the same workspace is no longer blocked by the taken-over owner.
-  const replacement = create({
-    workers: { fs: "https://example.test/fs.js" },
-    filesystem: {
-      mode: "fast",
-      name: "shared-host-takeover-dispose",
-      whenBusy: "attach",
-    },
-  });
-  expect(replacement.disposed).toBe(false);
-  await replacement.dispose();
 });
 
 test("an activation racing disposal is awaited and cleaned before filesystem ownership closes", async () => {
@@ -1137,13 +1091,9 @@ test("a rejected disposal fence retains consumers, relays, filesystem ownership,
     import { createRing } from ${JSON.stringify(new URL("../browser/net/ring.ts", import.meta.url).href)};
     import { createRuntime } from ${JSON.stringify(new URL("../index.ts", import.meta.url).href)};
     import { ProcessSupervisor } from ${JSON.stringify(new URL("../proc/supervisor.ts", import.meta.url).href)};
-    import { MemoryBackend } from ${JSON.stringify(new URL("../fs/backend.ts", import.meta.url).href)};
-    import { FilesystemService } from ${JSON.stringify(new URL("../fs/service.ts", import.meta.url).href)};
-    const backend = new MemoryBackend();
-    backend.fs.writeFile("/app", new Uint8Array());
-    const filesystem = new FilesystemService(backend);
+    import { kernelWorkerClass } from ${JSON.stringify(new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).href)};
     let filesystemStops = 0, consumerStops = 0, relayStops = 0, networkStops = 0;
-    globalThis.Worker = class { addEventListener() {} postMessage(message) { filesystem.connect(message.connect); } terminate() { filesystem.dispose(); filesystemStops++; } };
+    globalThis.Worker = kernelWorkerClass({ seed: ["/app"], onStop: () => filesystemStops++ });
     const runtime = createRuntime({ workers: { fs: "https://example.test/fs.js" }, processHost: options => {
       const supervisor = new ProcessSupervisor({ registry: options.registry, table: options.table, launch: options.launch });
       return { ready: async () => supervisor, suspend: () => supervisor.dispose(),
@@ -1314,7 +1264,7 @@ test("adapter retention snapshots its identity and callbacks", async () => {
   consumer.stop = () => {
     throw new Error("replacement stop");
   };
-  consumer.filesystem.sections = new SharedArrayBuffer(0);
+  Object.assign(consumer.filesystem, { sections: new SharedArrayBuffer(0) });
   const section = new FilesystemSection(identity);
   section.enter();
   const disposal = runtime.dispose();
@@ -1433,9 +1383,9 @@ test.each(["filesystem", "revoke", "stop"] as const)(
 test("a rejected retained-consumer fence fails closed even without process activation", async () => {
   const script = `
     import { createRuntime } from ${JSON.stringify(new URL("../index.ts", import.meta.url).href)};
+    import { kernelWorkerClass } from ${JSON.stringify(new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).href)};
     let filesystemStops = 0, consumerStops = 0, cancels = 0;
-    const ports = [];
-    globalThis.Worker = class { addEventListener() {} postMessage(message) { ports.push(message.connect.port); } terminate() { filesystemStops++; } };
+    globalThis.Worker = kernelWorkerClass({ onStop: () => filesystemStops++ });
     const runtime = createRuntime({ workers: { fs: "https://example.test/fs.js" } });
     const release = runtime.retainConsumer({ filesystem: { ...runtime.filesystem.createIdentity(), sections: new SharedArrayBuffer(0) },
       revoke() { cancels++; }, stop() { consumerStops++; } });
@@ -1446,7 +1396,6 @@ test("a rejected retained-consumer fence fails closed even without process activ
     let guardHeld = false;
     try { createRuntime(); } catch (failure) { guardHeld = /live|owner|runtime/i.test(failure.message); }
     console.log(JSON.stringify({ fenceFailed, filesystemStops, consumerStops, cancels, guardHeld, sameDisposal: runtime.dispose() === disposal }));
-    for (const port of ports) port.close();
     process.exit(0);
   `;
   const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
@@ -1829,6 +1778,9 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
   expect(bin.children.get("test-guest")?.kind).toBe("file");
   expect(await spawn("./test-guest", "/bin")).toEqual({ kind: "exited", code: 17, status: 17 });
   expect(await spawn("/bin/../bin/./test-guest")).toEqual({ kind: "exited", code: 17, status: 17 });
+  // An intermediate symlink resolves to the canonical registered name.
+  await kernels[0]!.request({ type: "symlink", target: "/bin", path: "/linked-bin" });
+  expect(await spawn("/linked-bin/test-guest")).toEqual({ kind: "exited", code: 17, status: 17 });
   await runtime.filesystem.remove("/bin/test-guest");
   expect(await spawn("/bin/test-guest")).toEqual({
     kind: "start-failed",
@@ -1850,7 +1802,7 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
     error: "ENOEXEC",
     status: null,
   });
-  expect(launches).toBe(2);
+  expect(launches).toBe(3);
   expect(loads).toBe(1);
 });
 

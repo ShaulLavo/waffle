@@ -3,7 +3,7 @@ import { runLazyBaseAcceptance } from "./family-integration.ts";
 
 const runtime = createRuntime({
   workers: { fs: new URL("/fs-worker.js", location.href) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
 });
 try {
   const result = await runLazyBaseAcceptance(
