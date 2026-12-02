@@ -15,7 +15,12 @@ interface IdleOptions {
 export type OpenIdleWorkspaceOptions = IdleOptions &
   (
     | { readonly writable?: false; readonly create?: false }
-    | { readonly writable: true; readonly create?: false | "new" }
+    | {
+        readonly writable: true;
+        readonly create?: false | "new";
+        /** Defaults to "all" (checks same-name OPFS). Use "indexeddb" for IndexedDB-only callers. */
+        readonly scope?: "indexeddb" | "all";
+      }
   );
 
 export type OpenIdleWorkspaceResult<W extends boolean = false> =
@@ -28,6 +33,8 @@ export type OpenIdleWorkspaceResult<W extends boolean = false> =
 export interface DeleteWorkspaceOptions extends IdleOptions {
   /** Runs under the exclusive claims before either store is deleted. */
   readonly beforeDelete?: () => void | Promise<void>;
+  /** Defaults to "all" (removes IndexedDB and same-name OPFS). Use "indexeddb" for IndexedDB-only callers. */
+  readonly scope?: "indexeddb" | "all";
 }
 
 export interface DeleteUnreadableOptions extends IdleOptions {
@@ -65,8 +72,8 @@ export interface WritableIdleWorkspace extends IdleWorkspace {
   writeFiles(files: Readonly<Record<string, string | Uint8Array>>): Promise<void>;
   remove(path: string): Promise<boolean>;
   flush(): Promise<void>;
-  /** Rolls back a create-new handle under both claims, even after the opening signal aborts. */
-  delete(options?: DeleteWorkspaceOptions): Promise<IdleDeleteResult>;
+  /** Rolls back a create-new handle under its existing claims, even after the opening signal aborts. */
+  delete(options?: Omit<DeleteWorkspaceOptions, "scope">): Promise<IdleDeleteResult>;
 }
 
 export interface StoredWorkspaceEntry {
@@ -135,6 +142,16 @@ function checkSelection(selection: StoredWorkspaceSelection): void {
     throw new TypeError("A stored workspace needs a name");
 }
 
+function checkScope(
+  scope: "indexeddb" | "all" | undefined,
+  fallback: "indexeddb" | "all",
+): "indexeddb" | "all" {
+  if (scope === undefined) return fallback;
+  if (scope !== "indexeddb" && scope !== "all")
+    throw new TypeError("Workspace storage scope must be indexeddb or all");
+  return scope;
+}
+
 /** @public Lists saved Fast workspace names, including unreadable databases and candidates
  * whose native open is blocked. Opening or deleting a candidate verifies ownership separately. */
 export async function listWorkspaceNames(mode: "fast"): Promise<string[]> {
@@ -172,11 +189,16 @@ export async function openIdleWorkspace(
   options: OpenIdleWorkspaceOptions = {},
 ): Promise<OpenIdleWorkspaceResult<boolean>> {
   checkSelection(selection);
-  if (options.create === "new" && options.writable !== true)
+  const { name } = selection;
+  const { writable, create, signal, openTimeoutMs } = options;
+  if (create === "new" && writable !== true)
     throw new TypeError("Creating a workspace requires a writable handle");
-  options.signal?.throwIfAborted();
+  const snapshot: OpenIdleWorkspaceOptions = writable
+    ? { writable: true, create, scope: checkScope(options.scope, "all"), signal, openTimeoutMs }
+    : { writable: false, create: false, signal, openTimeoutMs };
+  signal?.throwIfAborted();
   const { openIdle } = await import("../idle-owner.js");
-  return openIdle(selection.name, options);
+  return openIdle(name, snapshot);
 }
 
 export async function deleteWorkspace(
@@ -184,9 +206,12 @@ export async function deleteWorkspace(
   options: DeleteWorkspaceOptions = {},
 ): Promise<DeleteWorkspaceResult> {
   checkSelection(selection);
-  options.signal?.throwIfAborted();
+  const { name } = selection;
+  const { beforeDelete, signal, openTimeoutMs } = options;
+  const scope = checkScope(options.scope, "all");
+  signal?.throwIfAborted();
   const { deleteIdle } = await import("./idle-maintenance.js");
-  return deleteIdle(selection.name, { ...options, scope: "all" });
+  return deleteIdle(name, { beforeDelete, signal, openTimeoutMs, scope });
 }
 
 /** @public Resets a workspace only if validation under the claim still finds it unreadable. */
@@ -195,11 +220,12 @@ export async function deleteUnreadableWorkspace(
   options: DeleteUnreadableOptions = {},
 ): Promise<DeleteUnreadableResult> {
   checkSelection(selection);
-  options.signal?.throwIfAborted();
-  if (options.scope !== undefined && options.scope !== "indexeddb" && options.scope !== "all")
-    throw new TypeError("Workspace reset scope must be indexeddb or all");
+  const { name } = selection;
+  const { signal, openTimeoutMs } = options;
+  const scope = checkScope(options.scope, "indexeddb");
+  signal?.throwIfAborted();
   const { deleteIdle } = await import("./idle-maintenance.js");
-  return deleteIdle(selection.name, { ...options, unreadableOnly: true });
+  return deleteIdle(name, { signal, openTimeoutMs, scope, unreadableOnly: true });
 }
 
 /** @public Exports raw IndexedDB records from an unreadable workspace without repairing or deleting them. */

@@ -186,7 +186,7 @@ async function abortBeforeHandoff(name: string, cancel: "abort" | "timeout"): Pr
 
 async function blockedDelete(
   name: string,
-  action: "standalone" | "handle" | "indexeddb",
+  action: "standalone" | "standalone-indexeddb" | "handle" | "indexeddb",
 ): Promise<void> {
   const workspace = await writer(name, "new");
   await workspace.writeFile("/file", "payload");
@@ -223,8 +223,10 @@ async function blockedDelete(
       "native blocking returns queued",
     );
     assert(hooks === 1, "hook ran once before native deletion");
+    const scope = action === "standalone-indexeddb" ? "indexeddb" : "all";
     assert(
-      (await openIdleWorkspace(selected(name), { writable: true, create: "new" })) === "busy",
+      (await openIdleWorkspace(selected(name), { writable: true, create: "new", scope })) ===
+        "busy",
       "recreation blocked until native settlement",
     );
     blocker.close();
@@ -239,12 +241,14 @@ async function blockedDelete(
 
 function beginDelete(
   name: string,
-  action: "standalone" | "handle" | "indexeddb",
+  action: "standalone" | "standalone-indexeddb" | "handle" | "indexeddb",
   workspace: WritableIdleWorkspace,
   options: { beforeDelete(): Promise<void> },
 ) {
   if (action === "handle") return workspace.delete(options);
   if (action === "indexeddb") return deleteUnreadableWorkspace(selected(name));
+  if (action === "standalone-indexeddb")
+    return deleteWorkspace(selected(name), { ...options, scope: "indexeddb" });
   return deleteWorkspace(selected(name), options);
 }
 
@@ -418,6 +422,10 @@ export function idleWorkspaceAdminCases(
     {
       label: "full deletion settles after native blocking",
       run: (name) => blockedDelete(name, "standalone"),
+    },
+    {
+      label: "IndexedDB-scoped deletion settles after native blocking",
+      run: (name) => blockedDelete(name, "standalone-indexeddb"),
     },
     {
       label: "rollback deletion settles after native blocking",
