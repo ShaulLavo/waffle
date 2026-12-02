@@ -21,19 +21,29 @@ import {
   type ReadlinkResult,
   type VolumeId,
 } from "../types.js";
+import { DiskfsAllocator, type AllocatorSnapshot } from "./allocator.js";
 import { CowBTree, MAX_TREE_HEIGHT, type BTreeStorage } from "./btree.js";
 import {
+  EXTENT_GROUP_DATA,
+  EXTENT_GROUP_METADATA,
   decodeDirEntry,
   decodeFileBlock,
   decodeInode,
   encodeDirEntry,
-  encodeExtentState,
   encodeInode,
   encodeOrphan,
   verifyDataBlock,
   type DiskInode,
+  type ExtentLocalityGroup,
+  type ExtentStateRecord,
   type ReceiptRecord,
 } from "./codec.js";
+import {
+  compactSparseExtents,
+  type CompactionOptions,
+  type CompactionResult,
+  type DiskfsCompactionHost,
+} from "./compaction.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
@@ -50,12 +60,18 @@ import {
   bytesToUuid,
   encodeSuperblockSlot,
   isAllZeroBytes,
-  packPbn,
   selectSuperblock,
   unpackPbn,
   type PhysicalRef,
   type SuperblockEnvelope,
 } from "./format.js";
+import {
+  resumeReclaimingExtents,
+  runBoundedTracingGc,
+  type DiskfsGcHost,
+  type GcMetrics,
+  type GcOptions,
+} from "./gc.js";
 import {
   KeyTag,
   decodeDirEntryName,
@@ -95,7 +111,6 @@ const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const DEFAULT_MAX_BLOCKS = BigInt(256 * BLOCKS_PER_EXTENT); // 2 GiB cap in Storage 1A
 const DEFAULT_NODE_CACHE_LIMIT = 256;
 const DEFAULT_DATA_CACHE_LIMIT = 128;
-const EXTENT_STATE_ACTIVE = 1;
 const SMALL_VOLUME_TREE_DEPTH = 8n;
 const SMALL_VOLUME_BLOCK_THRESHOLD = 4096n;
 
@@ -122,10 +137,8 @@ interface CommittedSnapshot {
   readonly nextIncarnation: bigint;
   readonly mutationSeq: bigint;
   readonly ownerEpoch: bigint;
-  readonly allocatedBlocks: bigint;
-  readonly highWaterMark: bigint;
+  readonly allocator: AllocatorSnapshot;
   readonly roots: DiskfsRoots;
-  readonly recordedExtents: ReadonlySet<number>;
   readonly openOrphanCount: number;
   readonly persistedStageCount: number;
 }
@@ -183,16 +196,16 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly disk: ExtentDisk;
   private readonly maxBlocks: bigint;
   private readonly btree: CowBTree;
+  private readonly allocator = new DiskfsAllocator();
   private readonly dataCache = new Map<bigint, Uint8Array>();
   private readonly dataCacheLimit: number;
   private readonly pendingBlocks = new Map<bigint, Uint8Array>();
   /** Extents physically created on disk (never removed on rollback). */
   private readonly provisionedExtents = new Set<number>();
-  /** Extents durably or currently recorded in `roots.extents` (rolled back with tree state). */
-  private readonly recordedExtents = new Set<number>();
   private readonly openRefs = new Map<InodeId, number>();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
+  private excludedAllocationExtents: ReadonlySet<number> | undefined;
 
   private activeSlot: 0 | 1;
   private commitSequence: bigint;
@@ -200,8 +213,6 @@ export class DiskfsDriver implements FilesystemDriver {
   private nextIncarnation: bigint;
   private mutationSeq: bigint;
   private ownerEpoch: bigint;
-  private allocatedBlocks: bigint;
-  private highWaterMark: bigint;
   private roots: DiskfsRoots;
   private openOrphanCount = 0;
   private persistedStageCount = 0;
@@ -237,8 +248,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.nextIncarnation = rootRecord.nextIncarnation;
     this.mutationSeq = rootRecord.mutationSeq;
     this.ownerEpoch = rootRecord.ownerEpoch;
-    this.allocatedBlocks = rootRecord.allocatedBlocks;
-    this.highWaterMark = rootRecord.highWaterMark;
     this.roots = cloneRoots(rootRecord.roots);
 
     const storage: BTreeStorage = {
@@ -249,7 +258,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.btree = new CowBTree(storage, {
       maxCachedPages: options.nodeCacheLimit ?? DEFAULT_NODE_CACHE_LIMIT,
     });
-    this.seedProvisionedExtents();
     this.committed = this.captureSnapshot();
   }
 
@@ -303,6 +311,7 @@ export class DiskfsDriver implements FilesystemDriver {
       effectiveReadOnly,
       options,
     );
+    await driver.initAllocatorFromRoots(rootRecord);
 
     if (!effectiveReadOnly) {
       await driver.runCrashRecovery();
@@ -374,7 +383,47 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   get currentAllocatedBlocks(): bigint {
-    return this.allocatedBlocks;
+    return this.allocator.currentAllocatedBlocks;
+  }
+
+  get freeBlockCount(): bigint {
+    return this.allocator.freeBlockCount;
+  }
+
+  get reservedMetadataBlockCount(): number {
+    return this.allocator.reservedMetadataCount;
+  }
+
+  listExtentStates(): readonly ExtentStateRecord[] {
+    return this.allocator.listExtents();
+  }
+
+  /** Run one bounded tracing GC cycle (§7.4), reclaiming unreachable blocks, tails, and empty extents. */
+  async collectGarbage(options: GcOptions = {}): Promise<GcMetrics> {
+    this.assertWritable();
+    return this.runSerializedCommit(() => {
+      this.assertWritable();
+      return runBoundedTracingGc(this.gcHost(), options);
+    });
+  }
+
+  /** Relocate live blocks out of sparse extents into locality-grouped extents and reclaim empty extents (§7.4). */
+  async compact(options: CompactionOptions = {}): Promise<CompactionResult> {
+    this.assertWritable();
+    return this.runSerializedCommit(() => {
+      this.assertWritable();
+      return compactSparseExtents(this.compactionHost(), options);
+    });
+  }
+
+  /** Perform a lightweight no-reuse commit rotating the older superblock slot (§7.4). */
+  async rotateFallbackSlot(): Promise<void> {
+    this.assertWritable();
+    await this.runSerializedCommit(async () => {
+      this.assertWritable();
+      this.dirty = true;
+      await this.commitInternal();
+    });
   }
 
   async lookup(
@@ -576,8 +625,8 @@ export class DiskfsDriver implements FilesystemDriver {
         fileBlocksRoot: this.roots.fileBlocks,
         pinnedPending,
         btree: pinnedBtree,
-        minAllocatedBlocks: this.allocatedBlocks,
-        minHighWaterMark: this.highWaterMark,
+        minAllocatedBlocks: this.allocator.currentAllocatedBlocks,
+        minHighWaterMark: this.allocator.currentHighWaterMark,
       });
       return {
         inode: node.ino,
@@ -885,14 +934,56 @@ export class DiskfsDriver implements FilesystemDriver {
     return inc;
   }
 
-  private seedProvisionedExtents(): void {
-    const extentCount = Number(
-      (this.allocatedBlocks + BigInt(BLOCKS_PER_EXTENT - 1)) / BigInt(BLOCKS_PER_EXTENT),
+  private async initAllocatorFromRoots(rootRecord: RootRecord): Promise<void> {
+    await this.allocator.loadFromTrees(
+      this.btree,
+      rootRecord.roots.extents,
+      rootRecord.roots.freeIntervals,
+      rootRecord.roots.reservedIntervals,
+      rootRecord.allocatedBlocks,
+      rootRecord.highWaterMark,
     );
-    for (let e = 0; e < extentCount; e++) {
-      this.provisionedExtents.add(e);
-      this.recordedExtents.add(e);
+    for (const ext of this.allocator.listExtents()) {
+      this.provisionedExtents.add(ext.extentId);
     }
+    this.committed = this.captureSnapshot();
+  }
+
+  private gcHost(): DiskfsGcHost {
+    return {
+      disk: this.disk,
+      btree: this.btree,
+      allocator: this.allocator,
+      activeSlot: this.activeSlot,
+      workingRoots: this.roots,
+      committedRoots: this.committed.roots,
+      pendingBlocks: this.pendingBlocks,
+      pinnedRevisions: this.revisions.values(),
+      readRawBlock: (pbn) => this.readRawBlock(pbn),
+      markDirty: () => {
+        this.dirty = true;
+      },
+      commitDurable: () => this.commitInternal(),
+      rotateFallbackSlot: async () => {
+        this.dirty = true;
+        await this.commitInternal();
+      },
+      onExtentReclaimed: (extentId) => {
+        this.provisionedExtents.delete(extentId);
+      },
+    };
+  }
+
+  private compactionHost(): DiskfsCompactionHost {
+    return {
+      ...this.gcHost(),
+      roots: this.roots,
+      withOpRollback: (fn) => this.withOpRollback(fn),
+      setExcludedAllocationExtents: (extents) => {
+        this.excludedAllocationExtents = extents;
+      },
+      allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
+    };
   }
 
   /**
@@ -905,15 +996,11 @@ export class DiskfsDriver implements FilesystemDriver {
       : SMALL_VOLUME_TREE_DEPTH;
   }
 
-  /** Blocks reserved for commitInternal() (RootRecord + unrecorded extent tree inserts). */
+  /** Blocks reserved for commitInternal() (RootRecord + allocator tree metadata updates). */
   private commitMetadataReserveBlocks(): bigint {
     if (this.inRecovery || this.inCommit) return 0n;
-    const maxExtAfterRoot = Number((this.allocatedBlocks + 1n) / BigInt(BLOCKS_PER_EXTENT));
-    let unrecorded = 0;
-    for (let ext = 0; ext <= maxExtAfterRoot; ext++) {
-      if (!this.recordedExtents.has(ext)) unrecorded++;
-    }
-    return 1n + BigInt(unrecorded) * this.treeOpDepth();
+    const base = this.allocator.freeBlockCount > 0n ? 4n : 2n;
+    return base;
   }
 
   /**
@@ -929,6 +1016,14 @@ export class DiskfsDriver implements FilesystemDriver {
     const recoveryReserve = 3n * depth + items * 4n * depth;
     const totalReserve = recoveryReserve + this.commitMetadataReserveBlocks();
     return this.maxBlocks > totalReserve ? this.maxBlocks - totalReserve : 0n;
+  }
+
+  private collectPinnedPendingPbns(): Set<bigint> {
+    const out = new Set<bigint>();
+    for (const rev of this.revisions.values()) {
+      for (const pbn of rev.pinnedPending.keys()) out.add(pbn);
+    }
+    return out;
   }
 
   private minPinnedAllocation(): {
@@ -952,10 +1047,8 @@ export class DiskfsDriver implements FilesystemDriver {
       nextIncarnation: this.nextIncarnation,
       mutationSeq: this.mutationSeq,
       ownerEpoch: this.ownerEpoch,
-      allocatedBlocks: this.allocatedBlocks,
-      highWaterMark: this.highWaterMark,
+      allocator: this.allocator.captureSnapshot(),
       roots: cloneRoots(this.roots),
-      recordedExtents: new Set(this.recordedExtents),
       openOrphanCount: this.openOrphanCount,
       persistedStageCount: this.persistedStageCount,
     };
@@ -970,20 +1063,14 @@ export class DiskfsDriver implements FilesystemDriver {
     this.nextIncarnation = snap.nextIncarnation;
     this.mutationSeq = snap.mutationSeq;
     this.ownerEpoch = snap.ownerEpoch;
-    if (!this.publicationFaulted) {
-      const pinnedFloor = this.minPinnedAllocation();
-      this.allocatedBlocks =
-        snap.allocatedBlocks > pinnedFloor.allocatedBlocks
-          ? snap.allocatedBlocks
-          : pinnedFloor.allocatedBlocks;
-      this.highWaterMark =
-        snap.highWaterMark > pinnedFloor.highWaterMark
-          ? snap.highWaterMark
-          : pinnedFloor.highWaterMark;
-    }
+    const pinnedFloor = this.minPinnedAllocation();
+    this.allocator.restoreSnapshot(snap.allocator, {
+      preserveHighWater: this.publicationFaulted,
+      minAllocatedBlocks: pinnedFloor.allocatedBlocks,
+      minHighWaterMark: pinnedFloor.highWaterMark,
+      pinnedPbns: this.collectPinnedPendingPbns(),
+    });
     this.roots = cloneRoots(snap.roots);
-    this.recordedExtents.clear();
-    for (const ext of snap.recordedExtents) this.recordedExtents.add(ext);
     this.openOrphanCount = snap.openOrphanCount;
     this.persistedStageCount = snap.persistedStageCount;
     // Invalidate live stages whose uncommitted creation/appends just rolled back!
@@ -1012,6 +1099,7 @@ export class DiskfsDriver implements FilesystemDriver {
       } else {
         this.committed = this.captureSnapshot();
       }
+      await resumeReclaimingExtents(this.gcHost());
     } finally {
       this.inRecovery = false;
     }
@@ -1022,10 +1110,8 @@ export class DiskfsDriver implements FilesystemDriver {
     const savedNextIno = this.nextIno;
     const savedNextInc = this.nextIncarnation;
     const savedMutSeq = this.mutationSeq;
-    const savedAlloc = this.allocatedBlocks;
-    const savedHwm = this.highWaterMark;
+    const savedAllocator = this.allocator.captureSnapshot();
     const savedDirty = this.dirty;
-    const savedRecorded = new Set(this.recordedExtents);
     const savedOrphanCount = this.openOrphanCount;
     const savedStageCount = this.persistedStageCount;
     const savedPendingKeys = new Set(this.pendingBlocks.keys());
@@ -1037,16 +1123,14 @@ export class DiskfsDriver implements FilesystemDriver {
       this.nextIno = savedNextIno;
       this.nextIncarnation = savedNextInc;
       this.mutationSeq = savedMutSeq;
-      if (!this.publicationFaulted) {
-        const pinnedFloor = this.minPinnedAllocation();
-        this.allocatedBlocks =
-          savedAlloc > pinnedFloor.allocatedBlocks ? savedAlloc : pinnedFloor.allocatedBlocks;
-        this.highWaterMark =
-          savedHwm > pinnedFloor.highWaterMark ? savedHwm : pinnedFloor.highWaterMark;
-      }
+      const pinnedFloor = this.minPinnedAllocation();
+      this.allocator.restoreSnapshot(savedAllocator, {
+        preserveHighWater: this.publicationFaulted,
+        minAllocatedBlocks: pinnedFloor.allocatedBlocks,
+        minHighWaterMark: pinnedFloor.highWaterMark,
+        pinnedPbns: this.collectPinnedPendingPbns(),
+      });
       this.dirty = savedDirty;
-      this.recordedExtents.clear();
-      for (const ext of savedRecorded) this.recordedExtents.add(ext);
       this.openOrphanCount = savedOrphanCount;
       this.persistedStageCount = savedStageCount;
       for (const pbn of Array.from(this.pendingBlocks.keys())) {
@@ -1065,28 +1149,31 @@ export class DiskfsDriver implements FilesystemDriver {
     return res;
   }
 
-  private async reservePbn(): Promise<bigint> {
-    if (this.allocatedBlocks >= this.effectiveBlockLimit()) {
-      throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
+  private async ensureExtentProvisioned(
+    extentId: number,
+    group: ExtentLocalityGroup,
+  ): Promise<void> {
+    if (!this.provisionedExtents.has(extentId)) {
+      await this.disk.provisionExtent(extentId);
+      this.provisionedExtents.add(extentId);
     }
-    const linearBlock = this.allocatedBlocks;
-    const extent = Number(linearBlock / BigInt(BLOCKS_PER_EXTENT));
-    const block = Number(linearBlock % BigInt(BLOCKS_PER_EXTENT));
-    if (!this.provisionedExtents.has(extent)) {
-      await this.disk.provisionExtent(extent);
-      this.provisionedExtents.add(extent);
-    }
-    this.allocatedBlocks++;
-    const pbn = packPbn({ extent, block });
-    if (pbn + 1n > this.highWaterMark) this.highWaterMark = pbn + 1n;
-    return pbn;
+    this.allocator.registerExtent(extentId, group);
+  }
+
+  private async reservePbn(group: ExtentLocalityGroup): Promise<bigint> {
+    return this.allocator.allocatePbn(
+      { group, excludeExtents: this.excludedAllocationExtents },
+      this.effectiveBlockLimit(),
+      this.maxBlocks,
+      (extId, extGroup) => this.ensureExtentProvisioned(extId, extGroup),
+    );
   }
 
   private async allocateBlock(bytes: Uint8Array, incarnation: bigint): Promise<PhysicalRef> {
     if (bytes.byteLength !== BLOCK_SIZE) {
       throw new VfsErrnoError(Errno.EINVAL, "Allocated block must be 4 KiB");
     }
-    const pbn = await this.reservePbn();
+    const pbn = await this.reservePbn(EXTENT_GROUP_METADATA);
     const copy = new Uint8Array(bytes);
     this.pendingBlocks.set(pbn, copy);
     const checksum = crc32(copy, 0, BLOCK_SIZE - 4);
@@ -1097,7 +1184,7 @@ export class DiskfsDriver implements FilesystemDriver {
     if (bytes.byteLength !== BLOCK_SIZE) {
       throw new VfsErrnoError(Errno.EINVAL, "Data block must be 4 KiB");
     }
-    const pbn = await this.reservePbn();
+    const pbn = await this.reservePbn(EXTENT_GROUP_DATA);
     const copy = new Uint8Array(bytes);
     this.pendingBlocks.set(pbn, copy);
     const dataCrc = crc32(copy, 0, BLOCK_SIZE);
@@ -1148,47 +1235,37 @@ export class DiskfsDriver implements FilesystemDriver {
     return raw !== undefined;
   }
 
-  private async ensureAllExtentsRecorded(): Promise<void> {
-    while (true) {
-      if (this.allocatedBlocks >= this.effectiveBlockLimit()) {
-        throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
-      }
-      const maxExt = Number(this.allocatedBlocks / BigInt(BLOCKS_PER_EXTENT));
-      const missing: number[] = [];
-      for (let ext = 0; ext <= maxExt; ext++) {
-        if (!this.recordedExtents.has(ext)) missing.push(ext);
-      }
-      if (missing.length === 0) return;
-      await this.recordMissingExtents(missing);
-    }
-  }
-
-  private async recordMissingExtents(missing: readonly number[]): Promise<void> {
-    for (const ext of missing) {
-      if (!this.provisionedExtents.has(ext)) {
-        await this.disk.provisionExtent(ext);
-        this.provisionedExtents.add(ext);
-      }
-      this.roots.extents = await this.btree.put(
-        this.roots.extents,
-        encodeU64Key(KeyTag.EXTENT, BigInt(ext)),
-        encodeExtentState({
-          extentId: ext,
-          allocatedBlocks: 0,
-          liveBlocks: 0,
-          state: EXTENT_STATE_ACTIVE,
-        }),
-      );
-      this.recordedExtents.add(ext);
-    }
-  }
-
   private async commitInternal(): Promise<void> {
     this.inCommit = true;
     try {
-      await this.ensureAllExtentsRecorded();
+      // Break free-tree self-recursion (§7.4): whenever free intervals exist, replenish reserved
+      // metadata pool R BEFORE entering metadata serialization mode so serializing `freeIntervals`
+      // never recursively allocates from the dirty free tree!
+      const scratchNeed = Math.min(16, Number(this.treeOpDepth()) + 4);
+      if (this.allocator.freeBlockCount > 0n) {
+        const reserveTarget = scratchNeed + 4;
+        await this.allocator.replenishMetadataReserve(
+          reserveTarget,
+          this.effectiveBlockLimit(),
+          this.maxBlocks,
+          (extId, extGroup) => this.ensureExtentProvisioned(extId, extGroup),
+        );
+      }
+      this.allocator.beginMetadataSerialization(scratchNeed, this.excludedAllocationExtents);
+      let rootPbn: bigint;
       const rootInc = this.allocIncarnation();
-      const rootPbn = await this.reservePbn();
+      try {
+        if (this.allocator.isDirty || this.roots.extents.pbn === NULL_PHYSICAL_REF.pbn) {
+          const serialized = await this.allocator.serializeAllocatorTrees(this.btree);
+          this.roots.extents = serialized.extents;
+          this.roots.freeIntervals = serialized.freeIntervals;
+          this.roots.reservedIntervals = serialized.reservedIntervals;
+        }
+        rootPbn = await this.reservePbn(EXTENT_GROUP_METADATA);
+      } finally {
+        this.allocator.endMetadataSerialization();
+      }
+
       const rootRecord: RootRecord = {
         version: FORMAT_MAJOR_V1,
         incarnation: rootInc,
@@ -1196,8 +1273,8 @@ export class DiskfsDriver implements FilesystemDriver {
         nextIncarnation: this.nextIncarnation,
         mutationSeq: this.mutationSeq,
         ownerEpoch: this.ownerEpoch,
-        allocatedBlocks: this.allocatedBlocks,
-        highWaterMark: this.highWaterMark,
+        allocatedBlocks: this.allocator.currentAllocatedBlocks,
+        highWaterMark: this.allocator.currentHighWaterMark,
         roots: cloneRoots(this.roots),
       };
       const rootPage = encodeRootRecord(rootRecord);
@@ -1220,7 +1297,7 @@ export class DiskfsDriver implements FilesystemDriver {
         blockSize: BLOCK_SIZE,
         extentSize: EXTENT_SIZE,
         compatFeatures: SUPPORTED_COMPAT_FEATURES,
-        highWaterMark: this.highWaterMark,
+        highWaterMark: this.allocator.currentHighWaterMark,
         roCompatFeatures: SUPPORTED_RO_COMPAT_FEATURES,
         incompatFeatures: SUPPORTED_INCOMPAT_FEATURES,
         lifecycle: LifecycleState.ACTIVE,

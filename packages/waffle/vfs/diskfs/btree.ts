@@ -449,6 +449,19 @@ export class CowBTree {
     return cur[0]!.ref;
   }
 
+  /** Collect every leaf entry in the tree in key order. */
+  async scanAll(root: PhysicalRef): Promise<BTreeEntry[]> {
+    const out: BTreeEntry[] = [];
+    let afterKey: Uint8Array | undefined;
+    while (true) {
+      const batch = await this.scanPrefix(root, new Uint8Array(0), afterKey, 128);
+      out.push(...batch);
+      if (batch.length < 128) break;
+      afterKey = batch[batch.length - 1]!.key;
+    }
+    return out;
+  }
+
   /** Collect every physical PBN referenced by the tree (used by Storage 1B tracing GC). */
   async traceNodePbns(root: PhysicalRef, visit: (ref: PhysicalRef) => void): Promise<void> {
     if (root.pbn === NULL_PBN) return;
@@ -750,6 +763,86 @@ export class CowBTree {
     const ref = await this.storage.allocateAndWriteNode(page, incarnation);
     this.cacheNode(ref, node);
     return ref;
+  }
+
+  /**
+   * Bounded iterative traversal visiting every live metadata node (and leaf entries) in a B+tree
+   * for §7.4 tracing GC. Validates every node's CRC-32 and incarnation via loadNode().
+   */
+  async visitAllNodes(
+    root: PhysicalRef,
+    onNode: (ref: PhysicalRef, leafEntries?: readonly BTreeEntry[]) => Promise<void> | void,
+  ): Promise<number> {
+    if (root.pbn === NULL_PBN) return 0;
+    let visited = 0;
+    const stack: { readonly ref: PhysicalRef; readonly depth: number }[] = [
+      { ref: root, depth: 0 },
+    ];
+    while (stack.length > 0) {
+      const top = stack.pop()!;
+      if (top.depth >= MAX_TREE_HEIGHT) {
+        throw new CorruptDiskError("CORRUPT_DISK", "B+tree height limit exceeded during trace");
+      }
+      const node = await this.loadNode(top.ref);
+      visited++;
+      if (node.kind === "leaf") {
+        await onNode(top.ref, node.entries);
+        continue;
+      }
+      await onNode(top.ref, undefined);
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push({ ref: node.children[i]!.ref, depth: top.depth + 1 });
+      }
+    }
+    return visited;
+  }
+
+  /**
+   * Relocate every B+tree metadata node located in `targetExtents` via CoW rewrite (for §7.4
+   * sparse-extent compaction). Unchanged subtrees outside `targetExtents` are preserved in place.
+   */
+  async rewriteNodesInExtents(
+    root: PhysicalRef,
+    targetExtents: ReadonlySet<number>,
+  ): Promise<{ readonly root: PhysicalRef; readonly relocatedNodes: number }> {
+    if (root.pbn === NULL_PBN || targetExtents.size === 0) {
+      return { root, relocatedNodes: 0 };
+    }
+    const res = await this.rewriteRecursive(root, targetExtents, 0);
+    return { root: res.ref, relocatedNodes: res.relocated };
+  }
+
+  private async rewriteRecursive(
+    ref: PhysicalRef,
+    targetExtents: ReadonlySet<number>,
+    depth: number,
+  ): Promise<{ readonly ref: PhysicalRef; readonly changed: boolean; readonly relocated: number }> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height limit exceeded during compaction");
+    }
+    const node = await this.loadNode(ref);
+    const inTarget = targetExtents.has(unpackPbn(ref.pbn).extent);
+    if (node.kind === "leaf") {
+      if (!inTarget) return { ref, changed: false, relocated: 0 };
+      const rewritten = await this.writeNode(node);
+      return { ref: rewritten, changed: true, relocated: 1 };
+    }
+    let anyChildChanged = false;
+    let relocated = 0;
+    const nextChildren: InternalChild[] = [];
+    for (const child of node.children) {
+      const childRes = await this.rewriteRecursive(child.ref, targetExtents, depth + 1);
+      relocated += childRes.relocated;
+      if (childRes.changed) anyChildChanged = true;
+      nextChildren.push({ key: child.key, ref: childRes.ref });
+    }
+    if (!inTarget && !anyChildChanged) return { ref, changed: false, relocated: 0 };
+    const rewritten = await this.writeNode({
+      kind: "internal",
+      level: node.level,
+      children: nextChildren,
+    });
+    return { ref: rewritten, changed: true, relocated: relocated + 1 };
   }
 
   private cacheNode(ref: PhysicalRef, node: BTreeNode): void {
