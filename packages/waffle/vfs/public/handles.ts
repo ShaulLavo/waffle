@@ -603,7 +603,9 @@ export class PublicRootedHandle implements RootedFilesystem {
               ctx.parent.ino,
               ctx.leaf,
             );
-            if (options.durability === "durable") durableCommit = updated.receipt;
+          }
+          if (options.durability === "durable" && updated.durableCommitted) {
+            durableCommit = updated.durableWatermark ?? updated.receipt;
           }
           return this.buildPublication(
             options.operation,
@@ -699,7 +701,9 @@ export class PublicRootedHandle implements RootedFilesystem {
               ctx.parent.ino,
               ctx.leaf,
             );
-            if (options.durability === "durable") durableCommit = updated.receipt;
+          }
+          if (options.durability === "durable" && updated.durableCommitted) {
+            durableCommit = updated.durableWatermark ?? updated.receipt;
           }
           return this.buildPublication(
             options.operation,

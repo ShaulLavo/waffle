@@ -91,7 +91,9 @@ import {
   applyDiskfsReplaceSymlinkWithReceipt,
   applyDiskfsUnpublishSealedTree,
   bootstrapDiskfsVolume,
+  finalizeDiskfsPublicCommit,
   restoreDiskfsArchiveMetadata,
+  type DiskfsPublicCommitMeta,
   type DiskfsPublicOpResult,
   type DiskfsPublishTreeOptions,
   type DiskfsReplaceContentOptions,
@@ -814,7 +816,7 @@ export class DiskfsDriver implements FilesystemDriver {
     parentIno: InodeId,
     name: Uint8Array,
     options: DiskfsReplaceContentOptions,
-  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
     return this.runDiskfsPublicOp(
       options.durable !== false,
       () => {
@@ -837,7 +839,7 @@ export class DiskfsDriver implements FilesystemDriver {
     name: Uint8Array,
     targetBytes: Uint8Array,
     options: DiskfsReplaceSymlinkOptions,
-  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
     return this.runDiskfsPublicOp(options.durable !== false, () =>
       applyDiskfsReplaceSymlinkWithReceipt(this.stageHost(), parentIno, name, targetBytes, options),
     );
@@ -849,7 +851,7 @@ export class DiskfsDriver implements FilesystemDriver {
     name: Uint8Array,
     source: TmpfsDriver,
     options: DiskfsPublishTreeOptions,
-  ): Promise<DiskfsPublicOpResult & { readonly receipt: CommitReceipt }> {
+  ): Promise<DiskfsPublicOpResult & DiskfsPublicCommitMeta> {
     return this.runDiskfsPublicOp(options.durable !== false, () =>
       applyDiskfsPublishSealedTree(this.stageHost(), parentIno, name, source, options),
     );
@@ -860,44 +862,36 @@ export class DiskfsDriver implements FilesystemDriver {
     parentIno: InodeId,
     name: Uint8Array,
     options: DiskfsUnpublishTreeOptions,
-  ): Promise<{
-    readonly mutationSeq: bigint;
-    readonly targetIno: InodeId;
-    readonly removed: EntryVersion;
-    readonly receipt: CommitReceipt;
-  }> {
+  ): Promise<
+    {
+      readonly mutationSeq: bigint;
+      readonly targetIno: InodeId;
+      readonly removed: EntryVersion;
+    } & DiskfsPublicCommitMeta
+  > {
     return this.runDiskfsPublicOp(true, () =>
       applyDiskfsUnpublishSealedTree(this.stageHost(), parentIno, name, options),
     );
   }
 
-  private runDiskfsPublicOp<
-    T extends {
-      readonly mutationSeq: bigint;
-      readonly replayed?: boolean;
-      readonly replayedDurable?: boolean;
-      readonly replayedCommit?: bigint;
-    },
-  >(
+  private runDiskfsPublicOp<T extends { readonly mutationSeq: bigint }>(
     durable: boolean,
     fn: () => Promise<T>,
     onCommitted?: () => void,
-  ): Promise<T & { readonly receipt: CommitReceipt }> {
+  ): Promise<T & DiskfsPublicCommitMeta> {
     this.assertWritable();
     return this.runSerializedCommit(async () => {
       this.assertWritable();
       const res = await this.withOpRollback(fn);
-      const receipt: CommitReceipt =
-        res.replayed && (!durable || res.replayedDurable)
-          ? {
-              kind: "durable",
-              volume: this.volumeId,
-              commit: res.replayedCommit ?? this.commitSequence,
-              throughMutation: res.mutationSeq,
-            }
-          : await this.finishPublicDiskfsCommit(durable);
+      const meta = await finalizeDiskfsPublicCommit(
+        this.volumeId,
+        this.commitSequence,
+        durable,
+        res,
+        (d) => this.finishPublicDiskfsCommit(d),
+      );
       onCommitted?.();
-      return { ...res, receipt };
+      return { ...res, ...meta };
     });
   }
 

@@ -6,6 +6,7 @@ import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
   ROOT_CALLER,
+  type CommitReceipt,
   type DirectoryCursor,
   type EntryVersion,
   type InodeId,
@@ -265,6 +266,42 @@ export interface DiskfsPublicOpResult {
   readonly replayed?: boolean;
   readonly replayedDurable?: boolean;
   readonly replayedCommit?: bigint;
+}
+
+export interface DiskfsPublicCommitMeta {
+  readonly receipt: CommitReceipt;
+  readonly durableCommitted: boolean;
+  readonly durableWatermark?: CommitReceipt;
+}
+
+export async function finalizeDiskfsPublicCommit(
+  volumeId: string,
+  commitSequence: bigint,
+  durable: boolean,
+  res: {
+    readonly mutationSeq: bigint;
+    readonly replayed?: boolean;
+    readonly replayedDurable?: boolean;
+    readonly replayedCommit?: bigint;
+  },
+  finishCommit: (durable: boolean) => Promise<CommitReceipt>,
+): Promise<DiskfsPublicCommitMeta> {
+  const skipCommit = Boolean(res.replayed && (!durable || res.replayedDurable));
+  const durableCommitted = durable && !skipCommit;
+  const committed: CommitReceipt = skipCommit
+    ? {
+        kind: "durable",
+        volume: volumeId,
+        commit: res.replayedCommit ?? commitSequence,
+        throughMutation: res.mutationSeq,
+      }
+    : await finishCommit(durable);
+  const receipt = res.replayed ? { ...committed, throughMutation: res.mutationSeq } : committed;
+  return {
+    receipt,
+    durableCommitted,
+    ...(durableCommitted ? { durableWatermark: committed } : {}),
+  };
 }
 
 /**

@@ -1970,12 +1970,25 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         durability: "durable",
       });
       expect(durSym.receipt.kind).toBe("durable");
+      // Snapshot raw disk IMMEDIATELY after symlink retry (before any subsequent commit!)
+      const symCrashDriver = await DiskfsDriver.open(env.disks.get(longVolId)!.cloneAfterCrash(), {
+        readOnly: true,
+        volumeId: longVolId,
+      });
+      expect(await symCrashDriver.reconcile("vis-to-dur-sym", new Uint8Array(0))).toBeDefined();
+      await symCrashDriver.release();
 
       const stVis1 = await root.stageFile();
       await stVis1.write(enc.encode("vis-payload"));
       await stVis1.finish();
-      await root.replaceContent("target", stVis1, {
+      const visContent = await root.replaceContent("target", stVis1, {
         operation: "vis-to-dur-content",
+        durability: "visible",
+      });
+      // Interleave another visible op before durable retry to verify mutation number matches persisted receipt!
+      await root.replaceSymlink("interleaved-vis", "target", {
+        operation: "vis-interleaved",
+        exclusive: true,
         durability: "visible",
       });
       const stVis2 = await root.stageFile();
@@ -1986,13 +1999,12 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         durability: "durable",
       });
       expect(durContent.receipt.kind).toBe("durable");
-      // Snapshot raw disk BEFORE dispose() (no syncBeforeRelease!) to prove durable retries flushed immediately!
-      const crashSnapshot = env.disks.get(longVolId)!.cloneAfterCrash();
-      const crashDriver = await DiskfsDriver.open(crashSnapshot, {
+      expect(durContent.mutation).toBe(visContent.mutation);
+      expect(durContent.receipt.throughMutation).toBe(visContent.mutation);
+      const crashDriver = await DiskfsDriver.open(env.disks.get(longVolId)!.cloneAfterCrash(), {
         readOnly: true,
         volumeId: longVolId,
       });
-      expect(await crashDriver.reconcile("vis-to-dur-sym", new Uint8Array(0))).toBeDefined();
       expect(await crashDriver.reconcile("vis-to-dur-content", new Uint8Array(0))).toBeDefined();
       await crashDriver.release();
       await root.close();
