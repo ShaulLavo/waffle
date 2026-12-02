@@ -1,0 +1,55 @@
+export {
+  CanonicalOfd,
+  FD_FLAG_CLOEXEC,
+  FD_RIGHTS_ALL,
+  FD_RIGHT_IOCTL,
+  FD_RIGHT_LOCK,
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
+  KernelPipeEnd,
+  MAX_OPEN_FDS_PER_PROCESS,
+  ProcessFdTable,
+  STATUS_FLAG_NONBLOCK,
+  createKernelPipe,
+  type AncillaryDescriptor,
+  type CanonicalOfdResource,
+  type KernelSocketResource,
+  type ProcessFdEntry,
+} from "./ofd.js";
+export {
+  KernelProcessTable,
+  type CreateProcessOptions,
+  type KernelProcessState,
+} from "./process-table.js";
+export {
+  KernelPtyEndpoint,
+  KernelPtyManager,
+  KernelPtyPair,
+  TermiosIFlag,
+  TermiosLFlag,
+  TermiosOFlag,
+  defaultTermios,
+  type KernelPtySignalCallback,
+  type PtyWinsize,
+  type TermiosState,
+} from "./pty.js";
+export {
+  POLL_ALWAYS_REPORTED,
+  PollEvent,
+  ReadinessNotifier,
+  pollDescriptors,
+  type PollResult,
+  type PollTarget,
+} from "./readiness.js";
+export {
+  SCM_MAX_FD,
+  SocketShutdownHow,
+  UnixSocketEndpoint,
+  UnixSocketRegistry,
+  type UnixSocketMessage,
+} from "./unix-socket.js";

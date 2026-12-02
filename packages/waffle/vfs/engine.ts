@@ -7,6 +7,11 @@ import {
   validateEntryName,
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
+import {
+  captureMountAncestorAnchors,
+  reconstructCanonicalDirPath,
+  stepMountDotDot,
+} from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
 import {
@@ -29,7 +34,6 @@ import {
   createRootedHandle,
   openFusedRevisionStream,
   verifyAnchorChain,
-  type EntryAnchor,
   type FusedReadStream,
   type RootedHost,
   type RootedRegistration,
@@ -344,39 +348,27 @@ export class VfsEngine {
     readonly procfs?: ProcfsDriver;
     readonly devfs?: DevfsDriver;
   }): Promise<void> {
-    const installed: MountId[] = [];
-    const install = async (opts: MountDriverOptions) => {
-      const info = await this.mount(opts);
-      installed.push(info.id);
-    };
-    try {
-      await install({
-        at: "/",
-        driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }),
-      });
-      await install({
+    const plan: MountDriverOptions[] = [
+      { at: "/", driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }) },
+      {
         at: "/tmp",
         driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o1777 }),
         createMountPoint: true,
-      });
-      await install({
+      },
+      {
         at: "/run",
         driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }),
         createMountPoint: true,
-      });
-      if (options?.procfs) {
-        await install({ at: "/proc", driver: options.procfs, createMountPoint: true });
-      }
-      if (options?.devfs) {
-        await install({ at: "/dev", driver: options.devfs, createMountPoint: true });
-      }
+      },
+    ];
+    if (options?.procfs) plan.push({ at: "/proc", driver: options.procfs, createMountPoint: true });
+    if (options?.devfs) plan.push({ at: "/dev", driver: options.devfs, createMountPoint: true });
+    const installed: MountId[] = [];
+    try {
+      for (const spec of plan) installed.push((await this.mount(spec)).id);
     } catch (err) {
       for (let i = installed.length - 1; i >= 0; i--) {
-        try {
-          await this.unmount(installed[i]!, { detach: true });
-        } catch {
-          // Best-effort reverse-order unwind on partial boot failure.
-        }
+        await this.unmount(installed[i]!, { detach: true }).catch(() => {});
       }
       throw err;
     }
@@ -445,7 +437,7 @@ export class VfsEngine {
     const binding = options.binding ?? "entry";
     const anchors =
       binding === "entry"
-        ? await this.captureAncestorAnchors(resolved.mount, resolved.inode.ino, caller)
+        ? await captureMountAncestorAnchors(resolved.mount, resolved.inode.ino, caller)
         : undefined;
     this.retainMountRef(resolved.mount.id);
     resolved.mount.driver.retainOpen(resolved.inode.ino);
@@ -597,6 +589,85 @@ export class VfsEngine {
     if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EACCES, "Not a regular file");
     checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
     return toPathStat(target.inode, target.entryVersion);
+  }
+
+  /** Create a real `"socket"` inode at `rawPath` for AF_UNIX `bind()` (throws EADDRINUSE if exists). */
+  async createSocketNode(
+    rawPath: Uint8Array,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
+    return this.runSerializedMutation(async () => {
+      const { mount, parent, leaf, trailingSlash } = await this.resolveParentAndLeaf(
+        rawPath,
+        this.unconfinedPolicy(this.requireRootMount(), caller, true),
+      );
+      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
+      if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
+      checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+      const attrs = computeCreationAttributes(caller, parent, 0o777, "socket");
+      try {
+        const applied = await mount.driver.apply(caller, {
+          kind: "create",
+          parent: parent.ino,
+          name: leaf,
+          nodeKind: "socket",
+          mode: attrs.mode,
+          uid: attrs.uid,
+          gid: attrs.gid,
+          exclusive: true,
+          expectParentRevision: parent.dirRevision,
+        });
+        const inode = applied.inode!;
+        await this.emitMutationAndInvalidate({
+          mountId: mount.id,
+          driver: mount.driver,
+          mutation: applied.mutationSeq,
+          kind: "create",
+          entryKind: "socket",
+          file: inode.fileIdentity,
+          inode: inode.ino,
+          parentInode: parent.ino,
+          name: leaf,
+        });
+        return { fsId: mount.driverRef.fsId, ino: inode.ino };
+      } catch (err) {
+        if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
+          throw new VfsErrnoError(Errno.EADDRINUSE, "Socket path already exists");
+        }
+        throw err;
+      }
+    });
+  }
+
+  /** Resolve a pathname to an existing `"socket"` inode identity `(fsId, ino)` for AF_UNIX `connect()`. */
+  async resolveSocketNode(
+    rawPath: Uint8Array,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
+    const target = await this.resolveExisting(
+      rawPath,
+      this.unconfinedPolicy(this.requireRootMount(), caller, true),
+    );
+    if (target.inode.kind !== "socket") {
+      throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
+    }
+    checkInodeAccess(caller, target.inode, ACCESS_READ | ACCESS_WRITE, target.mount.flags);
+    return { fsId: target.mount.driverRef.fsId, ino: target.inode.ino };
+  }
+
+  /** Resolve a directory path (verifying `+x` search access) to its canonical absolute byte path. */
+  async resolveDirectoryPath(
+    rawPath: Uint8Array,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<Uint8Array> {
+    const target = await this.resolveExisting(
+      rawPath,
+      this.unconfinedPolicy(this.requireRootMount(), caller, true),
+    );
+    if (target.inode.kind !== "directory")
+      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+    checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
+    return reconstructCanonicalDirPath(target.mount, target.inode.ino);
   }
 
   /** Sync every mounted filesystem. */
@@ -1201,56 +1272,12 @@ export class VfsEngine {
     };
   }
 
-  private async captureAncestorAnchors(
-    mount: MountNode,
-    targetInode: InodeId,
-    caller: CallerContext,
-  ): Promise<readonly EntryAnchor[]> {
-    const anchors: EntryAnchor[] = [];
-    const visited = new Set<InodeId>();
-    let cur = targetInode;
-    while (!visited.has(cur) && cur !== mount.rootInode) {
-      visited.add(cur);
-      const parentLink = await mount.driver.getDirectoryParent(cur);
-      if (!parentLink) break;
-      const found = await mount.driver.lookup(caller, parentLink.parent, parentLink.name);
-      if (!found || found.inode.ino !== cur) {
-        throw new VfsErrnoError(Errno.ESTALE, "Root directory moved during binding");
-      }
-      anchors.push({
-        parent: parentLink.parent,
-        name: parentLink.name,
-        expectedEntryVersion: found.entryVersion,
-        expectedInode: cur,
-      });
-      cur = parentLink.parent;
-    }
-    return anchors;
-  }
-
-  private async stepDotDot(
+  private stepDotDot(
     mount: MountNode,
     inode: InodeId,
     policy: ResolvePolicy,
   ): Promise<{ readonly mount: MountNode; readonly inode: InodeId }> {
-    let curMount = mount;
-    let curInode = inode;
-    while (curInode === curMount.rootInode) {
-      if (curMount === policy.rootMount && curInode === policy.rootDir) {
-        return { mount: curMount, inode: curInode };
-      }
-      if (!curMount.parentMount || curMount.coveredInode === undefined || policy.confineToMount) {
-        return { mount: curMount, inode: curInode };
-      }
-      curInode = curMount.coveredInode;
-      curMount = curMount.parentMount;
-    }
-    if (curMount === policy.rootMount && curInode === policy.rootDir) {
-      return { mount: curMount, inode: curInode };
-    }
-    const parentLink = await curMount.driver.getDirectoryParent(curInode);
-    if (!parentLink) return { mount: curMount, inode: curInode };
-    return { mount: curMount, inode: parentLink.parent };
+    return stepMountDotDot(mount, inode, policy.rootMount, policy.rootDir, policy.confineToMount);
   }
 
   private async resolveParentAndLeaf(

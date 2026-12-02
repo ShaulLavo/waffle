@@ -28,9 +28,19 @@ let nextFdId = 1n;
 export interface VfsOpenFile {
   readonly ofdId: bigint;
   readonly mountId: MountId;
+  readonly fsId: string;
   readonly inode: InodeId;
+  readonly access: OpenOptions["access"];
+  readonly ptyHandle?: DevfsPtyHandle;
   stat(): Promise<InodeStat>;
-  read(into: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  read(
+    into: Uint8Array,
+    options?: {
+      readonly offset?: bigint;
+      readonly nonBlock?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<number>;
   /**
    * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
    * across all frames so concurrent reads/writes never interleave offsets or split revisions.
@@ -39,9 +49,20 @@ export interface VfsOpenFile {
     maxBytes: number,
     chunkSize: number,
     onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
-    options?: { readonly offset?: bigint; readonly signal?: AbortSignal },
+    options?: {
+      readonly offset?: bigint;
+      readonly nonBlock?: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<number>;
-  write(bytes: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  write(
+    bytes: Uint8Array,
+    options?: {
+      readonly offset?: bigint;
+      readonly nonBlock?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<number>;
   /**
    * Multi-frame write serializing per-inode/OFD mutations across all frames: chooses append
    * placement once, streams bounded chunks without a whole-write buffer, preserves truthful
@@ -49,7 +70,12 @@ export interface VfsOpenFile {
    */
   writeFramed(
     pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
-    options?: { readonly offset?: bigint; readonly stageBuffer?: Uint8Array },
+    options?: {
+      readonly offset?: bigint;
+      readonly stageBuffer?: Uint8Array;
+      readonly nonBlock?: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
@@ -224,7 +250,10 @@ export function createOpenFileHandle(
   return {
     ofdId: shared.id,
     mountId: shared.mount.id,
+    fsId: shared.mount.fsId,
     inode: shared.inode,
+    access: shared.access,
+    ...(shared.ptyHandle ? { ptyHandle: shared.ptyHandle } : {}),
     stat: () =>
       withInFlight(async () => {
         const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -236,7 +265,7 @@ export function createOpenFileHandle(
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
       // PTY endpoints are full-duplex streams; bypass the file-offset queue.
-      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.read(into));
+      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.read(into, opts));
       if (opts?.offset !== undefined) {
         return withInFlight(() => readFromOfd(shared, caller, into, opts.offset!));
       }
@@ -256,7 +285,7 @@ export function createOpenFileHandle(
       if (maxBytes <= 0 || chunkSize <= 0) return Promise.resolve(0);
       if (shared.ptyHandle) {
         return withInFlight(() =>
-          readPtyFramed(shared.ptyHandle!, Math.min(maxBytes, chunkSize), onChunk),
+          readPtyFramed(shared.ptyHandle!, Math.min(maxBytes, chunkSize), onChunk, opts),
         );
       }
       if (opts?.offset !== undefined) {
@@ -293,7 +322,7 @@ export function createOpenFileHandle(
       if (shared.access === "read") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
       }
-      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes));
+      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes, opts));
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
@@ -315,7 +344,7 @@ export function createOpenFileHandle(
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
       }
       if (shared.ptyHandle) {
-        return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame));
+        return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame, opts));
       }
       const stageBuf = opts?.stageBuffer;
       if (opts?.offset !== undefined) {
@@ -446,9 +475,10 @@ async function readPtyFramed(
   pty: DevfsPtyHandle,
   cap: number,
   onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
 ): Promise<number> {
   const buf = new Uint8Array(cap);
-  const n = await pty.read(buf);
+  const n = await pty.read(buf, opts);
   if (n > 0) await onChunk(buf.subarray(0, n), true);
   return n;
 }
@@ -551,12 +581,13 @@ async function streamFromOfdLoop(
 async function writePtyFramed(
   pty: DevfsPtyHandle,
   pullFrame: () => Promise<Uint8Array | undefined>,
+  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
 ): Promise<number> {
   let total = 0;
   while (true) {
     const chunk = await pullFrame();
     if (!chunk || chunk.byteLength === 0) break;
-    total += await pty.write(chunk);
+    total += await pty.write(chunk, opts);
   }
   return total;
 }
