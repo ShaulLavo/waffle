@@ -1312,29 +1312,37 @@ function createSerializedReaddirIterator(
 ): AsyncIterator<readonly DirectoryEntry[]> {
   let innerIter: AsyncIterator<readonly DirectoryEntry[]> | undefined;
   let closed = false;
-  const pullOnePage = (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
-    if (!innerIter) {
-      innerIter = inner.readdir(path, options)[Symbol.asyncIterator]();
-      openIterators.add(innerIter);
-    }
-    return innerIter.next();
-  };
-  const closeIter = async (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
-    if (closed) return { value: undefined, done: true };
-    closed = true;
-    if (!innerIter) return { value: undefined, done: true };
+  const detachAndCloseInner = async (): Promise<void> => {
+    if (!innerIter) return;
     const it = innerIter;
     innerIter = undefined;
     openIterators.delete(it);
     await it.return?.().catch(() => {});
+  };
+  const pullOnePage = async (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
+    if (closed) return { value: undefined, done: true };
+    if (!innerIter) {
+      innerIter = inner.readdir(path, options)[Symbol.asyncIterator]();
+      openIterators.add(innerIter);
+    }
+    try {
+      const step = await innerIter.next();
+      if (step.done || closed) await detachAndCloseInner();
+      return closed ? { value: undefined, done: true } : step;
+    } catch (err) {
+      await detachAndCloseInner();
+      throw err;
+    }
+  };
+  const closeIter = async (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
+    closed = true;
+    await detachAndCloseInner();
     return { value: undefined, done: true };
   };
   return {
-    async next(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
-      if (closed) return { value: undefined, done: true };
-      const step = await runOp(pullOnePage);
-      if (step.done) await closeIter();
-      return step;
+    next(): Promise<IteratorResult<readonly DirectoryEntry[]>> {
+      if (closed) return Promise.resolve({ value: undefined, done: true });
+      return runOp(pullOnePage);
     },
     return: closeIter,
     async throw(err?: unknown): Promise<IteratorResult<readonly DirectoryEntry[]>> {

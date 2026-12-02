@@ -177,7 +177,8 @@ function assertValidSymlinkTargetSyntax(linkPath: string, target: string): void 
   if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
     throw new VfsErrnoError(Errno.EINVAL, `Invalid symlink target at '${linkPath}'`);
   }
-  if (target.startsWith("/")) {
+  const parsed = parseBytePath(encodeBytePath(target));
+  if (parsed.absolute) {
     throw new VfsErrnoError(
       Errno.EPERM,
       `Absolute symlink target '${target}' at '${linkPath}' escapes sealed generation closure`,
@@ -812,7 +813,13 @@ export class WpkgGenerationManager {
   ): Promise<void> {
     const genPrefix = parseBytePath(encodeBytePath(genPath)).components;
     const resolved = Array.from(parseBytePath(encodeBytePath(sym.path)).components.slice(0, -1));
-    const parsedInitial = parseBytePath(encodeBytePath(sym.target));
+    let parsedInitial: ReturnType<typeof parseBytePath>;
+    try {
+      parsedInitial = parseBytePath(encodeBytePath(sym.target));
+    } catch {
+      reasons.push(`symlink-invalid-target:${sym.path}`);
+      return;
+    }
     if (parsedInitial.absolute) {
       reasons.push(`symlink-escapes-generation:${sym.path}`);
       return;
