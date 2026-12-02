@@ -1,4 +1,5 @@
-import { joinPathComponents } from "./bytes.js";
+import { joinPathComponents, validateEntryName } from "./bytes.js";
+import type { DevfsDriver } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
   ACCESS_EXEC,
@@ -6,16 +7,19 @@ import {
   checkInodeAccess,
   computeCreationAttributes,
 } from "./permissions.js";
-import type { EntryAnchor } from "./rooted.js";
-import type {
-  CallerContext,
-  FilesystemDriver,
-  InodeId,
-  InodeRecord,
-  MountFlags,
-  MountId,
+import type { ProcfsDriver } from "./procfs.js";
+import { verifyAnchorChain, type EntryAnchor, type RootedRegistration } from "./rooted.js";
+import { TmpfsDriver, type TmpfsBudget } from "./tmpfs.js";
+import {
+  SYMLOOP_MAX,
+  type CallerContext,
+  type FilesystemDriver,
+  type InodeId,
+  type InodeRecord,
+  type MountFlags,
+  type MountId,
 } from "./types.js";
-import type { MutationWatchEvent } from "./watch.js";
+import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
 /** Minimal structural mount view used by pure mount-tree walk helpers. */
 export interface WalkableMountNode {
@@ -166,4 +170,138 @@ export async function createSocketInodeInParent(
     }
     throw err;
   }
+}
+
+/** Build the default ephemeral mount table plan (`/`, `/tmp`, `/run`, optional `/proc` and `/dev`). */
+export function buildDefaultEphemeralMounts(
+  tmpfsBudget: TmpfsBudget,
+  options?: { readonly procfs?: ProcfsDriver; readonly devfs?: DevfsDriver },
+): readonly {
+  readonly at: string;
+  readonly driver: FilesystemDriver;
+  readonly createMountPoint?: boolean;
+}[] {
+  const plan: {
+    readonly at: string;
+    readonly driver: FilesystemDriver;
+    readonly createMountPoint?: boolean;
+  }[] = [
+    { at: "/", driver: new TmpfsDriver({ budget: tmpfsBudget, rootMode: 0o755 }) },
+    {
+      at: "/tmp",
+      driver: new TmpfsDriver({ budget: tmpfsBudget, rootMode: 0o1777 }),
+      createMountPoint: true,
+    },
+    {
+      at: "/run",
+      driver: new TmpfsDriver({ budget: tmpfsBudget, rootMode: 0o755 }),
+      createMountPoint: true,
+    },
+  ];
+  if (options?.procfs) plan.push({ at: "/proc", driver: options.procfs, createMountPoint: true });
+  if (options?.devfs) plan.push({ at: "/dev", driver: options.devfs, createMountPoint: true });
+  return plan;
+}
+
+/** Revalidate all active entry-bound rooted handles for `driver`, expiring any whose anchor chain broke. */
+export async function revalidateEntryRootsForDriver(
+  entryBoundRoots: Set<RootedRegistration>,
+  mounts: ReadonlyMap<MountId, { readonly driver: FilesystemDriver; readonly detached: boolean }>,
+  watches: VfsWatchManager,
+  driver: FilesystemDriver,
+): Promise<void> {
+  if (entryBoundRoots.size === 0) return;
+  for (const reg of Array.from(entryBoundRoots)) {
+    if (reg.isClosed()) {
+      entryBoundRoots.delete(reg);
+      continue;
+    }
+    const mount = mounts.get(reg.mountId);
+    if (!mount || mount.detached) {
+      reg.markExpired();
+      watches.expireOwner(reg.ownerToken, "replaced");
+      entryBoundRoots.delete(reg);
+      continue;
+    }
+    if (mount.driver !== driver || !reg.anchors) continue;
+    try {
+      await verifyAnchorChain(mount.driver, reg.anchors, reg.caller);
+    } catch {
+      reg.markExpired();
+      watches.expireOwner(reg.ownerToken, "replaced");
+      entryBoundRoots.delete(reg);
+    }
+  }
+}
+
+/** Create an intermediate directory during recursive `mkdir -p` walk. */
+export async function createIntermediateDirectory(params: {
+  readonly mountId: MountId;
+  readonly driver: FilesystemDriver;
+  readonly flags: MountFlags;
+  readonly parent: InodeRecord;
+  readonly name: Uint8Array;
+  readonly mode: number;
+  readonly caller: CallerContext;
+  readonly emitMutation: (event: MutationWatchEvent) => Promise<void>;
+}): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
+  validateEntryName(params.name);
+  checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
+  const attrs = computeCreationAttributes(params.caller, params.parent, params.mode, "directory");
+  const applied = await params.driver.apply(params.caller, {
+    kind: "create",
+    parent: params.parent.ino,
+    name: params.name,
+    nodeKind: "directory",
+    mode: attrs.mode,
+    uid: attrs.uid,
+    gid: attrs.gid,
+    exclusive: true,
+    expectParentRevision: params.parent.dirRevision,
+  });
+  const created = applied.inode!;
+  await params.emitMutation({
+    mountId: params.mountId,
+    driver: params.driver,
+    mutation: applied.mutationSeq,
+    kind: "create",
+    entryKind: "directory",
+    file: created.fileIdentity,
+    inode: created.ino,
+    parentInode: params.parent.ino,
+    name: params.name,
+  });
+  return { inode: created, entryVersion: applied.entryVersion! };
+}
+
+/** Traverse stacked child mounts attached to `inode`, enforcing confinement and loop bounds. */
+export async function traverseMountedChildren<
+  M extends WalkableMountNode & {
+    readonly id: MountId;
+    readonly children: ReadonlyMap<InodeId, M>;
+  },
+>(
+  mount: M,
+  inode: InodeRecord,
+  entryVersion: string,
+  caller: CallerContext,
+  confineToMount: boolean,
+  onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void,
+): Promise<{ readonly mount: M; readonly inode: InodeRecord; readonly entryVersion: string }> {
+  let curMount = mount;
+  let curInode = inode;
+  let curVersion = entryVersion;
+  let hops = 0;
+  while (curMount.children.has(curInode.ino)) {
+    if (confineToMount) {
+      throw new VfsErrnoError(Errno.EXDEV, "Rooted filesystem cannot cross mount boundary");
+    }
+    hops++;
+    if (hops > SYMLOOP_MAX) throw new VfsErrnoError(Errno.ELOOP, "Mount stack loop");
+    curMount = curMount.children.get(curInode.ino)!;
+    onMountVisit?.(curMount.driver.kind);
+    curInode = await curMount.driver.getattr(caller, curMount.rootInode);
+    curVersion = `mount:${curMount.id}:${curMount.rootInode.toString(16)}`;
+  }
+  return { mount: curMount, inode: curInode, entryVersion: curVersion };
 }

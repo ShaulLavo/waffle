@@ -8,10 +8,14 @@ import {
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
+  buildDefaultEphemeralMounts,
   captureMountAncestorAnchors,
+  createIntermediateDirectory,
   createSocketInodeInParent,
   reconstructCanonicalDirPath,
+  revalidateEntryRootsForDriver,
   stepMountDotDot,
+  traverseMountedChildren,
 } from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
@@ -36,14 +40,13 @@ import {
   createRootedHandle,
   followPublishFinalSymlinks,
   openFusedRevisionStream,
-  verifyAnchorChain,
   type FusedReadStream,
   type RootedHost,
   type RootedPublishContext,
   type RootedRegistration,
   type VfsRootedFilesystem,
 } from "./rooted.js";
-import { TmpfsBudget, TmpfsDriver } from "./tmpfs.js";
+import { TmpfsBudget } from "./tmpfs.js";
 import {
   ROOT_CALLER,
   SYMLOOP_MAX,
@@ -363,21 +366,7 @@ export class VfsEngine {
     readonly procfs?: ProcfsDriver;
     readonly devfs?: DevfsDriver;
   }): Promise<void> {
-    const plan: MountDriverOptions[] = [
-      { at: "/", driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }) },
-      {
-        at: "/tmp",
-        driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o1777 }),
-        createMountPoint: true,
-      },
-      {
-        at: "/run",
-        driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }),
-        createMountPoint: true,
-      },
-    ];
-    if (options?.procfs) plan.push({ at: "/proc", driver: options.procfs, createMountPoint: true });
-    if (options?.devfs) plan.push({ at: "/dev", driver: options.devfs, createMountPoint: true });
+    const plan = buildDefaultEphemeralMounts(this.tmpfsBudget, options);
     const installed: MountId[] = [];
     try {
       for (const spec of plan) installed.push((await this.mount(spec)).id);
@@ -817,29 +806,8 @@ export class VfsEngine {
     return reg;
   }
 
-  private async revalidateEntryBoundRoots(driver: FilesystemDriver): Promise<void> {
-    if (this.entryBoundRoots.size === 0) return;
-    for (const reg of Array.from(this.entryBoundRoots)) {
-      if (reg.isClosed()) {
-        this.entryBoundRoots.delete(reg);
-        continue;
-      }
-      const mount = this.mounts.get(reg.mountId);
-      if (!mount || mount.detached) {
-        reg.markExpired();
-        this.watches.expireOwner(reg.ownerToken, "replaced");
-        this.entryBoundRoots.delete(reg);
-        continue;
-      }
-      if (mount.driver !== driver || !reg.anchors) continue;
-      try {
-        await verifyAnchorChain(mount.driver, reg.anchors, reg.caller);
-      } catch {
-        reg.markExpired();
-        this.watches.expireOwner(reg.ownerToken, "replaced");
-        this.entryBoundRoots.delete(reg);
-      }
-    }
+  private revalidateEntryBoundRoots(driver: FilesystemDriver): Promise<void> {
+    return revalidateEntryRootsForDriver(this.entryBoundRoots, this.mounts, this.watches, driver);
   }
 
   private ofdHost(): OfdHost {
@@ -1171,13 +1139,16 @@ export class VfsEngine {
       const found = await curMount.driver.lookup(policy.caller, curInode, comp);
       if (!found) {
         if (policy.createMissingDirsMode !== undefined) {
-          const created = await this.createIntermediateDir(
-            curMount,
-            curRecord,
-            comp,
-            policy.createMissingDirsMode,
-            policy.caller,
-          );
+          const created = await createIntermediateDirectory({
+            mountId: curMount.id,
+            driver: curMount.driver,
+            flags: curMount.flags,
+            parent: curRecord,
+            name: comp,
+            mode: policy.createMissingDirsMode,
+            caller: policy.caller,
+            emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
+          });
           curInode = created.inode.ino;
           curRecord = created.inode;
           curEntryVersion = created.entryVersion;
@@ -1223,11 +1194,13 @@ export class VfsEngine {
         continue;
       }
 
-      const crossed = await this.crossMountedChildren(
+      const crossed = await traverseMountedChildren(
         curMount,
         found.inode,
         found.entryVersion,
-        policy,
+        policy.caller,
+        policy.confineToMount,
+        policy.onMountVisit,
       );
       if (policy.createMissingDirsMode !== undefined && crossed.inode.kind !== "directory") {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
@@ -1250,70 +1223,6 @@ export class VfsEngine {
       trailingSlash: requireFinalDir,
       ...(curImageLease ? { imageLease: curImageLease } : {}),
     };
-  }
-
-  private async createIntermediateDir(
-    mount: MountNode,
-    parent: InodeRecord,
-    name: Uint8Array,
-    mode: number,
-    caller: CallerContext,
-  ): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
-    validateEntryName(name);
-    checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-    const attrs = computeCreationAttributes(caller, parent, mode, "directory");
-    const applied = await mount.driver.apply(caller, {
-      kind: "create",
-      parent: parent.ino,
-      name,
-      nodeKind: "directory",
-      mode: attrs.mode,
-      uid: attrs.uid,
-      gid: attrs.gid,
-      exclusive: true,
-      expectParentRevision: parent.dirRevision,
-    });
-    const created = applied.inode!;
-    await this.emitMutationAndInvalidate({
-      mountId: mount.id,
-      driver: mount.driver,
-      mutation: applied.mutationSeq,
-      kind: "create",
-      entryKind: "directory",
-      file: created.fileIdentity,
-      inode: created.ino,
-      parentInode: parent.ino,
-      name,
-    });
-    return { inode: created, entryVersion: applied.entryVersion! };
-  }
-
-  private async crossMountedChildren(
-    mount: MountNode,
-    inode: InodeRecord,
-    entryVersion: string,
-    policy: ResolvePolicy,
-  ): Promise<{
-    readonly mount: MountNode;
-    readonly inode: InodeRecord;
-    readonly entryVersion: string;
-  }> {
-    let curMount = mount;
-    let curInode = inode;
-    let curVersion = entryVersion;
-    let hops = 0;
-    while (curMount.children.has(curInode.ino)) {
-      if (policy.confineToMount) {
-        throw new VfsErrnoError(Errno.EXDEV, "Rooted filesystem cannot cross mount boundary");
-      }
-      hops++;
-      if (hops > SYMLOOP_MAX) throw new VfsErrnoError(Errno.ELOOP, "Mount stack loop");
-      curMount = curMount.children.get(curInode.ino)!;
-      policy.onMountVisit?.(curMount.driver.kind);
-      curInode = await curMount.driver.getattr(policy.caller, curMount.rootInode);
-      curVersion = `mount:${curMount.id}:${curMount.rootInode.toString(16)}`;
-    }
-    return { mount: curMount, inode: curInode, entryVersion: curVersion };
   }
 
   private async computeEntryVersionForDir(
