@@ -1,7 +1,15 @@
 /** @compileFixture Built and executed by node-wasi-descriptors.test.ts. */
 import assert from "node:assert/strict";
 import { WASI } from "node:wasi";
-import { constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DescriptorTable, OpenDescription } from "../../core/descriptors.js";
@@ -187,11 +195,37 @@ function checkSyncOpenRejection(f: ReturnType<typeof fixture>, root: string) {
   assert.deepEqual(f.descriptors.inheritable(), descriptors);
 }
 
+function checkDirectoryOpenWithoutOdirectory(f: ReturnType<typeof fixture>, root: string) {
+  mkdirSync(join(root, "sub"));
+  writeFileSync(join(root, "sub", "child.txt"), "ok");
+  const encoder = new TextEncoder();
+  const dirName = encoder.encode("sub");
+  f.bytes().set(dirName, 256);
+  // Open directory without O_DIRECTORY and without FD_FILESTAT_GET.
+  const dirRights = 1n << 13n;
+  const childRights = 2n;
+  assert.equal(
+    f.call("path_open", 3, 0, 256, dirName.length, 0, dirRights, childRights, 0, 128),
+    0,
+  );
+  const dirFd = f.view().getUint32(128, true);
+  assert.equal(f.descriptors.get(dirFd)?.resource.kind, "directory");
+  assert.equal(f.descriptors.kind(dirFd), 4);
+  const childName = encoder.encode("child.txt");
+  f.bytes().set(childName, 256);
+  assert.equal(f.call("path_open", dirFd, 0, 256, childName.length, 0, childRights, 0n, 0, 132), 0);
+  const childFd = f.view().getUint32(132, true);
+  assert.equal(f.descriptors.get(childFd)?.resource.kind, "file");
+  assert.equal(f.call("fd_close", childFd), 0);
+  assert.equal(f.call("fd_close", dirFd), 0);
+}
+
 const root = mkdtempSync(join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-node-wasi-"));
 writeFileSync(join(root, "data"), "file-data");
 const f = fixture(root);
 try {
   checkSyncOpenRejection(f, root);
+  checkDirectoryOpenWithoutOdirectory(f, root);
   const probe = f.open();
   const nativeFd = nodeWasiDescriptor(f.descriptors.get(probe));
   assert.notEqual(nativeFd, undefined);

@@ -70,6 +70,27 @@ function descriptorArgumentIndices(name: string): readonly number[] {
   return [];
 }
 
+function isOpenedNativeDirectory(
+  views: () => ReturnType<typeof memoryViews>,
+  fdstatGet: ((...args: number[]) => number) | undefined,
+  fd: number,
+  outPtr: number,
+  oflags: number,
+): boolean {
+  if ((oflags & 2) !== 0) return true;
+  if (!fdstatGet) return false;
+  const bytes = views().bytes();
+  if (bytes.length < 24) return false;
+  const top = (bytes.length - 24) & ~7;
+  const at = outPtr + 4 <= top ? top : 0;
+  const saved = bytes.slice(at, at + 24);
+  try {
+    return fdstatGet(fd, at) === 0 && views().view().getUint8(at) === 3;
+  } finally {
+    views().bytes().set(saved, at);
+  }
+}
+
 /** One guest namespace owns both process capabilities and private Node WASI handles. Native
  * numbers never escape path_open or enter fd_renumber: even a reused native handle cannot alias
  * a pipe, and closing/replacing a guest binding releases only its own open description. */
@@ -132,9 +153,10 @@ export function installNodeWasiDescriptors(
       args[0] = directory;
       const result = original.path_open!(...args);
       if (result !== 0) return result;
-      const ptr = args[8]!;
+      const ptr = args[8]! >>> 0;
       const fd = views().view().getUint32(ptr, true);
-      const opened = description(fd, (args[4]! & 2) !== 0, flags);
+      const isDir = isOpenedNativeDirectory(views, original.fd_fdstat_get, fd, ptr, args[4]!);
+      const opened = description(fd, isDir, flags);
       try {
         const guest = descriptors.add(opened, {
           rightsBase: BigInt(args[5]!),
