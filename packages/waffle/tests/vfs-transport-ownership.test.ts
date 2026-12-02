@@ -1496,6 +1496,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         create: true,
         truncate: true,
       });
+      const epochBefore4M = sup.currentNamespaceEpoch;
       rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
       postRawRequest(ctrl, rawCh.port2, 2, VfsOpcode.WRITE, fullFd, fullBytes, LANE_PAYLOAD_BYTES);
       for (let seq = 2; seq <= fullBytes / LANE_PAYLOAD_BYTES; seq++) {
@@ -1505,8 +1506,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
             Atomics.load(ctrl, WORD_FRAME_SEQ) === seq,
         );
         if (seq === 2 || seq === fullBytes / LANE_PAYLOAD_BYTES) {
-          // Even right before the 64th (final) frame, file size is STILL 0 (zero partial publication)!
+          // Even right before the 64th (final) frame, file size is STILL 0 and zero publications occurred!
           expect((await gPeer.stat("/full-4mib.bin")).size).toBe(0n);
+          expect(sup.currentNamespaceEpoch).toBe(epochBefore4M);
           expect(disp.activeScratchBytes).toBe(fullBytes);
         }
         rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
@@ -1523,6 +1525,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
       expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(0);
       expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(fullBytes));
+      // Exactly ONE publication (namespaceEpoch increments by exactly 1 across all 64 frames!)
+      expect(sup.currentNamespaceEpoch).toBe(epochBefore4M + 1);
       expect((await gPeer.stat("/full-4mib.bin")).size).toBe(BigInt(fullBytes));
       expect(disp.activeScratchBytes).toBe(0);
       const tailByte = new Uint8Array(1);
