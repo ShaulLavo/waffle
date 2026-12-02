@@ -64,6 +64,7 @@ export interface StageCommitOptions {
   readonly sealed?: boolean;
   readonly opId?: string;
   readonly fingerprint?: Uint8Array;
+  readonly linkChainTag?: string;
 }
 
 export interface DiskfsStageHost {
@@ -152,6 +153,9 @@ export function computeStageBindingDigest(
     hashLengthPrefixedString(h, options.expectEntry.entry);
     hashLengthPrefixedString(h, options.expectEntry.content);
     hashLengthPrefixedString(h, options.expectEntry.metadata);
+  }
+  if (options.linkChainTag) {
+    hashLengthPrefixedString(h, options.linkChainTag);
   }
   hashU64(h, stage.size);
   h.update(stage.contentHash.digest());
@@ -361,9 +365,10 @@ export async function applyStageCommitMutations(
   host.onStageRemoved();
   const mutSeq = host.nextMutationSeq();
   const record = host.toRecord(node);
+  const bareEntry = host.formatEntryVersion(parentIno, entrySeq);
   const entryVersion: EntryVersion = {
     file: record.fileIdentity,
-    entry: host.formatEntryVersion(parentIno, entrySeq),
+    entry: options.linkChainTag ? `${bareEntry}${options.linkChainTag}` : bareEntry,
     content: record.contentVersion,
     metadata: record.metadataVersion,
   };
@@ -484,14 +489,7 @@ export async function recordOperationReceipt(
   const key = encodeOpIdKey(opId);
   const existing = await host.btree.get(host.roots.receipts, key);
   if (existing) {
-    const rec = decodeReceipt(existing);
-    if (
-      !bytesEqual(rec.fingerprint, fingerprint) ||
-      !bytesEqual(rec.bindingDigest, bindingDigest)
-    ) {
-      throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId fingerprint mismatch");
-    }
-    return;
+    throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId already committed");
   }
   host.roots.receipts = await host.btree.put(
     host.roots.receipts,

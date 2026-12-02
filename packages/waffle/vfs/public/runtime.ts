@@ -23,7 +23,11 @@ import {
   type SyncResult,
   type VolumeId,
 } from "../types.js";
-import { PublicRootedHandle, getOwnedRootedInternals } from "./handles.js";
+import {
+  PublicRootedHandle,
+  getOwnedRootedInternals,
+  reconcileOperationOnDriver,
+} from "./handles.js";
 import type {
   Filesystem,
   FilesystemRuntimeOptions,
@@ -249,14 +253,8 @@ export async function createVfsRuntime(
         if (stored) return { status: "committed", receipt: stored };
         const driver = driversByVolumeId.get(volume);
         if (!driver) return { status: "unknown", reason: "unavailable" };
-        const rootInfo = engine!.listMounts().find((m) => m.volume === volume);
-        if (!rootInfo) return { status: "unknown", reason: "unavailable" };
-        const root = await filesystem.root(rootInfo.at);
-        try {
-          return await root.reconcile(operation);
-        } finally {
-          await root.close();
-        }
+        // Query the volume's driver directly so stacked mounts at the same path cannot shadow it!
+        return reconcileOperationOnDriver(volume, driver, operation);
       },
     };
 
@@ -364,28 +362,7 @@ export async function createVfsRuntime(
           }
           openRoots.clear();
           supervisor!.terminateOwner("Runtime disposed");
-          // Unmount non-diskfs child mounts deepest-first BEFORE draining diskfs volumes!
-          const nonDiskMounts = engine!
-            .listMounts()
-            .filter((m) => m.type !== "diskfs")
-            .toSorted((a, b) => b.at.byteLength - a.at.byteLength);
-          for (const info of nonDiskMounts) {
-            try {
-              await engine!.unmount(info.id, { detach: true });
-            } catch {
-              // Best-effort cleanup during dispose
-            }
-          }
-          if (coordinator) {
-            await coordinator.drainAndReleaseAll();
-          }
-          for (const info of engine!.listMounts().toReversed()) {
-            try {
-              await engine!.unmount(info.id, { detach: true });
-            } catch {
-              // Best-effort cleanup during dispose
-            }
-          }
+          await unmountAllDeepestFirst(engine!, coordinator);
         } finally {
           activeRuntimeGuard = false;
         }
@@ -393,9 +370,8 @@ export async function createVfsRuntime(
     };
   } catch (err) {
     if (engine) {
-      await bestEffortUnmountAll(engine, installedNonDiskMountIds.toReversed());
-    }
-    if (coordinator) {
+      await unmountAllDeepestFirst(engine, coordinator).catch(() => undefined);
+    } else if (coordinator) {
       await coordinator.drainAndReleaseAll().catch(() => undefined);
     }
     supervisor?.terminateOwner("Runtime bootstrap failed");
@@ -404,9 +380,31 @@ export async function createVfsRuntime(
   }
 }
 
-async function bestEffortUnmountAll(engine: VfsEngine, ids: readonly string[]): Promise<void> {
-  for (const id of ids) {
-    await engine.unmount(id, { detach: true }).catch(() => undefined);
+/**
+ * Unmount every active mount (both diskfs and non-diskfs, including interleaved hierarchies like
+ * diskfs `/` -> tmpfs `/bridge` -> diskfs `/bridge/nested`) strictly deepest-first so no parent
+ * mount ever fails `EBUSY` and every diskfs lease drains and releases cleanly.
+ */
+async function unmountAllDeepestFirst(
+  engine: VfsEngine,
+  coordinator: VolumeCoordinator | undefined,
+): Promise<void> {
+  const ordered = engine
+    .listMounts()
+    .map((info, idx) => ({ info, idx }))
+    .toSorted((a, b) => b.info.at.byteLength - a.info.at.byteLength || b.idx - a.idx);
+  for (const { info } of ordered) {
+    try {
+      if (coordinator && (await coordinator.unmountMountById(info.id, { detach: true }))) {
+        continue;
+      }
+      await engine.unmount(info.id, { detach: true });
+    } catch {
+      // Best-effort cleanup across remaining mounts
+    }
+  }
+  if (coordinator) {
+    await coordinator.drainAndReleaseAll();
   }
 }
 

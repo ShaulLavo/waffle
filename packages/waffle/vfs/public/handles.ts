@@ -450,6 +450,13 @@ export class PublicRootedHandle implements RootedFilesystem {
         if (ctx.trailingSlash) {
           throw new VfsErrnoError(Errno.EINVAL, "replaceFile target cannot have trailing slash");
         }
+        // Re-check stage state INSIDE the serialized mutation lock so concurrent replaceFile/replaceContent cannot double-consume!
+        if (stageState.state !== "finished" && stageState.state !== "sealed") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `replaceFile requires a finished or sealed FileStage (current: ${stageState.state})`,
+          );
+        }
         const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag);
         if (stageState.diskfsDriver && stageState.diskfsHandle) {
           const committed = await stageState.diskfsDriver.commitFileStage(
@@ -462,12 +469,13 @@ export class PublicRootedHandle implements RootedFilesystem {
               ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
               ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
               ...(sealedStage ? { sealed: true } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
               opId: options.operation,
               durable: options.durability === "durable",
             },
           );
           stageState.state = "consumed";
-          const version = wrapEntryVersion(committed.entryVersion, ctx.linkChainTag);
+          const version = committed.entryVersion;
           await ctx.emitMutation(
             "create",
             "file",
@@ -558,6 +566,13 @@ export class PublicRootedHandle implements RootedFilesystem {
         if (ctx.trailingSlash) {
           throw new VfsErrnoError(Errno.EINVAL, "replaceContent target cannot have trailing slash");
         }
+        // Re-check stage state INSIDE the serialized mutation lock so concurrent publications cannot double-consume!
+        if (stageState.state !== "finished") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `replaceContent requires a finished FileStage (current: ${stageState.state})`,
+          );
+        }
         const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag);
         if (stageState.diskfsDriver && stageState.diskfsHandle) {
           const updated = await stageState.diskfsDriver.replaceContentFromStage(
@@ -568,12 +583,13 @@ export class PublicRootedHandle implements RootedFilesystem {
               ...(expectEntry !== undefined ? { expectEntry } : {}),
               ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
               ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
               opId: options.operation,
               durable: options.durability === "durable",
             },
           );
           stageState.state = "consumed";
-          const version = wrapEntryVersion(updated.entryVersion, ctx.linkChainTag);
+          const version = updated.entryVersion;
           await ctx.emitMutation(
             "modify",
             "file",
@@ -661,11 +677,12 @@ export class PublicRootedHandle implements RootedFilesystem {
             {
               ...(options.exclusive !== undefined ? { exclusive: options.exclusive } : {}),
               ...(expectEntry !== undefined ? { expectEntry } : {}),
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
               opId: options.operation,
               durable: options.durability === "durable",
             },
           );
-          const version = wrapEntryVersion(updated.entryVersion, ctx.linkChainTag);
+          const version = updated.entryVersion;
           await ctx.emitMutation(
             "create",
             "symlink",
@@ -757,6 +774,12 @@ export class PublicRootedHandle implements RootedFilesystem {
       path,
       { followFinalSymlink: false },
       async (ctx) => {
+        if (sealed.state !== "sealed") {
+          throw new VfsErrnoError(
+            Errno.EINVAL,
+            `SealedTree cannot publish in state ${sealed.state}`,
+          );
+        }
         if (ctx.driver instanceof DiskfsDriver) {
           const pub = await ctx.driver.publishSealedTree(
             ctx.parent.ino,
@@ -764,12 +787,13 @@ export class PublicRootedHandle implements RootedFilesystem {
             sealed.snapshot,
             {
               exclusive: true,
+              ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
               opId: options.operation,
               durable: options.durability === "durable",
             },
           );
           sealed.state = "consumed";
-          const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
+          const version = pub.entryVersion;
           await ctx.emitMutation(
             "create",
             "directory",
@@ -845,6 +869,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         const expectEntry = unwrapExpectEntry(options.ifVersion, ctx.linkChainTag)!;
         const retired = await ctx.driver.unpublishSealedTree(ctx.parent.ino, ctx.leaf, {
           expectEntry,
+          ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
           opId: options.operation,
         });
         durableCommit = retired.receipt;
@@ -914,34 +939,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     if (stored) {
       return { status: "committed", receipt: stored };
     }
-    if (this.internals.driver instanceof DiskfsDriver) {
-      const diskRec = await this.internals.driver.reconcile(operation, new Uint8Array(0));
-      if (!diskRec) return { status: "not-committed" };
-      if (diskRec.effect === "detached-tree") {
-        const retirement: RetirementReceipt = {
-          kind: "durable",
-          volume: this.volume,
-          commit: diskRec.commitSequence,
-          throughMutation: diskRec.mutationSeq,
-          effect: "detached-tree",
-          operation,
-          removed: diskRec.entryVersion,
-          retirement: `retire-${diskRec.commitSequence}-${operation}`,
-        };
-        return { status: "committed", receipt: retirement };
-      }
-      const published: DurableReceipt = {
-        kind: "durable",
-        volume: this.volume,
-        commit: diskRec.commitSequence,
-        throughMutation: diskRec.mutationSeq,
-        effect: "published",
-        operation,
-        version: diskRec.entryVersion,
-      };
-      return { status: "committed", receipt: published };
-    }
-    return { status: "unknown", reason: "unavailable" };
+    return reconcileOperationOnDriver(this.volume, this.internals.driver, operation);
   }
 
   sync(): Promise<SyncResult> {
@@ -1014,6 +1012,43 @@ async function closeTrackedOpenFiles(openFiles: Set<VfsOpenFile>): Promise<void>
     openFiles.delete(fd);
     await fd.close().catch(() => {});
   }
+}
+
+/** Query durable operation receipt directly against a specific volume's driver (immune to stacked mounts). */
+export async function reconcileOperationOnDriver(
+  volume: VolumeId,
+  driver: FilesystemDriver,
+  operation: OperationId,
+): Promise<ReconcileResult> {
+  assertValidOperationId(operation);
+  if (!(driver instanceof DiskfsDriver)) {
+    return { status: "unknown", reason: "unavailable" };
+  }
+  const diskRec = await driver.reconcile(operation, new Uint8Array(0));
+  if (!diskRec) return { status: "not-committed" };
+  if (diskRec.effect === "detached-tree") {
+    const retirement: RetirementReceipt = {
+      kind: "durable",
+      volume,
+      commit: diskRec.commitSequence,
+      throughMutation: diskRec.mutationSeq,
+      effect: "detached-tree",
+      operation,
+      removed: diskRec.entryVersion,
+      retirement: `retire-${diskRec.commitSequence}-${operation}`,
+    };
+    return { status: "committed", receipt: retirement };
+  }
+  const published: DurableReceipt = {
+    kind: "durable",
+    volume,
+    commit: diskRec.commitSequence,
+    throughMutation: diskRec.mutationSeq,
+    effect: "published",
+    operation,
+    version: diskRec.entryVersion,
+  };
+  return { status: "committed", receipt: published };
 }
 
 function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {

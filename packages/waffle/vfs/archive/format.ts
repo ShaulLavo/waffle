@@ -589,8 +589,20 @@ class StrictJsonParser {
         out += this.parseEscape();
         continue;
       }
-      if (ch < 0x20 || (ch >= 0xd800 && ch <= 0xdfff)) {
-        throw new ArchiveError("INVALID_CONTROL", "Invalid control char or lone surrogate in JSON");
+      if (ch < 0x20) {
+        throw new ArchiveError("INVALID_CONTROL", "Invalid control char in JSON");
+      }
+      if (ch >= 0xd800 && ch <= 0xdbff) {
+        const next = this.pos + 1 < this.text.length ? this.text.charCodeAt(this.pos + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) {
+          throw new ArchiveError("INVALID_CONTROL", "Unpaired high surrogate in JSON");
+        }
+        out += this.text.slice(this.pos, this.pos + 2);
+        this.pos += 2;
+        continue;
+      }
+      if (ch >= 0xdc00 && ch <= 0xdfff) {
+        throw new ArchiveError("INVALID_CONTROL", "Unpaired low surrogate in JSON");
       }
       out += this.text[this.pos]!;
       this.pos++;

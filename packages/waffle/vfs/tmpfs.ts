@@ -722,6 +722,7 @@ export class TmpfsDriver implements FilesystemDriver {
     source: TmpfsDriver,
     srcDirIno: InodeId,
     allocated: TmpInode[],
+    clonedBySrcIno: Map<InodeId, TmpInode> = new Map(),
   ): TmpInode {
     const srcDir = source.requireInode(srcDirIno);
     this.budget.reserve(INODE_OVERHEAD_BYTES);
@@ -730,7 +731,7 @@ export class TmpfsDriver implements FilesystemDriver {
     dstDir.treeSealed = true;
     allocated.push(dstDir);
     for (const entry of srcDir.sortedEntries) {
-      const childCopy = this.cloneSealedNodeFrom(source, entry.inode, allocated);
+      const childCopy = this.cloneSealedNodeFrom(source, entry.inode, allocated, clonedBySrcIno);
       const nameCopy = new Uint8Array(entry.name);
       this.budget.reserve(ENTRY_OVERHEAD_BYTES + nameCopy.byteLength);
       this.attachEntry(dstDir, bytesToKey(nameCopy), nameCopy, childCopy);
@@ -742,10 +743,13 @@ export class TmpfsDriver implements FilesystemDriver {
     source: TmpfsDriver,
     srcNode: TmpInode,
     allocated: TmpInode[],
+    clonedBySrcIno: Map<InodeId, TmpInode>,
   ): TmpInode {
     if (srcNode.kind === "directory") {
-      return this.cloneSealedSubtreeFrom(source, srcNode.ino, allocated);
+      return this.cloneSealedSubtreeFrom(source, srcNode.ino, allocated, clonedBySrcIno);
     }
+    const existing = clonedBySrcIno.get(srcNode.ino);
+    if (existing) return existing;
     if (srcNode.kind === "symlink") {
       const targetCopy = new Uint8Array(srcNode.symlinkTarget ?? new Uint8Array(0));
       this.budget.reserve(INODE_OVERHEAD_BYTES + targetCopy.byteLength);
@@ -754,22 +758,29 @@ export class TmpfsDriver implements FilesystemDriver {
       dst.size = BigInt(targetCopy.byteLength);
       dst.inodeSealed = true;
       allocated.push(dst);
+      clonedBySrcIno.set(srcNode.ino, dst);
       return dst;
     }
     this.budget.reserve(INODE_OVERHEAD_BYTES);
     const dst = this.createInode(srcNode.kind, srcNode.mode, srcNode.uid, srcNode.gid);
     allocated.push(dst);
     if (srcNode.kind === "file") {
-      const raw = new Uint8Array(Number(srcNode.size));
-      for (const [pageIdx, cow] of srcNode.pages) {
-        const start = pageIdx * BLOCK_SIZE;
-        if (start >= raw.byteLength) continue;
-        raw.set(cow.bytes.subarray(0, Math.min(BLOCK_SIZE, raw.byteLength - start)), start);
+      // Clone ONLY allocated sparse pages so sparse holes stay unallocated within tmpfs budget!
+      const pages = new Map<number, CowPage>();
+      try {
+        for (const [pageIdx, cow] of srcNode.pages) {
+          this.budget.reserve(BLOCK_SIZE);
+          pages.set(pageIdx, { bytes: new Uint8Array(cow.bytes), refs: 1 });
+        }
+      } catch (err) {
+        for (const cow of pages.values()) this.releaseCowPage(cow);
+        throw err;
       }
-      dst.pages = this.buildFreshPages(raw);
+      dst.pages = pages;
       dst.size = srcNode.size;
     }
     dst.inodeSealed = true;
+    clonedBySrcIno.set(srcNode.ino, dst);
     return dst;
   }
 
