@@ -875,6 +875,7 @@ export class DiskfsDriver implements FilesystemDriver {
     T extends {
       readonly mutationSeq: bigint;
       readonly replayed?: boolean;
+      readonly replayedDurable?: boolean;
       readonly replayedCommit?: bigint;
     },
   >(
@@ -886,14 +887,15 @@ export class DiskfsDriver implements FilesystemDriver {
     return this.runSerializedCommit(async () => {
       this.assertWritable();
       const res = await this.withOpRollback(fn);
-      const receipt: CommitReceipt = res.replayed
-        ? {
-            kind: "durable",
-            volume: this.volumeId,
-            commit: res.replayedCommit ?? this.commitSequence,
-            throughMutation: res.mutationSeq,
-          }
-        : await this.finishPublicDiskfsCommit(durable);
+      const receipt: CommitReceipt =
+        res.replayed && (!durable || res.replayedDurable)
+          ? {
+              kind: "durable",
+              volume: this.volumeId,
+              commit: res.replayedCommit ?? this.commitSequence,
+              throughMutation: res.mutationSeq,
+            }
+          : await this.finishPublicDiskfsCommit(durable);
       onCommitted?.();
       return { ...res, receipt };
     });

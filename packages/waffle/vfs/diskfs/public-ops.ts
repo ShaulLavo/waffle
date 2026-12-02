@@ -263,6 +263,7 @@ export interface DiskfsPublicOpResult {
   readonly inode?: InodeRecord;
   readonly entryVersion: EntryVersion;
   readonly replayed?: boolean;
+  readonly replayedDurable?: boolean;
   readonly replayedCommit?: bigint;
 }
 
@@ -287,12 +288,14 @@ export async function applyDiskfsReplaceContent(
     options.linkChainTag,
   );
   if (options.opId !== undefined) {
-    const existingRec = await host.btree.get(host.roots.receipts, encodeOpIdKey(options.opId));
+    const key = encodeOpIdKey(options.opId);
+    const existingRec = await host.btree.get(host.roots.receipts, key);
     if (existingRec) {
       const rec = decodeReceipt(existingRec);
       if (!bytesEqual(rec.bindingDigest, binding)) {
         throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId content or target mismatch");
       }
+      const committedRec = await host.btree.get(host.committedReceiptsRoot, key);
       // Idempotent retry: clean up the unused stage and replay the stored receipt without touching live inodes.
       await cleanupFileStage(host, stage);
       return {
@@ -300,6 +303,7 @@ export async function applyDiskfsReplaceContent(
         targetIno: rec.targetIno,
         entryVersion: rec.entryVersion,
         replayed: true,
+        replayedDurable: committedRec !== undefined,
         replayedCommit: rec.commitSequence,
       };
     }
@@ -454,17 +458,20 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     options.linkChainTag,
   );
   if (options.opId !== undefined) {
-    const existingRec = await host.btree.get(host.roots.receipts, encodeOpIdKey(options.opId));
+    const key = encodeOpIdKey(options.opId);
+    const existingRec = await host.btree.get(host.roots.receipts, key);
     if (existingRec) {
       const rec = decodeReceipt(existingRec);
       if (!bytesEqual(rec.bindingDigest, binding)) {
         throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId symlink target mismatch");
       }
+      const committedRec = await host.btree.get(host.committedReceiptsRoot, key);
       return {
         mutationSeq: rec.mutationSeq,
         targetIno: rec.targetIno,
         entryVersion: rec.entryVersion,
         replayed: true,
+        replayedDurable: committedRec !== undefined,
         replayedCommit: rec.commitSequence,
       };
     }

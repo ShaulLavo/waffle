@@ -1913,7 +1913,8 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       await rtDisk2.dispose();
     }
 
-    // Deep 40-link symlink chain with 120-char volume ID persists and reconciles without exceeding 4 KiB page limit!
+    // Deep 40-link symlink chain with 120-char volume ID persists and reconciles without exceeding 4 KiB page limit,
+    // AND a visible op retried with durable durability commits to disk and survives reopen!
     const rtDeep = await createVfsRuntime(
       {
         mounts: [
@@ -1923,6 +1924,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       },
       { leaseProvider: env.leaseProvider },
     );
+    let deepVersionEntry = "";
     try {
       const root = await rtDeep.filesystem.root("/deep");
       const st = await root.stageFile();
@@ -1953,10 +1955,77 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         ifVersion: deepStat.version,
         durability: "durable",
       });
-      expect(pubDeep.version.entry).toContain(">chain:");
+      deepVersionEntry = pubDeep.version.entry;
+      expect(deepVersionEntry).toContain(">chain:");
+
+      // Publish symlink + content with visible durability, then retry each with durable durability -> must flush to disk!
+      await root.replaceSymlink("vis-sym", "target", {
+        operation: "vis-to-dur-sym",
+        exclusive: true,
+        durability: "visible",
+      });
+      const durSym = await root.replaceSymlink("vis-sym", "target", {
+        operation: "vis-to-dur-sym",
+        exclusive: true,
+        durability: "durable",
+      });
+      expect(durSym.receipt.kind).toBe("durable");
+
+      const stVis1 = await root.stageFile();
+      await stVis1.write(enc.encode("vis-payload"));
+      await stVis1.finish();
+      await root.replaceContent("target", stVis1, {
+        operation: "vis-to-dur-content",
+        durability: "visible",
+      });
+      const stVis2 = await root.stageFile();
+      await stVis2.write(enc.encode("vis-payload"));
+      await stVis2.finish();
+      const durContent = await root.replaceContent("target", stVis2, {
+        operation: "vis-to-dur-content",
+        durability: "durable",
+      });
+      expect(durContent.receipt.kind).toBe("durable");
+      // Snapshot raw disk BEFORE dispose() (no syncBeforeRelease!) to prove durable retries flushed immediately!
+      const crashSnapshot = env.disks.get(longVolId)!.cloneAfterCrash();
+      const crashDriver = await DiskfsDriver.open(crashSnapshot, {
+        readOnly: true,
+        volumeId: longVolId,
+      });
+      expect(await crashDriver.reconcile("vis-to-dur-sym", new Uint8Array(0))).toBeDefined();
+      expect(await crashDriver.reconcile("vis-to-dur-content", new Uint8Array(0))).toBeDefined();
+      await crashDriver.release();
       await root.close();
     } finally {
       await rtDeep.dispose();
+    }
+
+    // Reopen longVolId after simulated crash (dispose clones crash image) and verify ALL three receipts persisted!
+    const rtDeep2 = await createVfsRuntime(
+      {
+        mounts: [
+          { type: "tmpfs", at: "/" },
+          { type: "diskfs", workspace: longVolId, at: "/deep", createMountPoint: true },
+        ],
+      },
+      { leaseProvider: env.leaseProvider },
+    );
+    try {
+      const root2 = await rtDeep2.filesystem.root("/deep");
+      const recDeep = await root2.reconcile("deep-content");
+      expect(recDeep.status).toBe("committed");
+      if (recDeep.status !== "committed" || recDeep.receipt.effect !== "published") {
+        throw new Error("expected committed published deep-content receipt");
+      }
+      expect(recDeep.receipt.version.entry).toBe(deepVersionEntry);
+
+      const recSym = await root2.reconcile("vis-to-dur-sym");
+      expect(recSym.status).toBe("committed");
+      const recContent = await root2.reconcile("vis-to-dur-content");
+      expect(recContent.status).toBe("committed");
+      await root2.close();
+    } finally {
+      await rtDeep2.dispose();
     }
   });
 
