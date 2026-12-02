@@ -16,6 +16,7 @@ import {
   INLINE_DATA_MAX_BYTES,
   decodeDirEntry,
   decodeFileBlock,
+  decodeInode,
   decodeReceipt,
   encodeFileBlock,
   type DiskInode,
@@ -395,6 +396,7 @@ export async function applyDiskfsReplaceContent(
   }
 
   target.size = stage.size;
+  target.verifiedDigest = new Uint8Array(contentDigest);
   const now = nowNs();
   target.mtimeNs = now;
   target.ctimeNs = now;
@@ -678,10 +680,10 @@ export async function applyDiskfsUnpublishSealedTree(
     throw new VfsErrnoError(Errno.EPERM, "unpublishTree target is not a published sealed tree");
   }
 
-  // Detach children bottom-up inside this CoW transaction while all directory inodes exist,
-  // letting host.detachEntry honor openOrphans for any open file/revision inside the tree,
-  // then detach the published root directory itself from parent!
-  await deleteSubtreeChildrenFromDiskfs(host, target.ino);
+  // Detach the published root directory from parent. If any process holds an open
+  // capability/preopen on this tree (e.g. `waffle:resources`), `detachEntry` retains
+  // the root in `openOrphans` with all unopened descendant entries intact until its
+  // last pin drops; otherwise `detachEntry` reclaims the unpinned subtree immediately.
   await host.detachEntry(parent, name, target.ino);
 
   const mutSeq = host.nextMutationSeq();
@@ -849,6 +851,22 @@ async function writeSealedFilePayload(
   return { blocks };
 }
 
+/**
+ * Reclaim a detached (unpinned, nlink === 0) inode; if it is a directory, iteratively detach
+ * all unpinned descendant subtrees bottom-up while preserving any still-pinned child directories
+ * intact in `openOrphans` until their own pins drop.
+ */
+export async function reclaimDetachedSubtreeIfDir(
+  host: DiskfsStageHost,
+  ino: InodeId,
+): Promise<void> {
+  const raw = await host.btree.get(host.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
+  if (raw && decodeInode(raw).kind === "directory") {
+    await deleteSubtreeChildrenFromDiskfs(host, ino);
+  }
+  await host.deleteInodeAndBlocks(ino);
+}
+
 async function deleteSubtreeChildrenFromDiskfs(
   host: DiskfsStageHost,
   rootDirIno: InodeId,
@@ -858,14 +876,14 @@ async function deleteSubtreeChildrenFromDiskfs(
   while (visitStack.length > 0) {
     const dirIno = visitStack.pop()!;
     postOrder.push(dirIno);
-    await collectChildDirs(host, dirIno, visitStack);
+    await collectUnpinnedChildDirs(host, dirIno, visitStack);
   }
   for (let i = postOrder.length - 1; i >= 0; i--) {
     await detachAllDirEntries(host, postOrder[i]!);
   }
 }
 
-async function collectChildDirs(
+async function collectUnpinnedChildDirs(
   host: DiskfsStageHost,
   dirIno: InodeId,
   visitStack: InodeId[],
@@ -876,7 +894,9 @@ async function collectChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind === "directory") visitStack.push(child.targetIno);
+      if (child.kind === "directory" && !host.isInodePinned(child.targetIno)) {
+        visitStack.push(child.targetIno);
+      }
     }
     if (batch.length < 128) break;
     afterKey = batch[batch.length - 1]!.key;

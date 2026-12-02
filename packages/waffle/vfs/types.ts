@@ -123,6 +123,7 @@ export interface OpenOptions {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly noFollow?: boolean;
+  readonly directory?: boolean;
   readonly mode?: number;
 }
 

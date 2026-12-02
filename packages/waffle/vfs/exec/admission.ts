@@ -259,6 +259,29 @@ function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
  * - Runs mandatory built-in Wasm binary, ABI import, memory-ceiling, and Wafflify profile validation.
  * - Failed compilations are evicted immediately and never poison future retries.
  */
+async function defaultCompileModule(
+  bytes: Uint8Array,
+  profile: ExecutableProfile,
+): Promise<WebAssembly.Module> {
+  const needsInterrupt =
+    profile.interruptible ||
+    profile.wafflifyProfile === "wafflify" ||
+    profile.wafflifyProfile === "supervised-thread";
+  try {
+    if (needsInterrupt) {
+      const { compileInterruptible } = await import("../../interrupt/loader.js");
+      const rewriteProfile =
+        profile.wafflifyProfile === "supervised-thread" ? "supervised-thread" : "ordinary";
+      return await compileInterruptible(bytes, rewriteProfile);
+    }
+    return await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+  } catch (err) {
+    if (err instanceof VfsErrnoError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new VfsErrnoError(Errno.ENOEXEC, `WebAssembly compilation failed: ${msg}`);
+  }
+}
+
 export class VfsCompileCache {
   private readonly maxCompiledModules: number;
   private readonly maxDigests: number;
@@ -279,8 +302,7 @@ export class VfsCompileCache {
   constructor(options: VfsCompileCacheOptions = {}) {
     this.maxCompiledModules = options.maxCompiledModules ?? DEFAULT_COMPILE_CACHE_ENTRIES;
     this.maxDigests = options.maxDigests ?? DEFAULT_DIGEST_CACHE_ENTRIES;
-    this.compileFn =
-      options.compileModule ?? ((bytes) => WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>));
+    this.compileFn = options.compileModule ?? defaultCompileModule;
   }
 
   get stats(): CompileCacheStats {
@@ -331,39 +353,43 @@ export class VfsCompileCache {
     const maxBytes = options.maxExecutableBytes ?? DEFAULT_MAX_EXECUTABLE_BYTES;
     const rawPath = encodeBytePath(path);
     const initialArgv = options.argv ? Array.from(options.argv) : [utf8Decoder.decode(rawPath)];
-
-    let rawResourceRoot: VfsRootedFilesystem | undefined;
-    let captureInsideRoot:
-      | { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array }
-      | undefined;
-    if (options.resourceRootPath !== undefined) {
-      rawResourceRoot = await engine.openRoot(
-        options.resourceRootPath,
-        { binding: "inode", absoluteSymlinks: "in-root" },
-        caller,
-      );
-      const rel =
+    // Validate & encode all optional resource/relative paths BEFORE pinning `rawResourceRoot`
+    // so malformed inputs can never leak a pinned root handle!
+    const rawResourceRootPath =
+      options.resourceRootPath !== undefined ? encodeBytePath(options.resourceRootPath) : undefined;
+    let rawRelativeUnderRoot: Uint8Array | undefined;
+    if (rawResourceRootPath !== undefined) {
+      rawRelativeUnderRoot =
         options.executableRelativePath !== undefined
           ? encodeBytePath(options.executableRelativePath)
-          : extractRelativeUnderPrefix(rawPath, encodeBytePath(options.resourceRootPath));
-      if (rel) {
-        captureInsideRoot = { root: rawResourceRoot, rel };
-      }
+          : extractRelativeUnderPrefix(rawPath, rawResourceRootPath);
     }
 
+    let rawResourceRoot: VfsRootedFilesystem | undefined;
     let resolved: ShebangResolution | undefined;
     try {
+      let captureInsideRoot:
+        | { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array }
+        | undefined;
+      if (rawResourceRootPath !== undefined) {
+        rawResourceRoot = await engine.openRoot(
+          rawResourceRootPath,
+          { binding: "inode", absoluteSymlinks: "in-root" },
+          caller,
+        );
+        if (rawRelativeUnderRoot) {
+          captureInsideRoot = { root: rawResourceRoot, rel: rawRelativeUnderRoot };
+        }
+      }
+
       resolved = await this.resolveWithShebangs(
         engine,
         rawPath,
         caller,
         initialArgv,
-        0,
         profileKey,
         Boolean(options.validateWasm),
         captureInsideRoot,
-        undefined,
-        undefined,
       );
 
       // If caller passed a non-prefixed resourceRootPath, verify the admitted target actually
@@ -548,104 +574,101 @@ export class VfsCompileCache {
 
   private async resolveWithShebangs(
     engine: VfsEngine,
-    rawPath: Uint8Array,
+    initialPath: Uint8Array,
     caller: CallerContext,
-    argv: readonly string[],
-    depth: number,
+    initialArgv: readonly string[],
     profileKey: string,
     hasCustomValidator: boolean,
-    captureInsideRoot: { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array } | undefined,
-    firstScriptLease: CapturedImageLease | undefined,
-    firstScriptPath: Uint8Array | undefined,
+    initialCaptureInsideRoot:
+      | { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array }
+      | undefined,
   ): Promise<ShebangResolution> {
-    if (depth > MAX_SHEBANG_DEPTH) {
-      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
-      throw new VfsErrnoError(Errno.ELOOP, "Too many shebang interpreter indirections");
-    }
-    const imageLease = captureInsideRoot
-      ? await engine.captureImageLeaseFromRoot(
-          captureInsideRoot.root,
-          captureInsideRoot.rel,
-          caller,
-        )
-      : await engine.captureImageLease(rawPath, caller);
-
-    // True metadata-only compile-cache fast path: ZERO `readPages()` calls when a verified digest
-    // (either persisted on the revision by streamed publication or cached in memory) already has a
-    // compiled module for `profileKey`!
-    const precompiled = await this.tryMetadataOnlyHit(
-      engine,
-      imageLease,
-      firstScriptLease,
-      profileKey,
-      hasCustomValidator,
-    );
-    if (precompiled) {
-      return {
-        imageLease,
-        scriptLease: firstScriptLease,
-        scriptPath: firstScriptPath,
-        resolvedPath: new Uint8Array(rawPath),
-        argv,
-        precompiled,
-      };
-    }
+    let rawPath = initialPath;
+    let argv = initialArgv;
+    let captureInsideRoot = initialCaptureInsideRoot;
+    let firstScriptLease: CapturedImageLease | undefined;
+    let firstScriptPath: Uint8Array | undefined;
+    let currentLease: CapturedImageLease | undefined;
 
     try {
-      const head = await readRevisionRange(
-        imageLease.driver,
-        imageLease.revision,
-        0n,
-        MAX_SHEBANG_BYTES,
-      );
-      const shebang = parseShebang(head);
-      if (shebang) {
-        const keepScript = firstScriptLease ?? imageLease;
-        const keepPath = firstScriptPath ?? new Uint8Array(rawPath);
-        if (firstScriptLease) {
-          await engine.releaseImageLease(imageLease);
-        }
-        const scriptPathStr = utf8Decoder.decode(rawPath);
-        const nextArgv = shebang.arg
-          ? [shebang.interpreter, shebang.arg, scriptPathStr, ...argv.slice(1)]
-          : [shebang.interpreter, scriptPathStr, ...argv.slice(1)];
-        return this.resolveWithShebangs(
-          engine,
-          encodeBytePath(shebang.interpreter),
-          caller,
-          nextArgv,
-          depth + 1,
+      for (let depth = 0; depth <= MAX_SHEBANG_DEPTH; depth++) {
+        currentLease = captureInsideRoot
+          ? await engine.captureImageLeaseFromRoot(
+              captureInsideRoot.root,
+              captureInsideRoot.rel,
+              caller,
+            )
+          : await engine.captureImageLease(rawPath, caller);
+        captureInsideRoot = undefined;
+
+        const precompiled = await this.tryMetadataOnlyHit(
+          currentLease,
           profileKey,
           hasCustomValidator,
-          undefined,
-          keepScript,
-          keepPath,
         );
-      }
-      if (!isWasmBinaryHeader(head)) {
-        throw new VfsErrnoError(
-          Errno.ENOEXEC,
-          "Executable is neither a valid Wasm module nor a #! script",
+        if (precompiled) {
+          return {
+            imageLease: currentLease,
+            scriptLease: firstScriptLease,
+            scriptPath: firstScriptPath,
+            resolvedPath: new Uint8Array(rawPath),
+            argv,
+            precompiled,
+          };
+        }
+
+        const head = await readRevisionRange(
+          currentLease.driver,
+          currentLease.revision,
+          0n,
+          MAX_SHEBANG_BYTES,
         );
+        const shebang = parseShebang(head);
+        if (!shebang) {
+          if (!isWasmBinaryHeader(head)) {
+            throw new VfsErrnoError(
+              Errno.ENOEXEC,
+              "Executable is neither a valid Wasm module nor a #! script",
+            );
+          }
+          return {
+            imageLease: currentLease,
+            scriptLease: firstScriptLease,
+            scriptPath: firstScriptPath,
+            resolvedPath: new Uint8Array(rawPath),
+            argv,
+          };
+        }
+
+        if (firstScriptLease) {
+          const dropLease = currentLease;
+          currentLease = undefined;
+          await engine.releaseImageLease(dropLease);
+        } else {
+          firstScriptLease = currentLease;
+          firstScriptPath = new Uint8Array(rawPath);
+          currentLease = undefined;
+        }
+        const scriptPathStr = utf8Decoder.decode(rawPath);
+        argv = shebang.arg
+          ? [shebang.interpreter, shebang.arg, scriptPathStr, ...argv.slice(1)]
+          : [shebang.interpreter, scriptPathStr, ...argv.slice(1)];
+        rawPath = encodeBytePath(shebang.interpreter);
       }
-      return {
-        imageLease,
-        scriptLease: firstScriptLease,
-        scriptPath: firstScriptPath,
-        resolvedPath: new Uint8Array(rawPath),
-        argv,
-      };
+      throw new VfsErrnoError(Errno.ELOOP, "Too many shebang interpreter indirections");
     } catch (err) {
-      await engine.releaseImageLease(imageLease).catch(() => {});
-      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
+      if (currentLease && currentLease !== firstScriptLease) {
+        await engine.releaseImageLease(currentLease).catch(() => {});
+      }
+      if (firstScriptLease) {
+        await engine.releaseImageLease(firstScriptLease).catch(() => {});
+      }
       throw err;
     }
   }
 
   private async tryMetadataOnlyHit(
-    engine: VfsEngine,
     imageLease: CapturedImageLease,
-    firstScriptLease: CapturedImageLease | undefined,
     profileKey: string,
     hasCustomValidator: boolean,
   ): Promise<{ readonly module: WebAssembly.Module; readonly digest: string } | undefined> {
@@ -656,17 +679,11 @@ export class VfsCompileCache {
     if (preDigest === undefined) return undefined;
     const cachedMod = lruGet(this.modules, `${preDigest}\0${profileKey}`);
     if (!cachedMod) return undefined;
-    try {
-      const mod = await cachedMod;
-      this.digestHits++;
-      this.compileHits++;
-      this.metadataOnlyHits++;
-      return { module: mod, digest: preDigest };
-    } catch (err) {
-      await engine.releaseImageLease(imageLease).catch(() => {});
-      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
-      throw err;
-    }
+    const mod = await cachedMod;
+    this.digestHits++;
+    this.compileHits++;
+    this.metadataOnlyHits++;
+    return { module: mod, digest: preDigest };
   }
 
   private async compileFromLease(

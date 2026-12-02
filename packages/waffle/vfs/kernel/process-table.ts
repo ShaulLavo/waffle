@@ -455,19 +455,23 @@ export class KernelProcessTable {
     });
     const prevBinding = proc.imageBinding;
     const prevLease = proc.exeLease;
+    const nextBinding = next.imageBinding;
+    const nextLease = nextBinding ? undefined : next.exeLease;
+    const releaseOldBinding = prevBinding && prevBinding !== nextBinding ? prevBinding : undefined;
+    const releaseOldLease = prevLease && prevLease !== nextLease ? prevLease : undefined;
     proc.generation = this.nextGeneration++;
     proc.comm = next.comm;
     proc.cmdline = nextCmdline;
     proc.exePath = nextExePath;
-    proc.imageBinding = next.imageBinding;
+    proc.imageBinding = nextBinding;
     proc.resourceOfd = next.resourceOfd;
-    proc.exeLease = next.imageBinding ? undefined : next.exeLease;
+    proc.exeLease = nextLease;
     await proc.fds.releaseDetachedEntries(detached);
-    if (prevBinding && prevBinding !== next.imageBinding) {
-      await prevBinding.release().catch(() => {});
+    if (releaseOldBinding) {
+      await releaseOldBinding.release().catch(() => {});
     }
-    if (prevLease && prevLease !== proc.exeLease) {
-      await this.engine.releaseImageLease(prevLease).catch(() => {});
+    if (releaseOldLease) {
+      await this.engine.releaseImageLease(releaseOldLease).catch(() => {});
     }
     return installedFd;
   }

@@ -158,10 +158,18 @@ export class KernelMemfd {
       throw new VfsErrnoError(Errno.EPERM, "memfd is sealed against writes (F_SEAL_WRITE)");
     }
     if (target === this.byteSize) return;
+    if (target < this.byteSize && (this.totalSharedMaps > 0 || this.exposedSharedSab)) {
+      throw new VfsErrnoError(
+        Errno.EBUSY,
+        "Cannot shrink memfd while shared mappings can access the truncated range",
+      );
+    }
     if (target > this.buffer.byteLength) {
       this.reallocateBacking(target);
     } else if (target < this.byteSize) {
       new Uint8Array(this.buffer, target, this.byteSize - target).fill(0);
+    } else if (target > this.byteSize) {
+      new Uint8Array(this.buffer, this.byteSize, target - this.byteSize).fill(0);
     }
     this.byteSize = target;
   }

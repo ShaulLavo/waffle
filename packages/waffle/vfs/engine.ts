@@ -419,10 +419,13 @@ export class VfsEngine {
   ): Promise<CapturedImageLease> {
     const lease = target.imageLease!;
     try {
-      if (target.inode.kind !== "file") {
+      // Recheck LIVE inode permissions for fresh exec through `/proc/<pid>/exe` so a later
+      // `chmod -x` denies new admission while keeping the pinned revision bytes intact.
+      const liveRecord = await target.mount.driver.getattr(caller, lease.retainedInode);
+      if (liveRecord.kind !== "file") {
         throw new VfsErrnoError(Errno.EACCES, "Not a regular file");
       }
-      checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
+      checkInodeAccess(caller, liveRecord, ACCESS_EXEC, target.mount.flags);
       return lease;
     } catch (err) {
       await this.releaseImageLease(lease).catch(() => {});

@@ -35,7 +35,7 @@ const dec = new TextDecoder();
 function makeConstWasm(
   val: number,
   options?: {
-    readonly wafflify?: boolean;
+    readonly customSection?: string;
     readonly memoryPages?: number;
     readonly importModule?: string;
   },
@@ -90,9 +90,9 @@ function makeConstWasm(
   parts.push(0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, funcIdx);
   // Code section: i32.const val; end
   parts.push(0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, val & 0x3f, 0x0b);
-  // Optional "wafflify" custom section (id 0)
-  if (options?.wafflify) {
-    const name = enc.encode("wafflify");
+  // Optional custom section (id 0), e.g. "linking" to verify fail-closed interrupt admission
+  if (options?.customSection) {
+    const name = enc.encode(options.customSection);
     parts.push(0x00, 1 + name.byteLength + 1, name.byteLength, ...name, 0x01);
   }
   return new Uint8Array(parts);
@@ -227,23 +227,39 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
         expect(runConstModule(a5.module)).toBe(42);
         await a5.release();
 
-        // 7. Built-in Wasm profile validation: interruptible rejects uninstrumented binary,
-        //    admits Wafflify-instrumented binary, rejects disallowed imports and excessive memory!
-        await expectErrno(
-          cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
-            profile: { ...DEFAULT_EXECUTABLE_PROFILE, interruptible: true },
-          }),
-          Errno.ENOEXEC,
-        );
-        const wasmWafflify = makeConstWasm(42, { wafflify: true });
-        await writeFile(engine, "/bin/calc-int.wasm", wasmWafflify, 0o755);
-        const a6 = await cache.admitExecutable(engine, "/bin/calc-int.wasm", nonRoot, {
+        // 7. Real interruptible admission routes through Waffle's interrupt rewriter:
+        //    ordinary Wasm gets genuinely instrumented (imports runtime_proc.interrupted),
+        //    while relocatable objects ("linking" custom section) are rejected with ENOEXEC!
+        const a6 = await cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
           profile: { ...DEFAULT_EXECUTABLE_PROFILE, interruptible: true },
         });
         expect(a6.compileCacheHit).toBe(false);
         expect(cache.stats.compileMisses).toBe(3);
-        expect(runConstModule(a6.module)).toBe(42);
+        const intImports = WebAssembly.Module.imports(a6.module);
+        expect(
+          intImports.some((imp) => imp.module === "runtime_proc" && imp.name === "__waffle_fatal"),
+        ).toBe(true);
+        const intImportObj: Record<string, Record<string, WebAssembly.ImportValue>> = {};
+        for (const imp of intImports) {
+          intImportObj[imp.module] ??= {};
+          intImportObj[imp.module]![imp.name] = () => 0;
+        }
+        const intInst = new WebAssembly.Instance(a6.module, intImportObj);
+        expect((intInst.exports.run as () => number)()).toBe(42);
         await a6.release();
+
+        await writeFile(
+          engine,
+          "/bin/reloc.wasm",
+          makeConstWasm(42, { customSection: "linking" }),
+          0o755,
+        );
+        await expectErrno(
+          cache.admitExecutable(engine, "/bin/reloc.wasm", nonRoot, {
+            profile: { ...DEFAULT_EXECUTABLE_PROFILE, interruptible: true },
+          }),
+          Errno.ENOEXEC,
+        );
 
         // Disallowed import module -> ENOEXEC; memory exceeding profile ceiling -> ENOMEM
         await writeFile(
@@ -880,5 +896,286 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
     expect(proc.fds.size).toBe(MAX_OPEN_FDS_PER_PROCESS);
 
     await processTable.exitAll();
+  });
+
+  test("Round 3 regressions: diskfs replaceContent digest, unopened asset OPENAT/READDIR_FD after unpublishTree, O_DIRECTORY, pagination, exit race, shebang/root leak, /proc/exe chmod, memfd shrink", async () => {
+    const disk = new FaultingMemoryDisk();
+    const driver = await DiskfsDriver.open(disk, {
+      volumeId: "p3-r3-vol",
+      formatIfEmpty: true,
+      ownerEpoch: 1n,
+    });
+    const engine = new VfsEngine();
+    const processTable = new KernelProcessTable(engine);
+    const procfs = new ProcfsDriver(processTable.createProcfsHooks());
+    await engine.mountDefaultEphemeral({ procfs });
+    await engine.mount({ at: "/ws", driver, createMountPoint: true });
+
+    const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
+    const lane = supervisor.admitLane();
+    const mc = new MessageChannel();
+
+    try {
+      const wsRoot = await engine.openRoot("/ws");
+      // 1. diskfs replaceContent updates verifiedDigest in the same transaction!
+      const stage1 = await driver.openFileStage({ mode: 0o755 });
+      await driver.appendFileStage(stage1, makeConstWasm(11));
+      await driver.commitFileStage(stage1, driver.rootInode, enc.encode("app.wasm"), {
+        mode: 0o755,
+      });
+      const cache = new VfsCompileCache();
+      const firstAdmit = await cache.admitExecutable(engine, "/ws/app.wasm", ROOT_CALLER);
+      expect(runConstModule(firstAdmit.module)).toBe(11);
+      await firstAdmit.release();
+
+      const stage2 = await driver.openFileStage({ mode: 0o755 });
+      await driver.appendFileStage(stage2, makeConstWasm(59));
+      await driver.replaceContentFromStage(stage2, driver.rootInode, enc.encode("app.wasm"), {
+        durable: true,
+        opId: "replace-app-v2",
+      });
+      const secondAdmit = await cache.admitExecutable(engine, "/ws/app.wasm", ROOT_CALLER);
+      expect(secondAdmit.compileCacheHit).toBe(false);
+      expect(runConstModule(secondAdmit.module)).toBe(59);
+      await secondAdmit.release();
+
+      // 2. Publish a sealed generation tree with > 300 files + an UNOPENED asset,
+      //    admit + exec with waffle:resources, then unpublishTree("/ws/gen1") BEFORE opening!
+      const genStage = new TmpfsDriver({ budget: engine.tmpfsBudget });
+      const binDir = (
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: genStage.rootInode,
+          name: enc.encode("bin"),
+          nodeKind: "directory",
+          mode: 0o755,
+          uid: 0,
+          gid: 0,
+        })
+      ).inode!;
+      const appIno = (
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: binDir.ino,
+          name: enc.encode("tool.wasm"),
+          nodeKind: "file",
+          mode: 0o755,
+          uid: 0,
+          gid: 0,
+        })
+      ).inode!;
+      await genStage.apply(ROOT_CALLER, {
+        kind: "write",
+        inode: appIno.ino,
+        offset: 0n,
+        bytes: makeConstWasm(7),
+      });
+
+      const shareDir = (
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: genStage.rootInode,
+          name: enc.encode("share"),
+          nodeKind: "directory",
+          mode: 0o755,
+          uid: 0,
+          gid: 0,
+        })
+      ).inode!;
+      const unopenedIno = (
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: shareDir.ino,
+          name: enc.encode("unopened.txt"),
+          nodeKind: "file",
+          mode: 0o644,
+          uid: 0,
+          gid: 0,
+        })
+      ).inode!;
+      await genStage.apply(ROOT_CALLER, {
+        kind: "write",
+        inode: unopenedIno.ino,
+        offset: 0n,
+        bytes: enc.encode("fresh-after-uninstall"),
+      });
+
+      // Add 305 entries in "many/" to verify full READDIR_FD cursor pagination past 256!
+      const manyDir = (
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: genStage.rootInode,
+          name: enc.encode("many"),
+          nodeKind: "directory",
+          mode: 0o755,
+          uid: 0,
+          gid: 0,
+        })
+      ).inode!;
+      for (let i = 0; i < 305; i++) {
+        const name = enc.encode(`item-${String(i).padStart(3, "0")}`);
+        await genStage.apply(ROOT_CALLER, {
+          kind: "create",
+          parent: manyDir.ino,
+          name,
+          nodeKind: "file",
+          mode: 0o644,
+          uid: 0,
+          gid: 0,
+        });
+      }
+
+      const pubRes = await driver.publishSealedTree(
+        driver.rootInode,
+        enc.encode("gen1"),
+        genStage,
+        { exclusive: true, durable: true, opId: "pub-gen1" },
+      );
+
+      processTable.createProcess({ pid: 400 });
+      const caller400: CallerContext = { pid: 400, uid: 0, gid: 0, umask: 0o022 };
+      dispatcher.attachLane(lane.view, mc.port1, { caller: caller400 });
+      const guest = new VfsGuestClient({
+        laneId: lane.view.laneId,
+        sab: lane.view.sab,
+        doorbellPort: mc.port2,
+        ownerEpoch: 1,
+        caller: caller400,
+      });
+
+      const admittedGen = await cache.admitExecutable(
+        engine,
+        "/ws/gen1/bin/tool.wasm",
+        ROOT_CALLER,
+        { resourceRootPath: "/ws/gen1" },
+      );
+      const execGen = await execProcessImage(processTable, 400, admittedGen, { comm: "tool" });
+      const resFd = execGen.resourceFd!;
+
+      // Uninstall /ws/gen1 BEFORE opening share/unopened.txt or enumerating many/!
+      await driver.unpublishSealedTree(driver.rootInode, enc.encode("gen1"), {
+        expectEntry: pubRes.entryVersion,
+        opId: "unpub-gen1",
+      });
+      // Namespace lookup is GONE:
+      await expectErrno(engine.statPath("/ws/gen1"), Errno.ENOENT);
+
+      // Fresh OPENAT on unopened asset through retained waffle:resources SUCCEEDS!
+      const freshFd = await guest.openAt(resFd, "share/unopened.txt", { access: "read" });
+      const readBuf = new Uint8Array(64);
+      const n = await guest.read(freshFd, readBuf);
+      expect(dec.decode(readBuf.subarray(0, n))).toBe("fresh-after-uninstall");
+      await guest.closeFd(freshFd);
+
+      // O_DIRECTORY on regular file fails ENOTDIR; on directory succeeds!
+      await expectErrno(
+        guest.openAt(resFd, "share/unopened.txt", { access: "read", directory: true }),
+        Errno.ENOTDIR,
+      );
+      const dirOpenFd = await guest.openAt(resFd, "share", { access: "read", directory: true });
+      await guest.closeFd(dirOpenFd);
+
+      // READDIR_FD enumerates ALL 305 entries across multiple pages even AFTER uninstall!
+      const page1 = await guest.readdirFdPage(resFd, "many", { limit: 100 });
+      expect(page1.entries.length).toBe(100);
+      expect(page1.hasMore).toBe(true);
+      const allMany = await guest.readdirFd(resFd, "many");
+      expect(allMany.length).toBe(305);
+
+      // 3. ProcessFdTable reservation rejects commit with ESRCH after exit!
+      const raceProc = processTable.createProcess({ pid: 401 });
+      const reservedSlot = raceProc.fds.reserveSlot(0);
+      await processTable.exitProcess(401);
+      const dummyFile = await engine.openPath("/ws/app.wasm", { access: "read" }, ROOT_CALLER);
+      const dummyOfd = new CanonicalOfd({ kind: "vfs", file: dummyFile });
+      let commitErrno: ErrnoCode | undefined;
+      try {
+        reservedSlot.commit(dummyOfd);
+      } catch (err) {
+        commitErrno = (err as VfsErrnoError).errno;
+      }
+      expect(commitErrno).toBe(Errno.ESRCH);
+      expect(raceProc.fds.size).toBe(0);
+      await dummyOfd.drop();
+
+      // 4. Failed shebang resolution releases original script lease cleanly (no mount pin leak)!
+      const tempMount = new TmpfsDriver({ budget: engine.tmpfsBudget });
+      const mounted = await engine.mount({
+        at: "/shebang-test",
+        driver: tempMount,
+        createMountPoint: true,
+      });
+      await writeFile(
+        engine,
+        "/shebang-test/bad.sh",
+        enc.encode("#!/no/such/interp\necho hi\n"),
+        0o755,
+      );
+      await expectErrno(
+        cache.admitExecutable(engine, "/shebang-test/bad.sh", ROOT_CALLER),
+        Errno.ENOENT,
+      );
+      // If the script lease leaked, strict unmount without detach would throw EBUSY!
+      await engine.unmount(mounted.id);
+
+      // 5. Invalid executableRelativePath fails EINVAL without leaking pinned resourceRoot!
+      const rootLeakMount = new TmpfsDriver({ budget: engine.tmpfsBudget });
+      const mounted2 = await engine.mount({
+        at: "/root-leak-test",
+        driver: rootLeakMount,
+        createMountPoint: true,
+      });
+      await expectErrno(
+        cache.admitExecutable(engine, "/root-leak-test/a.wasm", ROOT_CALLER, {
+          resourceRootPath: "/root-leak-test",
+          executableRelativePath: "bad\0name.wasm",
+        }),
+        Errno.EINVAL,
+      );
+      await engine.unmount(mounted2.id);
+
+      // 6. Fresh admission through /proc/<pid>/exe checks LIVE execute permissions!
+      await writeFile(engine, "/ws/live-perm.wasm", makeConstWasm(33), 0o755);
+      const nonRoot: CallerContext = { pid: 402, uid: 1000, gid: 1000, umask: 0o022 };
+      const p402 = processTable.createProcess({ pid: 402 });
+      const admitted402 = await cache.admitExecutable(engine, "/ws/live-perm.wasm", nonRoot);
+      await execProcessImage(processTable, 402, admitted402, { comm: "live" });
+      await wsRoot.chmod("live-perm.wasm", 0o644);
+      // Reading /proc/402/exe still reads pinned bytes, but fresh exec admission MUST fail EACCES!
+      const procExeFd = await engine.openPath("/proc/402/exe", { access: "read" }, nonRoot);
+      const peek = new Uint8Array(8);
+      expect(await procExeFd.read(peek, 0n)).toBe(8);
+      await procExeFd.close();
+      await expectErrno(cache.admitExecutable(engine, "/proc/402/exe", nonRoot), Errno.EACCES);
+      expect(p402.alive).toBe(true);
+
+      // 7. Memfd rejects shrinking while shared view is active, and zeroes regrown tail after unmap!
+      const mfd = new KernelMemfd({ name: "shrink-test", initialSize: 16 });
+      mfd.write(enc.encode("0123456789abcdef"), 0n);
+      const smap = mfd.map({
+        offset: 0n,
+        length: 16,
+        prot: MappingProt.READ | MappingProt.WRITE,
+        flags: MappingFlags.SHARED,
+      });
+      expect(() => mfd.truncate(4n)).toThrow(VfsErrnoError);
+      smap.unmap();
+      mfd.truncate(4n);
+      mfd.truncate(16n);
+      const checkTail = new Uint8Array(16);
+      expect(mfd.read(checkTail, 0n)).toBe(16);
+      expect(dec.decode(checkTail.subarray(0, 4))).toBe("0123");
+      expect(Array.from(checkTail.subarray(4))).toEqual(new Array(12).fill(0));
+      mfd.close();
+
+      await wsRoot.close();
+      await processTable.exitAll();
+    } finally {
+      dispatcher.detachLane(lane.view.laneId);
+      mc.port1.close();
+      mc.port2.close();
+      await driver.release();
+    }
   });
 });

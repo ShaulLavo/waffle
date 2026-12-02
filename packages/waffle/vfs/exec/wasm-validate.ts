@@ -191,7 +191,6 @@ export function validateWasmBinaryAndProfile(bytes: Uint8Array, profile: Executa
 
   const reader = new WasmReader(bytes, 8, bytes.byteLength);
   let lastOrder = 0;
-  let hasWafflifySection = false;
 
   while (reader.pos < reader.end) {
     const sectionId = reader.readByte();
@@ -202,10 +201,8 @@ export function validateWasmBinaryAndProfile(bytes: Uint8Array, profile: Executa
     }
     const sub = new WasmReader(bytes, reader.pos, sectionEnd);
     if (sectionId === 0) {
-      const name = sub.readName();
-      if (name === "wafflify" || name.startsWith("wafflify.")) {
-        hasWafflifySection = true;
-      }
+      // Validate custom section UTF-8 name framing even though interruptible rewriting discards custom sections.
+      sub.readName();
     } else {
       const order = SECTION_ORDER[sectionId];
       if (order === undefined || order <= lastOrder) {
@@ -219,13 +216,5 @@ export function validateWasmBinaryAndProfile(bytes: Uint8Array, profile: Executa
       }
     }
     reader.pos = sectionEnd;
-  }
-
-  const needsWafflify = profile.interruptible || profile.wafflifyProfile === "wafflify";
-  if (needsWafflify && !hasWafflifySection) {
-    throw new VfsErrnoError(
-      Errno.ENOEXEC,
-      "Executable lacks required 'wafflify' custom section for interruptible profile",
-    );
   }
 }

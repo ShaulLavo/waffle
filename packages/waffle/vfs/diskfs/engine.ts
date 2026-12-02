@@ -93,6 +93,7 @@ import {
   applyDiskfsUnpublishSealedTree,
   bootstrapDiskfsVolume,
   finalizeDiskfsPublicCommit,
+  reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicCommitMeta,
   type DiskfsPublicOpResult,
@@ -689,6 +690,7 @@ export class DiskfsDriver implements FilesystemDriver {
       putInode: (node) => this.putInode(node),
       attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
       detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
+      isInodePinned: (ino) => (this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino),
       deleteInodeAndBlocks: (ino) => this.deleteInodeAndBlocks(ino),
       allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
       flushPendingBlocksToDiskOnly: () => this.flushPendingBlocksToDiskOnly(),
@@ -1129,7 +1131,7 @@ export class DiskfsDriver implements FilesystemDriver {
     try {
       this.ownerEpoch++;
       const res = await sweepRecoveryTrees(this.btree, this.roots, this.ownerEpoch, (ino) =>
-        this.deleteInodeAndBlocks(ino),
+        reclaimDetachedSubtreeIfDir(this.stageHost(), ino),
       );
       this.openOrphanCount = res.remainingOrphans;
       this.persistedStageCount = res.remainingStages;
@@ -1584,7 +1586,7 @@ export class DiskfsDriver implements FilesystemDriver {
         );
         if (!alreadyOrphan) this.openOrphanCount++;
       } else {
-        await this.deleteInodeAndBlocks(child.ino);
+        await reclaimDetachedSubtreeIfDir(this.stageHost(), child.ino);
       }
     }
     return child;
@@ -1594,7 +1596,7 @@ export class DiskfsDriver implements FilesystemDriver {
     const key = encodeU64Key(KeyTag.ORPHAN, ino);
     const orphan = await this.btree.get(this.roots.openOrphans, key);
     if (!orphan) return;
-    await this.deleteInodeAndBlocks(ino);
+    await reclaimDetachedSubtreeIfDir(this.stageHost(), ino);
     this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, key);
     if (this.openOrphanCount > 0) this.openOrphanCount--;
     this.dirty = true;

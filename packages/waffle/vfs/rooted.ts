@@ -29,6 +29,7 @@ import {
   type ContentRoot,
   type DirectoryCursor,
   type DirectoryEntry,
+  type DirectoryPage,
   type EntryVersion,
   type FilesystemDriver,
   type InodeId,
@@ -47,6 +48,10 @@ export interface VfsRootedFilesystem extends RootedCommonOperations {
   readonly rootInode: InodeId;
   open(path: BytePath, options: OpenOptions): Promise<VfsOpenFile>;
   openRevision(path: BytePath): Promise<VfsRevisionReader>;
+  readdirPage(
+    path: BytePath,
+    options?: { readonly afterName?: Uint8Array; readonly pageEntries?: number },
+  ): Promise<DirectoryPage>;
   linkFrom(source: VfsRootedFilesystem, existing: BytePath, destination: BytePath): Promise<void>;
   replaceSymlink(
     path: BytePath,
@@ -84,6 +89,10 @@ export interface ReadOnlyResourceRoot {
     path: BytePath,
     options?: { readonly pageEntries?: number },
   ): AsyncIterable<readonly DirectoryEntry[]>;
+  readdirPage(
+    path: BytePath,
+    options?: { readonly afterName?: Uint8Array; readonly pageEntries?: number },
+  ): Promise<DirectoryPage>;
   close(): Promise<void>;
 }
 
@@ -112,6 +121,10 @@ export function createReadOnlyResourceRoot(root: VfsRootedFilesystem): ReadOnlyR
     readlink: (path: BytePath) => root.readlink(path),
     readdir: (path: BytePath, options?: { readonly pageEntries?: number }) =>
       root.readdir(path, options),
+    readdirPage: (
+      path: BytePath,
+      options?: { readonly afterName?: Uint8Array; readonly pageEntries?: number },
+    ) => root.readdirPage(path, options),
     close: () => root.close(),
   });
 }
@@ -542,6 +555,25 @@ export function createRootedHandle(
         assertLive,
         caller,
       );
+    },
+    readdirPage: async (path, options) => {
+      const requested = options?.pageEntries ?? 128;
+      if (!Number.isFinite(requested) || requested < 1) {
+        throw new VfsErrnoError(Errno.EINVAL, "Invalid pageEntries");
+      }
+      const pageEntries = clampDirPageLimit(requested);
+      await assertLive();
+      const target = await resolvePath(path, true);
+      if (target.inode.kind !== "directory") {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+      }
+      checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
+      const cursor: DirectoryCursor = options?.afterName ? { afterName: options.afterName } : {};
+      const page = await mount.driver.readDirectory(caller, target.inode.ino, cursor, pageEntries);
+      if (page.nextCursor?.handleId !== undefined) {
+        mount.driver.closeDirectoryCursor?.(page.nextCursor);
+      }
+      return page;
     },
     watch: (options) => {
       if (closed || expired || mount.detached) {

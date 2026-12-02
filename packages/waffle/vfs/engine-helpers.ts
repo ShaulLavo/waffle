@@ -683,6 +683,9 @@ export function validateOpenTarget(params: {
   if (params.inode.kind === "symlink") {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
+  if (params.options.directory && params.inode.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
+  }
   if (params.inode.kind === "directory" && (wantsWrite || params.options.truncate)) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
   }

@@ -385,6 +385,7 @@ export class ProcessFdTable {
   private readonly reserved = new Set<number>();
   private readonly locks: VfsLockManager | undefined;
   private readonly pid: number;
+  private exited = false;
 
   constructor(pid: number, locks?: VfsLockManager) {
     this.pid = pid;
@@ -416,6 +417,9 @@ export class ProcessFdTable {
 
   /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */
   reserveSlot(minFd = 0): FdSlotReservation {
+    if (this.exited) {
+      throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
+    }
     const fd = this.findFreeFd(minFd);
     this.reserved.add(fd);
     let active = true;
@@ -424,6 +428,10 @@ export class ProcessFdTable {
       commit: (ofd, options) => {
         if (!active) throw new VfsErrnoError(Errno.EINVAL, "FD reservation already finalized");
         active = false;
+        if (this.exited || !this.reserved.has(fd)) {
+          this.reserved.delete(fd);
+          throw new VfsErrnoError(Errno.ESRCH, "Process exited before descriptor commit");
+        }
         this.reserved.delete(fd);
         if (options?.retain) ofd.retain();
         this.entries.set(fd, {
@@ -747,6 +755,7 @@ export class ProcessFdTable {
 
   /** Synchronously detach all descriptors and release all PID-scoped POSIX locks before yielding on exit. */
   detachAllForExit(): ProcessFdEntry[] {
+    this.exited = true;
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();

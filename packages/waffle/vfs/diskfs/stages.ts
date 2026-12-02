@@ -89,6 +89,7 @@ export interface DiskfsStageHost {
   putInode(node: DiskInode): Promise<void>;
   attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
   detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  isInodePinned(ino: InodeId): boolean;
   deleteInodeAndBlocks(ino: InodeId): Promise<void>;
   allocateDataBlock(bytes: Uint8Array): Promise<PhysicalRef>;
   flushPendingBlocksToDiskOnly(): Promise<void>;
