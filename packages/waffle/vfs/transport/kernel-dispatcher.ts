@@ -224,6 +224,7 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
 export class VfsKernelDispatcher {
   readonly processTable: KernelProcessTable;
   private readonly attached = new Map<number, AttachedLaneState>();
+  private readonly detaching = new Map<number, Promise<void>>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
   private readonly scratchBudget: ScratchByteBudget;
@@ -338,18 +339,19 @@ export class VfsKernelDispatcher {
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
   detachLane(laneId: number): void {
     const state = this.attached.get(laneId);
-    if (!state) return;
-    this.retireLaneState(state, true);
+    if (state) this.retireLaneState(state, true);
   }
 
   /**
    * Release `laneId` and wait for the request it was executing, so an acknowledged detach
-   * proves the lane can no longer mutate kernel state.
+   * proves the lane can no longer mutate kernel state. A repeated detach joins the first one.
    */
   async detachLaneSettled(laneId: number): Promise<void> {
-    const task = this.attached.get(laneId)?.activeTask;
+    const task = this.attached.get(laneId)?.activeTask ?? this.detaching.get(laneId);
     this.supervisor.releaseLane(laneId);
     this.detachLane(laneId);
+    const joined = task?.finally(() => this.detaching.delete(laneId));
+    if (joined) this.detaching.set(laneId, joined);
     await task;
   }
 

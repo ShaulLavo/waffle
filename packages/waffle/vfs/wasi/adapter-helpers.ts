@@ -16,12 +16,20 @@ import { VfsErrnoError } from "../errno.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
 
-const MAX_DIR_COOKIES = 4096;
-
-/** Cookies one open directory has handed out, each naming the entry it resumes after. */
+/**
+ * Cookies one open directory has handed out, each naming the entry it resumes after. An entry
+ * keeps its cookie across rescans, and no cookie expires while the descriptor is open: closing
+ * the descriptor drops the whole cursor.
+ */
 export interface DirCursor {
   readonly names: Map<bigint, Uint8Array>;
+  readonly cookies: Map<string, bigint>;
   next: bigint;
+}
+
+/** Lossless map key for raw entry-name bytes (at most NAME_MAX, so one call suffices). */
+function nameKey(name: Uint8Array): string {
+  return String.fromCharCode.apply(null, name as unknown as number[]);
 }
 
 export function splitParentAndLeaf(path: string): {
@@ -147,6 +155,17 @@ export function pushDirent(
   return 24 + name.byteLength;
 }
 
+/** The entry's cookie, minted on its first appearance in this open directory. */
+function cookieFor(cursor: DirCursor, name: Uint8Array): bigint {
+  const key = nameKey(name);
+  const existing = cursor.cookies.get(key);
+  if (existing !== undefined) return existing;
+  const cookie = cursor.next++;
+  cursor.cookies.set(key, cookie);
+  cursor.names.set(cookie, name);
+  return cookie;
+}
+
 /** Issue a cookie per entry while room remains; returns the room left. */
 export function takeDirents(
   cursor: DirCursor,
@@ -156,10 +175,7 @@ export function takeDirents(
 ): number {
   for (const entry of entries) {
     if (room <= 0) break;
-    const cookie = cursor.next++;
-    cursor.names.set(cookie, entry.name);
-    if (cursor.names.size > MAX_DIR_COOKIES) cursor.names.delete(cursor.names.keys().next().value!);
-    records.push(toWasiDirent(cookie, entry));
+    records.push(toWasiDirent(cookieFor(cursor, entry.name), entry));
     room -= 24 + entry.name.byteLength;
   }
   return room;

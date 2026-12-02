@@ -70,6 +70,18 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
         type: "tmpfs",
       });
     }
+    await engine.mount({
+      at: "/tmp",
+      driver: new TmpfsDriver({
+        volumeId: `test-tmp-${msg.instanceId}`,
+        budget,
+        rootMode: 0o1777,
+        uid: 1000,
+        gid: 1000,
+      }),
+      type: "tmpfs",
+      createMountPoint: true,
+    });
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },

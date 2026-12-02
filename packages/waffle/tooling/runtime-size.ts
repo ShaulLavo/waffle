@@ -4,22 +4,29 @@ import { resolve } from "node:path";
 // path_realpath, watch_next, path_probe, virtual /etc/machine-id, and advisory file locks:
 // 18,745 B gzip on Bun 1.4.4 (2026-12-02). Allow headroom to catch accidental growth.
 export const CORE_BUDGET_BYTES = 19_500;
-// Guest WASI adapter (`vfs/wasi/adapter.ts`): 10,769 B gzip (Spec §13 ceiling: 12 KiB).
+// Guest WASI adapter (`vfs/wasi/adapter.ts`): 10,851 B gzip (Spec §13 ceiling: 12 KiB).
 const VFS_GUEST_BUDGET_BYTES = 12_288;
 // OPFS I/O sibling worker (`vfs/diskfs/opfs-io-worker.ts`): 3,677 B gzip (Spec §13 ceiling: 10 KiB).
 const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
 // Dedicated kernel owner (`browser/fs-worker.ts`, full closure with IDB+OPFS+Spec §12 RPC):
-// 113,766 B gzip on Bun 1.4.4 (2026-12-02), down -27.6% from legacy fs-worker (157,110 B).
+// ~115.8 KiB gzip on Bun 1.4.4 (2026-12-02), down -26.3% from legacy fs-worker (157,110 B).
 // Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers").
-const KERNEL_WORKER_BUDGET_BYTES = 125_000;
-// Unique split-bundle asset union (browser/fs-worker + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
-// 129,119 B gzip across all emitted chunks on Bun 1.4.4 (2026-12-02).
-const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 142_000;
-// Standalone `@waffle-os/runtime/workspaces` eager split entry (without lazy IDB/archive):
-// 67,515 B gzip (Spec §13 ceiling: 80 KiB).
+const KERNEL_WORKER_BUDGET_BYTES = 128_000;
+// Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
+// mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
+// ~140.3 KiB gzip across all emitted chunks on Bun 1.4.4 (2026-12-02).
+const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 155_000;
+// Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
+// ~73.0 KiB gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_EAGER_BUDGET_BYTES = 81_920;
-// Standalone `@waffle-os/runtime/workspaces` full single-file closure (including lazy IDB + archive):
-// 82,437 B gzip on Bun 1.4.4 (2026-12-02); ~9% headroom to catch accidental growth.
+// Standalone `@waffle-os/runtime/workspaces` split open scenario (eager + lazy idb-disk):
+// ~75.5 KiB gzip (Spec §13 ceiling: 80 KiB).
+const WORKSPACES_OPEN_BUDGET_BYTES = 81_920;
+// Standalone `@waffle-os/runtime/workspaces` split export/import scenario (eager + idb-disk + archive):
+// ~85.5 KiB gzip on Bun 1.4.4 (2026-12-02); ~9% headroom to catch accidental growth.
+const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 94_000;
+// Standalone `@waffle-os/runtime/workspaces` single-file closure (including lazy IDB + archive):
+// ~82.5 KiB gzip on Bun 1.4.4 (2026-12-02); ~9% headroom to catch accidental growth.
 const WORKSPACES_BUDGET_BYTES = 90_112;
 
 export function checkCoreBudget(gzipBytes: number): void {
@@ -49,9 +56,13 @@ async function bundle(entrypoint: string, independent = false): Promise<number> 
   return gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
 }
 
-async function splitBundleSizes(
-  entrypoints: readonly string[],
-): Promise<{ readonly eagerGzip: number; readonly totalGzip: number }> {
+interface SplitScenarioSizes {
+  readonly eagerGzip: number;
+  readonly openGzip: number;
+  readonly totalGzip: number;
+}
+
+async function splitBundleSizes(entrypoints: readonly string[]): Promise<SplitScenarioSizes> {
   const result = await Bun.build({
     entrypoints: Array.from(entrypoints),
     target: "browser",
@@ -61,31 +72,45 @@ async function splitBundleSizes(
     metafile: true,
   });
   if (!result.success || !result.metafile) throw new Error(result.logs.map(String).join("\n"));
-  const requested = new Set(entrypoints.map((entry) => resolve(entry)));
   const outputs = result.metafile.outputs;
-  const eagerKeys = new Set<string>();
-  const queue = Object.keys(outputs).filter((key) => {
-    const entryPoint = outputs[key]?.entryPoint;
-    return entryPoint !== undefined && requested.has(resolve(entryPoint));
-  });
-  while (queue.length > 0) {
-    const key = queue.shift()!;
-    if (eagerKeys.has(key)) continue;
-    eagerKeys.add(key);
-    for (const imp of outputs[key]?.imports ?? []) {
-      if (imp.kind === "import-statement" && outputs[imp.path] !== undefined) queue.push(imp.path);
-    }
-  }
-  let eagerGzip = 0;
+  const sizesByKey = new Map<string, number>();
   let totalGzip = 0;
   for (const output of result.outputs) {
     if (!output.path.endsWith(".js")) continue;
     const gz = gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
     totalGzip += gz;
-    const normalized = output.path.replace(/^\.\//, "");
-    if (eagerKeys.has(output.path) || eagerKeys.has(normalized)) eagerGzip += gz;
+    sizesByKey.set(output.path, gz);
+    sizesByKey.set(output.path.replace(/^\.\//, ""), gz);
   }
-  return { eagerGzip, totalGzip };
+  const sumReachable = (roots: readonly string[]): number => {
+    const seen = new Set<string>();
+    const queue = Array.from(roots);
+    while (queue.length > 0) {
+      const key = queue.shift()!;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      for (const imp of outputs[key]?.imports ?? []) {
+        if (imp.kind === "import-statement" && outputs[imp.path] !== undefined)
+          queue.push(imp.path);
+      }
+    }
+    let sum = 0;
+    for (const key of seen) sum += sizesByKey.get(key) ?? 0;
+    return sum;
+  };
+  const requested = new Set(entrypoints.map((entry) => resolve(entry)));
+  const entryKeys = Object.keys(outputs).filter((key) => {
+    const entryPoint = outputs[key]?.entryPoint;
+    return entryPoint !== undefined && requested.has(resolve(entryPoint));
+  });
+  const idbKeys = Object.keys(outputs).filter((key) =>
+    outputs[key]?.entryPoint?.endsWith("idb-disk.ts"),
+  );
+  return {
+    eagerGzip: sumReachable(entryKeys),
+    openGzip: sumReachable(entryKeys.concat(idbKeys)),
+    totalGzip,
+  };
 }
 
 function checkIndependentBundle(entrypoint: string, metadata: Bun.BuildOutput["metafile"]): void {
@@ -105,6 +130,8 @@ export async function runtimeSize(): Promise<{
   persistentRuntimeUnionGzip: number;
   procGzip: number;
   workspacesEagerGzip: number;
+  workspacesOpenGzip: number;
+  workspacesExportImportGzip: number;
   workspacesGzip: number;
   previewServiceWorkerGzip: number;
 }> {
@@ -126,6 +153,7 @@ export async function runtimeSize(): Promise<{
     bundle(resolve(root, "browser/fs-worker.ts")),
     splitBundleSizes([
       resolve(root, "browser/fs-worker.ts"),
+      resolve(root, "browser/shared-fs.ts"),
       resolve(root, "vfs/wasi/adapter.ts"),
       resolve(root, "vfs/diskfs/opfs-io-worker.ts"),
     ]),
@@ -136,6 +164,8 @@ export async function runtimeSize(): Promise<{
   ]);
   const persistentRuntimeUnionGzip = persistentUnion.totalGzip;
   const workspacesEagerGzip = workspacesSplit.eagerGzip;
+  const workspacesOpenGzip = workspacesSplit.openGzip;
+  const workspacesExportImportGzip = workspacesSplit.totalGzip;
   checkCoreBudget(coreGzip);
   checkBudget("vfs guest adapter", fsGzip, VFS_GUEST_BUDGET_BYTES);
   checkBudget("vfs opfs io worker", opfsWorkerGzip, VFS_OPFS_WORKER_BUDGET_BYTES);
@@ -146,6 +176,12 @@ export async function runtimeSize(): Promise<{
     PERSISTENT_RUNTIME_UNION_BUDGET_BYTES,
   );
   checkBudget("workspaces eager", workspacesEagerGzip, WORKSPACES_EAGER_BUDGET_BYTES);
+  checkBudget("workspaces open", workspacesOpenGzip, WORKSPACES_OPEN_BUDGET_BYTES);
+  checkBudget(
+    "workspaces export/import",
+    workspacesExportImportGzip,
+    WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES,
+  );
   checkBudget("workspaces", workspacesGzip, WORKSPACES_BUDGET_BYTES);
   return {
     coreGzip,
@@ -155,6 +191,8 @@ export async function runtimeSize(): Promise<{
     persistentRuntimeUnionGzip,
     procGzip,
     workspacesEagerGzip,
+    workspacesOpenGzip,
+    workspacesExportImportGzip,
     workspacesGzip,
     previewServiceWorkerGzip,
   };

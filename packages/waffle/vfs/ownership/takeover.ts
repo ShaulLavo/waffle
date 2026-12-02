@@ -43,6 +43,24 @@ export interface CoordinationChannel {
   close(): void;
 }
 
+/** BroadcastChannel carrying workspace takeover requests between every owner on the origin. */
+export const WORKSPACE_TAKEOVER_CHANNEL = "waffle-workspaces-v1";
+
+/** A `CoordinationChannel` over `BroadcastChannel`; undefined where the platform has none. */
+export function broadcastCoordination(name: string): CoordinationChannel | undefined {
+  if (typeof BroadcastChannel === "undefined") return undefined;
+  const channel = new BroadcastChannel(name);
+  return {
+    postMessage: (message) => channel.postMessage(message),
+    subscribe(listener) {
+      const onMessage = (event: MessageEvent): void => listener(event.data);
+      channel.addEventListener("message", onMessage);
+      return () => channel.removeEventListener("message", onMessage);
+    },
+    close: () => channel.close(),
+  };
+}
+
 export interface OwnerTakeoverResponder {
   readonly ownerId: string;
   ownsVolume(volumeId: VolumeId): boolean;

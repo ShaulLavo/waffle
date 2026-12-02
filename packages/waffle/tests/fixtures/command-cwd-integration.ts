@@ -110,6 +110,42 @@ function registerCommandPrograms(
   return { targetArgs, targetEnv };
 }
 
+function ensureSeedParents(client: VfsRuntimeClient, root: number, path: string): void {
+  const parts = path.split("/").filter(Boolean);
+  let prefix = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    prefix = prefix ? `${prefix}/${parts[i]}` : parts[i]!;
+    const resolved = client.resolve(root, prefix, false);
+    if (typeof resolved === "number") {
+      throw new Error(`seed resolve ${prefix} failed (${resolved})`);
+    }
+    if (resolved.node !== undefined) continue;
+    const created = client.create(resolved, "directory", false);
+    if (typeof created === "number") {
+      client.release(created);
+      continue;
+    }
+    if (created.error !== 20) {
+      throw new Error(`seed mkdir ${prefix} failed (${created.error})`);
+    }
+  }
+}
+
+function seedIntegrationFiles(
+  client: VfsRuntimeClient,
+  files: Readonly<Record<string, string>>,
+): void {
+  const root = client.preopen("/");
+  try {
+    for (const [path, contents] of Object.entries(files)) {
+      ensureSeedParents(client, root, path);
+      client.writeFile(path, encoder.encode(contents));
+    }
+  } finally {
+    client.release(root);
+  }
+}
+
 /**
  * Run a final-linked C or Rust command guest through real Waffle
  * `BrowserProcessBroker`, `FilesystemService`, and real `preview1Executor`
@@ -129,9 +165,7 @@ export async function runCommandCwdIntegration(
   const rootConn = connectTestVfsIdentity(rootFs);
   disposals.push(() => rootConn.dispose());
   const seedClient = new VfsRuntimeClient(rootConn.client);
-  for (const [path, contents] of Object.entries(options.files)) {
-    seedClient.writeFile(path, encoder.encode(contents));
-  }
+  seedIntegrationFiles(seedClient, options.files);
   const errors: unknown[] = [];
   const notices: WorkerProcessMessage[] = [];
   const chunks: string[] = [];

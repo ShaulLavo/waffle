@@ -214,11 +214,14 @@ export interface FileSystem {
   /** Preview1 bytes after cookie, bounded by unsigned 32-bit byteLength, including a partial dirent. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array;
   /** Atomically create at parent/name; exclusive rejects existing entries. Nonexclusive file
-   * creation returns the current entry, even if it appeared after resolve. */
+   * creation returns the current entry, even if it appeared after resolve. A file opened this way
+   * takes `intent`'s access and flags (read-write without one), since its later retain only
+   * counts a reference. */
   create(
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive?: boolean,
+    intent?: RetainIntent,
   ): FileHandle | { error: number };
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };
   unbindSocket(binding: SocketBinding, name: string, lease: number, unlink: boolean): number;

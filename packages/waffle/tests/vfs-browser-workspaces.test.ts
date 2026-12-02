@@ -7,301 +7,32 @@ import {
   workspaces,
   type WorkspacesApi,
 } from "../workspaces.js";
-
-type Key = number | string | readonly Key[];
-interface Entry {
-  readonly key: Key;
-  readonly value: unknown;
-}
-type StoreData = Map<string, Entry>;
-
-function keyRank(key: Key): number {
-  if (typeof key === "number") return 0;
-  if (typeof key === "string") return 1;
-  return 2;
-}
-
-function compareArrays(a: readonly Key[], b: readonly Key[]): number {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const order = compareKeys(a[i]!, b[i]!);
-    if (order !== 0) return order;
-  }
-  return a.length - b.length;
-}
-
-/** IndexedDB key order: numbers, then strings, then arrays compared element-wise. */
-function compareKeys(a: Key, b: Key): number {
-  const rank = keyRank(a) - keyRank(b);
-  if (rank !== 0) return rank;
-  if (Array.isArray(a)) return compareArrays(a, b as readonly Key[]);
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-}
-
-class FakeKeyRange {
-  constructor(
-    readonly lower: Key,
-    readonly upper: Key,
-  ) {}
-  static bound(lower: Key, upper: Key): FakeKeyRange {
-    return new FakeKeyRange(lower, upper);
-  }
-  includes(key: Key): boolean {
-    return compareKeys(this.lower, key) <= 0 && compareKeys(key, this.upper) <= 0;
-  }
-}
-
-class FakeRequest<T = unknown> {
-  result!: T;
-  error: DOMException | null = null;
-  transaction: { abort(): void } | null = null;
-  onsuccess: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onupgradeneeded: (() => void) | null = null;
-}
-
-class FakeStore {
-  constructor(
-    private readonly tx: FakeTransaction,
-    private readonly data: StoreData,
-  ) {}
-  get(key: Key): FakeRequest {
-    return this.tx.request(() => structuredClone(this.data.get(JSON.stringify(key))?.value));
-  }
-  getAll(range?: FakeKeyRange): FakeRequest {
-    return this.tx.request(() => this.matching(range).map((entry) => structuredClone(entry.value)));
-  }
-  getAllKeys(range?: FakeKeyRange): FakeRequest {
-    return this.tx.request(() => this.matching(range).map((entry) => entry.key));
-  }
-  put(value: unknown, key: Key): FakeRequest {
-    return this.tx.request(() => {
-      this.data.set(JSON.stringify(key), { key, value: structuredClone(value) });
-      return key;
-    });
-  }
-  delete(query: Key | FakeKeyRange): FakeRequest {
-    const range = query instanceof FakeKeyRange ? query : new FakeKeyRange(query, query);
-    return this.tx.request(() => {
-      for (const entry of this.matching(range)) this.data.delete(JSON.stringify(entry.key));
-    });
-  }
-  private matching(range: FakeKeyRange | undefined): Entry[] {
-    const entries = Array.from(this.data.values()).filter(
-      (entry) => !range || range.includes(entry.key),
-    );
-    return entries.sort((a, b) => compareKeys(a.key, b.key));
-  }
-}
-
-/** Transactions run one at a time per database and roll back every store on abort. */
-class FakeTransaction {
-  error: DOMException | null = null;
-  oncomplete: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onabort: (() => void) | null = null;
-  private readonly ops: (() => void)[] = [];
-  private aborted = false;
-  private finished = false;
-
-  constructor(private readonly db: FakeDatabase) {
-    db.enqueue(() => this.run());
-  }
-  objectStore(name: string): FakeStore {
-    return new FakeStore(this, this.db.stores.get(name)!);
-  }
-  request<T>(op: () => T): FakeRequest<T> {
-    const request = new FakeRequest<T>();
-    this.ops.push(() => {
-      request.result = op();
-      request.onsuccess?.();
-    });
-    return request;
-  }
-  abort(): void {
-    if (this.finished) throw new DOMException("Transaction finished", "InvalidStateError");
-    this.aborted = true;
-  }
-  private async run(): Promise<void> {
-    const snapshot = new Map(Array.from(this.db.stores, ([name, data]) => [name, new Map(data)]));
-    while (this.ops.length > 0 && !this.aborted) {
-      await Promise.resolve();
-      this.runOp(this.ops.shift()!);
-    }
-    this.finished = true;
-    if (!this.aborted) {
-      this.oncomplete?.();
-      return;
-    }
-    for (const [name, data] of snapshot) this.db.stores.set(name, data);
-    this.error ??= new DOMException("Transaction aborted", "AbortError");
-    this.onabort?.();
-  }
-  private runOp(op: () => void): void {
-    try {
-      op();
-    } catch {
-      this.aborted = true;
-    }
-  }
-}
-
-class FakeDatabase {
-  readonly stores = new Map<string, StoreData>();
-  readonly objectStoreNames = { contains: (name: string): boolean => this.stores.has(name) };
-  private queue: Promise<void> = Promise.resolve();
-  createObjectStore(name: string): void {
-    this.stores.set(name, new Map());
-  }
-  transaction(_name: string): FakeTransaction {
-    return new FakeTransaction(this);
-  }
-  enqueue(work: () => Promise<void>): void {
-    this.queue = this.queue.then(work);
-  }
-  close(): void {}
-  row(store: string, key: Key): unknown {
-    return this.stores.get(store)?.get(JSON.stringify(key))?.value;
-  }
-}
-
-class FakeIndexedDb {
-  readonly databases = new Map<string, FakeDatabase>();
-  readonly opened: string[] = [];
-  open(name: string): FakeRequest<FakeDatabase> {
-    this.opened.push(name);
-    const request = new FakeRequest<FakeDatabase>();
-    setTimeout(() => this.finishOpen(name, request), 0);
-    return request;
-  }
-  deleteDatabase(name: string): FakeRequest {
-    const request = new FakeRequest();
-    setTimeout(() => {
-      this.databases.delete(name);
-      request.onsuccess?.();
-    }, 0);
-    return request;
-  }
-  private finishOpen(name: string, request: FakeRequest<FakeDatabase>): void {
-    const existing = this.databases.get(name);
-    if (existing) {
-      request.result = existing;
-      request.onsuccess?.();
-      return;
-    }
-    let aborted = false;
-    request.result = new FakeDatabase();
-    request.transaction = { abort: () => (aborted = true) };
-    request.onupgradeneeded?.();
-    if (aborted) {
-      request.error = new DOMException("Upgrade aborted", "AbortError");
-      request.onerror?.();
-      return;
-    }
-    this.databases.set(name, request.result);
-    request.onsuccess?.();
-  }
-}
-
-class FakeLocks {
-  readonly requested: string[] = [];
-  private readonly queues = new Map<string, (() => void)[]>();
-  request(
-    name: string,
-    options: { readonly ifAvailable?: boolean },
-    callback: (lock: { readonly name: string } | null) => unknown,
-  ): Promise<unknown> {
-    this.requested.push(name);
-    const waiters = this.queues.get(name);
-    if (waiters && options.ifAvailable) return Promise.resolve().then(() => callback(null));
-    return new Promise((resolve, reject) => {
-      const grant = (): void => {
-        void Promise.resolve()
-          .then(() => callback({ name }))
-          .then(resolve, reject)
-          .finally(() => this.release(name));
-      };
-      if (waiters) {
-        waiters.push(grant);
-        return;
-      }
-      this.queues.set(name, []);
-      grant();
-    });
-  }
-  held(name: string): boolean {
-    return this.queues.has(name);
-  }
-  private release(name: string): void {
-    const next = this.queues.get(name)?.shift();
-    if (next) return next();
-    this.queues.delete(name);
-  }
-}
-
-const channels = new Map<string, Set<FakeBroadcastChannel>>();
-
-class FakeBroadcastChannel {
-  private readonly listeners = new Set<(event: { readonly data: unknown }) => void>();
-  constructor(readonly name: string) {
-    const peers = channels.get(name) ?? new Set();
-    peers.add(this);
-    channels.set(name, peers);
-  }
-  postMessage(data: unknown): void {
-    const peers = Array.from(channels.get(this.name) ?? []).filter((peer) => peer !== this);
-    setTimeout(() => {
-      for (const peer of peers) peer.deliver(structuredClone(data));
-    }, 0);
-  }
-  addEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.add(listener);
-  }
-  removeEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.delete(listener);
-  }
-  close(): void {
-    channels.get(this.name)?.delete(this);
-  }
-  private deliver(data: unknown): void {
-    if (!channels.get(this.name)?.has(this)) return;
-    for (const listener of this.listeners) listener({ data });
-  }
-}
+import {
+  installFakeBrowserStorage,
+  type FakeBrowserStorage,
+  type FakeIndexedDb,
+  type FakeLocks,
+} from "./fixtures/fake-browser-storage.js";
 
 const CATALOG = "waffle-workspace-catalog-v1";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const globals = ["indexedDB", "IDBKeyRange", "BroadcastChannel", "navigator"] as const;
-const saved = new Map<string, PropertyDescriptor | undefined>();
+let storage: FakeBrowserStorage;
 let idb: FakeIndexedDb;
 let locks: FakeLocks;
-
-function install(name: string, value: unknown): void {
-  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
-}
+let channels: FakeBrowserStorage["channels"];
 
 function setPersisted(persisted: boolean | undefined): void {
-  const storage = persisted === undefined ? undefined : { persisted: async () => persisted };
-  install("navigator", { locks, storage });
+  storage.setPersisted(persisted);
 }
 
 beforeEach(() => {
-  for (const name of globals) saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-  idb = new FakeIndexedDb();
-  locks = new FakeLocks();
-  channels.clear();
-  install("indexedDB", idb);
-  install("IDBKeyRange", FakeKeyRange);
-  install("BroadcastChannel", FakeBroadcastChannel);
-  setPersisted(undefined);
+  storage = installFakeBrowserStorage();
+  ({ idb, locks, channels } = storage);
 });
 
 afterEach(() => {
-  for (const [name, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-  }
+  storage.restore();
 });
 
 async function writeText(fs: RootedFilesystem, path: string, text: string): Promise<void> {

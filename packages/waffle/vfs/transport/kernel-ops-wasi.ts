@@ -127,13 +127,16 @@ async function withParentAt<T>(
   }
 }
 
-/** `name/` must resolve, through any final link, to a directory (POSIX path resolution). */
-async function requireTrailingDirectory(parent: ParentAt): Promise<void> {
-  if (!parent.trailingSlash) return;
-  const st = await parent.parentRoot.stat(parent.leaf, { follow: true });
-  if (st.kind !== "directory") {
-    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
-  }
+/**
+ * The leaf to mutate, keeping a trailing slash so the mutation's own resolution, under the same
+ * serialized lock as the update, demands that it reach a directory through any final link.
+ */
+function mutationLeaf(parent: ParentAt): Uint8Array {
+  if (!parent.trailingSlash) return parent.leaf;
+  const out = new Uint8Array(parent.leaf.byteLength + 1);
+  out.set(parent.leaf, 0);
+  out[parent.leaf.byteLength] = 0x2f;
+  return out;
 }
 
 /** The two-path form: source beneath `req.arg0`, destination beneath `req.arg1`. */
@@ -418,8 +421,7 @@ async function handleChmodAt(
 ): Promise<void> {
   const mode = Number(req.arg1) & 0o7777;
   await withParentAt(host, pid, req, req.payload, async (parent) => {
-    await requireTrailingDirectory(parent);
-    await parent.parentRoot.chmod(parent.leaf, mode);
+    await parent.parentRoot.chmod(mutationLeaf(parent), mode);
   });
   host.finishOk(0n, 0);
 }
@@ -437,11 +439,8 @@ async function handleSetTimesAt(
     ...(hasMtime ? { mtimeNs: req.arg2 } : {}),
   };
   await withParentAt(host, pid, req, req.payload, async (parent) => {
-    await requireTrailingDirectory(parent);
     // A trailing slash names the directory the final link reaches, as path resolution does.
-    await parent.parentRoot.setTimes(parent.leaf, times, {
-      follow: follow || parent.trailingSlash,
-    });
+    await parent.parentRoot.setTimes(mutationLeaf(parent), times, { follow });
   });
   host.finishOk(0n, 0);
 }

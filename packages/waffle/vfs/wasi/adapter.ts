@@ -798,7 +798,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const scope = this.incarnations.get(fd) ?? 0;
     let cursor = this.dirCursors.get(scope);
     if (cursor) return cursor;
-    cursor = { names: new Map(), next: 3n };
+    cursor = { names: new Map(), cookies: new Map(), next: 3n };
     if (scope !== 0) this.dirCursors.set(scope, cursor);
     return cursor;
   }
@@ -807,6 +807,7 @@ export class VfsWasiFileSystem implements FileSystem {
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive = false,
+    intent?: RetainIntent,
   ): FileHandle | { error: number } {
     if (!canonical(path.name)) return { error: 28 };
     // Like mknod(S_IFSOCK): only an exclusive create names a socket, and an existing entry is EEXIST.
@@ -865,12 +866,16 @@ export class VfsWasiFileSystem implements FileSystem {
         epoch: NAMESPACE_EPOCH_DISABLED,
       });
     }
+    // The later retain only counts a reference, so this open carries the caller's access and flags.
+    const access = intent?.access ?? "readwrite";
     const flags =
-      OpenFlagBit.READ |
-      OpenFlagBit.WRITE |
+      (access === "write" ? 0 : OpenFlagBit.READ) |
+      (access === "read" ? 0 : OpenFlagBit.WRITE) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
-      (loc.rooted ? OpenFlagBit.ROOTED : 0);
+      (loc.rooted ? OpenFlagBit.ROOTED : 0) |
+      (intent?.sync ? OpenFlagBit.SYNC : 0) |
+      (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       flags,
@@ -880,9 +885,7 @@ export class VfsWasiFileSystem implements FileSystem {
       encodePathBytes(loc.relPath),
     );
     if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
-    // Newly created handle starts at refCount 0: WASI openInode calls retain() (+1 -> 1) and
-    // fd_close calls release() (-1 -> 0, closing kernel FD). Direct callers calling release()
-    // without retain() also drop <= 0 and close cleanly.
+    // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
     const handle = this.registerOpen(this.adoptFd(Number(reply.res)), "file", 0);
     this.transientQueue.push(handle);
     this.evictTransients();

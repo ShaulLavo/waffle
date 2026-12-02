@@ -13,10 +13,13 @@ import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { DurableWriteError } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
+import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneState, VfsOwnerLostError, WORD_STATE } from "../vfs/transport/lane-layout.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -572,4 +575,349 @@ test("P2 #2: host paths resolve `..` after following symlinks", async () => {
   expect(await fs.readText("/real/file")).toBe("canonical");
   expect(await fs.readFile("/a/file")).toBeUndefined();
   expect(await fs.stat("/a/link/../file")).toMatchObject({ kind: "file" });
+});
+
+// Sol Round 2.
+
+/** Fake IndexedDB, Web Locks and BroadcastChannel for this test, shared by the kernel realm. */
+function withBrowserStorage() {
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  return storage;
+}
+
+/** Whether `promise` settles within `ms`: a hang fails the assertion instead of the run. */
+async function settlesWithin(promise: Promise<unknown>, ms = 2_000): Promise<boolean> {
+  const settled = promise.then(
+    () => true,
+    () => true,
+  );
+  const timeout = Bun.sleep(ms).then(() => false);
+  return Promise.race([settled, timeout]);
+}
+
+async function eventually<T>(attempt: () => Promise<T>, tries = 50): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (i >= tries) throw error;
+      await Bun.sleep(10);
+    }
+  }
+}
+
+const diskMount = (workspace: string, at: string) =>
+  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
+
+test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount("unmount-ws", "/mnt"));
+  await runtime.filesystem.writeFile("/mnt/file", "kept");
+  await runtime.mounts.unmount(mounted.id);
+  await runtime.mounts.mount(diskMount("unmount-ws", "/again"));
+  expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
+});
+
+test("R2 P1 #1: a detached disk serves open files until the last one closes", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount("detach-ws", "/mnt"));
+  await runtime.filesystem.writeFile("/mnt/file", "held");
+  const root = await runtime.filesystem.root("/mnt");
+  const file = await root.open("file", { access: "read" });
+  await runtime.mounts.unmount(mounted.id, { detach: true });
+  const into = new Uint8Array(4);
+  expect(await file.read(into, { offset: 0n })).toBe(4);
+  expect(new TextDecoder().decode(into)).toBe("held");
+  // The detached volume still holds its disk, and with it the workspace lock.
+  const busy = await rejection(runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  await file.close();
+  await root.close();
+  await eventually(() => runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  expect(await runtime.filesystem.readText("/again/file")).toBe("held");
+});
+
+test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () => {
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  const root = await runtime.filesystem.root("/");
+  const parked = root.watch()[Symbol.asyncIterator]().next();
+  await Bun.sleep(10);
+  expect(await settlesWithin(runtime.filesystem.drain())).toBe(true);
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(await settlesWithin(parked)).toBe(true);
+});
+
+test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async () => {
+  const { locks } = withBrowserStorage();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-busy-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: "busy-ws" }],
+    workspaceOwnership: { onBusy: "wait" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  await Bun.sleep(20);
+  expect(runtime.filesystem.state.status).toBe("opening");
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(runtime.disposed).toBe(true);
+});
+
+test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  await fs.drain();
+  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+  const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
+  const active = gate();
+  lanes.get(identity.laneId)!.activeTask = active.promise;
+  const order: string[] = [];
+  const revoke = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("revoke"));
+  const quiesce = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("quiesce"));
+  await Bun.sleep(10);
+  expect(order).toEqual([]);
+  active.open();
+  await Promise.all([revoke, quiesce]);
+  expect(order).toEqual(["revoke", "quiesce"]);
+});
+
+test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  await fs.drain();
+  const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+  processTable.exitProcess = () => Promise.reject(new Error("exit failed"));
+  expect(String(await rejection(fs.quiesce(identity)))).toContain("exit failed");
+});
+
+test("R2 P1 #4: a throwing watch callback cannot skip the crash fence", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const lane = fs.connect(fs.createIdentity());
+  let lost = 0;
+  fs.onOwnershipLost = () => lost++;
+  const watch = fs.watch("/", {
+    onBatch: () => {
+      throw new Error("listener bug");
+    },
+  });
+  const listeners = Reflect.get(fs.host, "watchListeners") as Map<number, unknown>;
+  while (listeners.size === 0) await Bun.sleep(1);
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  expect(fs.ownershipLost).toBe(true);
+  expect(lost).toBe(1);
+  expect(Atomics.load(new Int32Array(lane.sab, 0, 64), WORD_STATE)).toBe(LaneState.OWNER_LOST);
+  expect(await settlesWithin(watch.closed)).toBe(true);
+});
+
+// Opening an OPFS disk locks the process-wide OPFS handle budget: run in a separate process.
+const KERNEL_OPFS_LOST_PROBE = `
+const [sharedFsModule, fixtureModule] = process.argv.slice(1);
+const { SharedFilesystem } = await import(sharedFsModule);
+const { kernelWorkerClass } = await import(fixtureModule);
+const spawned = [];
+globalThis.Worker = class {
+  listeners = new Map();
+  terminated = false;
+  constructor() { spawned.push(this); }
+  addEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) ?? []).concat(listener)); }
+  removeEventListener() {}
+  postMessage() {}
+  terminate() { this.terminated = true; }
+};
+const errorName = (error) => error.constructor.name;
+const Kernel = kernelWorkerClass();
+const fs = new SharedFilesystem({
+  storage: "opfs",
+  mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }],
+  worker: () => new Kernel(),
+});
+await fs.ready();
+let lost = 0;
+fs.onOwnershipLost = () => lost++;
+const mounting = fs.mounts
+  .mount({ at: "/disk", type: "diskfs", workspace: "lost", createMountPoint: true })
+  .then(() => "mounted", errorName);
+while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+for (const listener of spawned[0].listeners.get("error") ?? []) listener(new Event("error"));
+const mount = await mounting;
+const later = await fs.stat("/").then(() => "resolved", errorName);
+const terminated = spawned[0].terminated;
+await fs.dispose();
+console.log(JSON.stringify({ mount, later, lost, ownershipLost: fs.ownershipLost, terminated }));
+process.exit(0);
+`;
+
+test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", async () => {
+  const sharedFs = new URL("../browser/shared-fs.ts", import.meta.url).pathname;
+  const fixture = new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).pathname;
+  const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    mount: "VfsOwnerLostError",
+    later: "VfsOwnerLostError",
+    lost: 1,
+    ownershipLost: true,
+    terminated: true,
+  });
+});
+
+test("R2 P1 #6: a host overwrite needs write permission on the file, not its directory", async () => {
+  const { fs } = inRealm();
+  await fs.ready();
+  await fs.writeFile("/open/readonly", "v1");
+  await fs.writeFile("/sealed/writable", "v1");
+  const root = await fs.root("/");
+  await root.chmod("open/readonly", 0o444);
+  await root.chmod("sealed", 0o555);
+  const refused = await rejection(fs.writeFile("/open/readonly", "v2"));
+  expect(refused).toMatchObject({ errno: Errno.EACCES });
+  expect(await fs.readText("/open/readonly")).toBe("v1");
+  await fs.writeFile("/sealed/writable", "v2");
+  expect(await fs.readText("/sealed/writable")).toBe("v2");
+  // Creating a file still needs a writable directory.
+  expect(await rejection(fs.writeFile("/sealed/new", "x"))).toMatchObject({ errno: Errno.EACCES });
+  await root.close();
+});
+
+test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const missing = { ...diskMount("refused-ws", "/missing/sub"), createMountPoint: false };
+  const refused = await rejection(runtime.mounts.mount(missing));
+  expect(refused).toMatchObject({ errno: Errno.ENOENT });
+  const mounted = await runtime.mounts.mount(diskMount("refused-ws", "/mnt"));
+  expect(mounted.type).toBe("diskfs");
+});
+
+test("R2 P1 #8: a Spec §12 runtime mounts its workspace and hands it over on takeover", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "main" });
+  const Kernel = kernelWorkerClass();
+  const runtime = await createRuntime({
+    mounts: [
+      { at: "/", type: "diskfs", workspace: workspace.id },
+      { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
+    ],
+    workspaceOwnership: { onBusy: "error", reloadGraceMs: 50 },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  let lost = 0;
+  runtime.filesystem.onOwnershipLost = () => lost++;
+  const root = await runtime.filesystem.root("/");
+  await root.mkdir("workspace");
+  const project = await runtime.filesystem.root("/workspace");
+  const saved = await project.replaceFile("hello.ts", await stageText(project, "hello = 1"), {
+    operation: crypto.randomUUID(),
+    durability: "durable",
+  });
+  expect(saved.receipt.kind).toBe("durable");
+  // A second owner is refused while this runtime holds the workspace.
+  const busy = await rejection(workspaces.open(workspace.id, { writable: false }));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  const takeover = await workspaces.requestTakeover(workspace.id);
+  expect(takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
+  expect(runtime.filesystem.ownershipLost).toBe(true);
+  expect(lost).toBe(1);
+  expect(await rejection(runtime.filesystem.stat("/workspace"))).toBeInstanceOf(VfsOwnerLostError);
+  const session = await workspaces.open(workspace.id, { writable: false });
+  const read = await session.filesystem.readFile("workspace/hello.ts");
+  expect(new TextDecoder().decode(read.bytes)).toBe("hello = 1");
+  await session.close();
+});
+
+/** A runtime whose root is the `workspace` diskfs volume, on the in-realm kernel. */
+function workspaceRuntime(
+  workspace: string,
+  workspaceOwnership: NonNullable<Parameters<typeof createRuntime>[0]>["workspaceOwnership"],
+): Runtime {
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace }],
+    workspaceOwnership,
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  return runtime;
+}
+
+test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", async () => {
+  const { locks } = withBrowserStorage();
+  const unloading = gate();
+  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => unloading.promise);
+  const reloaded = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 2_000 });
+  await Bun.sleep(20);
+  unloading.open();
+  await reloaded.filesystem.ready();
+  await reloaded.dispose();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const refused = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 30 });
+  expect(await rejection(refused.filesystem.ready())).toMatchObject({ code: "WORKSPACE_BUSY" });
+});
+
+test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async () => {
+  const { locks } = withBrowserStorage();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-abandon-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const abandon = new AbortController();
+  const runtime = workspaceRuntime("abandon-ws", { onBusy: "wait", signal: abandon.signal });
+  await Bun.sleep(20);
+  abandon.abort(new Error("page left"));
+  expect(String(await rejection(runtime.filesystem.ready()))).toContain("page left");
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+});
+
+test("R2 P1 #9: retained roots and open files reject after disposal", async () => {
+  const fake = new (kernelWorkerClass())();
+  // A terminated Worker answers nothing: a call that reaches it would hang.
+  const deliver = fake.postMessage.bind(fake);
+  let terminated = false;
+  fake.terminate = () => {
+    terminated = true;
+  };
+  fake.postMessage = (message) => {
+    if (!terminated) deliver(message);
+  };
+  const runtime = runtimeWith(fake);
+  await runtime.filesystem.writeFile("/kept", "x");
+  const root = await runtime.filesystem.root("/");
+  const file = await root.open("kept", { access: "read" });
+  await runtime.dispose();
+  expect(terminated).toBe(true);
+  const stat = rejection(root.stat("/"));
+  const read = rejection(file.read(new Uint8Array(1)));
+  expect(await settlesWithin(stat, 500)).toBe(true);
+  expect(await stat).toMatchObject({ errno: Errno.EBADF });
+  expect(await read).toMatchObject({ errno: Errno.EBADF });
+});
+
+test("R2 P2 #2: a scoped socket bind with a trailing slash fails ENOTDIR", async () => {
+  const { root, registry } = await socketFixture();
+  const { handle } = await registry.openDirHandle("/scope");
+  const { scopeId } = await registry.openScope(7, handle, caller);
+  expect(await registry.bind(scopeId, "/sock/")).toEqual({ error: 54 });
+  expect(await rejection(root.stat("scope/sock"))).toMatchObject({ errno: Errno.ENOENT });
+  await registry.closeAll();
+  await root.close();
 });

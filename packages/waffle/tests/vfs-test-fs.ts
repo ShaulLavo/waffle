@@ -254,16 +254,15 @@ export function decode(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes.slice());
 }
 
-const identityInstances = new WeakMap<
-  SharedArrayBuffer,
-  { instanceId: number; started: boolean }
->();
+const startedInstances = new Map<number, number>();
 
 export function createTestVfsIdentity(parent?: VfsIdentity): VfsIdentity {
   if (parent) return createProcessVfsIdentity(parent);
   const allocator = createIdentityAllocator();
-  const rootRevocation = new SharedArrayBuffer(4);
-  identityInstances.set(rootRevocation, { instanceId: nextInstanceId++, started: false });
+  // Word 0 holds the revocation state; word 1 carries the test instanceId across Worker hops.
+  const rootRevocation = new SharedArrayBuffer(8);
+  const instanceId = nextInstanceId++;
+  Atomics.store(new Int32Array(rootRevocation), 1, instanceId);
   return allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
 }
 
@@ -272,19 +271,19 @@ export function connectTestVfsIdentity(
   backend: "tmpfs" | "diskfs" = "tmpfs",
 ): { readonly client: VfsConnection; dispose(): void } {
   const rootRev = identity.revocations[0]!;
-  let entry = identityInstances.get(rootRev);
-  if (!entry) {
-    entry = { instanceId: nextInstanceId++, started: false };
-    identityInstances.set(rootRev, entry);
+  let instanceId = rootRev.byteLength >= 8 ? Atomics.load(new Int32Array(rootRev), 1) : 0;
+  if (instanceId <= 0) {
+    instanceId = nextInstanceId++;
   }
+  const refs = startedInstances.get(instanceId) ?? 0;
+  startedInstances.set(instanceId, refs + 1);
   const channel = new MessageChannel();
   const worker = getSharedWorker();
-  if (!entry.started) {
-    entry.started = true;
+  if (refs === 0) {
     worker.postMessage(
       {
         type: "create-instance",
-        instanceId: entry.instanceId,
+        instanceId,
         backend,
         laneId: identity.laneId,
         pid: identity.pid,
@@ -297,7 +296,7 @@ export function connectTestVfsIdentity(
     worker.postMessage(
       {
         type: "attach-lane",
-        instanceId: entry.instanceId,
+        instanceId,
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
@@ -307,12 +306,20 @@ export function connectTestVfsIdentity(
     );
   }
   const client: VfsConnection = { ...identity, port: channel.port2 };
-  const instanceId = entry.instanceId;
+  let disposed = false;
   return {
     client,
     dispose() {
+      if (disposed) return;
+      disposed = true;
       revokeVfsIdentity(identity);
       channel.port2.close();
+      const remaining = (startedInstances.get(instanceId) ?? 1) - 1;
+      if (remaining > 0) {
+        startedInstances.set(instanceId, remaining);
+        return;
+      }
+      startedInstances.delete(instanceId);
       sharedWorker?.postMessage({ type: "dispose-instance", instanceId });
     },
   };

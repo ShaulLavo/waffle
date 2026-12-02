@@ -1,7 +1,11 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { RemovalSlotStates, TombstoneRemovalBackend } from "../ownership/removal.js";
-import { TakeoverCoordinator, type CoordinationChannel } from "../ownership/takeover.js";
+import {
+  TakeoverCoordinator,
+  WORKSPACE_TAKEOVER_CHANNEL,
+  broadcastCoordination,
+} from "../ownership/takeover.js";
 import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
 import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
 import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
@@ -88,20 +92,6 @@ async function openDriver(
   }
 }
 
-function broadcast(name: string): CoordinationChannel | undefined {
-  if (typeof BroadcastChannel === "undefined") return undefined;
-  const channel = new BroadcastChannel(name);
-  return {
-    postMessage: (message) => channel.postMessage(message),
-    subscribe(listener) {
-      const onMessage = (event: MessageEvent): void => listener(event.data);
-      channel.addEventListener("message", onMessage);
-      return () => channel.removeEventListener("message", onMessage);
-    },
-    close: () => channel.close(),
-  };
-}
-
 /** IndexedDB catalog: `list()` and `inspect()` read only these rows, never a disk or a lock. */
 function createCatalog(name: string): WorkspaceCatalogStore & {
   get(id: WorkspaceId): Promise<CatalogRow | undefined>;
@@ -178,7 +168,7 @@ function serveTakeover(
   session: WorkspaceSession,
   lastCommit: ReadonlyMap<WorkspaceId, bigint>,
 ): WorkspaceSession {
-  const channel = broadcast(name);
+  const channel = broadcastCoordination(name);
   if (!channel) return session;
   const coordinator = new TakeoverCoordinator(channel);
   let closing: Promise<void> | undefined;
@@ -204,7 +194,7 @@ function serveTakeover(
  * removal that deletes the volume's database while the catalog row keeps the anchor.
  */
 export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {}): WorkspacesApi {
-  const channelName = options.channelName ?? "waffle-workspaces-v1";
+  const channelName = options.channelName ?? WORKSPACE_TAKEOVER_CHANNEL;
   const catalog = createCatalog(options.catalogName ?? "waffle-workspace-catalog-v1");
   const lastCommit = new Map<WorkspaceId, bigint>();
 
@@ -252,7 +242,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
     },
   };
 
-  const coordinationChannel = broadcast(channelName);
+  const coordinationChannel = broadcastCoordination(channelName);
   const api = createWorkspacesApi({
     catalog,
     leaseProvider,

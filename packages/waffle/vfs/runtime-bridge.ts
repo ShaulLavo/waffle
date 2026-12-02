@@ -210,9 +210,18 @@ export function allocateVfsIdentity(options: {
   };
 }
 
-/** Create a child `VfsIdentity` synchronously inside a guest worker (for spawn/exec). */
-export function createProcessVfsIdentity(parent: VfsIdentity, posixOwner?: number): VfsIdentity {
+/**
+ * Create a child `VfsIdentity` synchronously inside a guest worker (for spawn/exec). A guest
+ * passes its broker-reserved shared control allocator as `allocateLane`, so the child's lane is
+ * charged against the control grant the runtime ledger admitted for this process.
+ */
+export function createProcessVfsIdentity(
+  parent: VfsIdentity,
+  posixOwner?: number,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
   return allocateVfsIdentity({
+    ...(allocateLane ? { allocateLane } : {}),
     allocator: parent.allocator,
     ownerEpoch: parent.ownerEpoch,
     rootRevocation: parent.revocations[0]!,

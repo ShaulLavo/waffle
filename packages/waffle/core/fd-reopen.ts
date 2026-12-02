@@ -19,9 +19,13 @@ import {
   FDFLAG_SYNC,
 } from "./fd-flags.js";
 
-function retainIntent(base: bigint, fdflags: number): RetainIntent | undefined {
+export function retainIntent(
+  base: bigint,
+  fdflags: number,
+  forceWrite = false,
+): RetainIntent | undefined {
   const read = (base & READ) !== 0n;
-  const write = (base & WRITE) !== 0n;
+  const write = (base & WRITE) !== 0n || forceWrite;
   if (!read && !write) return undefined;
   let access: RetainIntent["access"] = "read";
   if (read && write) access = "readwrite";

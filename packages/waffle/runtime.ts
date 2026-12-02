@@ -43,7 +43,11 @@ type RuntimeNetworkOwner = Awaited<
 >;
 
 import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
-import type { MountManager, RuntimeViewGrants } from "./vfs/public/types.js";
+import type {
+  FilesystemRuntimeOptions,
+  MountManager,
+  RuntimeViewGrants,
+} from "./vfs/public/types.js";
 import type {
   BrowserProcessBroker,
   BrowserProcessBrokerOptions,
@@ -214,7 +218,11 @@ export type ProgramDefinition = {
       readonly script?: never;
     }
 );
-export interface RuntimeOptions {
+/**
+ * Spec §12 `mounts`, `filesystemBudget` and `workspaceOwnership` configure the filesystem
+ * directly and take precedence over the same `filesystem` options.
+ */
+export interface RuntimeOptions extends FilesystemRuntimeOptions {
   /** An issued `declareSharedMemoryPlatform` result. Omission selects the unbounded default. */
   readonly sharedMemory?: SharedMemoryDeclaration;
   readonly programs?: ProgramsOptions;
@@ -540,7 +548,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     identities = new ProcessIdentityAllocator();
     const settings: SharedFilesystemOptions = {
       ...options.filesystem,
-      storage: options.filesystem?.storage ?? "memory",
+      ...(options.mounts ? { mounts: options.mounts } : {}),
+      ...(options.filesystemBudget ? { filesystemBudget: options.filesystemBudget } : {}),
+      ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
       worker: options.workers?.fs,
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);

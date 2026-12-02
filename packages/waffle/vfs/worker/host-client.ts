@@ -23,6 +23,7 @@ import {
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerNotification,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type MountTableResult,
@@ -57,18 +58,12 @@ export class VfsWorkerHostClient {
     this.worker = worker;
     this.ownsWorker = ownsWorker;
     this.worker.onmessage = (event: MessageEvent) => {
-      const data = event.data as KernelWorkerResponse | HostWatchNotification;
-      if (
-        typeof data === "object" &&
-        data !== null &&
-        "type" in data &&
-        data.type === "watch-event"
-      ) {
-        this.watchListeners.get(data.watchId)?.(data);
-        if (data.kind === "closed") this.watchListeners.delete(data.watchId);
+      const data = event.data as KernelWorkerResponse | KernelWorkerNotification;
+      if (typeof data === "object" && data !== null && "type" in data) {
+        this.notify(data);
         return;
       }
-      const msg = data as KernelWorkerResponse;
+      const msg = data;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
@@ -98,15 +93,31 @@ export class VfsWorkerHostClient {
   fail(error: Error): void {
     if (this.fatal) return;
     this.fatal = error;
-    for (const entry of this.pending.values()) entry.reject(error);
-    this.pending.clear();
+    this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
+    // A throwing watch callback must not skip the remaining watches or the loss report.
     for (const [watchId, listener] of listeners) {
-      listener({ type: "watch-event", watchId, kind: "closed", events: [] });
+      isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
     }
-    if (this.ownsWorker) this.worker.terminate();
+    if (this.ownsWorker) isolate(() => this.worker.terminate());
     this.onFatal?.(error);
+  }
+
+  private notify(data: KernelWorkerNotification): void {
+    if (data.type === "owner-lost") {
+      this.fail(new VfsOwnerLostError(data.message));
+      return;
+    }
+    const listener = this.watchListeners.get(data.watchId);
+    if (data.kind === "closed") this.watchListeners.delete(data.watchId);
+    if (listener) isolate(() => listener(data));
+  }
+
+  private rejectPending(error: Error): void {
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const entry of entries) entry.reject(error);
   }
 
   static create(
@@ -421,14 +432,19 @@ export class VfsWorkerHostClient {
     return channel.port2;
   }
 
-  /** Dispose the kernel. Its barrier or disk-close failure rejects after the Worker stops. */
+  /**
+   * Dispose the kernel. Its barrier or disk-close failure rejects after the Worker stops. Every
+   * later call, including one through a retained proxy, rejects instead of waiting on it.
+   */
   async dispose(): Promise<void> {
     if (this.disposed) return;
+    const disposing = this.call({ type: "dispose" });
     this.disposed = true;
     try {
-      await this.call({ type: "dispose" });
+      await disposing;
     } finally {
       if (this.ownsWorker) this.worker.terminate();
+      this.rejectPending(disposedError());
     }
   }
 
@@ -546,6 +562,7 @@ export class VfsWorkerHostClient {
     transfer: Transferable[] = [],
   ): Promise<unknown> {
     if (this.fatal) return Promise.reject(this.fatal);
+    if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -555,6 +572,19 @@ export class VfsWorkerHostClient {
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
+
+function disposedError(): VfsErrnoError {
+  return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");
+}
+
+/** Run a page callback whose throw must not interrupt the caller's cleanup. */
+function isolate(callback: () => void): void {
+  try {
+    callback();
+  } catch {
+    // The callback's owner reports its own failures; cleanup continues.
+  }
+}
 
 function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: false }>): Error {
   if (msg.code === "UNSUPPORTED_FORMAT") return new UnsupportedFormatError(msg.message);

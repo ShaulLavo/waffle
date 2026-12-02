@@ -198,6 +198,8 @@ export class DiskfsDriver implements FilesystemDriver {
   private released = false;
   private committed!: CommittedSnapshot;
   private commitChain: Promise<void> = Promise.resolve();
+  private releasing: Promise<void> | undefined;
+  private readonly retirement = Promise.withResolvers<void>();
 
   private constructor(
     disk: ExtentDisk,
@@ -832,8 +834,26 @@ export class DiskfsDriver implements FilesystemDriver {
     return this.released;
   }
 
-  async release(): Promise<void> {
-    if (this.released) return;
+  /** Resolves once `release()` has closed the disk, whichever reference released it last. */
+  whenReleased(): Promise<void> {
+    return this.retirement.promise;
+  }
+
+  /**
+   * Retire the volume. Mutations still dirty are committed first, so an acknowledged visible
+   * write survives its last unmount; a failed final commit still closes the disk, then rejects.
+   * Every caller joins the one retirement.
+   */
+  release(): Promise<void> {
+    this.releasing ??= this.retire();
+    return this.releasing;
+  }
+
+  private async retire(): Promise<void> {
+    const flushed = await this.flushBeforeRelease().then(
+      () => undefined,
+      (error: unknown) => ({ error }),
+    );
     this.released = true;
     await this.commitChain.catch(() => undefined);
     this.activeStages.clear();
@@ -842,7 +862,18 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inodeCache.clear();
     this.pendingBlocks.clear();
     this.btree.clearCache();
-    await this.disk.close();
+    try {
+      await this.disk.close();
+    } finally {
+      this.retirement.resolve();
+    }
+    if (flushed) throw flushed.error;
+  }
+
+  private async flushBeforeRelease(): Promise<void> {
+    this.syncDiskFault();
+    if (this.readOnlyDriver || this.publicationFaulted || !this.dirty) return;
+    await this.sync(this.mutationSeq);
   }
 
   private syncDiskFault(): void {

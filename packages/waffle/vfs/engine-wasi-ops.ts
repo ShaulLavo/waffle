@@ -267,12 +267,16 @@ export async function readdirOpenDir(
   }
   checkInodeAccess(caller, rec, ACCESS_READ, mount.flags);
   const limit = clampDirPageLimit(options.pageEntries ?? 256);
-  return mount.driver.readDirectory(
+  const page = await mount.driver.readDirectory(
     caller,
     file.inode,
     options.afterName ? { afterName: options.afterName } : {},
     limit,
   );
+  if (page.nextCursor?.handleId !== undefined) {
+    mount.driver.closeDirectoryCursor?.(page.nextCursor);
+  }
+  return page;
 }
 
 /** Resolve canonical realpath relative to an optional directory ref (rooted or confined). */

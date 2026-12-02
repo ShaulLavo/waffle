@@ -4,6 +4,7 @@ import { allocateSharedControl } from "../memory/control.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type {
+  FilesystemRuntimeOptions,
   MountManager,
   MountSpec,
   OperationId,
@@ -98,16 +99,24 @@ export interface SharedFilesystemOptions {
   readonly name?: string;
   /** Behavior when another live owner holds the persistent workspace lease. */
   readonly onBusy?: "error" | "wait";
+  /**
+   * Spec §12 workspace ownership: `onBusy` (overrides the flat option), `reloadGraceMs` to
+   * await a reloading page's lease before failing busy, and `signal` to abandon startup.
+   */
+  readonly workspaceOwnership?: FilesystemRuntimeOptions["workspaceOwnership"];
   /** Custom worker source (URL, string, or factory) for the VFS Kernel Worker. */
   readonly worker?: WorkerSource;
   /** Optional explicit 32-char lowercase hex machine-id(5) served via `/etc/machine-id`. */
   readonly machineId?: string;
   /** Called whenever lifecycle state changes. */
   readonly onStateChange?: SharedFilesystemStateObserver;
-  /** Explicit Spec §12 mount list replacing the default layout; it must mount `/` first. */
+  /**
+   * Explicit Spec §12 mount list replacing the default layout; it must mount `/` first. Its
+   * diskfs volumes are issued workspace IDs, on IndexedDB unless `storage` selects OPFS.
+   */
   readonly mounts?: readonly MountSpec[];
   /** Aggregate memory budget shared by every tmpfs mount. */
-  readonly filesystemBudget?: { readonly tmpfsBytes?: number };
+  readonly filesystemBudget?: FilesystemRuntimeOptions["filesystemBudget"];
 }
 
 export type ResolvedEntry = { readonly path: string } & (
@@ -137,9 +146,16 @@ const textDecoder = new TextDecoder();
 const defaultFilesystemWorker = (): Worker =>
   new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
 
-function resolveStorageKind(requested: StorageKind | undefined): "opfs" | "indexeddb" | "memory" {
+function resolveStorageKind(
+  requested: StorageKind | undefined,
+  mounts: readonly MountSpec[] | undefined,
+): "opfs" | "indexeddb" | "memory" {
   if (requested === "opfs" || requested === "indexeddb" || requested === "memory") {
     return requested;
+  }
+  // An explicit workspace mount is persistent: IndexedDB, as `workspaces` issues it.
+  if (requested === undefined && mounts?.some((spec) => spec.type === "diskfs")) {
+    return "indexeddb";
   }
   if (requested === "auto") {
     if (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function") {
@@ -331,7 +347,9 @@ export class SharedFilesystem {
     onStartupStage?: RuntimeStartupObserver,
     reservations?: RuntimeReservations,
   ) {
-    const storage = resolveStorageKind(options.storage);
+    const storage = resolveStorageKind(options.storage, options.mounts);
+    const ownership = options.workspaceOwnership;
+    const onBusy = ownership?.onBusy ?? options.onBusy;
     this.allocateLane = reservations
       ? () =>
           reservations.buffer("filesystem-root", {
@@ -365,7 +383,10 @@ export class SharedFilesystem {
         ...(options.filesystemBudget?.tmpfsBytes !== undefined
           ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
           : {}),
-        ...(options.onBusy !== undefined ? { onBusy: options.onBusy } : {}),
+        ...(onBusy !== undefined ? { onBusy } : {}),
+        ...(ownership?.reloadGraceMs !== undefined
+          ? { reloadGraceMs: ownership.reloadGraceMs }
+          : {}),
       },
       { worker },
     );
@@ -395,15 +416,32 @@ export class SharedFilesystem {
         onStartupStage?.("ready");
       },
       (err: unknown) => {
-        const mapped = normalizeError(err, this.vfs.implementation);
+        const abandoned = ownership?.signal?.aborted ? ownership.signal.reason : undefined;
+        const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
-        this.stopWorkers();
+        // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
+        if (!this.disposed) this.stopWorkers();
         this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
         throw mapped;
       },
     );
     this.readyPromise.catch(() => {});
+    if (ownership?.signal) this.abandonStartupOn(ownership.signal);
+  }
+
+  /** An aborted startup disposes the filesystem, cancelling a waiting workspace lock. */
+  private abandonStartupOn(signal: AbortSignal): void {
+    const abandon = () => {
+      if (this._state.status === "opening") void this.dispose().catch(() => {});
+    };
+    if (signal.aborted) {
+      queueMicrotask(abandon);
+      return;
+    }
+    signal.addEventListener("abort", abandon, { once: true });
+    const detach = () => signal.removeEventListener("abort", abandon);
+    this.readyPromise.then(detach, detach);
   }
 
   get state(): SharedFilesystemState {
@@ -523,17 +561,31 @@ export class SharedFilesystem {
     void this.track(this.host.exitProcess(identity.pid)).catch(() => {});
   }
 
-  /** Revoke, join admitted filesystem sections, then release the kernel lane and process. */
+  /**
+   * Revoke, join admitted filesystem sections, then release the kernel lane and process. A
+   * kernel that never started or is gone has nothing to release; any other failure rejects.
+   */
   async quiesce(identity: VfsIdentity): Promise<void> {
     const siblings = this.takeSiblings(identity.pid);
     await waitForVfsQuiescence(identity);
     this.lanes.delete(identity.laneId);
-    if (this.ownershipLost) return;
+    if (this.ownershipLost || this._state.status !== "ready") return;
     await Promise.all(
-      Array.from(siblings, (sibling) => this.host.detachGuestLane(sibling.laneId).catch(() => {})),
+      Array.from(siblings, (sibling) => this.released(this.host.detachGuestLane(sibling.laneId))),
     );
-    await this.host.detachGuestLane(identity.laneId).catch(() => {});
-    await this.host.exitProcess(identity.pid).catch(() => {});
+    await this.released(this.host.detachGuestLane(identity.laneId));
+    await this.released(this.host.exitProcess(identity.pid));
+  }
+
+  /** A release the lost or stopped kernel can no longer answer is already complete. */
+  private async released(pending: Promise<void>): Promise<void> {
+    try {
+      await pending;
+    } catch (error) {
+      if (this.ownershipLost || error instanceof VfsOwnerLostError) return;
+      if (isVfsErrnoError(error) && error.errno === Errno.EBADF) return;
+      throw error;
+    }
   }
 
   discardFd(transferId: bigint): void {
@@ -561,19 +613,23 @@ export class SharedFilesystem {
     this.disposed = true;
     this.beginRuntimeDispose();
     try {
+      // Admitted operations wait for startup. A persistent startup still waiting on its
+      // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
+      const abandoned = this.startupPending() ? this.host.dispose() : undefined;
       await this.joinAdmitted();
       // A failed startup or a lost owner already stopped the kernel Worker.
-      if (!this.fatal) await this.host.dispose();
+      if (abandoned) await abandoned;
+      else if (!this.workersStopped) await this.host.dispose();
     } finally {
       this.stopWorkers();
       this.transitionState({ status: "disposed" });
     }
   }
 
-  /**
-   * Terminal failure of the kernel Worker or its OPFS I/O Worker: latch it, wake every guest
-   * lane (primary and thread lanes), end host watches and report the loss once.
-   */
+  private startupPending(): boolean {
+    return this.vfs.persistent && this._state.status === "opening" && !this.workersStopped;
+  }
+
   /** The facade created the Workers, so it terminates them, exactly once. */
   private stopWorkers(): void {
     if (this.workersStopped) return;
@@ -582,6 +638,11 @@ export class SharedFilesystem {
     this.opfsIoWorker?.terminate();
   }
 
+  /**
+   * Terminal failure of the kernel Worker or its OPFS I/O Worker, or a workspace taken over by
+   * another owner: latch it, wake every guest lane (primary and thread lanes), end host
+   * watches and report the loss once.
+   */
   private failOwner(error: Error): void {
     if (this.ownershipLost) return;
     this.ownershipLost = true;

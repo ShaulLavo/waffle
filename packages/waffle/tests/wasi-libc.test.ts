@@ -62,10 +62,14 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           probes: number[] = [];
         let retained = 0,
           released = 0;
-        fs.retain = () => {
+        const origRetain = fs.retain.bind(fs);
+        const origRelease = fs.release.bind(fs);
+        fs.retain = (handle, intent) => {
+          origRetain(handle, intent);
           retained++;
         };
-        fs.release = () => {
+        fs.release = (handle) => {
+          origRelease(handle);
           released++;
         };
         const memory = new WebAssembly.Memory({ initial: 4, maximum: 256 });
@@ -237,10 +241,14 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           setup({ fs: client }) {
             for (const name of ["preopen", "resolve", "stat", "read", "write", "resize"] as const)
               Object.assign(client, { [name]: fs[name].bind(fs) });
-            client.retain = () => {
+            const origRetain = fs.retain.bind(fs);
+            const origRelease = fs.release.bind(fs);
+            client.retain = (handle, intent) => {
+              origRetain(handle, intent);
               retained++;
             };
-            client.release = () => {
+            client.release = (handle) => {
+              origRelease(handle);
               released++;
             };
           },

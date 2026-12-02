@@ -8,6 +8,13 @@ import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
+import {
+  TakeoverCoordinator,
+  WORKSPACE_TAKEOVER_CHANNEL,
+  broadcastCoordination,
+  type CoordinationChannel,
+} from "../ownership/takeover.js";
+import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
   PublicRootedHandle,
@@ -38,12 +45,15 @@ import {
   type VolumeId,
   type WatchBatch,
 } from "../types.js";
+import type { ExtentDisk } from "../diskfs/disk.js";
+import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { rejectLegacyIndexedDbWorkspace, rejectLegacyOpfsWorkspace } from "./legacy-format.js";
 import {
   UnsupportedFormatError,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerNotification,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -72,10 +82,25 @@ interface WorkerMessageScope {
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
 
+/** Write and search rights are judged here; the publish already refused a read-only mount. */
+const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
+
 interface MountedDiskHandle {
+  readonly workspace: string;
   readonly driver: DiskfsDriver;
   readonly closeDisk: () => Promise<void>;
 }
+
+/** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
+interface OpenedDisk {
+  readonly disk: ExtentDisk;
+  readonly close: () => Promise<void>;
+}
+
+/** How a busy workspace lock is met: refused, or awaited until `signal` aborts. */
+type LockWait =
+  | { readonly onBusy: "error" }
+  | { readonly onBusy: "wait"; readonly signal: AbortSignal };
 
 type HandledRequest = {
   readonly response: KernelWorkerResponse;
@@ -139,6 +164,8 @@ function isRemotable(value: unknown): value is object {
  */
 class RemoteObjectTable {
   private readonly objects = new Map<number, object>();
+  /** Watch iterators: a `next` on one parks until a change, so it is never a drained request. */
+  private readonly watches = new Set<number>();
   private nextHandle = 1;
 
   encode(value: unknown): RemoteValue {
@@ -165,6 +192,23 @@ class RemoteObjectTable {
 
   release(handle: number): void {
     this.objects.delete(handle);
+    this.watches.delete(handle);
+  }
+
+  /** True for a `next` parked on a watch iterator. */
+  parks(req: KernelWorkerRequest): boolean {
+    return req.type === "objectCall" && req.method === "next" && this.watches.has(req.handle);
+  }
+
+  /** End every watch iterator, settling each parked `next` with `done`. */
+  async closeWatches(): Promise<void> {
+    const handles = Array.from(this.watches);
+    this.watches.clear();
+    for (const handle of handles) {
+      const value = this.objects.get(handle);
+      this.objects.delete(handle);
+      if (value) await closeRemote(value);
+    }
   }
 
   async call(handle: number, method: string, args: readonly unknown[]): Promise<RemoteValue> {
@@ -183,7 +227,9 @@ class RemoteObjectTable {
     const result: unknown = await (fn as (...a: unknown[]) => unknown).apply(target, resolved);
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
-    return this.encode(result);
+    const encoded = this.encode(result);
+    if (method === "watch" && encoded.kind === "remote") this.watches.add(encoded.ref.handle);
+    return encoded;
   }
 
   private resolveArg(arg: unknown): unknown {
@@ -195,6 +241,7 @@ class RemoteObjectTable {
   async closeAll(): Promise<void> {
     const remaining = Array.from(this.objects.values());
     this.objects.clear();
+    this.watches.clear();
     for (const value of remaining) await closeRemote(value);
   }
 }
@@ -276,10 +323,19 @@ export class VfsKernelWorkerHost {
   private readonly socketScopes: SocketScopeRegistry;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
+  /** Unmounted volumes whose disks close once their last detached reference retires. */
+  private readonly retiringDisks = new Set<MountedDiskHandle>();
   private readonly ioWorkers: Worker[] = [];
+  /** Aborted first by `dispose`: cancels waiting workspace locks so disposal never joins them. */
+  private readonly lifetime = new AbortController();
+  private takeover:
+    | { readonly coordinator: TakeoverCoordinator; readonly channel: CoordinationChannel }
+    | undefined;
+  /** Another owner took a workspace over: every later request is refused. */
+  private takenOver = false;
   private readonly hostWatches = new Map<number, AbortController>();
   private nextHostWatchId = 1;
-  private readonly emitEvent: ((msg: HostWatchNotification) => void) | undefined;
+  private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
   private readonly unsubAutoSync: () => void;
   private readonly ownerId = Symbol("waffle-kernel-worker");
   private readonly remote = new RemoteObjectTable();
@@ -294,7 +350,7 @@ export class VfsKernelWorkerHost {
   private initPromise: Promise<void> | undefined;
   private disposed = false;
 
-  constructor(emitEvent?: (msg: HostWatchNotification) => void) {
+  constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
     this.emitEvent = emitEvent;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
@@ -322,7 +378,7 @@ export class VfsKernelWorkerHost {
 
   async handleRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     const task = this.dispatchRequest(req);
-    if (req.type !== "drain" && req.type !== "dispose") {
+    if (req.type !== "drain" && req.type !== "dispose" && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
         () => {},
@@ -359,6 +415,7 @@ export class VfsKernelWorkerHost {
     if (!this.initialized || this.disposed) {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
+    if (this.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
     if (req.type === "drain") {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
@@ -607,16 +664,34 @@ export class VfsKernelWorkerHost {
     return this.engine.bindMount(this.ownedRoot(source).inner, at, { readOnly });
   }
 
+  /**
+   * The last unmount of a disk volume commits before its driver releases, so an acknowledged
+   * visible write survives. A detached volume keeps its disk until its last open reference
+   * retires the driver; only then do the disk and its I/O transport close.
+   */
   private async unmountById(mountId: string, detach: boolean): Promise<void> {
     const driver = this.engine.getDriverForMount(mountId);
-    await this.engine.unmount(mountId, { detach });
-    const stillMounted = this.engine
+    const mounted = this.mountedDisks.find((disk) => disk.driver === driver);
+    const commit = mounted ? () => mounted.driver.sync(0n).then(() => {}) : undefined;
+    await this.engine.unmount(mountId, {
+      detach,
+      ...(commit ? { beforeDriverRelease: commit } : {}),
+    });
+    if (!mounted || this.isMounted(mounted.driver)) return;
+    this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
+    this.retiringDisks.add(mounted);
+    const retired = mounted.driver
+      .whenReleased()
+      .then(() => mounted.closeDisk())
+      .finally(() => this.retiringDisks.delete(mounted));
+    if (!detach) return retired;
+    void retired.catch(() => {});
+  }
+
+  private isMounted(driver: DiskfsDriver): boolean {
+    return this.engine
       .listMounts()
       .some((info) => this.engine.getDriverForMount(info.id) === driver);
-    const index = this.mountedDisks.findIndex((disk) => disk.driver === driver);
-    if (stillMounted || index < 0) return;
-    const [disk] = this.mountedDisks.splice(index, 1);
-    await disk!.closeDisk();
   }
 
   /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
@@ -708,73 +783,187 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
-    const backend = spec.backend ?? "opfs";
-    if (backend === "indexeddb") {
-      const dbName = `waffle-diskfs-${workspace}`;
-      await rejectLegacyIndexedDbWorkspace(workspace, dbName);
-      const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-      const disk = await IndexedDbExtentDisk.open({
-        workspaceId: workspace,
-        dbName,
-        create: !spec.readOnly,
-        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        ...(config.onBusy !== undefined ? { onBusy: config.onBusy } : {}),
-      });
-      const driver = await DiskfsDriver.open(disk, {
+    const opened =
+      (spec.backend ?? "opfs") === "indexeddb"
+        ? await this.openIndexedDbDisk(workspace, spec, config)
+        : await this.openOpfsDisk(workspace, spec, config);
+    let driver: DiskfsDriver | undefined;
+    try {
+      driver = await DiskfsDriver.open(opened.disk, {
         volumeId: `diskfs:${workspace}`,
         formatIfEmpty: !spec.readOnly,
         uid: DEFAULT_GUEST_UID,
         gid: DEFAULT_GUEST_GID,
       });
-      this.mountedDisks.push({ driver, closeDisk: () => disk.close() });
-      return this.attachDiskfs(spec, driver);
+      const info = await this.attachDiskfs(spec, driver);
+      this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
+      this.serveTakeover();
+      return info;
+    } catch (error) {
+      // A refused mount releases the workspace lock now, not at runtime disposal.
+      await driver?.release().catch(() => {});
+      await opened.close().catch(() => {});
+      throw error;
     }
+  }
+
+  private async openIndexedDbDisk(
+    workspace: string,
+    spec: KernelWorkerMountConfig,
+    config: KernelWorkerInitConfig,
+  ): Promise<OpenedDisk> {
+    const dbName = `waffle-diskfs-${workspace}`;
+    await rejectLegacyIndexedDbWorkspace(workspace, dbName);
+    const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
+    const disk = await this.withLockWait(config, (wait) =>
+      IndexedDbExtentDisk.open({
+        workspaceId: workspace,
+        dbName,
+        create: !spec.readOnly,
+        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+        ...wait,
+      }),
+    );
+    return { disk, close: () => disk.close() };
+  }
+
+  /**
+   * Open under the workspace lock. `onBusy: "wait"` waits until disposal; `onBusy: "error"`
+   * with a reload grace waits that long for a reloading page's owner to let go, then fails busy.
+   */
+  private async withLockWait<T>(
+    config: KernelWorkerInitConfig,
+    open: (wait: LockWait) => Promise<T>,
+  ): Promise<T> {
+    const lifetime = this.lifetime.signal;
+    if (config.onBusy === "wait") return open({ onBusy: "wait", signal: lifetime });
+    const grace = config.reloadGraceMs ?? 0;
+    if (grace <= 0) return open({ onBusy: "error" });
+    const expired = AbortSignal.timeout(grace);
+    try {
+      return await open({ onBusy: "wait", signal: AbortSignal.any([lifetime, expired]) });
+    } catch (error) {
+      if (lifetime.aborted || !expired.aborted) throw error;
+      throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
+    }
+  }
+
+  private async openOpfsDisk(
+    workspace: string,
+    spec: KernelWorkerMountConfig,
+    config: KernelWorkerInitConfig,
+  ): Promise<OpenedDisk> {
     await rejectLegacyOpfsWorkspace(workspace);
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
-    let port: MessagePort;
-    let ioWorker: Worker | undefined;
-    if (spec.opfsPort) {
-      port = spec.opfsPort;
-    } else {
-      const selfHref =
-        typeof globalThis.location !== "undefined" && globalThis.location?.href
-          ? new URL("#opfs-io", globalThis.location.href).href
-          : new URL("../diskfs/opfs-io-worker.ts", import.meta.url).href;
-      const ioWorkerUrl = config.opfsIoWorkerUrl ?? selfHref;
-      ioWorker = new Worker(ioWorkerUrl, { type: "module", name: "waffle-opfs-io" });
-      this.ioWorkers.push(ioWorker);
-      const channel = new MessageChannel();
-      ioWorker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
-      port = channel.port1;
+    const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
+      ? { port: spec.opfsPort }
+      : this.spawnOpfsWorker(config);
+    const lost = Promise.withResolvers<never>();
+    lost.promise.catch(() => {});
+    let disk: OpfsDisk | undefined;
+    // Listen before opening: a Worker that dies while bootstrapping must not strand the open.
+    // A lost I/O Worker fails the disk terminally and fences the whole runtime.
+    const onLost = () => {
+      const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
+      lost.reject(error);
+      disk?.fail(error);
+      this.reportOwnerLost(error.message);
+    };
+    io.worker?.addEventListener("error", onLost);
+    io.worker?.addEventListener("messageerror", onLost);
+    const close = async () => {
+      try {
+        await disk?.close();
+      } finally {
+        io.port.close();
+        this.retireIoWorker(io.worker);
+      }
+    };
+    try {
+      const opening = OpfsExtentDisk.open({
+        port: io.port,
+        dirName: workspace,
+        incarnation: 1,
+        create: !spec.readOnly,
+        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+      });
+      disk = await Promise.race([opening, lost.promise]);
+    } catch (error) {
+      await close().catch(() => {});
+      throw error;
     }
-    const disk = await OpfsExtentDisk.open({
-      port,
-      dirName: workspace,
-      incarnation: 1,
-      create: !spec.readOnly,
-      ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+    return { disk, close };
+  }
+
+  private spawnOpfsWorker(config: KernelWorkerInitConfig): {
+    readonly port: MessagePort;
+    readonly worker: Worker;
+  } {
+    const selfHref =
+      typeof globalThis.location !== "undefined" && globalThis.location?.href
+        ? new URL("#opfs-io", globalThis.location.href).href
+        : new URL("../diskfs/opfs-io-worker.ts", import.meta.url).href;
+    const worker = new Worker(config.opfsIoWorkerUrl ?? selfHref, {
+      type: "module",
+      name: "waffle-opfs-io",
     });
-    // A lost I/O worker fails the disk terminally: no disk request waits on it again.
-    const lost = () => disk.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed"));
-    ioWorker?.addEventListener("error", lost);
-    ioWorker?.addEventListener("messageerror", lost);
-    const driver = await DiskfsDriver.open(disk, {
-      volumeId: `diskfs:${workspace}`,
-      formatIfEmpty: !spec.readOnly,
-      uid: DEFAULT_GUEST_UID,
-      gid: DEFAULT_GUEST_GID,
+    this.ioWorkers.push(worker);
+    const channel = new MessageChannel();
+    worker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
+    return { port: channel.port1, worker };
+  }
+
+  private retireIoWorker(worker: Worker | undefined): void {
+    if (!worker) return;
+    const index = this.ioWorkers.indexOf(worker);
+    if (index >= 0) this.ioWorkers.splice(index, 1);
+    worker.terminate();
+  }
+
+  /** Tell the page its runtime lost authority; it fences calls, lanes and watches. */
+  private reportOwnerLost(message: string): void {
+    if (this.disposed) return;
+    this.emitEvent?.({ type: "owner-lost", message });
+  }
+
+  /** Answer `workspaces.requestTakeover` for every workspace this kernel mounts. */
+  private serveTakeover(): void {
+    if (this.takeover) return;
+    const channel = broadcastCoordination(WORKSPACE_TAKEOVER_CHANNEL);
+    if (!channel) return;
+    const coordinator = new TakeoverCoordinator(channel);
+    coordinator.registerOwner({
+      ownerId: crypto.randomUUID(),
+      ownsVolume: (volume) => this.mountedDisks.some((disk) => disk.workspace === volume),
+      drainAndRelease: (volume) => this.releaseForTakeover(volume),
     });
-    this.mountedDisks.push({
-      driver,
-      closeDisk: async () => {
-        try {
-          await disk.close();
-        } finally {
-          port.close();
-        }
-      },
-    });
-    return this.attachDiskfs(spec, driver);
+    this.takeover = { coordinator, channel };
+  }
+
+  /**
+   * Another owner asked for `workspace`: refuse new requests, settle admitted ones, commit,
+   * release the workspace lock, then report the loss so the page fences the runtime. A failed
+   * commit keeps the workspace and reopens admission.
+   */
+  private async releaseForTakeover(workspace: string): Promise<bigint> {
+    this.takenOver = true;
+    await this.remote.closeWatches();
+    await this.joinAdmitted();
+    const released = this.mountedDisks.filter((disk) => disk.workspace === workspace);
+    let commit = 0n;
+    try {
+      for (const mounted of released) commit = (await mounted.driver.sync(0n)).commit;
+    } catch (error) {
+      this.takenOver = false;
+      throw error;
+    }
+    for (const mounted of released) {
+      this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
+      await mounted.driver.release();
+      await mounted.closeDisk();
+    }
+    this.reportOwnerLost(`Workspace ${workspace} was taken over by another owner`);
+    return commit;
   }
 
   private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
@@ -881,19 +1070,14 @@ export class VfsKernelWorkerHost {
   }
 
   private async publishTmpfs(driver: TmpfsDriver, publish: HostPublish): Promise<void> {
-    await this.engine.runRootedPublish(
-      publish.root,
-      publish.leaf,
-      { followFinalSymlink: false },
-      async (ctx) => {
-        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-        const replace = await replacesExisting(ctx, publish);
-        const published = replace
-          ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
-          : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
-        await emitHostPublish(ctx, replace, published.inode.ino, published);
-      },
-    );
+    await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
+      if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+      const replace = await replacesExisting(ctx, publish);
+      const published = replace
+        ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
+        : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
+      await emitHostPublish(ctx, replace, published.inode.ino, published);
+    });
   }
 
   private async publishDiskfs(
@@ -906,26 +1090,21 @@ export class VfsKernelWorkerHost {
     let watermark: CommitReceipt | undefined;
     try {
       if (publish.bytes.byteLength > 0) await driver.appendFileStage(stage, publish.bytes);
-      await this.engine.runRootedPublish(
-        publish.root,
-        publish.leaf,
-        { followFinalSymlink: false },
-        async (ctx) => {
-          if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-          const replace = await replacesExisting(ctx, publish);
-          const committed = replace
-            ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
-            : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
-                exclusive: true,
-                durable,
-              });
-          await emitHostPublish(ctx, replace, committed.targetIno, committed);
-          durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
-          watermark =
-            ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
-            committed.receipt;
-        },
-      );
+      await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
+        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+        const replace = await replacesExisting(ctx, publish);
+        const committed = replace
+          ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
+          : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
+              exclusive: true,
+              durable,
+            });
+        await emitHostPublish(ctx, replace, committed.targetIno, committed);
+        durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
+        watermark =
+          ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
+          committed.receipt;
+      });
     } catch (err) {
       await driver.abortFileStage(stage).catch(() => {});
       throw err;
@@ -1317,9 +1496,14 @@ export class VfsKernelWorkerHost {
         failures.push(error);
       }
     };
-    await attempt(() => this.joinAdmitted());
+    // Settle what never ends by itself first: waiting workspace locks and parked watches.
+    this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
     for (const ac of this.hostWatches.values()) ac.abort();
     this.hostWatches.clear();
+    await this.remote.closeWatches();
+    this.takeover?.coordinator.close();
+    this.takeover?.channel.close();
+    await attempt(() => this.joinAdmitted());
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());
@@ -1327,6 +1511,9 @@ export class VfsKernelWorkerHost {
     if (this.initialized) await attempt(() => this.engine.syncAll());
     for (const mounted of this.mountedDisks.splice(0).reverse()) {
       await attempt(() => mounted.closeDisk());
+    }
+    for (const mounted of Array.from(this.retiringDisks)) {
+      await attempt(() => mounted.driver.release().then(() => mounted.closeDisk()));
     }
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();
@@ -1349,14 +1536,27 @@ function newFile(publish: HostPublish) {
   return { mode: publish.mode, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID, exclusive: true };
 }
 
-/** Decided under the mutation lock: an existing regular file keeps its inode. */
+/** Rights are judged in `replacesExisting`, against the entry the publish finds. */
+const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
+
+/**
+ * Decided under the mutation lock with the host caller's rights, as `open(O_CREAT)` judges
+ * them: an existing regular file keeps its inode and needs write permission on itself; only a
+ * new file needs write permission on its directory.
+ */
 async function replacesExisting(ctx: RootedPublishContext, publish: HostPublish): Promise<boolean> {
-  if (publish.exclusive) return false;
+  checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_EXEC, PUBLISH_MOUNT_FLAGS);
   const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
-  if (found?.inode.kind === "directory") {
+  if (!found) {
+    checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
+    return false;
+  }
+  if (publish.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File exists");
+  if (found.inode.kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
   }
-  return found !== undefined;
+  checkInodeAccess(HOST_CREATE_CALLER, found.inode, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
+  return true;
 }
 
 function emitHostPublish(

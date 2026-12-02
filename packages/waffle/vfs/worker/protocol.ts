@@ -29,6 +29,11 @@ export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
   readonly opfsIoWorkerUrl?: string;
   readonly onBusy?: "error" | "wait";
+  /**
+   * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
+   * reloading page's previous owner can finish releasing it.
+   */
+  readonly reloadGraceMs?: number;
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number;
   /** Backend for diskfs volumes mounted later through `runtime.mounts.mount()`. */
@@ -253,6 +258,18 @@ export interface HostWatchNotification {
     readonly name: string | null;
   }[];
 }
+
+/**
+ * The kernel lost its authority (a storage Worker died, or another owner took the workspace
+ * over). The page fences the runtime as for a kernel Worker crash.
+ */
+interface HostOwnerLostNotification {
+  readonly type: "owner-lost";
+  readonly message: string;
+}
+
+/** Unsolicited kernel-to-page messages. */
+export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
 
 export type KernelWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly result?: unknown }

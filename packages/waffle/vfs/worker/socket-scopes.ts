@@ -197,6 +197,9 @@ export class SocketScopeRegistry {
         .wasiOpsHost()
         .openParentRoot(rel, scope.caller, scope.ref, false);
       parentRoot = parent.parentRoot;
+      if (parent.trailingSlash) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Socket path cannot end with a slash");
+      }
       // Create the leaf inside the pinned parent, never by re-walking `rel`: the binding's
       // recorded parent is the directory the socket was created in.
       const created = await this.engine.createSocketNode(

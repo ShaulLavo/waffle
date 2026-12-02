@@ -108,6 +108,8 @@ export interface IdbDiskOpenOptions {
   /** Test-only bypass for simulating split-brain epoch fencing; forbidden for normal opens. */
   readonly unsafeSkipWebLockForTest?: boolean;
   readonly onBusy?: "error" | "wait";
+  /** Cancels a waiting (`onBusy: "wait"`) lock acquisition; open rejects with its reason. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -157,6 +159,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       `waffle-diskfs-lock-${options.workspaceId}`,
       options.unsafeSkipWebLockForTest ?? false,
       options.onBusy ?? "error",
+      options.signal,
     );
     try {
       const db = await openDatabase(dbName, create);
@@ -525,6 +528,7 @@ async function acquireWorkspaceLock(
   lockName: string,
   unsafeSkipWebLockForTest: boolean,
   onBusy: "error" | "wait",
+  signal: AbortSignal | undefined,
 ): Promise<(() => void) | undefined> {
   if (unsafeSkipWebLockForTest) return undefined;
   if (typeof navigator === "undefined" || !navigator.locks) {
@@ -533,11 +537,10 @@ async function acquireWorkspaceLock(
       "Web Locks API is required for exclusive IndexedDB workspace ownership",
     );
   }
+  signal?.throwIfAborted();
   return new Promise<() => void>((resolve, reject) => {
-    const reqOpts: LockOptions =
-      onBusy === "error" ? { mode: "exclusive", ifAvailable: true } : { mode: "exclusive" };
     void navigator.locks
-      .request(lockName, reqOpts, (lock) => {
+      .request(lockName, lockOptions(onBusy, signal), (lock) => {
         if (!lock) {
           reject(new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner"));
           return;
@@ -548,4 +551,10 @@ async function acquireWorkspaceLock(
       })
       .catch(reject);
   });
+}
+
+/** Web Locks refuses `ifAvailable` with `signal`: only a waiting request is abortable. */
+function lockOptions(onBusy: "error" | "wait", signal: AbortSignal | undefined): LockOptions {
+  if (onBusy === "error") return { mode: "exclusive", ifAvailable: true };
+  return signal ? { mode: "exclusive", signal } : { mode: "exclusive" };
 }

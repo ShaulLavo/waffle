@@ -1,13 +1,45 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { processBindingOptions } from "../browser/worker/process-bindings.js";
+import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
+import { ProcessError, ProcessErrno } from "../core/control/errors.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { sameInode } from "../core/fd-reopen.js";
 import type { FileHandle, FileStat, FileSystem } from "../core/filesystem.js";
 import { encodePathBytes } from "../core/path-bytes.js";
 import { RIGHT_FD_WRITE } from "../core/rights.js";
+import { O_CREAT } from "../core/wasi/constants.js";
+import {
+  CONTROL_GRANT_BYTES,
+  consumedControlBytes,
+  createSharedControlAllocator,
+} from "../memory/control.js";
+import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
+import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { PipePublicationRegistry } from "../proc/pipes.js";
+import {
+  createWorkerProcessTransport,
+  workerProcessPipeRegistry,
+  type WorkerSpawnTransfer,
+} from "../proc/worker-client.js";
+import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
-import { VfsOpcode } from "../vfs/transport/lane-layout.js";
+import {
+  VFS_LANE_BYTES,
+  VfsRuntimeClient,
+  createProcessVfsIdentity,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
+import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
+import { dispatchWasiOp } from "../vfs/transport/kernel-ops-wasi.js";
+import type { Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
+import { FcntlFdCmd, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { ROOT_CALLER } from "../vfs/types.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 import { link } from "./fixtures/runtime-fs-guest.js";
-import { TestVfs } from "./vfs-test-fs.js";
+import { connectTestVfsIdentity, createTestVfsIdentity, TestVfs } from "./vfs-test-fs.js";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -267,5 +299,341 @@ describe("inode identity and trailing slashes", () => {
     expect(chmod("folder-link/")).toBe(0);
     expect(touch("folder-link/")).toBe(0);
     expect(fs.lookup("/folder")!.mtime).toBe(5n);
+  });
+});
+
+describe("open intent on create", () => {
+  function statusFlags(fs: TestVfs, handle: FileHandle): number {
+    const fd = BigInt(kernelFd(fs, handle));
+    const reply = fs.client.invokeSync(VfsOpcode.FCNTL_FD, FcntlFdCmd.F_GETFL, fd, 0n, 0n);
+    expect(reply.errno).toBe(0);
+    return Number(reply.res);
+  }
+  const O_WRONLY = 0x1;
+  const O_NONBLOCK = 0x800;
+  const O_SYNC = 0x101000;
+
+  test("path_open O_CREAT gives the new file's kernel OFD the requested access and nonblock", () => {
+    const fs = testVfs();
+    fs.mkdirp("/c");
+    const host = createPathOpenHost(fs);
+    cleanup.push(() => host.wasi.descriptors.dispose());
+    const opened = host.openRaw(3, "c/new", {
+      oflags: O_CREAT,
+      fdflags: FDFLAG_NONBLOCK,
+      base: RIGHT_FD_WRITE,
+      inheriting: 0n,
+    });
+    expect(opened.errno).toBe(0);
+    const resource = host.wasi.descriptors.get(opened.fd)?.resource;
+    if (resource?.kind !== "file") throw new Error("expected a file descriptor");
+    const flags = statusFlags(fs, resource.handle);
+    expect(flags & 0b11).toBe(O_WRONLY);
+    expect(flags & O_NONBLOCK).toBe(O_NONBLOCK);
+    expect(fs.write(resource.handle, [encoder.encode("w")], 0)).toBe(1);
+    expect(host.close(opened.fd)).toBe(0);
+    expect(decoder.decode(fs.readFile("/c/new"))).toBe("w");
+  });
+
+  test("create forwards access, sync and nonblock into the creating open", () => {
+    const fs = testVfs();
+    fs.mkdirp("/c");
+    const root = fs.preopen("/");
+    const missing = fs.resolve(root, "c/fresh");
+    if (typeof missing === "number" || missing.node !== undefined) throw new Error("not missing");
+    const created = fs.create(missing, "file", true, {
+      access: "write",
+      sync: true,
+      nonblock: true,
+    });
+    if (typeof created !== "number") throw new Error(`create failed: ${created.error}`);
+    fs.retain(created);
+    expect(statusFlags(fs, created)).toBe(O_WRONLY | O_NONBLOCK | O_SYNC);
+    fs.release(created);
+  });
+});
+
+describe("directory cookies stay valid while the directory is open", () => {
+  const COUNT = 4200;
+
+  function bigDirectory(): { fs: TestVfs; dir: FileHandle; names: string[] } {
+    const fs = testVfs();
+    const names = Array.from({ length: COUNT }, (_, i) => `f${String(i).padStart(4, "0")}`);
+    fs.mkdirp("/big");
+    for (const name of names) fs.writeFile(`/big/${name}`, "");
+    const dir = openDirectory(fs, fs.preopen("/"), "big");
+    cleanup.push(() => fs.release(dir));
+    return { fs, dir, names };
+  }
+
+  test("one large read past 4,096 entries keeps every cookie it returned", () => {
+    const { fs, dir, names } = bigDirectory();
+    const all = parseDirents(fs.readdirPage(dir, 0n, 1 << 20));
+    expect(all.map((e) => e.name)).toEqual([".", ".."].concat(names));
+    const second = all[3]!;
+    const resumed = readAllDirents(fs, dir, 4096, second.cookie);
+    expect(resumed.map((e) => e.name)).toEqual(names.slice(2));
+    expect(parseDirents(fs.readdirPage(dir, all[all.length - 1]!.cookie, 4096))).toEqual([]);
+  });
+
+  test("a saved early position resumes after reading past 4,100 entries", () => {
+    const { fs, dir, names } = bigDirectory();
+    const head = parseDirents(fs.readdirPage(dir, 0n, 200));
+    const saved = head[head.length - 1]!;
+    const index = names.indexOf(saved.name);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const rest = readAllDirents(fs, dir, 4096, saved.cookie);
+    expect(rest.length).toBeGreaterThan(4100);
+    const again = readAllDirents(fs, dir, 4096, saved.cookie);
+    expect(again.map((e) => e.name)).toEqual(names.slice(index + 1));
+  });
+
+  test("rescanning from cookie 0 reuses each entry's cookie", () => {
+    const { fs, dir } = bigDirectory();
+    const first = readAllDirents(fs, dir, 2048);
+    const second = readAllDirents(fs, dir, 3000);
+    expect(second).toEqual(first);
+    expect(new Set(first.map((e) => e.cookie)).size).toBe(COUNT + 2);
+  });
+});
+
+describe("trailing-slash metadata mutations are atomic", () => {
+  async function engineWithEntries() {
+    const budget = new TmpfsBudget(1 << 20);
+    const engine = new VfsEngine({ tmpfsBudget: budget });
+    const driver = new TmpfsDriver({ volumeId: "trailing-slash", budget, rootMode: 0o755 });
+    await engine.mount({ at: "/", driver, type: "tmpfs" });
+    const root = await engine.openRoot("/");
+    await root.mkdir("folder");
+    const file = await engine.openPath("/regular", { access: "write", create: true, mode: 0o600 });
+    await file.close();
+    await root.symlink("folder", "victim");
+    await root.symlink("regular", "swap");
+    return { engine, root };
+  }
+
+  /** Replaces `victim -> folder` with `victim -> regular` the moment the operation could race. */
+  function racingHost(engine: VfsEngine, root: Awaited<ReturnType<VfsEngine["openRoot"]>>) {
+    let swapped = false;
+    const swap = async () => {
+      if (swapped) return;
+      swapped = true;
+      await root.rename("swap", "victim");
+    };
+    const ops = engine.wasiOpsHost();
+    const wrap = (parentRoot: object) =>
+      new Proxy(parentRoot, {
+        get(target, key, receiver) {
+          const value = Reflect.get(target, key, receiver) as unknown;
+          if (typeof value !== "function") return value;
+          if (key === "stat")
+            return async (...args: unknown[]) => {
+              const result = await Reflect.apply(value, target, args);
+              await swap();
+              return result;
+            };
+          if (key !== "chmod" && key !== "setTimes") return value.bind(target);
+          return async (...args: unknown[]) => {
+            await swap();
+            return Reflect.apply(value, target, args);
+          };
+        },
+      });
+    const wrappedOps = Object.create(ops) as typeof ops;
+    wrappedOps.openParentRoot = async (...args) => {
+      const parent = await ops.openParentRoot(...args);
+      return { ...parent, parentRoot: wrap(parent.parentRoot) as typeof parent.parentRoot };
+    };
+    const host = {
+      engine: { wasiOpsHost: () => wrappedOps },
+      processTable: {
+        withCwdRef: (_pid: number, fn: (cwd: undefined) => unknown) => fn(undefined),
+      },
+      canAdmit: () => true,
+      finishOk() {},
+      finishError() {},
+      currentNamespaceEpoch: () => 0,
+      getPayloadView: () => new Uint8Array(4096),
+      bumpNamespaceEpoch() {},
+    } as unknown as Phase2DispatchHost;
+    return host;
+  }
+
+  test.each([
+    ["chmod", VfsOpcode.CHMOD_AT, 0, 0o644n, 0n],
+    ["setTimes", VfsOpcode.SET_TIMES_AT, 1 << 3, 0n, 5n],
+  ])("%s on `victim/` never lands on the file a racing rename put there", async (...row) => {
+    const [, opcode, flags, arg1, arg2] = row;
+    const { engine, root } = await engineWithEntries();
+    const before = await root.stat("regular");
+    const request = {
+      opcode,
+      flags,
+      arg0: -1n,
+      arg1,
+      arg2,
+      payload: encodePathBytes("/victim/"),
+      caller: ROOT_CALLER,
+    };
+    await expect(dispatchWasiOp(racingHost(engine, root), 1, request)).rejects.toMatchObject({
+      errno: Errno.ENOTDIR,
+    });
+    const after = await root.stat("regular");
+    expect(after.mode).toBe(before.mode);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+  });
+});
+
+describe("guest spawn and exec lanes are charged to the admitted control grant", () => {
+  function admittedGrant() {
+    const platform = declareSharedMemoryPlatform({
+      kind: "bounded",
+      budgetBytes: bytes(CONTROL_GRANT_BYTES + (1 << 20)),
+      counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+    });
+    const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+    cleanup.push(() => reservations.dispose());
+    const ticket = reservations.admit({
+      pid: 2,
+      executable: "/bin/guest",
+      guest: { kind: "declared", memories: [] },
+      group: "none",
+      connection: false,
+      controls: true,
+    });
+    const launched = ticket.launched();
+    if (ticket.control.kind !== "bounded") throw new Error("expected a bounded control grant");
+    const grant = ticket.control;
+    const receipts: SharedArrayBuffer[] = [];
+    const allocateShared = createSharedControlAllocator(grant, (buffer) => {
+      receipts.push(buffer);
+      launched.controlAllocated(buffer);
+    });
+    return { reservations, launched, grant, receipts, allocateShared };
+  }
+
+  function guestBindings(allocateShared: (length: number) => SharedArrayBuffer) {
+    const lane = connectTestVfsIdentity(createTestVfsIdentity());
+    const fs = new VfsRuntimeClient(lane.client);
+    cleanup.push(() => {
+      fs.dispose();
+      lane.dispose();
+    });
+    const identities = new ProcessIdentityAllocator();
+    const pid = identities.pid();
+    const transport = createWorkerProcessTransport({
+      pid,
+      job: identities.job(),
+      identity: identities.buffer,
+    });
+    const registry = new PipePublicationRegistry({
+      processCapacity: 4,
+      cellsPerProcess: 1,
+      maxCells: 4,
+    });
+    registry.registerProcess(pid);
+    transport.data = { filesystem: lane.client, pipeRegistry: registry.handle() };
+    const wasi = { descriptors: new DescriptorTable() };
+    cleanup.push(() => wasi.descriptors.dispose());
+    const options = processBindingOptions(
+      {
+        fs,
+        transport,
+        wasi: wasi as never,
+        executor: {},
+        discardedStdio: [],
+        hostOutput: undefined,
+        output: (_type, data) => data.length,
+        cancellation: new AbortController(),
+        allocateShared,
+        postMessage() {},
+        checkActive() {},
+        checkIoActive() {},
+        onExecCommit() {},
+        onThreadSpawn() {},
+      },
+      {
+        WorkerPipeHost,
+        createFilesystemDescriptorCodec,
+        createProcessFilesystemIdentity: createProcessVfsIdentity,
+        createRuntimeTerminalCodec,
+        workerProcessPipeRegistry,
+      },
+    );
+    return { fs, options, identities, pid };
+  }
+
+  function childLane(transfer: WorkerSpawnTransfer): SharedArrayBuffer {
+    return (transfer.data as { filesystem: VfsIdentity }).filesystem.sab;
+  }
+
+  test("a child's lane comes out of the grant and is reported to the ledger", () => {
+    const { reservations, launched, grant, receipts, allocateShared } = admittedGrant();
+    const { options, identities, pid } = guestBindings(allocateShared);
+    const charged = reservations.snapshot();
+    expect(charged.holders).toContainEqual(
+      expect.objectContaining({ label: "guest-control", declaredBytes: CONTROL_GRANT_BYTES }),
+    );
+
+    const spawn = options.prepareSpawn!(identities.pid());
+    expect(childLane(spawn).byteLength).toBe(VFS_LANE_BYTES);
+    expect(receipts).toContain(childLane(spawn));
+    expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
+    const exec = options.prepareExec!(pid);
+    expect(receipts).toContain(childLane(exec));
+    expect(consumedControlBytes(grant)).toBe(2 * VFS_LANE_BYTES);
+    expect(reservations.snapshot().reservedBytes).toBe(charged.reservedBytes);
+    spawn.cancel?.();
+    exec.cancel?.();
+    exec.release?.();
+
+    launched.stopped();
+    expect(reservations.snapshot().debtBytes).toBe(2 * VFS_LANE_BYTES);
+  });
+
+  test("spawn and exec are refused when the grant cannot fit another lane", () => {
+    const { grant, receipts, allocateShared } = admittedGrant();
+    const { fs, options, identities, pid } = guestBindings(allocateShared);
+    Atomics.store(
+      new BigInt64Array(grant.state),
+      0,
+      BigInt(CONTROL_GRANT_BYTES - VFS_LANE_BYTES + 1),
+    );
+    const counter = new Int32Array(fs.connection.allocator);
+    const nextLane = Atomics.load(counter, 0);
+    const refused = (prepare: () => unknown) => {
+      try {
+        prepare();
+      } catch (error) {
+        return error;
+      }
+      throw new Error("expected a refusal");
+    };
+    for (const error of [
+      refused(() => options.prepareSpawn!(identities.pid())),
+      refused(() => options.prepareExec!(pid)),
+    ]) {
+      expect(error).toBeInstanceOf(ProcessError);
+      expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
+    }
+    expect(receipts).toEqual([]);
+    expect(Atomics.load(counter, 0)).toBe(nextLane);
+  });
+
+  test("partial readdirPage calls close driver cursors and never exhaust EMFILE", async () => {
+    const fs = testVfs();
+    await fs.mkdirp("/many");
+    for (let i = 0; i < 40; i++) {
+      await fs.writeFile(`/many/f${String(i).padStart(3, "0")}`, encoder.encode("x"));
+    }
+    const dir = fs.preopen("/many");
+    try {
+      for (let i = 0; i < 300; i++) {
+        const page = fs.readdirPage(dir, 2n, 64);
+        expect(page.byteLength).toBeGreaterThan(0);
+      }
+    } finally {
+      fs.release(dir);
+    }
   });
 });

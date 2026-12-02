@@ -311,6 +311,10 @@ test("runtime retains networking until filesystem quiescence and physical consum
   const stopGate = new Promise<void>((resolve) => {
     releaseStop = resolve;
   });
+  let markStopStarted = () => {};
+  const stopStarted = new Promise<void>((resolve) => {
+    markStopStarted = resolve;
+  });
   const identity = runtime.filesystem.createIdentity();
   const section = new FilesystemSection(identity);
   let entered = false;
@@ -332,6 +336,7 @@ test("runtime retains networking until filesystem quiescence and physical consum
       revoke() {},
       async stop() {
         stopping = true;
+        markStopStarted();
         await stopGate;
       },
     });
@@ -343,7 +348,7 @@ test("runtime retains networking until filesystem quiescence and physical consum
     expect(stopped).toEqual([]);
     section.exit();
     entered = false;
-    await Bun.sleep(10);
+    await stopStarted;
     expect(stopping).toBe(true);
     expect(stopped).toEqual([]);
     releaseStop();
