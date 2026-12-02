@@ -1,0 +1,803 @@
+import { compareBytes } from "../bytes.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import { BLOCK_SIZE } from "../types.js";
+import { crc32 } from "./crc32.js";
+import {
+  CorruptDiskError,
+  NULL_PBN,
+  NULL_PHYSICAL_REF,
+  unpackPbn,
+  type PhysicalRef,
+} from "./format.js";
+import { hasKeyPrefix } from "./keys.js";
+
+const NODE_MAGIC = 0x54504257; // "WBPT" little-endian
+const NODE_HEADER_BYTES = 24;
+const NODE_CRC_OFFSET = BLOCK_SIZE - 4;
+const NODE_BODY_LIMIT = NODE_CRC_OFFSET - NODE_HEADER_BYTES;
+const KIND_LEAF = 1;
+const KIND_INTERNAL = 2;
+const REF_ENCODED_BYTES = 20; // pbn(8) + incarnation(8) + crc(4)
+export const MAX_TREE_HEIGHT = 16;
+
+export interface BTreeEntry {
+  readonly key: Uint8Array;
+  readonly value: Uint8Array;
+}
+
+interface LeafNode {
+  readonly kind: "leaf";
+  readonly level: 0;
+  readonly entries: BTreeEntry[];
+}
+
+interface InternalChild {
+  readonly key: Uint8Array; // separator key (first key of child subtree)
+  ref: PhysicalRef;
+}
+
+interface InternalNode {
+  readonly kind: "internal";
+  readonly level: number;
+  readonly children: InternalChild[];
+}
+
+type BTreeNode = LeafNode | InternalNode;
+
+export interface BTreeStorage {
+  readNode(ref: PhysicalRef): Promise<Uint8Array>;
+  allocateAndWriteNode(bytes: Uint8Array, incarnation: bigint): Promise<PhysicalRef>;
+  nextIncarnation(): bigint;
+}
+
+/** Encode a 4 KiB CoW B+tree metadata page with header, incarnation, and trailing CRC-32. */
+export function encodeBTreePage(node: BTreeNode, incarnation: bigint): Uint8Array {
+  const page = new Uint8Array(BLOCK_SIZE);
+  const view = new DataView(page.buffer);
+  view.setUint32(0, NODE_MAGIC, true);
+  page[4] = node.kind === "leaf" ? KIND_LEAF : KIND_INTERNAL;
+  page[5] = node.level;
+  view.setUint16(6, node.kind === "leaf" ? node.entries.length : node.children.length, true);
+  view.setBigUint64(8, incarnation, true);
+  let pos = NODE_HEADER_BYTES;
+
+  if (node.kind === "leaf") {
+    for (const entry of node.entries) {
+      const needed = 4 + entry.key.byteLength + entry.value.byteLength;
+      if (pos + needed > NODE_CRC_OFFSET) {
+        throw new VfsErrnoError(Errno.ERANGE, "B+tree leaf page overflow");
+      }
+      view.setUint16(pos, entry.key.byteLength, true);
+      view.setUint16(pos + 2, entry.value.byteLength, true);
+      pos += 4;
+      page.set(entry.key, pos);
+      pos += entry.key.byteLength;
+      page.set(entry.value, pos);
+      pos += entry.value.byteLength;
+    }
+  } else {
+    for (const child of node.children) {
+      const needed = 2 + child.key.byteLength + REF_ENCODED_BYTES;
+      if (pos + needed > NODE_CRC_OFFSET) {
+        throw new VfsErrnoError(Errno.ERANGE, "B+tree internal page overflow");
+      }
+      view.setUint16(pos, child.key.byteLength, true);
+      pos += 2;
+      page.set(child.key, pos);
+      pos += child.key.byteLength;
+      view.setBigUint64(pos, child.ref.pbn, true);
+      view.setBigUint64(pos + 8, child.ref.incarnation, true);
+      view.setUint32(pos + 16, child.ref.crc >>> 0, true);
+      pos += REF_ENCODED_BYTES;
+    }
+  }
+
+  view.setUint32(16, pos, true); // used byte end
+  const checksum = crc32(page, 0, NODE_CRC_OFFSET);
+  view.setUint32(NODE_CRC_OFFSET, checksum, true);
+  return page;
+}
+
+/** Decode and verify a 4 KiB CoW B+tree page against its parent reference CRC and incarnation. */
+export function decodeBTreePage(page: Uint8Array, expected: PhysicalRef): BTreeNode {
+  if (page.byteLength !== BLOCK_SIZE) {
+    throw new CorruptDiskError("CORRUPT_DISK", "B+tree page is not 4 KiB");
+  }
+  const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+  const actualCrc = crc32(page, 0, NODE_CRC_OFFSET);
+  const storedCrc = view.getUint32(NODE_CRC_OFFSET, true);
+  if (actualCrc !== storedCrc || actualCrc !== expected.crc >>> 0) {
+    throw new CorruptDiskError("CORRUPT_DISK", "B+tree page CRC mismatch");
+  }
+  if (view.getUint32(0, true) !== NODE_MAGIC) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Invalid B+tree page magic");
+  }
+  const inc = view.getBigUint64(8, true);
+  if (inc !== expected.incarnation) {
+    throw new CorruptDiskError("CORRUPT_DISK", "B+tree page incarnation mismatch");
+  }
+  const kind = page[4];
+  const level = page[5]!;
+  const count = view.getUint16(6, true);
+  const usedEnd = view.getUint32(16, true);
+  if (usedEnd < NODE_HEADER_BYTES || usedEnd > NODE_CRC_OFFSET) {
+    throw new CorruptDiskError("CORRUPT_DISK", "B+tree page length out of bounds");
+  }
+  if (kind === KIND_LEAF) return decodeLeafBody(page, view, count, usedEnd);
+  if (kind === KIND_INTERNAL) return decodeInternalBody(page, view, level, count, usedEnd);
+  throw new CorruptDiskError("CORRUPT_DISK", `Unknown B+tree node kind: ${kind}`);
+}
+
+function decodeLeafBody(
+  page: Uint8Array,
+  view: DataView,
+  count: number,
+  usedEnd: number,
+): LeafNode {
+  const entries: BTreeEntry[] = [];
+  let pos = NODE_HEADER_BYTES;
+  for (let i = 0; i < count; i++) {
+    if (pos + 4 > usedEnd) throw new CorruptDiskError("CORRUPT_DISK", "Truncated leaf header");
+    const kLen = view.getUint16(pos, true);
+    const vLen = view.getUint16(pos + 2, true);
+    pos += 4;
+    if (pos + kLen + vLen > usedEnd) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Truncated leaf entry");
+    }
+    const key = page.slice(pos, pos + kLen);
+    pos += kLen;
+    const value = page.slice(pos, pos + vLen);
+    pos += vLen;
+    entries.push({ key, value });
+  }
+  return { kind: "leaf", level: 0, entries };
+}
+
+function decodeInternalBody(
+  page: Uint8Array,
+  view: DataView,
+  level: number,
+  count: number,
+  usedEnd: number,
+): InternalNode {
+  const children: InternalChild[] = [];
+  let pos = NODE_HEADER_BYTES;
+  for (let i = 0; i < count; i++) {
+    if (pos + 2 > usedEnd) throw new CorruptDiskError("CORRUPT_DISK", "Truncated internal header");
+    const kLen = view.getUint16(pos, true);
+    pos += 2;
+    if (pos + kLen + REF_ENCODED_BYTES > usedEnd) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Truncated internal child");
+    }
+    const key = page.slice(pos, pos + kLen);
+    pos += kLen;
+    const pbn = view.getBigUint64(pos, true);
+    unpackPbn(pbn);
+    const incarnation = view.getBigUint64(pos + 8, true);
+    const crc = view.getUint32(pos + 16, true);
+    pos += REF_ENCODED_BYTES;
+    children.push({ key, ref: { pbn, incarnation, crc } });
+  }
+  return { kind: "internal", level, children };
+}
+
+function leafSize(entries: readonly BTreeEntry[]): number {
+  let bytes = 0;
+  for (const e of entries) bytes += 4 + e.key.byteLength + e.value.byteLength;
+  return bytes;
+}
+
+function internalSize(children: readonly InternalChild[]): number {
+  let bytes = 0;
+  for (const c of children) bytes += 2 + c.key.byteLength + REF_ENCODED_BYTES;
+  return bytes;
+}
+
+function binarySearchLeaf(entries: readonly BTreeEntry[], key: Uint8Array): number {
+  let lo = 0;
+  let hi = entries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const cmp = compareBytes(entries[mid]!.key, key);
+    if (cmp === 0) return mid;
+    if (cmp < 0) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return ~lo;
+}
+
+function findChildIndex(children: readonly InternalChild[], key: Uint8Array): number {
+  let lo = 0;
+  let hi = children.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareBytes(children[mid]!.key, key) <= 0) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+interface CachedBTreeNode {
+  readonly incarnation: bigint;
+  readonly crc: number;
+  readonly node: BTreeNode;
+}
+
+/**
+ * Copy-on-write B+tree over 4 KiB checksummed pages (Spec Section 6).
+ * Every mutation returns a new immutable root reference; committed pages are never overwritten.
+ */
+export class CowBTree {
+  private readonly cache = new Map<bigint, CachedBTreeNode>();
+  private readonly maxCachedPages: number;
+
+  constructor(
+    private readonly storage: BTreeStorage,
+    options: { readonly maxCachedPages?: number } = {},
+  ) {
+    this.maxCachedPages = Math.max(16, options.maxCachedPages ?? 512);
+  }
+
+  clearCache(): void {
+    this.cache.clear();
+  }
+
+  async get(root: PhysicalRef, key: Uint8Array): Promise<Uint8Array | undefined> {
+    if (root.pbn === NULL_PBN) return undefined;
+    let curRef = root;
+    for (let depth = 0; depth < MAX_TREE_HEIGHT; depth++) {
+      const node = await this.loadNode(curRef);
+      if (node.kind === "leaf") {
+        const idx = binarySearchLeaf(node.entries, key);
+        return idx >= 0 ? new Uint8Array(node.entries[idx]!.value) : undefined;
+      }
+      const childIdx = findChildIndex(node.children, key);
+      curRef = node.children[childIdx]!.ref;
+    }
+    throw new CorruptDiskError("CORRUPT_DISK", "B+tree exceeded maximum height");
+  }
+
+  /** Scan entries matching `prefix` (or all entries if prefix is empty) in canonical byte order. */
+  async scanPrefix(
+    root: PhysicalRef,
+    prefix: Uint8Array,
+    afterKey?: Uint8Array,
+    limit = Number.MAX_SAFE_INTEGER,
+  ): Promise<BTreeEntry[]> {
+    if (root.pbn === NULL_PBN || limit <= 0) return [];
+    const results: BTreeEntry[] = [];
+    const startKey = afterKey && compareBytes(afterKey, prefix) > 0 ? afterKey : prefix;
+    await this.collectPrefix(root, prefix, startKey, afterKey, limit, results, 0);
+    return results;
+  }
+
+  async put(root: PhysicalRef, key: Uint8Array, value: Uint8Array): Promise<PhysicalRef> {
+    if (4 + key.byteLength + value.byteLength > NODE_BODY_LIMIT) {
+      throw new VfsErrnoError(Errno.EINVAL, "B+tree entry exceeds single 4 KiB page limit");
+    }
+    if (root.pbn === NULL_PBN) {
+      const leaf: LeafNode = {
+        kind: "leaf",
+        level: 0,
+        entries: [{ key: new Uint8Array(key), value: new Uint8Array(value) }],
+      };
+      return this.writeNode(leaf);
+    }
+    const split = await this.insertRecursive(root, key, value, 0);
+    if (split.length === 1) return split[0]!.ref;
+    const oldRoot = await this.loadNode(root);
+    return this.promoteSplitChildren(oldRoot.level + 1, split);
+  }
+
+  async delete(root: PhysicalRef, key: Uint8Array): Promise<PhysicalRef> {
+    if (root.pbn === NULL_PBN) return root;
+    const res = await this.deleteRecursive(root, key, 0);
+    if (!res.changed) return root;
+    if (res.children.length === 0) return NULL_PHYSICAL_REF;
+    if (res.children.length === 1) {
+      return this.collapseSingleChildRoot(res.children[0]!.ref);
+    }
+    const oldRoot = await this.loadNode(root);
+    return this.promoteSplitChildren(oldRoot.level + 1, res.children);
+  }
+
+  /** Delete all entries whose keys start with `prefix` in a single CoW pass (O(height) blocks). */
+  async deletePrefix(root: PhysicalRef, prefix: Uint8Array): Promise<PhysicalRef> {
+    if (root.pbn === NULL_PBN) return NULL_PHYSICAL_REF;
+    if (prefix.byteLength === 0) return NULL_PHYSICAL_REF;
+    const res = await this.deletePrefixRecursive(root, prefix, 0);
+    if (!res.changed) return root;
+    if (res.children.length === 0) return NULL_PHYSICAL_REF;
+    if (res.children.length === 1) {
+      return this.collapseSingleChildRoot(res.children[0]!.ref);
+    }
+    const oldRoot = await this.loadNode(root);
+    return this.promoteSplitChildren(oldRoot.level + 1, res.children);
+  }
+
+  private async deletePrefixRecursive(
+    ref: PhysicalRef,
+    prefix: Uint8Array,
+    depth: number,
+  ): Promise<{
+    readonly changed: boolean;
+    readonly children: InternalChild[];
+    readonly singleNode?: BTreeNode;
+  }> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height limit exceeded");
+    }
+    const node = await this.loadNode(ref);
+    if (node.kind === "leaf") {
+      const kept = node.entries.filter((e) => !hasKeyPrefix(e.key, prefix));
+      if (kept.length === node.entries.length) return { changed: false, children: [] };
+      if (kept.length === 0) return { changed: true, children: [] };
+      const leaf: LeafNode = { kind: "leaf", level: 0, entries: kept };
+      const written = await this.writeNode(leaf);
+      return { changed: true, children: [{ key: kept[0]!.key, ref: written }], singleNode: leaf };
+    }
+    const scan = await this.scanPrefixDeleteChildren(node.children, prefix, depth);
+    if (!scan.changed) return { changed: false, children: [] };
+    if (scan.nextChildren.length === 0) return { changed: true, children: [] };
+    let nextChildren = scan.nextChildren;
+    // First directly merge any newly adjacent boundary pairs across dropped whole subtrees!
+    for (const leftPbn of scan.boundaryLeftPbns) {
+      const leftIdx = nextChildren.findIndex((c) => c.ref.pbn === leftPbn);
+      if (leftIdx < 0 || leftIdx + 1 >= nextChildren.length) continue;
+      const compacted = await this.tryMergePair(nextChildren, leftIdx, false);
+      if (compacted) nextChildren = compacted;
+    }
+    // Then compact any surviving underfull rewritten children against either sibling!
+    for (const pbn of scan.candidatePbns) {
+      const idx = nextChildren.findIndex((c) => c.ref.pbn === pbn);
+      if (idx < 0) continue;
+      const loaded = await this.loadNode(nextChildren[idx]!.ref);
+      const compacted = await this.tryMergeWithSibling(nextChildren, idx, loaded);
+      if (compacted) nextChildren = compacted;
+    }
+    return this.packInternalAfterDelete(node.level, nextChildren);
+  }
+
+  private async scanPrefixDeleteChildren(
+    children: readonly InternalChild[],
+    prefix: Uint8Array,
+    depth: number,
+  ): Promise<{
+    readonly changed: boolean;
+    readonly nextChildren: InternalChild[];
+    readonly candidatePbns: Set<bigint>;
+    readonly boundaryLeftPbns: Set<bigint>;
+  }> {
+    let changed = false;
+    const nextChildren: InternalChild[] = [];
+    const candidatePbns = new Set<bigint>();
+    const boundaryLeftPbns = new Set<bigint>();
+    let droppedPrev = false;
+
+    const recordDroppedBoundary = (): void => {
+      droppedPrev = true;
+      const leftNeighbor = nextChildren[nextChildren.length - 1];
+      if (!leftNeighbor) return;
+      candidatePbns.add(leftNeighbor.ref.pbn);
+      boundaryLeftPbns.add(leftNeighbor.ref.pbn);
+    };
+
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      const nextSep = i + 1 < children.length ? children[i + 1]!.key : undefined;
+      if (nextSep && compareBytes(nextSep, prefix) <= 0) {
+        nextChildren.push(child);
+        continue;
+      }
+      if (compareBytes(child.key, prefix) > 0 && !hasKeyPrefix(child.key, prefix)) {
+        if (droppedPrev) candidatePbns.add(child.ref.pbn);
+        nextChildren.push(...children.slice(i));
+        break;
+      }
+      if (hasKeyPrefix(child.key, prefix) && nextSep && hasKeyPrefix(nextSep, prefix)) {
+        changed = true;
+        recordDroppedBoundary();
+        continue;
+      }
+      const childRes = await this.deletePrefixRecursive(child.ref, prefix, depth + 1);
+      if (!childRes.changed) {
+        if (droppedPrev) candidatePbns.add(child.ref.pbn);
+        droppedPrev = false;
+        nextChildren.push(child);
+        continue;
+      }
+      changed = true;
+      if (childRes.children.length === 0) {
+        recordDroppedBoundary();
+        continue;
+      }
+      droppedPrev = false;
+      nextChildren.push(...childRes.children);
+      if (childRes.children.length === 1) candidatePbns.add(childRes.children[0]!.ref.pbn);
+    }
+    return { changed, nextChildren, candidatePbns, boundaryLeftPbns };
+  }
+
+  private async collapseSingleChildRoot(ref: PhysicalRef): Promise<PhysicalRef> {
+    let current = ref;
+    for (let depth = 0; depth < MAX_TREE_HEIGHT; depth++) {
+      const loaded = await this.loadNode(current);
+      if (loaded.kind !== "internal" || loaded.children.length !== 1) return current;
+      current = loaded.children[0]!.ref;
+    }
+    return current;
+  }
+
+  private async promoteSplitChildren(
+    startLevel: number,
+    initial: InternalChild[],
+  ): Promise<PhysicalRef> {
+    let level = startLevel;
+    let cur = initial;
+    while (cur.length > 1) {
+      if (level >= MAX_TREE_HEIGHT) {
+        throw new VfsErrnoError(Errno.ENOSPC, "B+tree height limit exceeded");
+      }
+      cur = await this.packInternalChildren(level, cur);
+      level++;
+    }
+    return cur[0]!.ref;
+  }
+
+  /** Collect every physical PBN referenced by the tree (used by Storage 1B tracing GC). */
+  async traceNodePbns(root: PhysicalRef, visit: (ref: PhysicalRef) => void): Promise<void> {
+    if (root.pbn === NULL_PBN) return;
+    await this.traceRecursive(root, visit, 0);
+  }
+
+  private async traceRecursive(
+    ref: PhysicalRef,
+    visit: (ref: PhysicalRef) => void,
+    depth: number,
+  ): Promise<void> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height overflow during trace");
+    }
+    visit(ref);
+    const node = await this.loadNode(ref);
+    if (node.kind === "leaf") return;
+    for (const child of node.children) {
+      await this.traceRecursive(child.ref, visit, depth + 1);
+    }
+  }
+
+  private async collectPrefix(
+    ref: PhysicalRef,
+    prefix: Uint8Array,
+    startKey: Uint8Array,
+    afterKey: Uint8Array | undefined,
+    limit: number,
+    out: BTreeEntry[],
+    depth: number,
+  ): Promise<boolean> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree exceeded maximum height");
+    }
+    const node = await this.loadNode(ref);
+    if (node.kind === "leaf") {
+      return this.collectFromLeaf(node, prefix, startKey, afterKey, limit, out);
+    }
+    const firstChild = findChildIndex(node.children, startKey);
+    for (let i = firstChild; i < node.children.length; i++) {
+      if (out.length >= limit) return false;
+      const child = node.children[i]!;
+      if (i > firstChild && prefix.byteLength > 0 && !hasKeyPrefix(child.key, prefix)) {
+        if (compareBytes(child.key, prefix) > 0) return false;
+      }
+      const keepGoing = await this.collectPrefix(
+        child.ref,
+        prefix,
+        startKey,
+        afterKey,
+        limit,
+        out,
+        depth + 1,
+      );
+      if (!keepGoing) return false;
+    }
+    return true;
+  }
+
+  private collectFromLeaf(
+    node: LeafNode,
+    prefix: Uint8Array,
+    startKey: Uint8Array,
+    afterKey: Uint8Array | undefined,
+    limit: number,
+    out: BTreeEntry[],
+  ): boolean {
+    const rawIdx = binarySearchLeaf(node.entries, startKey);
+    const startIdx = rawIdx >= 0 ? rawIdx : ~rawIdx;
+    for (let i = startIdx; i < node.entries.length; i++) {
+      const entry = node.entries[i]!;
+      if (afterKey && compareBytes(entry.key, afterKey) <= 0) continue;
+      if (prefix.byteLength > 0 && !hasKeyPrefix(entry.key, prefix)) {
+        return false;
+      }
+      out.push({ key: new Uint8Array(entry.key), value: new Uint8Array(entry.value) });
+      if (out.length >= limit) return false;
+    }
+    return true;
+  }
+
+  private async insertRecursive(
+    ref: PhysicalRef,
+    key: Uint8Array,
+    value: Uint8Array,
+    depth: number,
+  ): Promise<InternalChild[]> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height overflow on insert");
+    }
+    const node = await this.loadNode(ref);
+    if (node.kind === "leaf") {
+      return this.insertIntoLeaf(node, key, value);
+    }
+    const childIdx = findChildIndex(node.children, key);
+    const updatedChildren = await this.insertRecursive(
+      node.children[childIdx]!.ref,
+      key,
+      value,
+      depth + 1,
+    );
+    const nextChildren = node.children.slice();
+    nextChildren.splice(childIdx, 1, ...updatedChildren);
+    return this.packInternalChildren(node.level, nextChildren);
+  }
+
+  private async insertIntoLeaf(
+    node: LeafNode,
+    key: Uint8Array,
+    value: Uint8Array,
+  ): Promise<InternalChild[]> {
+    const nextEntries = node.entries.slice();
+    const idx = binarySearchLeaf(nextEntries, key);
+    const item: BTreeEntry = { key: new Uint8Array(key), value: new Uint8Array(value) };
+    if (idx >= 0) nextEntries[idx] = item;
+    else nextEntries.splice(~idx, 0, item);
+
+    const groups = partitionByBytes(
+      nextEntries,
+      (e) => 4 + e.key.byteLength + e.value.byteLength,
+      NODE_BODY_LIMIT,
+    );
+    const out: InternalChild[] = [];
+    for (const entries of groups) {
+      const ref = await this.writeNode({ kind: "leaf", level: 0, entries });
+      out.push({ key: entries[0]!.key, ref });
+    }
+    return out;
+  }
+
+  private async packInternalChildren(
+    level: number,
+    children: InternalChild[],
+  ): Promise<InternalChild[]> {
+    const groups = partitionByBytes(
+      children,
+      (c) => 2 + c.key.byteLength + REF_ENCODED_BYTES,
+      NODE_BODY_LIMIT,
+    );
+    const out: InternalChild[] = [];
+    for (const group of groups) {
+      const ref = await this.writeNode({ kind: "internal", level, children: group });
+      out.push({ key: group[0]!.key, ref });
+    }
+    return out;
+  }
+
+  private async deleteRecursive(
+    ref: PhysicalRef,
+    key: Uint8Array,
+    depth: number,
+  ): Promise<{
+    readonly changed: boolean;
+    readonly children: InternalChild[];
+    readonly singleNode?: BTreeNode;
+  }> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height overflow on delete");
+    }
+    const node = await this.loadNode(ref);
+    if (node.kind === "leaf") {
+      const idx = binarySearchLeaf(node.entries, key);
+      if (idx < 0) return { changed: false, children: [] };
+      const nextEntries = node.entries.slice();
+      nextEntries.splice(idx, 1);
+      if (nextEntries.length === 0) return { changed: true, children: [] };
+      const leaf: LeafNode = { kind: "leaf", level: 0, entries: nextEntries };
+      const written = await this.writeNode(leaf);
+      return {
+        changed: true,
+        children: [{ key: nextEntries[0]!.key, ref: written }],
+        singleNode: leaf,
+      };
+    }
+    const childIdx = findChildIndex(node.children, key);
+    const childRes = await this.deleteRecursive(node.children[childIdx]!.ref, key, depth + 1);
+    if (!childRes.changed) return { changed: false, children: [] };
+
+    const nextChildren = node.children.slice();
+    if (childRes.children.length === 0) {
+      nextChildren.splice(childIdx, 1);
+      if (nextChildren.length === 0) return { changed: true, children: [] };
+    } else if (childRes.singleNode && childRes.children.length === 1) {
+      nextChildren[childIdx] = childRes.children[0]!;
+      const compacted = await this.tryMergeWithSibling(nextChildren, childIdx, childRes.singleNode);
+      if (compacted) {
+        return this.packInternalAfterDelete(node.level, compacted);
+      }
+    } else {
+      nextChildren.splice(childIdx, 1, ...childRes.children);
+    }
+    return this.packInternalAfterDelete(node.level, nextChildren);
+  }
+
+  private async packInternalAfterDelete(
+    level: number,
+    children: InternalChild[],
+  ): Promise<{
+    readonly changed: true;
+    readonly children: InternalChild[];
+    readonly singleNode?: BTreeNode;
+  }> {
+    const packed = await this.packInternalChildren(level, children);
+    if (packed.length === 1) {
+      return {
+        changed: true,
+        children: packed,
+        singleNode: { kind: "internal", level, children },
+      };
+    }
+    return { changed: true, children: packed };
+  }
+
+  private async tryMergePair(
+    children: InternalChild[],
+    leftIdx: number,
+    requireUnderflow: boolean,
+  ): Promise<InternalChild[] | undefined> {
+    if (leftIdx < 0 || leftIdx + 1 >= children.length) return undefined;
+    const left = await this.loadNode(children[leftIdx]!.ref);
+    const right = await this.loadNode(children[leftIdx + 1]!.ref);
+    if (left.kind !== right.kind || left.level !== right.level) return undefined;
+    const out = children.slice();
+    if (left.kind === "leaf" && right.kind === "leaf") {
+      if (
+        requireUnderflow &&
+        leafSize(left.entries) > NODE_BODY_LIMIT / 3 &&
+        leafSize(right.entries) > NODE_BODY_LIMIT / 3
+      ) {
+        return undefined;
+      }
+      const merged = left.entries.concat(right.entries);
+      if (leafSize(merged) > NODE_BODY_LIMIT) return undefined;
+      const mergedRef = await this.writeNode({ kind: "leaf", level: 0, entries: merged });
+      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
+      return out;
+    }
+    if (left.kind === "internal" && right.kind === "internal") {
+      if (
+        requireUnderflow &&
+        internalSize(left.children) > NODE_BODY_LIMIT / 3 &&
+        internalSize(right.children) > NODE_BODY_LIMIT / 3
+      ) {
+        return undefined;
+      }
+      const merged = left.children.concat(right.children);
+      if (internalSize(merged) > NODE_BODY_LIMIT) return undefined;
+      const mergedRef = await this.writeNode({
+        kind: "internal",
+        level: left.level,
+        children: merged,
+      });
+      out.splice(leftIdx, 2, { key: merged[0]!.key, ref: mergedRef });
+      return out;
+    }
+    return undefined;
+  }
+
+  private async tryMergeWithSibling(
+    children: InternalChild[],
+    childIdx: number,
+    updatedChild: BTreeNode,
+  ): Promise<InternalChild[] | undefined> {
+    if (children.length < 2) return undefined;
+    const isUnderflow =
+      updatedChild.kind === "leaf"
+        ? leafSize(updatedChild.entries) <= NODE_BODY_LIMIT / 3
+        : internalSize(updatedChild.children) <= NODE_BODY_LIMIT / 3;
+    if (!isUnderflow) return undefined;
+    if (childIdx > 0) {
+      const mergedLeft = await this.tryMergePair(children, childIdx - 1, false);
+      if (mergedLeft) return mergedLeft;
+    }
+    if (childIdx + 1 < children.length) {
+      return this.tryMergePair(children, childIdx, false);
+    }
+    return undefined;
+  }
+
+  private async loadNode(ref: PhysicalRef): Promise<BTreeNode> {
+    const cached = this.cache.get(ref.pbn);
+    if (cached) {
+      if (cached.incarnation === ref.incarnation && cached.crc === ref.crc >>> 0) {
+        this.cache.delete(ref.pbn);
+        this.cache.set(ref.pbn, cached);
+        return cached.node;
+      }
+      this.cache.delete(ref.pbn);
+    }
+    const page = await this.storage.readNode(ref);
+    const decoded = decodeBTreePage(page, ref);
+    this.cacheNode(ref, decoded);
+    return decoded;
+  }
+
+  private async writeNode(node: BTreeNode): Promise<PhysicalRef> {
+    const incarnation = this.storage.nextIncarnation();
+    const page = encodeBTreePage(node, incarnation);
+    const ref = await this.storage.allocateAndWriteNode(page, incarnation);
+    this.cacheNode(ref, node);
+    return ref;
+  }
+
+  private cacheNode(ref: PhysicalRef, node: BTreeNode): void {
+    if (this.maxCachedPages <= 0) return;
+    if (this.cache.size >= this.maxCachedPages) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.cache.set(ref.pbn, { incarnation: ref.incarnation, crc: ref.crc >>> 0, node });
+  }
+}
+
+/**
+ * Partition variable-size B+tree items into 1..k byte-fit chunks where EVERY chunk strictly
+ * satisfies `chunkBytes <= limit` (never overflowing a 4 KiB page on skewed sizes like 1000+3500+100).
+ */
+function partitionByBytes<T>(
+  items: readonly T[],
+  itemBytes: (item: T) => number,
+  limit: number,
+): T[][] {
+  let total = 0;
+  for (const item of items) {
+    const sz = itemBytes(item);
+    if (sz > limit) throw new VfsErrnoError(Errno.EINVAL, "Single B+tree item exceeds page limit");
+    total += sz;
+  }
+  if (total <= limit) return [items.slice()];
+  const target = Math.min(limit, Math.ceil(total / 2));
+  const groups: T[][] = [];
+  let current: T[] = [];
+  let curBytes = 0;
+  for (const item of items) {
+    const sz = itemBytes(item);
+    if (current.length > 0 && curBytes + sz > limit) {
+      groups.push(current);
+      current = [item];
+      curBytes = sz;
+      continue;
+    }
+    current.push(item);
+    curBytes += sz;
+    if (groups.length === 0 && curBytes >= target) {
+      groups.push(current);
+      current = [];
+      curBytes = 0;
+    }
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
