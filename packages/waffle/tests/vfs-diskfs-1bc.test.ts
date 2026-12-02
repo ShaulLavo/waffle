@@ -12,8 +12,18 @@ import {
   packPbn,
   unpackPbn,
 } from "../vfs/diskfs/index.js";
+import { decodeRootRecord } from "../vfs/diskfs/root-record.js";
 
-const enc = new TextEncoder();
+async function writePatternFile(
+  root: Awaited<ReturnType<VfsEngine["openRoot"]>>,
+  name: string,
+  blocks: number,
+  fill: number,
+): Promise<void> {
+  const fd = await root.open(name, { access: "write", create: true, truncate: true });
+  await fd.write(new Uint8Array(blocks * BLOCK_SIZE).fill(fill));
+  await fd.close();
+}
 
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
@@ -343,10 +353,299 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     expect(gc.blocksReclaimed).toBeGreaterThanOrEqual(20n * 8n);
     expect(gc.bytesReclaimed).toBeGreaterThanOrEqual(BigInt(20 * 8 * BLOCK_SIZE));
     expect(gc.markSetBytes).toBeLessThanOrEqual(64 * 1024);
-    expect(gc.durationMs).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(gc.durationMs)).toBe(true);
     // Unreachable deleted data blocks MUST NOT have been read during tracing!
     expect(coldDisk.readCount).toBeLessThan(gc.metadataPagesScanned + gc.dataBlocksVerified + 32);
     await coldDrv.release();
-    expect(enc.encode("ok").byteLength).toBe(2);
+  });
+
+  test("Round 2 regressions: dirty-root pin tracing, reopen extent accounting, zero-leak exact commit reserve, hard physical maxBlocks cap, flushed-pin rollback, fallback child-node corruption, natural rotation, and GC commit fault", async () => {
+    // 1. P0 regression: RevisionReader captured while fileBlocks root is dirty (uncommitted writes)
+    //    MUST still trace its full on-disk subtree so GC + overwrite cannot corrupt it!
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+
+      await writePatternFile(root, "big.bin", 600, 0x7c);
+      await root.sync();
+      // Dirty fileBlocks root with an uncommitted write BEFORE capturing the pin!
+      await writePatternFile(root, "small.bin", 4, 0x33);
+      const rev = await root.openRevision("big.bin");
+
+      const t = await root.open("big.bin", { access: "write" });
+      await t.truncate(0n);
+      await t.close();
+      await root.sync();
+      // Natural commit-driven rotation (no manual rotateFallbackSlot!)
+      await writePatternFile(root, "rot.bin", 2, 0x11);
+      await root.sync();
+      const gc = await drv.collectGarbage();
+      expect(gc.reclamationDisabled).toBe(false);
+
+      await writePatternFile(root, "reuse.bin", 700, 0xaa);
+      await root.sync();
+
+      const out = new Uint8Array(600 * BLOCK_SIZE);
+      expect(await rev.read(out, 0n)).toBe(600 * BLOCK_SIZE);
+      expect(out[0]).toBe(0x7c);
+      expect(out[out.byteLength - 1]).toBe(0x7c);
+      await rev.close();
+      await root.close();
+      await drv.release();
+    }
+
+    // 2. P1 reopen accounting: reopening MUST preserve exact lower-extent allocatedBlocks cursors
+    //    (never inflating them to 2048!) and keep liveAllocatedBlocks exact across GC!
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+      await writePatternFile(root, "keep.bin", 64, 0x5a);
+      await root.sync();
+      const beforeExt0 = drv.listExtentStates().find((e) => e.extentId === 0)!.allocatedBlocks;
+      const beforeExt1 = drv.listExtentStates().find((e) => e.extentId === 1)!.allocatedBlocks;
+      expect(beforeExt0).toBeLessThan(BLOCKS_PER_EXTENT);
+      await root.close();
+      const reopenedDisk = disk.cloneAfterCrash();
+      await drv.release();
+
+      const re = await DiskfsDriver.open(reopenedDisk, {
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const afterExt0 = re.listExtentStates().find((e) => e.extentId === 0)!.allocatedBlocks;
+      const afterExt1 = re.listExtentStates().find((e) => e.extentId === 1)!.allocatedBlocks;
+      expect(afterExt0).toBe(beforeExt0);
+      expect(afterExt1).toBe(beforeExt1);
+      await re.collectGarbage({ minTailTruncateBlocks: 100_000 });
+      await re.collectGarbage({ minTailTruncateBlocks: 100_000 });
+      const totalAllocated = re
+        .listExtentStates()
+        .reduce((sum, e) => sum + BigInt(e.allocatedBlocks), 0n);
+      expect(re.freeBlockCount).toBeLessThan(totalAllocated);
+      await re.release();
+    }
+
+    // 3. P1 zero-leak exact commit reserve & zero post-extents bump across 30+ disjoint free intervals!
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+      for (let i = 0; i < 64; i++) await writePatternFile(root, `f-${i}.bin`, 2, i & 0xff);
+      await root.sync();
+      for (let i = 0; i < 64; i += 2) await root.unlink(`f-${i}.bin`);
+      await root.sync();
+      await drv.rotateFallbackSlot();
+      const gc = await drv.collectGarbage({ minTailTruncateBlocks: 100_000 });
+      expect(gc.blocksReclaimed).toBeGreaterThanOrEqual(64n);
+
+      const availBefore = drv.freeBlockCount + BigInt(drv.reservedMetadataBlockCount);
+      for (let i = 0; i < 20; i++) await drv.rotateFallbackSlot();
+      const availAfter = drv.freeBlockCount + BigInt(drv.reservedMetadataBlockCount);
+      // Exact bulk serialization uses ~2 blocks/commit (RootRecord + reservedIntervals), never leaking scratch!
+      expect(availBefore - availAfter).toBeLessThanOrEqual(56n);
+
+      // Reopen and verify saved extent records match durable extent lengths with zero post-extents drift!
+      const statesBefore = drv.listExtentStates();
+      await root.close();
+      const reopenedDisk = disk.cloneAfterCrash();
+      await drv.release();
+      const re = await DiskfsDriver.open(reopenedDisk, {
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const statesAfter = re.listExtentStates();
+      expect(statesAfter.map((e) => [e.extentId, e.allocatedBlocks])).toEqual(
+        statesBefore.map((e) => [e.extentId, e.allocatedBlocks]),
+      );
+      await re.release();
+    }
+
+    // 4. P1 hard physical maxBlocks cap: durable extent block sum MUST NEVER exceed maxBlocks!
+    {
+      const maxBlocks = BigInt(BLOCKS_PER_EXTENT * 2 + 600);
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true, maxBlocks });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+      await writePatternFile(root, "a.bin", 1200, 1);
+      await root.sync();
+      for (let i = 0; i < 120; i++) {
+        await drv.rotateFallbackSlot();
+        if (i % 10 === 9) {
+          await drv.collectGarbage({ minTailTruncateBlocks: 100_000, reclaimEmptyExtents: false });
+        }
+      }
+      let durableTotal = 0;
+      for (const id of disk.listDurableExtentIds()) {
+        durableTotal += disk.durableBlockCountInExtent(id);
+      }
+      expect(BigInt(durableTotal)).toBeLessThanOrEqual(maxBlocks);
+      const cursorSum = drv.listExtentStates().reduce((s, e) => s + e.allocatedBlocks, 0);
+      expect(BigInt(cursorSum)).toBeLessThanOrEqual(maxBlocks);
+      await root.close();
+      await drv.release();
+    }
+
+    // 5. P1 rollback with flushed-to-disk RevisionReader pin & P2 fault during GC commit!
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+
+      await writePatternFile(root, "seed.bin", 40, 0x22);
+      await root.sync();
+      // Large FileStage append (> 16 dirty blocks) triggers flushPendingBlocksToDiskOnly()!
+      const stage = await drv.openFileStage({ mode: 0o644 });
+      await drv.appendFileStage(stage, new Uint8Array(24 * BLOCK_SIZE).fill(0x99));
+      await writePatternFile(root, "pinned.bin", 20, 0x66);
+      const pin = await root.openRevision("pinned.bin");
+
+      // Inject write failure before barrier so sync() rolls back without faulting volume!
+      disk.faults.shortWriteNext = true;
+      let syncFailed = false;
+      try {
+        await root.sync();
+      } catch {
+        syncFailed = true;
+      }
+      expect(syncFailed).toBe(true);
+      disk.faults.shortWriteNext = false;
+
+      // Subsequent writes + sync MUST NOT overwrite blocks referenced by `pin`!
+      await writePatternFile(root, "after.bin", 60, 0xee);
+      await root.sync();
+      const pinBuf = new Uint8Array(20 * BLOCK_SIZE);
+      expect(await pin.read(pinBuf, 0n)).toBe(20 * BLOCK_SIZE);
+      expect(pinBuf[0]).toBe(0x66);
+      expect(pinBuf[pinBuf.byteLength - 1]).toBe(0x66);
+      await pin.close();
+
+      // P2: Fault during GC commit rolls back cleanly without leaking newlyFreed into live freeIntervals!
+      await root.unlink("after.bin");
+      await root.sync();
+      await drv.rotateFallbackSlot();
+      const freeBeforeFault = drv.freeBlockCount;
+      disk.faults.shortWriteNext = true;
+      let gcFailed = false;
+      try {
+        await drv.collectGarbage();
+      } catch {
+        gcFailed = true;
+      }
+      expect(gcFailed).toBe(true);
+      disk.faults.shortWriteNext = false;
+      expect(drv.freeBlockCount).toBe(freeBeforeFault);
+      const gcAfter = await drv.collectGarbage();
+      expect(gcAfter.blocksReclaimed).toBeGreaterThanOrEqual(60n);
+      await root.close();
+      await drv.release();
+    }
+
+    // 6. P2 fallback child B+tree page corruption on disk (with warm cache!) sets sticky reclamationDisabled!
+    {
+      const disk = new FaultingMemoryDisk();
+      const drv = await DiskfsDriver.open(disk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+      await writePatternFile(root, "k1.bin", 16, 0x11);
+      await root.sync();
+      await writePatternFile(root, "k2.bin", 16, 0x22);
+      await root.sync();
+
+      // Corrupt a CHILD B+tree node (inodes root) of the fallback slot on disk while RAM cache is hot!
+      const s0 = new Uint8Array(BLOCK_SIZE);
+      const s1 = new Uint8Array(BLOCK_SIZE);
+      await disk.readMeta(0, s0);
+      await disk.readMeta(1, s1);
+      const e0 = decodeSuperblockSlot(s0)!;
+      const e1 = decodeSuperblockSlot(s1)!;
+      const fbEnv = e0.commitSequence < e1.commitSequence ? e0 : e1;
+      const fbRootBuf = new Uint8Array(BLOCK_SIZE);
+      await disk.read(unpackPbn(fbEnv.rootRef.pbn), fbRootBuf);
+      const fbRoot = decodeRootRecord(fbRootBuf, fbEnv.rootRef);
+      const childPbn = fbRoot.roots.inodes.pbn;
+      const corrupt = new Uint8Array(BLOCK_SIZE).fill(0x55);
+      await disk.write(unpackPbn(childPbn), corrupt);
+
+      const gc1 = await drv.collectGarbage();
+      expect(gc1.reclamationDisabled).toBe(true);
+      expect(gc1.blocksReclaimed).toBe(0n);
+
+      // Rotating active slot writes a fresh clean fallback -> clears sticky latch on next GC!
+      await drv.rotateFallbackSlot();
+      const gc2 = await drv.collectGarbage();
+      expect(gc2.reclamationDisabled).toBe(false);
+      await root.close();
+      await drv.release();
+    }
+
+    // 7. P2 IndexedDB backend parity (publishRoot atomic batching with GC & reuse)
+    {
+      const baseDisk = new FaultingMemoryDisk();
+      const idbDisk = {
+        backend: "indexeddb" as const,
+        readOnly: false,
+        provisionExtent: (e: number) => baseDisk.provisionExtent(e),
+        read: (a: Parameters<FaultingMemoryDisk["read"]>[0], into: Uint8Array) =>
+          baseDisk.read(a, into),
+        write: (a: Parameters<FaultingMemoryDisk["write"]>[0], b: Uint8Array) =>
+          baseDisk.write(a, b),
+        readMeta: (s: 0 | 1, into: Uint8Array) => baseDisk.readMeta(s, into),
+        publishRoot: (
+          seq: bigint,
+          s: 0 | 1,
+          b: Uint8Array,
+          batch?: Parameters<FaultingMemoryDisk["publishRoot"]>[3],
+        ) => baseDisk.publishRoot(seq, s, b, batch),
+        truncateExtent: (e: number, c: number) => baseDisk.truncateExtent(e, c),
+        reclaimExtent: (e: number) => baseDisk.reclaimExtent(e),
+        close: () => baseDisk.close(),
+      };
+      const drv = await DiskfsDriver.open(idbDisk, {
+        formatIfEmpty: true,
+        maxBlocks: BigInt(BLOCKS_PER_EXTENT * 2),
+      });
+      const eng = new VfsEngine();
+      await eng.mount({ at: "/", driver: drv });
+      const root = await eng.openRoot("/");
+      await writePatternFile(root, "idb.bin", 32, 0x44);
+      await root.sync();
+      await root.unlink("idb.bin");
+      await root.sync();
+      await drv.rotateFallbackSlot();
+      const gc = await drv.collectGarbage();
+      expect(gc.reclamationDisabled).toBe(false);
+      expect(gc.blocksReclaimed).toBeGreaterThanOrEqual(32n);
+      await writePatternFile(root, "idb2.bin", 32, 0x77);
+      await root.sync();
+      expect((await root.readFile("idb2.bin")).bytes[0]).toBe(0x77);
+      await root.close();
+      await drv.release();
+    }
   });
 });

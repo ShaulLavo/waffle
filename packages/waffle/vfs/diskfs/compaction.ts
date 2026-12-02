@@ -68,6 +68,7 @@ export async function compactSparseExtents(
 
   let relocatedDataBlocks = 0;
   let relocatedMetadataNodes = 0;
+  let relocationCommitted = false;
   host.setExcludedAllocationExtents(targets);
   try {
     const moved = await host.withOpRollback(async () => {
@@ -80,6 +81,7 @@ export async function compactSparseExtents(
     if (relocatedDataBlocks > 0 || relocatedMetadataNodes > 0) {
       host.markDirty();
       await host.commitDurable();
+      relocationCommitted = true;
       // Rotate fallback slot so the older superblock drops its references to the evacuated extents!
       await host.rotateFallbackSlot();
     }
@@ -88,8 +90,8 @@ export async function compactSparseExtents(
       return {
         status: "pressure",
         targetExtents: Array.from(targets).sort((a, b) => a - b),
-        relocatedDataBlocks: 0,
-        relocatedMetadataNodes: 0,
+        relocatedDataBlocks: relocationCommitted ? relocatedDataBlocks : 0,
+        relocatedMetadataNodes: relocationCommitted ? relocatedMetadataNodes : 0,
       };
     }
     throw err;

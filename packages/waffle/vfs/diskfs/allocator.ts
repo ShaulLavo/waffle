@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
+import { CowBTree, computeBulkLoadPageCount, type BTreeEntry } from "./btree.js";
 import {
   EXTENT_GROUP_DATA,
   EXTENT_GROUP_METADATA,
@@ -12,7 +13,6 @@ import {
   type ExtentStateRecord,
   type FreeIntervalRecord,
 } from "./codec.js";
-import { CowBTree } from "./btree.js";
 import {
   BLOCKS_PER_EXTENT,
   NULL_PHYSICAL_REF,
@@ -46,19 +46,36 @@ export interface GcUniverseSnapshot {
 export interface AllocateBlockOptions {
   readonly group: ExtentLocalityGroup;
   readonly excludeExtents?: ReadonlySet<number>;
-  readonly allowGrowthBeyondHwm?: boolean;
+}
+
+export interface CommitSerializationOptions {
+  readonly btree: CowBTree;
+  readonly existingExtentsRoot: PhysicalRef;
+  readonly existingFreeRoot: PhysicalRef;
+  readonly excludeExtents: ReadonlySet<number> | undefined;
+  readonly maxBlocks: bigint;
+  readonly pendingGcFree: readonly FreeIntervalRecord[] | undefined;
+  readonly ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>;
+}
+
+export interface CommitSerializationResult {
+  readonly extents: PhysicalRef;
+  readonly freeIntervals: PhysicalRef;
+  readonly reservedIntervals: PhysicalRef;
+  readonly rootPbn: bigint;
 }
 
 /**
  * Coalesced per-extent free-interval allocator with:
- * - Reserved metadata block pool breaking free-tree self-recursion during commit serialization (§7.4)
+ * - Exact pre-computed bulk-loaded commit serialization from an isolated reserve pool `R`
+ *   breaking free-tree self-recursion with zero scratch leakage and zero post-plan bumping (§7.4)
+ * - Strict physical `maxBlocks` cap on total extent lengths (`sum(extentCursors) <= maxBlocks`)
  * - Separate metadata vs data locality-group extent placement (falling back seamlessly on small caps)
  * - Exclusive `RECLAIMING` extent gating so reclaiming/truncating extents never admit allocations
  */
 export class DiskfsAllocator {
   private freeIntervals: FreeIntervalRecord[] = [];
   private reservedBlocks: bigint[] = [];
-  private commitScratchBlocks: bigint[] = [];
   private readonly extents = new Map<number, ExtentStateRecord>();
   private readonly extentCursors = new Map<number, number>();
   private allocatedBlocks = 0n;
@@ -67,6 +84,7 @@ export class DiskfsAllocator {
   private activeMetaExtent = 0;
   private activeDataExtent = -1;
   private serializingMetadata = false;
+  private commitScratchBlocks: bigint[] = [];
   private dirtyTrees = false;
 
   get currentAllocatedBlocks(): bigint {
@@ -87,26 +105,33 @@ export class DiskfsAllocator {
     return this.reservedBlocks.length;
   }
 
+  /** Net non-free, non-reserved blocks (live + pending + commit scratch). */
+  get liveAllocatedBlocks(): bigint {
+    const free = this.freeBlockCount;
+    const reserved = BigInt(this.reservedBlocks.length);
+    const available = free + reserved;
+    return this.allocatedBlocks > available ? this.allocatedBlocks - available : 0n;
+  }
+
   get isDirty(): boolean {
     return this.dirtyTrees;
   }
 
-  get isSerializingMetadata(): boolean {
-    return this.serializingMetadata;
-  }
-
-  /** Number of physical blocks currently accounted as in-use (allocated minus pooled free blocks). */
-  get liveAllocatedBlocks(): bigint {
-    const free = this.freeBlockCount;
-    return this.allocatedBlocks > free ? this.allocatedBlocks - free : 0n;
+  getExtent(extentId: number): ExtentStateRecord | undefined {
+    const rec = this.extents.get(extentId);
+    if (!rec) return undefined;
+    const cursor = this.extentCursors.get(extentId) ?? rec.allocatedBlocks;
+    return { ...rec, allocatedBlocks: cursor };
   }
 
   listExtents(): ExtentStateRecord[] {
-    return Array.from(this.extents.values()).sort((a, b) => a.extentId - b.extentId);
-  }
-
-  getExtent(extentId: number): ExtentStateRecord | undefined {
-    return this.extents.get(extentId);
+    const out: ExtentStateRecord[] = [];
+    for (const rec of this.extents.values()) {
+      const cursor = this.extentCursors.get(rec.extentId) ?? rec.allocatedBlocks;
+      out.push({ ...rec, allocatedBlocks: cursor });
+    }
+    out.sort((a, b) => a.extentId - b.extentId);
+    return out;
   }
 
   getReclaimingExtents(): Set<number> {
@@ -125,7 +150,7 @@ export class DiskfsAllocator {
     return this.reservedBlocks.slice();
   }
 
-  /** Initialize allocator state from a freshly opened or formatted RootRecord's trees. */
+  /** Initialize allocator state strictly from the saved `EXTENT`, `FREE`, and `RESERVED` trees. */
   async loadFromTrees(
     btree: CowBTree,
     extentsRoot: PhysicalRef,
@@ -138,18 +163,20 @@ export class DiskfsAllocator {
     this.reservedBlocks = [];
     this.extents.clear();
     this.extentCursors.clear();
-    this.allocatedBlocks = allocatedBlocks;
+    this.allocatedBlocks = 0n;
     this.highWaterMark = highWaterMark;
     this.nextExtentId = 0;
     this.activeMetaExtent = 0;
     this.activeDataExtent = -1;
     this.serializingMetadata = false;
+    this.commitScratchBlocks = [];
     this.dirtyTrees = false;
 
     for (const entry of await btree.scanAll(extentsRoot)) {
       const rec = decodeExtentState(entry.value);
       this.extents.set(rec.extentId, rec);
       this.extentCursors.set(rec.extentId, rec.allocatedBlocks);
+      this.allocatedBlocks += BigInt(rec.allocatedBlocks);
       if (rec.extentId >= this.nextExtentId) this.nextExtentId = rec.extentId + 1;
       if (rec.state === EXTENT_STATE_ACTIVE) {
         if (rec.localityGroup === EXTENT_GROUP_DATA) this.activeDataExtent = rec.extentId;
@@ -157,21 +184,16 @@ export class DiskfsAllocator {
       }
     }
 
-    // Seed extent 0 cursor from legacy/initial highWaterMark when extents tree has 0 allocatedBlocks recorded.
-    const hwmExtent = highWaterMark > 0n ? Number((highWaterMark - 1n) / BLOCKS_PER_EXTENT_BIG) : 0;
-    if (this.nextExtentId <= hwmExtent) this.nextExtentId = hwmExtent + 1;
-    const lastExtBlocks =
-      highWaterMark > 0n ? Number(((highWaterMark - 1n) % BLOCKS_PER_EXTENT_BIG) + 1n) : 0;
-    for (let e = 0; e <= hwmExtent; e++) {
-      const cur = this.extentCursors.get(e) ?? 0;
-      const hwmInExt = e < hwmExtent ? BLOCKS_PER_EXTENT : lastExtBlocks;
-      if (cur < hwmInExt) this.extentCursors.set(e, hwmInExt);
+    if (this.extents.size === 0) {
+      this.allocatedBlocks = allocatedBlocks;
+    } else {
+      this.recomputeHighWaterMark();
     }
 
     for (const entry of await btree.scanAll(freeRoot)) {
       const startPbn = decodeU64Key(entry.key);
       const blockCount = decodeFreeIntervalCount(entry.value);
-      this.insertFreeInterval(startPbn, blockCount);
+      this.insertFreeInterval(this.freeIntervals, startPbn, blockCount);
     }
 
     for (const entry of await btree.scanAll(reservedRoot)) {
@@ -208,6 +230,7 @@ export class DiskfsAllocator {
     },
   ): void {
     const prevCursors = new Map(this.extentCursors);
+    const prevExtents = new Map(this.extents);
     const prevNextExtent = this.nextExtentId;
     this.freeIntervals = snap.freeIntervals.map((iv) => ({ ...iv }));
     this.reservedBlocks = snap.reservedBlocks.slice();
@@ -215,17 +238,10 @@ export class DiskfsAllocator {
     for (const [k, v] of snap.extents) this.extents.set(k, { ...v });
     this.extentCursors.clear();
     for (const [k, v] of snap.extentCursors) this.extentCursors.set(k, v);
+
     const preserveCursors =
       options.preserveHighWater || options.minHighWaterMark > snap.highWaterMark;
     if (!options.preserveHighWater) {
-      this.allocatedBlocks =
-        snap.allocatedBlocks > options.minAllocatedBlocks
-          ? snap.allocatedBlocks
-          : options.minAllocatedBlocks;
-      this.highWaterMark =
-        snap.highWaterMark > options.minHighWaterMark
-          ? snap.highWaterMark
-          : options.minHighWaterMark;
       this.activeMetaExtent = snap.activeMetaExtent;
       this.activeDataExtent = snap.activeDataExtent;
     }
@@ -233,8 +249,12 @@ export class DiskfsAllocator {
       ? Math.max(snap.nextExtentId, prevNextExtent)
       : snap.nextExtentId;
     if (preserveCursors) {
-      this.mergeExtentCursors(prevCursors);
+      this.mergeExtentCursors(prevCursors, prevExtents);
     }
+    this.recomputePhysicalTotals(
+      options.preserveHighWater ? 0n : options.minAllocatedBlocks,
+      options.preserveHighWater ? 0n : options.minHighWaterMark,
+    );
     if (options.pinnedPbns) {
       this.excludePinnedPbns(options.pinnedPbns);
     }
@@ -243,10 +263,19 @@ export class DiskfsAllocator {
     this.dirtyTrees = false;
   }
 
-  private mergeExtentCursors(prevCursors: ReadonlyMap<number, number>): void {
+  private mergeExtentCursors(
+    prevCursors: ReadonlyMap<number, number>,
+    prevExtents: ReadonlyMap<number, ExtentStateRecord>,
+  ): void {
     for (const [extId, prevCur] of prevCursors) {
       const cur = this.extentCursors.get(extId) ?? 0;
-      if (prevCur > cur) this.extentCursors.set(extId, prevCur);
+      if (prevCur > cur) {
+        this.extentCursors.set(extId, prevCur);
+        const existing = this.extents.get(extId) ?? prevExtents.get(extId);
+        if (existing) {
+          this.extents.set(extId, { ...existing, allocatedBlocks: prevCur });
+        }
+      }
     }
   }
 
@@ -267,42 +296,11 @@ export class DiskfsAllocator {
   }
 
   /**
-   * Enter allocator metadata serialization mode (§7.4):
-   * Pops up to `scratchCount` blocks OUT of `reservedBlocks` into an isolated `commitScratchBlocks`
-   * pool BEFORE serializing `reservedIntervals`, so `reservedBlocks` is 100% immutable and strictly
-   * disjoint from `RootRecord` and every allocator B+tree page written during this commit!
-   */
-  beginMetadataSerialization(scratchCount: number, excludeExtents?: ReadonlySet<number>): void {
-    this.serializingMetadata = true;
-    this.commitScratchBlocks = [];
-    const remaining: bigint[] = [];
-    for (let i = 0; i < this.reservedBlocks.length; i++) {
-      const pbn = this.reservedBlocks[i]!;
-      const ext = unpackPbn(pbn).extent;
-      const usable =
-        this.commitScratchBlocks.length < scratchCount &&
-        !excludeExtents?.has(ext) &&
-        this.extents.get(ext)?.state !== EXTENT_STATE_RECLAIMING;
-      if (usable) {
-        this.commitScratchBlocks.push(pbn);
-      } else {
-        remaining.push(pbn);
-      }
-    }
-    this.reservedBlocks = remaining;
-  }
-
-  endMetadataSerialization(): void {
-    this.commitScratchBlocks = [];
-    this.serializingMetadata = false;
-  }
-
-  /**
    * Allocate one physical 4 KiB block obeying:
-   * 1. In `serializingMetadata` mode: pops strictly from `reservedBlocks` (breaking self-recursion!).
-   * 2. Otherwise: prefers matching locality-group free intervals, then locality-group bump (when
-   *    `separateLocalityGroups` is enabled by volume cap), then any non-reclaiming free interval,
-   *    then monotonic bump.
+   * 1. In `serializingMetadata` mode: pops strictly from pre-sized `commitScratchBlocks` (zero
+   *    bumping, zero free-tree access, zero re-dirtying).
+   * 2. Otherwise: enforces `liveAllocatedBlocks < limitBlocks` (preserving crash-recovery headroom)
+   *    AND strict physical cap `allocatedBlocks < maxBlocks` (never growing extents past `maxBlocks`).
    */
   async allocatePbn(
     opts: AllocateBlockOptions,
@@ -311,19 +309,13 @@ export class DiskfsAllocator {
     ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>,
   ): Promise<bigint> {
     if (this.serializingMetadata) {
-      const reserved = this.popReservedBlock(opts.excludeExtents);
-      if (reserved !== undefined) {
-        this.dirtyTrees = true;
-        return reserved;
-      }
-      // Emergency fallback during metadata serialization: bump ONLY (never touch dirty freeIntervals!).
-      return this.allocateByBump(
-        opts.group,
-        opts.excludeExtents,
-        maxBlocks,
-        false,
-        ensureExtentProvisioned,
-      );
+      const scratch = this.popCommitScratch(opts.excludeExtents);
+      if (scratch !== undefined) return scratch;
+      throw new VfsErrnoError(Errno.ENOSPC, "Allocator commit scratch pool exhausted");
+    }
+
+    if (this.liveAllocatedBlocks >= limitBlocks) {
+      throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
     }
 
     // 1. Prefer a free interval in an active extent matching the requested locality group.
@@ -333,59 +325,107 @@ export class DiskfsAllocator {
       return sameGroup;
     }
 
-    // 2. When volume cap permits separate locality extents (>= 2 extents), prefer keeping data
-    //    and metadata separated before mixing across groups.
+    // 2. When volume cap permits separate locality extents (>= 2 extents) AND physical extent
+    //    length has room below `maxBlocks`, prefer keeping metadata and data in separate extents.
     const separateGroups = maxBlocks >= BLOCKS_PER_EXTENT_BIG * 2n;
-    if (separateGroups) {
+    if (separateGroups && this.allocatedBlocks < maxBlocks) {
       const bumped = await this.tryBumpInGroup(
         opts.group,
         opts.excludeExtents,
-        limitBlocks,
+        maxBlocks,
         ensureExtentProvisioned,
       );
       if (bumped !== undefined) return bumped;
     }
 
-    // 3. Reuse any non-reclaiming, non-excluded free interval across any group.
+    // 3. Reuse any non-reclaiming, non-excluded free interval across any group (zero physical growth!).
     const anyFree = this.popFreeBlock(opts.group, opts.excludeExtents, false);
     if (anyFree !== undefined) {
       this.dirtyTrees = true;
       return anyFree;
     }
 
-    // 4. Fall back to monotonic bump under `limitBlocks`.
+    // 4. Fall back to monotonic bump strictly within `maxBlocks`!
     return this.allocateByBump(
       opts.group,
       opts.excludeExtents,
-      limitBlocks,
+      maxBlocks,
       separateGroups,
       ensureExtentProvisioned,
     );
   }
 
   /**
-   * Replenish the reserved allocator metadata pool (`R`) OUTSIDE metadata serialization mode so
-   * `commitInternal()` can serialize `freeIntervals`, `reservedIntervals`, `extents`, and
-   * `RootRecord` without ever recursively asking the dirty free tree for space (§7.4).
+   * Prepare and bulk-serialize allocator trees (`extents`, `freeIntervals`, `reservedIntervals`)
+   * plus allocate the exact `rootPbn` from an isolated `commitScratchBlocks` slice of `R`:
+   * - Computes exact bulk-load page counts deterministically BEFORE entering serialization.
+   * - Tops up `R` (respecting `excludeExtents`, never touching `pendingGcFree`!) BEFORE finalizing
+   *   `extEntries`, so zero bumps occur during serialization and saved extent cursors match 100%.
+   * - Consumes 100% of `commitScratchBlocks` (zero leaked scratch blocks!).
    */
-  async replenishMetadataReserve(
-    targetCount: number,
-    limitBlocks: bigint,
-    maxBlocks: bigint,
-    ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>,
-  ): Promise<void> {
-    if (this.serializingMetadata) return;
-    while (this.reservedBlocks.length < targetCount) {
-      const effectiveCap = this.liveAllocatedBlocks < limitBlocks ? limitBlocks : maxBlocks;
-      if (this.liveAllocatedBlocks >= effectiveCap) break;
-      const pbn = await this.allocatePbn(
-        { group: EXTENT_GROUP_METADATA },
-        effectiveCap,
-        maxBlocks,
-        ensureExtentProvisioned,
+  async prepareAndSerializeCommit(
+    opts: CommitSerializationOptions,
+  ): Promise<CommitSerializationResult> {
+    const hasGcFree = Boolean(opts.pendingGcFree && opts.pendingGcFree.length > 0);
+    let rewriteAll =
+      this.dirtyTrees || opts.existingExtentsRoot.pbn === NULL_PHYSICAL_REF.pbn || hasGcFree;
+
+    // 1. Ensure `reservedBlocks` holds enough usable blocks for this commit. Only replenish when
+    //    we actually need more blocks (or on a GC commit to maintain a live reserve R > 0); when
+    //    replenishing, top up by a batch margin (+12) so subsequent metadata-only commits reuse R
+    //    directly (2 blocks/commit: RootRecord + reservedIntervals) without re-dirtying extents/free!
+    let plan = this.computeCommitPlan(rewriteAll, opts.excludeExtents, opts.pendingGcFree);
+    const minReserveAfter = hasGcFree ? 4 : 0;
+    const batchMargin = this.freeBlockCount > 0n ? 12 : minReserveAfter;
+    for (let pass = 0; pass < 4; pass++) {
+      if (plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
+      const target = plan.totalNeed + batchMargin;
+      const added = await this.replenishMetadataReserve(
+        target,
+        opts.maxBlocks,
+        opts.excludeExtents,
+        opts.ensureExtentProvisioned,
       );
-      this.reservedBlocks.push(pbn);
-      this.dirtyTrees = true;
+      if (added > 0) rewriteAll = true;
+      plan = this.computeCommitPlan(rewriteAll, opts.excludeExtents, opts.pendingGcFree);
+      if (plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
+      if (added === 0) break;
+    }
+
+    if (plan.usableReserved < plan.totalNeed) {
+      throw new VfsErrnoError(Errno.ENOSPC, "Insufficient reserved space for allocator commit");
+    }
+
+    // 2. Pop EXACTLY `plan.totalNeed` blocks from `reservedBlocks` into `commitScratchBlocks`.
+    this.beginExactSerialization(plan.totalNeed, opts.excludeExtents);
+    try {
+      const extents = rewriteAll
+        ? await opts.btree.bulkLoadSorted(plan.extEntries)
+        : opts.existingExtentsRoot;
+      const freeIntervals = rewriteAll
+        ? await opts.btree.bulkLoadSorted(plan.freeEntries)
+        : opts.existingFreeRoot;
+      const reservedIntervals = await opts.btree.bulkLoadSorted(plan.resEntries);
+      const rootPbn = this.popCommitScratch(opts.excludeExtents);
+      if (rootPbn === undefined) {
+        throw new VfsErrnoError(Errno.ENOSPC, "Missing commit scratch block for RootRecord");
+      }
+      this.dirtyTrees = false;
+      return { extents, freeIntervals, reservedIntervals, rootPbn };
+    } finally {
+      this.endMetadataSerialization();
+    }
+  }
+
+  /**
+   * Merge `pendingGcFree` into live `freeIntervals` ONLY AFTER the durable GC commit barrier
+   * has succeeded (Spec §7.4 steps 3 & 6). Does NOT set `dirtyTrees` because those exact intervals
+   * are already persisted in the just-committed `freeIntervals` tree.
+   */
+  applyCommittedGcFree(intervals: readonly FreeIntervalRecord[]): void {
+    for (const iv of intervals) {
+      if (iv.blockCount <= 0n) continue;
+      this.insertFreeInterval(this.freeIntervals, iv.startPbn, iv.blockCount);
     }
   }
 
@@ -418,50 +458,42 @@ export class DiskfsAllocator {
     }
   }
 
-  /** Expose GC-proven unreachable intervals (`U0 \ marked`) into `freeIntervals` (coalesced per extent). */
-  addFreedIntervals(intervals: readonly FreeIntervalRecord[]): bigint {
-    let added = 0n;
-    for (const iv of intervals) {
-      if (iv.blockCount <= 0n) continue;
-      this.insertFreeInterval(iv.startPbn, iv.blockCount);
-      added += iv.blockCount;
-    }
-    if (added > 0n) this.dirtyTrees = true;
-    return added;
-  }
-
-  /**
-   * Compute trailing free tail of `extentId` that can be truncated via `disk.truncateExtent`
-   * (only when `liveCount === 0` above `newEnd` and no reserved block sits in `[newEnd, cursor)`).
-   */
+  /** Shrink an extent's allocated tail cursor and strip any free intervals inside the truncated tail. */
   shrinkExtentTail(extentId: number, newBlockCount: number): number {
     const rec = this.extents.get(extentId);
     if (!rec || rec.state !== EXTENT_STATE_ACTIVE) return 0;
-    const oldCursor = this.extentCursors.get(extentId) ?? rec.allocatedBlocks;
-    if (newBlockCount >= oldCursor || newBlockCount < 0) return 0;
-    const startPbn = packPbn({ extent: extentId, block: newBlockCount });
-    const endPbn = packPbn({ extent: extentId, block: oldCursor - 1 }) + 1n;
-    // Remove truncated tail blocks from freeIntervals & reservedBlocks.
-    this.subtractFreeRange(startPbn, endPbn);
-    this.reservedBlocks = this.reservedBlocks.filter((p) => p < startPbn || p >= endPbn);
+    const oldCount = this.extentCursors.get(extentId) ?? rec.allocatedBlocks;
+    if (newBlockCount >= oldCount || newBlockCount < 0) return 0;
+    const removed = oldCount - newBlockCount;
+    const tailStart = packPbn({ extent: extentId, block: newBlockCount });
+    const tailEnd = packPbn({ extent: extentId, block: oldCount - 1 }) + 1n;
+    this.subtractFreeRange(tailStart, tailEnd);
     this.extentCursors.set(extentId, newBlockCount);
     this.extents.set(extentId, { ...rec, allocatedBlocks: newBlockCount });
-    const shrunk = BigInt(oldCursor - newBlockCount);
-    this.allocatedBlocks = this.allocatedBlocks > shrunk ? this.allocatedBlocks - shrunk : 0n;
+    const removedBig = BigInt(removed);
+    this.allocatedBlocks =
+      this.allocatedBlocks > removedBig ? this.allocatedBlocks - removedBig : 0n;
     this.recomputeHighWaterMark();
     this.dirtyTrees = true;
-    return oldCursor - newBlockCount;
+    return removed;
   }
 
-  /** Transition an empty active extent into exclusive `RECLAIMING` state, purging its free intervals. */
+  /** Transition an empty active extent into `RECLAIMING`, stripping its free/reserved entries. */
   markExtentReclaiming(extentId: number): boolean {
     const rec = this.extents.get(extentId);
-    if (!rec || rec.state !== EXTENT_STATE_ACTIVE || extentId === 0) return false;
+    if (!rec || extentId === 0) return false;
+    if (rec.state === EXTENT_STATE_RECLAIMING) return true;
     const extStart = packPbn({ extent: extentId, block: 0 });
     const extEnd = extStart + BLOCKS_PER_EXTENT_BIG;
     this.subtractFreeRange(extStart, extEnd);
-    this.reservedBlocks = this.reservedBlocks.filter((p) => p < extStart || p >= extEnd);
-    this.extents.set(extentId, { ...rec, state: EXTENT_STATE_RECLAIMING, liveBlocks: 0 });
+    this.reservedBlocks = this.reservedBlocks.filter((pbn) => unpackPbn(pbn).extent !== extentId);
+    const cursor = this.extentCursors.get(extentId) ?? rec.allocatedBlocks;
+    this.extents.set(extentId, {
+      ...rec,
+      allocatedBlocks: cursor,
+      liveBlocks: 0,
+      state: EXTENT_STATE_RECLAIMING,
+    });
     if (this.activeMetaExtent === extentId) this.activeMetaExtent = 0;
     if (this.activeDataExtent === extentId) this.activeDataExtent = -1;
     this.dirtyTrees = true;
@@ -480,50 +512,154 @@ export class DiskfsAllocator {
     this.dirtyTrees = true;
   }
 
-  /**
-   * Persist `extents`, `freeIntervals`, and `reservedIntervals` into fresh B+tree roots.
-   * Must be invoked inside `beginMetadataSerialization()` so serialization uses ONLY `R`!
-   */
-  async serializeAllocatorTrees(btree: CowBTree): Promise<{
-    readonly extents: PhysicalRef;
-    readonly freeIntervals: PhysicalRef;
-    readonly reservedIntervals: PhysicalRef;
-  }> {
-    let extentsRoot = NULL_PHYSICAL_REF;
-    for (const rec of this.listExtents()) {
-      const allocated = this.extentCursors.get(rec.extentId) ?? rec.allocatedBlocks;
-      extentsRoot = await btree.put(
-        extentsRoot,
-        encodeU64Key(KeyTag.EXTENT, BigInt(rec.extentId)),
-        encodeExtentState({ ...rec, allocatedBlocks: allocated }),
-      );
+  private computeCommitPlan(
+    rewriteAll: boolean,
+    excludeExtents: ReadonlySet<number> | undefined,
+    pendingGcFree: readonly FreeIntervalRecord[] | undefined,
+  ): {
+    readonly extEntries: BTreeEntry[];
+    readonly freeEntries: BTreeEntry[];
+    readonly resEntries: BTreeEntry[];
+    readonly totalNeed: number;
+    readonly usableReserved: number;
+  } {
+    const extEntries = rewriteAll ? this.buildExtentEntries() : [];
+    const freeEntries = rewriteAll ? this.buildFreeEntries(pendingGcFree) : [];
+    const extPages = computeBulkLoadPageCount(extEntries);
+    const freePages = computeBulkLoadPageCount(freeEntries);
+    const usableReserved = this.countUsableReserved(excludeExtents);
+
+    let resPages = 0;
+    let resEntries: BTreeEntry[] = [];
+    for (let iter = 0; iter < 6; iter++) {
+      const need = extPages + freePages + resPages + 1;
+      const remaining = this.simulateRemainingReserved(need, excludeExtents);
+      resEntries = buildReservedEntries(remaining);
+      const nextResPages = computeBulkLoadPageCount(resEntries);
+      if (nextResPages === resPages) break;
+      if (nextResPages < resPages && iter >= 2) break;
+      resPages = nextResPages;
     }
-    let freeRoot = NULL_PHYSICAL_REF;
-    for (const iv of this.freeIntervals) {
-      freeRoot = await btree.put(
-        freeRoot,
-        encodeU64Key(KeyTag.FREE_INTERVAL, iv.startPbn),
-        encodeFreeIntervalCount(iv.blockCount),
-      );
-    }
-    let reservedRoot = NULL_PHYSICAL_REF;
-    for (const iv of coalescePbnsToIntervals(this.reservedBlocks)) {
-      reservedRoot = await btree.put(
-        reservedRoot,
-        encodeU64Key(KeyTag.RESERVED_INTERVAL, iv.startPbn),
-        encodeFreeIntervalCount(iv.blockCount),
-      );
-    }
-    this.dirtyTrees = false;
-    return { extents: extentsRoot, freeIntervals: freeRoot, reservedIntervals: reservedRoot };
+    return {
+      extEntries,
+      freeEntries,
+      resEntries,
+      totalNeed: extPages + freePages + resPages + 1,
+      usableReserved,
+    };
   }
 
-  private popReservedBlock(excludeExtents?: ReadonlySet<number>): bigint | undefined {
+  private buildExtentEntries(): BTreeEntry[] {
+    return this.listExtents().map((rec) => ({
+      key: encodeU64Key(KeyTag.EXTENT, BigInt(rec.extentId)),
+      value: encodeExtentState(rec),
+    }));
+  }
+
+  private buildFreeEntries(pendingGcFree: readonly FreeIntervalRecord[] | undefined): BTreeEntry[] {
+    const merged = this.freeIntervals.map((iv) => ({ ...iv }));
+    if (pendingGcFree) {
+      for (const iv of pendingGcFree) {
+        if (iv.blockCount > 0n) this.insertFreeInterval(merged, iv.startPbn, iv.blockCount);
+      }
+    }
+    return merged.map((iv) => ({
+      key: encodeU64Key(KeyTag.FREE_INTERVAL, iv.startPbn),
+      value: encodeFreeIntervalCount(iv.blockCount),
+    }));
+  }
+
+  private countUsableReserved(excludeExtents: ReadonlySet<number> | undefined): number {
+    let count = 0;
+    for (const pbn of this.reservedBlocks) {
+      if (this.isUsableReserved(pbn, excludeExtents)) count++;
+    }
+    return count;
+  }
+
+  private isUsableReserved(pbn: bigint, excludeExtents: ReadonlySet<number> | undefined): boolean {
+    const ext = unpackPbn(pbn).extent;
+    if (excludeExtents?.has(ext)) return false;
+    return this.extents.get(ext)?.state !== EXTENT_STATE_RECLAIMING;
+  }
+
+  private simulateRemainingReserved(
+    popCount: number,
+    excludeExtents: ReadonlySet<number> | undefined,
+  ): bigint[] {
+    const remaining: bigint[] = [];
+    let taken = 0;
+    for (const pbn of this.reservedBlocks) {
+      if (taken < popCount && this.isUsableReserved(pbn, excludeExtents)) {
+        taken++;
+        continue;
+      }
+      remaining.push(pbn);
+    }
+    return remaining;
+  }
+
+  private beginExactSerialization(
+    scratchCount: number,
+    excludeExtents: ReadonlySet<number> | undefined,
+  ): void {
+    this.serializingMetadata = true;
+    this.commitScratchBlocks = [];
+    const remaining: bigint[] = [];
+    for (const pbn of this.reservedBlocks) {
+      if (
+        this.commitScratchBlocks.length < scratchCount &&
+        this.isUsableReserved(pbn, excludeExtents)
+      ) {
+        this.commitScratchBlocks.push(pbn);
+      } else {
+        remaining.push(pbn);
+      }
+    }
+    this.reservedBlocks = remaining;
+  }
+
+  private endMetadataSerialization(): void {
+    // Return any unconsumed scratch blocks (only possible on exception before rollback) — NEVER leak!
+    if (this.commitScratchBlocks.length > 0) {
+      this.reservedBlocks.push(...this.commitScratchBlocks);
+      this.commitScratchBlocks = [];
+    }
+    this.serializingMetadata = false;
+  }
+
+  private async replenishMetadataReserve(
+    targetUsableCount: number,
+    maxBlocks: bigint,
+    excludeExtents: ReadonlySet<number> | undefined,
+    ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>,
+  ): Promise<number> {
+    if (this.serializingMetadata) return 0;
+    let added = 0;
+    while (this.countUsableReserved(excludeExtents) < targetUsableCount) {
+      if (this.liveAllocatedBlocks >= maxBlocks) break;
+      try {
+        const pbn = await this.allocatePbn(
+          { group: EXTENT_GROUP_METADATA, excludeExtents },
+          maxBlocks,
+          maxBlocks,
+          ensureExtentProvisioned,
+        );
+        this.reservedBlocks.push(pbn);
+        this.dirtyTrees = true;
+        added++;
+      } catch (err) {
+        if (err instanceof VfsErrnoError && err.errno === Errno.ENOSPC) break;
+        throw err;
+      }
+    }
+    return added;
+  }
+
+  private popCommitScratch(excludeExtents?: ReadonlySet<number>): bigint | undefined {
     for (let i = this.commitScratchBlocks.length - 1; i >= 0; i--) {
       const pbn = this.commitScratchBlocks[i]!;
-      const ext = unpackPbn(pbn).extent;
-      if (excludeExtents?.has(ext)) continue;
-      if (this.extents.get(ext)?.state === EXTENT_STATE_RECLAIMING) continue;
+      if (!this.isUsableReserved(pbn, excludeExtents)) continue;
       this.commitScratchBlocks.splice(i, 1);
       return pbn;
     }
@@ -557,10 +693,10 @@ export class DiskfsAllocator {
   private async tryBumpInGroup(
     group: ExtentLocalityGroup,
     excludeExtents: ReadonlySet<number> | undefined,
-    limitBlocks: bigint,
+    maxBlocks: bigint,
     ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>,
   ): Promise<bigint | undefined> {
-    if (this.liveAllocatedBlocks >= limitBlocks) return undefined;
+    if (this.allocatedBlocks >= maxBlocks) return undefined;
     const targetExt = this.pickActiveExtentForGroup(group, excludeExtents, true);
     if (targetExt < 0) return undefined;
     return this.bumpInExtent(targetExt, group, ensureExtentProvisioned);
@@ -569,12 +705,12 @@ export class DiskfsAllocator {
   private async allocateByBump(
     group: ExtentLocalityGroup,
     excludeExtents: ReadonlySet<number> | undefined,
-    limitBlocks: bigint,
+    maxBlocks: bigint,
     separateGroups: boolean,
     ensureExtentProvisioned: (extentId: number, group: ExtentLocalityGroup) => Promise<void>,
   ): Promise<bigint> {
-    if (this.liveAllocatedBlocks >= limitBlocks) {
-      throw new VfsErrnoError(Errno.ENOSPC, "Diskfs storage growth limit reached");
+    if (this.allocatedBlocks >= maxBlocks) {
+      throw new VfsErrnoError(Errno.ENOSPC, "Diskfs physical storage capacity reached");
     }
     const targetExt = this.pickActiveExtentForGroup(group, excludeExtents, separateGroups);
     return this.bumpInExtent(targetExt, group, ensureExtentProvisioned);
@@ -594,7 +730,6 @@ export class DiskfsAllocator {
       if (separateGroups && (rec.localityGroup ?? EXTENT_GROUP_METADATA) !== group) continue;
       if (this.canBumpExtent(rec.extentId, excludeExtents)) return rec.extentId;
     }
-    // Allocate a brand-new extent ID (skipping excluded or reclaiming IDs).
     let next = this.nextExtentId;
     while (excludeExtents?.has(next) || this.extents.has(next)) next++;
     return next;
@@ -629,71 +764,73 @@ export class DiskfsAllocator {
     return pbn;
   }
 
-  private insertFreeInterval(startPbn: bigint, blockCount: bigint): void {
+  private insertFreeInterval(
+    target: FreeIntervalRecord[],
+    startPbn: bigint,
+    blockCount: bigint,
+  ): void {
     if (blockCount <= 0n) return;
-    // Split at extent boundaries so no interval ever crosses two extents.
-    let curStart = startPbn;
-    let remaining = blockCount;
-    while (remaining > 0n) {
-      const addr = unpackPbn(curStart);
-      const roomInExt = BigInt(BLOCKS_PER_EXTENT - addr.block);
-      const take = remaining < roomInExt ? remaining : roomInExt;
-      this.insertSingleExtentInterval(curStart, take);
-      curStart += take;
-      remaining -= take;
-    }
-  }
-
-  private insertSingleExtentInterval(startPbn: bigint, blockCount: bigint): void {
-    const endPbn = startPbn + blockCount;
     const extId = unpackPbn(startPbn).extent;
-    let mergedStart = startPbn;
-    let mergedEnd = endPbn;
-    const next: FreeIntervalRecord[] = [];
-    let inserted = false;
-    for (const iv of this.freeIntervals) {
-      const ivEnd = iv.startPbn + iv.blockCount;
-      const ivExt = unpackPbn(iv.startPbn).extent;
-      const touchesSameExt = ivExt === extId && ivEnd >= mergedStart && iv.startPbn <= mergedEnd;
-      if (touchesSameExt) {
-        if (iv.startPbn < mergedStart) mergedStart = iv.startPbn;
-        if (ivEnd > mergedEnd) mergedEnd = ivEnd;
+    let newStart = startPbn;
+    let newEnd = startPbn + blockCount;
+    let idx = 0;
+    while (idx < target.length && target[idx]!.startPbn + target[idx]!.blockCount < newStart) {
+      idx++;
+    }
+    while (idx < target.length) {
+      const cur = target[idx]!;
+      const curExt = unpackPbn(cur.startPbn).extent;
+      const curEnd = cur.startPbn + cur.blockCount;
+      if (cur.startPbn > newEnd) break;
+      if (curExt !== extId && curEnd === newStart) {
+        idx++;
         continue;
       }
-      if (!inserted && iv.startPbn > mergedEnd) {
-        next.push({ startPbn: mergedStart, blockCount: mergedEnd - mergedStart });
-        inserted = true;
-      }
-      next.push(iv);
+      if (curExt !== extId && cur.startPbn === newEnd) break;
+      if (cur.startPbn < newStart) newStart = cur.startPbn;
+      if (curEnd > newEnd) newEnd = curEnd;
+      target.splice(idx, 1);
     }
-    if (!inserted) next.push({ startPbn: mergedStart, blockCount: mergedEnd - mergedStart });
-    this.freeIntervals = next;
+    target.splice(idx, 0, { startPbn: newStart, blockCount: newEnd - newStart });
   }
 
-  private subtractFreeRange(startPbn: bigint, endPbn: bigint): void {
+  private subtractFreeRange(rangeStart: bigint, rangeEnd: bigint): void {
     const next: FreeIntervalRecord[] = [];
     for (const iv of this.freeIntervals) {
       const ivEnd = iv.startPbn + iv.blockCount;
-      if (ivEnd <= startPbn || iv.startPbn >= endPbn) {
+      if (ivEnd <= rangeStart || iv.startPbn >= rangeEnd) {
         next.push(iv);
         continue;
       }
-      if (iv.startPbn < startPbn) {
-        next.push({ startPbn: iv.startPbn, blockCount: startPbn - iv.startPbn });
+      if (iv.startPbn < rangeStart) {
+        next.push({ startPbn: iv.startPbn, blockCount: rangeStart - iv.startPbn });
       }
-      if (ivEnd > endPbn) {
-        next.push({ startPbn: endPbn, blockCount: ivEnd - endPbn });
+      if (ivEnd > rangeEnd) {
+        next.push({ startPbn: rangeEnd, blockCount: ivEnd - rangeEnd });
       }
     }
     this.freeIntervals = next;
+  }
+
+  private recomputePhysicalTotals(minAllocated: bigint, minHwm: bigint): void {
+    let total = 0n;
+    let maxPbn = 0n;
+    for (const [extId, count] of this.extentCursors) {
+      total += BigInt(count);
+      if (count <= 0) continue;
+      const end = packPbn({ extent: extId, block: count - 1 }) + 1n;
+      if (end > maxPbn) maxPbn = end;
+    }
+    this.allocatedBlocks = total > minAllocated ? total : minAllocated;
+    this.highWaterMark = maxPbn > minHwm ? maxPbn : minHwm;
   }
 
   private recomputeHighWaterMark(): void {
     let maxPbn = 0n;
-    for (const [extId, cursor] of this.extentCursors) {
-      if (cursor <= 0) continue;
-      const endPbn = packPbn({ extent: extId, block: cursor - 1 }) + 1n;
-      if (endPbn > maxPbn) maxPbn = endPbn;
+    for (const [extId, count] of this.extentCursors) {
+      if (count <= 0) continue;
+      const end = packPbn({ extent: extId, block: count - 1 }) + 1n;
+      if (end > maxPbn) maxPbn = end;
     }
     this.highWaterMark = maxPbn;
   }
@@ -725,4 +862,11 @@ function coalescePbnsToIntervals(pbns: readonly bigint[]): FreeIntervalRecord[] 
   }
   out.push({ startPbn: start, blockCount: count });
   return out;
+}
+
+function buildReservedEntries(pbns: readonly bigint[]): BTreeEntry[] {
+  return coalescePbnsToIntervals(pbns).map((iv) => ({
+    key: encodeU64Key(KeyTag.RESERVED_INTERVAL, iv.startPbn),
+    value: encodeFreeIntervalCount(iv.blockCount),
+  }));
 }

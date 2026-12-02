@@ -36,6 +36,7 @@ import {
   type DiskInode,
   type ExtentLocalityGroup,
   type ExtentStateRecord,
+  type FreeIntervalRecord,
   type ReceiptRecord,
 } from "./codec.js";
 import {
@@ -200,12 +201,15 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly dataCache = new Map<bigint, Uint8Array>();
   private readonly dataCacheLimit: number;
   private readonly pendingBlocks = new Map<bigint, Uint8Array>();
+  /** Every PBN allocated in the current uncommitted epoch (protects flushed-to-disk RevisionReader pins on rollback). */
+  private readonly epochAllocatedPbns = new Set<bigint>();
   /** Extents physically created on disk (never removed on rollback). */
   private readonly provisionedExtents = new Set<number>();
   private readonly openRefs = new Map<InodeId, number>();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
   private excludedAllocationExtents: ReadonlySet<number> | undefined;
+  private reclamationDisabledLatched = false;
 
   private activeSlot: 0 | 1;
   private commitSequence: bigint;
@@ -252,6 +256,7 @@ export class DiskfsDriver implements FilesystemDriver {
 
     const storage: BTreeStorage = {
       readNode: (ref) => this.readRawBlock(ref.pbn),
+      readNodeDirect: (ref) => this.readRawBlockDirectFromDisk(ref.pbn),
       allocateAndWriteNode: (bytes, incarnation) => this.allocateBlock(bytes, incarnation),
       nextIncarnation: () => this.allocIncarnation(),
     };
@@ -956,14 +961,17 @@ export class DiskfsDriver implements FilesystemDriver {
       allocator: this.allocator,
       activeSlot: this.activeSlot,
       workingRoots: this.roots,
-      committedRoots: this.committed.roots,
       pendingBlocks: this.pendingBlocks,
       pinnedRevisions: this.revisions.values(),
       readRawBlock: (pbn) => this.readRawBlock(pbn),
       markDirty: () => {
         this.dirty = true;
       },
-      commitDurable: () => this.commitInternal(),
+      isReclamationDisabled: () => this.reclamationDisabledLatched,
+      setReclamationDisabled: (disabled) => {
+        this.reclamationDisabledLatched = disabled;
+      },
+      commitDurable: (opts) => this.commitInternal(opts),
       rotateFallbackSlot: async () => {
         this.dirty = true;
         await this.commitInternal();
@@ -1023,6 +1031,12 @@ export class DiskfsDriver implements FilesystemDriver {
     for (const rev of this.revisions.values()) {
       for (const pbn of rev.pinnedPending.keys()) out.add(pbn);
     }
+    // If any RevisionReader pin is active, also protect every block allocated in this uncommitted
+    // epoch (including blocks flushed to disk by flushPendingBlocksToDiskOnly) so rollback never
+    // returns a pinned on-disk block to freeIntervals or reservedBlocks!
+    if (this.revisions.size > 0) {
+      for (const pbn of this.epochAllocatedPbns) out.add(pbn);
+    }
     return out;
   }
 
@@ -1064,12 +1078,14 @@ export class DiskfsDriver implements FilesystemDriver {
     this.mutationSeq = snap.mutationSeq;
     this.ownerEpoch = snap.ownerEpoch;
     const pinnedFloor = this.minPinnedAllocation();
+    const hasPins = this.revisions.size > 0;
     this.allocator.restoreSnapshot(snap.allocator, {
-      preserveHighWater: this.publicationFaulted,
+      preserveHighWater: this.publicationFaulted || hasPins,
       minAllocatedBlocks: pinnedFloor.allocatedBlocks,
       minHighWaterMark: pinnedFloor.highWaterMark,
       pinnedPbns: this.collectPinnedPendingPbns(),
     });
+    if (!hasPins) this.epochAllocatedPbns.clear();
     this.roots = cloneRoots(snap.roots);
     this.openOrphanCount = snap.openOrphanCount;
     this.persistedStageCount = snap.persistedStageCount;
@@ -1125,7 +1141,7 @@ export class DiskfsDriver implements FilesystemDriver {
       this.mutationSeq = savedMutSeq;
       const pinnedFloor = this.minPinnedAllocation();
       this.allocator.restoreSnapshot(savedAllocator, {
-        preserveHighWater: this.publicationFaulted,
+        preserveHighWater: this.publicationFaulted || this.revisions.size > 0,
         minAllocatedBlocks: pinnedFloor.allocatedBlocks,
         minHighWaterMark: pinnedFloor.highWaterMark,
         pinnedPbns: this.collectPinnedPendingPbns(),
@@ -1174,6 +1190,7 @@ export class DiskfsDriver implements FilesystemDriver {
       throw new VfsErrnoError(Errno.EINVAL, "Allocated block must be 4 KiB");
     }
     const pbn = await this.reservePbn(EXTENT_GROUP_METADATA);
+    this.epochAllocatedPbns.add(pbn);
     const copy = new Uint8Array(bytes);
     this.pendingBlocks.set(pbn, copy);
     const checksum = crc32(copy, 0, BLOCK_SIZE - 4);
@@ -1185,6 +1202,7 @@ export class DiskfsDriver implements FilesystemDriver {
       throw new VfsErrnoError(Errno.EINVAL, "Data block must be 4 KiB");
     }
     const pbn = await this.reservePbn(EXTENT_GROUP_DATA);
+    this.epochAllocatedPbns.add(pbn);
     const copy = new Uint8Array(bytes);
     this.pendingBlocks.set(pbn, copy);
     const dataCrc = crc32(copy, 0, BLOCK_SIZE);
@@ -1235,36 +1253,26 @@ export class DiskfsDriver implements FilesystemDriver {
     return raw !== undefined;
   }
 
-  private async commitInternal(): Promise<void> {
+  private async commitInternal(options?: {
+    readonly pendingGcFree?: readonly FreeIntervalRecord[];
+  }): Promise<void> {
     this.inCommit = true;
     try {
-      // Break free-tree self-recursion (§7.4): whenever free intervals exist, replenish reserved
-      // metadata pool R BEFORE entering metadata serialization mode so serializing `freeIntervals`
-      // never recursively allocates from the dirty free tree!
-      const scratchNeed = Math.min(16, Number(this.treeOpDepth()) + 4);
-      if (this.allocator.freeBlockCount > 0n) {
-        const reserveTarget = scratchNeed + 4;
-        await this.allocator.replenishMetadataReserve(
-          reserveTarget,
-          this.effectiveBlockLimit(),
-          this.maxBlocks,
-          (extId, extGroup) => this.ensureExtentProvisioned(extId, extGroup),
-        );
-      }
-      this.allocator.beginMetadataSerialization(scratchNeed, this.excludedAllocationExtents);
-      let rootPbn: bigint;
       const rootInc = this.allocIncarnation();
-      try {
-        if (this.allocator.isDirty || this.roots.extents.pbn === NULL_PHYSICAL_REF.pbn) {
-          const serialized = await this.allocator.serializeAllocatorTrees(this.btree);
-          this.roots.extents = serialized.extents;
-          this.roots.freeIntervals = serialized.freeIntervals;
-          this.roots.reservedIntervals = serialized.reservedIntervals;
-        }
-        rootPbn = await this.reservePbn(EXTENT_GROUP_METADATA);
-      } finally {
-        this.allocator.endMetadataSerialization();
-      }
+      const serialized = await this.allocator.prepareAndSerializeCommit({
+        btree: this.btree,
+        existingExtentsRoot: this.roots.extents,
+        existingFreeRoot: this.roots.freeIntervals,
+        excludeExtents: this.excludedAllocationExtents,
+        maxBlocks: this.maxBlocks,
+        pendingGcFree: options?.pendingGcFree,
+        ensureExtentProvisioned: (extId, extGroup) => this.ensureExtentProvisioned(extId, extGroup),
+      });
+      this.roots.extents = serialized.extents;
+      this.roots.freeIntervals = serialized.freeIntervals;
+      this.roots.reservedIntervals = serialized.reservedIntervals;
+      const rootPbn = serialized.rootPbn;
+      this.epochAllocatedPbns.add(rootPbn);
 
       const rootRecord: RootRecord = {
         version: FORMAT_MAJOR_V1,
@@ -1325,6 +1333,10 @@ export class DiskfsDriver implements FilesystemDriver {
         this.cacheDataBlock(pbn, bytes);
       }
       this.pendingBlocks.clear();
+      this.epochAllocatedPbns.clear();
+      if (options?.pendingGcFree && options.pendingGcFree.length > 0) {
+        this.allocator.applyCommittedGcFree(options.pendingGcFree);
+      }
       this.activeSlot = targetSlot;
       this.commitSequence = nextSeq;
       this.dirty = false;
@@ -1336,6 +1348,17 @@ export class DiskfsDriver implements FilesystemDriver {
     } finally {
       this.inCommit = false;
     }
+  }
+
+  private async readRawBlockDirectFromDisk(pbn: bigint): Promise<Uint8Array> {
+    const buf = new Uint8Array(BLOCK_SIZE);
+    try {
+      await this.disk.read(unpackPbn(pbn), buf);
+    } catch (err) {
+      this.syncDiskFault();
+      throw err;
+    }
+    return buf;
   }
 
   private async readRawBlock(
