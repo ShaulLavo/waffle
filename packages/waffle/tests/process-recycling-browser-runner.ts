@@ -360,6 +360,18 @@ try {
   });
   if (!execWorkerBuild.success)
     throw new AggregateError(execWorkerBuild.logs, "Exec Worker bundle failed");
+  const wasiWorkerBuild = await Bun.build({
+    entrypoints: [resolve(import.meta.dir, "fixtures/process-recycling-wasi-worker.ts")],
+    target: "browser",
+  });
+  if (!wasiWorkerBuild.success)
+    throw new AggregateError(wasiWorkerBuild.logs, "WASI Worker bundle failed");
+  const testFsWorkerBuild = await Bun.build({
+    entrypoints: [resolve(import.meta.dir, "vfs-test-fs-worker.ts")],
+    target: "browser",
+  });
+  if (!testFsWorkerBuild.success)
+    throw new AggregateError(testFsWorkerBuild.logs, "Test filesystem Worker bundle failed");
   server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -375,6 +387,10 @@ try {
         "Content-Type": path === "/" ? "text/html" : "text/javascript",
       };
       if (path === "/exec-worker.js") return new Response(execWorkerBuild.outputs[0]!, { headers });
+      if (path === "/process-recycling-wasi-worker.js")
+        return new Response(wasiWorkerBuild.outputs[0]!, { headers });
+      if (path === "/vfs-test-fs-worker.ts")
+        return new Response(testFsWorkerBuild.outputs[0]!, { headers });
       if (path === "/startup-pool-worker.js")
         return new Response(startupPoolBuild.outputs[0]!, { headers });
       if (path === "/pipe-filestat-worker.js")

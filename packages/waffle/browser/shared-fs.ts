@@ -592,10 +592,18 @@ export class SharedFilesystem {
     void this.host.discardFd(transferId).catch(() => {});
   }
 
+  /**
+   * Seal admission and cancel every workspace lock the kernel waits on, at startup or in an
+   * admitted `mounts.mount`, so the drain that follows never joins a wait that only disposal
+   * ends. The cancel is answered at once, ahead of the drain.
+   */
   beginRuntimeDispose(): void {
     this.sealed = true;
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
+    if (!this.workersStopped && !this.ownershipLost) {
+      void this.host.cancelLockWaits().catch(() => {});
+    }
   }
 
   stopWatches(): void {

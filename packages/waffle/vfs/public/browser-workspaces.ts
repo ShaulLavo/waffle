@@ -1,4 +1,5 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
+import { workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { RemovalSlotStates, TombstoneRemovalBackend } from "../ownership/removal.js";
 import {
@@ -29,7 +30,6 @@ interface CatalogRow {
   readonly slots?: RemovalSlotStates;
 }
 
-const lockName = (id: WorkspaceId): string => `waffle-diskfs-lock-${id}`;
 const diskName = (id: WorkspaceId): string => `waffle-diskfs-${id}`;
 const visible = (row: CatalogRow | undefined): row is CatalogRow =>
   row?.state === "active" && !row.slots;
@@ -61,7 +61,7 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
 function tryLockWorkspace(id: WorkspaceId): Promise<() => void> {
   return new Promise((resolve, reject) => {
     navigator.locks
-      .request(lockName(id), { mode: "exclusive", ifAvailable: true }, (lock) => {
+      .request(workspaceLockName(id), { mode: "exclusive", ifAvailable: true }, (lock) => {
         if (!lock) return reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
         return new Promise<void>((release) => resolve(release));
       })

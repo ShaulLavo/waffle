@@ -47,8 +47,9 @@ while the underlying behavior persists.
   notify. "ok" never reports a notify from before the call, a zero timeout is a synchronous poll,
   and the native waiter leaves at its own deadline, so none lingers to take a later count-1
   notify. Deadlines past the host timer limit get no backstop, like untimed waits. Used by the
-  thread service's pipe and offset waits and the filesystem request-memory retirement and
-  quiescence waits (50 ms recheck). An earlier version shared one untimed native wait per view; review found it left
+  thread service's pipe and offset waits, the filesystem request-memory retirement and
+  quiescence waits (50 ms recheck), the VFS guest client's reply wait (50 ms) and the VFS kernel
+  doorbell (250 ms) in `vfs/transport/`. An earlier version shared one untimed native wait per view; review found it left
   waiters that took count-1 notifies, reported notifies from before a retry, and turned zero
   timeouts async.
 - **Evidence.** Reproduced on Linux with Playwright 1.64.1, WebKit 2370 (27.2). This is the same
@@ -63,17 +64,18 @@ while the underlying behavior persists.
   browser check, which is why the teardown loops recheck and the open loops below matter.
   Scope on macOS Safari, iOS Simulator Safari, and physical iPhone is unknown.
   [Browser check](../packages/waffle/tests/wait-async-browser-runner.ts).
-- **Cost.** One host timer per pending timed wait. Teardown waits recheck every 50 ms.
+- **Cost.** One host timer per pending timed wait. Teardown waits recheck every 50 ms. Each idle
+  VFS lane costs the kernel Worker one doorbell recheck pass every 250 ms.
 - **Removal check.** Run the browser check with the helper replaced by native timed waits on each
   supported engine; remove the helper when the native run never stalls.
 - **Open.** These `waitAsync` loops have no backstop and can still hang on WebKit when a wake is
   lost: the network ring's 100 ms write wait (`browser/net/ring.ts`) and its reader wait
   (`browser/net/host.ts`, through `RingReader.waitAsync` in `browser/net/ring.ts`),
-  `waitForFilesystemQuiescence` (`fs/protocol.ts`), the filesystem service transport watch
-  (`watchTransport` in `fs/service.ts`), the workspace reader shutdown join
-  (`fs/workspace-protocol.ts`), the pipe relay (`waitChanged` in `proc/pipes.ts`), the filesystem
-  client (`fs/client.ts`), filesystem watch and publication attachment waits, and the process
-  broker and terminal input loops in `browser/`. Each loop rechecks its state, so a bounded
+  `waitForVfsQuiescence` (`vfs/runtime-bridge.ts`), the pipe relay (`waitChanged` in
+  `proc/pipes.ts`), and the process broker and terminal input loops in `browser/`. The VFS guest
+  client's untimed reply wait stalled the WebKit `threads-runtime` fd cases in about half of runs
+  (the thread service's 10 ms stdin wait lost a wake first) until it and the kernel doorbell moved
+  to the helper. Each loop rechecks its state, so a bounded
   `atomicsWaitAsyncFor` recheck would cover it. The network ring and quiescence tests replace the
   global `Atomics.waitAsync` to count or race waits, so they need a seam on the captured intrinsic
   first. Measure the idle timer cost before converting the long-lived loops.

@@ -1,3 +1,4 @@
+import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
@@ -85,6 +86,8 @@ export interface AppendResult {
 
 /** Bounded park between signal checks while a cancellable call blocks in the kernel. */
 const SIGNAL_POLL_MS = 10;
+/** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
+const REPLY_RECHECK_MS = 50;
 
 type CachedStatEntry =
   | { readonly kind: "stat"; readonly stat: PathStat }
@@ -382,6 +385,18 @@ export class VfsGuestClient {
 
   async closeFd(fd: number): Promise<void> {
     this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
+  }
+
+  /** Async `EXPORT_FD`: a transfer token that holds its own reference to `fd`'s open description. */
+  async exportFd(fd: number): Promise<bigint> {
+    const res = await this.runSimpleAsync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n, EMPTY);
+    return this.unwrapSimple(res).res;
+  }
+
+  async discardFd(transferId: bigint): Promise<void> {
+    this.unwrapSimple(
+      await this.runSimpleAsync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n, EMPTY),
+    );
   }
 
   async importFd(transferId: bigint): Promise<number> {
@@ -1326,21 +1341,9 @@ export class VfsGuestClient {
         return st;
       }
       if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-      const waitAsync = (
-        Atomics as unknown as {
-          waitAsync?: (
-            arr: Int32Array,
-            idx: number,
-            val: number,
-          ) => { async: boolean; value: Promise<string> | string };
-        }
-      ).waitAsync;
-      if (waitAsync) {
-        const res = waitAsync(ctrl, WORD_WAIT_SEQ, seq);
-        if (res.async) await res.value;
-      } else {
-        await new Promise<void>((resolve) => setTimeout(resolve, 1));
-      }
+      // A bounded wait: WebKit can lose a waitAsync wake (plans/browser-workarounds.md).
+      const res = atomicsWaitAsyncFor(ctrl, WORD_WAIT_SEQ, seq, REPLY_RECHECK_MS);
+      if (res.async) await res.value;
     }
   }
 

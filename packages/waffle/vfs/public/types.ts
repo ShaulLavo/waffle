@@ -79,7 +79,8 @@ interface WorkspaceOwnershipOptions {
 
 export interface FilesystemRuntimeOptions {
   readonly mounts?: readonly MountSpec[];
-  readonly filesystemBudget?: Partial<FilesystemBudget>;
+  /** Only `tmpfsBytes`, the aggregate memory every tmpfs mount shares, is enforced. */
+  readonly filesystemBudget?: Partial<Pick<FilesystemBudget, "tmpfsBytes">>;
   readonly workspaceOwnership?: WorkspaceOwnershipOptions;
 }
 

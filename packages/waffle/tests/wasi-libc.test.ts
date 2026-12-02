@@ -30,6 +30,15 @@ async function guest(flavor: "patched" | "stock", start = false): Promise<WebAss
     await Bun.file(join(fixtures!, `${flavor}${start ? "-start" : ""}.wasm`)).arrayBuffer(),
   );
 }
+/** The libc fixture preopens /tmp; the shared test root starts empty, so seed it per case. */
+function createTmpDirectory(fs: VfsRuntimeClient): void {
+  const root = fs.preopen("/");
+  const resolved = fs.resolve(root, "tmp", false);
+  if (typeof resolved === "number") throw new Error(`resolve /tmp failed: ${resolved}`);
+  const created = fs.create(resolved, "directory", false);
+  if (typeof created !== "number") throw new Error(`mkdir /tmp failed: ${created.error}`);
+  fs.release(created);
+}
 function sink(output: string[]): Stream {
   return {
     kind: "pipe",
@@ -294,6 +303,7 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
       const seedClient = new VfsRuntimeClient(seedConn.client);
       try {
         seedClient.writeFile("/fixture", new TextEncoder().encode("fixture"));
+        createTmpDirectory(seedClient);
         const module = await guest("patched", true);
         const childConn = connectTestVfsIdentity(createTestVfsIdentity(rootId), kind);
         const worker = new Worker(new URL("./fixtures/wasi-libc-worker.ts", import.meta.url).href);

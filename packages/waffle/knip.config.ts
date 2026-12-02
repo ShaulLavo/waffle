@@ -37,6 +37,8 @@ export default {
         "tooling/network-source-smoke.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
         "tests/network-{failure,growth,resource}-control.ts",
+        // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
+        "tests/fixtures/opfs-takeover-probe.ts",
         // Bundled and launched in a separate Node --expose-gc process.
         "tests/fixtures/root-return-gc.ts",
         "tests/fixtures/exec-{browser-worker,node-control}.ts",

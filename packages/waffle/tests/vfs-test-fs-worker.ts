@@ -35,6 +35,10 @@ type WorkerMsg =
   | {
       readonly type: "dispose-instance";
       readonly instanceId: number;
+    }
+  | {
+      readonly type: "ping";
+      readonly port: MessagePort;
     };
 
 function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): void {
@@ -70,18 +74,6 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
         type: "tmpfs",
       });
     }
-    await engine.mount({
-      at: "/tmp",
-      driver: new TmpfsDriver({
-        volumeId: `test-tmp-${msg.instanceId}`,
-        budget,
-        rootMode: 0o1777,
-        uid: 1000,
-        gid: 1000,
-      }),
-      type: "tmpfs",
-      createMountPoint: true,
-    });
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
@@ -112,6 +104,11 @@ scope.onmessage = (event: MessageEvent<WorkerMsg>) => {
   }
   if (msg.type === "attach-lane") {
     void attachLane(msg);
+    return;
+  }
+  if (msg.type === "ping") {
+    msg.port.postMessage(null);
+    msg.port.close();
     return;
   }
   const existing = instances.get(msg.instanceId);

@@ -2,8 +2,8 @@ import { runExecIntegration, type ExecIntegrationMode } from "./fixtures/exec-in
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { browserStartupPool } from "./startup-pool-browser.js";
-import { nestedWasi } from "./fixtures/nested-wasi.js";
-import { fdReopenCases } from "./fixtures/fd-reopen-cases.js";
+import { wasiWorkerCases } from "./fixtures/process-recycling-wasi-cases.js";
+import type { WasiWorkerReply } from "./fixtures/process-recycling-wasi-worker.js";
 import {
   browserQuietStartFailure,
   hostRootStartFailure,
@@ -863,12 +863,28 @@ const execCases: BrowserCase[] = (
     console.log("waffle-exec " + JSON.stringify(report));
   },
 }));
+// Synchronous test-filesystem calls Atomics.wait, which browsers allow only off the page thread.
+async function runInWasiWorker(label: string): Promise<void> {
+  const worker = new Worker("/process-recycling-wasi-worker.js", { type: "module" });
+  try {
+    const reply = new Promise<WasiWorkerReply>((resolve, reject) => {
+      worker.onmessage = ({ data }: MessageEvent<WasiWorkerReply>) => resolve(data);
+      worker.onerror = (event) =>
+        reject(new Error(event.message || `${label}: WASI Worker failed`));
+    });
+    worker.postMessage({ label });
+    const result = await reply;
+    if (!result.ok) throw new Error(`${label}: ${result.error}`);
+  } finally {
+    worker.terminate();
+  }
+}
 const cases: BrowserCase[] = quietFailureCases.concat(
   execCases,
-  [false, true].map((shared) => ({
-    label: `nested native WASI: memory growth, I/O and context exit (shared=${shared})`,
+  wasiWorkerCases.map(({ label }) => ({
+    label,
     standalone: true,
-    run: async () => nestedWasi(shared),
+    run: () => runInWasiWorker(label),
   })),
   [
     {
@@ -877,7 +893,6 @@ const cases: BrowserCase[] = quietFailureCases.concat(
       run: browserStartupPool,
     },
   ],
-  fdReopenCases().map(({ label, run }) => ({ label, standalone: true, run: async () => run() })),
   [
     {
       label: "startup diagnostic: embedder root keeps generic stderr",

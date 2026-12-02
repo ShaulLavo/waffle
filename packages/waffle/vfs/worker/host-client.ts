@@ -373,6 +373,11 @@ export class VfsWorkerHostClient {
     return this.call({ type: "sync" }) as Promise<readonly SyncResult[]>;
   }
 
+  /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
+  cancelLockWaits(): Promise<void> {
+    return this.call({ type: "cancelLockWaits" }) as Promise<void>;
+  }
+
   /** Kernel barrier: resolves once every admitted host and guest request has settled. */
   drain(): Promise<void> {
     return this.call({ type: "drain" }) as Promise<void>;

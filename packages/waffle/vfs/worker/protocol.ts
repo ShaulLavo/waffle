@@ -241,6 +241,8 @@ export type KernelWorkerRequest =
       readonly terminals: readonly { readonly id: string }[];
       readonly surfaces: readonly { readonly id: string }[];
     }
+  /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
+  | { readonly id: number; readonly type: "cancelLockWaits" }
   | { readonly id: number; readonly type: "dispose" };
 
 /** Results that change the namespace carry the new mount table for `MountManager.list()`. */

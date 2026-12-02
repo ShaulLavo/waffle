@@ -35,6 +35,22 @@ function getSharedWorker(): Worker {
   return worker;
 }
 
+/**
+ * Start the shared test filesystem Worker and resolve once it runs. Browsers start a nested Worker
+ * on its parent's event loop, so a parent Worker awaits this before its first synchronous call.
+ */
+export function startTestVfsWorker(): Promise<void> {
+  const channel = new MessageChannel();
+  const ready = new Promise<void>((resolve) => {
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+  });
+  getSharedWorker().postMessage({ type: "ping", port: channel.port2 }, [channel.port2]);
+  return ready;
+}
+
 const cleanupRegistry = new FinalizationRegistry<number>((instanceId) => {
   sharedWorker?.postMessage({ type: "dispose-instance", instanceId });
 });

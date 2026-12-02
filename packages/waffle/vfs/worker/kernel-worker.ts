@@ -2,6 +2,7 @@ import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
+import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
@@ -101,6 +102,17 @@ interface OpenedDisk {
 type LockWait =
   | { readonly onBusy: "error" }
   | { readonly onBusy: "wait"; readonly signal: AbortSignal };
+
+/** Requests a drain never joins: the barriers themselves and the lock-wait cancel. */
+const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
+  "drain",
+  "dispose",
+  "cancelLockWaits",
+]);
+
+function lockSignal(wait: LockWait): AbortSignal | undefined {
+  return wait.onBusy === "wait" ? wait.signal : undefined;
+}
 
 type HandledRequest = {
   readonly response: KernelWorkerResponse;
@@ -326,7 +338,10 @@ export class VfsKernelWorkerHost {
   /** Unmounted volumes whose disks close once their last detached reference retires. */
   private readonly retiringDisks = new Set<MountedDiskHandle>();
   private readonly ioWorkers: Worker[] = [];
-  /** Aborted first by `dispose`: cancels waiting workspace locks so disposal never joins them. */
+  /**
+   * Aborted when the page starts disposing, before it drains: cancels every waiting workspace
+   * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
+   */
   private readonly lifetime = new AbortController();
   private takeover:
     | { readonly coordinator: TakeoverCoordinator; readonly channel: CoordinationChannel }
@@ -378,7 +393,7 @@ export class VfsKernelWorkerHost {
 
   async handleRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     const task = this.dispatchRequest(req);
-    if (req.type !== "drain" && req.type !== "dispose" && !this.remote.parks(req)) {
+    if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
         () => {},
@@ -391,6 +406,11 @@ export class VfsKernelWorkerHost {
     } catch (err) {
       return { response: formatErrorResponse(req.id, err) };
     }
+  }
+
+  /** The page is disposing: a waiting or later workspace lock fails instead of waiting. */
+  private cancelLockWaits(): void {
+    this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
   }
 
   /** Join every admitted host request and every admitted guest lane request. */
@@ -408,6 +428,10 @@ export class VfsKernelWorkerHost {
     if (req.type === "dispose") {
       await this.dispose();
       return { response: { id: req.id, ok: true } };
+    }
+    if (req.type === "cancelLockWaits") {
+      this.cancelLockWaits();
+      return ok(req.id);
     }
     if (!this.initialized && this.initPromise) {
       await this.initPromise;
@@ -666,8 +690,10 @@ export class VfsKernelWorkerHost {
 
   /**
    * The last unmount of a disk volume commits before its driver releases, so an acknowledged
-   * visible write survives. A detached volume keeps its disk until its last open reference
-   * retires the driver; only then do the disk and its I/O transport close.
+   * visible write survives. A volume still held by a detached mount's open reference keeps its
+   * disk until that reference retires the driver; only then do the disk and its I/O transport
+   * close. Only an unmount that released the driver itself waits for the disk to close: one
+   * that left it to a detached reference returns at once, and `dispose` closes what remains.
    */
   private async unmountById(mountId: string, detach: boolean): Promise<void> {
     const driver = this.engine.getDriverForMount(mountId);
@@ -684,7 +710,7 @@ export class VfsKernelWorkerHost {
       .whenReleased()
       .then(() => mounted.closeDisk())
       .finally(() => this.retiringDisks.delete(mounted));
-    if (!detach) return retired;
+    if (!detach && mounted.driver.isReleased) return retired;
     void retired.catch(() => {});
   }
 
@@ -848,12 +874,35 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  /**
+   * An OPFS volume holds the same workspace Web Lock as an IndexedDB one, for as long as its
+   * disk is open, so `workspaces.requestTakeover` and every other owner see it busy.
+   */
   private async openOpfsDisk(
     workspace: string,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<OpenedDisk> {
     await rejectLegacyOpfsWorkspace(workspace);
+    const releaseLock = hasWebLocks()
+      ? await this.withLockWait(config, (wait) =>
+          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait)),
+        )
+      : undefined;
+    try {
+      const opened = await this.openOpfsExtentDisk(workspace, spec, config);
+      return { disk: opened.disk, close: () => opened.close().finally(releaseLock) };
+    } catch (error) {
+      releaseLock?.();
+      throw error;
+    }
+  }
+
+  private async openOpfsExtentDisk(
+    workspace: string,
+    spec: KernelWorkerMountConfig,
+    config: KernelWorkerInitConfig,
+  ): Promise<OpenedDisk> {
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
@@ -941,24 +990,29 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * Another owner asked for `workspace`: refuse new requests, settle admitted ones, commit,
-   * release the workspace lock, then report the loss so the page fences the runtime. A failed
-   * commit keeps the workspace and reopens admission.
+   * Another owner asked for `workspace`. Fence every way in first: page requests, guest lanes
+   * and RuntimeView ports. Then settle what was admitted, commit every mounted disk, and close
+   * them all, since the loss reported last retires this whole runtime, not one volume. A failed
+   * commit keeps every workspace and reopens admission; revoked views stay revoked.
    */
   private async releaseForTakeover(workspace: string): Promise<bigint> {
     this.takenOver = true;
-    await this.remote.closeWatches();
-    await this.joinAdmitted();
-    const released = this.mountedDisks.filter((disk) => disk.workspace === workspace);
+    this.dispatcher.sealAdmission(true);
     let commit = 0n;
     try {
-      for (const mounted of released) commit = (await mounted.driver.sync(0n)).commit;
+      await this.viewHost.revokeAll();
+      await this.remote.closeWatches();
+      await this.joinAdmitted();
+      for (const mounted of this.mountedDisks) {
+        const receipt = await mounted.driver.sync(0n);
+        if (mounted.workspace === workspace) commit = receipt.commit;
+      }
     } catch (error) {
       this.takenOver = false;
+      this.dispatcher.sealAdmission(false);
       throw error;
     }
-    for (const mounted of released) {
-      this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
+    for (const mounted of this.mountedDisks.splice(0).reverse()) {
       await mounted.driver.release();
       await mounted.closeDisk();
     }
@@ -1497,7 +1551,7 @@ export class VfsKernelWorkerHost {
       }
     };
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
-    this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
+    this.cancelLockWaits();
     for (const ac of this.hostWatches.values()) ac.abort();
     this.hostWatches.clear();
     await this.remote.closeWatches();

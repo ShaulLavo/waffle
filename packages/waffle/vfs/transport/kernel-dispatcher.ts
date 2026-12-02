@@ -1,21 +1,8 @@
+import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import type { VfsEngine } from "../engine.js";
 
-type AtomicsWaitAsyncFn = (
-  typedArray: Int32Array,
-  index: number,
-  value: number,
-  timeout?: number,
-) => {
-  readonly async: boolean;
-  readonly value: Promise<"ok" | "not-equal" | "timed-out"> | "ok" | "not-equal" | "timed-out";
-};
-
-function getAtomicsWaitAsync(): AtomicsWaitAsyncFn | undefined {
-  const fn = Reflect.get(Atomics, "waitAsync");
-  return typeof fn === "function" ? (fn as AtomicsWaitAsyncFn) : undefined;
-}
 import {
   CanonicalOfd,
   FD_RIGHT_LOCK,
@@ -101,6 +88,8 @@ export interface AttachLaneOptions {
 }
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
+/** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
+const DOORBELL_RECHECK_MS = 250;
 
 interface RequestSnapshot {
   readonly incarnation: number;
@@ -236,6 +225,7 @@ export class VfsKernelDispatcher {
   private readonly useWaitAsyncDoorbell: boolean;
   private closed = false;
   private terminated = false;
+  private admissionSealed = false;
 
   constructor(
     private readonly engine: VfsEngine,
@@ -244,7 +234,7 @@ export class VfsKernelDispatcher {
   ) {
     this.processTable = options.processTable ?? new KernelProcessTable(engine);
     this.useWaitAsyncDoorbell =
-      Boolean(options.useWaitAsyncDoorbell) && getAtomicsWaitAsync() !== undefined;
+      Boolean(options.useWaitAsyncDoorbell) && atomicsWaitAsync !== undefined;
     this.maxFusedReadBytes = Math.max(
       LANE_PAYLOAD_BYTES,
       options.maxFusedReadBytes ?? MAX_FUSED_READ_BYTES,
@@ -355,6 +345,12 @@ export class VfsKernelDispatcher {
     await task;
   }
 
+  /** Takeover: claim no new guest request (in-flight ones finish, so `drain` settles), or resume. */
+  sealAdmission(sealed: boolean): void {
+    this.admissionSealed = sealed;
+    if (!sealed) for (const state of Array.from(this.attached.values())) this.onDoorbell(state);
+  }
+
   /** Wait until every admitted guest request, including ones admitted while waiting, settles. */
   async drain(): Promise<void> {
     while (this.inFlightPromises.size > 0) {
@@ -401,7 +397,7 @@ export class VfsKernelDispatcher {
     // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
     this.retireAllLanes(true);
     await this.wasiExt.closeAll().catch(() => {});
-    await this.closeAllProcesses();
+    await this.processTable.exitAll();
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
@@ -410,7 +406,7 @@ export class VfsKernelDispatcher {
     this.terminated = true;
     this.retireAllLanes(false);
     await this.wasiExt.closeAll().catch(() => {});
-    await this.closeAllProcesses();
+    await this.processTable.exitAll();
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
@@ -444,10 +440,6 @@ export class VfsKernelDispatcher {
     wakeLaneWaiters(ctrl);
   }
 
-  private async closeAllProcesses(): Promise<void> {
-    await this.processTable.exitAll();
-  }
-
   private canAdmit(state: AttachedLaneState): boolean {
     return (
       !this.closed &&
@@ -477,13 +469,19 @@ export class VfsKernelDispatcher {
     }
   }
 
-  /** Arms one Atomics.waitAsync waiter on IDLE; returns false if doorbell already changed. */
+  /**
+   * Arms one bounded waiter on IDLE; returns false if the doorbell already changed. WebKit can
+   * lose a waitAsync wake (plans/browser-workarounds.md), so each expiry runs a recheck pass.
+   */
   private armWaitAsyncDoorbell(state: AttachedLaneState): boolean {
     if (state.waitAsyncArmed || !this.canAdmit(state)) return true;
-    const waitAsync = getAtomicsWaitAsync();
-    if (!waitAsync) return false;
-    const res = waitAsync(state.view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-    if (!res.async || typeof res.value === "string") return false;
+    const res = atomicsWaitAsyncFor(
+      state.view.ctrl,
+      WORD_DOORBELL_STATE,
+      DoorbellState.IDLE,
+      DOORBELL_RECHECK_MS,
+    );
+    if (!res.async) return false;
     state.waitAsyncArmed = true;
     void res.value.then(() => {
       state.waitAsyncArmed = false;
@@ -497,7 +495,9 @@ export class VfsKernelDispatcher {
     const ctrl = state.view.ctrl;
     const laneState = Atomics.load(ctrl, WORD_STATE);
     const cancelPending = Atomics.load(ctrl, WORD_CANCEL) !== 0;
-    if (!state.active && laneState === LaneState.REQUEST_READY) return true;
+    if (!state.active && !this.admissionSealed && laneState === LaneState.REQUEST_READY) {
+      return true;
+    }
     if (
       state.frameWaiter !== undefined &&
       (laneState === state.frameExpectedState ||
@@ -528,7 +528,7 @@ export class VfsKernelDispatcher {
       }
       return;
     }
-    if (state.active) return;
+    if (state.active || this.admissionSealed) return;
     const claimed = Atomics.compareExchange(
       ctrl,
       WORD_STATE,

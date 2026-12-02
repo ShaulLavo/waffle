@@ -7,6 +7,7 @@ import {
   decodeSuperblockSlot,
   type BlockAddress,
 } from "./format.js";
+import { acquireWorkspaceLock } from "./workspace-lock.js";
 
 const STORE_NAME = "disk";
 const ADAPTER_SCHEMA_V1 = 1;
@@ -155,12 +156,9 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       );
     }
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
-    const releaseLock = await acquireWorkspaceLock(
-      `waffle-diskfs-lock-${options.workspaceId}`,
-      options.unsafeSkipWebLockForTest ?? false,
-      options.onBusy ?? "error",
-      options.signal,
-    );
+    const releaseLock = options.unsafeSkipWebLockForTest
+      ? undefined
+      : await acquireWorkspaceLock(options.workspaceId, options.onBusy ?? "error", options.signal);
     try {
       const db = await openDatabase(dbName, create);
       try {
@@ -522,39 +520,4 @@ function maxSlotSequence(raw0: Uint8Array | undefined, raw1: Uint8Array | undefi
   if (s0) return s0.commitSequence;
   if (s1) return s1.commitSequence;
   return 0n;
-}
-
-async function acquireWorkspaceLock(
-  lockName: string,
-  unsafeSkipWebLockForTest: boolean,
-  onBusy: "error" | "wait",
-  signal: AbortSignal | undefined,
-): Promise<(() => void) | undefined> {
-  if (unsafeSkipWebLockForTest) return undefined;
-  if (typeof navigator === "undefined" || !navigator.locks) {
-    throw new VfsErrnoError(
-      Errno.ENOTSUP,
-      "Web Locks API is required for exclusive IndexedDB workspace ownership",
-    );
-  }
-  signal?.throwIfAborted();
-  return new Promise<() => void>((resolve, reject) => {
-    void navigator.locks
-      .request(lockName, lockOptions(onBusy, signal), (lock) => {
-        if (!lock) {
-          reject(new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner"));
-          return;
-        }
-        return new Promise<void>((release) => {
-          resolve(release);
-        });
-      })
-      .catch(reject);
-  });
-}
-
-/** Web Locks refuses `ifAvailable` with `signal`: only a waiting request is abortable. */
-function lockOptions(onBusy: "error" | "wait", signal: AbortSignal | undefined): LockOptions {
-  if (onBusy === "error") return { mode: "exclusive", ifAvailable: true };
-  return signal ? { mode: "exclusive", signal } : { mode: "exclusive" };
 }
