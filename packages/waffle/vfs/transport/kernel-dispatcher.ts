@@ -1,5 +1,17 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { VfsEngine } from "../engine.js";
+import {
+  CanonicalOfd,
+  FD_RIGHT_LOCK,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
+  KernelProcessTable,
+  KernelPtyEndpoint,
+  type ProcessFdEntry,
+} from "../kernel/index.js";
 import type { VfsOpenFile } from "../ofd.js";
 import {
   ROOT_CALLER,
@@ -9,6 +21,7 @@ import {
   type PathStat,
 } from "../types.js";
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
+import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
 import {
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -58,6 +71,7 @@ import type { LaneSupervisor } from "./supervisor.js";
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
+  readonly processTable?: KernelProcessTable;
 }
 
 export interface AttachLaneOptions {
@@ -84,6 +98,7 @@ interface AttachedLaneState {
   readonly view: LaneView;
   readonly port: MessagePort;
   readonly pid: number;
+  readonly processGeneration: bigint;
   lastIncarnation: number;
   activeIncarnation: number;
   active: boolean;
@@ -91,17 +106,10 @@ interface AttachedLaneState {
   frameWaiter: (() => void) | undefined;
   frameExpectedState: number;
   cancelController: AbortController | undefined;
+  unsubCancel: (() => void) | undefined;
 }
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
-
-interface ProcessRecord {
-  readonly pid: number;
-  caller: CallerContext;
-  readonly fds: Map<number, VfsOpenFile>;
-  nextFd: number;
-  exited: boolean;
-}
 
 /** Shared aggregate scratch byte budget across all lanes in one owner (Spec §10.3: 4 MiB). */
 class ScratchByteBudget {
@@ -189,14 +197,15 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
  * and wires termination + lane detachment into one fenced lifecycle.
  */
 export class VfsKernelDispatcher {
+  readonly processTable: KernelProcessTable;
   private readonly attached = new Map<number, AttachedLaneState>();
-  private readonly processes = new Map<number, ProcessRecord>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
   private readonly scratchBudget: ScratchByteBudget;
   private readonly unsubNamespace: () => void;
   private readonly unsubTerminate: () => void;
   private readonly unsubLaneRelease: () => void;
+  private readonly unsubProcessExit: () => void;
   private closed = false;
   private terminated = false;
 
@@ -205,6 +214,7 @@ export class VfsKernelDispatcher {
     private readonly supervisor: LaneSupervisor,
     options: KernelDispatcherOptions = {},
   ) {
+    this.processTable = options.processTable ?? new KernelProcessTable(engine);
     this.maxFusedReadBytes = Math.max(
       LANE_PAYLOAD_BYTES,
       options.maxFusedReadBytes ?? MAX_FUSED_READ_BYTES,
@@ -221,23 +231,31 @@ export class VfsKernelDispatcher {
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId) => {
       this.detachLane(laneId);
     });
+    this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
+      for (const state of Array.from(this.attached.values())) {
+        if (state.pid === pid && state.processGeneration === generation) {
+          this.retireLaneState(state, true);
+        }
+      }
+    });
   }
 
   get activeScratchBytes(): number {
     return this.scratchBudget.usedBytes;
   }
 
-  /** Attach an admitted lane bound to a kernel-owned process identity and doorbell port. */
+  /** Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port. */
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
-    this.ensureProcess(caller);
+    const proc = this.ensureProcess(caller);
     const state: AttachedLaneState = {
       view,
       port,
       pid: caller.pid,
+      processGeneration: proc.incarnation,
       lastIncarnation: 0,
       activeIncarnation: 0,
       active: false,
@@ -245,7 +263,19 @@ export class VfsKernelDispatcher {
       frameWaiter: undefined,
       frameExpectedState: LaneState.IDLE,
       cancelController: undefined,
+      unsubCancel: undefined,
     };
+    state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
+      if (!state.active || state.cancelController === undefined) return;
+      if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+      Atomics.store(view.ctrl, WORD_CANCEL, 1);
+      state.cancelController.abort();
+      const waiter = state.frameWaiter;
+      if (waiter) {
+        state.frameWaiter = undefined;
+        waiter();
+      }
+    });
     this.attached.set(view.laneId, state);
     port.onmessage = () => {
       this.onDoorbell(state);
@@ -258,20 +288,11 @@ export class VfsKernelDispatcher {
    */
   setProcessCaller(pid: number, caller: CallerContext): void {
     const normalized = cloneCaller({ ...caller, pid });
-    const existing = this.processes.get(pid);
+    const existing = this.processTable.getProcess(pid);
     if (existing) {
-      if (existing.exited) {
-        throw new VfsErrnoError(Errno.EBADF, `Process ${pid} has already exited`);
-      }
-      existing.caller = normalized;
+      this.processTable.setCaller(pid, normalized);
     } else {
-      this.processes.set(pid, {
-        pid,
-        caller: normalized,
-        fds: new Map(),
-        nextFd: 3,
-        exited: false,
-      });
+      this.processTable.ensureProcess(normalized);
     }
     this.supervisor.bumpNamespaceEpoch();
   }
@@ -283,24 +304,14 @@ export class VfsKernelDispatcher {
     this.retireLaneState(state, true);
   }
 
-  /** Retire all lanes bound to `pid`, mark the process exited, and close every FD it owns. */
+  /** Retire all lanes bound to `pid`, mark the process exited, release POSIX locks, and close all FDs. */
   async closeProcess(pid: number): Promise<void> {
-    const proc = this.processes.get(pid);
-    if (!proc || proc.exited) return;
-    proc.exited = true;
-    for (const state of Array.from(this.attached.values())) {
-      if (state.pid === pid) this.retireLaneState(state, true);
-    }
-    const files = Array.from(proc.fds.values());
-    proc.fds.clear();
-    for (const file of files) {
-      await file.close().catch(() => {});
-    }
+    await this.processTable.exitProcess(pid);
   }
 
   /** Inspect active open FD count for a process (diagnostic/test helper). */
   openFdCount(pid: number): number {
-    return this.processes.get(pid)?.fds.size ?? 0;
+    return this.processTable.getProcess(pid)?.fds.size ?? 0;
   }
 
   async close(): Promise<void> {
@@ -310,6 +321,7 @@ export class VfsKernelDispatcher {
     this.unsubNamespace();
     this.unsubTerminate();
     this.unsubLaneRelease();
+    this.unsubProcessExit();
     // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
     // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
     this.retireAllLanes(true);
@@ -334,6 +346,8 @@ export class VfsKernelDispatcher {
   private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
     state.detached = true;
     this.attached.delete(state.view.laneId);
+    state.unsubCancel?.();
+    state.unsubCancel = undefined;
     state.cancelController?.abort();
     const waiter = state.frameWaiter;
     state.frameWaiter = undefined;
@@ -350,13 +364,17 @@ export class VfsKernelDispatcher {
   }
 
   private async closeAllProcesses(): Promise<void> {
-    for (const pid of Array.from(this.processes.keys())) {
-      await this.closeProcess(pid);
-    }
+    await this.processTable.exitAll();
   }
 
   private canAdmit(state: AttachedLaneState): boolean {
-    return !this.closed && !this.terminated && !this.supervisor.isTerminated && !state.detached;
+    return (
+      !this.closed &&
+      !this.terminated &&
+      !this.supervisor.isTerminated &&
+      !state.detached &&
+      this.processTable.isIncarnationAlive(state.pid, state.processGeneration)
+    );
   }
 
   private onDoorbell(state: AttachedLaneState): void {
@@ -430,25 +448,25 @@ export class VfsKernelDispatcher {
 
   private async runRequest(state: AttachedLaneState): Promise<void> {
     const ctrl = state.view.ctrl;
-    const caller = this.getProcessCaller(state.pid);
-    const req = snapshotArgs(state.view, caller);
-    state.activeIncarnation = req.incarnation;
-    if (req.incarnation <= state.lastIncarnation) {
-      this.finishError(state, Errno.EINVAL);
-      state.active = false;
-      return;
-    }
-    state.lastIncarnation = req.incarnation;
-    const ac = new AbortController();
-    state.cancelController = ac;
-    if (Atomics.load(ctrl, WORD_CANCEL) !== 0) ac.abort();
-
     try {
+      const caller = this.getProcessCaller(state.pid, state.processGeneration);
+      const req = snapshotArgs(state.view, caller);
+      state.activeIncarnation = req.incarnation;
+      if (req.incarnation <= state.lastIncarnation) {
+        this.finishError(state, Errno.EINVAL);
+        return;
+      }
+      state.lastIncarnation = req.incarnation;
+      const ac = new AbortController();
+      state.cancelController = ac;
+      if (Atomics.load(ctrl, WORD_CANCEL) !== 0) ac.abort();
       await this.dispatchOp(state, req, ac.signal);
     } catch (err) {
       if (this.canAdmit(state)) {
         const errno = isVfsErrnoError(err) ? err.errno : Errno.EIO;
         this.finishError(state, errno);
+      } else if (!state.detached) {
+        this.retireLaneState(state, true);
       }
     } finally {
       this.cleanupAfterRequest(state);
@@ -515,23 +533,36 @@ export class VfsKernelDispatcher {
         return this.handleSync(state, req);
       case VfsOpcode.FLOCK:
         return this.handleFlock(state, req, signal);
-      case VfsOpcode.FCNTL_LOCK:
-        return this.handleFcntlLock(state, req, signal);
       case VfsOpcode.READDIR:
         return this.handleReaddir(state, req);
       case VfsOpcode.READ_FILE_FUSED:
         return this.handleReadFileFused(state, req, signal);
-      default:
-        throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
+      default: {
+        const host = createPhase2HostAdapter(
+          state.view,
+          this.engine,
+          this.processTable,
+          () => this.canAdmit(state),
+          (res, len) => this.finishOk(state, res, len),
+          () => this.supervisor.bumpNamespaceEpoch(),
+        );
+        const handled = await dispatchPhase2Op(host, state.pid, req, signal);
+        if (!handled) {
+          throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
+        }
+      }
     }
   }
 
   private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const epochBefore = this.supervisor.currentNamespaceEpoch;
-    const res = await this.engine.statPathWithCacheability(req.payload, {
-      follow: (req.flags & StatFlagBit.FOLLOW) !== 0,
-      caller: req.caller,
-    });
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.statPathWithCacheability(req.payload, {
+        follow: (req.flags & StatFlagBit.FOLLOW) !== 0,
+        caller: req.caller,
+        ...(cwd ? { cwd } : {}),
+      }),
+    );
     const epochAfter = this.supervisor.currentNamespaceEpoch;
     const cacheable =
       res.cacheable && epochBefore === epochAfter && epochAfter !== NAMESPACE_EPOCH_DISABLED;
@@ -545,65 +576,111 @@ export class VfsKernelDispatcher {
   }
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
-    const istat = await file.stat();
-    const stat: PathStat = { ...istat, version: { ...istat.version, entry: "" } };
-    this.finishOk(state, 0n, encodePathStat(stat, state.view.payload));
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
+    if (entry.ofd.resource.kind !== "vfs") {
+      let kind: PathStat["kind"] = "device";
+      if (entry.ofd.resource.kind === "socket") kind = "socket";
+      else if (entry.ofd.resource.kind === "pipe") kind = "fifo";
+      const now = BigInt(Date.now()) * 1_000_000n;
+      const synth: PathStat = {
+        ino: entry.ofd.id,
+        dev: 0n,
+        kind,
+        mode: 0o600,
+        uid: req.caller.uid,
+        gid: req.caller.gid,
+        nlink: 1n,
+        size: 0n,
+        blocks: 0n,
+        atimeNs: now,
+        mtimeNs: now,
+        ctimeNs: now,
+        version: { file: entry.ofd.label, entry: "", content: "0", metadata: "0" },
+      };
+      this.finishOk(state, 0n, encodePathStat(synth, state.view.payload));
+      return;
+    }
+    entry.ofd.pinIo();
+    try {
+      const istat = await entry.ofd.resource.file.stat();
+      const stat: PathStat = { ...istat, version: { ...istat.version, entry: "" } };
+      this.finishOk(state, 0n, encodePathStat(stat, state.view.payload));
+    } finally {
+      await entry.ofd.unpinIo();
+    }
   }
 
   private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = await this.engine.openPath(
-      req.payload,
-      {
-        access: decodeOpenAccess(req.flags),
-        create: (req.flags & OpenFlagBit.CREATE) !== 0,
-        exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
-        truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
-        append: (req.flags & OpenFlagBit.APPEND) !== 0,
-        noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
-        sync: (req.flags & OpenFlagBit.SYNC) !== 0,
-        mode: Number(req.arg0) & 0o7777,
-      },
-      req.caller,
+    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openPath(
+        req.payload,
+        {
+          access: decodeOpenAccess(req.flags),
+          create: (req.flags & OpenFlagBit.CREATE) !== 0,
+          exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
+          truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
+          append: (req.flags & OpenFlagBit.APPEND) !== 0,
+          noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
+          sync: (req.flags & OpenFlagBit.SYNC) !== 0,
+          mode: Number(req.arg0) & 0o7777,
+        },
+        req.caller,
+        cwd,
+      ),
     );
     if (!this.canAdmit(state)) {
       await file.close().catch(() => {});
       return;
     }
-    const fd = this.installFd(state.pid, file);
+    const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
+    const nonBlock = (req.flags & OpenFlagBit.NONBLOCK) !== 0;
+    const noctty = (req.flags & OpenFlagBit.NOCTTY) !== 0;
+    let fd: number;
+    try {
+      fd = this.installVfsFile(state.pid, file, { cloexec, nonBlock });
+    } catch (err) {
+      await file.close().catch(() => {});
+      throw err;
+    }
+    // POSIX ctty acquisition: opening an unowned slave PTY without O_NOCTTY when session leader has no ctty
+    if (!noctty && file.ptyHandle instanceof KernelPtyEndpoint && file.ptyHandle.role === "slave") {
+      const proc = this.processTable.getProcess(state.pid);
+      if (
+        proc &&
+        proc.cttyPtyId === undefined &&
+        proc.pid === proc.sid &&
+        file.ptyHandle.pair.sessionId === 0
+      ) {
+        this.processTable.setControllingTerminal(state.pid, file.ptyHandle.id);
+      }
+    }
     this.finishOk(state, BigInt(fd), 0);
   }
 
   private async handleClose(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const fd = Number(req.arg0);
-    const proc = this.processes.get(state.pid);
-    const file = proc?.fds.get(fd);
-    if (!file || !proc) throw new VfsErrnoError(Errno.EBADF, "Bad file descriptor");
-    proc.fds.delete(fd);
-    await file.close();
+    const proc = this.processTable.requireProcess(state.pid);
+    await proc.fds.close(fd);
     this.finishOk(state, 0n, 0);
   }
 
   private async handleDup(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
-    const duped = await file.duplicate(req.caller);
-    if (!this.canAdmit(state)) {
-      await duped.close().catch(() => {});
-      return;
-    }
-    this.finishOk(state, BigInt(this.installFd(state.pid, duped)), 0);
+    const proc = this.processTable.requireProcess(state.pid);
+    const newFd = proc.fds.dup(Number(req.arg0), { minFd: 0, cloexec: false });
+    this.finishOk(state, BigInt(newFd), 0);
   }
 
   /**
    * Multi-frame regular read / pread holding one OFD cursor lock and one captured revision
-   * across all frames (no interleaved offsets or torn revisions across lanes).
+   * across all frames (no interleaved offsets or torn revisions across lanes), plus unified
+   * pipe, PTY, and Unix socket reads with OFD retention across concurrent close(fd).
    */
   private async handleRead(
     state: AttachedLaneState,
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_READ);
     const totalRequested = Number(req.arg2);
     if (!Number.isSafeInteger(totalRequested) || totalRequested < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid read byte count");
@@ -614,49 +691,73 @@ export class VfsKernelDispatcher {
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted before admission");
 
-    let frameSeq = 1;
-    let totalSent = 0;
-    let finished = false;
-    const isPread = req.opcode === VfsOpcode.PREAD;
-    const onChunk = async (chunk: Uint8Array, isFinal: boolean): Promise<boolean> => {
-      state.view.payload.set(chunk, 0);
-      if (isFinal) {
-        totalSent += chunk.byteLength;
-        finished = true;
-        this.finishOk(state, BigInt(totalSent), chunk.byteLength);
-        return false;
-      }
-      const outcome = await this.sendFrameToGuest(
-        state,
-        frameSeq++,
-        chunk.byteLength,
-        false,
-        signal,
-      );
-      if (outcome === "retracted") return false;
-      totalSent += chunk.byteLength;
-      return true;
-    };
-
+    const ofd = entry.ofd;
+    ofd.pinIo();
     try {
-      await file.readFramed(
-        totalRequested,
-        LANE_PAYLOAD_BYTES,
-        onChunk,
-        isPread ? { offset: req.arg1, signal } : { signal },
-      );
-    } catch (err) {
-      if (totalSent > 0 && !finished) {
-        this.finishOk(state, BigInt(totalSent), 0);
+      if (ofd.resource.kind !== "vfs") {
+        if (req.opcode === VfsOpcode.PREAD) {
+          throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
+        }
+        const cap = Math.min(totalRequested, LANE_PAYLOAD_BYTES);
+        const buf = new Uint8Array(cap);
+        const ioOpts = { nonBlock: ofd.nonBlock, signal };
+        let n = 0;
+        if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
+        else n = await ofd.resource.socket.read(buf, ioOpts);
+        if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
+        if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
         return;
       }
-      throw err;
-    }
-    if (totalSent === 0 && !finished && signal.aborted) {
-      throw new VfsErrnoError(Errno.EINTR, "Read cancelled before any bytes accepted");
-    }
-    if (!finished && this.canAdmit(state)) {
-      this.finishOk(state, BigInt(totalSent), 0);
+
+      const file = ofd.resource.file;
+      let frameSeq = 1;
+      let totalSent = 0;
+      let finished = false;
+      const isPread = req.opcode === VfsOpcode.PREAD;
+      const onChunk = async (chunk: Uint8Array, isFinal: boolean): Promise<boolean> => {
+        state.view.payload.set(chunk, 0);
+        if (isFinal) {
+          totalSent += chunk.byteLength;
+          finished = true;
+          this.finishOk(state, BigInt(totalSent), chunk.byteLength);
+          return false;
+        }
+        const outcome = await this.sendFrameToGuest(
+          state,
+          frameSeq++,
+          chunk.byteLength,
+          false,
+          signal,
+        );
+        if (outcome === "retracted") return false;
+        totalSent += chunk.byteLength;
+        return true;
+      };
+
+      try {
+        await file.readFramed(
+          totalRequested,
+          LANE_PAYLOAD_BYTES,
+          onChunk,
+          isPread
+            ? { offset: req.arg1, nonBlock: ofd.nonBlock, signal }
+            : { nonBlock: ofd.nonBlock, signal },
+        );
+      } catch (err) {
+        if (totalSent > 0 && !finished) {
+          this.finishOk(state, BigInt(totalSent), 0);
+          return;
+        }
+        throw err;
+      }
+      if (totalSent === 0 && !finished && signal.aborted) {
+        throw new VfsErrnoError(Errno.EINTR, "Read cancelled before any bytes accepted");
+      }
+      if (!finished && this.canAdmit(state)) {
+        this.finishOk(state, BigInt(totalSent), 0);
+      }
+    } finally {
+      await ofd.unpinIo();
     }
   }
 
@@ -712,7 +813,7 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
     const totalExpected = Number(req.arg2);
     if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count");
@@ -723,13 +824,54 @@ export class VfsKernelDispatcher {
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
+    const ofd = entry.ofd;
+    ofd.pinIo();
+    try {
+      if (ofd.resource.kind !== "vfs") {
+        await this.writeStreamOfd(state, req, ofd, totalExpected, signal);
+        return;
+      }
+      await this.writeVfsOfd(state, req, ofd.resource.file, ofd.nonBlock, totalExpected, signal);
+    } finally {
+      await ofd.unpinIo();
+    }
+  }
+
+  private async writeStreamOfd(
+    state: AttachedLaneState,
+    req: RequestSnapshot,
+    ofd: CanonicalOfd,
+    totalExpected: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (req.opcode === VfsOpcode.PWRITE) {
+      throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
+    }
+    const len = Math.min(totalExpected, req.frameLen, LANE_PAYLOAD_BYTES);
+    const bytes = state.view.payload.slice(0, len);
+    const ioOpts = { nonBlock: ofd.nonBlock, signal };
+    let written = 0;
+    if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
+    else if (ofd.resource.kind === "socket") {
+      written = await ofd.resource.socket.write(bytes, ioOpts);
+    }
+    if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
+  }
+
+  private async writeVfsOfd(
+    state: AttachedLaneState,
+    req: RequestSnapshot,
+    file: VfsOpenFile,
+    nonBlock: boolean,
+    totalExpected: number,
+    signal: AbortSignal,
+  ): Promise<void> {
     const isPwrite = req.opcode === VfsOpcode.PWRITE;
     const canStage = totalExpected <= this.scratchBudget.available();
     const scratchCharge = canStage ? totalExpected : Math.min(totalExpected, LANE_PAYLOAD_BYTES);
 
     this.scratchBudget.reserve(scratchCharge);
     try {
-      // Allocate ONE buffer of exact size `scratchCharge` and synchronously snapshot frame 1 before any await!
       const buf = new Uint8Array(scratchCharge);
       const firstLen = Math.min(totalExpected, req.frameLen, buf.byteLength);
       if (firstLen > 0) buf.set(state.view.payload.subarray(0, firstLen), 0);
@@ -743,6 +885,8 @@ export class VfsKernelDispatcher {
       const writeOpts = {
         ...(isPwrite ? { offset: req.arg1 } : {}),
         ...(canStage ? { stageBuffer: buf } : {}),
+        nonBlock,
+        signal,
       };
       const written = await file.writeFramed(puller.pull, writeOpts);
       if (written === 0 && puller.acceptedCount() === 0 && signal.aborted) {
@@ -757,14 +901,21 @@ export class VfsKernelDispatcher {
   }
 
   private async handleSeek(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
+    const { ofd, file } = this.requireVfsEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
     const whence = (["start", "current", "end"] as const)[req.flags];
     if (!whence) throw new VfsErrnoError(Errno.EINVAL, "Invalid seek whence");
-    this.finishOk(state, await file.seek(req.arg1, whence), 0);
+    ofd.pinIo();
+    try {
+      this.finishOk(state, await file.seek(req.arg1, whence), 0);
+    } finally {
+      await ofd.unpinIo();
+    }
   }
 
   private async handleTruncatePath(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = await this.engine.openPath(req.payload, { access: "write" }, req.caller);
+    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openPath(req.payload, { access: "write" }, req.caller, cwd),
+    );
     try {
       await file.truncate(req.arg0);
     } finally {
@@ -774,13 +925,20 @@ export class VfsKernelDispatcher {
   }
 
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
-    await file.truncate(req.arg1);
-    this.finishOk(state, 0n, 0);
+    const { ofd, file } = this.requireVfsEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    ofd.pinIo();
+    try {
+      await file.truncate(req.arg1);
+      this.finishOk(state, 0n, 0);
+    } finally {
+      await ofd.unpinIo();
+    }
   }
 
   private async handleMkdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(req.payload, req.caller);
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
+    );
     try {
       await res.parentRoot.mkdir(res.leaf, { mode: Number(req.arg0) & 0o7777 });
     } finally {
@@ -790,7 +948,9 @@ export class VfsKernelDispatcher {
   }
 
   private async handleUnlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(req.payload, req.caller);
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
+    );
     try {
       if (res.trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on unlink");
       if (!(await res.parentRoot.unlink(res.leaf))) {
@@ -803,7 +963,9 @@ export class VfsKernelDispatcher {
   }
 
   private async handleRmdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(req.payload, req.caller);
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
+    );
     try {
       await res.parentRoot.rmdir(res.leaf);
     } finally {
@@ -812,58 +974,78 @@ export class VfsKernelDispatcher {
     this.finishOk(state, 0n, 0);
   }
 
+  private async withDualParentRoots(
+    pid: number,
+    caller: CallerContext,
+    fromBytes: Uint8Array,
+    toBytes: Uint8Array,
+    fn: (
+      fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
+      toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
+    ) => Promise<void>,
+  ): Promise<void> {
+    let fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let bodyErr: unknown;
+    let hasBodyErr = false;
+    try {
+      await this.processTable.withCwdRef(pid, async (cwd) => {
+        fromRes = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
+        toRes = await this.engine.openParentRootForPath(toBytes, caller, cwd);
+      });
+      if (fromRes!.mountId !== toRes!.mountId) {
+        throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+      }
+      await fn(fromRes!, toRes!);
+    } catch (err) {
+      hasBodyErr = true;
+      bodyErr = err;
+    }
+    const closeResults = await Promise.allSettled([
+      toRes ? toRes.parentRoot.close() : Promise.resolve(),
+      fromRes ? fromRes.parentRoot.close() : Promise.resolve(),
+    ]);
+    if (hasBodyErr) throw bodyErr;
+    const failedClose = closeResults.find((r) => r.status === "rejected");
+    if (failedClose?.status === "rejected") throw failedClose.reason;
+  }
+
   private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const fromRes = await this.engine.openParentRootForPath(
-      req.payload.subarray(0, split),
+    await this.withDualParentRoots(
+      state.pid,
       req.caller,
-    );
-    try {
-      const toRes = await this.engine.openParentRootForPath(
-        req.payload.subarray(split),
-        req.caller,
-      );
-      try {
-        if (fromRes.mountId !== toRes.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+      req.payload.subarray(0, split),
+      req.payload.subarray(split),
+      async (fromRes, toRes) => {
         await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
           noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
           exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
         });
-      } finally {
-        await toRes.parentRoot.close();
-      }
-    } finally {
-      await fromRes.parentRoot.close();
-    }
+      },
+    );
     this.finishOk(state, 0n, 0);
   }
 
   private async handleLink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const srcRes = await this.engine.openParentRootForPath(
-      req.payload.subarray(0, split),
+    await this.withDualParentRoots(
+      state.pid,
       req.caller,
-    );
-    try {
-      const dstRes = await this.engine.openParentRootForPath(
-        req.payload.subarray(split),
-        req.caller,
-      );
-      try {
-        if (srcRes.mountId !== dstRes.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+      req.payload.subarray(0, split),
+      req.payload.subarray(split),
+      async (srcRes, dstRes) => {
         await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
-      } finally {
-        await dstRes.parentRoot.close();
-      }
-    } finally {
-      await srcRes.parentRoot.close();
-    }
+      },
+    );
     this.finishOk(state, 0n, 0);
   }
 
   private async handleSymlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const dstRes = await this.engine.openParentRootForPath(req.payload.subarray(split), req.caller);
+    const dstRes = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload.subarray(split), req.caller, cwd),
+    );
     try {
       await dstRes.parentRoot.symlink(req.payload.subarray(0, split), dstRes.leaf);
     } finally {
@@ -873,7 +1055,9 @@ export class VfsKernelDispatcher {
   }
 
   private async handleReadlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const target = await this.engine.readlinkPath(req.payload, req.caller);
+    const target = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.readlinkPath(req.payload, req.caller, cwd),
+    );
     if (target.byteLength > LANE_PAYLOAD_BYTES) {
       throw new VfsErrnoError(Errno.ERANGE, "Symlink target exceeds lane payload");
     }
@@ -882,7 +1066,9 @@ export class VfsKernelDispatcher {
   }
 
   private async handleChmod(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(req.payload, req.caller);
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
+    );
     try {
       await res.parentRoot.chmod(res.leaf, Number(req.arg0) & 0o7777);
     } finally {
@@ -892,7 +1078,9 @@ export class VfsKernelDispatcher {
   }
 
   private async handleSetTimes(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(req.payload, req.caller);
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
+    );
     try {
       await res.parentRoot.setTimes(
         res.leaf,
@@ -907,8 +1095,17 @@ export class VfsKernelDispatcher {
 
   private async handleSync(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const fd = Number(req.arg0);
-    if (fd >= 0) await this.requireFd(state.pid, fd).sync();
-    else await this.engine.syncAll();
+    if (fd >= 0) {
+      const { ofd, file } = this.requireVfsEntry(state.pid, fd, FD_RIGHT_SYNC);
+      ofd.pinIo();
+      try {
+        await file.sync();
+      } finally {
+        await ofd.unpinIo();
+      }
+    } else {
+      await this.engine.syncAll();
+    }
     this.finishOk(state, 0n, 0);
   }
 
@@ -917,34 +1114,33 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_LOCK);
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EINVAL, "flock requires a VFS file descriptor");
+    }
     const type = (["unlock", "shared", "exclusive"] as const)[Number(req.arg1)];
     if (!type) throw new VfsErrnoError(Errno.EINVAL, "Invalid flock mode");
-    await file.lock({ style: "flock", type, wait: (req.flags & 1) === 0, signal });
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleFcntlLock(
-    state: AttachedLaneState,
-    req: RequestSnapshot,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const file = this.requireFd(state.pid, Number(req.arg0));
-    const type = (["unlock", "shared", "exclusive"] as const)[req.flags & 0x3];
-    if (!type) throw new VfsErrnoError(Errno.EINVAL, "Invalid record lock type");
-    await file.lock({
-      style: (req.flags & 0x4) !== 0 ? "ofd" : "posix",
-      type,
-      start: req.arg1,
-      length: req.arg2,
-      wait: (req.flags & 0x8) !== 0,
-      signal,
-    });
-    this.finishOk(state, 0n, 0);
+    entry.ofd.pinIo();
+    try {
+      await entry.ofd.resource.file.lock(
+        {
+          style: "flock",
+          type,
+          wait: (req.flags & 1) === 0,
+          signal,
+        },
+        { pid: state.pid, fdId: entry.slotId },
+      );
+      this.finishOk(state, 0n, 0);
+    } finally {
+      await entry.ofd.unpinIo();
+    }
   }
 
   private async handleReaddir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const root = await this.engine.openRoot(req.payload, {}, req.caller);
+    const root = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openRoot(req.payload, {}, req.caller, cwd),
+    );
     try {
       const limit = Math.max(1, Math.min(256, Number(req.arg0) || 128));
       const all: DirectoryEntry[] = [];
@@ -986,7 +1182,9 @@ export class VfsKernelDispatcher {
     const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
-      const stream = await this.engine.openFusedReadStream(req.payload, maxBytes, req.caller);
+      const stream = await this.processTable.withCwdRef(state.pid, (cwd) =>
+        this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
+      );
       try {
         await this.streamFusedReply(state, stream, signal);
       } finally {
@@ -1169,7 +1367,11 @@ export class VfsKernelDispatcher {
   ): void {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
-    Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
+    const inc = state.activeIncarnation;
+    // Clear cancelController BEFORE publishing DONE so a late signal cannot cancel the next request.
+    state.cancelController = undefined;
+    state.frameWaiter = undefined;
+    Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
     storeI64(ctrl, WORD_RES_LO, WORD_RES_HI, resultVal);
     Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
     Atomics.store(ctrl, WORD_FRAME_EOF, 1);
@@ -1188,7 +1390,10 @@ export class VfsKernelDispatcher {
   ): void {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
-    Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
+    const inc = state.activeIncarnation;
+    state.cancelController = undefined;
+    state.frameWaiter = undefined;
+    Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
     Atomics.store(ctrl, WORD_FRAME_LEN, 0);
     Atomics.store(ctrl, WORD_FRAME_EOF, 1);
     Atomics.store(ctrl, WORD_REPLY_FLAGS, replyFlags);
@@ -1198,56 +1403,56 @@ export class VfsKernelDispatcher {
     wakeLaneWaiters(ctrl);
   }
 
-  private ensureProcess(caller: CallerContext): ProcessRecord {
-    const existing = this.processes.get(caller.pid);
+  private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {
+    const existing = this.processTable.getProcess(caller.pid);
     if (existing) {
-      if (existing.exited) {
-        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has exited`);
-      }
       const next = cloneCaller(caller);
       if (!callersEqual(existing.caller, next)) {
-        existing.caller = next;
+        this.processTable.setCaller(caller.pid, next);
         this.supervisor.bumpNamespaceEpoch();
       }
       return existing;
     }
-    const created: ProcessRecord = {
-      pid: caller.pid,
-      caller: cloneCaller(caller),
-      fds: new Map(),
-      nextFd: 3,
-      exited: false,
-    };
-    this.processes.set(caller.pid, created);
-    return created;
+    return this.processTable.ensureProcess(cloneCaller(caller));
   }
 
-  private getProcessCaller(pid: number): CallerContext {
-    const proc = this.processes.get(pid);
-    if (!proc || proc.exited) {
-      throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
-    }
+  private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
+    const proc = this.processTable.requireProcess(pid, expectedGeneration);
     return cloneCaller(proc.caller);
   }
 
-  private installFd(pid: number, file: VfsOpenFile): number {
+  private installVfsFile(
+    pid: number,
+    file: VfsOpenFile,
+    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean },
+  ): number {
     if (this.closed || this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
     }
-    const proc = this.processes.get(pid);
-    if (!proc || proc.exited) {
-      throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
-    }
-    const fd = proc.nextFd++;
-    proc.fds.set(fd, file);
-    return fd;
+    const proc = this.processTable.getProcess(pid);
+    if (!proc) throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
+    const ofd = new CanonicalOfd(
+      { kind: "vfs", file },
+      { label: `vfs:${file.mountId}:${file.inode}`, nonBlock: Boolean(opts?.nonBlock) },
+    );
+    return proc.fds.install(ofd, { minFd: 0, cloexec: Boolean(opts?.cloexec) });
   }
 
-  private requireFd(pid: number, fd: number): VfsOpenFile {
-    const proc = this.processes.get(pid);
-    if (!proc || proc.exited) throw new VfsErrnoError(Errno.EBADF, "Process has exited");
-    const file = proc.fds.get(fd);
-    if (!file) throw new VfsErrnoError(Errno.EBADF, "Bad file descriptor");
-    return file;
+  private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {
+    const proc = this.processTable.getProcess(pid);
+    if (!proc) throw new VfsErrnoError(Errno.EBADF, "Process has exited");
+    return proc.fds.require(fd, requiredRight);
+  }
+
+  private requireVfsEntry(
+    pid: number,
+    fd: number,
+    requiredRight?: bigint,
+  ): { readonly ofd: CanonicalOfd; readonly file: VfsOpenFile } {
+    const entry = this.requireFdEntry(pid, fd, requiredRight);
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EINVAL, `Descriptor ${fd} is not a VFS file`);
+    }
+    return { ofd: entry.ofd, file: entry.ofd.resource.file };
   }
 }

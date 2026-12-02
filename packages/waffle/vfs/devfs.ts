@@ -24,8 +24,16 @@ const MAX_CRYPTO_CHUNK = 65_536;
 
 export interface DevfsPtyHandle {
   readonly id: number;
-  read(into: Uint8Array): Promise<number>;
-  write(bytes: Uint8Array): Promise<number>;
+  read(
+    into: Uint8Array,
+    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
+  ): Promise<number>;
+  write(
+    bytes: Uint8Array,
+    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
+  ): Promise<number>;
+  readiness?(): number;
+  subscribeReadiness?(listener: () => void): () => void;
   close(): Promise<void>;
 }
 
@@ -42,6 +50,7 @@ export interface DevfsHooks {
   statPts?(ptsId: number): DevfsPtsDescriptor | undefined;
   openPtmx?(context: CallerContext): Promise<DevfsPtyHandle>;
   openPts?(context: CallerContext, ptsId: number, generation: bigint): Promise<DevfsPtyHandle>;
+  openTty?(context: CallerContext): Promise<DevfsPtyHandle>;
 }
 
 const INO_ROOT = 1n;
@@ -50,6 +59,7 @@ const INO_ZERO = 3n;
 const INO_URANDOM = 4n;
 const INO_PTMX = 5n;
 const INO_PTS_DIR = 6n;
+const INO_TTY = 7n;
 const MAX_PTS_ID = 0x0fff_ffff;
 
 interface StaticDevEntry {
@@ -89,6 +99,15 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     nlink: 2n,
     deviceId: undefined,
     versionTag: "dev:pts",
+  },
+  {
+    nameBytes: utf8Encoder.encode("tty"),
+    ino: INO_TTY,
+    kind: "device",
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: "tty",
+    versionTag: "dev:tty",
   },
   {
     nameBytes: utf8Encoder.encode("urandom"),
@@ -242,6 +261,12 @@ export class DevfsDriver implements FilesystemDriver {
     if (inode === INO_PTMX) {
       if (!this.hooks.openPtmx) throw new VfsErrnoError(Errno.ENODEV, "PTY allocator not wired");
       return this.hooks.openPtmx(context);
+    }
+    if (inode === INO_TTY) {
+      if (!this.hooks.openTty) {
+        throw new VfsErrnoError(Errno.ENXIO, "No controlling terminal");
+      }
+      return this.hooks.openTty(context);
     }
     const binding = decodePtsIno(inode);
     if (binding) {

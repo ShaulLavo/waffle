@@ -94,6 +94,23 @@ export const VfsOpcode = {
   FCNTL_LOCK: 24,
   READDIR: 25,
   READ_FILE_FUSED: 26,
+  // Phase 2 canonical semantics (K5-K9)
+  DUP2: 27,
+  FCNTL_FD: 28,
+  CHDIR: 29,
+  GETCWD: 30,
+  PIPE: 31,
+  POLL: 32,
+  SOCK_CREATE: 33,
+  SOCK_PAIR: 34,
+  SOCK_BIND: 35,
+  SOCK_LISTEN: 36,
+  SOCK_ACCEPT: 37,
+  SOCK_CONNECT: 38,
+  SOCK_SEND: 39,
+  SOCK_RECV: 40,
+  SOCK_SHUTDOWN: 41,
+  PTY_IOCTL: 42,
 } as const;
 
 export type VfsOpcodeCode = (typeof VfsOpcode)[keyof typeof VfsOpcode];
@@ -108,6 +125,46 @@ export const OpenFlagBit = {
   NOFOLLOW: 1 << 6,
   SYNC: 1 << 7,
   DIRECTORY: 1 << 8,
+  CLOEXEC: 1 << 9,
+  NONBLOCK: 1 << 10,
+  NOCTTY: 1 << 11,
+} as const;
+
+export const FcntlFdCmd = {
+  F_DUPFD: 0,
+  F_GETFD: 1,
+  F_SETFD: 2,
+  F_GETFL: 3,
+  F_SETFL: 4,
+  F_DUPFD_CLOEXEC: 5,
+  ATTENUATE_RIGHTS: 6,
+} as const;
+
+export const FcntlLockCmd = {
+  POSIX_SETLK: 0,
+  POSIX_SETLKW: 1,
+  POSIX_GETLK: 2,
+  OFD_SETLK: 3,
+  OFD_SETLKW: 4,
+  OFD_GETLK: 5,
+} as const;
+
+export const PtyIoctlCmd = {
+  TCGETS: 1,
+  TCSETS: 2,
+  TIOCGWINSZ: 3,
+  TIOCSWINSZ: 4,
+  TIOCGPGRP: 5,
+  TIOCSPGRP: 6,
+  TIOCGPTN: 7,
+  TIOCSCTTY: 8,
+} as const;
+
+export const SockFlagBit = {
+  DGRAM: 1 << 0,
+  CLOEXEC: 1 << 1,
+  NONBLOCK: 1 << 2,
+  CMSG_CLOEXEC: 1 << 3,
 } as const;
 
 export const StatFlagBit = {
