@@ -903,7 +903,6 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
     const driver = await DiskfsDriver.open(disk, {
       volumeId: "p3-r3-vol",
       formatIfEmpty: true,
-      ownerEpoch: 1n,
     });
     const engine = new VfsEngine();
     const processTable = new KernelProcessTable(engine);
@@ -922,7 +921,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
       const stage1 = await driver.openFileStage({ mode: 0o755 });
       await driver.appendFileStage(stage1, makeConstWasm(11));
       await driver.commitFileStage(stage1, driver.rootInode, enc.encode("app.wasm"), {
-        mode: 0o755,
+        exclusive: true,
       });
       const cache = new VfsCompileCache();
       const firstAdmit = await cache.admitExecutable(engine, "/ws/app.wasm", ROOT_CALLER);
@@ -952,6 +951,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o755,
           uid: 0,
           gid: 0,
+          exclusive: true,
         })
       ).inode!;
       const appIno = (
@@ -963,6 +963,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o755,
           uid: 0,
           gid: 0,
+          exclusive: true,
         })
       ).inode!;
       await genStage.apply(ROOT_CALLER, {
@@ -970,6 +971,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
         inode: appIno.ino,
         offset: 0n,
         bytes: makeConstWasm(7),
+        append: false,
       });
 
       const shareDir = (
@@ -981,6 +983,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o755,
           uid: 0,
           gid: 0,
+          exclusive: true,
         })
       ).inode!;
       const unopenedIno = (
@@ -992,6 +995,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o644,
           uid: 0,
           gid: 0,
+          exclusive: true,
         })
       ).inode!;
       await genStage.apply(ROOT_CALLER, {
@@ -999,6 +1003,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
         inode: unopenedIno.ino,
         offset: 0n,
         bytes: enc.encode("fresh-after-uninstall"),
+        append: false,
       });
 
       // Add 305 entries in "many/" to verify full READDIR_FD cursor pagination past 256!
@@ -1011,6 +1016,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o755,
           uid: 0,
           gid: 0,
+          exclusive: true,
         })
       ).inode!;
       for (let i = 0; i < 305; i++) {
@@ -1023,6 +1029,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
           mode: 0o644,
           uid: 0,
           gid: 0,
+          exclusive: true,
         });
       }
 
@@ -1145,13 +1152,13 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
       // Reading /proc/402/exe still reads pinned bytes, but fresh exec admission MUST fail EACCES!
       const procExeFd = await engine.openPath("/proc/402/exe", { access: "read" }, nonRoot);
       const peek = new Uint8Array(8);
-      expect(await procExeFd.read(peek, 0n)).toBe(8);
+      expect(await procExeFd.read(peek, { offset: 0n })).toBe(8);
       await procExeFd.close();
       await expectErrno(cache.admitExecutable(engine, "/proc/402/exe", nonRoot), Errno.EACCES);
       expect(p402.alive).toBe(true);
 
       // 7. Memfd rejects shrinking while shared view is active, and zeroes regrown tail after unmap!
-      const mfd = new KernelMemfd({ name: "shrink-test", initialSize: 16 });
+      const mfd = new KernelMemfd({ name: "shrink-test" });
       mfd.write(enc.encode("0123456789abcdef"), 0n);
       const smap = mfd.map({
         offset: 0n,
@@ -1166,7 +1173,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
       const checkTail = new Uint8Array(16);
       expect(mfd.read(checkTail, 0n)).toBe(16);
       expect(dec.decode(checkTail.subarray(0, 4))).toBe("0123");
-      expect(Array.from(checkTail.subarray(4))).toEqual(new Array(12).fill(0));
+      expect(Array.from(checkTail.subarray(4))).toEqual(Array.from({ length: 12 }, () => 0));
       mfd.close();
 
       await wsRoot.close();

@@ -624,13 +624,13 @@ export class VfsCompileCache {
           MAX_SHEBANG_BYTES,
         );
         const shebang = parseShebang(head);
+        if (!shebang && !isWasmBinaryHeader(head)) {
+          throw new VfsErrnoError(
+            Errno.ENOEXEC,
+            "Executable is neither a valid Wasm module nor a #! script",
+          );
+        }
         if (!shebang) {
-          if (!isWasmBinaryHeader(head)) {
-            throw new VfsErrnoError(
-              Errno.ENOEXEC,
-              "Executable is neither a valid Wasm module nor a #! script",
-            );
-          }
           return {
             imageLease: currentLease,
             scriptLease: firstScriptLease,
