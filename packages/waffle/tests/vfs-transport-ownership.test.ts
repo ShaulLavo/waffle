@@ -1459,7 +1459,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const sup = new LaneSupervisor({ ownerEpoch: 15 });
       const disp = new VfsKernelDispatcher(engine, sup);
       const pid99 = { ...ROOT_CALLER, pid: 99 };
-      const { ctrl: gPeerCtrl, guest: gPeer } = attachGuest(sup, disp, pid99);
+      const { guest: gPeer } = attachGuest(sup, disp, pid99);
       const rawLane = sup.admitLane();
       const rawCh = new MessageChannel();
       disp.attachLane(rawLane.view, rawCh.port1, { caller: pid99 });
@@ -1489,36 +1489,45 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
       expect((await gPeer.stat("/close-mid-stage.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
 
-      // Exact full-budget (4 MiB) write stages without exposing partial state while parked at frame 2!
+      // Exact full-budget (4 MiB) write stages ALL 64 frames without exposing partial state and publishes ONCE!
+      const fullBytes = 4 * 1024 * 1024;
       const fullFd = await gPeer.open("/full-4mib.bin", {
         access: "readwrite",
         create: true,
         truncate: true,
       });
       rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
-      postRawRequest(
-        ctrl,
-        rawCh.port2,
-        2,
-        VfsOpcode.WRITE,
-        fullFd,
-        4 * 1024 * 1024,
-        LANE_PAYLOAD_BYTES,
-      );
-      await waitUntil(
-        () =>
-          Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
-          Atomics.load(ctrl, WORD_FRAME_SEQ) === 2,
-      );
-      // While parked at frame 2 of a 4 MiB write against the 4 MiB budget, file size is STILL 0 (zero partial publication)!
-      expect((await gPeer.stat("/full-4mib.bin")).size).toBe(0n);
-      expect(disp.activeScratchBytes).toBe(4 * 1024 * 1024);
-      Atomics.store(ctrl, WORD_CANCEL, 1);
-      ringRawDoorbell(ctrl, rawCh.port2);
+      postRawRequest(ctrl, rawCh.port2, 2, VfsOpcode.WRITE, fullFd, fullBytes, LANE_PAYLOAD_BYTES);
+      for (let seq = 2; seq <= fullBytes / LANE_PAYLOAD_BYTES; seq++) {
+        await waitUntil(
+          () =>
+            Atomics.load(ctrl, WORD_STATE) === LaneState.FRAME_TO_GUEST &&
+            Atomics.load(ctrl, WORD_FRAME_SEQ) === seq,
+        );
+        if (seq === 2 || seq === fullBytes / LANE_PAYLOAD_BYTES) {
+          // Even right before the 64th (final) frame, file size is STILL 0 (zero partial publication)!
+          expect((await gPeer.stat("/full-4mib.bin")).size).toBe(0n);
+          expect(disp.activeScratchBytes).toBe(fullBytes);
+        }
+        rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
+        Atomics.store(ctrl, WORD_FRAME_LEN, LANE_PAYLOAD_BYTES);
+        Atomics.store(ctrl, WORD_GUEST_FRAME_SEQ, seq);
+        Atomics.compareExchange(
+          ctrl,
+          WORD_STATE,
+          LaneState.FRAME_TO_GUEST,
+          LaneState.FRAME_FROM_GUEST,
+        );
+        ringRawDoorbell(ctrl, rawCh.port2);
+      }
       await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
-      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(LANE_PAYLOAD_BYTES));
-      expect((await gPeer.stat("/full-4mib.bin")).size).toBe(BigInt(LANE_PAYLOAD_BYTES));
+      expect(Atomics.load(ctrl, WORD_ERRNO)).toBe(0);
+      expect(loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)).toBe(BigInt(fullBytes));
+      expect((await gPeer.stat("/full-4mib.bin")).size).toBe(BigInt(fullBytes));
       expect(disp.activeScratchBytes).toBe(0);
+      const tailByte = new Uint8Array(1);
+      expect(await gPeer.read(fullFd, tailByte, BigInt(fullBytes - 1))).toBe(1);
+      expect(tailByte[0]).toBe(0x88);
       await gPeer.closeFd(fullFd);
 
       // O_TRUNC open serializes behind an active multi-frame write (never erases frame 1 mid-write!)
@@ -1562,27 +1571,46 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect((await gPeer.stat("/trunc-race.bin")).size).toBe(0n);
       await gPeer.closeFd(tfd);
 
-      // VfsGuestClient multi-frame read cancel gated strictly AFTER frame 1 ACK -> exact returned prefix == OFD cursor!
-      const grFd = await gPeer.open("/guest-cancel-read.bin", {
+      // VfsGuestClient multi-frame read cancel gated deterministically right after frame 1 ACK -> STRICT 64 KiB prefix == OFD cursor!
+      const cancelLane = sup.admitLane();
+      const cancelCh = new MessageChannel();
+      disp.attachLane(cancelLane.view, cancelCh.port1, { caller: pid99 });
+      let cancelArmed = false;
+      const origPost = cancelCh.port2.postMessage.bind(cancelCh.port2);
+      cancelCh.port2.postMessage = ((msg: unknown) => {
+        if (cancelArmed && Atomics.load(cancelLane.view.ctrl, WORD_GUEST_FRAME_SEQ) === 1) {
+          cancelArmed = false;
+          Atomics.store(cancelLane.view.ctrl, WORD_CANCEL, 1);
+        }
+        origPost(msg);
+      }) as typeof cancelCh.port2.postMessage;
+      const gCancel = new VfsGuestClient({
+        laneId: cancelLane.view.laneId,
+        sab: cancelLane.view.sab,
+        doorbellPort: cancelCh.port2,
+        ownerEpoch: cancelLane.ownerEpoch,
+        caller: pid99,
+      });
+      const grFd = await gCancel.open("/guest-cancel-read.bin", {
         access: "readwrite",
         create: true,
         truncate: true,
       });
-      const bigReadBytes = 2 * 1024 * 1024;
-      await gPeer.write(grFd, new Uint8Array(bigReadBytes).fill(0x66));
-      await gPeer.seek(grFd, 0n, "set");
-      const dst = new Uint8Array(bigReadBytes);
-      const readP = gPeer.read(grFd, dst);
-      // Wait until guest has ACTUALLY acknowledged at least frame 1, THEN cancel!
-      await waitUntil(() => Atomics.load(gPeerCtrl, WORD_GUEST_FRAME_SEQ) >= 1);
-      gPeer.requestCancel();
-      const got = await readP;
-      expect(got).toBeGreaterThanOrEqual(LANE_PAYLOAD_BYTES);
-      expect(got).toBeLessThanOrEqual(bigReadBytes);
-      expect(await gPeer.seek(grFd, 0n, "current")).toBe(BigInt(got));
+      const readTotal = 256 * 1024;
+      await gCancel.write(grFd, new Uint8Array(readTotal).fill(0x66));
+      await gCancel.seek(grFd, 0n, "set");
+      const dst = new Uint8Array(readTotal);
+      cancelArmed = true;
+      const got = await gCancel.read(grFd, dst);
+      // Must return strict frame-1 prefix (65,536 < 262,144) matching OFD cursor to the exact byte!
+      expect(got).toBe(LANE_PAYLOAD_BYTES);
+      expect(got).toBeLessThan(readTotal);
+      expect(await gCancel.seek(grFd, 0n, "current")).toBe(BigInt(LANE_PAYLOAD_BYTES));
       expect(dst[0]).toBe(0x66);
-      expect(dst[got - 1]).toBe(0x66);
-      await gPeer.closeFd(grFd);
+      expect(dst[LANE_PAYLOAD_BYTES - 1]).toBe(0x66);
+      expect(dst[LANE_PAYLOAD_BYTES]).toBe(0);
+      await gCancel.closeFd(grFd);
+      gCancel.close();
 
       rawCh.port2.close();
       gPeer.close();
