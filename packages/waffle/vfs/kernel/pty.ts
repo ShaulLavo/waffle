@@ -105,7 +105,7 @@ class ByteQueue {
 }
 
 interface SlaveInputItem {
-  readonly data: Uint8Array;
+  data: Uint8Array;
   offset: number;
   readonly eof: boolean;
 }
@@ -180,9 +180,25 @@ export class KernelPtyPair {
     this.termios = { ...this.termios, ...next };
     const nowCanon = (this.termios.lflag & TermiosLFlag.ICANON) !== 0;
     if (wasCanon && !nowCanon && this.canonLine.length > 0) {
-      this.tryFlushCanonLine();
+      this.flushCanonLineToRaw();
     }
     this.readiness.notify();
+  }
+
+  private flushCanonLineToRaw(): void {
+    const pending = new Uint8Array(this.canonLine);
+    this.canonLine.length = 0;
+    const tail = this.slaveInputQueue[this.slaveInputQueue.length - 1];
+    if (this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS && tail && !tail.eof) {
+      const combined = new Uint8Array(tail.data.byteLength - tail.offset + pending.byteLength);
+      combined.set(tail.data.subarray(tail.offset), 0);
+      combined.set(pending, tail.data.byteLength - tail.offset);
+      tail.data = combined;
+      tail.offset = 0;
+      this.slaveInputBytes += pending.byteLength;
+      return;
+    }
+    this.enqueueSlaveItem(pending, false);
   }
 
   setWinsize(size: PtyWinsize): void {
@@ -212,6 +228,12 @@ export class KernelPtyPair {
   attachSession(sid: number, pgid: number): void {
     this.sessionId = sid;
     this.foregroundPgid = pgid;
+  }
+
+  detachSession(sid: number): void {
+    if (this.sessionId !== sid) return;
+    this.sessionId = 0;
+    this.foregroundPgid = 0;
   }
 
   hasMasterWriteSpace(): boolean {
@@ -420,7 +442,10 @@ export class KernelPtyPair {
     if (this.canonLine.length >= MAX_CANON_LINE_BYTES - 1) {
       return true;
     }
-    if (this.slaveInputBytes + this.canonLine.length + 2 > DEFAULT_PTY_RING_CAPACITY) {
+    if (
+      this.slaveInputBytes + this.canonLine.length + 2 > DEFAULT_PTY_RING_CAPACITY ||
+      this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS
+    ) {
       return false;
     }
     this.canonLine.push(b);

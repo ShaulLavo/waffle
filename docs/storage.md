@@ -98,10 +98,10 @@ Import idle workspace administration from `@waffle-os/runtime/workspaces` on lan
 
 - `listWorkspaceNames("fast")` returns discovery candidates, including names whose native connection is busy or unreadable, so a UI can show live-tab badges or recovery actions.
 - `storedWorkspaces("fast")` validates FAST storage and returns only currently readable, idle workspace names.
-- `openIdleWorkspace(selection, options)` opens a read-only handle (`IdleWorkspace`, `status: "open"`) or, with `{ writable: true }` / `{ writable: true, create: "new" }`, a lock-held `WritableIdleWorkspace` under both IndexedDB and OPFS exclusive claims. The result can also be `"busy"`, `"missing"`, `"exists"` (for a create collision), or `{ status: "unreadable", error }`.
+- `openIdleWorkspace(selection, options)` opens a read-only handle (`IdleWorkspace`, `status: "open"`) or, with `{ writable: true }` / `{ writable: true, create: "new" }`, a lock-held `WritableIdleWorkspace` under both IndexedDB and OPFS exclusive claims by default (`scope: "all"`). Pass `scope: "indexeddb"` for IndexedDB-only fast-mode callers (for example in browser contexts where OPFS is unavailable): that skips OPFS claim and same-name OPFS collision checks and leaves any same-name OPFS directory untouched. The result can also be `"busy"`, `"missing"`, `"exists"` (for a create collision), or `{ status: "unreadable", error }`.
 - `exportWorkspaceRecovery()` streams raw IndexedDB records from a verified unreadable workspace and leaves the stored workspace intact.
 - `deleteUnreadableWorkspace(selection, { scope })` takes a fresh claim and checks that the workspace is still unreadable (`INVALID_VFS_FORMAT`) before removing it. It defaults to IndexedDB only; pass `scope: "all"` to include named OPFS storage.
-- `deleteWorkspace(selection, { beforeDelete, signal, openTimeoutMs })` claims both stores before running `beforeDelete`, removes OPFS first and then IndexedDB, and returns `{ status: "queued", settled }` if an external raw connection blocks native deletion while claims stay held.
+- `deleteWorkspace(selection, { beforeDelete, signal, openTimeoutMs, scope })` defaults to `scope: "all"`, claiming both stores before running `beforeDelete`, removing OPFS first and then IndexedDB, and returning `{ status: "queued", settled }` if an external raw connection blocks native deletion while claims stay held. Pass `scope: "indexeddb"` for IndexedDB-only fast-mode callers to claim and delete only IndexedDB (still returning `{ status: "queued", settled }` on native blocking, while leaving any same-name OPFS directory intact).
 
 ```ts
 import { listWorkspaceNames, openIdleWorkspace } from "@waffle-os/runtime/workspaces";
@@ -129,7 +129,7 @@ for (const name of await listWorkspaceNames("fast")) {
 
 Read-only handles do not create, upgrade, or repair storage. Opening and reading use only readonly transactions, allocate no epoch or file identity, and perform no migration, garbage collection, or recovery commit. A legacy or recovered tree is inspected in place, including when the origin refuses new writes. Payload corruption is reported when its bytes are read.
 
-To create a workspace under an exclusive claim, pass `{ writable: true, create: "new" }`. The returned `WritableIdleWorkspace` can populate and flush it before releasing the claim, or call `delete()` to roll back under both claims.
+To create a workspace under an exclusive claim, pass `{ writable: true, create: "new" }` (default `scope: "all"` claims both stores; `scope: "indexeddb"` claims only IndexedDB and skips OPFS collision checks). The returned `WritableIdleWorkspace` can populate and flush it before releasing the claim, or call `delete()` to roll back under the handle's existing claims.
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";

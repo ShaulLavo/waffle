@@ -19,6 +19,7 @@ export {
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_RDONLY,
   STATUS_FLAG_RDWR,
+  STATUS_FLAG_SYNC,
   STATUS_FLAG_WRONLY,
   createKernelPipe,
   type AncillaryDescriptor,

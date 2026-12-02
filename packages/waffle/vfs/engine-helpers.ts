@@ -9,7 +9,12 @@ import {
   computeCreationAttributes,
 } from "./permissions.js";
 import type { ProcfsDriver } from "./procfs.js";
-import { verifyAnchorChain, type EntryAnchor, type RootedRegistration } from "./rooted.js";
+import {
+  compactLinkChainTag,
+  verifyAnchorChain,
+  type EntryAnchor,
+  type RootedRegistration,
+} from "./rooted.js";
 import { TmpfsDriver, type TmpfsBudget } from "./tmpfs.js";
 import {
   ROOT_CALLER,
@@ -374,12 +379,9 @@ export async function createFileInMissingParent(params: {
     parentInode: params.parent.ino,
     name: params.leaf,
   });
-  const entryVersion = params.linkChainTag
-    ? `${applied.entryVersion!}${params.linkChainTag}`
-    : applied.entryVersion!;
+  const entryVersion = `${applied.entryVersion!}${compactLinkChainTag(params.linkChainTag)}`;
   return { inode: created, entryVersion };
 }
-
 /** Create an intermediate directory during recursive `mkdir -p` walk. */
 export async function createIntermediateDirectory(params: {
   readonly mountId: MountId;
@@ -563,7 +565,6 @@ export function applySymlinkTarget<M extends WalkableMountNode>(
   }
   return { nextMount, nextInode, trailingSlash: linkParsed.trailingSlash };
 }
-
 /** Traverse stacked child mounts attached to `inode`, enforcing confinement and loop bounds. */
 export async function traverseMountedChildren<
   M extends WalkableMountNode & {

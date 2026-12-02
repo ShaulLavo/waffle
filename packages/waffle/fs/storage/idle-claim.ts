@@ -213,13 +213,13 @@ export function inspectIdle<T>(
 export function inspectAndDelete<T extends Removed | "readable">(
   name: string,
   scope: Scope,
-  options: IdleInspectionOptions,
+  options: IdleInspectionOptions & { readonly busyOnBlock?: boolean },
   work: (inspection: IdleInspection, blocked: () => void) => Promise<T>,
 ): Promise<DeleteWorkspaceResult | T> {
   const outcome = Promise.withResolvers<DeleteWorkspaceResult | T>();
   const { ready, completion } = startInspection(name, scope, options, (inspection) =>
     work(inspection, () => {
-      if (scope === "indexeddb") return outcome.resolve("busy");
+      if (options.busyOnBlock) return outcome.resolve("busy");
       outcome.resolve(queuedDeletion(completion.then(assertRemoved)));
     }),
   );

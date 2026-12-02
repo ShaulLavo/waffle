@@ -147,7 +147,9 @@ class IdleOwner<V extends IdleView = IdleView> implements IdleWorkspace {
     return this.removeStorage();
   }
 
-  protected removeStorage(options: DeleteWorkspaceOptions = {}): Promise<IdleDeleteResult> {
+  protected removeStorage(
+    options: Omit<DeleteWorkspaceOptions, "scope"> = {},
+  ): Promise<IdleDeleteResult> {
     if (this.closing) return Promise.reject(new Error("Idle workspace is closed"));
     const deletion = deleteFromHandle(async (blocked) => {
       await this.finish(async () => {
@@ -166,7 +168,7 @@ class IdleOwner<V extends IdleView = IdleView> implements IdleWorkspace {
 
   private async finish(
     remove?: () => Promise<void>,
-    options?: DeleteWorkspaceOptions,
+    options?: Omit<DeleteWorkspaceOptions, "scope">,
   ): Promise<void> {
     const failures: unknown[] = [];
     let connectionClosed = false;
@@ -259,7 +261,7 @@ class WritableIdleOwner extends IdleOwner<WritableView> implements WritableIdleW
     return this.run(({ backend }) => backend.flush(undefined, this.signal));
   }
 
-  delete(options?: DeleteWorkspaceOptions): Promise<IdleDeleteResult> {
+  delete(options?: Omit<DeleteWorkspaceOptions, "scope">): Promise<IdleDeleteResult> {
     if (!this.created)
       return Promise.reject(new TypeError("Full rollback requires a create-new workspace"));
     return this.removeStorage(options);
@@ -481,7 +483,8 @@ export function openIdle(
   name: string,
   options: OpenIdleWorkspaceOptions,
 ): Promise<OpenIdleWorkspaceResult<boolean>> {
-  return inspectIdle(name, options.writable ? "all" : "indexeddb", options, async (inspection) => {
+  const scope = options.writable ? (options.scope ?? "all") : "indexeddb";
+  return inspectIdle(name, scope, options, async (inspection) => {
     try {
       return options.create === "new"
         ? await openNew(name, options, inspection)

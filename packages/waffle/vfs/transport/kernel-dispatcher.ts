@@ -307,9 +307,6 @@ export class VfsKernelDispatcher {
 
   /** Retire all lanes bound to `pid`, mark the process exited, release POSIX locks, and close all FDs. */
   async closeProcess(pid: number): Promise<void> {
-    for (const state of Array.from(this.attached.values())) {
-      if (state.pid === pid) this.retireLaneState(state, true);
-    }
     await this.processTable.exitProcess(pid);
   }
 
@@ -1036,62 +1033,70 @@ export class VfsKernelDispatcher {
     this.finishOk(state, 0n, 0);
   }
 
+  private async withDualParentRoots(
+    pid: number,
+    caller: CallerContext,
+    fromBytes: Uint8Array,
+    toBytes: Uint8Array,
+    fn: (
+      fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
+      toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
+    ) => Promise<void>,
+  ): Promise<void> {
+    let fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let bodyErr: unknown;
+    let hasBodyErr = false;
+    try {
+      await this.processTable.withCwdRef(pid, async (cwd) => {
+        fromRes = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
+        toRes = await this.engine.openParentRootForPath(toBytes, caller, cwd);
+      });
+      if (fromRes!.mountId !== toRes!.mountId) {
+        throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+      }
+      await fn(fromRes!, toRes!);
+    } catch (err) {
+      hasBodyErr = true;
+      bodyErr = err;
+    }
+    const closeResults = await Promise.allSettled([
+      toRes ? toRes.parentRoot.close() : Promise.resolve(),
+      fromRes ? fromRes.parentRoot.close() : Promise.resolve(),
+    ]);
+    if (hasBodyErr) throw bodyErr;
+    const failedClose = closeResults.find((r) => r.status === "rejected");
+    if (failedClose?.status === "rejected") throw failedClose.reason;
+  }
+
   private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    await this.processTable.withCwdRef(state.pid, async (cwd) => {
-      const fromRes = await this.engine.openParentRootForPath(
-        req.payload.subarray(0, split),
-        req.caller,
-        cwd,
-      );
-      try {
-        const toRes = await this.engine.openParentRootForPath(
-          req.payload.subarray(split),
-          req.caller,
-          cwd,
-        );
-        try {
-          if (fromRes.mountId !== toRes.mountId)
-            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-          await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
-            noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
-            exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
-          });
-        } finally {
-          await toRes.parentRoot.close();
-        }
-      } finally {
-        await fromRes.parentRoot.close();
-      }
-    });
+    await this.withDualParentRoots(
+      state.pid,
+      req.caller,
+      req.payload.subarray(0, split),
+      req.payload.subarray(split),
+      async (fromRes, toRes) => {
+        await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
+          noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
+          exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
+        });
+      },
+    );
     this.finishOk(state, 0n, 0);
   }
 
   private async handleLink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    await this.processTable.withCwdRef(state.pid, async (cwd) => {
-      const srcRes = await this.engine.openParentRootForPath(
-        req.payload.subarray(0, split),
-        req.caller,
-        cwd,
-      );
-      try {
-        const dstRes = await this.engine.openParentRootForPath(
-          req.payload.subarray(split),
-          req.caller,
-          cwd,
-        );
-        try {
-          if (srcRes.mountId !== dstRes.mountId)
-            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-          await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
-        } finally {
-          await dstRes.parentRoot.close();
-        }
-      } finally {
-        await srcRes.parentRoot.close();
-      }
-    });
+    await this.withDualParentRoots(
+      state.pid,
+      req.caller,
+      req.payload.subarray(0, split),
+      req.payload.subarray(split),
+      async (srcRes, dstRes) => {
+        await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
+      },
+    );
     this.finishOk(state, 0n, 0);
   }
 

@@ -26,6 +26,11 @@ const MAX_REVISION_BATCH_PAGES = 64;
 
 let nextFdId = 1n;
 
+/** Allocate a globally unique descriptor slot ID shared by direct OFDs and canonical FD tables. */
+export function allocateFdSlotId(): bigint {
+  return nextFdId++;
+}
+
 export interface LockHolderOverride {
   readonly pid: number;
   readonly fdId: bigint;
@@ -38,6 +43,7 @@ export interface VfsOpenFile {
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
   readonly append: boolean;
+  readonly syncOnWrite: boolean;
   readonly ptyHandle?: DevfsPtyHandle;
   setAppend(value: boolean): void;
   stat(): Promise<InodeStat>;
@@ -272,6 +278,9 @@ export function createOpenFileHandle(
     access: shared.access,
     get append(): boolean {
       return shared.append;
+    },
+    get syncOnWrite(): boolean {
+      return shared.syncOnWrite;
     },
     ...(shared.ptyHandle ? { ptyHandle: shared.ptyHandle } : {}),
     setAppend: (value: boolean) => {

@@ -59,8 +59,12 @@ export interface FileStageHandle {
 export interface StageCommitOptions {
   readonly exclusive?: boolean;
   readonly expectEntry?: EntryVersion;
+  readonly ifSize?: bigint;
+  readonly ifSingleLink?: boolean;
+  readonly sealed?: boolean;
   readonly opId?: string;
   readonly fingerprint?: Uint8Array;
+  readonly linkChainTag?: string;
 }
 
 export interface DiskfsStageHost {
@@ -149,6 +153,9 @@ export function computeStageBindingDigest(
     hashLengthPrefixedString(h, options.expectEntry.entry);
     hashLengthPrefixedString(h, options.expectEntry.content);
     hashLengthPrefixedString(h, options.expectEntry.metadata);
+  }
+  if (options.linkChainTag) {
+    hashLengthPrefixedString(h, options.linkChainTag);
   }
   hashU64(h, stage.size);
   h.update(stage.contentHash.digest());
@@ -309,6 +316,17 @@ export async function applyStageCommitMutations(
   if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with staged file");
   }
+  if (options.ifSize !== undefined || options.ifSingleLink) {
+    const existingNode = existingRaw
+      ? await host.requireInode(decodeDirEntry(existingRaw).targetIno)
+      : undefined;
+    if (options.ifSize !== undefined && (!existingNode || existingNode.size !== options.ifSize)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target file size mismatch (ifSize)");
+    }
+    if (options.ifSingleLink && existingNode && existingNode.nlink > 1n) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Target has multiple hardlinks (ifSingleLink)");
+    }
+  }
 
   const node = await host.requireInode(stage.inode);
   // Do NOT clear stage.tailUsed until after commitFileStage succeeds so rollback keeps tail intact!
@@ -328,6 +346,7 @@ export async function applyStageCommitMutations(
 
   node.size = stage.size;
   node.nlink = 1n;
+  if (options.sealed) node.inodeSealed = true;
   const now = nowNs();
   node.mtimeNs = now;
   node.ctimeNs = now;
@@ -347,9 +366,10 @@ export async function applyStageCommitMutations(
   host.onStageRemoved();
   const mutSeq = host.nextMutationSeq();
   const record = host.toRecord(node);
+  const bareEntry = host.formatEntryVersion(parentIno, entrySeq);
   const entryVersion: EntryVersion = {
     file: record.fileIdentity,
-    entry: host.formatEntryVersion(parentIno, entrySeq),
+    entry: options.linkChainTag ? `${bareEntry}${options.linkChainTag}` : bareEntry,
     content: record.contentVersion,
     metadata: record.metadataVersion,
   };
@@ -457,7 +477,7 @@ async function writeStageDataBlock(
   host.markDirty();
 }
 
-async function recordStageReceipt(
+export async function recordOperationReceipt(
   host: DiskfsStageHost,
   opId: string,
   fingerprint: Uint8Array,
@@ -465,18 +485,12 @@ async function recordStageReceipt(
   targetIno: InodeId,
   mutationSeq: bigint,
   entryVersion: EntryVersion,
+  effect: "published" | "detached-tree" = "published",
 ): Promise<void> {
   const key = encodeOpIdKey(opId);
   const existing = await host.btree.get(host.roots.receipts, key);
   if (existing) {
-    const rec = decodeReceipt(existing);
-    if (
-      !bytesEqual(rec.fingerprint, fingerprint) ||
-      !bytesEqual(rec.bindingDigest, bindingDigest)
-    ) {
-      throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId fingerprint mismatch");
-    }
-    return;
+    throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId already committed");
   }
   host.roots.receipts = await host.btree.put(
     host.roots.receipts,
@@ -488,6 +502,28 @@ async function recordStageReceipt(
       fingerprint,
       bindingDigest,
       entryVersion,
+      effect,
     }),
+  );
+}
+
+async function recordStageReceipt(
+  host: DiskfsStageHost,
+  opId: string,
+  fingerprint: Uint8Array,
+  bindingDigest: Uint8Array,
+  targetIno: InodeId,
+  mutationSeq: bigint,
+  entryVersion: EntryVersion,
+): Promise<void> {
+  return recordOperationReceipt(
+    host,
+    opId,
+    fingerprint,
+    bindingDigest,
+    targetIno,
+    mutationSeq,
+    entryVersion,
+    "published",
   );
 }

@@ -1,6 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
-import type { VfsOpenFile } from "../ofd.js";
+import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import type { ReadOnlyResourceRoot } from "../rooted.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import type { KernelMemfd } from "./shm.js";
@@ -32,6 +32,7 @@ export const STATUS_FLAG_WRONLY = 0x1;
 export const STATUS_FLAG_RDWR = 0x2;
 export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
+export const STATUS_FLAG_SYNC = 0x101000;
 
 export const MAX_OPEN_FDS_PER_PROCESS = 4096;
 export const PIPE_BUF = 4096;
@@ -193,7 +194,6 @@ export type CanonicalOfdResource =
     };
 
 let nextCanonicalOfdId = 1n;
-let nextFdSlotId = 1n;
 
 /**
  * Refcounted kernel Open File Description (OFD) shared across `dup`, `fork`, and `SCM_RIGHTS`
@@ -428,7 +428,7 @@ export class ProcessFdTable {
         if (options?.retain) ofd.retain();
         this.entries.set(fd, {
           fd,
-          slotId: nextFdSlotId++,
+          slotId: allocateFdSlotId(),
           ofd,
           cloexec: Boolean(options?.cloexec),
           rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -462,23 +462,32 @@ export class ProcessFdTable {
     }
   }
 
+  /** Atomically reserve two free descriptor slots, throwing `EMFILE` when fewer than 2 exist. */
+  reservePair(): readonly [FdSlotReservation, FdSlotReservation] {
+    if (this.entries.size + this.reserved.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
+    }
+    const slotA = this.reserveSlot(0);
+    if (slotA.fd + 1 >= MAX_OPEN_FDS_PER_PROCESS) {
+      slotA.release();
+      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
+    }
+    try {
+      const slotB = this.reserveSlot(slotA.fd + 1);
+      return [slotA, slotB];
+    } catch (err) {
+      slotA.release();
+      throw err;
+    }
+  }
+
   /** Atomically install two new OFDs (e.g. `pipe`, `socketpair`), preventing partial FD leaks on `EMFILE`. */
   installPair(
     ofdA: CanonicalOfd,
     ofdB: CanonicalOfd,
     options?: { readonly cloexec?: boolean; readonly rights?: bigint },
   ): readonly [number, number] {
-    if (this.entries.size + this.reserved.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
-    }
-    const slotA = this.reserveSlot(0);
-    let slotB: FdSlotReservation;
-    try {
-      slotB = this.reserveSlot(slotA.fd + 1);
-    } catch (err) {
-      slotA.release();
-      throw err;
-    }
+    const [slotA, slotB] = this.reservePair();
     const cloexec = Boolean(options?.cloexec);
     const rights = options?.rights ?? FD_RIGHTS_ALL;
     return [slotA.commit(ofdA, { cloexec, rights }), slotB.commit(ofdB, { cloexec, rights })];
@@ -504,7 +513,7 @@ export class ProcessFdTable {
     const prev = this.entries.get(targetFd);
     this.entries.set(targetFd, {
       fd: targetFd,
-      slotId: nextFdSlotId++,
+      slotId: allocateFdSlotId(),
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -566,8 +575,9 @@ export class ProcessFdTable {
     const ofd = this.require(fd).ofd;
     let flags = accessStatusBits(ofd);
     if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK;
-    if (ofd.resource.kind === "vfs" && ofd.resource.file.append) {
-      flags |= STATUS_FLAG_APPEND;
+    if (ofd.resource.kind === "vfs") {
+      if (ofd.resource.file.append) flags |= STATUS_FLAG_APPEND;
+      if (ofd.resource.file.syncOnWrite) flags |= STATUS_FLAG_SYNC;
     }
     return flags;
   }
@@ -639,7 +649,7 @@ export class ProcessFdTable {
       entry.ofd.retain();
       child.entries.set(entry.fd, {
         fd: entry.fd,
-        slotId: nextFdSlotId++,
+        slotId: allocateFdSlotId(),
         ofd: entry.ofd,
         cloexec: entry.cloexec,
         rights: entry.rights,
@@ -697,7 +707,7 @@ export class ProcessFdTable {
     if (options?.installResource && installedFd !== undefined) {
       this.entries.set(installedFd, {
         fd: installedFd,
-        slotId: nextFdSlotId++,
+        slotId: allocateFdSlotId(),
         ofd: options.installResource.ofd,
         cloexec: false,
         rights: options.installResource.rights,
@@ -706,10 +716,18 @@ export class ProcessFdTable {
     return { detached: toDetach, installedFd };
   }
 
-  /** Release entries detached by `commitExecFds()` (POSIX close-any locks + OFD drops). */
+  /** Release entries detached by `commitExecFds()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
   async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
+    // Pass 1: cancel waiters for the entire detached batch BEFORE any POSIX lock release can wake them!
     for (const entry of entries) {
-      await this.releaseEntry(entry);
+      this.cancelWaitersForEntry(entry);
+    }
+    // Pass 2: synchronously release POSIX locks for every detached entry BEFORE the first await!
+    for (const entry of entries) {
+      this.releasePosixLocksForEntry(entry);
+    }
+    for (const entry of entries) {
+      await entry.ofd.drop();
     }
   }
 
@@ -727,12 +745,18 @@ export class ProcessFdTable {
     await this.releaseEntry(entry);
   }
 
-  /** Close all descriptors on process exit and release all POSIX record locks held by this pid. */
-  async closeAll(): Promise<void> {
+  /** Synchronously detach all descriptors and release all PID-scoped POSIX locks before yielding on exit. */
+  detachAllForExit(): ProcessFdEntry[] {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
     this.locks?.releaseAllForProcess(this.pid);
+    return all;
+  }
+
+  /** Close all descriptors on process exit and release all POSIX record locks held by this pid. */
+  async closeAll(): Promise<void> {
+    const all = this.detachAllForExit();
     for (const entry of all) {
       await entry.ofd.drop();
     }
@@ -755,7 +779,17 @@ export class ProcessFdTable {
     return fd;
   }
 
-  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+  private cancelWaitersForEntry(entry: ProcessFdEntry): void {
+    if (this.locks && entry.ofd.resource.kind === "vfs") {
+      const f = entry.ofd.resource.file;
+      this.locks.cancelWaitersForFdSlot(
+        { fsId: f.fsId, ino: f.inode },
+        { pid: this.pid, ofdId: f.ofdId, fdId: entry.slotId },
+      );
+    }
+  }
+
+  private releasePosixLocksForEntry(entry: ProcessFdEntry): void {
     // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this pid on that inode,
     // and cancels any blocked waiter registered by this exact FD slot!
     if (this.locks && entry.ofd.resource.kind === "vfs") {
@@ -765,6 +799,10 @@ export class ProcessFdTable {
         { pid: this.pid, ofdId: f.ofdId, fdId: entry.slotId },
       );
     }
+  }
+
+  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+    this.releasePosixLocksForEntry(entry);
     await entry.ofd.drop();
   }
 }

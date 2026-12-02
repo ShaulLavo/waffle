@@ -197,6 +197,77 @@ async function refuseUncertainOpfs(
   }
 }
 
+async function allowIndexedDbScopeWithoutOpfs(name: string): Promise<void> {
+  await rejects(
+    openIdleWorkspace(selected(name), {
+      writable: true,
+      create: "new",
+      scope: "invalid" as "indexeddb",
+    }),
+    /Workspace storage scope/,
+  );
+  await rejects(
+    deleteWorkspace(selected(name), { scope: "invalid" as "indexeddb" }),
+    /Workspace storage scope/,
+  );
+  let hook = false;
+  await withOpfsInspectionFailure(async () => {
+    const created = await openIdleWorkspace(selected(name), {
+      writable: true,
+      create: "new",
+      scope: "indexeddb",
+    });
+    assert(
+      typeof created === "object" && created.status === "open",
+      "indexeddb create succeeds without OPFS",
+    );
+    try {
+      await created.writeFile("/hello.txt", "indexeddb-only");
+      await created.flush();
+    } finally {
+      await created.close();
+    }
+    const existing = await openIdleWorkspace(selected(name), {
+      writable: true,
+      create: false,
+      scope: "indexeddb",
+    });
+    assert(
+      typeof existing === "object" && existing.status === "open",
+      "indexeddb reopen succeeds without OPFS",
+    );
+    try {
+      assert((await existing.readText("/hello.txt")) === "indexeddb-only", "written file persists");
+    } finally {
+      await existing.close();
+    }
+    const deleted = await deleteWorkspace(selected(name), {
+      scope: "indexeddb",
+      beforeDelete: () => {
+        hook = true;
+      },
+    });
+    const settled = typeof deleted === "object" ? await deleted.settled : deleted;
+    assert(settled === "deleted", "indexeddb delete succeeds without OPFS");
+    assert(hook, "beforeDelete ran under indexeddb scope");
+
+    // Mutating options.scope synchronously after invocation cannot downgrade a captured "all" claim.
+    const mutableCreate: {
+      writable: true;
+      create: "new";
+      scope: "indexeddb" | "all";
+    } = { writable: true, create: "new", scope: "all" };
+    const createAttempt = openIdleWorkspace(selected(name), mutableCreate);
+    mutableCreate.scope = "indexeddb";
+    await rejects(createAttempt, /OPFS inspect/);
+
+    const mutableDelete: { scope: "indexeddb" | "all" } = { scope: "all" };
+    const deleteAttempt = deleteWorkspace(selected(name), mutableDelete);
+    mutableDelete.scope = "indexeddb";
+    await rejects(deleteAttempt, /OPFS inspect/);
+  });
+}
+
 export function idleOwnershipCases(allocation?: StorageAllocationHooks): StorageContractCase[] {
   return [
     { label: "similar foreign schema has no recovery authority", run: rejectForeignOwnership },
@@ -205,6 +276,10 @@ export function idleOwnershipCases(allocation?: StorageAllocationHooks): Storage
     {
       label: "uncertain OPFS blocks create and delete",
       run: (name) => refuseUncertainOpfs(name, allocation),
+    },
+    {
+      label: "indexeddb scope creates, reopens, and deletes without inspecting OPFS",
+      run: allowIndexedDbScopeWithoutOpfs,
     },
   ];
 }

@@ -164,6 +164,49 @@ export type WatchBatch =
   | { readonly kind: "durable"; readonly receipt: CommitReceipt }
   | { readonly kind: "gap"; readonly reason: "overflow" | "reopened" | "replaced" };
 
+export interface RootedCommonOperations {
+  readonly volume: VolumeId;
+  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat>;
+  readFile(
+    path: BytePath,
+    options?: { readonly maxBytes?: number },
+  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>;
+  mkdir(
+    path: BytePath,
+    options?: { readonly mode?: number; readonly recursive?: boolean },
+  ): Promise<void>;
+  link(existing: BytePath, destination: BytePath): Promise<void>;
+  symlink(target: BytePath, destination: BytePath): Promise<void>;
+  readlink(path: BytePath): Promise<Uint8Array>;
+  chmod(
+    path: BytePath,
+    mode: number,
+    options?: { readonly ifVersion?: EntryVersion },
+  ): Promise<EntryVersion>;
+  setTimes(
+    path: BytePath,
+    times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
+    options?: { readonly follow?: boolean },
+  ): Promise<void>;
+  rename(
+    from: BytePath,
+    to: BytePath,
+    options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
+  ): Promise<void>;
+  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
+  rmdir(path: BytePath): Promise<void>;
+  readdir(
+    path: BytePath,
+    options?: { readonly pageEntries?: number },
+  ): AsyncIterable<readonly DirectoryEntry[]>;
+  watch(options?: {
+    readonly recursive?: boolean;
+    readonly signal?: AbortSignal;
+  }): AsyncIterable<WatchBatch>;
+  sync(): Promise<SyncResult>;
+  close(): Promise<void>;
+}
+
 export interface ContentRoot {
   readonly inode: InodeId;
   readonly contentVersion: ContentVersion;

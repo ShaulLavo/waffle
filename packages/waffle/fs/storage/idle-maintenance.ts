@@ -42,10 +42,11 @@ export function deleteIdle(
   name: string,
   options: DeleteOptions & { readonly unreadableOnly?: boolean },
 ): Promise<DeleteUnreadableResult> {
+  const scope = options.scope ?? "indexeddb";
   return inspectAndDelete(
     name,
-    options.scope ?? "indexeddb",
-    options,
+    scope,
+    { ...options, busyOnBlock: Boolean(options.unreadableOnly) && scope === "indexeddb" },
     async (inspection, blocked) => {
       const database = await inspection.openDatabase();
       let indexeddb = false;

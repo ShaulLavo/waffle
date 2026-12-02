@@ -26,8 +26,8 @@ export interface KernelProcessState {
   readonly pid: number;
   readonly ppid: number;
   readonly incarnation: bigint;
-  pgid: number;
-  sid: number;
+  readonly pgid: number;
+  readonly sid: number;
   generation: bigint;
   comm: string;
   cmdline: Uint8Array;
@@ -89,6 +89,9 @@ export class KernelProcessTable {
   readonly sockets = new UnixSocketRegistry();
 
   private readonly processes = new Map<number, KernelProcessState>();
+  private readonly sessionCtty = new Map<number, number>();
+  private readonly liveSidCounts = new Map<number, number>();
+  private readonly livePgidCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
   private nextIncarnation = 1n;
@@ -120,10 +123,7 @@ export class KernelProcessTable {
   }
 
   createProcess(options: CreateProcessOptions): KernelProcessState {
-    const existing = this.processes.get(options.pid);
-    if (existing?.alive) {
-      throw new VfsErrnoError(Errno.EEXIST, `Process ${options.pid} already exists`);
-    }
+    this.assertPidAvailable(options.pid);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
       pid: options.pid,
@@ -147,6 +147,7 @@ export class KernelProcessTable {
       alive: true,
     };
     this.processes.set(options.pid, proc);
+    this.incrementLiveGroupCounts(proc.sid, proc.pgid);
     return proc;
   }
 
@@ -204,6 +205,7 @@ export class KernelProcessTable {
   setControllingTerminal(pid: number, ptyId: number | undefined): void {
     const proc = this.requireProcess(pid);
     if (ptyId === undefined) {
+      if (proc.pid === proc.sid) this.sessionCtty.delete(proc.sid);
       proc.cttyPtyId = undefined;
       return;
     }
@@ -213,7 +215,8 @@ export class KernelProcessTable {
         "Only a session leader can acquire a controlling terminal",
       );
     }
-    if (proc.cttyPtyId !== undefined && proc.cttyPtyId !== ptyId) {
+    const existingCtty = this.getControllingPtyId(pid);
+    if (existingCtty !== undefined && existingCtty !== ptyId) {
       throw new VfsErrnoError(Errno.EPERM, "Process already has a controlling terminal");
     }
     const pair = this.ptyManager.getPair(ptyId);
@@ -224,7 +227,12 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.EPERM, "Terminal is already owned by another session");
     }
     pair.attachSession(proc.sid, proc.pgid);
-    proc.cttyPtyId = ptyId;
+    this.sessionCtty.set(proc.sid, ptyId);
+    for (const member of this.processes.values()) {
+      if (member.alive && member.sid === proc.sid) {
+        member.cttyPtyId = ptyId;
+      }
+    }
   }
 
   /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & live group membership. */
@@ -255,7 +263,8 @@ export class KernelProcessTable {
 
   getControllingPtyId(pid: number): number | undefined {
     const proc = this.processes.get(pid);
-    return proc?.alive ? proc.cttyPtyId : undefined;
+    if (!proc || !proc.alive) return undefined;
+    return this.sessionCtty.get(proc.sid) ?? proc.cttyPtyId;
   }
 
   /** Run an async VFS operation with a pinned reference to `pid`'s inode-bound `cwd`. */
@@ -265,15 +274,28 @@ export class KernelProcessTable {
   ): Promise<T> {
     const proc = this.requireProcess(pid);
     const pinned = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let bodyErr: unknown;
+    let hasBodyErr = false;
+    let result!: T;
     try {
-      return await fn(pinned);
-    } finally {
-      if (pinned) await this.engine.releaseRetainedDirectory(pinned);
+      result = await fn(pinned);
+    } catch (err) {
+      hasBodyErr = true;
+      bodyErr = err;
     }
+    if (pinned) {
+      try {
+        await this.engine.releaseRetainedDirectory(pinned);
+      } catch (releaseErr) {
+        if (!hasBodyErr) throw releaseErr;
+      }
+    }
+    if (hasBodyErr) throw bodyErr;
+    return result;
   }
 
   /** Change process current working directory by retaining the verified directory `(mountId, ino)`. */
-  async chdir(pid: number, path: BytePath): Promise<Uint8Array> {
+  async chdir(pid: number, path: BytePath): Promise<void> {
     const proc = this.requireProcess(pid);
     const raw = encodeBytePath(path);
     const nextRef = await this.withCwdRef(pid, (cwd) =>
@@ -286,9 +308,8 @@ export class KernelProcessTable {
     const prevRef = proc.cwdRef;
     proc.cwdRef = nextRef;
     if (prevRef) {
-      await this.engine.releaseRetainedDirectory(prevRef);
+      await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
     }
-    return this.engine.reconstructRetainedDirPath(nextRef, proc.caller);
   }
 
   /** Reconstruct the current canonical absolute pathname of `pid`'s retained working directory. */
@@ -352,10 +373,7 @@ export class KernelProcessTable {
    */
   async forkProcess(parentPid: number, childPid: number): Promise<KernelProcessState> {
     const parent = this.requireProcess(parentPid);
-    const existing = this.processes.get(childPid);
-    if (existing?.alive) {
-      throw new VfsErrnoError(Errno.EEXIST, `Child pid ${childPid} already exists`);
-    }
+    this.assertPidAvailable(childPid);
     const childCaller = cloneCaller(parent.caller, childPid);
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     let childExeLease: CapturedImageLease | undefined;
@@ -391,6 +409,7 @@ export class KernelProcessTable {
         alive: true,
       };
       this.processes.set(childPid, child);
+      this.incrementLiveGroupCounts(child.sid, child.pgid);
       return child;
     } catch (err) {
       if (childImageBinding) await childImageBinding.release().catch(() => {});
@@ -419,6 +438,9 @@ export class KernelProcessTable {
     },
   ): Promise<number | undefined> {
     const proc = this.requireProcess(pid);
+    // Validate & encode all incoming metadata BEFORE mutating FDs or process state!
+    const nextCmdline = encodeCmdline(next.cmdline);
+    const nextExePath = encodeBytePath(next.exePath);
     const { detached, installedFd } = proc.fds.commitExecFds({
       ...(proc.resourceOfd ? { removeOfd: proc.resourceOfd } : {}),
       ...(next.resourceOfd
@@ -435,8 +457,8 @@ export class KernelProcessTable {
     const prevLease = proc.exeLease;
     proc.generation = this.nextGeneration++;
     proc.comm = next.comm;
-    proc.cmdline = encodeCmdline(next.cmdline);
-    proc.exePath = encodeBytePath(next.exePath);
+    proc.cmdline = nextCmdline;
+    proc.exePath = nextExePath;
     proc.imageBinding = next.imageBinding;
     proc.resourceOfd = next.resourceOfd;
     proc.exeLease = next.imageBinding ? undefined : next.exeLease;
@@ -451,14 +473,17 @@ export class KernelProcessTable {
   }
 
   /**
-   * K6 process exit: mark exited, notify attached lanes immediately, wake parked waits,
-   * release `cwdRef`, `exeLease`, ALL POSIX record locks held by `pid`, drop every FD,
-   * and release executable image bindings.
+   * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs, clear
+   * image/resource state, and release session controlling-terminal ownership when the last
+   * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
   async exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) return;
     proc.alive = false;
+    this.decrementLiveGroupCounts(proc.sid, proc.pgid);
+    const detachedFds = proc.fds.detachAllForExit();
+    this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
     }
@@ -470,12 +495,14 @@ export class KernelProcessTable {
     proc.cwdRef = undefined;
     const exeLease = proc.exeLease;
     proc.exeLease = undefined;
-    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
-    if (exeLease) await this.engine.releaseImageLease(exeLease).catch(() => {});
-    await proc.fds.closeAll();
     const binding = proc.imageBinding;
     proc.imageBinding = undefined;
     proc.resourceOfd = undefined;
+    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
+    if (exeLease) await this.engine.releaseImageLease(exeLease).catch(() => {});
+    for (const entry of detachedFds) {
+      await entry.ofd.drop();
+    }
     if (binding) await binding.release().catch(() => {});
   }
 
@@ -544,7 +571,45 @@ export class KernelProcessTable {
     };
   }
 
+  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
+  private assertPidAvailable(pid: number): void {
+    const existing = this.processes.get(pid);
+    if (existing?.alive) {
+      throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
+    }
+    if (this.liveSidCounts.has(pid) || this.livePgidCounts.has(pid)) {
+      throw new VfsErrnoError(
+        Errno.EEXIST,
+        `PID ${pid} is reserved while active session or process group members remain`,
+      );
+    }
+  }
+
+  private incrementLiveGroupCounts(sid: number, pgid: number): void {
+    this.liveSidCounts.set(sid, (this.liveSidCounts.get(sid) ?? 0) + 1);
+    this.livePgidCounts.set(pgid, (this.livePgidCounts.get(pgid) ?? 0) + 1);
+  }
+
+  private decrementLiveGroupCounts(sid: number, pgid: number): void {
+    const nextSid = (this.liveSidCounts.get(sid) ?? 1) - 1;
+    if (nextSid <= 0) this.liveSidCounts.delete(sid);
+    else this.liveSidCounts.set(sid, nextSid);
+    const nextPgid = (this.livePgidCounts.get(pgid) ?? 1) - 1;
+    if (nextPgid <= 0) this.livePgidCounts.delete(pgid);
+    else this.livePgidCounts.set(pgid, nextPgid);
+  }
+
+  private cleanupEmptySessionCtty(sid: number): void {
+    const ptyId = this.sessionCtty.get(sid);
+    if (ptyId === undefined || this.liveSidCounts.has(sid)) return;
+    this.sessionCtty.delete(sid);
+    this.ptyManager.getPair(ptyId)?.detachSession(sid);
+  }
+
   private clearControllingTerminalForSession(ptyId: number, sid: number): void {
+    if (this.sessionCtty.get(sid) === ptyId) {
+      this.sessionCtty.delete(sid);
+    }
     for (const proc of this.processes.values()) {
       if (proc.alive && proc.sid === sid && proc.cttyPtyId === ptyId) {
         proc.cttyPtyId = undefined;
