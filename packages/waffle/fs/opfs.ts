@@ -79,8 +79,18 @@ interface Snapshot {
 const encoder = new TextEncoder();
 const BACKOFF_MS = [5, 10, 20, 40, 80];
 const LOCKED = new Set(["NotReadableError", "NoModificationAllowedError", "InvalidStateError"]);
+const OPFS_UNAVAILABLE = new Set([
+  "SecurityError",
+  "NotAllowedError",
+  "NotSupportedError",
+  "UnknownError",
+]);
 function missing(error: unknown): boolean {
   return (error as { name?: unknown })?.name === "NotFoundError";
+}
+function opfsUnavailable(error: unknown): boolean {
+  const name = (error as { name?: unknown })?.name;
+  return typeof name === "string" && OPFS_UNAVAILABLE.has(name);
 }
 function errorCodeForOpfs(name: string, error: unknown): string {
   if (name === "QuotaExceededError") return "ENOSPC";
@@ -124,6 +134,9 @@ async function inspectWorkspaceDirectory(
   try {
     inspectedRoot = root ?? (await storage?.getDirectory?.());
   } catch (error) {
+    // A context that cannot open OPFS, such as an ephemeral WebKit page or private browsing,
+    // cannot hold an OPFS workspace.
+    if (opfsUnavailable(error)) return;
     throw translate(error, "inspect");
   }
   if (!inspectedRoot) return;

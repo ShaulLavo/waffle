@@ -171,9 +171,10 @@ test("publication guard uses the original manager and memoizes broker failure", 
 });
 
 /** Only native IndexedDB delivery is simulated; the real idle owner, storage close and leases run. */
-function idleFixture() {
+function idleFixture(storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> }) {
   const locks = new BrokerModel();
   let closes = 0;
+  let deletes = 0;
   let operationFailure: { value: unknown } | undefined;
   let closeFailure: { value: unknown } | undefined;
   let queuedDelete:
@@ -215,11 +216,12 @@ function idleFixture() {
     },
   };
   const restore = environment({
-    navigator: { locks },
+    navigator: storage ? { locks, storage } : { locks },
     indexedDB: {
       open: () => nativeRequest(database),
       databases: () => Promise.resolve([{ name: "idle" }]),
       deleteDatabase() {
+        deletes++;
         const queued = queuedDelete;
         if (queued) {
           queueMicrotask(() => queued.onblocked?.());
@@ -242,6 +244,9 @@ function idleFixture() {
     loading,
     get closes() {
       return closes;
+    },
+    get deletes() {
+      return deletes;
     },
     deferDeletion(error: unknown) {
       const queued = { error, onblocked: null, onerror: null };
@@ -483,3 +488,51 @@ for (const cleanupFails of [false, true])
       fixture.restore();
     }
   });
+
+for (const name of ["UnknownError", "SecurityError", "NotAllowedError", "NotSupportedError"])
+  test(`deleteWorkspace succeeds when OPFS root is unavailable (${name})`, async () => {
+    const fixture = idleFixture({
+      getDirectory: () =>
+        Promise.reject(new DOMException("OPFS unavailable in this context", name)),
+    });
+    try {
+      expect(await deleteWorkspace({ mode: "fast", name: "idle" })).toBe("deleted");
+      expect(fixture.deletes).toBe(1);
+      expect(fixture.locks.broker.size).toBe(0);
+    } finally {
+      fixture.restore();
+    }
+  });
+
+test("deleteWorkspace propagates unexpected OPFS root errors and releases all claims", async () => {
+  const fixture = idleFixture({
+    getDirectory: () =>
+      Promise.reject(new DOMException("origin quota exceeded", "QuotaExceededError")),
+  });
+  try {
+    const failure = await rejected(deleteWorkspace({ mode: "fast", name: "idle" }));
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as { code?: unknown }).code).toBe("ENOSPC");
+    expect(fixture.deletes).toBe(0);
+    expect(fixture.locks.broker.size).toBe(0);
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("deleteWorkspace propagates directory lookup errors after OPFS root succeeds", async () => {
+  const root = {
+    getDirectoryHandle: () =>
+      Promise.reject(new DOMException("directory inspect fault", "UnknownError")),
+  } as unknown as FileSystemDirectoryHandle;
+  const fixture = idleFixture({ getDirectory: () => Promise.resolve(root) });
+  try {
+    const failure = await rejected(deleteWorkspace({ mode: "fast", name: "idle" }));
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as { code?: unknown }).code).toBe("EIO");
+    expect(fixture.deletes).toBe(0);
+    expect(fixture.locks.broker.size).toBe(0);
+  } finally {
+    fixture.restore();
+  }
+});
