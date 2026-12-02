@@ -399,14 +399,7 @@ function handleSockPair(host: Phase2DispatchHost, pid: number, req: Phase2OpRequ
   const type = (req.flags & SockFlagBit.DGRAM) !== 0 ? "dgram" : "stream";
   const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
   const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  const slotA = proc.fds.reserveSlot(0);
-  let slotB;
-  try {
-    slotB = proc.fds.reserveSlot(slotA.fd + 1);
-  } catch (err) {
-    slotA.release();
-    throw err;
-  }
+  const [slotA, slotB] = proc.fds.reservePair();
   try {
     const [a, b] = host.processTable.sockets.createSocketPair(type);
     const ofdA = new CanonicalOfd(

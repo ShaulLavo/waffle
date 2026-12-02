@@ -59,6 +59,7 @@ function waitForPredicate<T>(
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let checking = false;
+    let registering = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const unsubs: (() => void)[] = [];
 
@@ -87,7 +88,7 @@ function waitForPredicate<T>(
     };
 
     const runCheck = (): boolean => {
-      if (settled || checking) return settled;
+      if (settled || checking || registering) return settled;
       checking = true;
       let hit: T | undefined;
       try {
@@ -113,9 +114,11 @@ function waitForPredicate<T>(
       });
       signal?.addEventListener("abort", onAbort, { once: true });
     } catch (err) {
+      registering = false;
       settleError(err);
       return;
     }
+    registering = false;
 
     if (runCheck()) return;
 

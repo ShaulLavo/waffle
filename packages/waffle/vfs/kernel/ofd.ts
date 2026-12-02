@@ -442,23 +442,32 @@ export class ProcessFdTable {
     }
   }
 
+  /** Atomically reserve two free descriptor slots, throwing `EMFILE` when fewer than 2 exist. */
+  reservePair(): readonly [FdSlotReservation, FdSlotReservation] {
+    if (this.entries.size + this.reserved.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
+    }
+    const slotA = this.reserveSlot(0);
+    if (slotA.fd + 1 >= MAX_OPEN_FDS_PER_PROCESS) {
+      slotA.release();
+      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
+    }
+    try {
+      const slotB = this.reserveSlot(slotA.fd + 1);
+      return [slotA, slotB];
+    } catch (err) {
+      slotA.release();
+      throw err;
+    }
+  }
+
   /** Atomically install two new OFDs (e.g. `pipe`, `socketpair`), preventing partial FD leaks on `EMFILE`. */
   installPair(
     ofdA: CanonicalOfd,
     ofdB: CanonicalOfd,
     options?: { readonly cloexec?: boolean; readonly rights?: bigint },
   ): readonly [number, number] {
-    if (this.entries.size + this.reserved.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
-    }
-    const slotA = this.reserveSlot(0);
-    let slotB: FdSlotReservation;
-    try {
-      slotB = this.reserveSlot(slotA.fd + 1);
-    } catch (err) {
-      slotA.release();
-      throw err;
-    }
+    const [slotA, slotB] = this.reservePair();
     const cloexec = Boolean(options?.cloexec);
     const rights = options?.rights ?? FD_RIGHTS_ALL;
     return [slotA.commit(ofdA, { cloexec, rights }), slotB.commit(ofdB, { cloexec, rights })];
@@ -640,10 +649,13 @@ export class ProcessFdTable {
     return toClose;
   }
 
-  /** Release entries detached by `detachExecCloexec()` (POSIX close-any locks + OFD drops). */
+  /** Release entries detached by `detachExecCloexec()` (synchronously clears POSIX locks BEFORE awaiting drops). */
   async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
     for (const entry of entries) {
-      await this.releaseEntry(entry);
+      this.releasePosixLocksForEntry(entry);
+    }
+    for (const entry of entries) {
+      await entry.ofd.drop();
     }
   }
 
@@ -695,7 +707,7 @@ export class ProcessFdTable {
     return fd;
   }
 
-  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+  private releasePosixLocksForEntry(entry: ProcessFdEntry): void {
     // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this pid on that inode,
     // and cancels any blocked waiter registered by this exact FD slot!
     if (this.locks && entry.ofd.resource.kind === "vfs") {
@@ -705,6 +717,10 @@ export class ProcessFdTable {
         { pid: this.pid, ofdId: f.ofdId, fdId: entry.slotId },
       );
     }
+  }
+
+  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+    this.releasePosixLocksForEntry(entry);
     await entry.ofd.drop();
   }
 }

@@ -284,7 +284,7 @@ export class KernelProcessTable {
     const prevRef = proc.cwdRef;
     proc.cwdRef = nextRef;
     if (prevRef) {
-      await this.engine.releaseRetainedDirectory(prevRef);
+      await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
     }
   }
 
@@ -404,12 +404,15 @@ export class KernelProcessTable {
     },
   ): Promise<void> {
     const proc = this.requireProcess(pid);
+    // Validate & encode all incoming metadata BEFORE mutating FDs or process state!
+    const nextCmdline = encodeCmdline(next.cmdline);
+    const nextExePath = encodeBytePath(next.exePath);
     const detached = proc.fds.detachExecCloexec();
     const prevLease = proc.exeLease;
     proc.generation = this.nextGeneration++;
     proc.comm = next.comm;
-    proc.cmdline = encodeCmdline(next.cmdline);
-    proc.exePath = encodeBytePath(next.exePath);
+    proc.cmdline = nextCmdline;
+    proc.exePath = nextExePath;
     proc.exeLease = next.exeLease;
     await proc.fds.releaseDetachedEntries(detached);
     if (prevLease && prevLease !== next.exeLease) {
@@ -418,14 +421,16 @@ export class KernelProcessTable {
   }
 
   /**
-   * K6 process exit: mark exited, release ALL PID-scoped POSIX locks and detach FDs synchronously
-   * BEFORE yielding or admitting PID reuse, then release `cwdRef`, `exeLease`, and detached OFDs.
+   * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs, and release
+   * session controlling-terminal ownership when the last session member exits — all synchronously
+   * BEFORE yielding or admitting PID/SID reuse.
    */
   async exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) return;
     proc.alive = false;
     const detachedFds = proc.fds.detachAllForExit();
+    this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
     }
@@ -486,6 +491,16 @@ export class KernelProcessTable {
         };
       },
     };
+  }
+
+  private cleanupEmptySessionCtty(sid: number): void {
+    const ptyId = this.sessionCtty.get(sid);
+    if (ptyId === undefined) return;
+    for (const member of this.processes.values()) {
+      if (member.alive && member.sid === sid) return;
+    }
+    this.sessionCtty.delete(sid);
+    this.ptyManager.getPair(ptyId)?.detachSession(sid);
   }
 
   private clearControllingTerminalForSession(ptyId: number, sid: number): void {

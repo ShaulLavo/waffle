@@ -1136,19 +1136,24 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(srvOfd.isClosed).toBe(true);
       expect(victimOfd.isClosed).toBe(true);
 
-      // P1 #6: Switching off ICANON when slaveInputQueue is at cap (1024) never strands canonLine bytes!
+      // P1 #6: Switching off ICANON at full item cap (4096) never strands bytes or grows queue past cap!
       const mFd = await pOther.open("/dev/ptmx", { access: "readwrite" });
       const ptn = Number((await pOther.ptyIoctl(mFd, PtyIoctlCmd.TIOCGPTN)).res);
       const sFd = await pOther.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
       const pair = h.processTable.ptyManager.getPair(ptn)!;
-      for (let i = 0; i < 1024; i++) {
-        pair.writeFromMaster(new Uint8Array([0x0a])); // fill 1024 newline items
+      for (let i = 0; i < 4095; i++) {
+        pair.writeFromMaster(new Uint8Array([0x0a]));
       }
       expect(pair.writeFromMaster(enc.encode("tail"))).toBe(4);
-      // Disable ICANON while queue is at 1024 items
+      // Queue at 4095 items + pending "tail" in canonLine; adding 1 more newline hits 4096 items cleanly
+      // First toggle ICANON off -> flushes "tail" into queue without exceeding cap
       const curTerm = pair.getTermios();
       pair.setTermios({ lflag: curTerm.lflag & ~TermiosLFlag.ICANON });
-      const drainBuf = new Uint8Array(2048);
+      // Re-enabling ICANON at full 4096 items refuses additional canonical writes (no cap bypass!)
+      pair.setTermios({ lflag: curTerm.lflag | TermiosLFlag.ICANON });
+      expect(pair.writeFromMaster(enc.encode("x"))).toBe(0);
+      pair.setTermios({ lflag: curTerm.lflag & ~TermiosLFlag.ICANON });
+      const drainBuf = new Uint8Array(8192);
       let drained = "";
       for (;;) {
         const n = pair.readFromSlave(drainBuf);
@@ -1159,21 +1164,31 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await pOther.closeFd(sFd);
       await pOther.closeFd(mFd);
 
-      // P2 #1: Existing child in session resolves controlling terminal acquired later by session leader!
+      // P2 #1 + R4 P1 #2: Existing child resolves session ctty, AND exiting whole session clears ctty before PID/SID reuse!
       const leader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
       h.processTable.createProcess({ pid: 911, ppid: 910, pgid: 910, sid: 910 });
       const child = h.spawnLane({ pid: 911, uid: 0, gid: 0, umask: 0o022 });
-      const lm = await leader.open("/dev/ptmx", { access: "readwrite" });
-      const lPtn = Number((await leader.ptyIoctl(lm, PtyIoctlCmd.TIOCGPTN)).res);
+      const holder = h.spawnLane({ pid: 912, uid: 0, gid: 0, umask: 0o022 });
+      const lm = await holder.open("/dev/ptmx", { access: "readwrite" });
+      const lPtn = Number((await holder.ptyIoctl(lm, PtyIoctlCmd.TIOCGPTN)).res);
       const ls = await leader.open(`/dev/pts/${lPtn}`, { access: "readwrite", noctty: true });
       await leader.ptyIoctl(ls, PtyIoctlCmd.TIOCSCTTY);
       const childTty = await child.open("/dev/tty", { access: "readwrite" });
       expect(Number((await child.ptyIoctl(childTty, PtyIoctlCmd.TIOCGPGRP)).res)).toBe(910);
       await child.closeFd(childTty);
       await leader.closeFd(ls);
-      await leader.closeFd(lm);
+      // Both session members exit while holder keeps master open -> reused PID/SID 910 must NOT inherit old ctty!
+      await h.processTable.exitProcess(911);
+      await h.processTable.exitProcess(910);
+      h.processTable.createProcess({
+        pid: 910,
+        caller: { pid: 910, uid: 0, gid: 0, umask: 0o022 },
+      });
+      const reusedLeader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
+      await expectErrno(reusedLeader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
+      await holder.closeFd(lm);
 
-      // P2 #3: Throwing later subscribe() in pollDescriptors cleans up earlier subscriptions!
+      // P2 #3 + R4 P2 #4: Throwing subscribe() AND sync-notifying subscribe() clean up every subscription!
       let firstCleaned = false;
       await expect(
         pollDescriptors([
@@ -1196,6 +1211,25 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         ]),
       ).rejects.toThrow("sub fail");
       expect(firstCleaned).toBe(true);
+
+      let syncSubCleaned = false;
+      let readyNow = false;
+      const syncPoll = await pollDescriptors([
+        {
+          fd: 3,
+          events: PollEvent.POLLIN,
+          readiness: () => (readyNow ? PollEvent.POLLIN : 0),
+          subscribe: (notify) => {
+            readyNow = true;
+            notify();
+            return () => {
+              syncSubCleaned = true;
+            };
+          },
+        },
+      ]);
+      expect(syncPoll.length).toBe(1);
+      expect(syncSubCleaned).toBe(true);
     } finally {
       await h.cleanup();
     }

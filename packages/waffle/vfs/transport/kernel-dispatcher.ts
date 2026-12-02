@@ -984,25 +984,30 @@ export class VfsKernelDispatcher {
       toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
     ) => Promise<void>,
   ): Promise<void> {
-    const [fromRes, toRes] = await this.processTable.withCwdRef(pid, async (cwd) => {
-      const a = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
-      try {
-        const b = await this.engine.openParentRootForPath(toBytes, caller, cwd);
-        return [a, b] as const;
-      } catch (err) {
-        await a.parentRoot.close();
-        throw err;
-      }
-    });
+    let fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
+    let bodyErr: unknown;
+    let hasBodyErr = false;
     try {
-      if (fromRes.mountId !== toRes.mountId) {
+      await this.processTable.withCwdRef(pid, async (cwd) => {
+        fromRes = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
+        toRes = await this.engine.openParentRootForPath(toBytes, caller, cwd);
+      });
+      if (fromRes!.mountId !== toRes!.mountId) {
         throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
       }
-      await fn(fromRes, toRes);
-    } finally {
-      await toRes.parentRoot.close();
-      await fromRes.parentRoot.close();
+      await fn(fromRes!, toRes!);
+    } catch (err) {
+      hasBodyErr = true;
+      bodyErr = err;
     }
+    const closeResults = await Promise.allSettled([
+      toRes ? toRes.parentRoot.close() : Promise.resolve(),
+      fromRes ? fromRes.parentRoot.close() : Promise.resolve(),
+    ]);
+    if (hasBodyErr) throw bodyErr;
+    const failedClose = closeResults.find((r) => r.status === "rejected");
+    if (failedClose?.status === "rejected") throw failedClose.reason;
   }
 
   private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
