@@ -241,7 +241,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
         await takeover.probeFree(id);
       };
       try {
-        const { released } = await coordinator.acquireWithTakeover(
+        const { released } = await coordinator.requestRelease(
           id,
           `ws-takeover-${Date.now()}`,
           probe,

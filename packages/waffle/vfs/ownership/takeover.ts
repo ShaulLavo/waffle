@@ -116,21 +116,24 @@ export class TakeoverCoordinator {
   }
 
   /**
-   * Attempt to acquire a volume via `tryAcquire`, requesting cooperative takeover from any
-   * live owner if initially busy, with bounded retry/backoff up to `graceMs` (default 1,500 ms).
-   * `released` is the owner's last commit receipt. An owner frees the volume before it replies,
-   * and may free it before it finishes retiring, so a requester that asked an owner waits for
-   * that reply until the deadline. Without a reply by then, the owner is gone and `released`
-   * is absent.
+   * Wait until no owner holds `volumeId`, asking any live owner over the channel to release it,
+   * with bounded retry/backoff up to `graceMs` (default 1,500 ms). `probeFree` resolves once the
+   * volume is free and fails EBUSY while an owner holds it; it acquires nothing, so a declined
+   * takeover leaves nothing to release. `released` is the owner's last commit receipt. An owner
+   * frees the volume before it replies, and may free it before it finishes retiring, so a
+   * requester that asked an owner waits for that reply until the deadline. An owner that replies
+   * busy declines the takeover even after the volume came free. Without a reply by the deadline,
+   * the owner is gone and `released` is absent.
    */
-  async acquireWithTakeover<T>(
+  async requestRelease(
     volumeId: VolumeId,
     requesterId: string,
-    tryAcquire: () => Promise<T>,
+    probeFree: () => Promise<void>,
     options: { readonly graceMs?: number; readonly retryIntervalMs?: number } = {},
-  ): Promise<{ readonly acquired: T; readonly released?: CommitReceipt }> {
+  ): Promise<{ readonly released?: CommitReceipt }> {
     try {
-      return { acquired: await tryAcquire() };
+      await probeFree();
+      return {};
     } catch (err) {
       if (!(err instanceof VfsErrnoError) || err.errno !== Errno.EBUSY) throw err;
     }
@@ -160,12 +163,17 @@ export class TakeoverCoordinator {
         signalReply = undefined;
       });
     const deadline = Date.now() + graceMs;
-    const result = async (acquired: T) => {
+    const declined = (reason: string) =>
+      new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
+    /** The volume is free: wait for the owner's reply, which may still decline. */
+    const result = async () => {
       const remaining = deadline - Date.now();
       if (released === undefined && busyFailure === undefined && remaining > 0) {
         await pause(remaining);
       }
-      return { acquired, ...(released !== undefined ? { released } : {}) };
+      if (released !== undefined) return { released };
+      if (busyFailure !== undefined) throw declined(busyFailure);
+      return {};
     };
 
     try {
@@ -177,21 +185,15 @@ export class TakeoverCoordinator {
       });
 
       while (Date.now() < deadline) {
-        if (busyFailure !== undefined) {
-          throw new TakeoverDeclinedError(
-            "flush-failed",
-            `Cooperative takeover declined: ${busyFailure}`,
-          );
-        }
-        const attempt = await tryAcquireUnlessBusy(tryAcquire);
-        if (attempt.ok) return await result(attempt.value);
+        if (busyFailure !== undefined) throw declined(busyFailure);
+        if (await isFree(probeFree)) return await result();
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         await pause(Math.min(retryMs, remaining));
       }
       // Final try right at deadline; timeout NEVER steals ownership!
       try {
-        return await result(await tryAcquire());
+        await probeFree();
       } catch (err) {
         if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) {
           throw new TakeoverDeclinedError(
@@ -201,6 +203,7 @@ export class TakeoverCoordinator {
         }
         throw err;
       }
+      return await result();
     } finally {
       unsub();
     }
@@ -262,13 +265,12 @@ function fromWire(receipt: WireCommitReceipt): CommitReceipt {
   };
 }
 
-async function tryAcquireUnlessBusy<T>(
-  tryAcquire: () => Promise<T>,
-): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
+async function isFree(probeFree: () => Promise<void>): Promise<boolean> {
   try {
-    return { ok: true, value: await tryAcquire() };
+    await probeFree();
+    return true;
   } catch (err) {
-    if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) return { ok: false };
+    if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) return false;
     throw err;
   }
 }

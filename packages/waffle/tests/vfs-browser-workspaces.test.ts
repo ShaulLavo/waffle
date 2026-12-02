@@ -199,6 +199,22 @@ test("a taken-over session posts its receipt before it closes its channel", asyn
   expect(await readText(successor, id, "file")).toBe("owned");
 });
 
+test("a read-only session in a fresh API hands over the volume's durable commit", async () => {
+  const writer = createBrowserWorkspacesApi();
+  const { id } = await writer.create({ name: "main" });
+  const written = await writer.open(id);
+  await writeText(written.filesystem, "file", "owned");
+  await written.close();
+  // This API never synced the volume: only its read-only release knows the commit.
+  const reader = await createBrowserWorkspacesApi().open(id, { writable: false });
+
+  const result = await createBrowserWorkspacesApi().requestTakeover(id, { timeoutMs: 2_000 });
+  expect(result).toMatchObject({ status: "released", lastCommit: { kind: "durable", volume: id } });
+  if (result.status !== "released") throw new Error("takeover was not released");
+  expect(result.lastCommit.commit).toBeGreaterThan(0n);
+  await reader.close();
+});
+
 test("a closed session closes its channel", async () => {
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "main" });

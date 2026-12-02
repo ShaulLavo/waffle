@@ -962,8 +962,12 @@ export class VfsKernelWorkerHost {
     this.emitEvent?.({ type: "owner-lost", message });
   }
 
-  /** Answer `workspaces.requestTakeover` for every workspace this kernel mounts. */
+  /**
+   * Answer `workspaces.requestTakeover` for every workspace this kernel mounts. A disposing
+   * kernel answers none: a mount finishing during disposal starts no responder.
+   */
   private serveTakeover(): void {
+    if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
       quiesce: () => this.quiesceForTakeover(),
@@ -1522,6 +1526,8 @@ export class VfsKernelWorkerHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // Fence takeover before anything async: a request arriving from here on is never joined.
+    const takeoverClosed = this.takeover?.close();
     this.unsubAutoSync();
     if (this.bgSyncTimer !== undefined) {
       clearTimeout(this.bgSyncTimer);
@@ -1541,7 +1547,7 @@ export class VfsKernelWorkerHost {
     this.hostWatches.clear();
     await this.remote.closeWatches();
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
-    await this.takeover?.close();
+    await takeoverClosed;
     await attempt(() => this.joinAdmitted());
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());

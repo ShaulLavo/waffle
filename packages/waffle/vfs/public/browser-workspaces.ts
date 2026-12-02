@@ -168,8 +168,9 @@ function createCatalog(name: string): WorkspaceCatalogStore & {
 }
 
 /**
- * Answer takeover requests for an open session by closing it and reporting its last commit.
- * The channel stays open until every joined request's reply is posted on it.
+ * Answer takeover requests for an open session by closing it and reporting the commit its
+ * release left durable. A release that left none declines the takeover. The channel stays open
+ * until every joined request's reply is posted on it.
  */
 function serveTakeover(
   name: string,
@@ -200,13 +201,9 @@ function serveTakeover(
     drainAndRelease: async () => {
       void retireChannel();
       await closeSession();
-      const unsynced: CommitReceipt = {
-        kind: "durable",
-        volume: session.volume,
-        commit: 0n,
-        throughMutation: 0n,
-      };
-      return lastCommit.get(session.volume) ?? unsynced;
+      const receipt = lastCommit.get(session.volume);
+      if (!receipt) throw new VfsErrnoError(Errno.EIO, "The workspace's final commit failed");
+      return receipt;
     },
   });
   return { ...session, close: () => closeSession().finally(retireChannel) };
@@ -220,7 +217,13 @@ function serveTakeover(
 export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {}): WorkspacesApi {
   const channelName = options.channelName ?? WORKSPACE_TAKEOVER_CHANNEL;
   const catalog = createCatalog(options.catalogName ?? "waffle-workspace-catalog-v1");
+  /** What each workspace's last release left durable, read-only or writable alike. */
   const lastCommit = new Map<WorkspaceId, CommitReceipt>();
+  const recordRelease = (id: WorkspaceId, driver: DiskfsDriver): void => {
+    const receipt = driver.releaseReceipt;
+    if (receipt) lastCommit.set(id, receipt);
+    else lastCommit.delete(id);
+  };
 
   const leaseProvider: VolumeLeaseProvider = {
     async acquire(id, { tryOnly, readOnly }) {
@@ -230,11 +233,9 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         driver,
         async syncBeforeRelease() {
           const receipt = await driver.sync(0n);
-          if (receipt.kind !== "durable") return 0n;
-          lastCommit.set(id, receipt);
-          return receipt.commit;
+          return receipt.kind === "durable" ? receipt.commit : 0n;
         },
-        releaseLease: () => driver.release(),
+        releaseLease: () => driver.release().finally(() => recordRelease(id, driver)),
       };
     },
   };

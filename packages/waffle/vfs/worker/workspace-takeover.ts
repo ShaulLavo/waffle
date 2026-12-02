@@ -70,19 +70,23 @@ export class WorkspaceTakeover {
     return channel ? new WorkspaceTakeover(kernel, channel) : undefined;
   }
 
-  /** Start no retirement, let the one under way answer its requesters, then stop answering. */
+  /**
+   * Join no later request, let the retirement under way answer the requests it already joined,
+   * then stop answering. Fences synchronously: a request arriving after the call is never joined.
+   */
   async close(): Promise<void> {
     this.closing = true;
     await this.retirement?.settled;
+    await this.coordinator.answered();
     this.coordinator.close();
     this.channel.close();
   }
 
-  /** Once closed, a retired kernel owns nothing and stays silent to later requests. */
+  /** A closing or retired kernel owns nothing and stays silent to later requests. */
   private owns(workspace: string): boolean {
+    if (this.closing) return false;
     const retiring = this.retirement?.workspaces;
     if (retiring) return retiring.has(workspace);
-    if (this.closing) return false;
     return this.kernel.ownedDisks().some((disk) => disk.workspace === workspace);
   }
 
@@ -112,8 +116,9 @@ export class WorkspaceTakeover {
 
   /**
    * Commit every disk `owned` when the retirement began, even one a detached reference closed
-   * meanwhile, then close them all. The loss stands even when one fails to close: the runtime
-   * already gave its workspaces up.
+   * meanwhile, and every disk a mount admitted before the retirement finished while it drained.
+   * Only then close them all. The loss stands even when one fails to close: the runtime already
+   * gave its workspaces up.
    */
   private async commitAndClose(
     owned: readonly MountedDiskHandle[],
@@ -123,7 +128,11 @@ export class WorkspaceTakeover {
     const receipts = new Map<string, CommitReceipt>();
     try {
       await this.kernel.quiesce();
-      for (const disk of owned) receipts.set(disk.workspace, await lastCommitOf(disk.driver));
+      const mountedMeanwhile = this.kernel.ownedDisks().filter((disk) => !owned.includes(disk));
+      for (const disk of mountedMeanwhile) retiring.add(disk.workspace);
+      for (const disk of owned.concat(mountedMeanwhile)) {
+        receipts.set(disk.workspace, await lastCommitOf(disk.driver));
+      }
     } catch (error) {
       this.takenOver = false;
       this.retirement = undefined;

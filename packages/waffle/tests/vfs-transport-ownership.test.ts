@@ -682,24 +682,21 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         return { kind: "durable", volume: "vol-1", commit: 99n, throughMutation: 99n };
       },
     });
-    const acquired = await tkNext.acquireWithTakeover("vol-1", "owner-2", async () => {
+    const taken = await tkNext.requestRelease("vol-1", "owner-2", async () => {
       if (lockedBy !== null) throw new VfsErrnoError(Errno.EBUSY, "locked");
-      lockedBy = "owner-2";
-      return "lease-2";
     });
-    expect(acquired.acquired).toBe("lease-2");
-    expect(acquired.released?.commit).toBe(99n);
+    expect(lockedBy).toBeNull();
+    expect(taken.released?.commit).toBe(99n);
     expect(events).toEqual(["drain-sync-close-extents", "release-meta-last"]);
 
     // Frozen owner (no responder releasing) MUST fail with EBUSY after grace (never steals!)
     lockedBy = "frozen-owner";
     await expectErrno(
-      tkNext.acquireWithTakeover(
+      tkNext.requestRelease(
         "vol-frozen",
         "owner-3",
         async () => {
           if (lockedBy !== null) throw new VfsErrnoError(Errno.EBUSY, "locked");
-          return "never";
         },
         { graceMs: 40, retryIntervalMs: 10 },
       ),

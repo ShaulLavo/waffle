@@ -838,7 +838,8 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /**
    * The last commit of a released volume: what a successor finds. Undefined while the volume is
-   * open, or when its final commit failed.
+   * open, when its final commit failed, or when a root publication faulted: the disk may have
+   * observed a root this driver never acknowledged.
    */
   get releaseReceipt(): CommitReceipt | undefined {
     return this.closedOn;
@@ -862,6 +863,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private async retire(): Promise<void> {
     const flushed = await this.flushBeforeRelease().then(
       () => {
+        if (this.publicationFaulted) return;
         this.closedOn = {
           kind: "durable",
           volume: this.volumeId,
