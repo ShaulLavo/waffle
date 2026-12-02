@@ -46,6 +46,7 @@ type BTreeNode = LeafNode | InternalNode;
 
 export interface BTreeStorage {
   readNode(ref: PhysicalRef): Promise<Uint8Array>;
+  readNodeDirect?(ref: PhysicalRef): Promise<Uint8Array>;
   allocateAndWriteNode(bytes: Uint8Array, incarnation: bigint): Promise<PhysicalRef>;
   nextIncarnation(): bigint;
 }
@@ -449,6 +450,19 @@ export class CowBTree {
     return cur[0]!.ref;
   }
 
+  /** Collect every leaf entry in the tree in key order. */
+  async scanAll(root: PhysicalRef): Promise<BTreeEntry[]> {
+    const out: BTreeEntry[] = [];
+    let afterKey: Uint8Array | undefined;
+    while (true) {
+      const batch = await this.scanPrefix(root, new Uint8Array(0), afterKey, 128);
+      out.push(...batch);
+      if (batch.length < 128) break;
+      afterKey = batch[batch.length - 1]!.key;
+    }
+    return out;
+  }
+
   /** Collect every physical PBN referenced by the tree (used by Storage 1B tracing GC). */
   async traceNodePbns(root: PhysicalRef, visit: (ref: PhysicalRef) => void): Promise<void> {
     if (root.pbn === NULL_PBN) return;
@@ -744,12 +758,135 @@ export class CowBTree {
     return decoded;
   }
 
+  private async loadNodeDirect(ref: PhysicalRef): Promise<BTreeNode> {
+    const page = this.storage.readNodeDirect
+      ? await this.storage.readNodeDirect(ref)
+      : await this.storage.readNode(ref);
+    return decodeBTreePage(page, ref);
+  }
+
   private async writeNode(node: BTreeNode): Promise<PhysicalRef> {
     const incarnation = this.storage.nextIncarnation();
     const page = encodeBTreePage(node, incarnation);
     const ref = await this.storage.allocateAndWriteNode(page, incarnation);
     this.cacheNode(ref, node);
     return ref;
+  }
+
+  /**
+   * Build a balanced CoW B+tree bottom-up from strictly key-sorted entries.
+   * Uses the exact same greedy byte-packing as `computeBulkLoadPageCount(entries)`,
+   * guaranteeing the exact number of `writeNode()` allocations!
+   */
+  async bulkLoadSorted(entries: readonly BTreeEntry[]): Promise<PhysicalRef> {
+    if (entries.length === 0) return NULL_PHYSICAL_REF;
+    const leafGroups = packGreedyByBytes(entries, leafEntrySize, NODE_BODY_LIMIT);
+    let children: InternalChild[] = [];
+    for (const group of leafGroups) {
+      const ref = await this.writeNode({ kind: "leaf", level: 0, entries: group });
+      children.push({ key: group[0]!.key, ref });
+    }
+    let level = 1;
+    while (children.length > 1) {
+      if (level >= MAX_TREE_HEIGHT) {
+        throw new VfsErrnoError(Errno.ENOSPC, "B+tree height limit exceeded during bulk load");
+      }
+      const groups = packGreedyByBytes(children, internalChildSize, NODE_BODY_LIMIT);
+      const nextChildren: InternalChild[] = [];
+      for (const group of groups) {
+        const ref = await this.writeNode({ kind: "internal", level, children: group });
+        nextChildren.push({ key: group[0]!.key, ref });
+      }
+      children = nextChildren;
+      level++;
+    }
+    return children[0]!.ref;
+  }
+
+  /**
+   * Bounded iterative traversal visiting every live metadata node (and leaf entries) in a B+tree
+   * for §7.4 tracing GC. Validates every node's CRC-32 and incarnation. When `bypassCache: true`,
+   * reads every node directly from disk so fallback corruption cannot be hidden by RAM caches.
+   */
+  async visitAllNodes(
+    root: PhysicalRef,
+    onNode: (ref: PhysicalRef, leafEntries?: readonly BTreeEntry[]) => Promise<void> | void,
+    options?: { readonly bypassCache?: boolean; readonly visitedNodes?: Set<bigint> },
+  ): Promise<number> {
+    if (root.pbn === NULL_PBN) return 0;
+    const bypassCache = Boolean(options?.bypassCache);
+    const visitedNodes = options?.visitedNodes;
+    let visited = 0;
+    const stack: { readonly ref: PhysicalRef; readonly depth: number }[] = [
+      { ref: root, depth: 0 },
+    ];
+    while (stack.length > 0) {
+      const top = stack.pop()!;
+      if (visitedNodes?.has(top.ref.pbn)) continue;
+      if (top.depth >= MAX_TREE_HEIGHT) {
+        throw new CorruptDiskError("CORRUPT_DISK", "B+tree height limit exceeded during trace");
+      }
+      const node = bypassCache ? await this.loadNodeDirect(top.ref) : await this.loadNode(top.ref);
+      visitedNodes?.add(top.ref.pbn);
+      visited++;
+      if (node.kind === "leaf") {
+        await onNode(top.ref, node.entries);
+        continue;
+      }
+      await onNode(top.ref, undefined);
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push({ ref: node.children[i]!.ref, depth: top.depth + 1 });
+      }
+    }
+    return visited;
+  }
+
+  /**
+   * Relocate every B+tree metadata node located in `targetExtents` via CoW rewrite (for §7.4
+   * sparse-extent compaction). Unchanged subtrees outside `targetExtents` are preserved in place.
+   */
+  async rewriteNodesInExtents(
+    root: PhysicalRef,
+    targetExtents: ReadonlySet<number>,
+  ): Promise<{ readonly root: PhysicalRef; readonly relocatedNodes: number }> {
+    if (root.pbn === NULL_PBN || targetExtents.size === 0) {
+      return { root, relocatedNodes: 0 };
+    }
+    const res = await this.rewriteRecursive(root, targetExtents, 0);
+    return { root: res.ref, relocatedNodes: res.relocated };
+  }
+
+  private async rewriteRecursive(
+    ref: PhysicalRef,
+    targetExtents: ReadonlySet<number>,
+    depth: number,
+  ): Promise<{ readonly ref: PhysicalRef; readonly changed: boolean; readonly relocated: number }> {
+    if (depth >= MAX_TREE_HEIGHT) {
+      throw new CorruptDiskError("CORRUPT_DISK", "B+tree height limit exceeded during compaction");
+    }
+    const node = await this.loadNode(ref);
+    const inTarget = targetExtents.has(unpackPbn(ref.pbn).extent);
+    if (node.kind === "leaf") {
+      if (!inTarget) return { ref, changed: false, relocated: 0 };
+      const rewritten = await this.writeNode(node);
+      return { ref: rewritten, changed: true, relocated: 1 };
+    }
+    let anyChildChanged = false;
+    let relocated = 0;
+    const nextChildren: InternalChild[] = [];
+    for (const child of node.children) {
+      const childRes = await this.rewriteRecursive(child.ref, targetExtents, depth + 1);
+      relocated += childRes.relocated;
+      if (childRes.changed) anyChildChanged = true;
+      nextChildren.push({ key: child.key, ref: childRes.ref });
+    }
+    if (!inTarget && !anyChildChanged) return { ref, changed: false, relocated: 0 };
+    const rewritten = await this.writeNode({
+      kind: "internal",
+      level: node.level,
+      children: nextChildren,
+    });
+    return { ref: rewritten, changed: true, relocated: relocated + 1 };
   }
 
   private cacheNode(ref: PhysicalRef, node: BTreeNode): void {
@@ -800,4 +937,55 @@ function partitionByBytes<T>(
   }
   if (current.length > 0) groups.push(current);
   return groups;
+}
+
+function leafEntrySize(entry: BTreeEntry): number {
+  return 4 + entry.key.byteLength + entry.value.byteLength;
+}
+
+function internalChildSize(child: { readonly key: Uint8Array }): number {
+  return 2 + child.key.byteLength + REF_ENCODED_BYTES;
+}
+
+function packGreedyByBytes<T>(
+  items: readonly T[],
+  itemBytes: (item: T) => number,
+  limit: number,
+): T[][] {
+  const groups: T[][] = [];
+  let current: T[] = [];
+  let curBytes = 0;
+  for (const item of items) {
+    const sz = itemBytes(item);
+    if (sz > limit) throw new VfsErrnoError(Errno.EINVAL, "Single B+tree item exceeds page limit");
+    if (current.length > 0 && curBytes + sz > limit) {
+      groups.push(current);
+      current = [item];
+      curBytes = sz;
+      continue;
+    }
+    current.push(item);
+    curBytes += sz;
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
+/** Exact deterministic page count written by `CowBTree.bulkLoadSorted(entries)`. */
+export function computeBulkLoadPageCount(entries: readonly BTreeEntry[]): number {
+  if (entries.length === 0) return 0;
+  const leafGroups = packGreedyByBytes(entries, leafEntrySize, NODE_BODY_LIMIT);
+  let totalPages = leafGroups.length;
+  let keys = leafGroups.map((g) => ({ key: g[0]!.key }));
+  let level = 1;
+  while (keys.length > 1) {
+    if (level >= MAX_TREE_HEIGHT) {
+      throw new VfsErrnoError(Errno.ENOSPC, "B+tree height limit exceeded during bulk sizing");
+    }
+    const groups = packGreedyByBytes(keys, internalChildSize, NODE_BODY_LIMIT);
+    totalPages += groups.length;
+    keys = groups.map((g) => ({ key: g[0]!.key }));
+    level++;
+  }
+  return totalPages;
 }

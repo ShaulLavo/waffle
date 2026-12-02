@@ -11,6 +11,8 @@ export const KeyTag = {
   RETIRING_TREE: 7,
   RECEIPT: 8,
   EXTENT: 9,
+  FREE_INTERVAL: 10,
+  RESERVED_INTERVAL: 11,
 } as const;
 
 export function encodeU64Key(tag: number, id: bigint): Uint8Array {

@@ -415,7 +415,7 @@ export async function sweepRecoveryTrees(
 }> {
   let cleaned = false;
   let remainingOrphans = 0;
-  for (const entry of await collectAllTreeEntries(btree, roots.openOrphans)) {
+  for (const entry of await btree.scanAll(roots.openOrphans)) {
     if (decodeOrphan(entry.value).ownerEpoch >= currentEpoch) {
       remainingOrphans++;
       continue;
@@ -425,7 +425,7 @@ export async function sweepRecoveryTrees(
     cleaned = true;
   }
   let remainingStages = 0;
-  for (const entry of await collectAllTreeEntries(btree, roots.stages)) {
+  for (const entry of await btree.scanAll(roots.stages)) {
     const rec = decodeStage(entry.value);
     if (rec.ownerEpoch >= currentEpoch) {
       remainingStages++;
@@ -436,18 +436,6 @@ export async function sweepRecoveryTrees(
     cleaned = true;
   }
   return { cleaned, remainingOrphans, remainingStages };
-}
-
-async function collectAllTreeEntries(btree: CowBTree, root: PhysicalRef) {
-  const out: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
-  let afterKey: Uint8Array | undefined;
-  while (true) {
-    const entries = await btree.scanPrefix(root, new Uint8Array(0), afterKey, 128);
-    out.push(...entries);
-    if (entries.length < 128) break;
-    afterKey = entries[entries.length - 1]!.key;
-  }
-  return out;
 }
 
 async function writeStageDataBlock(
