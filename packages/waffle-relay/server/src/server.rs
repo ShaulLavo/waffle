@@ -37,6 +37,7 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// How long shutdown waits for in-flight connections.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const DEV_TOKEN_SECONDS: i64 = 3600;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// State shared by every listener.
 pub struct Relay {
@@ -112,10 +113,10 @@ where
         tokio::select! {
             () = &mut shutdown => break,
             accepted = listener.accept() => {
-                serve(accepted, &relay.leases, &relay, &graceful, Route::Relay);
+                serve(accepted, &relay.leases, &relay, &graceful, Route::Relay).await;
             }
             accepted = accept(diagnostics.as_ref()) => {
-                serve(accepted, &diagnostics_leases, &relay, &graceful, Route::Diagnostics);
+                serve(accepted, &diagnostics_leases, &relay, &graceful, Route::Diagnostics).await;
             }
         }
     }
@@ -148,8 +149,9 @@ enum Route {
 }
 
 /// Serves one HTTP/1.1 request per connection. Without a lease the socket is dropped (closed)
-/// before anything is read.
-fn serve(
+/// before anything is read. A failed accept (for example, out of file descriptors) pauses
+/// accepting briefly instead of spinning.
+async fn serve(
     accepted: std::io::Result<(TcpStream, SocketAddr)>,
     leases: &Leases,
     relay: &Arc<Relay>,
@@ -157,6 +159,7 @@ fn serve(
     route: Route,
 ) {
     let Ok((stream, _)) = accepted else {
+        tokio::time::sleep(ACCEPT_BACKOFF).await;
         return;
     };
     let Some(lease) = leases.try_take() else {
