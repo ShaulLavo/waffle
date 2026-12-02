@@ -19,8 +19,8 @@ export interface KernelProcessState {
   readonly pid: number;
   readonly ppid: number;
   readonly incarnation: bigint;
-  pgid: number;
-  sid: number;
+  readonly pgid: number;
+  readonly sid: number;
   generation: bigint;
   comm: string;
   cmdline: Uint8Array;
