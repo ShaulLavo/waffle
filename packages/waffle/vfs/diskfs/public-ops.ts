@@ -916,10 +916,9 @@ async function collectAndClaimChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind === "directory" && host.beginReclaimingDir(child.targetIno)) {
-        claimedChildren.push(child.targetIno);
-        visitStack.push(child.targetIno);
-      }
+      if (child.kind !== "directory" || !host.beginReclaimingDir(child.targetIno)) continue;
+      claimedChildren.push(child.targetIno);
+      visitStack.push(child.targetIno);
     }
     if (batch.length < 128) break;
     afterKey = batch[batch.length - 1]!.key;
