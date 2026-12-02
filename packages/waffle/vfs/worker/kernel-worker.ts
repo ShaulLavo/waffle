@@ -335,19 +335,25 @@ export class VfsKernelWorkerHost {
   private readonly socketScopes: SocketScopeRegistry;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
-  /** Unmounted volumes whose disks close once their last detached reference retires. */
-  private readonly retiringDisks = new Set<MountedDiskHandle>();
+  /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
+  private readonly retiringDisks = new Map<MountedDiskHandle, Promise<void>>();
   private readonly ioWorkers: Worker[] = [];
   /**
    * Aborted when the page starts disposing, before it drains: cancels every waiting workspace
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
   private readonly lifetime = new AbortController();
+  /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
+  private takeoverLockWaits = new AbortController();
   private takeover:
     | { readonly coordinator: TakeoverCoordinator; readonly channel: CoordinationChannel }
     | undefined;
   /** Another owner took a workspace over: every later request is refused. */
   private takenOver = false;
+  /** The one retirement every concurrent takeover request joins, and the workspaces it holds. */
+  private takeoverRetirement:
+    | { readonly workspaces: Set<string>; readonly receipts: Promise<Map<string, CommitReceipt>> }
+    | undefined;
   private readonly hostWatches = new Map<number, AbortController>();
   private nextHostWatchId = 1;
   private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
@@ -705,11 +711,11 @@ export class VfsKernelWorkerHost {
     });
     if (!mounted || this.isMounted(mounted.driver)) return;
     this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
-    this.retiringDisks.add(mounted);
     const retired = mounted.driver
       .whenReleased()
       .then(() => mounted.closeDisk())
       .finally(() => this.retiringDisks.delete(mounted));
+    this.retiringDisks.set(mounted, retired);
     if (!detach && mounted.driver.isReleased) return retired;
     void retired.catch(() => {});
   }
@@ -861,15 +867,15 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
     open: (wait: LockWait) => Promise<T>,
   ): Promise<T> {
-    const lifetime = this.lifetime.signal;
-    if (config.onBusy === "wait") return open({ onBusy: "wait", signal: lifetime });
+    const cancelled = AbortSignal.any([this.lifetime.signal, this.takeoverLockWaits.signal]);
+    if (config.onBusy === "wait") return open({ onBusy: "wait", signal: cancelled });
     const grace = config.reloadGraceMs ?? 0;
     if (grace <= 0) return open({ onBusy: "error" });
     const expired = AbortSignal.timeout(grace);
     try {
-      return await open({ onBusy: "wait", signal: AbortSignal.any([lifetime, expired]) });
+      return await open({ onBusy: "wait", signal: AbortSignal.any([cancelled, expired]) });
     } catch (error) {
-      if (lifetime.aborted || !expired.aborted) throw error;
+      if (cancelled.aborted || !expired.aborted) throw error;
       throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
     }
   }
@@ -983,41 +989,100 @@ export class VfsKernelWorkerHost {
     const coordinator = new TakeoverCoordinator(channel);
     coordinator.registerOwner({
       ownerId: crypto.randomUUID(),
-      ownsVolume: (volume) => this.mountedDisks.some((disk) => disk.workspace === volume),
+      ownsVolume: (volume) => this.ownsWorkspace(volume),
       drainAndRelease: (volume) => this.releaseForTakeover(volume),
     });
     this.takeover = { coordinator, channel };
   }
 
+  /** Mounted and detached-but-open volumes: both hold their workspace lock. */
+  private ownedDisks(): MountedDiskHandle[] {
+    return this.mountedDisks.concat(Array.from(this.retiringDisks.keys()));
+  }
+
+  private ownsWorkspace(workspace: string): boolean {
+    const retiring = this.takeoverRetirement?.workspaces;
+    if (retiring) return retiring.has(workspace);
+    return this.ownedDisks().some((disk) => disk.workspace === workspace);
+  }
+
   /**
-   * Another owner asked for `workspace`. Fence every way in first: page requests, guest lanes
-   * and RuntimeView ports. Then settle what was admitted, commit every mounted disk, and close
-   * them all, since the loss reported last retires this whole runtime, not one volume. A failed
-   * commit keeps every workspace and reopens admission; revoked views stay revoked.
+   * Another owner asked for `workspace`. Losing one workspace retires this whole runtime, so
+   * concurrent requests join one retirement and each gets its own workspace's last commit.
+   * A failed retirement is forgotten, so a later request tries again.
    */
-  private async releaseForTakeover(workspace: string): Promise<bigint> {
+  private async releaseForTakeover(workspace: string): Promise<CommitReceipt> {
+    if (!this.takeoverRetirement) {
+      const workspaces = new Set(this.ownedDisks().map((disk) => disk.workspace));
+      const receipts = this.retireForTakeover(workspace, workspaces);
+      this.takeoverRetirement = { workspaces, receipts };
+    }
+    const receipt = (await this.takeoverRetirement.receipts).get(workspace);
+    if (!receipt) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not open here`);
+    return receipt;
+  }
+
+  /**
+   * Fence every way in first: page requests, guest lanes and RuntimeView ports. Then unwind
+   * what waits on others (workspace locks, blocked guest calls), settle what was admitted,
+   * commit every disk, mounted or detached, and close them all before reporting the loss. A
+   * failed commit keeps every workspace and reopens admission; revoked views stay revoked.
+   * Once closed, this runtime owns nothing in `retiring` and stays silent to later requests.
+   */
+  private async retireForTakeover(
+    workspace: string,
+    retiring: Set<string>,
+  ): Promise<Map<string, CommitReceipt>> {
     this.takenOver = true;
     this.dispatcher.sealAdmission(true);
-    let commit = 0n;
+    let receipts: Map<string, CommitReceipt>;
     try {
-      await this.viewHost.revokeAll();
-      await this.remote.closeWatches();
-      await this.joinAdmitted();
-      for (const mounted of this.mountedDisks) {
-        const receipt = await mounted.driver.sync(0n);
-        if (mounted.workspace === workspace) commit = receipt.commit;
-      }
+      receipts = await this.commitForTakeover();
     } catch (error) {
       this.takenOver = false;
+      this.takeoverRetirement = undefined;
+      this.takeoverLockWaits = new AbortController();
       this.dispatcher.sealAdmission(false);
       throw error;
     }
-    for (const mounted of this.mountedDisks.splice(0).reverse()) {
-      await mounted.driver.release();
-      await mounted.closeDisk();
-    }
+    const failures = await this.closeForTakeover();
+    retiring.clear();
     this.reportOwnerLost(`Workspace ${workspace} was taken over by another owner`);
-    return commit;
+    if (failures.length > 0) throw new AggregateError(failures, "Closing workspaces failed");
+    return receipts;
+  }
+
+  private async commitForTakeover(): Promise<Map<string, CommitReceipt>> {
+    await this.viewHost.revokeAll();
+    await this.remote.closeWatches();
+    this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"));
+    this.dispatcher.interruptActiveRequests();
+    await this.joinAdmitted();
+    const receipts = new Map<string, CommitReceipt>();
+    for (const mounted of this.ownedDisks()) {
+      if (mounted.driver.isReleased) continue;
+      receipts.set(mounted.workspace, await mounted.driver.sync(0n));
+    }
+    return receipts;
+  }
+
+  /**
+   * Committed disks close, mounted ones and those a detached reference still holds. The loss
+   * is reported even when one fails to close: the runtime already gave its workspaces up.
+   */
+  private async closeForTakeover(): Promise<unknown[]> {
+    const failures: unknown[] = [];
+    const fail = (error: unknown) => failures.push(error);
+    // A failed release still closed its disk; closing the transport frees the workspace lock.
+    for (const mounted of this.mountedDisks.splice(0).reverse()) {
+      await mounted.driver.release().catch(fail);
+      await mounted.closeDisk().catch(fail);
+    }
+    for (const [mounted, retired] of Array.from(this.retiringDisks)) {
+      await mounted.driver.release().catch(fail);
+      await retired.catch(fail);
+    }
+    return failures;
   }
 
   private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
@@ -1566,8 +1631,8 @@ export class VfsKernelWorkerHost {
     for (const mounted of this.mountedDisks.splice(0).reverse()) {
       await attempt(() => mounted.closeDisk());
     }
-    for (const mounted of Array.from(this.retiringDisks)) {
-      await attempt(() => mounted.driver.release().then(() => mounted.closeDisk()));
+    for (const [mounted, retired] of Array.from(this.retiringDisks)) {
+      await attempt(() => mounted.driver.release().then(() => retired));
     }
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();

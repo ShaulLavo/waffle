@@ -12,6 +12,7 @@ import type {
 } from "../../vfs/ownership/index.js";
 import type { VolumeId } from "../../vfs/types.js";
 import type { WorkspaceCatalogStore, WorkspaceInfo } from "../../workspaces.js";
+import type { WorkspaceTakeoverDeps } from "../../vfs/public/workspaces.js";
 
 export function makeInMemoryWorkspaceEnv() {
   const disks = new Map<string, FaultingMemoryDisk>();
@@ -154,11 +155,20 @@ export function makeInMemoryWorkspaceEnv() {
     },
   };
 
+  const takeover: WorkspaceTakeoverDeps = {
+    channel: coordinationChannel,
+    async probeFree(volumeId) {
+      if (leased.has(volumeId))
+        throw new VfsErrnoError(Errno.EBUSY, `Volume ${volumeId} is leased`);
+    },
+  };
+
   return {
     catalog,
     leaseProvider,
     removalBackend,
     coordinationChannel,
+    takeover,
     disks,
     leased,
     published,

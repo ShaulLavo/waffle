@@ -1047,18 +1047,22 @@ test("R3 P1 #3: taking over one workspace keeps visible writes on another", asyn
   expect(await readFromSession(workspaces, second.id, "keep.txt")).toBe("kept");
 });
 
-test("R3 P1 #4: takeover waits for an OPFS owner to flush and release the workspace", async () => {
+test("R3 P1 #4 + R4 P2 #2: an OPFS-only owner hands its own last commit to takeover", async () => {
   const script = new URL("./fixtures/opfs-takeover-probe.ts", import.meta.url).pathname;
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
-  expect(JSON.parse(output)).toEqual({
+  const { lastCommit, ownerCommit, ...seen } = JSON.parse(output);
+  expect(seen).toEqual({
     heldWhileMounted: true,
     takeover: "released",
     ownershipLost: true,
     ioWorkerStopped: true,
     heldAfterTakeover: false,
+    indexedDbOpened: [],
   });
+  expect(ownerCommit).toMatchObject({ kind: "durable", volume: "diskfs:opfs-only-ws" });
+  expect(lastCommit).toEqual(ownerCommit);
 });
 
 test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", async () => {
@@ -1102,4 +1106,223 @@ test("R3 P2: filesystemBudget accepts only the enforced tmpfsBytes", async () =>
   const refused = await rejection(runtime.filesystem.writeFile("/big", new Uint8Array(256 * 1024)));
   expect(refused).toBeInstanceOf(VfsErrnoError);
   expect(await runtime.filesystem.stat("/big")).toBeUndefined();
+});
+
+// Sol Round 4.
+
+interface MountedDisk {
+  readonly workspace: string;
+  readonly driver: DiskfsDriver;
+  readonly closeDisk: () => Promise<void>;
+}
+
+/** A diskfs-rooted runtime on the in-realm kernel, its root opened to every guest user. */
+async function workspaceFilesystem(
+  mounts: SharedFilesystemOptions["mounts"],
+  options: SharedFilesystemOptions = {},
+) {
+  const fake = new (kernelWorkerClass())();
+  const fs = new SharedFilesystem({ ...options, mounts, worker: () => fake as unknown as Worker });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  const root = await fs.root("/");
+  await root.chmod(".", 0o777);
+  await root.close();
+  return { fs, fake, mounted: Reflect.get(fake.kernel, "mountedDisks") as MountedDisk[] };
+}
+
+function guestOf(fs: SharedFilesystem): VfsGuestClient {
+  const lane = fs.connect(fs.createIdentity());
+  return new VfsGuestClient({
+    laneId: lane.laneId,
+    sab: lane.sab,
+    doorbellPort: lane.port,
+    ownerEpoch: lane.ownerEpoch,
+    caller: lane.caller,
+  });
+}
+
+test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked in flock", async () => {
+  const { locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "blocked" });
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-elsewhere-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: workspace.id }], {
+    workspaceOwnership: { onBusy: "wait" },
+  });
+  const [holding, waiting] = [guestOf(fs), guestOf(fs)];
+  await fs.drain();
+  const held = await holding.open("/lock", { access: "readwrite", create: true });
+  const contended = await waiting.open("/lock", { access: "readwrite" });
+  await holding.flock(held, "exclusive");
+  const blocked = rejection(waiting.flock(contended, "exclusive"));
+  const mounting = rejection(fs.mounts.mount(diskMount("elsewhere-ws", "/elsewhere")));
+  await Bun.sleep(20);
+  expect(locks.held("waffle-diskfs-lock-elsewhere-ws")).toBe(true);
+  const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 1_000 });
+  expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
+  expect(fs.ownershipLost).toBe(true);
+  expect(await settlesWithin(mounting)).toBe(true);
+  expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(await settlesWithin(blocked)).toBe(true);
+  expect(await readFromSession(workspaces, workspace.id, "lock")).toBe("");
+});
+
+test("R4 P1 #1: a failed takeover commit reopens host and guest admission", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "kept" });
+  const { fs, fake, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const guest = guestOf(fs);
+  await fs.drain();
+  const { driver } = mounted[0]!;
+  const sync = driver.sync.bind(driver);
+  driver.sync = () => {
+    driver.sync = sync;
+    return Promise.reject(new VfsErrnoError(Errno.EIO, "commit failed"));
+  };
+  expect(await workspaces.requestTakeover(workspace.id, { timeoutMs: 500 })).toEqual({
+    status: "busy",
+    reason: "flush-failed",
+  });
+  expect(Reflect.get(fake.kernel, "takenOver")).toBe(false);
+  expect(fs.ownershipLost).toBe(false);
+  await fs.writeFile("/host.txt", "host");
+  await guest.mkdir("/guest-dir");
+  expect(await fs.readText("/host.txt")).toBe("host");
+  expect((await fs.stat("/guest-dir"))?.kind).toBe("dir");
+  // The same runtime can still hand its workspace over.
+  expect(await workspaces.requestTakeover(workspace.id)).toMatchObject({ status: "released" });
+  expect(await readFromSession(workspaces, workspace.id, "host.txt")).toBe("host");
+});
+
+test("R4 P1 #1: a disk that fails to close still reports the loss, never a silent seal", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "close-fails" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  let lost = 0;
+  fs.onOwnershipLost = () => lost++;
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "close failed");
+    },
+  };
+  await workspaces.requestTakeover(workspace.id, { timeoutMs: 500 });
+  expect(lost).toBe(1);
+  expect(fs.ownershipLost).toBe(true);
+  expect(await rejection(fs.stat("/"))).toBeInstanceOf(VfsOwnerLostError);
+});
+
+test("R4 P1 #2: concurrent takeovers report the loss only after every disk closes", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+  ]);
+  // Takeover closes the last-mounted disk first; hold that close open.
+  const closing = gate();
+  const index = mounted.findIndex((disk) => disk.workspace === second.id);
+  const slow = mounted[index]!;
+  let closeStarted = false;
+  mounted[index] = {
+    ...slow,
+    closeDisk: async () => {
+      closeStarted = true;
+      await closing.promise;
+      await slow.closeDisk();
+    },
+  };
+  const takeovers = Promise.all([
+    workspaces.requestTakeover(first.id),
+    workspaces.requestTakeover(second.id),
+  ]);
+  while (!closeStarted) await Bun.sleep(1);
+  await Bun.sleep(20);
+  expect(fs.ownershipLost).toBe(false);
+  closing.open();
+  const [firstResult, secondResult] = await takeovers;
+  expect(fs.ownershipLost).toBe(true);
+  expect(firstResult).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${first.id}` },
+  });
+  expect(secondResult).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${second.id}` },
+  });
+  // The retired runtime owns nothing now: only the workspace's new owner answers.
+  await workspaces.open(first.id);
+  const later = await workspaces.requestTakeover(first.id);
+  expect(later).toMatchObject({ status: "released", lastCommit: { volume: first.id } });
+});
+
+test("R4 P1 #3: takeover commits a write made through a detached volume's open file", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+  ]);
+  const detached = await fs.root("/b");
+  const file = await detached.open("detached.txt", { access: "write", create: true });
+  const mount = fs.mounts.list().find((info) => new TextDecoder().decode(info.at) === "/b");
+  await fs.mounts.unmount(mount!.id, { detach: true });
+  expect(await file.write(encode("survived"), { offset: 0n })).toBe(8);
+  expect(await workspaces.requestTakeover(first.id)).toMatchObject({ status: "released" });
+  expect(await readFromSession(workspaces, second.id, "detached.txt")).toBe("survived");
+});
+
+const NO_WAIT_ASYNC_PROBE = `
+Reflect.deleteProperty(Atomics, "waitAsync");
+const [sharedFsModule, fixtureModule, guestModule] = process.argv.slice(1);
+const { SharedFilesystem } = await import(sharedFsModule);
+const { kernelWorkerClass } = await import(fixtureModule);
+const { VfsGuestClient } = await import(guestModule);
+const Kernel = kernelWorkerClass();
+const fs = new SharedFilesystem({ storage: "memory", worker: () => new Kernel() });
+await fs.ready();
+const lane = fs.connect(fs.createIdentity());
+await fs.drain();
+const guest = new VfsGuestClient({
+  laneId: lane.laneId,
+  sab: lane.sab,
+  doorbellPort: lane.port,
+  ownerEpoch: lane.ownerEpoch,
+  caller: lane.caller,
+});
+await guest.mkdir("/tmp/made");
+const made = (await guest.stat("/tmp/made")).kind;
+await fs.dispose();
+console.log(JSON.stringify({ waitAsync: typeof Atomics.waitAsync, made }));
+process.exit(0);
+`;
+
+test("R4 P2 #1: async guest calls poll a timer where Atomics.waitAsync is missing", async () => {
+  const modules = [
+    "../browser/shared-fs.ts",
+    "./fixtures/runtime-kernel-worker.ts",
+    "../vfs/transport/guest-client.ts",
+  ].map((path) => new URL(path, import.meta.url).pathname);
+  const probe = Bun.spawn([process.execPath, "-e", NO_WAIT_ASYNC_PROBE].concat(modules), {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({ waitAsync: "undefined", made: "directory" });
 });

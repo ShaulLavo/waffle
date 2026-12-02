@@ -34,10 +34,20 @@ export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
   deleteDraftRecord(id: WorkspaceId): Promise<void>;
 }
 
+/** How `requestTakeover` reaches other owners and sees a workspace freed. */
+export interface WorkspaceTakeoverDeps {
+  readonly channel: CoordinationChannel;
+  /**
+   * Resolves when no owner holds `id`'s exclusive lock, failing EBUSY otherwise. Opens no
+   * storage: the owner may hold the workspace on a backend this API never opens.
+   */
+  probeFree(id: WorkspaceId): Promise<void>;
+}
+
 export interface WorkspacesBackendDeps {
   readonly catalog: WorkspaceCatalogStore;
   readonly leaseProvider: VolumeLeaseProvider;
-  readonly coordinationChannel?: CoordinationChannel;
+  readonly takeover?: WorkspaceTakeoverDeps;
   readonly removalBackend?: TombstoneRemovalBackend;
   readonly restoreMetadata?: (
     lease: AcquiredVolumeLease,
@@ -146,6 +156,19 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     }
   };
 
+  /** No owner answered: the volume was already free, so read its last commit under a lease. */
+  const commitOfIdleVolume = async (id: WorkspaceId): Promise<CommitReceipt> => {
+    const lease = await deps.leaseProvider.acquire(id, { tryOnly: true, readOnly: false });
+    try {
+      const synced = await lease.driver.sync(0n);
+      if (synced.kind === "durable") return synced;
+      const commit = lease.syncBeforeRelease ? await lease.syncBeforeRelease() : 0n;
+      return { kind: "durable", volume: id, commit, throughMutation: commit };
+    } finally {
+      await lease.releaseLease();
+    }
+  };
+
   const cleanupDraftVolume = async (draftId: WorkspaceId): Promise<void> => {
     if (deps.removalBackend) {
       try {
@@ -209,46 +232,22 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       | { readonly status: "released"; readonly lastCommit: CommitReceipt }
       | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
     > {
-      if (!deps.coordinationChannel) {
-        return { status: "busy", reason: "unresponsive" };
-      }
+      const takeover = deps.takeover;
+      if (!takeover) return { status: "busy", reason: "unresponsive" };
       const graceMs = options?.timeoutMs ?? DEFAULT_TAKEOVER_GRACE_MS;
-      const coordinator = new TakeoverCoordinator(deps.coordinationChannel);
+      const coordinator = new TakeoverCoordinator(takeover.channel);
+      const probe = async (): Promise<void> => {
+        if (options?.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Takeover aborted");
+        await takeover.probeFree(id);
+      };
       try {
-        const result = await coordinator.acquireWithTakeover(
+        const { released } = await coordinator.acquireWithTakeover(
           id,
           `ws-takeover-${Date.now()}`,
-          async () => {
-            if (options?.signal?.aborted) {
-              throw new VfsErrnoError(Errno.EINTR, "Takeover aborted");
-            }
-            const lease = await deps.leaseProvider.acquire(id, { tryOnly: true, readOnly: false });
-            try {
-              const syncRes = await lease.driver.sync(0n);
-              if (syncRes.kind === "durable") return syncRes;
-              const commit = lease.syncBeforeRelease ? await lease.syncBeforeRelease() : 0n;
-              return {
-                kind: "durable",
-                volume: id,
-                commit,
-                throughMutation: commit,
-              } as CommitReceipt;
-            } finally {
-              await lease.releaseLease();
-            }
-          },
+          probe,
           { graceMs },
         );
-        const receipt =
-          result.previousWatermark !== undefined
-            ? {
-                kind: "durable" as const,
-                volume: id,
-                commit: result.previousWatermark,
-                throughMutation: result.acquired.throughMutation,
-              }
-            : result.acquired;
-        return { status: "released", lastCommit: receipt };
+        return { status: "released", lastCommit: released ?? (await commitOfIdleVolume(id)) };
       } catch (err) {
         if (err instanceof TakeoverDeclinedError) {
           return { status: "busy", reason: err.reason };

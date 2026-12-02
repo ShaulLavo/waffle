@@ -8,6 +8,7 @@ import {
   broadcastCoordination,
 } from "../ownership/takeover.js";
 import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
+import type { CommitReceipt } from "../types.js";
 import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
 import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
 
@@ -67,6 +68,10 @@ function tryLockWorkspace(id: WorkspaceId): Promise<() => void> {
       })
       .catch(reject);
   });
+}
+
+async function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
+  (await tryLockWorkspace(id))();
 }
 
 async function openDriver(
@@ -166,7 +171,7 @@ function createCatalog(name: string): WorkspaceCatalogStore & {
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
-  lastCommit: ReadonlyMap<WorkspaceId, bigint>,
+  lastCommit: ReadonlyMap<WorkspaceId, CommitReceipt>,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
@@ -182,7 +187,13 @@ function serveTakeover(
     ownsVolume: (volume) => volume === session.volume,
     drainAndRelease: async () => {
       await close();
-      return lastCommit.get(session.volume) ?? 0n;
+      const unsynced: CommitReceipt = {
+        kind: "durable",
+        volume: session.volume,
+        commit: 0n,
+        throughMutation: 0n,
+      };
+      return lastCommit.get(session.volume) ?? unsynced;
     },
   });
   return { ...session, close };
@@ -196,7 +207,7 @@ function serveTakeover(
 export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {}): WorkspacesApi {
   const channelName = options.channelName ?? WORKSPACE_TAKEOVER_CHANNEL;
   const catalog = createCatalog(options.catalogName ?? "waffle-workspace-catalog-v1");
-  const lastCommit = new Map<WorkspaceId, bigint>();
+  const lastCommit = new Map<WorkspaceId, CommitReceipt>();
 
   const leaseProvider: VolumeLeaseProvider = {
     async acquire(id, { tryOnly, readOnly }) {
@@ -206,9 +217,9 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         driver,
         async syncBeforeRelease() {
           const receipt = await driver.sync(0n);
-          const commit = receipt.kind === "durable" ? receipt.commit : 0n;
-          lastCommit.set(id, commit);
-          return commit;
+          if (receipt.kind !== "durable") return 0n;
+          lastCommit.set(id, receipt);
+          return receipt.commit;
         },
         releaseLease: () => driver.release(),
       };
@@ -247,7 +258,9 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
     catalog,
     leaseProvider,
     removalBackend,
-    ...(coordinationChannel ? { coordinationChannel } : {}),
+    ...(coordinationChannel
+      ? { takeover: { channel: coordinationChannel, probeFree: probeWorkspaceFree } }
+      : {}),
   });
   return {
     ...api,

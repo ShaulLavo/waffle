@@ -203,6 +203,14 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
   };
 }
 
+/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
+function interruptRequest(state: AttachedLaneState): void {
+  state.cancelController?.abort();
+  const waiter = state.frameWaiter;
+  state.frameWaiter = undefined;
+  waiter?.();
+}
+
 /**
  * Event-driven kernel-side syscall dispatcher (Spec Section 10).
  * Binds each admitted lane to a kernel-owned process record (never trusting SAB identity),
@@ -293,12 +301,7 @@ export class VfsKernelDispatcher {
       if (!state.active || state.cancelController === undefined) return;
       if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
       Atomics.store(view.ctrl, WORD_CANCEL, 1);
-      state.cancelController.abort();
-      const waiter = state.frameWaiter;
-      if (waiter) {
-        state.frameWaiter = undefined;
-        waiter();
-      }
+      interruptRequest(state);
     });
     this.attached.set(view.laneId, state);
     port.onmessage = () => {
@@ -349,6 +352,15 @@ export class VfsKernelDispatcher {
   sealAdmission(sealed: boolean): void {
     this.admissionSealed = sealed;
     if (!sealed) for (const state of Array.from(this.attached.values())) this.onDoorbell(state);
+  }
+
+  /**
+   * Takeover: interrupt every admitted guest request, so one blocked on another lane (a
+   * contended `flock`, a pipe read, a wait) unwinds with EINTR and `drain` settles. Lanes stay
+   * attached until the owner loss is reported.
+   */
+  interruptActiveRequests(): void {
+    for (const state of Array.from(this.attached.values())) interruptRequest(state);
   }
 
   /** Wait until every admitted guest request, including ones admitted while waiting, settles. */
@@ -421,10 +433,7 @@ export class VfsKernelDispatcher {
     this.attached.delete(state.view.laneId);
     state.unsubCancel?.();
     state.unsubCancel = undefined;
-    state.cancelController?.abort();
-    const waiter = state.frameWaiter;
-    state.frameWaiter = undefined;
-    waiter?.();
+    interruptRequest(state);
     state.port.onmessage = null;
     state.port.close();
     const ctrl = state.view.ctrl;

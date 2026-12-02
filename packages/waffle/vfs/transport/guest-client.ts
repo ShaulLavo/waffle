@@ -1,4 +1,4 @@
-import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
@@ -1341,10 +1341,19 @@ export class VfsGuestClient {
         return st;
       }
       if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-      // A bounded wait: WebKit can lose a waitAsync wake (plans/browser-workarounds.md).
-      const res = atomicsWaitAsyncFor(ctrl, WORD_WAIT_SEQ, seq, REPLY_RECHECK_MS);
-      if (res.async) await res.value;
+      await this.waitForSeqChangeAsync(seq);
     }
+  }
+
+  /** Park until the kernel bumps the wait sequence, or poll a timer without `Atomics.waitAsync`. */
+  private async waitForSeqChangeAsync(seq: number): Promise<void> {
+    if (!atomicsWaitAsync) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      return;
+    }
+    // A bounded wait: WebKit can lose a waitAsync wake (plans/browser-workarounds.md).
+    const res = atomicsWaitAsyncFor(this.view.ctrl, WORD_WAIT_SEQ, seq, REPLY_RECHECK_MS);
+    if (res.async) await res.value;
   }
 
   private assertFrameMatch(inc: number, expectedFrameSeq: number): void {

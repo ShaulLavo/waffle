@@ -679,7 +679,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         events.push("drain-sync-close-extents");
         lockedBy = null;
         events.push("release-meta-last");
-        return 99n;
+        return { kind: "durable", volume: "vol-1", commit: 99n, throughMutation: 99n };
       },
     });
     const acquired = await tkNext.acquireWithTakeover("vol-1", "owner-2", async () => {
@@ -688,7 +688,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       return "lease-2";
     });
     expect(acquired.acquired).toBe("lease-2");
-    expect(acquired.previousWatermark).toBe(99n);
+    expect(acquired.released?.commit).toBe(99n);
     expect(events).toEqual(["drain-sync-close-extents", "release-meta-last"]);
 
     // Frozen owner (no responder releasing) MUST fail with EBUSY after grace (never steals!)

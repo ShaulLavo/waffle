@@ -326,7 +326,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     const workspaces = createWorkspacesApi({
       catalog: env.catalog,
       leaseProvider: env.leaseProvider,
-      coordinationChannel: env.coordinationChannel,
+      takeover: env.takeover,
       removalBackend: env.removalBackend,
     });
 
@@ -354,10 +354,9 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     ownerCoord.registerOwner({
       ownerId: "owner-1",
       ownsVolume: (volumeId) => volumeId === created.id,
-      async drainAndRelease(volumeId) {
-        if (volumeId !== created.id) return 0n;
+      async drainAndRelease(volume) {
         await session.close();
-        return 7n;
+        return { kind: "durable", volume, commit: 7n, throughMutation: 7n };
       },
     });
     const takeover = await workspaces.requestTakeover(created.id, { timeoutMs: 500 });
@@ -875,7 +874,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       catalog: env.catalog,
       leaseProvider: env.leaseProvider,
       removalBackend: env.removalBackend,
-      coordinationChannel: env.coordinationChannel,
+      takeover: env.takeover,
     });
 
     // Session 1: exercise durable sealed replaceFile, replaceContent, replaceSymlink,
@@ -1128,7 +1127,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       catalog: env.catalog,
       leaseProvider: env.leaseProvider,
       removalBackend: env.removalBackend,
-      coordinationChannel: env.coordinationChannel,
+      takeover: env.takeover,
     });
 
     // 1. Export failing on invalid limits releases workspace lease cleanly!
@@ -1456,7 +1455,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         },
       },
       removalBackend: env.removalBackend,
-      coordinationChannel: env.coordinationChannel,
+      takeover: env.takeover,
     });
     const holder = await waitWorkspaces.open(ws1.id);
     const waitAc = new AbortController();
