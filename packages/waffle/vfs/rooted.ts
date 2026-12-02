@@ -1,4 +1,5 @@
-import { clampDirPageLimit, encodeBytePath } from "./bytes.js";
+import { clampDirPageLimit, encodeBytePath, parseBytePath } from "./bytes.js";
+import { Sha256Hasher } from "./diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
   createRevisionReader,
@@ -21,6 +22,7 @@ import {
 import {
   DEFAULT_READ_FILE_MAX_BYTES,
   MAX_READ_FILE_MAX_BYTES,
+  SYMLOOP_MAX,
   type BytePath,
   type CallerContext,
   type CommitReceipt,
@@ -34,70 +36,27 @@ import {
   type MountFlags,
   type MountId,
   type OpenOptions,
-  type PathStat,
-  type SyncResult,
-  type VolumeId,
-  type WatchBatch,
+  type RootedCommonOperations,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
-export interface VfsRootedFilesystem {
+export interface VfsRootedFilesystem extends RootedCommonOperations {
   readonly mountId: MountId;
-  readonly volume: VolumeId;
   readonly rootInode: InodeId;
-  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat>;
   open(path: BytePath, options: OpenOptions): Promise<VfsOpenFile>;
   openRevision(path: BytePath): Promise<VfsRevisionReader>;
-  readFile(
-    path: BytePath,
-    options?: { readonly maxBytes?: number },
-  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>;
-  mkdir(
-    path: BytePath,
-    options?: { readonly mode?: number; readonly recursive?: boolean },
-  ): Promise<void>;
-  link(existing: BytePath, destination: BytePath): Promise<void>;
   linkFrom(source: VfsRootedFilesystem, existing: BytePath, destination: BytePath): Promise<void>;
-  symlink(target: BytePath, destination: BytePath): Promise<void>;
-  readlink(path: BytePath): Promise<Uint8Array>;
-  chmod(
-    path: BytePath,
-    mode: number,
-    options?: { readonly ifVersion?: EntryVersion },
-  ): Promise<EntryVersion>;
-  setTimes(
-    path: BytePath,
-    times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
-    options?: { readonly follow?: boolean },
-  ): Promise<void>;
   replaceSymlink(
     path: BytePath,
     target: BytePath,
     options?: { readonly ifVersion?: EntryVersion; readonly exclusive?: boolean },
   ): Promise<EntryVersion>;
-  rename(
-    from: BytePath,
-    to: BytePath,
-    options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
-  ): Promise<void>;
   renameFrom(
     source: VfsRootedFilesystem,
     from: BytePath,
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
   ): Promise<void>;
-  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
-  rmdir(path: BytePath): Promise<void>;
-  readdir(
-    path: BytePath,
-    options?: { readonly pageEntries?: number },
-  ): AsyncIterable<readonly DirectoryEntry[]>;
-  watch(options?: {
-    readonly recursive?: boolean;
-    readonly signal?: AbortSignal;
-  }): AsyncIterable<WatchBatch>;
-  sync(): Promise<SyncResult>;
-  close(): Promise<void>;
 }
 
 export interface EntryAnchor {
@@ -122,6 +81,81 @@ export interface RootedResolvedTarget {
   readonly trailingSlash: boolean;
 }
 
+export interface RootedPublishContext {
+  readonly mountId: MountId;
+  readonly driver: FilesystemDriver;
+  readonly parent: InodeRecord;
+  readonly leaf: Uint8Array;
+  readonly trailingSlash: boolean;
+  readonly linkChainTag: string;
+  emitMutation(
+    kind: "create" | "modify" | "remove",
+    entryKind: InodeRecord["kind"],
+    inode: InodeId,
+    fileIdentity: string,
+    mutationSeq: bigint,
+    parentInode: InodeId,
+    name: Uint8Array,
+  ): Promise<void>;
+}
+
+const MAX_INLINE_LINK_CHAIN_CHARS = 512;
+const utf8ChainEncoder = new TextEncoder();
+
+/**
+ * Bound symlink-chain entry-version tags so deep symlink chains with long volume IDs stay well
+ * below Diskfs B+tree leaf limits while still detecting any mutation to any symlink in the chain.
+ */
+export function compactLinkChainTag(rawChain: string): string {
+  if (!rawChain || rawChain.length <= MAX_INLINE_LINK_CHAIN_CHARS) return rawChain;
+  const hasher = new Sha256Hasher();
+  hasher.update(utf8ChainEncoder.encode(rawChain));
+  const hex = Array.from(hasher.digest(), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `>chain:${hex}`;
+}
+
+/** Follow final symlink chain for rooted publish operations (bounded by SYMLOOP_MAX). */
+export async function followPublishFinalSymlinks<
+  T extends {
+    readonly driver: FilesystemDriver;
+    readonly parent: InodeRecord;
+    readonly leaf: Uint8Array;
+    readonly trailingSlash: boolean;
+    readonly linkChainTag: string;
+  },
+>(
+  initial: T,
+  caller: CallerContext,
+  absoluteSymlinks: "in-root" | "reject",
+  resolveNext: (cur: T, target: Uint8Array) => Promise<T>,
+): Promise<T> {
+  let cur = initial;
+  let chain = cur.linkChainTag;
+  let hops = 0;
+  while (true) {
+    const found = await cur.driver.lookup(caller, cur.parent.ino, cur.leaf);
+    if (!found || found.inode.kind !== "symlink") {
+      return { ...cur, linkChainTag: compactLinkChainTag(chain) };
+    }
+    hops++;
+    if (hops > SYMLOOP_MAX) {
+      throw new VfsErrnoError(Errno.ELOOP, "Too many levels of symbolic links");
+    }
+    const link = await cur.driver.readlink(caller, found.inode.ino);
+    if (link.magicLink) throw new VfsErrnoError(Errno.EACCES, "Magic links are forbidden");
+    const linkParsed = parseBytePath(link.target);
+    if (linkParsed.absolute && absoluteSymlinks === "reject") {
+      throw new VfsErrnoError(Errno.EACCES, "Absolute symlink rejected by root policy");
+    }
+    if (linkParsed.components.length === 0) {
+      throw new VfsErrnoError(Errno.EISDIR, "Symlink resolves to directory");
+    }
+    chain += `>${found.entryVersion}`;
+    cur = await resolveNext(cur, link.target);
+    chain += cur.linkChainTag;
+  }
+}
+
 export interface RootedParentAndLeaf {
   readonly mountId: MountId;
   readonly parent: InodeRecord;
@@ -135,6 +169,7 @@ export interface RootedRegistration {
   readonly mountId: MountId;
   readonly rootInode: InodeId;
   readonly anchors: readonly EntryAnchor[] | undefined;
+  readonly absoluteSymlinks: "in-root" | "reject";
   readonly caller: CallerContext;
   readonly isClosed: () => boolean;
   readonly markExpired: () => void;
@@ -489,6 +524,7 @@ export function createRootedHandle(
     mountId: mount.id,
     rootInode,
     anchors,
+    absoluteSymlinks,
     caller,
     isClosed: () => closed,
     markExpired: () => {

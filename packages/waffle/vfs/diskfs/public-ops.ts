@@ -1,0 +1,898 @@
+import type { ArchiveMetadata } from "../archive/format.js";
+import { bytesEqual, validateEntryName } from "../bytes.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import { assertUnsealedDirectory, assertUnsealedForContent } from "../permissions.js";
+import type { TmpfsDriver } from "../tmpfs.js";
+import {
+  BLOCK_SIZE,
+  ROOT_CALLER,
+  type CommitReceipt,
+  type DirectoryCursor,
+  type EntryVersion,
+  type InodeId,
+  type InodeRecord,
+} from "../types.js";
+import {
+  INLINE_DATA_MAX_BYTES,
+  decodeDirEntry,
+  decodeFileBlock,
+  decodeReceipt,
+  encodeFileBlock,
+  type DiskInode,
+} from "./codec.js";
+import { Sha256Hasher } from "./crc32.js";
+import type { ExtentDisk } from "./disk.js";
+import {
+  CorruptDiskError,
+  FORMAT_MAJOR_V1,
+  LifecycleState,
+  isAllZeroBytes,
+  selectSuperblock,
+  unpackPbn,
+} from "./format.js";
+import {
+  KeyTag,
+  decodeDirEntryName,
+  encodeDirEntryKey,
+  encodeDirEntryPrefix,
+  encodeFileBlockKey,
+  encodeFileBlockPrefix,
+  encodeU64Key,
+} from "./keys.js";
+import { createEmptyRoots, decodeRootRecord, type RootRecord } from "./root-record.js";
+import {
+  cleanupFileStage,
+  encodeOpIdKey,
+  recordOperationReceipt,
+  type DiskfsStageHost,
+  type FileStageHandle,
+} from "./stages.js";
+
+const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
+
+function nowNs(): bigint {
+  return BigInt(Date.now()) * 1_000_000n;
+}
+
+export type VolumeBootstrapResult =
+  | {
+      readonly fresh: true;
+      readonly uuid: Uint8Array;
+      readonly rootRecord: RootRecord;
+      readonly rootInode: DiskInode;
+    }
+  | {
+      readonly fresh: false;
+      readonly uuid: Uint8Array;
+      readonly activeSlot: 0 | 1;
+      readonly commitSequence: bigint;
+      readonly rootRecord: RootRecord;
+      readonly effectiveReadOnly: boolean;
+    };
+
+/** Validate and load existing diskfs superblock + root record, or prepare fresh volume state. */
+export async function bootstrapDiskfsVolume(
+  disk: ExtentDisk,
+  options: {
+    readonly formatIfEmpty?: boolean;
+    readonly readOnly?: boolean;
+    readonly expectedUuid?: Uint8Array;
+    readonly rootMode?: number;
+    readonly uid?: number;
+    readonly gid?: number;
+  },
+): Promise<VolumeBootstrapResult> {
+  const slot0 = new Uint8Array(BLOCK_SIZE);
+  const slot1 = new Uint8Array(BLOCK_SIZE);
+  await disk.readMeta(0, slot0);
+  await disk.readMeta(1, slot1);
+
+  if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
+    if (!options.formatIfEmpty) {
+      throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
+    }
+    if (disk.readOnly || options.readOnly) {
+      throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
+    }
+    let uuid: Uint8Array;
+    if (options.expectedUuid) {
+      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
+        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
+      }
+      uuid = new Uint8Array(options.expectedUuid);
+    } else {
+      uuid = new Uint8Array(16);
+      crypto.getRandomValues(uuid);
+      uuid[6] = (uuid[6]! & 0x0f) | 0x40;
+      uuid[8] = (uuid[8]! & 0x3f) | 0x80;
+    }
+    const now = nowNs();
+    return {
+      fresh: true,
+      uuid,
+      rootRecord: {
+        version: FORMAT_MAJOR_V1,
+        incarnation: 1n,
+        nextIno: 2n,
+        nextIncarnation: 2n,
+        mutationSeq: 0n,
+        ownerEpoch: 1n,
+        allocatedBlocks: 0n,
+        highWaterMark: 0n,
+        roots: createEmptyRoots(),
+      },
+      rootInode: {
+        ino: 1n,
+        generation: 1n,
+        kind: "directory",
+        mode: (options.rootMode ?? 0o755) & 0o7777,
+        uid: options.uid ?? 0,
+        gid: options.gid ?? 0,
+        nlink: 2n,
+        size: 0n,
+        blocks: 0n,
+        atimeNs: now,
+        mtimeNs: now,
+        ctimeNs: now,
+        contentVersion: 1n,
+        metadataVersion: 1n,
+        dirRevision: 1n,
+        inodeSealed: false,
+        treeSealed: false,
+      },
+    };
+  }
+
+  const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
+  const { envelope, activeSlot, forcedReadOnly } = selection;
+  if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+    throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
+  }
+  const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
+  const rootPage = new Uint8Array(BLOCK_SIZE);
+  try {
+    await disk.read(unpackPbn(envelope.rootRef.pbn), rootPage);
+  } catch (err) {
+    if (err instanceof CorruptDiskError) throw err;
+    throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
+  }
+  const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
+  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      "Superblock highWaterMark does not match root record",
+    );
+  }
+  return {
+    fresh: false,
+    uuid: envelope.uuid,
+    activeSlot,
+    commitSequence: envelope.commitSequence,
+    rootRecord,
+    effectiveReadOnly,
+  };
+}
+
+const opBindingEncoder = new TextEncoder();
+
+function updateLengthPrefixed(hasher: Sha256Hasher, bytes: Uint8Array): void {
+  const lenBuf = new Uint8Array(4);
+  new DataView(lenBuf.buffer).setUint32(0, bytes.byteLength, true);
+  hasher.update(lenBuf);
+  if (bytes.byteLength > 0) hasher.update(bytes);
+}
+
+function makeOpBinding(
+  tag: string,
+  parentIno: InodeId,
+  name: Uint8Array,
+  extra?: Uint8Array,
+  linkChainTag?: string,
+): Uint8Array {
+  const h = new Sha256Hasher();
+  updateLengthPrefixed(h, opBindingEncoder.encode(tag));
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, parentIno, true);
+  h.update(buf);
+  updateLengthPrefixed(h, name);
+  updateLengthPrefixed(h, extra ?? new Uint8Array(0));
+  updateLengthPrefixed(h, linkChainTag ? opBindingEncoder.encode(linkChainTag) : new Uint8Array(0));
+  return h.digest();
+}
+
+function appendLinkChainTag(version: EntryVersion, linkChainTag?: string): EntryVersion {
+  if (!linkChainTag) return version;
+  return { ...version, entry: `${version.entry}${linkChainTag}` };
+}
+
+/** Internal owner-authorized archive metadata/seal restoration on DiskfsDriver (§16.2). */
+export async function restoreDiskfsArchiveMetadata(
+  host: DiskfsStageHost,
+  ino: InodeId,
+  meta: ArchiveMetadata,
+): Promise<void> {
+  const node = await host.requireInode(ino);
+  if (meta.treeSeal && node.kind !== "directory") {
+    throw new VfsErrnoError(Errno.EINVAL, "treeSeal is only valid on directories");
+  }
+  node.mode = meta.mode & 0o7777;
+  node.uid = meta.uid >>> 0;
+  node.gid = meta.gid >>> 0;
+  node.atimeNs = meta.atimeNs;
+  node.mtimeNs = meta.mtimeNs;
+  node.ctimeNs = meta.ctimeNs;
+  node.inodeSealed = meta.inodeSeal;
+  node.treeSealed = meta.treeSeal;
+  node.metadataVersion++;
+  await host.putInode(node);
+  host.markDirty();
+}
+
+export interface DiskfsReplaceContentOptions {
+  readonly expectEntry?: EntryVersion;
+  readonly ifSize?: bigint;
+  readonly ifSingleLink?: boolean;
+  readonly opId?: string;
+  readonly durable?: boolean;
+  readonly linkChainTag?: string;
+}
+
+export interface DiskfsReplaceSymlinkOptions {
+  readonly exclusive?: boolean;
+  readonly expectEntry?: EntryVersion;
+  readonly opId?: string;
+  readonly durable?: boolean;
+  readonly linkChainTag?: string;
+}
+
+export interface DiskfsPublishTreeOptions {
+  readonly exclusive: boolean;
+  readonly opId?: string;
+  readonly durable?: boolean;
+  readonly linkChainTag?: string;
+}
+
+export interface DiskfsUnpublishTreeOptions {
+  readonly expectEntry: EntryVersion;
+  readonly opId: string;
+  readonly linkChainTag?: string;
+}
+
+export interface DiskfsPublicOpResult {
+  readonly mutationSeq: bigint;
+  readonly targetIno: InodeId;
+  readonly inode?: InodeRecord;
+  readonly entryVersion: EntryVersion;
+  readonly replayed?: boolean;
+  readonly replayedDurable?: boolean;
+  readonly replayedCommit?: bigint;
+}
+
+export interface DiskfsPublicCommitMeta {
+  readonly receipt: CommitReceipt;
+  readonly durableCommitted: boolean;
+  readonly durableWatermark?: CommitReceipt;
+}
+
+export async function finalizeDiskfsPublicCommit(
+  volumeId: string,
+  commitSequence: bigint,
+  durable: boolean,
+  res: {
+    readonly mutationSeq: bigint;
+    readonly replayed?: boolean;
+    readonly replayedDurable?: boolean;
+    readonly replayedCommit?: bigint;
+  },
+  finishCommit: (durable: boolean) => Promise<CommitReceipt>,
+): Promise<DiskfsPublicCommitMeta> {
+  const skipCommit = Boolean(res.replayed && (!durable || res.replayedDurable));
+  const durableCommitted = durable && !skipCommit;
+  const committed: CommitReceipt = skipCommit
+    ? {
+        kind: "durable",
+        volume: volumeId,
+        commit: res.replayedCommit ?? commitSequence,
+        throughMutation: res.mutationSeq,
+      }
+    : await finishCommit(durable);
+  const receipt = res.replayed ? { ...committed, throughMutation: res.mutationSeq } : committed;
+  return {
+    receipt,
+    durableCommitted,
+    ...(durableCommitted ? { durableWatermark: committed } : {}),
+  };
+}
+
+/**
+ * Atomically replace an existing unsealed regular file's contents from a finished FileStage
+ * using CoW B+tree re-keying (zero intermediate truncated state, durable receipt on opId).
+ */
+export async function applyDiskfsReplaceContent(
+  host: DiskfsStageHost,
+  stage: FileStageHandle,
+  parentIno: InodeId,
+  name: Uint8Array,
+  options: DiskfsReplaceContentOptions,
+): Promise<DiskfsPublicOpResult> {
+  validateEntryName(name);
+  const contentDigest = stage.contentHash.digest();
+  const binding = makeOpBinding(
+    "replaceContent",
+    parentIno,
+    name,
+    contentDigest,
+    options.linkChainTag,
+  );
+  if (options.opId !== undefined) {
+    const key = encodeOpIdKey(options.opId);
+    const existingRec = await host.btree.get(host.roots.receipts, key);
+    if (existingRec) {
+      const rec = decodeReceipt(existingRec);
+      if (!bytesEqual(rec.bindingDigest, binding)) {
+        throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId content or target mismatch");
+      }
+      const committedRec = await host.btree.get(host.committedReceiptsRoot, key);
+      // Idempotent retry: clean up the unused stage and replay the stored receipt without touching live inodes.
+      await cleanupFileStage(host, stage);
+      return {
+        mutationSeq: rec.mutationSeq,
+        targetIno: rec.targetIno,
+        entryVersion: rec.entryVersion,
+        replayed: true,
+        replayedDurable: committedRec !== undefined,
+        replayedCommit: rec.commitSequence,
+      };
+    }
+  }
+  const existingRaw = await host.btree.get(
+    host.roots.dirEntries,
+    encodeDirEntryKey(parentIno, name),
+  );
+  if (!existingRaw) throw new VfsErrnoError(Errno.ENOENT, "replaceContent target does not exist");
+  const dirEntry = decodeDirEntry(existingRaw);
+  if (options.expectEntry) {
+    await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
+  }
+  const target = await host.requireInode(dirEntry.targetIno);
+  if (target.kind !== "file") {
+    throw new VfsErrnoError(Errno.EISDIR, "replaceContent requires a regular file");
+  }
+  assertUnsealedForContent(host.toRecord(target));
+  if (options.ifSize !== undefined && target.size !== options.ifSize) {
+    throw new VfsErrnoError(Errno.EAGAIN, "Target file size mismatch (ifSize)");
+  }
+  if (options.ifSingleLink && target.nlink > 1n) {
+    throw new VfsErrnoError(Errno.EAGAIN, "Target has multiple hardlinks (ifSingleLink)");
+  }
+
+  // Finalize stage tail into stage's own fileBlocks first when paged
+  const stageNode = await host.requireInode(stage.inode);
+  if (stage.tailUsed > 0 && stage.size > BigInt(INLINE_DATA_MAX_BYTES)) {
+    const pageIdx = (stage.size - BigInt(stage.tailUsed)) / BLOCK_SIZE_BIG;
+    const block = new Uint8Array(BLOCK_SIZE);
+    block.set(stage.tail.subarray(0, stage.tailUsed), 0);
+    const ref = await host.allocateDataBlock(block);
+    host.roots.fileBlocks = await host.btree.put(
+      host.roots.fileBlocks,
+      encodeFileBlockKey(stage.inode, pageIdx),
+      encodeFileBlock({ ref }),
+    );
+  }
+
+  // Drop target's old fileBlocks prefix and re-key stage's fileBlocks onto target.ino
+  host.roots.fileBlocks = await host.btree.deletePrefix(
+    host.roots.fileBlocks,
+    encodeFileBlockPrefix(target.ino),
+  );
+  if (stage.size <= BigInt(INLINE_DATA_MAX_BYTES)) {
+    target.inlineData =
+      stage.tailUsed > 0 ? stage.tail.slice(0, stage.tailUsed) : new Uint8Array(0);
+    target.blocks = 0n;
+  } else {
+    delete target.inlineData;
+    target.blocks = await rekeyStageBlocks(host, stage.inode, target.ino);
+  }
+
+  target.size = stage.size;
+  const now = nowNs();
+  target.mtimeNs = now;
+  target.ctimeNs = now;
+  target.contentVersion++;
+  target.metadataVersion++;
+  await host.putInode(target);
+
+  // Remove stage inode & stage registry entry (its data blocks are now owned by target.ino)
+  host.roots.fileBlocks = await host.btree.deletePrefix(
+    host.roots.fileBlocks,
+    encodeFileBlockPrefix(stage.inode),
+  );
+  host.roots.inodes = await host.btree.delete(
+    host.roots.inodes,
+    encodeU64Key(KeyTag.INODE, stageNode.ino),
+  );
+  host.roots.stages = await host.btree.delete(
+    host.roots.stages,
+    encodeU64Key(KeyTag.STAGE, stage.stageId),
+  );
+  host.onStageRemoved();
+
+  const mutSeq = host.nextMutationSeq();
+  const rec = host.toRecord(target);
+  const entryVersion = appendLinkChainTag(
+    {
+      file: rec.fileIdentity,
+      entry: host.formatEntryVersion(parentIno, dirEntry.entryVersion),
+      content: rec.contentVersion,
+      metadata: rec.metadataVersion,
+    },
+    options.linkChainTag,
+  );
+  if (options.opId !== undefined) {
+    await recordOperationReceipt(
+      host,
+      options.opId,
+      new Uint8Array(0),
+      binding,
+      target.ino,
+      mutSeq,
+      entryVersion,
+      "published",
+    );
+  }
+  host.markDirty();
+  return { mutationSeq: mutSeq, targetIno: rec.ino, inode: rec, entryVersion };
+}
+
+async function rekeyStageBlocks(
+  host: DiskfsStageHost,
+  stageIno: InodeId,
+  targetIno: InodeId,
+): Promise<bigint> {
+  let copiedBlocks = 0n;
+  const stagePrefix = encodeFileBlockPrefix(stageIno);
+  let afterKey: Uint8Array | undefined;
+  while (true) {
+    const batch = await host.btree.scanPrefix(host.roots.fileBlocks, stagePrefix, afterKey, 128);
+    for (const entry of batch) {
+      const pageIdx = new DataView(entry.key.buffer, entry.key.byteOffset + 9, 8).getBigUint64(
+        0,
+        false,
+      );
+      const fb = decodeFileBlock(entry.value);
+      host.roots.fileBlocks = await host.btree.put(
+        host.roots.fileBlocks,
+        encodeFileBlockKey(targetIno, pageIdx),
+        encodeFileBlock(fb),
+      );
+      copiedBlocks++;
+    }
+    if (batch.length < 128) break;
+    afterKey = batch[batch.length - 1]!.key;
+  }
+  return copiedBlocks * BigInt(BLOCK_SIZE / 512);
+}
+
+/** Atomically replace a symlink entry (never following final name) and persist a durable receipt. */
+export async function applyDiskfsReplaceSymlinkWithReceipt(
+  host: DiskfsStageHost,
+  parentIno: InodeId,
+  name: Uint8Array,
+  targetBytes: Uint8Array,
+  options: {
+    readonly exclusive?: boolean;
+    readonly expectEntry?: EntryVersion;
+    readonly opId?: string;
+    readonly linkChainTag?: string;
+  },
+): Promise<DiskfsPublicOpResult> {
+  validateEntryName(name);
+  const binding = makeOpBinding(
+    "replaceSymlink",
+    parentIno,
+    name,
+    targetBytes,
+    options.linkChainTag,
+  );
+  if (options.opId !== undefined) {
+    const key = encodeOpIdKey(options.opId);
+    const existingRec = await host.btree.get(host.roots.receipts, key);
+    if (existingRec) {
+      const rec = decodeReceipt(existingRec);
+      if (!bytesEqual(rec.bindingDigest, binding)) {
+        throw new VfsErrnoError(Errno.EINVAL, "RECEIPT_CONFLICT: opId symlink target mismatch");
+      }
+      const committedRec = await host.btree.get(host.committedReceiptsRoot, key);
+      return {
+        mutationSeq: rec.mutationSeq,
+        targetIno: rec.targetIno,
+        entryVersion: rec.entryVersion,
+        replayed: true,
+        replayedDurable: committedRec !== undefined,
+        replayedCommit: rec.commitSequence,
+      };
+    }
+  }
+  const parent = await host.requireDirectory(parentIno);
+  assertUnsealedDirectory(host.toRecord(parent));
+  const existingRaw = await host.btree.get(
+    host.roots.dirEntries,
+    encodeDirEntryKey(parentIno, name),
+  );
+  if (options.exclusive && existingRaw) {
+    throw new VfsErrnoError(Errno.EEXIST, "Symlink destination already exists");
+  }
+  if (options.expectEntry) {
+    await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
+  }
+  if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
+  }
+  if (existingRaw) {
+    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
+  }
+  const now = nowNs();
+  const ino = host.allocIno();
+  const node: DiskInode = {
+    ino,
+    generation: host.allocIncarnation(),
+    kind: "symlink",
+    mode: 0o777,
+    uid: 0,
+    gid: 0,
+    nlink: 1n,
+    size: BigInt(targetBytes.byteLength),
+    blocks: 0n,
+    atimeNs: now,
+    mtimeNs: now,
+    ctimeNs: now,
+    contentVersion: 1n,
+    metadataVersion: 1n,
+    dirRevision: 1n,
+    inodeSealed: false,
+    treeSealed: false,
+    inlineData: new Uint8Array(targetBytes),
+  };
+  await host.putInode(node);
+  const entrySeq = await host.attachEntry(parent, name, node);
+  const mutSeq = host.nextMutationSeq();
+  const rec = host.toRecord(node);
+  const entryVersion = appendLinkChainTag(
+    {
+      file: rec.fileIdentity,
+      entry: host.formatEntryVersion(parentIno, entrySeq),
+      content: rec.contentVersion,
+      metadata: rec.metadataVersion,
+    },
+    options.linkChainTag,
+  );
+  if (options.opId !== undefined) {
+    await recordOperationReceipt(
+      host,
+      options.opId,
+      new Uint8Array(0),
+      binding,
+      ino,
+      mutSeq,
+      entryVersion,
+      "published",
+    );
+  }
+  host.markDirty();
+  return { mutationSeq: mutSeq, targetIno: rec.ino, inode: rec, entryVersion };
+}
+
+/**
+ * Atomically build and attach a sealed directory tree on DiskfsDriver inside CoW transaction:
+ * every inode gets `inodeSealed = true`, every directory gets `treeSealed = true`, and the
+ * root entry `(parentIno, name)` is attached only after the full subtree is built!
+ */
+export async function applyDiskfsPublishSealedTree(
+  host: DiskfsStageHost,
+  parentIno: InodeId,
+  name: Uint8Array,
+  source: TmpfsDriver,
+  options: { readonly exclusive: boolean; readonly opId?: string; readonly linkChainTag?: string },
+): Promise<DiskfsPublicOpResult> {
+  validateEntryName(name);
+  if (!options.exclusive) {
+    throw new VfsErrnoError(Errno.EINVAL, "publishTree requires exclusive: true");
+  }
+  const parent = await host.requireDirectory(parentIno);
+  assertUnsealedDirectory(host.toRecord(parent));
+  const existingRaw = await host.btree.get(
+    host.roots.dirEntries,
+    encodeDirEntryKey(parentIno, name),
+  );
+  if (existingRaw) {
+    throw new VfsErrnoError(Errno.EEXIST, "publishTree destination already exists");
+  }
+
+  const copiedNonDirs = new Map<InodeId, DiskInode>();
+  const rootDirNode = await copyTmpfsDirToDiskfsSealed(
+    host,
+    source,
+    source.rootInode,
+    copiedNonDirs,
+  );
+  const entrySeq = await host.attachEntry(parent, name, rootDirNode);
+  const mutSeq = host.nextMutationSeq();
+  const rec = host.toRecord(rootDirNode);
+  const entryVersion = appendLinkChainTag(
+    {
+      file: rec.fileIdentity,
+      entry: host.formatEntryVersion(parentIno, entrySeq),
+      content: rec.contentVersion,
+      metadata: rec.metadataVersion,
+    },
+    options.linkChainTag,
+  );
+  if (options.opId !== undefined) {
+    await recordOperationReceipt(
+      host,
+      options.opId,
+      new Uint8Array(0),
+      makeOpBinding("publishTree", parentIno, name, undefined, options.linkChainTag),
+      rootDirNode.ino,
+      mutSeq,
+      entryVersion,
+      "published",
+    );
+  }
+  host.markDirty();
+  return { mutationSeq: mutSeq, targetIno: rec.ino, inode: rec, entryVersion };
+}
+
+/**
+ * Atomically validate and detach a published `treeSealed` directory from `parentIno`,
+ * retiring its subtree and persisting a durable `detached-tree` receipt under `opId`.
+ */
+export async function applyDiskfsUnpublishSealedTree(
+  host: DiskfsStageHost,
+  parentIno: InodeId,
+  name: Uint8Array,
+  options: {
+    readonly expectEntry: EntryVersion;
+    readonly opId: string;
+    readonly linkChainTag?: string;
+  },
+): Promise<{
+  readonly mutationSeq: bigint;
+  readonly targetIno: InodeId;
+  readonly removed: EntryVersion;
+}> {
+  validateEntryName(name);
+  const parent = await host.requireDirectory(parentIno);
+  assertUnsealedDirectory(host.toRecord(parent));
+  const existingRaw = await host.btree.get(
+    host.roots.dirEntries,
+    encodeDirEntryKey(parentIno, name),
+  );
+  await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
+  const dirEntry = decodeDirEntry(existingRaw!);
+  const target = await host.requireInode(dirEntry.targetIno);
+  if (target.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "unpublishTree target must be a directory");
+  }
+  if (!target.treeSealed) {
+    throw new VfsErrnoError(Errno.EPERM, "unpublishTree target is not a published sealed tree");
+  }
+
+  // Detach children bottom-up inside this CoW transaction while all directory inodes exist,
+  // letting host.detachEntry honor openOrphans for any open file/revision inside the tree,
+  // then detach the published root directory itself from parent!
+  await deleteSubtreeChildrenFromDiskfs(host, target.ino);
+  await host.detachEntry(parent, name, target.ino);
+
+  const mutSeq = host.nextMutationSeq();
+  const removed = appendLinkChainTag(options.expectEntry, options.linkChainTag);
+  await recordOperationReceipt(
+    host,
+    options.opId,
+    new Uint8Array(0),
+    makeOpBinding("unpublishTree", parentIno, name, undefined, options.linkChainTag),
+    target.ino,
+    mutSeq,
+    removed,
+    "detached-tree",
+  );
+  host.markDirty();
+  return { mutationSeq: mutSeq, targetIno: target.ino, removed };
+}
+
+async function copyTmpfsDirToDiskfsSealed(
+  host: DiskfsStageHost,
+  source: TmpfsDriver,
+  srcDirIno: InodeId,
+  copiedNonDirs: Map<InodeId, DiskInode>,
+): Promise<DiskInode> {
+  const srcRec = await source.getattr(ROOT_CALLER, srcDirIno);
+  const now = nowNs();
+  const dirNode: DiskInode = {
+    ino: host.allocIno(),
+    generation: host.allocIncarnation(),
+    kind: "directory",
+    mode: srcRec.mode & 0o7777,
+    uid: srcRec.uid,
+    gid: srcRec.gid,
+    nlink: 2n,
+    size: 0n,
+    blocks: 0n,
+    atimeNs: now,
+    mtimeNs: now,
+    ctimeNs: now,
+    contentVersion: 1n,
+    metadataVersion: 1n,
+    dirRevision: 1n,
+    inodeSealed: false,
+    treeSealed: false,
+  };
+  await host.putInode(dirNode);
+
+  let cursor: DirectoryCursor = {};
+  while (true) {
+    const page = await source.readDirectory(ROOT_CALLER, srcDirIno, cursor, 128);
+    for (const entry of page.entries) {
+      const childRec = await source.getattr(ROOT_CALLER, entry.ino);
+      const childNode = await copyTmpfsNodeToDiskfsSealed(host, source, childRec, copiedNonDirs);
+      await host.attachEntry(dirNode, entry.name, childNode);
+    }
+    if (page.done || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+
+  // Seal directory AFTER attaching all children
+  dirNode.inodeSealed = true;
+  dirNode.treeSealed = true;
+  await host.putInode(dirNode);
+  return dirNode;
+}
+
+async function copyTmpfsNodeToDiskfsSealed(
+  host: DiskfsStageHost,
+  source: TmpfsDriver,
+  srcRec: InodeRecord,
+  copiedNonDirs: Map<InodeId, DiskInode>,
+): Promise<DiskInode> {
+  if (srcRec.kind === "directory") {
+    return copyTmpfsDirToDiskfsSealed(host, source, srcRec.ino, copiedNonDirs);
+  }
+  const existing = copiedNonDirs.get(srcRec.ino);
+  if (existing) {
+    existing.nlink++;
+    await host.putInode(existing);
+    return existing;
+  }
+
+  const now = nowNs();
+  const ino = host.allocIno();
+  if (srcRec.kind === "symlink") {
+    const link = await source.readlink(ROOT_CALLER, srcRec.ino);
+    const sym: DiskInode = {
+      ino,
+      generation: host.allocIncarnation(),
+      kind: "symlink",
+      mode: 0o777,
+      uid: srcRec.uid,
+      gid: srcRec.gid,
+      nlink: 1n,
+      size: BigInt(link.target.byteLength),
+      blocks: 0n,
+      atimeNs: now,
+      mtimeNs: now,
+      ctimeNs: now,
+      contentVersion: 1n,
+      metadataVersion: 1n,
+      dirRevision: 1n,
+      inodeSealed: true,
+      treeSealed: false,
+      inlineData: new Uint8Array(link.target),
+    };
+    await host.putInode(sym);
+    copiedNonDirs.set(srcRec.ino, sym);
+    return sym;
+  }
+
+  const filePayload = await writeSealedFilePayload(host, source, srcRec, ino);
+  const node: DiskInode = {
+    ino,
+    generation: host.allocIncarnation(),
+    kind: srcRec.kind,
+    mode: srcRec.mode & 0o7777,
+    uid: srcRec.uid,
+    gid: srcRec.gid,
+    nlink: 1n,
+    size: srcRec.size,
+    blocks: filePayload.blocks,
+    atimeNs: now,
+    mtimeNs: now,
+    ctimeNs: now,
+    contentVersion: 1n,
+    metadataVersion: 1n,
+    dirRevision: 1n,
+    inodeSealed: true,
+    treeSealed: false,
+    ...(filePayload.inlineData !== undefined ? { inlineData: filePayload.inlineData } : {}),
+  };
+  await host.putInode(node);
+  copiedNonDirs.set(srcRec.ino, node);
+  return node;
+}
+
+async function writeSealedFilePayload(
+  host: DiskfsStageHost,
+  source: TmpfsDriver,
+  srcRec: InodeRecord,
+  destIno: InodeId,
+): Promise<{ readonly inlineData?: Uint8Array; readonly blocks: bigint }> {
+  if (srcRec.kind !== "file") return { blocks: 0n };
+  if (srcRec.size === 0n) return { inlineData: new Uint8Array(0), blocks: 0n };
+  const raw = new Uint8Array(Number(srcRec.size));
+  await source.readRange(ROOT_CALLER, srcRec.ino, 0n, raw);
+  if (raw.byteLength <= INLINE_DATA_MAX_BYTES) {
+    return { inlineData: raw, blocks: 0n };
+  }
+  let blocks = 0n;
+  const totalPages = Math.ceil(raw.byteLength / BLOCK_SIZE);
+  for (let p = 0; p < totalPages; p++) {
+    const block = new Uint8Array(BLOCK_SIZE);
+    const start = p * BLOCK_SIZE;
+    block.set(raw.subarray(start, Math.min(raw.byteLength, start + BLOCK_SIZE)), 0);
+    const ref = await host.allocateDataBlock(block);
+    host.roots.fileBlocks = await host.btree.put(
+      host.roots.fileBlocks,
+      encodeFileBlockKey(destIno, BigInt(p)),
+      encodeFileBlock({ ref }),
+    );
+    blocks += BigInt(BLOCK_SIZE / 512);
+  }
+  return { blocks };
+}
+
+async function deleteSubtreeChildrenFromDiskfs(
+  host: DiskfsStageHost,
+  rootDirIno: InodeId,
+): Promise<void> {
+  const postOrder: InodeId[] = [];
+  const visitStack: InodeId[] = [rootDirIno];
+  while (visitStack.length > 0) {
+    const dirIno = visitStack.pop()!;
+    postOrder.push(dirIno);
+    await collectChildDirs(host, dirIno, visitStack);
+  }
+  for (let i = postOrder.length - 1; i >= 0; i--) {
+    await detachAllDirEntries(host, postOrder[i]!);
+  }
+}
+
+async function collectChildDirs(
+  host: DiskfsStageHost,
+  dirIno: InodeId,
+  visitStack: InodeId[],
+): Promise<void> {
+  const prefix = encodeDirEntryPrefix(dirIno);
+  let afterKey: Uint8Array | undefined;
+  while (true) {
+    const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
+    for (const entry of batch) {
+      const child = decodeDirEntry(entry.value);
+      if (child.kind === "directory") visitStack.push(child.targetIno);
+    }
+    if (batch.length < 128) break;
+    afterKey = batch[batch.length - 1]!.key;
+  }
+}
+
+async function detachAllDirEntries(host: DiskfsStageHost, dirIno: InodeId): Promise<void> {
+  const dir = await host.requireInode(dirIno);
+  const prefix = encodeDirEntryPrefix(dirIno);
+  while (true) {
+    const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, undefined, 128);
+    if (batch.length === 0) break;
+    for (const entry of batch) {
+      const name = decodeDirEntryName(entry.key);
+      const child = decodeDirEntry(entry.value);
+      await host.detachEntry(dir, name, child.targetIno);
+    }
+  }
+}

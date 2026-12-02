@@ -60,6 +60,7 @@ type ViewResponse =
 
 interface ScopedViewRecord {
   readonly viewId: string;
+  readonly ownsRoot: boolean;
   revoked: boolean;
   port: MessagePort | undefined;
   rooted: VfsRootedFilesystem | undefined;
@@ -96,6 +97,7 @@ export class RuntimeViewHost {
     // Synchronously reserve the view identity BEFORE awaiting openRoot()!
     const record: ScopedViewRecord = {
       viewId: scope.viewId,
+      ownsRoot: true,
       revoked: false,
       port: undefined,
       rooted: undefined,
@@ -135,6 +137,43 @@ export class RuntimeViewHost {
     return { clientPort: ch.port2 };
   }
 
+  /**
+   * Bind a scoped MessagePort DIRECTLY to an existing owner-issued `VfsRootedFilesystem`
+   * capability without re-resolving any path string (Spec §12). Revoking the view closes only
+   * the port; closing the granted root must call `revokeView(viewId)`.
+   */
+  openScopedViewFromRoot(
+    viewId: string,
+    rooted: VfsRootedFilesystem,
+    options: { readonly readOnly: boolean; readonly caller: CallerContext },
+  ): { readonly clientPort: MessagePort } {
+    if (this.closed || this.supervisor.isTerminated) {
+      throw new VfsOwnerLostError("Owner epoch is closed; cannot open RuntimeView");
+    }
+    if (this.views.has(viewId)) {
+      throw new VfsErrnoError(Errno.EEXIST, `RuntimeView ${viewId} already open`);
+    }
+    const ch = new MessageChannel();
+    const record: ScopedViewRecord = {
+      viewId,
+      ownsRoot: false,
+      revoked: false,
+      port: ch.port1,
+      rooted,
+    };
+    this.views.set(viewId, record);
+    const scope: RuntimeViewScope = {
+      viewId,
+      rootPath: "",
+      readOnly: options.readOnly,
+      caller: options.caller,
+    };
+    ch.port1.onmessage = (ev: MessageEvent) => {
+      void this.handleRequest(scope, record, ev.data as ViewRequest);
+    };
+    return { clientPort: ch.port2 };
+  }
+
   async revokeView(viewId: string): Promise<void> {
     const rec = this.views.get(viewId);
     if (!rec) return;
@@ -150,7 +189,7 @@ export class RuntimeViewHost {
       rec.port.onmessage = null;
       rec.port.close();
     }
-    if (rec.rooted) {
+    if (rec.rooted && rec.ownsRoot) {
       await rec.rooted.close().catch(() => {});
     }
   }
