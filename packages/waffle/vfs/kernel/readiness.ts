@@ -36,7 +36,7 @@ interface WaitOptions {
  * while `check()` runs, and routes every throw/abort/timeout through one cleanup path.
  */
 function waitForPredicate<T>(
-  subscribeAll: (onNotify: () => void) => readonly (() => void)[],
+  subscribeAll: (onNotify: () => void, addUnsub: (fn: () => void) => void) => void,
   check: () => T | undefined,
   timeoutResult: () => T,
   interruptMessage: string,
@@ -108,9 +108,9 @@ function waitForPredicate<T>(
     };
 
     try {
-      for (const unsub of subscribeAll(runCheck)) {
+      subscribeAll(runCheck, (unsub) => {
         unsubs.push(unsub);
-      }
+      });
       signal?.addEventListener("abort", onAbort, { once: true });
     } catch (err) {
       settleError(err);
@@ -174,7 +174,9 @@ export class ReadinessNotifier {
    */
   waitUntil<T>(check: () => T | undefined, options?: WaitOptions): Promise<T | undefined> {
     return waitForPredicate<T | undefined>(
-      (onNotify) => [this.subscribe(onNotify)],
+      (onNotify, addUnsub) => {
+        addUnsub(this.subscribe(onNotify));
+      },
       check,
       () => undefined,
       "Interrupted while waiting",
@@ -203,7 +205,11 @@ export function pollDescriptors(
   options?: WaitOptions,
 ): Promise<readonly PollResult[]> {
   return waitForPredicate<readonly PollResult[]>(
-    (onReady) => targets.map((target) => target.subscribe(onReady)),
+    (onReady, addUnsub) => {
+      for (const target of targets) {
+        addUnsub(target.subscribe(onReady));
+      }
+    },
     () => {
       const hits = scanPollTargets(targets);
       return hits.length > 0 ? hits : undefined;

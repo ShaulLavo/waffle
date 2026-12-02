@@ -1,6 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
-import type { VfsOpenFile } from "../ofd.js";
+import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
@@ -30,6 +30,7 @@ export const STATUS_FLAG_WRONLY = 0x1;
 export const STATUS_FLAG_RDWR = 0x2;
 export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
+export const STATUS_FLAG_SYNC = 0x101000;
 
 export const MAX_OPEN_FDS_PER_PROCESS = 4096;
 export const PIPE_BUF = 4096;
@@ -184,7 +185,6 @@ export type CanonicalOfdResource =
   | { readonly kind: "socket"; readonly socket: KernelSocketResource };
 
 let nextCanonicalOfdId = 1n;
-let nextFdSlotId = 1n;
 
 /**
  * Refcounted kernel Open File Description (OFD) shared across `dup`, `fork`, and `SCM_RIGHTS`
@@ -408,7 +408,7 @@ export class ProcessFdTable {
         if (options?.retain) ofd.retain();
         this.entries.set(fd, {
           fd,
-          slotId: nextFdSlotId++,
+          slotId: allocateFdSlotId(),
           ofd,
           cloexec: Boolean(options?.cloexec),
           rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -484,7 +484,7 @@ export class ProcessFdTable {
     const prev = this.entries.get(targetFd);
     this.entries.set(targetFd, {
       fd: targetFd,
-      slotId: nextFdSlotId++,
+      slotId: allocateFdSlotId(),
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -546,8 +546,9 @@ export class ProcessFdTable {
     const ofd = this.require(fd).ofd;
     let flags = accessStatusBits(ofd);
     if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK;
-    if (ofd.resource.kind === "vfs" && ofd.resource.file.append) {
-      flags |= STATUS_FLAG_APPEND;
+    if (ofd.resource.kind === "vfs") {
+      if (ofd.resource.file.append) flags |= STATUS_FLAG_APPEND;
+      if (ofd.resource.file.syncOnWrite) flags |= STATUS_FLAG_SYNC;
     }
     return flags;
   }
@@ -619,7 +620,7 @@ export class ProcessFdTable {
       entry.ofd.retain();
       child.entries.set(entry.fd, {
         fd: entry.fd,
-        slotId: nextFdSlotId++,
+        slotId: allocateFdSlotId(),
         ofd: entry.ofd,
         cloexec: entry.cloexec,
         rights: entry.rights,
@@ -628,17 +629,28 @@ export class ProcessFdTable {
     return child;
   }
 
-  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
-  async applyExecCloexec(): Promise<void> {
+  /** Synchronously detach every `FD_CLOEXEC` descriptor so `exec()` commits atomically before awaiting drops. */
+  detachExecCloexec(): ProcessFdEntry[] {
     const toClose: ProcessFdEntry[] = [];
     for (const entry of this.entries.values()) {
       if (!entry.cloexec) continue;
       this.entries.delete(entry.fd);
       toClose.push(entry);
     }
-    for (const entry of toClose) {
+    return toClose;
+  }
+
+  /** Release entries detached by `detachExecCloexec()` (POSIX close-any locks + OFD drops). */
+  async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
+    for (const entry of entries) {
       await this.releaseEntry(entry);
     }
+  }
+
+  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
+  async applyExecCloexec(): Promise<void> {
+    const detached = this.detachExecCloexec();
+    await this.releaseDetachedEntries(detached);
   }
 
   /** Close a single descriptor, enforcing POSIX close-any record lock release for this pid. */
@@ -649,12 +661,18 @@ export class ProcessFdTable {
     await this.releaseEntry(entry);
   }
 
-  /** Close all descriptors on process exit and release all POSIX record locks held by this pid. */
-  async closeAll(): Promise<void> {
+  /** Synchronously detach all descriptors and release all PID-scoped POSIX locks before yielding on exit. */
+  detachAllForExit(): ProcessFdEntry[] {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
     this.locks?.releaseAllForProcess(this.pid);
+    return all;
+  }
+
+  /** Close all descriptors on process exit and release all POSIX record locks held by this pid. */
+  async closeAll(): Promise<void> {
+    const all = this.detachAllForExit();
     for (const entry of all) {
       await entry.ofd.drop();
     }

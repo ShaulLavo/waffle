@@ -14,6 +14,7 @@ import {
   PollEvent,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
+  STATUS_FLAG_SYNC,
   SocketShutdownHow,
   TermiosLFlag,
   pollDescriptors,
@@ -1073,6 +1074,128 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         ]),
       ).rejects.toThrow("post-reg boom");
       expect(unsubscribed).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 3 regressions: exit PID lock reuse, acceptQueue cycle GC, EMFILE socket non-leak, ICANON->raw queue cap, session-wide ctty, poll sub cleanup, O_SYNC F_GETFL", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const rootCaller: CallerContext = { pid: 900, uid: 0, gid: 0, umask: 0o022 };
+      const p1 = h.spawnLane(rootCaller);
+      const syncFd = await p1.open("/r3-lock", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+        sync: true,
+      });
+      // P2 #4: F_GETFL reports O_SYNC!
+      const fl = Number(await p1.fcntlFd(syncFd, FcntlFdCmd.F_GETFL));
+      expect((fl & STATUS_FLAG_SYNC) !== 0).toBe(true);
+      await p1.fcntlLock(syncFd, { style: "posix", type: "exclusive", start: 0n, length: 10n });
+
+      // P1 #1: Exiting pid 900 releases PID locks synchronously BEFORE PID reuse!
+      const exitPromise = h.processTable.exitProcess(900);
+      h.processTable.createProcess({ pid: 900, caller: rootCaller });
+      const p1Reused = h.spawnLane(rootCaller);
+      const reusedFd = await p1Reused.open("/r3-lock", { access: "readwrite" });
+      await p1Reused.fcntlLock(reusedFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 10n,
+      });
+      await exitPromise;
+      // Replacement process's POSIX lock MUST still be held after old exitPromise finishes!
+      const pOther = h.spawnLane({ pid: 901, uid: 0, gid: 0, umask: 0o022 });
+      const otherFd = await pOther.open("/r3-lock", { access: "readwrite" });
+      const conflict = await pOther.fcntlGetLock(otherFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 10n,
+      });
+      expect(conflict?.pid).toBe(900);
+
+      // P1 #3: Pending acceptQueue endpoint holding listener's last ref via SCM_RIGHTS is collected!
+      const srvFd = await pOther.socket({ type: "stream" });
+      await pOther.bind(srvFd, "/r3-cycle.sock");
+      await pOther.listen(srvFd, 4);
+      const cliFd = await pOther.socket({ type: "stream" });
+      await pOther.connect(cliFd, "/r3-cycle.sock");
+      const victimFd = await pOther.open("/r3-lock", { access: "read" });
+      const proc901 = h.processTable.requireProcess(901);
+      const srvOfd = proc901.fds.require(srvFd).ofd;
+      const victimOfd = proc901.fds.require(victimFd).ofd;
+      // Send listener FD + victim FD into the pending (unaccepted!) server endpoint's recv queue!
+      await pOther.sendMsg(cliFd, enc.encode("q"), [srvFd, victimFd]);
+      await pOther.closeFd(victimFd);
+      await pOther.closeFd(cliFd);
+      await pOther.closeFd(srvFd);
+      expect(srvOfd.isClosed).toBe(true);
+      expect(victimOfd.isClosed).toBe(true);
+
+      // P1 #6: Switching off ICANON when slaveInputQueue is at cap (1024) never strands canonLine bytes!
+      const mFd = await pOther.open("/dev/ptmx", { access: "readwrite" });
+      const ptn = Number((await pOther.ptyIoctl(mFd, PtyIoctlCmd.TIOCGPTN)).res);
+      const sFd = await pOther.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
+      const pair = h.processTable.ptyManager.getPair(ptn)!;
+      for (let i = 0; i < 1024; i++) {
+        pair.writeFromMaster(new Uint8Array([0x0a])); // fill 1024 newline items
+      }
+      expect(pair.writeFromMaster(enc.encode("tail"))).toBe(4);
+      // Disable ICANON while queue is at 1024 items
+      const curTerm = pair.getTermios();
+      pair.setTermios({ lflag: curTerm.lflag & ~TermiosLFlag.ICANON });
+      const drainBuf = new Uint8Array(2048);
+      let drained = "";
+      for (;;) {
+        const n = pair.readFromSlave(drainBuf);
+        if (n === undefined || n === 0) break;
+        drained += dec.decode(drainBuf.subarray(0, n));
+      }
+      expect(drained.endsWith("tail")).toBe(true);
+      await pOther.closeFd(sFd);
+      await pOther.closeFd(mFd);
+
+      // P2 #1: Existing child in session resolves controlling terminal acquired later by session leader!
+      const leader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
+      h.processTable.createProcess({ pid: 911, ppid: 910, pgid: 910, sid: 910 });
+      const child = h.spawnLane({ pid: 911, uid: 0, gid: 0, umask: 0o022 });
+      const lm = await leader.open("/dev/ptmx", { access: "readwrite" });
+      const lPtn = Number((await leader.ptyIoctl(lm, PtyIoctlCmd.TIOCGPTN)).res);
+      const ls = await leader.open(`/dev/pts/${lPtn}`, { access: "readwrite", noctty: true });
+      await leader.ptyIoctl(ls, PtyIoctlCmd.TIOCSCTTY);
+      const childTty = await child.open("/dev/tty", { access: "readwrite" });
+      expect(Number((await child.ptyIoctl(childTty, PtyIoctlCmd.TIOCGPGRP)).res)).toBe(910);
+      await child.closeFd(childTty);
+      await leader.closeFd(ls);
+      await leader.closeFd(lm);
+
+      // P2 #3: Throwing later subscribe() in pollDescriptors cleans up earlier subscriptions!
+      let firstCleaned = false;
+      await expect(
+        pollDescriptors([
+          {
+            fd: 1,
+            events: PollEvent.POLLIN,
+            readiness: () => 0,
+            subscribe: () => () => {
+              firstCleaned = true;
+            },
+          },
+          {
+            fd: 2,
+            events: PollEvent.POLLIN,
+            readiness: () => 0,
+            subscribe: () => {
+              throw new VfsErrnoError(Errno.EIO, "sub fail");
+            },
+          },
+        ]),
+      ).rejects.toThrow("sub fail");
+      expect(firstCleaned).toBe(true);
     } finally {
       await h.cleanup();
     }

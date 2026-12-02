@@ -378,13 +378,20 @@ function handleSockCreate(host: Phase2DispatchHost, pid: number, req: Phase2OpRe
   const type = (req.flags & SockFlagBit.DGRAM) !== 0 ? "dgram" : "stream";
   const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
   const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  const sock = host.processTable.sockets.createSocket(type);
-  const ofd = new CanonicalOfd(
-    { kind: "socket", socket: sock },
-    { label: `socket:[${sock.socketId}]`, nonBlock },
-  );
-  const fd = proc.fds.install(ofd, { cloexec });
-  host.finishOk(BigInt(fd), 0);
+  // Reserve the FD slot BEFORE registering the socket so EMFILE never leaks a registry entry!
+  const slot = proc.fds.reserveSlot(0);
+  try {
+    const sock = host.processTable.sockets.createSocket(type);
+    const ofd = new CanonicalOfd(
+      { kind: "socket", socket: sock },
+      { label: `socket:[${sock.socketId}]`, nonBlock },
+    );
+    const fd = slot.commit(ofd, { cloexec });
+    host.finishOk(BigInt(fd), 0);
+  } catch (err) {
+    slot.release();
+    throw err;
+  }
 }
 
 function handleSockPair(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
@@ -392,29 +399,36 @@ function handleSockPair(host: Phase2DispatchHost, pid: number, req: Phase2OpRequ
   const type = (req.flags & SockFlagBit.DGRAM) !== 0 ? "dgram" : "stream";
   const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
   const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  const [a, b] = host.processTable.sockets.createSocketPair(type);
-  const ofdA = new CanonicalOfd(
-    { kind: "socket", socket: a },
-    { label: `socket:[${a.socketId}]`, nonBlock },
-  );
-  const ofdB = new CanonicalOfd(
-    { kind: "socket", socket: b },
-    { label: `socket:[${b.socketId}]`, nonBlock },
-  );
-  let fdA: number;
-  let fdB: number;
+  const slotA = proc.fds.reserveSlot(0);
+  let slotB;
   try {
-    [fdA, fdB] = proc.fds.installPair(ofdA, ofdB, { cloexec });
+    slotB = proc.fds.reserveSlot(slotA.fd + 1);
   } catch (err) {
-    void ofdA.drop();
-    void ofdB.drop();
+    slotA.release();
     throw err;
   }
-  const dst = host.getPayloadView();
-  const view = new DataView(dst.buffer, dst.byteOffset, 8);
-  view.setInt32(0, fdA, true);
-  view.setInt32(4, fdB, true);
-  host.finishOk(0n, 8);
+  try {
+    const [a, b] = host.processTable.sockets.createSocketPair(type);
+    const ofdA = new CanonicalOfd(
+      { kind: "socket", socket: a },
+      { label: `socket:[${a.socketId}]`, nonBlock },
+    );
+    const ofdB = new CanonicalOfd(
+      { kind: "socket", socket: b },
+      { label: `socket:[${b.socketId}]`, nonBlock },
+    );
+    const fdA = slotA.commit(ofdA, { cloexec });
+    const fdB = slotB.commit(ofdB, { cloexec });
+    const dst = host.getPayloadView();
+    const view = new DataView(dst.buffer, dst.byteOffset, 8);
+    view.setInt32(0, fdA, true);
+    view.setInt32(4, fdB, true);
+    host.finishOk(0n, 8);
+  } catch (err) {
+    slotA.release();
+    slotB.release();
+    throw err;
+  }
 }
 
 async function handleSockPathOp(
@@ -621,14 +635,16 @@ function handlePtyIoctl(host: Phase2DispatchHost, pid: number, req: Phase2OpRequ
     return;
   }
   if (cmd === PtyIoctlCmd.TIOCGPGRP) {
-    if (pty.pair.sessionId === 0 || (pty.role === "slave" && proc.cttyPtyId !== pty.id)) {
+    const ctty = host.processTable.getControllingPtyId(pid);
+    if (pty.pair.sessionId === 0 || (pty.role === "slave" && ctty !== pty.id)) {
       throw new VfsErrnoError(Errno.ENOTTY, "Terminal is not controlling terminal");
     }
     host.finishOk(BigInt(pty.pair.foregroundPgid), 0);
     return;
   }
   if (cmd === PtyIoctlCmd.TIOCSPGRP) {
-    if (pty.role === "slave" && proc.cttyPtyId !== pty.id) {
+    const ctty = host.processTable.getControllingPtyId(pid);
+    if (pty.role === "slave" && ctty !== pty.id) {
       throw new VfsErrnoError(Errno.ENOTTY, "Descriptor is not process controlling terminal");
     }
     host.processTable.setForegroundProcessGroup(pid, pty.id, Number(req.arg1));

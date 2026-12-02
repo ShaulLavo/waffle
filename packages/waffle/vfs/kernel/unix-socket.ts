@@ -61,6 +61,7 @@ export class UnixSocketRegistry {
   private readonly listeners = new Map<string, UnixSocketEndpoint>();
   private readonly allSockets = new Set<UnixSocketEndpoint>();
   private gcRunning = false;
+  private gcPending = false;
 
   createSocket(socketType: "stream" | "dgram" = "stream"): UnixSocketEndpoint {
     return new UnixSocketEndpoint(this, socketType);
@@ -109,21 +110,33 @@ export class UnixSocketRegistry {
    * unread receive queue discarded so all cyclic socket & VFS OFDs drop cleanly.
    */
   async collectCycles(): Promise<void> {
-    if (this.gcRunning || this.allSockets.size === 0) return;
+    if (this.allSockets.size === 0) return;
+    if (this.gcRunning) {
+      this.gcPending = true;
+      return;
+    }
     this.gcRunning = true;
     try {
-      const reachable = this.findReachableSockets();
-      const unreachable: UnixSocketEndpoint[] = [];
-      for (const sock of this.allSockets) {
-        if (!reachable.has(sock) && sock.hasQueuedItems()) {
-          unreachable.push(sock);
-        }
-      }
-      for (const sock of unreachable) {
-        await sock.discardUnreadQueue(true);
-      }
+      do {
+        this.gcPending = false;
+        await this.runCollectionPass();
+      } while (this.gcPending && this.allSockets.size > 0);
     } finally {
       this.gcRunning = false;
+      this.gcPending = false;
+    }
+  }
+
+  private async runCollectionPass(): Promise<void> {
+    const reachable = this.findReachableSockets();
+    const unreachable: UnixSocketEndpoint[] = [];
+    for (const sock of this.allSockets) {
+      if (!reachable.has(sock) && sock.hasQueuedItems()) {
+        unreachable.push(sock);
+      }
+    }
+    for (const sock of unreachable) {
+      await sock.discardUnreadQueue(true);
     }
   }
 
@@ -166,6 +179,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   private readonly recvQueue: QueuedChunk[] = [];
   private readonly closeWakeups = new Set<() => void>();
   private recvBufferedBytes = 0;
+  private queuedInAccept = false;
   private readShutdown = false;
   private writeShutdown = false;
 
@@ -190,12 +204,13 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   }
 
   hasExternalRef(): boolean {
+    if (this.queuedInAccept) return false;
     if (!this.ownerOfd) return true;
     return this.ownerOfd.refCount > this.ownerOfd.inflightRefCount;
   }
 
   hasQueuedItems(): boolean {
-    return this.recvQueue.length > 0;
+    return this.recvQueue.length > 0 || this.acceptQueue.length > 0;
   }
 
   referencedSockets(): UnixSocketEndpoint[] {
@@ -314,6 +329,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
       if (this.acceptQueue.length === 0) return undefined;
       const slot = options?.reserveSlot?.();
       const accepted = this.acceptQueue.shift()!;
+      accepted.queuedInAccept = false;
       this.readinessNotifier.notify();
       return slot ? { socket: accepted, slot } : { socket: accepted };
     };
@@ -545,6 +561,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
     this.closeWakeups.clear();
     const pendingAccepts = this.acceptQueue.splice(0);
     for (const sock of pendingAccepts) {
+      sock.queuedInAccept = false;
       await sock.close();
     }
     await this.discardUnreadQueue(false);
@@ -560,6 +577,14 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   }
 
   async discardUnreadQueue(skipCycleGc: boolean): Promise<void> {
+    if (skipCycleGc && this.acceptQueue.length > 0) {
+      const pending = this.acceptQueue.splice(0);
+      for (const sock of pending) {
+        sock.queuedInAccept = false;
+        await sock.discardUnreadQueue(true);
+        await sock.close();
+      }
+    }
     const items = this.recvQueue.splice(0);
     this.recvBufferedBytes = 0;
     for (const item of items) {
@@ -582,6 +607,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
       }
       if (listener.acceptQueue.length >= listener.backlogLimit) return undefined;
       const serverSide = new UnixSocketEndpoint(this.registry, this.socketType);
+      serverSide.queuedInAccept = true;
       this.attachPeer(serverSide);
       serverSide.attachPeer(this);
       listener.acceptQueue.push(serverSide);

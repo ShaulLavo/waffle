@@ -180,7 +180,10 @@ export class KernelPtyPair {
     this.termios = { ...this.termios, ...next };
     const nowCanon = (this.termios.lflag & TermiosLFlag.ICANON) !== 0;
     if (wasCanon && !nowCanon && this.canonLine.length > 0) {
-      this.tryFlushCanonLine();
+      // Unconditionally preserve already-accepted canonical bytes ahead of any later raw input
+      // even when the input item queue is currently at MAX_SLAVE_INPUT_ITEMS.
+      this.enqueueSlaveItem(new Uint8Array(this.canonLine), false);
+      this.canonLine.length = 0;
     }
     this.readiness.notify();
   }
