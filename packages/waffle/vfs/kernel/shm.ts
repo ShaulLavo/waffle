@@ -387,8 +387,25 @@ async function mapVfsOpenFile(
     throw new VfsErrnoError(Errno.EACCES, "Mapping requires a readable open file description");
   }
   if (isShared) {
-    if (wantsWrite && file.access !== "readwrite") {
+    if (!wantsWrite) {
+      throw new VfsErrnoError(
+        Errno.ENOTSUP,
+        "Read-only MAP_SHARED on ordinary files is unsupported; use MAP_PRIVATE or read()",
+      );
+    }
+    if (file.access !== "readwrite") {
       throw new VfsErrnoError(Errno.EACCES, "Writable MAP_SHARED requires O_RDWR");
+    }
+    if (file.promoteToSharedBacking) {
+      const memfd = file.promoteToSharedBacking((initial) => {
+        const promoted = new KernelMemfd({
+          name: "run-shm",
+          shared: typeof SharedArrayBuffer !== "undefined",
+        });
+        if (initial.byteLength > 0) promoted.write(initial, 0n);
+        return promoted;
+      });
+      return memfd.map(req);
     }
     throw new VfsErrnoError(
       Errno.ENOTSUP,

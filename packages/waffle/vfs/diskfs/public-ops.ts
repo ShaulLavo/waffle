@@ -246,11 +246,17 @@ export interface DiskfsReplaceSymlinkOptions {
   readonly linkChainTag?: string;
 }
 
+export interface SealedExternalLinkRef {
+  readonly targetIno: InodeId;
+  readonly fileIdentity: string;
+}
+
 export interface DiskfsPublishTreeOptions {
   readonly exclusive: boolean;
   readonly opId?: string;
   readonly durable?: boolean;
   readonly linkChainTag?: string;
+  readonly externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>;
 }
 
 export interface DiskfsUnpublishTreeOptions {
@@ -594,7 +600,12 @@ export async function applyDiskfsPublishSealedTree(
   parentIno: InodeId,
   name: Uint8Array,
   source: TmpfsDriver,
-  options: { readonly exclusive: boolean; readonly opId?: string; readonly linkChainTag?: string },
+  options: {
+    readonly exclusive: boolean;
+    readonly opId?: string;
+    readonly linkChainTag?: string;
+    readonly externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>;
+  },
 ): Promise<DiskfsPublicOpResult> {
   validateEntryName(name);
   if (!options.exclusive) {
@@ -616,6 +627,7 @@ export async function applyDiskfsPublishSealedTree(
     source,
     source.rootInode,
     copiedNonDirs,
+    options.externalLinks,
   );
   const entrySeq = await host.attachEntry(parent, name, rootDirNode);
   const mutSeq = host.nextMutationSeq();
@@ -707,6 +719,7 @@ async function copyTmpfsDirToDiskfsSealed(
   source: TmpfsDriver,
   srcDirIno: InodeId,
   copiedNonDirs: Map<InodeId, DiskInode>,
+  externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>,
 ): Promise<DiskInode> {
   const srcRec = await source.getattr(ROOT_CALLER, srcDirIno);
   const now = nowNs();
@@ -736,7 +749,13 @@ async function copyTmpfsDirToDiskfsSealed(
     const page = await source.readDirectory(ROOT_CALLER, srcDirIno, cursor, 128);
     for (const entry of page.entries) {
       const childRec = await source.getattr(ROOT_CALLER, entry.ino);
-      const childNode = await copyTmpfsNodeToDiskfsSealed(host, source, childRec, copiedNonDirs);
+      const childNode = await copyTmpfsNodeToDiskfsSealed(
+        host,
+        source,
+        childRec,
+        copiedNonDirs,
+        externalLinks,
+      );
       await host.attachEntry(dirNode, entry.name, childNode);
     }
     if (page.done || !page.nextCursor) break;
@@ -755,15 +774,20 @@ async function copyTmpfsNodeToDiskfsSealed(
   source: TmpfsDriver,
   srcRec: InodeRecord,
   copiedNonDirs: Map<InodeId, DiskInode>,
+  externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>,
 ): Promise<DiskInode> {
   if (srcRec.kind === "directory") {
-    return copyTmpfsDirToDiskfsSealed(host, source, srcRec.ino, copiedNonDirs);
+    return copyTmpfsDirToDiskfsSealed(host, source, srcRec.ino, copiedNonDirs, externalLinks);
   }
   const existing = copiedNonDirs.get(srcRec.ino);
   if (existing) {
     existing.nlink++;
     await host.putInode(existing);
     return existing;
+  }
+  const extLink = externalLinks?.get(srcRec.ino);
+  if (extLink) {
+    return linkExistingSealedDiskInode(host, srcRec.ino, extLink, copiedNonDirs);
   }
 
   const now = nowNs();
@@ -819,6 +843,32 @@ async function copyTmpfsNodeToDiskfsSealed(
   await host.putInode(node);
   copiedNonDirs.set(srcRec.ino, node);
   return node;
+}
+
+async function linkExistingSealedDiskInode(
+  host: DiskfsStageHost,
+  srcIno: InodeId,
+  extLink: SealedExternalLinkRef,
+  copiedNonDirs: Map<InodeId, DiskInode>,
+): Promise<DiskInode> {
+  const target = await host.requireInode(extLink.targetIno).catch(() => {
+    throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode no longer exists");
+  });
+  if (host.toRecord(target).fileIdentity !== extLink.fileIdentity) {
+    throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode identity mismatch");
+  }
+  if (target.kind === "directory") {
+    throw new VfsErrnoError(Errno.EPERM, "Cannot hardlink directory into TreeStage");
+  }
+  if (!target.inodeSealed) {
+    throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom requires an inode-sealed target");
+  }
+  target.nlink++;
+  target.ctimeNs = nowNs();
+  target.metadataVersion++;
+  await host.putInode(target);
+  copiedNonDirs.set(srcIno, target);
+  return target;
 }
 
 async function writeSealedFilePayload(

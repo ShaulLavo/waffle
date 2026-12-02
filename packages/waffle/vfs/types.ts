@@ -369,6 +369,15 @@ export interface AppliedMutation {
   readonly noMutation?: boolean;
 }
 
+/** Canonical shared-memory backing promoted from `/run` tmpfs files for coherent Wayland `MAP_SHARED` (Spec §11.4). */
+export interface SharedMemoryBacking {
+  readonly size: bigint;
+  read(into: Uint8Array, offset?: bigint): number;
+  write(bytes: Uint8Array, offset?: bigint): number;
+  truncate(nextSize: bigint): void;
+  close(): void;
+}
+
 /**
  * Canonical driver boundary (Spec Section 3.2).
  * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
@@ -431,6 +440,12 @@ export interface FilesystemDriver {
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;
+
+  /** Optional atomic promotion of an eligible `/run` tmpfs regular file to canonical shared memory (§11.4). */
+  promoteToSharedBacking?<T extends SharedMemoryBacking>(
+    inode: InodeId,
+    createBacking: (initialBytes: Uint8Array) => T,
+  ): T;
 
   release(): Promise<void>;
 }

@@ -1,5 +1,6 @@
 import { encodeBytePath } from "../bytes.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
+import type { SealedExternalLinkRef } from "../diskfs/public-ops.js";
 import type { FileStageHandle } from "../diskfs/stages.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { VfsEngine } from "../engine.js";
@@ -13,6 +14,7 @@ import {
   type DirectoryEntry,
   type EntryVersion,
   type FilesystemDriver,
+  type InodeId,
   type MountId,
   type OpenOptions,
   type PathStat,
@@ -64,14 +66,28 @@ interface FileStageInternals {
   totalBytes: number;
 }
 
+interface TreeStageLinkContext {
+  readonly parentOwnerId: symbol;
+  readonly parentMountId: MountId;
+  readonly parentDriver: FilesystemDriver;
+  readonly stagingDriver: TmpfsDriver;
+  readonly externalLinks: Map<InodeId, SealedExternalLinkRef>;
+  readonly retainedInodes: InodeId[];
+  isReleased(): boolean;
+}
+
 interface TreeStageInternals {
   readonly ownerId: symbol;
   readonly mountId: MountId;
   readonly volume: VolumeId;
+  readonly parentDriver: FilesystemDriver;
   readonly stagingDriver: TmpfsDriver;
   readonly stagingEngine: VfsEngine;
   readonly stagingRoot: PublicRootedHandle;
   readonly openFiles: Set<VfsOpenFile>;
+  readonly externalLinks: Map<InodeId, SealedExternalLinkRef>;
+  readonly retainedInodes: InodeId[];
+  pinsReleased: boolean;
   state: "open" | "sealed" | "aborted";
 }
 
@@ -79,8 +95,11 @@ interface SealedTreeInternals {
   readonly ownerId: symbol;
   readonly mountId: MountId;
   readonly volume: VolumeId;
+  readonly parentDriver: FilesystemDriver;
   readonly identity: string;
   readonly snapshot: TmpfsDriver;
+  readonly externalLinks: ReadonlyMap<InodeId, SealedExternalLinkRef>;
+  readonly releasePins: () => void;
   state: "sealed" | "consumed" | "released";
 }
 
@@ -185,6 +204,7 @@ export class PublicRootedHandle implements RootedFilesystem {
   private readonly internals: PublicRootedInternals;
   private readonly closeListeners = new Set<() => void>();
   private readonly trackedOpenFiles: Set<VfsOpenFile> | undefined;
+  private readonly treeStageLinkContext: TreeStageLinkContext | undefined;
   private closed = false;
 
   constructor(
@@ -195,9 +215,11 @@ export class PublicRootedHandle implements RootedFilesystem {
     receipts: Map<OperationId, OperationReceipt>,
     _rootPath?: BytePath,
     trackedOpenFiles?: Set<VfsOpenFile>,
+    treeStageLinkContext?: TreeStageLinkContext,
   ) {
     this.volume = inner.volume;
     this.trackedOpenFiles = trackedOpenFiles;
+    this.treeStageLinkContext = treeStageLinkContext;
     this.internals = {
       ownerId,
       mountId: inner.mountId,
@@ -257,7 +279,61 @@ export class PublicRootedHandle implements RootedFilesystem {
     destination: BytePath,
   ): Promise<void> {
     const srcInternals = getOwnedRootedInternals(source, this.internals.ownerId);
+    const stageCtx = this.treeStageLinkContext;
+    if (
+      stageCtx &&
+      srcInternals.mountId === stageCtx.parentMountId &&
+      srcInternals.ownerId === stageCtx.parentOwnerId
+    ) {
+      await this.linkSealedIntoTreeStage(stageCtx, srcInternals, existing, destination);
+      return;
+    }
     return this.internals.inner.linkFrom(srcInternals.inner, existing, destination);
+  }
+
+  private async linkSealedIntoTreeStage(
+    stageCtx: TreeStageLinkContext,
+    srcInternals: PublicRootedInternals,
+    existing: BytePath,
+    destination: BytePath,
+  ): Promise<void> {
+    if (stageCtx.isReleased()) {
+      throw new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open");
+    }
+    const stat = await srcInternals.inner.stat(existing, { follow: false });
+    if (stat.kind === "directory") {
+      throw new VfsErrnoError(Errno.EPERM, "Cannot hardlink directory into TreeStage");
+    }
+    if (!stat.inodeSealed) {
+      throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom rejects unsealed external aliases");
+    }
+    // Pin the sealed store inode on the parent mount before creating the stage placeholder,
+    // verifying it still exists with the exact fileIdentity after pinning!
+    stageCtx.parentDriver.retainOpen(stat.ino);
+    let committed = false;
+    try {
+      const live = await stageCtx.parentDriver.getattr(ROOT_CALLER, stat.ino);
+      if (live.fileIdentity !== stat.version.file || !live.inodeSealed) {
+        throw new VfsErrnoError(Errno.ESTALE, "Sealed store inode changed during linkFrom");
+      }
+      const placeholder = await this.internals.inner.open(destination, {
+        access: "write",
+        create: true,
+        exclusive: true,
+        mode: stat.mode & 0o7777,
+      });
+      const placeholderIno = placeholder.inode;
+      await placeholder.close();
+      stageCtx.stagingDriver.sealInode(placeholderIno);
+      stageCtx.externalLinks.set(placeholderIno, {
+        targetIno: stat.ino,
+        fileIdentity: stat.version.file,
+      });
+      stageCtx.retainedInodes.push(stat.ino);
+      committed = true;
+    } finally {
+      if (!committed) stageCtx.parentDriver.releaseOpen(stat.ino);
+    }
   }
 
   symlink(target: BytePath, destination: BytePath): Promise<void> {
@@ -358,6 +434,31 @@ export class PublicRootedHandle implements RootedFilesystem {
     await stagingEngine.mount({ at: "/", driver: stagingDriver });
     const innerRoot = await stagingEngine.openRoot("/");
     const openFiles = new Set<VfsOpenFile>();
+    const externalLinks = new Map<InodeId, SealedExternalLinkRef>();
+    const retainedInodes: InodeId[] = [];
+    const parentDriver = this.internals.driver;
+    const state: TreeStageInternals = {
+      ownerId: this.internals.ownerId,
+      mountId: this.internals.mountId,
+      volume: this.volume,
+      parentDriver,
+      stagingDriver,
+      stagingEngine,
+      stagingRoot: undefined as unknown as PublicRootedHandle,
+      openFiles,
+      externalLinks,
+      retainedInodes,
+      pinsReleased: false,
+      state: "open",
+    };
+    const releasePins = (): void => {
+      if (state.pinsReleased) return;
+      state.pinsReleased = true;
+      for (const ino of state.retainedInodes) {
+        state.parentDriver.releaseOpen(ino);
+      }
+      state.retainedInodes.length = 0;
+    };
     const stagingRoot = new PublicRootedHandle(
       this.internals.ownerId,
       stagingEngine,
@@ -366,18 +467,17 @@ export class PublicRootedHandle implements RootedFilesystem {
       new Map(),
       "/",
       openFiles,
+      {
+        parentOwnerId: this.internals.ownerId,
+        parentMountId: this.internals.mountId,
+        parentDriver,
+        stagingDriver,
+        externalLinks,
+        retainedInodes,
+        isReleased: () => state.state !== "open",
+      },
     );
-
-    const state: TreeStageInternals = {
-      ownerId: this.internals.ownerId,
-      mountId: this.internals.mountId,
-      volume: this.volume,
-      stagingDriver,
-      stagingEngine,
-      stagingRoot,
-      openFiles,
-      state: "open",
-    };
+    (state as { stagingRoot: PublicRootedHandle }).stagingRoot = stagingRoot;
 
     const treeStage: TreeStage = {
       get root(): RootedFilesystem {
@@ -397,8 +497,11 @@ export class PublicRootedHandle implements RootedFilesystem {
           ownerId: state.ownerId,
           mountId: state.mountId,
           volume: state.volume,
+          parentDriver: state.parentDriver,
           identity,
           snapshot: state.stagingDriver,
+          externalLinks: state.externalLinks,
+          releasePins,
           state: "sealed",
         };
         const sealed: SealedTree = {
@@ -406,6 +509,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           async release(): Promise<void> {
             if (sealedInternals.state === "released") return;
             sealedInternals.state = "released";
+            sealedInternals.releasePins();
           },
         };
         SEALED_TREE_REGISTRY.set(sealed, sealedInternals);
@@ -416,6 +520,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         state.state = "aborted";
         await closeTrackedOpenFiles(state.openFiles);
         await state.stagingRoot.close();
+        releasePins();
       },
     };
     TREE_STAGE_REGISTRY.set(treeStage, state);
@@ -803,9 +908,11 @@ export class PublicRootedHandle implements RootedFilesystem {
               ...(ctx.linkChainTag ? { linkChainTag: ctx.linkChainTag } : {}),
               opId: options.operation,
               durable: options.durability === "durable",
+              ...(sealed.externalLinks.size > 0 ? { externalLinks: sealed.externalLinks } : {}),
             },
           );
           sealed.state = "consumed";
+          sealed.releasePins();
           const version = pub.entryVersion;
           await ctx.emitMutation(
             "create",
@@ -828,8 +935,15 @@ export class PublicRootedHandle implements RootedFilesystem {
         if (!(ctx.driver instanceof TmpfsDriver)) {
           throw new VfsErrnoError(Errno.ENOTSUP, `publishTree not supported on ${ctx.driver.kind}`);
         }
-        const pub = ctx.driver.publishSealedTree(ctx.parent.ino, ctx.leaf, sealed.snapshot, true);
+        const pub = ctx.driver.publishSealedTree(
+          ctx.parent.ino,
+          ctx.leaf,
+          sealed.snapshot,
+          true,
+          sealed.externalLinks.size > 0 ? sealed.externalLinks : undefined,
+        );
         sealed.state = "consumed";
+        sealed.releasePins();
         const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
         await ctx.emitMutation(
           "create",

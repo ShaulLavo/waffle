@@ -59,3 +59,24 @@ export { VfsWatchManager } from "./watch.js";
 export { type VfsOpenFile, type VfsRevisionReader } from "./ofd.js";
 export { type VfsRootedFilesystem } from "./rooted.js";
 export { VfsEngine, type MountDriverOptions, type VfsEngineOptions } from "./engine.js";
+export {
+  WpkgGenerationManager,
+  computeStoreObjectId,
+  prepareOfflineReadyReceipt,
+  verifyOfflineReady,
+  type ActivatedGeneration,
+  type ClosureVerificationResult,
+  type GenerationGcResult,
+  type GenerationManifest,
+  type GenerationManifestFile,
+  type OfflineAssetDescriptor,
+  type OfflineAssetStore,
+  type OfflineReadyReceipt,
+  type OfflineVerificationResult,
+  type PackageFileSpec,
+  type PackageGenerationSpec,
+  type PackageSymlinkSpec,
+  type PrepareOfflineReceiptOptions,
+  type PreparedGeneration,
+  type WpkgGenerationManagerOptions,
+} from "./packages/index.js";

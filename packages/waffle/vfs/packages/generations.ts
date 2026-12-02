@@ -1,0 +1,823 @@
+import { Sha256Hasher } from "../diskfs/crc32.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import type { Durability, OpenFile, Publication, RootedFilesystem } from "../public/types.js";
+import type { CommitReceipt, EntryVersion } from "../types.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const STORE_CHUNK_BYTES = 64 * 1024;
+const GENERATION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export interface PackageFileSpec {
+  /** Generation-relative path, e.g. `bin/app.wasm` or `usr/share/app/theme.txt`. */
+  readonly path: string;
+  readonly bytes: Uint8Array;
+  readonly mode: number;
+  readonly uid?: number;
+  readonly gid?: number;
+}
+
+export interface PackageSymlinkSpec {
+  /** Generation-relative symlink path, e.g. `bin/sh`. */
+  readonly path: string;
+  /** Target string stored verbatim in the symlink. */
+  readonly target: string;
+}
+
+export interface PackageGenerationSpec {
+  readonly generationId: string;
+  readonly packages: readonly { readonly name: string; readonly version: string }[];
+  readonly files: readonly PackageFileSpec[];
+  readonly symlinks?: readonly PackageSymlinkSpec[];
+  readonly createdAt?: number;
+  readonly operationPrefix?: string;
+}
+
+export interface GenerationManifestFile {
+  readonly path: string;
+  readonly objectId: string;
+  readonly sha256: string;
+  readonly mode: number;
+  readonly size: number;
+}
+
+export interface GenerationManifest {
+  readonly schema: 1;
+  readonly generationId: string;
+  readonly createdAt: number;
+  readonly packages: readonly { readonly name: string; readonly version: string }[];
+  readonly files: readonly GenerationManifestFile[];
+  readonly symlinks: readonly PackageSymlinkSpec[];
+  readonly closureDigest: string;
+}
+
+export interface PreparedGeneration {
+  readonly generationId: string;
+  readonly path: string;
+  readonly manifest: GenerationManifest;
+  readonly manifestDigest: string;
+  readonly publication: Publication<Durability>;
+  readonly reusedStoreObjects: number;
+  readonly createdStoreObjects: number;
+}
+
+export interface ActivatedGeneration {
+  readonly generationId: string;
+  readonly previousGenerationId: string | undefined;
+  readonly manifest: GenerationManifest;
+  readonly manifestDigest: string;
+  readonly publication: Publication<Durability>;
+  readonly durableReceipt: CommitReceipt | undefined;
+}
+
+export interface GenerationGcResult {
+  readonly activeGenerationId: string | undefined;
+  readonly retainedGenerations: readonly string[];
+  readonly retiredGenerations: readonly string[];
+  readonly deletedStoreObjects: readonly string[];
+}
+
+export interface ClosureVerificationResult {
+  readonly valid: boolean;
+  readonly generationId: string;
+  readonly manifest?: GenerationManifest;
+  readonly manifestDigest?: string;
+  readonly reasons: readonly string[];
+}
+
+export interface WpkgGenerationManagerOptions {
+  /** Durability used for store, generation, and activation publications (default `"durable"`). */
+  readonly durability?: Durability;
+  /** Whether to create/maintain top-level `usr` -> `.wpkg/active/usr` and `bin` -> `.wpkg/active/bin`. */
+  readonly manageEntrypointSymlinks?: boolean;
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function comparePackageSpecs(
+  a: { readonly name: string; readonly version: string },
+  b: { readonly name: string; readonly version: string },
+): number {
+  const byName = compareStrings(a.name, b.name);
+  if (byName !== 0) return byName;
+  return compareStrings(a.version, b.version);
+}
+
+function compareCandidatesDesc(
+  a: { readonly id: string; readonly createdAt: number },
+  b: { readonly id: string; readonly createdAt: number },
+): number {
+  if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+  return compareStrings(b.id, a.id);
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  const h = new Sha256Hasher();
+  h.update(bytes);
+  const digest = h.digest();
+  let out = "";
+  for (let i = 0; i < digest.byteLength; i++) {
+    out += digest[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function assertValidGenerationId(id: string): void {
+  if (!GENERATION_ID_RE.test(id) || id === "." || id === "..") {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid generationId '${id}'`);
+  }
+}
+
+function normalizeGenerationRelativePath(raw: string): string {
+  if (raw.length === 0 || raw.startsWith("/") || raw.endsWith("/") || raw.includes("\0")) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid generation-relative path '${raw}'`);
+  }
+  const parts = raw.split("/");
+  for (const seg of parts) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid generation-relative segment in '${raw}'`);
+    }
+  }
+  const joined = parts.join("/");
+  if (joined === "manifest.json") {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      "Path 'manifest.json' is reserved for generation metadata",
+    );
+  }
+  return joined;
+}
+
+/**
+ * Compute store object ID incorporating BOTH SHA-256 content digest AND sealed attributes
+ * (mode, uid, gid) so identical bytes with different execute bits never share one inode (Spec §11.1).
+ */
+export function computeStoreObjectId(sha256: string, mode: number, uid = 0, gid = 0): string {
+  const modeOctal = (mode & 0o7777).toString(8).padStart(4, "0");
+  return `${sha256.toLowerCase()}-m${modeOctal}-u${uid >>> 0}-g${gid >>> 0}`;
+}
+
+function computeClosureDigest(
+  files: readonly GenerationManifestFile[],
+  symlinks: readonly PackageSymlinkSpec[],
+): string {
+  const canonical = JSON.stringify({
+    files: files.map((f) => [f.path, f.objectId, f.sha256, f.mode, f.size]),
+    symlinks: symlinks.map((s) => [s.path, s.target]),
+  });
+  return sha256Hex(enc.encode(canonical));
+}
+
+async function ensureDir(root: RootedFilesystem, path: string): Promise<void> {
+  try {
+    await root.mkdir(path, { mode: 0o755, recursive: true });
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) return;
+    throw err;
+  }
+}
+
+async function ensureParentDirs(root: RootedFilesystem, relPath: string): Promise<void> {
+  const idx = relPath.lastIndexOf("/");
+  if (idx <= 0) return;
+  await ensureDir(root, relPath.slice(0, idx));
+}
+
+async function listDirNames(root: RootedFilesystem, path: string): Promise<string[]> {
+  const out: string[] = [];
+  for await (const page of root.readdir(path)) {
+    for (const entry of page) {
+      out.push(dec.decode(entry.name));
+    }
+  }
+  out.sort();
+  return out;
+}
+
+async function statOrUndefined(
+  root: RootedFilesystem,
+  path: string,
+  follow = false,
+): Promise<Awaited<ReturnType<RootedFilesystem["stat"]>> | undefined> {
+  try {
+    return await root.stat(path, { follow });
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+    throw err;
+  }
+}
+
+async function hashFileBounded(root: RootedFilesystem, path: string): Promise<string> {
+  const reader = await root.openRevision(path);
+  try {
+    const hasher = new Sha256Hasher();
+    const buf = new Uint8Array(STORE_CHUNK_BYTES);
+    let offset = 0n;
+    while (offset < reader.size) {
+      const n = await reader.read(buf, offset);
+      if (n <= 0) break;
+      hasher.update(buf.subarray(0, n));
+      offset += BigInt(n);
+    }
+    const digest = hasher.digest();
+    let out = "";
+    for (let i = 0; i < digest.byteLength; i++) {
+      out += digest[i]!.toString(16).padStart(2, "0");
+    }
+    return out;
+  } finally {
+    await reader.close();
+  }
+}
+
+async function writeChunkedToStage(
+  stage: { write(chunk: Uint8Array): Promise<void> },
+  bytes: Uint8Array,
+): Promise<void> {
+  for (let off = 0; off < bytes.byteLength; off += STORE_CHUNK_BYTES) {
+    const end = Math.min(bytes.byteLength, off + STORE_CHUNK_BYTES);
+    await stage.write(bytes.subarray(off, end));
+  }
+}
+
+function parseGenerationManifest(bytes: Uint8Array): GenerationManifest {
+  const parsed = JSON.parse(dec.decode(bytes)) as Partial<GenerationManifest>;
+  if (
+    !parsed ||
+    parsed.schema !== 1 ||
+    typeof parsed.generationId !== "string" ||
+    typeof parsed.createdAt !== "number" ||
+    !Array.isArray(parsed.packages) ||
+    !Array.isArray(parsed.files) ||
+    !Array.isArray(parsed.symlinks) ||
+    typeof parsed.closureDigest !== "string"
+  ) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid generation manifest.json");
+  }
+  return parsed as GenerationManifest;
+}
+
+function generationIdFromActiveLink(targetBytes: Uint8Array): string {
+  const target = dec.decode(targetBytes);
+  const prefix = "generations/";
+  if (!target.startsWith(prefix)) {
+    throw new VfsErrnoError(Errno.EINVAL, `Unexpected .wpkg/active target '${target}'`);
+  }
+  const id = target.slice(prefix.length);
+  assertValidGenerationId(id);
+  return id;
+}
+
+/**
+ * Userland sealed package generation manager built strictly on Waffle's generic VFS primitives
+ * (`stageFile`, `seal`, `replaceFile`, `stageTree`, `linkFrom`, `publishTree`, `replaceSymlink` CAS,
+ * `unpublishTree`, `flock`, conditional `unlink`) with zero kernel package policy (Spec §11.1).
+ */
+export class WpkgGenerationManager {
+  private readonly root: RootedFilesystem;
+  private readonly durability: Durability;
+  private readonly manageEntrypointSymlinks: boolean;
+  private opCounter = 0;
+
+  constructor(root: RootedFilesystem, options: WpkgGenerationManagerOptions = {}) {
+    this.root = root;
+    this.durability = options.durability ?? "durable";
+    this.manageEntrypointSymlinks = options.manageEntrypointSymlinks ?? true;
+  }
+
+  private nextOpId(prefix: string): string {
+    this.opCounter++;
+    return `${prefix}-${this.opCounter}`;
+  }
+
+  /** Serialize activation, preparation, rollback, and GC through `/.wpkg/lock` (Spec §11.1). */
+  async withPackageLock<T>(fn: () => Promise<T>): Promise<T> {
+    await ensureDir(this.root, ".wpkg");
+    await ensureDir(this.root, ".wpkg/store");
+    await ensureDir(this.root, ".wpkg/generations");
+    const lockFile: OpenFile = await this.root.open(".wpkg/lock", {
+      access: "readwrite",
+      create: true,
+      mode: 0o644,
+    });
+    try {
+      await lockFile.lock({ style: "flock", type: "exclusive", wait: true });
+      return await fn();
+    } finally {
+      await lockFile.lock({ style: "flock", type: "unlock" }).catch(() => {});
+      await lockFile.close().catch(() => {});
+    }
+  }
+
+  /** Return the currently active generation ID from `.wpkg/active`, or `undefined` if none activated. */
+  async getActiveGenerationId(): Promise<string | undefined> {
+    const st = await statOrUndefined(this.root, ".wpkg/active", false);
+    if (!st) return undefined;
+    if (st.kind !== "symlink") {
+      throw new VfsErrnoError(Errno.EINVAL, ".wpkg/active is not a symlink");
+    }
+    return generationIdFromActiveLink(await this.root.readlink(".wpkg/active"));
+  }
+
+  /** Read and parse `manifest.json` from a published generation directory. */
+  async readGenerationManifest(
+    generationId: string,
+  ): Promise<{ readonly manifest: GenerationManifest; readonly manifestDigest: string }> {
+    assertValidGenerationId(generationId);
+    const { bytes } = await this.root.readFile(`.wpkg/generations/${generationId}/manifest.json`);
+    return {
+      manifest: parseGenerationManifest(bytes),
+      manifestDigest: sha256Hex(bytes),
+    };
+  }
+
+  /**
+   * Prepare and durably publish an immutable sealed generation at `.wpkg/generations/<id>`,
+   * deduplicating and hardlinking identical sealed store payloads without touching `.wpkg/active`.
+   */
+  prepareGeneration(spec: PackageGenerationSpec): Promise<PreparedGeneration> {
+    return this.withPackageLock(() => this.prepareGenerationLocked(spec));
+  }
+
+  /**
+   * Atomically activate a prepared sealed generation via `replaceSymlink` CAS on `.wpkg/active`
+   * and ensure `/usr` + `/bin` entrypoints resolve through `.wpkg/active`.
+   */
+  activateGeneration(
+    generationId: string,
+    options?: {
+      readonly expectedActiveGenerationId?: string;
+      readonly expectedActiveVersion?: EntryVersion;
+      readonly operation?: string;
+    },
+  ): Promise<ActivatedGeneration> {
+    return this.withPackageLock(() => this.activateGenerationLocked(generationId, options));
+  }
+
+  /** Atomically roll `.wpkg/active` back to a retained sealed generation. */
+  rollbackGeneration(
+    targetGenerationId: string,
+    options?: { readonly expectedActiveGenerationId?: string; readonly operation?: string },
+  ): Promise<ActivatedGeneration> {
+    return this.activateGeneration(targetGenerationId, options);
+  }
+
+  /**
+   * Retire unused sealed generations via `unpublishTree` (preserving active + newest rollback
+   * generations + pinned IDs) and conditionally unlink unreferenced `nlink === 1` store objects.
+   */
+  gcGenerations(options?: {
+    readonly retainRollbackCount?: number;
+    readonly pinnedGenerationIds?: readonly string[];
+    readonly operationPrefix?: string;
+  }): Promise<GenerationGcResult> {
+    return this.withPackageLock(() => this.gcGenerationsLocked(options));
+  }
+
+  /** Verify that a generation directory is sealed and every declared file/symlink matches its digest. */
+  async verifyGenerationClosure(generationId: string): Promise<ClosureVerificationResult> {
+    assertValidGenerationId(generationId);
+    const genPath = `.wpkg/generations/${generationId}`;
+    const genStat = await statOrUndefined(this.root, genPath, false);
+    if (!genStat || genStat.kind !== "directory") {
+      return { valid: false, generationId, reasons: ["generation-directory-missing"] };
+    }
+    const reasons: string[] = [];
+    if (!genStat.treeSealed) reasons.push("generation-not-tree-sealed");
+
+    let manifest: GenerationManifest;
+    let manifestDigest: string;
+    try {
+      const loaded = await this.readGenerationManifest(generationId);
+      manifest = loaded.manifest;
+      manifestDigest = loaded.manifestDigest;
+    } catch {
+      return { valid: false, generationId, reasons: reasons.concat("manifest-invalid-or-missing") };
+    }
+
+    if (manifest.generationId !== generationId) {
+      reasons.push("manifest-generation-id-mismatch");
+    }
+    const expectedClosure = computeClosureDigest(manifest.files, manifest.symlinks);
+    if (manifest.closureDigest !== expectedClosure) {
+      reasons.push("manifest-closure-digest-mismatch");
+    }
+
+    await this.verifyManifestEntries(genPath, manifest, reasons);
+    return {
+      valid: reasons.length === 0,
+      generationId,
+      manifest,
+      manifestDigest,
+      reasons,
+    };
+  }
+
+  private async verifyManifestEntries(
+    genPath: string,
+    manifest: GenerationManifest,
+    reasons: string[],
+  ): Promise<void> {
+    for (const file of manifest.files) {
+      await this.verifySingleManifestFile(`${genPath}/${file.path}`, file, reasons);
+    }
+    for (const sym of manifest.symlinks) {
+      await this.verifySingleManifestSymlink(`${genPath}/${sym.path}`, sym, reasons);
+    }
+  }
+
+  private async verifySingleManifestFile(
+    fullPath: string,
+    file: GenerationManifestFile,
+    reasons: string[],
+  ): Promise<void> {
+    const st = await statOrUndefined(this.root, fullPath, false);
+    if (!st || st.kind !== "file") {
+      reasons.push(`missing-file:${file.path}`);
+      return;
+    }
+    if (!st.inodeSealed) reasons.push(`unsealed-file:${file.path}`);
+    if ((st.mode & 0o7777) !== (file.mode & 0o7777)) {
+      reasons.push(`mode-mismatch:${file.path}`);
+    }
+    if (st.size !== BigInt(file.size)) {
+      reasons.push(`size-mismatch:${file.path}`);
+      return;
+    }
+    if ((await hashFileBounded(this.root, fullPath)) !== file.sha256) {
+      reasons.push(`digest-mismatch:${file.path}`);
+    }
+  }
+
+  private async verifySingleManifestSymlink(
+    fullPath: string,
+    sym: PackageSymlinkSpec,
+    reasons: string[],
+  ): Promise<void> {
+    const st = await statOrUndefined(this.root, fullPath, false);
+    if (!st || st.kind !== "symlink") {
+      reasons.push(`missing-symlink:${sym.path}`);
+      return;
+    }
+    const actual = dec.decode(await this.root.readlink(fullPath));
+    if (actual !== sym.target) {
+      reasons.push(`symlink-target-mismatch:${sym.path}`);
+    }
+  }
+
+  private async prepareGenerationLocked(spec: PackageGenerationSpec): Promise<PreparedGeneration> {
+    assertValidGenerationId(spec.generationId);
+    const opPrefix = spec.operationPrefix ?? `wpkg-prep-${spec.generationId}`;
+    const seenPaths = new Set<string>();
+    const normalizedFiles = spec.files
+      .map((file) => {
+        const path = normalizeGenerationRelativePath(file.path);
+        if (seenPaths.has(path)) {
+          throw new VfsErrnoError(Errno.EEXIST, `Duplicate generation path '${path}'`);
+        }
+        seenPaths.add(path);
+        return {
+          path,
+          bytes: file.bytes,
+          mode: file.mode & 0o7777,
+          uid: file.uid ?? 0,
+          gid: file.gid ?? 0,
+        };
+      })
+      .toSorted((a, b) => compareStrings(a.path, b.path));
+
+    const normalizedSymlinks = (spec.symlinks ?? [])
+      .map((sym) => {
+        const path = normalizeGenerationRelativePath(sym.path);
+        if (seenPaths.has(path)) {
+          throw new VfsErrnoError(Errno.EEXIST, `Duplicate generation path '${path}'`);
+        }
+        seenPaths.add(path);
+        return { path, target: sym.target };
+      })
+      .toSorted((a, b) => compareStrings(a.path, b.path));
+
+    const manifestFiles: GenerationManifestFile[] = [];
+    let reusedStoreObjects = 0;
+    let createdStoreObjects = 0;
+    for (const file of normalizedFiles) {
+      const digest = sha256Hex(file.bytes);
+      const objectId = computeStoreObjectId(digest, file.mode, file.uid, file.gid);
+      const created = await this.ensureSealedStoreObject(
+        objectId,
+        file.bytes,
+        file.mode,
+        digest,
+        opPrefix,
+      );
+      if (created) createdStoreObjects++;
+      else reusedStoreObjects++;
+      manifestFiles.push({
+        path: file.path,
+        objectId,
+        sha256: digest,
+        mode: file.mode,
+        size: file.bytes.byteLength,
+      });
+    }
+
+    const sortedPackages = spec.packages.toSorted(comparePackageSpecs);
+    const manifest: GenerationManifest = {
+      schema: 1,
+      generationId: spec.generationId,
+      createdAt: spec.createdAt ?? Date.now(),
+      packages: sortedPackages,
+      files: manifestFiles,
+      symlinks: normalizedSymlinks,
+      closureDigest: computeClosureDigest(manifestFiles, normalizedSymlinks),
+    };
+    const manifestBytes = enc.encode(JSON.stringify(manifest, null, 2));
+    const manifestDigest = sha256Hex(manifestBytes);
+
+    const treeStage = await this.root.stageTree();
+    let sealedTree: Awaited<ReturnType<typeof treeStage.seal>> | undefined;
+    try {
+      for (const file of manifestFiles) {
+        await ensureParentDirs(treeStage.root, file.path);
+        await treeStage.root.linkFrom(this.root, `.wpkg/store/${file.objectId}`, file.path);
+      }
+      for (const sym of normalizedSymlinks) {
+        await ensureParentDirs(treeStage.root, sym.path);
+        await treeStage.root.symlink(sym.target, sym.path);
+      }
+      const mf = await treeStage.root.open("manifest.json", {
+        access: "write",
+        create: true,
+        exclusive: true,
+        mode: 0o644,
+      });
+      try {
+        await mf.write(manifestBytes);
+      } finally {
+        await mf.close();
+      }
+      sealedTree = await treeStage.seal();
+      const destPath = `.wpkg/generations/${spec.generationId}`;
+      const publication = await this.root.publishTree(destPath, sealedTree, {
+        exclusive: true,
+        durability: this.durability,
+        operation: this.nextOpId(`${opPrefix}-tree`),
+      });
+      return {
+        generationId: spec.generationId,
+        path: destPath,
+        manifest,
+        manifestDigest,
+        publication,
+        reusedStoreObjects,
+        createdStoreObjects,
+      };
+    } catch (err) {
+      if (sealedTree) await sealedTree.release().catch(() => {});
+      else await treeStage.abort().catch(() => {});
+      throw err;
+    }
+  }
+
+  private async ensureSealedStoreObject(
+    objectId: string,
+    bytes: Uint8Array,
+    mode: number,
+    expectedDigest: string,
+    opPrefix: string,
+  ): Promise<boolean> {
+    const storePath = `.wpkg/store/${objectId}`;
+    const existing = await statOrUndefined(this.root, storePath, false);
+    if (existing) {
+      await this.assertValidExistingStoreObject(
+        storePath,
+        existing,
+        bytes.byteLength,
+        mode,
+        expectedDigest,
+      );
+      return false;
+    }
+
+    const stage = await this.root.stageFile({ mode });
+    let published = false;
+    try {
+      await writeChunkedToStage(stage, bytes);
+      await stage.finish();
+      await stage.seal();
+      await this.root.replaceFile(storePath, stage, {
+        exclusive: true,
+        durability: this.durability,
+        operation: this.nextOpId(`${opPrefix}-obj`),
+      });
+      published = true;
+      return true;
+    } catch (err) {
+      if (!published) await stage.abort().catch(() => {});
+      if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
+        const raced = await this.root.stat(storePath, { follow: false });
+        await this.assertValidExistingStoreObject(
+          storePath,
+          raced,
+          bytes.byteLength,
+          mode,
+          expectedDigest,
+        );
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private async assertValidExistingStoreObject(
+    storePath: string,
+    stat: Awaited<ReturnType<RootedFilesystem["stat"]>>,
+    expectedSize: number,
+    expectedMode: number,
+    expectedDigest: string,
+  ): Promise<void> {
+    if (stat.kind !== "file" || !stat.inodeSealed) {
+      throw new VfsErrnoError(
+        Errno.EPERM,
+        `Existing store entry '${storePath}' is not a sealed file`,
+      );
+    }
+    if ((stat.mode & 0o7777) !== (expectedMode & 0o7777) || stat.size !== BigInt(expectedSize)) {
+      throw new VfsErrnoError(Errno.EIO, `Existing store entry '${storePath}' metadata mismatch`);
+    }
+    if ((await hashFileBounded(this.root, storePath)) !== expectedDigest) {
+      throw new VfsErrnoError(Errno.EIO, `Existing store entry '${storePath}' digest mismatch`);
+    }
+  }
+
+  private async activateGenerationLocked(
+    generationId: string,
+    options?: {
+      readonly expectedActiveGenerationId?: string;
+      readonly expectedActiveVersion?: EntryVersion;
+      readonly operation?: string;
+    },
+  ): Promise<ActivatedGeneration> {
+    const verified = await this.verifyGenerationClosure(generationId);
+    if (!verified.valid || !verified.manifest || !verified.manifestDigest) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `Cannot activate invalid generation '${generationId}': ${verified.reasons.join(", ")}`,
+      );
+    }
+
+    const activeStat = await statOrUndefined(this.root, ".wpkg/active", false);
+    let previousGenerationId: string | undefined;
+    if (activeStat) {
+      if (activeStat.kind !== "symlink") {
+        throw new VfsErrnoError(Errno.EINVAL, ".wpkg/active is not a symlink");
+      }
+      previousGenerationId = generationIdFromActiveLink(await this.root.readlink(".wpkg/active"));
+    }
+    if (
+      options?.expectedActiveGenerationId !== undefined &&
+      previousGenerationId !== options.expectedActiveGenerationId
+    ) {
+      throw new VfsErrnoError(
+        Errno.ESTALE,
+        `Active generation mismatch: expected '${options.expectedActiveGenerationId}', got '${previousGenerationId ?? "none"}'`,
+      );
+    }
+
+    const expectedVersion = options?.expectedActiveVersion ?? activeStat?.version;
+    const opId = options?.operation ?? this.nextOpId(`wpkg-activate-${generationId}`);
+    const target = `generations/${generationId}`;
+    const publication = expectedVersion
+      ? await this.root.replaceSymlink(".wpkg/active", target, {
+          ifVersion: expectedVersion,
+          durability: this.durability,
+          operation: opId,
+        })
+      : await this.root.replaceSymlink(".wpkg/active", target, {
+          exclusive: true,
+          durability: this.durability,
+          operation: opId,
+        });
+
+    if (this.manageEntrypointSymlinks) {
+      await this.ensureEntrypointSymlink("usr", ".wpkg/active/usr");
+      await this.ensureEntrypointSymlink("bin", ".wpkg/active/bin");
+    }
+
+    const durableReceipt = publication.durability === "durable" ? publication.receipt : undefined;
+    return {
+      generationId,
+      previousGenerationId,
+      manifest: verified.manifest,
+      manifestDigest: verified.manifestDigest,
+      publication,
+      durableReceipt,
+    };
+  }
+
+  private async ensureEntrypointSymlink(name: string, target: string): Promise<void> {
+    const existing = await statOrUndefined(this.root, name, false);
+    if (existing) {
+      if (existing.kind !== "symlink") {
+        throw new VfsErrnoError(Errno.EEXIST, `Entrypoint '${name}' exists and is not a symlink`);
+      }
+      const actual = dec.decode(await this.root.readlink(name));
+      if (actual === target) return;
+      await this.root.replaceSymlink(name, target, {
+        ifVersion: existing.version,
+        durability: this.durability,
+        operation: this.nextOpId(`wpkg-entry-${name}`),
+      });
+      return;
+    }
+    await this.root.replaceSymlink(name, target, {
+      exclusive: true,
+      durability: this.durability,
+      operation: this.nextOpId(`wpkg-entry-${name}`),
+    });
+  }
+
+  private async gcGenerationsLocked(options?: {
+    readonly retainRollbackCount?: number;
+    readonly pinnedGenerationIds?: readonly string[];
+    readonly operationPrefix?: string;
+  }): Promise<GenerationGcResult> {
+    const retainCount = Math.max(0, Math.floor(options?.retainRollbackCount ?? 1));
+    const opPrefix = options?.operationPrefix ?? "wpkg-gc";
+    const activeId = await this.getActiveGenerationId();
+    const keepSet = new Set<string>(options?.pinnedGenerationIds ?? []);
+    if (activeId) keepSet.add(activeId);
+
+    const allGenIds = await listDirNames(this.root, ".wpkg/generations");
+    const candidates: { readonly id: string; readonly createdAt: number }[] = [];
+    for (const id of allGenIds) {
+      if (keepSet.has(id)) continue;
+      const createdAt = await this.readCreatedAtOrZero(id);
+      candidates.push({ id, createdAt });
+    }
+    candidates.sort(compareCandidatesDesc);
+    for (const item of candidates.slice(0, retainCount)) {
+      keepSet.add(item.id);
+    }
+
+    const retiredGenerations: string[] = [];
+    for (const id of allGenIds) {
+      if (keepSet.has(id)) continue;
+      const genPath = `.wpkg/generations/${id}`;
+      const st = await statOrUndefined(this.root, genPath, false);
+      if (!st || st.kind !== "directory" || !st.treeSealed) continue;
+      await this.root.unpublishTree(genPath, {
+        durability: "durable",
+        ifVersion: st.version,
+        operation: this.nextOpId(`${opPrefix}-retire-${id}`),
+      });
+      retiredGenerations.push(id);
+    }
+
+    const deletedStoreObjects: string[] = [];
+    const storeNames = await listDirNames(this.root, ".wpkg/store");
+    for (const objId of storeNames) {
+      const storePath = `.wpkg/store/${objId}`;
+      const st = await statOrUndefined(this.root, storePath, false);
+      if (!st || st.kind !== "file" || st.nlink > 1n) continue;
+      await this.unlinkStoreEntryIfUnchanged(storePath, st.version, objId, deletedStoreObjects);
+    }
+
+    return {
+      activeGenerationId: activeId,
+      retainedGenerations: allGenIds.filter((id) => keepSet.has(id)),
+      retiredGenerations,
+      deletedStoreObjects,
+    };
+  }
+
+  private async readCreatedAtOrZero(generationId: string): Promise<number> {
+    try {
+      const { manifest } = await this.readGenerationManifest(generationId);
+      return manifest.createdAt;
+    } catch {
+      return 0;
+    }
+  }
+
+  private async unlinkStoreEntryIfUnchanged(
+    storePath: string,
+    version: EntryVersion,
+    objId: string,
+    deletedStoreObjects: string[],
+  ): Promise<void> {
+    try {
+      await this.root.unlink(storePath, { ifVersion: version });
+      deletedStoreObjects.push(objId);
+    } catch (err) {
+      if (isVfsErrnoError(err) && (err.errno === Errno.ESTALE || err.errno === Errno.ENOENT)) {
+        return;
+      }
+      throw err;
+    }
+  }
+}

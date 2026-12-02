@@ -118,6 +118,8 @@ export default {
         "tests/fixtures/search-fault-shard.ts",
         "tests/fixtures/search-count-worker.ts",
         "tests/filesystem-transport-browser{,-driver}.ts",
+        // Phase 4 3-browser OPFS/IndexedDB/SAB/offline VFS qualification runner + bundled worker.
+        "tests/vfs-browser-qualification-{runner,worker}.ts",
         "tests/fs-socket-browser-runner.ts",
         "tests/fixtures/filesystem-port-service.ts",
         "tests/interrupt-browser.ts",
