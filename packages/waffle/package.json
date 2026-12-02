@@ -322,5 +322,13 @@
     "wabt": "1.0.39",
     "webdriverio": "9.29.1"
   },
+  "peerDependencies": {
+    "playwright": "^1.64.1"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  },
   "waffleHostInterface": 4
 }
