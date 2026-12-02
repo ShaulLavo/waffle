@@ -22,6 +22,7 @@ import {
 } from "../types.js";
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
+import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import {
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -549,7 +550,9 @@ export class VfsKernelDispatcher {
           (res, len) => this.finishOk(state, res, len),
           () => this.supervisor.bumpNamespaceEpoch(),
         );
-        const handled = await dispatchPhase2Op(host, state.pid, req, signal);
+        const handled =
+          (await dispatchPhase2Op(host, state.pid, req, signal)) ||
+          (await dispatchPhase3Op(host, state.pid, req));
         if (!handled) {
           throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
         }

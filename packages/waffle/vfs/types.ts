@@ -170,6 +170,8 @@ export interface ContentRoot {
   readonly metadataVersion: MetadataVersion;
   readonly size: bigint;
   readonly revisionToken: bigint;
+  /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
+  readonly verifiedDigest?: string;
 }
 
 export interface ParentLink {
@@ -218,6 +220,8 @@ export interface ReadlinkResult {
   readonly target: Uint8Array;
   readonly magicLink: boolean;
   readonly imageLease?: CapturedImageLease;
+  /** Atomically retain and return the live executable lease when following a magic link. */
+  readonly acquireImageLease?: () => CapturedImageLease | undefined;
 }
 
 export type PreparedMutation =

@@ -616,6 +616,7 @@ async function applyWrite(
   node.ctimeNs = now;
   node.contentVersion++;
   node.metadataVersion++;
+  delete node.verifiedDigest;
   await host.putInode(node);
   const seq = host.nextMutationSeq();
   host.markDirty();
@@ -736,6 +737,7 @@ async function applyTruncate(
   node.ctimeNs = now;
   node.contentVersion++;
   node.metadataVersion++;
+  delete node.verifiedDigest;
   await host.putInode(node);
   const seq = host.nextMutationSeq();
   host.markDirty();

@@ -8,7 +8,7 @@ import {
   type CallerContext,
   type CapturedImageLease,
 } from "../types.js";
-import { ProcessFdTable } from "./ofd.js";
+import { CanonicalOfd, ProcessFdTable } from "./ofd.js";
 import { KernelPtyManager } from "./pty.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
@@ -33,7 +33,7 @@ export interface KernelProcessState {
   cmdline: Uint8Array;
   exePath: Uint8Array;
   imageBinding: ProcessImageHandle | undefined;
-  resourceFd: number | undefined;
+  resourceOfd: CanonicalOfd | undefined;
   exeLease: CapturedImageLease | undefined;
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
@@ -136,7 +136,7 @@ export class KernelProcessTable {
       cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
       exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
       imageBinding: undefined,
-      resourceFd: undefined,
+      resourceOfd: undefined,
       exeLease: options.exeLease,
       caller,
       cwdRef: undefined,
@@ -380,7 +380,7 @@ export class KernelProcessTable {
         cmdline: new Uint8Array(parent.cmdline),
         exePath: new Uint8Array(parent.exePath),
         imageBinding: childImageBinding,
-        resourceFd: parent.resourceFd,
+        resourceOfd: parent.resourceOfd,
         exeLease: childExeLease,
         caller: childCaller,
         cwdRef: childCwd,
@@ -401,8 +401,9 @@ export class KernelProcessTable {
   }
 
   /**
-   * K7 `exec()`: close all `FD_CLOEXEC` descriptors, keep non-cloexec descriptors,
-   * bump `procfs` generation, swap executable image binding/lease, and update image metadata.
+   * K7 `exec()`: atomically reserve optional resource FD against the post-CLOEXEC table,
+   * detach `FD_CLOEXEC` and prior resource preopen (by OFD identity), install the new resource FD,
+   * bump `procfs` generation, and swap image binding/lease synchronously BEFORE any `await`.
    */
   async execProcess(
     pid: number,
@@ -412,10 +413,24 @@ export class KernelProcessTable {
       readonly exePath: BytePath;
       readonly imageBinding?: ProcessImageHandle;
       readonly exeLease?: CapturedImageLease;
+      readonly resourceOfd?: CanonicalOfd;
+      readonly resourceMinFd?: number;
+      readonly resourceRights?: bigint;
     },
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     const proc = this.requireProcess(pid);
-    await proc.fds.applyExecCloexec();
+    const { detached, installedFd } = proc.fds.commitExecFds({
+      ...(proc.resourceOfd ? { removeOfd: proc.resourceOfd } : {}),
+      ...(next.resourceOfd
+        ? {
+            installResource: {
+              ofd: next.resourceOfd,
+              minFd: next.resourceMinFd ?? 3,
+              rights: next.resourceRights ?? 0n,
+            },
+          }
+        : {}),
+    });
     const prevBinding = proc.imageBinding;
     const prevLease = proc.exeLease;
     proc.generation = this.nextGeneration++;
@@ -423,13 +438,16 @@ export class KernelProcessTable {
     proc.cmdline = encodeCmdline(next.cmdline);
     proc.exePath = encodeBytePath(next.exePath);
     proc.imageBinding = next.imageBinding;
+    proc.resourceOfd = next.resourceOfd;
     proc.exeLease = next.imageBinding ? undefined : next.exeLease;
+    await proc.fds.releaseDetachedEntries(detached);
     if (prevBinding && prevBinding !== next.imageBinding) {
       await prevBinding.release().catch(() => {});
     }
     if (prevLease && prevLease !== proc.exeLease) {
       await this.engine.releaseImageLease(prevLease).catch(() => {});
     }
+    return installedFd;
   }
 
   /**
@@ -457,7 +475,7 @@ export class KernelProcessTable {
     await proc.fds.closeAll();
     const binding = proc.imageBinding;
     proc.imageBinding = undefined;
-    proc.resourceFd = undefined;
+    proc.resourceOfd = undefined;
     if (binding) await binding.release().catch(() => {});
   }
 
@@ -485,6 +503,7 @@ export class KernelProcessTable {
       getProcess: (pid: number): ProcfsProcessSnapshot | undefined => {
         const proc = this.processes.get(pid);
         if (!proc || !proc.alive) return undefined;
+        const activeLease = proc.imageBinding?.exeLease ?? proc.exeLease;
         return {
           pid: proc.pid,
           ppid: proc.ppid,
@@ -493,11 +512,7 @@ export class KernelProcessTable {
           comm: proc.comm,
           cmdline: proc.cmdline,
           exePath: proc.exePath,
-          ...(proc.imageBinding
-            ? { exeLease: proc.imageBinding.exeLease }
-            : proc.exeLease
-              ? { exeLease: proc.exeLease }
-              : {}),
+          ...(activeLease ? { exeLease: activeLease } : {}),
           generation: proc.generation,
           alive: proc.alive,
           fds: proc.fds.listEntries().map((entry) => ({
@@ -505,6 +520,26 @@ export class KernelProcessTable {
             label: utf8Encoder.encode(entry.ofd.label),
           })),
         };
+      },
+      acquireExeLease: (
+        pid: number,
+        expectedGeneration: bigint,
+      ): CapturedImageLease | undefined => {
+        const proc = this.processes.get(pid);
+        if (!proc || !proc.alive || proc.generation !== expectedGeneration) return undefined;
+        const lease = proc.imageBinding?.exeLease ?? proc.exeLease;
+        if (!lease) return undefined;
+        this.engine.retainImageLease(lease);
+        return lease;
+      },
+      formatExePath: async (pid: number, expectedGeneration: bigint): Promise<Uint8Array> => {
+        const proc = this.processes.get(pid);
+        if (!proc || !proc.alive || proc.generation !== expectedGeneration) {
+          throw new VfsErrnoError(Errno.ENOENT, "Process has exited or exec'd");
+        }
+        const lease = proc.imageBinding?.exeLease ?? proc.exeLease;
+        if (!lease) return new Uint8Array(proc.exePath);
+        return this.engine.reconstructInodePath(lease.mountId, lease.retainedInode, proc.exePath);
       },
     };
   }

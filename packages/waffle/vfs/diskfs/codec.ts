@@ -25,6 +25,8 @@ const CODE_TO_KIND: Record<number, NodeKind> = {
 const FLAG_INLINE = 1 << 0;
 const FLAG_INODE_SEALED = 1 << 1;
 const FLAG_TREE_SEALED = 1 << 2;
+const FLAG_VERIFIED_DIGEST = 1 << 3;
+const VERIFIED_DIGEST_BYTES = 32;
 
 const INODE_FIXED_BYTES = 112;
 
@@ -48,6 +50,8 @@ export interface DiskInode {
   treeSealed: boolean;
   /** Inline payload for small files (<= 256 B) or symlink target bytes. */
   inlineData?: Uint8Array;
+  /** Optional 32-byte SHA-256 content digest persisted by streamed publication for `contentVersion`. */
+  verifiedDigest?: Uint8Array;
 }
 
 export interface DirEntryRecord {
@@ -109,12 +113,18 @@ export interface FreeIntervalRecord {
 export function encodeInode(inode: DiskInode): Uint8Array {
   const inlineBytes = inode.inlineData;
   const inlineLen = inlineBytes ? inlineBytes.byteLength : 0;
-  const out = new Uint8Array(INODE_FIXED_BYTES + inlineLen);
+  const digest =
+    inode.verifiedDigest && inode.verifiedDigest.byteLength === VERIFIED_DIGEST_BYTES
+      ? inode.verifiedDigest
+      : undefined;
+  const digestLen = digest ? VERIFIED_DIGEST_BYTES : 0;
+  const out = new Uint8Array(INODE_FIXED_BYTES + inlineLen + digestLen);
   const view = new DataView(out.buffer);
   let flags = 0;
   if (inlineBytes !== undefined) flags |= FLAG_INLINE;
   if (inode.inodeSealed) flags |= FLAG_INODE_SEALED;
   if (inode.treeSealed) flags |= FLAG_TREE_SEALED;
+  if (digest) flags |= FLAG_VERIFIED_DIGEST;
 
   view.setBigUint64(0, inode.ino, true);
   view.setBigUint64(8, inode.generation, true);
@@ -137,6 +147,9 @@ export function encodeInode(inode: DiskInode): Uint8Array {
   if (inlineBytes && inlineLen > 0) {
     out.set(inlineBytes, INODE_FIXED_BYTES);
   }
+  if (digest) {
+    out.set(digest, INODE_FIXED_BYTES + inlineLen);
+  }
   return out;
 }
 
@@ -149,10 +162,13 @@ export function decodeInode(bytes: Uint8Array): DiskInode {
   if (!kind) throw new CorruptDiskError("CORRUPT_DISK", `Unknown inode kind code ${bytes[16]}`);
   const flags = bytes[17]!;
   const inlineLen = view.getUint16(18, true);
-  if (INODE_FIXED_BYTES + inlineLen !== bytes.byteLength) {
+  const hasDigest = (flags & FLAG_VERIFIED_DIGEST) !== 0;
+  const digestLen = hasDigest ? VERIFIED_DIGEST_BYTES : 0;
+  if (INODE_FIXED_BYTES + inlineLen + digestLen !== bytes.byteLength) {
     throw new CorruptDiskError("CORRUPT_DISK", "Inode inline payload length mismatch");
   }
   const hasInline = (flags & FLAG_INLINE) !== 0;
+  const digestStart = INODE_FIXED_BYTES + inlineLen;
   return {
     ino: view.getBigUint64(0, true),
     generation: view.getBigUint64(8, true),
@@ -173,6 +189,9 @@ export function decodeInode(bytes: Uint8Array): DiskInode {
     treeSealed: (flags & FLAG_TREE_SEALED) !== 0,
     ...(hasInline
       ? { inlineData: bytes.slice(INODE_FIXED_BYTES, INODE_FIXED_BYTES + inlineLen) }
+      : {}),
+    ...(hasDigest
+      ? { verifiedDigest: bytes.slice(digestStart, digestStart + VERIFIED_DIGEST_BYTES) }
       : {}),
   };
 }

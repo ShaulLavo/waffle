@@ -45,6 +45,10 @@ export interface ProcfsProcessSnapshot {
 export interface ProcfsHooks {
   listPids(): readonly number[];
   getProcess(pid: number): ProcfsProcessSnapshot | undefined;
+  /** Atomically retain and return the live executable lease for `(pid, generation)`. */
+  acquireExeLease?(pid: number, expectedGeneration: bigint): CapturedImageLease | undefined;
+  /** Dynamically reconstruct live display path for `/proc/<pid>/exe` (reflecting rename/unlink). */
+  formatExePath?(pid: number, expectedGeneration: bigint): Promise<Uint8Array> | Uint8Array;
 }
 
 const INO_ROOT = 1n;
@@ -153,10 +157,17 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode);
     const proc = this.requireLiveProcess(binding.pid, binding.generation);
     if (binding.tag === "exe") {
+      const target = this.hooks.formatExePath
+        ? await this.hooks.formatExePath(proc.pid, proc.generation)
+        : new Uint8Array(proc.exePath);
+      const acquire = this.hooks.acquireExeLease
+        ? () => this.hooks.acquireExeLease!(proc.pid, proc.generation)
+        : undefined;
       return {
-        target: new Uint8Array(proc.exePath),
+        target,
         magicLink: true,
         ...(proc.exeLease ? { imageLease: proc.exeLease } : {}),
+        ...(acquire ? { acquireImageLease: acquire } : {}),
       };
     }
     if (binding.tag === "fd_entry") {

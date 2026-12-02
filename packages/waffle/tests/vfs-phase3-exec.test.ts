@@ -17,6 +17,7 @@ import {
   FD_RIGHT_STAT,
   KernelMemfd,
   KernelProcessTable,
+  MAX_OPEN_FDS_PER_PROCESS,
   MappingFlags,
   MappingProt,
   MemfdSeal,
@@ -24,14 +25,22 @@ import {
 } from "../vfs/kernel/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 /** Build a minimal valid MVP WebAssembly module exporting `run(): i32` returning `val` (0..63). */
-function makeConstWasm(val: number): Uint8Array<ArrayBuffer> {
-  return new Uint8Array([
+function makeConstWasm(
+  val: number,
+  options?: {
+    readonly wafflify?: boolean;
+    readonly memoryPages?: number;
+    readonly importModule?: string;
+  },
+): Uint8Array<ArrayBuffer> {
+  const parts: number[] = [
     0x00,
     0x61,
     0x73,
@@ -40,35 +49,53 @@ function makeConstWasm(val: number): Uint8Array<ArrayBuffer> {
     0x00,
     0x00,
     0x00, // version 1
-    0x01,
-    0x05,
-    0x01,
-    0x60,
-    0x00,
-    0x01,
-    0x7f, // type 0: () -> i32
-    0x03,
-    0x02,
-    0x01,
-    0x00, // func 0: type 0
-    0x07,
-    0x07,
-    0x01,
-    0x03,
-    0x72,
-    0x75,
-    0x6e,
-    0x00,
-    0x00, // export "run" -> func 0
-    0x0a,
-    0x06,
-    0x01,
-    0x04,
-    0x00,
-    0x41,
-    val & 0x3f,
-    0x0b, // body: i32.const val; end
-  ]);
+  ];
+  // Type section: type 0: () -> i32; optional type 1: () -> () for import
+  if (options?.importModule) {
+    parts.push(0x01, 0x08, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x00, 0x00);
+    const modBytes = enc.encode(options.importModule);
+    const fieldBytes = enc.encode("f");
+    const secLen = 1 + 1 + modBytes.byteLength + 1 + fieldBytes.byteLength + 2;
+    parts.push(
+      0x02,
+      secLen,
+      0x01,
+      modBytes.byteLength,
+      ...modBytes,
+      fieldBytes.byteLength,
+      ...fieldBytes,
+      0x00,
+      0x01,
+    );
+  } else {
+    parts.push(0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f);
+  }
+  const funcIdx = options?.importModule ? 1 : 0;
+  // Function section: 1 local func of type 0
+  parts.push(0x03, 0x02, 0x01, 0x00);
+  // Optional Memory section (id 5)
+  if (options?.memoryPages !== undefined) {
+    const pages = options.memoryPages;
+    const leb: number[] = [];
+    let v = pages;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) b |= 0x80;
+      leb.push(b);
+    } while (v !== 0);
+    parts.push(0x05, 2 + leb.length, 0x01, 0x00, ...leb);
+  }
+  // Export section: "run" -> funcIdx
+  parts.push(0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, funcIdx);
+  // Code section: i32.const val; end
+  parts.push(0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, val & 0x3f, 0x0b);
+  // Optional "wafflify" custom section (id 0)
+  if (options?.wafflify) {
+    const name = enc.encode("wafflify");
+    parts.push(0x00, 1 + name.byteLength + 1, name.byteLength, ...name, 0x01);
+  }
+  return new Uint8Array(parts);
 }
 
 function runConstModule(mod: WebAssembly.Module): number {
@@ -153,8 +180,17 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         expect(cache.stats.compileMisses).toBe(1);
         await a1.release();
 
-        // 3. Re-admit same file -> metadata-only compile cache HIT (0 extra compiles!)
+        // 3. Re-admit same file -> metadata-only compile cache HIT with ZERO driver.readPages() calls!
+        const activeDriver = a1.lease.imageLease.driver;
+        const origReadPages = activeDriver.readPages.bind(activeDriver);
+        let pageReads = 0;
+        activeDriver.readPages = (rev, start, count) => {
+          pageReads++;
+          return origReadPages(rev, start, count);
+        };
         const a2 = await cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot);
+        activeDriver.readPages = origReadPages;
+        expect(pageReads).toBe(0);
         expect(a2.compileCacheHit).toBe(true);
         expect(a2.digestCacheHit).toBe(true);
         expect(a2.metadataOnlyHit).toBe(true);
@@ -191,14 +227,83 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         expect(runConstModule(a5.module)).toBe(42);
         await a5.release();
 
-        // 7. Distinct compile profile (interruptible: true) compiles separately and does not alias
-        const a6 = await cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
+        // 7. Built-in Wasm profile validation: interruptible rejects uninstrumented binary,
+        //    admits Wafflify-instrumented binary, rejects disallowed imports and excessive memory!
+        await expectErrno(
+          cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
+            profile: { ...DEFAULT_EXECUTABLE_PROFILE, interruptible: true },
+          }),
+          Errno.ENOEXEC,
+        );
+        const wasmWafflify = makeConstWasm(42, { wafflify: true });
+        await writeFile(engine, "/bin/calc-int.wasm", wasmWafflify, 0o755);
+        const a6 = await cache.admitExecutable(engine, "/bin/calc-int.wasm", nonRoot, {
           profile: { ...DEFAULT_EXECUTABLE_PROFILE, interruptible: true },
         });
         expect(a6.compileCacheHit).toBe(false);
         expect(cache.stats.compileMisses).toBe(3);
         expect(runConstModule(a6.module)).toBe(42);
         await a6.release();
+
+        // Disallowed import module -> ENOEXEC; memory exceeding profile ceiling -> ENOMEM
+        await writeFile(
+          engine,
+          "/bin/bad-imp.wasm",
+          makeConstWasm(1, { importModule: "forbidden_host" }),
+          0o755,
+        );
+        await expectErrno(
+          cache.admitExecutable(engine, "/bin/bad-imp.wasm", nonRoot),
+          Errno.ENOEXEC,
+        );
+        await writeFile(
+          engine,
+          "/bin/huge-mem.wasm",
+          makeConstWasm(1, { memoryPages: 8192 }),
+          0o755,
+        );
+        await expectErrno(
+          cache.admitExecutable(engine, "/bin/huge-mem.wasm", nonRoot),
+          Errno.ENOMEM,
+        );
+
+        // Unambiguous profile keys (["a,b"] vs ["a", "b"]) + custom validateWasm defensive copy!
+        const pKeyA = await cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
+          profile: { ...DEFAULT_EXECUTABLE_PROFILE, features: ["a,b"] },
+          validateWasm: (bytes) => {
+            bytes[0] = 0xff; // mutating defensive copy must NOT corrupt compiled bytes!
+          },
+        });
+        const pKeyB = await cache.admitExecutable(engine, "/bin/calc.wasm", nonRoot, {
+          profile: { ...DEFAULT_EXECUTABLE_PROFILE, features: ["a", "b"] },
+        });
+        expect(pKeyA.profileKey).not.toBe(pKeyB.profileKey);
+        expect(runConstModule(pKeyA.module)).toBe(42);
+        expect(runConstModule(pKeyB.module)).toBe(42);
+        await pKeyA.release();
+        await pKeyB.release();
+
+        // Persisted diskfs stage digest enables 0-readPages metadata-only hit on a BRAND NEW file!
+        if (diskDriver) {
+          const stage = await diskDriver.openFileStage({ mode: 0o755, uid: 0, gid: 0 });
+          await diskDriver.appendFileStage(stage, wasmV1);
+          const binStat = await engine.statPath("/bin", { follow: true, caller: ROOT_CALLER });
+          await diskDriver.commitFileStage(stage, binStat.ino, enc.encode("staged-v1.wasm"), {
+            exclusive: true,
+          });
+          let stagedReads = 0;
+          const origDiskRead = diskDriver.readPages.bind(diskDriver);
+          diskDriver.readPages = (rev, start, count) => {
+            stagedReads++;
+            return origDiskRead(rev, start, count);
+          };
+          const aStaged = await cache.admitExecutable(engine, "/bin/staged-v1.wasm", nonRoot);
+          diskDriver.readPages = origDiskRead;
+          expect(stagedReads).toBe(0);
+          expect(aStaged.metadataOnlyHit).toBe(true);
+          expect(runConstModule(aStaged.module)).toBe(7);
+          await aStaged.release();
+        }
 
         // 8. Exact-byte adoption promotes mode 0o644 -> 0o755 without altering contentVersion, rejects stale
         await writeFile(engine, "/bin/adopt.wasm", wasmV1, 0o644);
@@ -257,7 +362,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     await writeFile(engine, "/data/blocked.wasm", wasmV1, 0o755);
     await expectErrno(cache.admitExecutable(engine, "/data/blocked.wasm"), Errno.EACCES);
 
-    // 2. #! shebang script resolves interpreter Wasm and rewrites argv cleanly
+    // 2. #! shebang script resolves interpreter Wasm, rewrites argv, pins scriptLease, and works with adoptExecutable!
     await writeFile(engine, "/bin/interp.wasm", wasmV1, 0o755);
     await writeFile(
       engine,
@@ -270,7 +375,20 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     });
     expect(viaShebang.argv).toEqual(["/bin/interp.wasm", "--run", "/bin/hello.sh", "arg1"]);
     expect(runConstModule(viaShebang.module)).toBe(11);
+    expect(viaShebang.scriptLease).toBeDefined();
+    // Overwrite /bin/hello.sh on disk -> pinned scriptLease still reads original checked bytes!
+    await writeFile(engine, "/bin/hello.sh", enc.encode("#! /bin/interp.wasm\nmutated\n"), 0o644);
+    expect(dec.decode(await viaShebang.scriptLease!.readAll())).toBe(
+      "#! /bin/interp.wasm --run\necho hi\n",
+    );
     await viaShebang.release();
+
+    // adoptExecutable on an unchanged #! script succeeds (compares requested script identity, not interpreter!)
+    const shStat = await engine.statPath("/bin/hello.sh", { follow: true, caller: ROOT_CALLER });
+    const adoptedSh = await cache.adoptExecutable(engine, "/bin/hello.sh", shStat.version);
+    expect(adoptedSh.requestedFileIdentity).toBe(shStat.version.file);
+    expect(adoptedSh.requestedContentVersion).toBe(shStat.version.content);
+    await adoptedSh.release();
 
     // 3. Self-referential shebang loop -> ELOOP
     await writeFile(engine, "/bin/loop.sh", enc.encode("#!/bin/loop.sh\n"), 0o755);
@@ -300,13 +418,22 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     const admittedV1 = await cache.admitExecutable(engine, "/bin/app.wasm");
     const execRes = await execProcessImage(processTable, 42, admittedV1, { comm: "app" });
 
-    // Overwrite AND unlink /bin/app.wasm while pid 42 is running!
-    await writeFile(engine, "/bin/app.wasm", wasmV2, 0o755);
+    // Rename /bin/app.wasm -> /bin/app-moved.wasm -> /proc/42/exe readlink reflects live rename!
     const binDir = await engine.openRoot("/bin");
-    await binDir.unlink("app.wasm");
+    await binDir.rename("app.wasm", "app-moved.wasm");
+    expect(dec.decode(await engine.readlinkPath("/proc/42/exe", ROOT_CALLER))).toBe(
+      "/bin/app-moved.wasm",
+    );
+
+    // Now overwrite old path AND unlink /bin/app-moved.wasm while pid 42 is running!
+    await writeFile(engine, "/bin/app.wasm", wasmV2, 0o755);
+    await binDir.unlink("app-moved.wasm");
     await binDir.close();
 
-    // Both the ExecutableLease and /proc/42/exe STILL serve the original pinned v1 bytes!
+    // readlink now reports " (deleted)" per ยง11.2, while open("/proc/42/exe") STILL serves v1!
+    expect(dec.decode(await engine.readlinkPath("/proc/42/exe", ROOT_CALLER))).toBe(
+      "/bin/app.wasm (deleted)",
+    );
     expect(await execRes.binding.admitted.lease.readAll()).toEqual(wasmV1);
     const procExeFile = await engine.openPath("/proc/42/exe", { access: "read" }, ROOT_CALLER);
     try {
@@ -319,6 +446,11 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
 
     await processTable.exitAll();
     expect(execRes.binding.isReleased).toBe(true);
+    // After exit, /proc/42/exe rejects with ENOENT (never resurrects released lease!)
+    await expectErrno(
+      engine.openPath("/proc/42/exe", { access: "read" }, ROOT_CALLER),
+      Errno.ENOENT,
+    );
   });
 
   test("ยง11.3 waffle:resources generation-relative preopen survives uninstall across fork, confines symlink escapes, and releases on exit", async () => {
@@ -353,8 +485,16 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     });
 
     const admitted = await cache.admitExecutable(engine, "/pkg/active/app.wasm", ROOT_CALLER, {
-      resourceRootPath: "/pkg/gen-1",
+      resourceRootPath: "/pkg/active",
     });
+    // Cross-generation mismatch (exe in gen-1, resourceRootPath gen-2) fails with ESTALE!
+    await expectErrno(
+      cache.admitExecutable(engine, "/pkg/gen-1/app.wasm", ROOT_CALLER, {
+        resourceRootPath: "/pkg/gen-2",
+      }),
+      Errno.ESTALE,
+    );
+
     const execRes = await execProcessImage(processTable, 100, admitted, { comm: "pkg-app" });
     expect(execRes.resourceFd).toBeDefined();
     expect(execRes.env[WAFFLE_RESOURCE_FD_ENV]).toBe(String(execRes.resourceFd));
@@ -366,53 +506,111 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     await processTable.forkProcess(100, 101);
     expect(execRes.binding.refCount).toBe(3);
 
-    // Activate gen-2 and unlink /pkg/gen-1/assets/theme.txt (simulating generation uninstall while open)
-    const pkgRoot = await engine.openRoot("/pkg");
-    await pkgRoot.unlink("active");
-    await pkgRoot.symlink("/pkg/gen-2", "active");
-    // Open an asset in gen-1, or check directory capability confinement & symlink rebase:
-    const parentResRoot = resolveProcessResourceRoot(processTable, 100, execRes.resourceFd!);
-    const childResRoot = resolveProcessResourceRoot(processTable, 101, execRes.resourceFd!);
+    // Attach real SAB transport (VfsKernelDispatcher + VfsGuestClient) to pid 100!
+    const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
+    const lane = supervisor.admitLane();
+    const mc = new MessageChannel();
+    const caller100: CallerContext = { pid: 100, uid: 0, gid: 0, umask: 0o022 };
+    dispatcher.attachLane(lane.view, mc.port1, { caller: caller100 });
+    const guest = new VfsGuestClient({
+      laneId: lane.view.laneId,
+      sab: lane.view.sab,
+      doorbellPort: mc.port2,
+      ownerEpoch: 1,
+      caller: caller100,
+    });
 
-    // 1. Symlink escape `/etc/secret` inside waffle:resources is rebased inside `/pkg/gen-1` -> ENOENT!
-    await expectErrno(parentResRoot.open("escape", { access: "read" }), Errno.ENOENT);
+    try {
+      const parentResRoot = resolveProcessResourceRoot(processTable, 100, execRes.resourceFd!);
+      const childResRoot = resolveProcessResourceRoot(processTable, 101, execRes.resourceFd!);
+      // ReadOnlyResourceRoot exposes ZERO mutating methods!
+      expect("unlink" in parentResRoot).toBe(false);
+      expect("chmod" in parentResRoot).toBe(false);
+      expect("open" in parentResRoot).toBe(false);
 
-    // 2. Both parent and child read "v1-theme" from pinned generation even though /pkg/active points to gen-2!
-    for (const cap of [parentResRoot, childResRoot]) {
-      const f = await cap.open("assets/theme.txt", { access: "read" });
-      const buf = new Uint8Array(16);
-      const n = await f.read(buf);
-      expect(dec.decode(buf.subarray(0, n))).toBe("v1-theme");
-      await f.close();
+      // Activate gen-2 AND open an asset via guest SAB transport OPENAT / READDIR_FD!
+      const pkgRoot = await engine.openRoot("/pkg");
+      await pkgRoot.unlink("active");
+      await pkgRoot.symlink("/pkg/gen-2", "active");
+
+      const entries = await guest.readdirFd(execRes.resourceFd!, "assets");
+      expect(entries.map((e) => dec.decode(e.name))).toEqual(["theme.txt"]);
+
+      const assetFd = await guest.openAt(execRes.resourceFd!, "assets/theme.txt", {
+        access: "read",
+      });
+      // Read-only preopen rejects write/create via OPENAT -> EROFS, and symlink escape -> ENOENT!
+      await expectErrno(
+        guest.openAt(execRes.resourceFd!, "assets/theme.txt", { access: "write" }),
+        Errno.EROFS,
+      );
+      await expectErrno(
+        guest.openAt(execRes.resourceFd!, "escape", { access: "read" }),
+        Errno.ENOENT,
+      );
+      await expectErrno(parentResRoot.openReadOnly("escape"), Errno.ENOENT);
+
+      // Both parent and child read "v1-theme" from pinned generation even though /pkg/active points to gen-2!
+      for (const cap of [parentResRoot, childResRoot]) {
+        const f = await cap.openReadOnly("assets/theme.txt");
+        const buf = new Uint8Array(16);
+        const n = await f.read(buf);
+        expect(dec.decode(buf.subarray(0, n))).toBe("v1-theme");
+        await f.close();
+      }
+
+      // REAL UNINSTALL of gen-1 from `/pkg`: unlink all files and rmdir gen-1 completely!
+      await pkgRoot.unlink("gen-1/app.wasm");
+      await pkgRoot.unlink("gen-1/escape");
+      await pkgRoot.unlink("gen-1/assets/theme.txt");
+      await pkgRoot.rmdir("gen-1/assets");
+      await pkgRoot.rmdir("gen-1");
+      await expectErrno(
+        engine.statPath("/pkg/gen-1", { follow: true, caller: ROOT_CALLER }),
+        Errno.ENOENT,
+      );
+
+      // Already-opened guest asset FD + /proc/100/exe STILL read gen-1 bytes cleanly after uninstall!
+      const guestBuf = new Uint8Array(16);
+      const guestN = await guest.read(assetFd, guestBuf);
+      expect(dec.decode(guestBuf.subarray(0, guestN))).toBe("v1-theme");
+      await guest.closeFd(assetFd);
+
+      // Ordinary absolute path `/pkg/active/assets/theme.txt` resolves through active gen-2!
+      const absFile = await engine.openPath(
+        "/pkg/active/assets/theme.txt",
+        { access: "read" },
+        ROOT_CALLER,
+      );
+      const absBuf = new Uint8Array(16);
+      const absN = await absFile.read(absBuf);
+      expect(dec.decode(absBuf.subarray(0, absN))).toBe("v2-theme");
+      await absFile.close();
+
+      // Parent exits -> binding stays alive for child (+ waffle:resources OFD); child exits -> fully released!
+      await processTable.exitProcess(100);
+      expect(execRes.binding.refCount).toBe(2);
+      expect(execRes.binding.isReleased).toBe(false);
+
+      const childBytes = await readRevisionRange(
+        execRes.binding.exeLease.driver,
+        execRes.binding.exeLease.revision,
+        0n,
+        64,
+      );
+      expect(childBytes).toEqual(makeConstWasm(1));
+
+      await processTable.exitProcess(101);
+      expect(execRes.binding.isReleased).toBe(true);
+      await pkgRoot.close();
+    } finally {
+      guest.close();
+      mc.port1.close();
+      mc.port2.close();
+      await dispatcher.close();
+      supervisor.releaseLane(lane.view.laneId);
     }
-
-    // 3. Meanwhile ordinary absolute path `/pkg/active/assets/theme.txt` resolves through active gen-2!
-    const absFile = await engine.openPath(
-      "/pkg/active/assets/theme.txt",
-      { access: "read" },
-      ROOT_CALLER,
-    );
-    const absBuf = new Uint8Array(16);
-    const absN = await absFile.read(absBuf);
-    expect(dec.decode(absBuf.subarray(0, absN))).toBe("v2-theme");
-    await absFile.close();
-
-    // 4. Parent exits -> binding stays alive for child (+ waffle:resources OFD); child exits -> fully released!
-    await processTable.exitProcess(100);
-    expect(execRes.binding.refCount).toBe(2);
-    expect(execRes.binding.isReleased).toBe(false);
-
-    const childBytes = await readRevisionRange(
-      execRes.binding.exeLease.driver,
-      execRes.binding.exeLease.revision,
-      0n,
-      64,
-    );
-    expect(childBytes).toEqual(makeConstWasm(1));
-
-    await processTable.exitProcess(101);
-    expect(execRes.binding.isReleased).toBe(true);
-    await pkgRoot.close();
   });
 
   test("ยง11.4 Mapping profile & KernelMemfd: coherent memfd mmap/seals/SCM_RIGHTS attenuation vs explicit diskfs MAP_SHARED contract", async () => {
@@ -429,12 +627,12 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
       const procA = processTable.createProcess({ pid: 200 });
       const procB = processTable.createProcess({ pid: 201 });
 
-      // 1. KernelMemfd: coherent read/write/MAP_SHARED, isolated MAP_PRIVATE, and seal enforcement
+      // 1. KernelMemfd (ArrayBuffer): coherent writable MAP_SHARED, genuine .transfer() detachment on unmap, and seals!
       const memfd = new KernelMemfd({
         name: "wl-shm",
         initialBytes: 16,
         maxBytes: 4096,
-        shared: true,
+        shared: false,
       });
       const memfdOfd = new CanonicalOfd({ kind: "memfd", memfd }, { label: "memfd:wl-shm" });
       const mfd = procA.fds.install(memfdOfd);
@@ -467,7 +665,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
       expect(dec.decode(checkBuf)).toBe("Hello-shm!");
       privMap.unmap();
 
-      // F_SEAL_WRITE fails EBUSY while writable shared map is active, succeeds right after unmap()!
+      // F_SEAL_WRITE fails EBUSY while writable shared map is active
       expect(() => memfd.addSeals(MemfdSeal.WRITE)).toThrow(VfsErrnoError);
       try {
         memfd.addSeals(MemfdSeal.WRITE);
@@ -475,17 +673,16 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         expect((err as VfsErrnoError).errno).toBe(Errno.EBUSY);
       }
 
-      // Transfer memfd with attenuated read-only rights via SCM_RIGHTS to procB before sealing!
+      // Transfer memfd with attenuated read-only rights via SCM_RIGHTS to procB
       const roDup = procA.fds.dup(mfd);
       procA.fds.attenuateRights(roDup, FD_RIGHT_READ | FD_RIGHT_STAT);
       const [sockA, sockB] = processTable.sockets.createSocketPair("stream");
       const exported = procA.fds.exportAncillary([roDup]);
       await sockA.sendMsg(enc.encode("shm"), exported);
       const received = await sockB.recvMsg(16);
-      const [recvMfd] = await procB.fds.importAncillary(received.ancillary, {
-        caller: procB.caller,
-      });
-      // Receiver CANNOT create writable MAP_SHARED due to attenuated rights!
+      const [recvMfd] = await procB.fds.importAncillary(received.ancillary);
+      // Receiver CANNOT create writable MAP_SHARED (EACCES) or unprotected read-only MAP_SHARED (ENOTSUP),
+      // while MAP_PRIVATE snapshot succeeds!
       await expectErrno(
         mapProcessDescriptor(procB.fds.require(recvMfd!), {
           offset: 0n,
@@ -495,23 +692,36 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         }),
         Errno.EACCES,
       );
-      // Receiver CAN read-only map the exact same coherent bytes!
-      const roMap = await mapProcessDescriptor(procB.fds.require(recvMfd!), {
+      await expectErrno(
+        mapProcessDescriptor(procB.fds.require(recvMfd!), {
+          offset: 0n,
+          length: 10,
+          prot: MappingProt.READ,
+          flags: MappingFlags.SHARED,
+        }),
+        Errno.ENOTSUP,
+      );
+      const roPriv = await mapProcessDescriptor(procB.fds.require(recvMfd!), {
         offset: 0n,
         length: 10,
         prot: MappingProt.READ,
-        flags: MappingFlags.SHARED,
+        flags: MappingFlags.PRIVATE,
       });
-      expect(dec.decode(roMap.view)).toBe("Hello-shm!");
-      roMap.unmap();
+      expect(dec.decode(roPriv.view)).toBe("Hello-shm!");
+      roPriv.unmap();
       await sockA.close();
       await sockB.close();
 
-      // Now unmap writable sharedMap -> F_SEAL_WRITE + F_SEAL_SEAL succeed and freeze writes/seals!
+      // Unmap writable ArrayBuffer sharedMap -> backing view is genuinely detached (.transfer()) so
+      // writing through the stale view CANNOT bypass F_SEAL_WRITE!
       sharedMap.unmap();
+      expect(sharedMap.view.byteLength).toBe(0);
       expect(
         memfd.addSeals(MemfdSeal.WRITE | MemfdSeal.SHRINK | MemfdSeal.GROW | MemfdSeal.SEAL),
       ).toBe(MemfdSeal.WRITE | MemfdSeal.SHRINK | MemfdSeal.GROW | MemfdSeal.SEAL);
+      sharedMap.view[0] = 0x21; // no-op on detached view
+      expect(memfd.read(checkBuf, 0n)).toBe(10);
+      expect(dec.decode(checkBuf)).toBe("Hello-shm!");
       expect(() => memfd.write(enc.encode("nope"), 0n)).toThrow(VfsErrnoError);
       await expectErrno(
         mapProcessDescriptor(procA.fds.require(mfd), {
@@ -523,10 +733,20 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         Errno.EPERM,
       );
 
-      // 2. diskfs explicit ยง11.4 mapping contract:
-      //    - MAP_PRIVATE: retained snapshot copy succeeds
-      //    - writable MAP_SHARED: explicit ENOTSUP (never delayed copyback!)
-      //    - read-only MAP_SHARED: ENOTSUP when unsealed, succeeds ONLY after inode seal!
+      // SharedArrayBuffer memfd: F_SEAL_WRITE returns EBUSY after a writable SAB view was exposed (cannot detach SAB in JS)
+      const sabMemfd = new KernelMemfd({ name: "sab-shm", initialBytes: 8, shared: true });
+      const sabMap = sabMemfd.map({
+        offset: 0n,
+        length: 8,
+        prot: MappingProt.READ | MappingProt.WRITE,
+        flags: MappingFlags.SHARED,
+      });
+      sabMap.unmap();
+      expect(() => sabMemfd.addSeals(MemfdSeal.WRITE)).toThrow(VfsErrnoError);
+
+      // 2. diskfs & tmpfs explicit ยง11.4 mapping contract:
+      //    - MAP_PRIVATE: retained revision snapshot copy succeeds
+      //    - ALL MAP_SHARED (writable and read-only, even sealed): explicit ENOTSUP
       await writeFile(engine, "/asset.bin", enc.encode("immutable-data"), 0o644);
       const fileHandle = await engine.openPath("/asset.bin", { access: "readwrite" }, ROOT_CALLER);
       const fileFd = procA.fds.install(new CanonicalOfd({ kind: "vfs", file: fileHandle }));
@@ -560,7 +780,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         Errno.ENOTSUP,
       );
 
-      // Seal a tmpfs inode -> unsealed read-only MAP_SHARED fails ENOTSUP, sealed read-only MAP_SHARED succeeds!
+      // Even when inodeSealed on tmpfs, read-only and writable MAP_SHARED remain ENOTSUP!
       const tmpfs = new TmpfsDriver({ budget: engine.tmpfsBudget });
       await engine.mount({ at: "/sealed", driver: tmpfs, createMountPoint: true });
       await writeFile(engine, "/sealed/asset.bin", enc.encode("immutable-data"), 0o644);
@@ -570,6 +790,7 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         ROOT_CALLER,
       );
       const sealedFd = procA.fds.install(new CanonicalOfd({ kind: "vfs", file: sealedHandle }));
+      tmpfs.sealInode(sealedHandle.inode);
       await expectErrno(
         mapProcessDescriptor(procA.fds.require(sealedFd), {
           offset: 0n,
@@ -579,17 +800,6 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
         }),
         Errno.ENOTSUP,
       );
-      tmpfs.sealInode(sealedHandle.inode);
-      const sealedMap = await mapProcessDescriptor(procA.fds.require(sealedFd), {
-        offset: 0n,
-        length: 14,
-        prot: MappingProt.READ,
-        flags: MappingFlags.SHARED,
-      });
-      expect(sealedMap.kind).toBe("sealed-readonly");
-      expect(dec.decode(sealedMap.view)).toBe("immutable-data");
-      sealedMap.unmap();
-      // Even when inodeSealed, writable MAP_SHARED remains explicitly ENOTSUP!
       await expectErrno(
         mapProcessDescriptor(procA.fds.require(sealedFd), {
           offset: 0n,
@@ -604,5 +814,71 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, ย
     } finally {
       await disk.release();
     }
+  });
+
+  test("Round 2 exec atomicity: EMFILE leaves old image/FDs untouched, and reused FD slot is not closed by next exec", async () => {
+    const engine = new VfsEngine();
+    const processTable = new KernelProcessTable(engine);
+    const procfs = new ProcfsDriver(processTable.createProcfsHooks());
+    await engine.mountDefaultEphemeral({ procfs });
+
+    const root = await engine.openRoot("/");
+    await root.mkdir("pkg", { mode: 0o755 });
+    await root.mkdir("pkg/g1", { mode: 0o755 });
+    await root.mkdir("pkg/g2", { mode: 0o755 });
+    await root.close();
+    await writeFile(engine, "/pkg/g1/app.wasm", makeConstWasm(1), 0o755);
+    await writeFile(engine, "/pkg/g2/app.wasm", makeConstWasm(2), 0o755);
+    await writeFile(engine, "/keep.txt", enc.encode("keep-me"), 0o644);
+
+    const cache = new VfsCompileCache();
+    const proc = processTable.createProcess({ pid: 300 });
+    const a1 = await cache.admitExecutable(engine, "/pkg/g1/app.wasm", ROOT_CALLER, {
+      resourceRootPath: "/pkg/g1",
+    });
+    const r1 = await execProcessImage(processTable, 300, a1, { comm: "v1" });
+    const oldResFd = r1.resourceFd!;
+
+    // Close the old waffle:resources FD and reuse that EXACT FD slot for a non-CLOEXEC file!
+    await proc.fds.close(oldResFd);
+    const keepFile = await engine.openPath("/keep.txt", { access: "read" }, ROOT_CALLER);
+    const reusedFd = await proc.fds.installAt(
+      oldResFd,
+      new CanonicalOfd({ kind: "vfs", file: keepFile }),
+      {
+        cloexec: false,
+      },
+    );
+    expect(reusedFd).toBe(oldResFd);
+
+    // Next exec must NOT close the unrelated non-CLOEXEC descriptor at oldResFd!
+    const a2 = await cache.admitExecutable(engine, "/pkg/g2/app.wasm", ROOT_CALLER, {
+      resourceRootPath: "/pkg/g2",
+    });
+    const r2 = await execProcessImage(processTable, 300, a2, { comm: "v2" });
+    expect(proc.fds.get(oldResFd)).toBeDefined();
+    expect(r2.resourceFd).not.toBe(oldResFd);
+
+    // Fill the FD table completely with non-CLOEXEC descriptors + a CLOEXEC probe?
+    // Wait: keep 0 CLOEXEC FDs and fill all remaining slots so exec with a new resourceRoot hits EMFILE!
+    // (Note: r2's resourceOfd would be freed on exec, so dup r2's resourceOfd or fill to max with keepFile
+    // AFTER closing r2.resourceFd so post-exec table has 4096 FDs!)
+    await proc.fds.close(r2.resourceFd!);
+    while (proc.fds.size < MAX_OPEN_FDS_PER_PROCESS) {
+      proc.fds.dup(oldResFd, { cloexec: false });
+    }
+    const genBefore = proc.generation;
+    const a3 = await cache.admitExecutable(engine, "/pkg/g1/app.wasm", ROOT_CALLER, {
+      resourceRootPath: "/pkg/g1",
+    });
+    await expectErrno(execProcessImage(processTable, 300, a3, { comm: "v3" }), Errno.EMFILE);
+    // Process state, generation, imageBinding, and FDs MUST be 100% untouched after failed exec!
+    expect(proc.comm).toBe("v2");
+    expect(proc.generation).toBe(genBefore);
+    expect(proc.imageBinding).toBe(r2.binding);
+    expect(r2.binding.isReleased).toBe(false);
+    expect(proc.fds.size).toBe(MAX_OPEN_FDS_PER_PROCESS);
+
+    await processTable.exitAll();
   });
 });

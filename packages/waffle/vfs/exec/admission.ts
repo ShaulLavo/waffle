@@ -1,8 +1,13 @@
-import { encodeBytePath } from "../bytes.js";
+import { encodeBytePath, joinPathComponents, parseBytePath } from "../bytes.js";
 import { Sha256Hasher } from "../diskfs/crc32.js";
 import type { VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { VfsRootedFilesystem } from "../rooted.js";
+import { readFromRevision } from "../ofd.js";
+import {
+  createReadOnlyResourceRoot,
+  type ReadOnlyResourceRoot,
+  type VfsRootedFilesystem,
+} from "../rooted.js";
 import {
   ROOT_CALLER,
   type BytePath,
@@ -16,30 +21,26 @@ import {
   type MetadataVersion,
   type NamespaceVersion,
 } from "../types.js";
+import { isWasmBinaryHeader, validateWasmBinaryAndProfile } from "./wasm-validate.js";
 
-const PAGE_SIZE = 4096;
-const PAGE_SIZE_BIG = 4096n;
-const READ_BATCH_PAGES = 16;
 const MAX_SHEBANG_BYTES = 256;
 const MAX_SHEBANG_DEPTH = 4;
 const DEFAULT_MAX_EXECUTABLE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_COMPILE_CACHE_ENTRIES = 64;
 const DEFAULT_DIGEST_CACHE_ENTRIES = 512;
 
-const WASM_MAGIC_0 = 0x00;
-const WASM_MAGIC_1 = 0x61; // 'a'
-const WASM_MAGIC_2 = 0x73; // 's'
-const WASM_MAGIC_3 = 0x6d; // 'm'
-const WASM_VERSION_1 = 0x01;
-
 const utf8Decoder = new TextDecoder();
 
-/** Compile profile key separating Wasm ABI, interruption, Wafflify, and feature settings (Spec §11.2). */
+/** Compile profile key separating Wasm ABI, interruption, Wafflify, memory ceiling, and features (Spec §11.2). */
 export interface ExecutableProfile {
   readonly abi: string;
   readonly interruptible: boolean;
   readonly wafflifyProfile: string;
   readonly features?: readonly string[];
+  /** Maximum permitted Wasm linear memory pages (defaults to 4096 = 256 MiB Safari guard). */
+  readonly maxMemoryPages?: number;
+  /** Optional explicit allowlist of Wasm import module names (defaults to `[abi, "env", "waffle"]`). */
+  readonly allowedImportModules?: readonly string[];
 }
 
 export const DEFAULT_EXECUTABLE_PROFILE: ExecutableProfile = {
@@ -59,15 +60,33 @@ export interface ExecutableLease {
   readonly imageLease: CapturedImageLease;
   readonly digest: string;
   readonly size: bigint;
-  readonly resourceRoot?: VfsRootedFilesystem;
+  readonly resourceRoot?: ReadOnlyResourceRoot;
   readRange(offset: bigint, length: number): Promise<Uint8Array>;
   readAll(): Promise<Uint8Array>;
   release(): Promise<void>;
 }
 
+/** Pinned script lease preserved across `#!` shebang resolution (zero TOCTOU for interpreter). */
+export interface ScriptLease {
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+  readonly metadataVersion: MetadataVersion;
+  readonly resolvedPath: Uint8Array;
+  readonly imageLease: CapturedImageLease;
+  readonly size: bigint;
+  readRange(offset: bigint, length: number): Promise<Uint8Array>;
+  readAll(): Promise<Uint8Array>;
+}
+
 /** Result of ordinary VFS executable admission + Wasm compilation (Spec §11.2). */
 export interface AdmittedExecutable {
   readonly lease: ExecutableLease;
+  /** Pinned `#!` script lease when admitted via shebang (released together with `release()`). */
+  readonly scriptLease?: ScriptLease;
+  /** File identity of the originally requested target (script for `#!`, Wasm binary otherwise). */
+  readonly requestedFileIdentity: FileIdentity;
+  /** Content version of the originally requested target (script for `#!`, Wasm binary otherwise). */
+  readonly requestedContentVersion: ContentVersion;
   readonly module: WebAssembly.Module;
   readonly argv: readonly string[];
   readonly profileKey: string;
@@ -82,7 +101,12 @@ export interface AdmitExecutableOptions {
   readonly profile?: ExecutableProfile;
   /** Optional generation-relative resource directory pinned read-only (`waffle:resources`, §11.3). */
   readonly resourceRootPath?: BytePath;
-  /** Optional validator invoked on the pinned Wasm bytes before compilation (ABI/memory/Wafflify gate). */
+  /**
+   * Optional path of the executable relative to `resourceRootPath` so both executable and
+   * `waffle:resources` derive atomically from ONE pinned generation directory inode.
+   */
+  readonly executableRelativePath?: BytePath;
+  /** Optional validator invoked on a defensive copy of pinned Wasm bytes before compilation. */
   readonly validateWasm?: (bytes: Uint8Array, lease: CapturedImageLease) => void | Promise<void>;
   readonly maxExecutableBytes?: number;
 }
@@ -107,6 +131,18 @@ export interface CompileCacheStats {
   readonly cachedDigests: number;
 }
 
+interface ShebangResolution {
+  readonly imageLease: CapturedImageLease;
+  readonly scriptLease: CapturedImageLease | undefined;
+  readonly scriptPath: Uint8Array | undefined;
+  readonly resolvedPath: Uint8Array;
+  readonly argv: readonly string[];
+  readonly precompiled?: {
+    readonly module: WebAssembly.Module;
+    readonly digest: string;
+  };
+}
+
 function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
   for (let i = 0; i < bytes.byteLength; i++) {
@@ -116,22 +152,14 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 function formatProfileKey(profile: ExecutableProfile): string {
-  const feats = profile.features ? Array.from(profile.features).sort().join(",") : "";
-  return `${profile.abi}\0${profile.interruptible ? "1" : "0"}\0${profile.wafflifyProfile}\0${feats}`;
-}
-
-function isWasmBinaryHeader(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 8 &&
-    bytes[0] === WASM_MAGIC_0 &&
-    bytes[1] === WASM_MAGIC_1 &&
-    bytes[2] === WASM_MAGIC_2 &&
-    bytes[3] === WASM_MAGIC_3 &&
-    bytes[4] === WASM_VERSION_1 &&
-    bytes[5] === 0 &&
-    bytes[6] === 0 &&
-    bytes[7] === 0
-  );
+  return JSON.stringify([
+    profile.abi,
+    profile.interruptible,
+    profile.wafflifyProfile,
+    profile.maxMemoryPages ?? null,
+    profile.allowedImportModules ? Array.from(profile.allowedImportModules).sort() : null,
+    profile.features ? Array.from(profile.features).sort() : [],
+  ]);
 }
 
 /** Parse POSIX `#! interpreter [optional-arg]` from the first <= 256 bytes of a pinned revision. */
@@ -162,6 +190,30 @@ function parseShebang(
   return rest.length > 0 ? { interpreter, arg: rest } : { interpreter };
 }
 
+/** Extract a relative path suffix if `targetPath` lexically sits inside `rootPrefix`. */
+function extractRelativeUnderPrefix(
+  targetPath: Uint8Array,
+  rootPrefix: Uint8Array,
+): Uint8Array | undefined {
+  const target = parseBytePath(targetPath);
+  const prefix = parseBytePath(rootPrefix);
+  if (!target.absolute || !prefix.absolute) return undefined;
+  if (target.components.length <= prefix.components.length) return undefined;
+  for (let i = 0; i < prefix.components.length; i++) {
+    const a = target.components[i]!;
+    const b = prefix.components[i]!;
+    if (a.byteLength !== b.byteLength) return undefined;
+    for (let j = 0; j < a.byteLength; j++) {
+      if (a[j] !== b[j]) return undefined;
+    }
+  }
+  const tail = target.components.slice(prefix.components.length);
+  for (const seg of tail) {
+    if (seg.byteLength === 2 && seg[0] === 0x2e && seg[1] === 0x2e) return undefined;
+  }
+  return joinPathComponents(tail, false);
+}
+
 /** Read an exact byte slice directly from a pinned immutable `ContentRoot` revision (zero TOCTOU). */
 export async function readRevisionRange(
   driver: FilesystemDriver,
@@ -176,25 +228,8 @@ export async function readRevisionRange(
   const avail = revision.size - offset;
   const take = avail < BigInt(length) ? Number(avail) : length;
   const out = new Uint8Array(take);
-  let outPos = 0;
-  let curOff = offset;
-  while (outPos < take) {
-    const startPage = curOff / PAGE_SIZE_BIG;
-    const pageOff = Number(curOff % PAGE_SIZE_BIG);
-    const remaining = take - outPos;
-    const pagesNeeded = Math.min(READ_BATCH_PAGES, Math.ceil((pageOff + remaining) / PAGE_SIZE));
-    const pages = await driver.readPages(revision, startPage, pagesNeeded);
-    let innerOff = pageOff;
-    for (let i = 0; i < pages.length && outPos < take; i++) {
-      const page = pages[i]!;
-      const copyLen = Math.min(page.byteLength - innerOff, take - outPos);
-      out.set(page.subarray(innerOff, innerOff + copyLen), outPos);
-      outPos += copyLen;
-      curOff += BigInt(copyLen);
-      innerOff = 0;
-    }
-  }
-  return out;
+  const n = await readFromRevision(driver, revision, out, offset);
+  return n === take ? out : out.subarray(0, n);
 }
 
 function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
@@ -220,7 +255,8 @@ function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
  * - Separates permission/metadata checks (`metadataVersion`) from compiled code reuse (`sha256 + profile`).
  * - `chmod` invalidates permission admission immediately without recompiling identical bytes.
  * - Content overwrite produces a non-reusable `contentVersion` and new digest, preventing stale code reuse.
- * - Pre-populated verified digests (e.g. from sealed stages) enable metadata-only compile cache hits.
+ * - Persisted `diskfs` stage digests and cached digests enable true 0-`readPages` metadata-only hits.
+ * - Runs mandatory built-in Wasm binary, ABI import, memory-ceiling, and Wafflify profile validation.
  * - Failed compilations are evicted immediately and never poison future retries.
  */
 export class VfsCompileCache {
@@ -260,9 +296,8 @@ export class VfsCompileCache {
   }
 
   /**
-   * Pre-populate a verified SHA-256 digest for `(fileIdentity, contentVersion)` (e.g. from a
-   * streamed `FileStage` or sealed package store object). Does not touch `contentVersion`,
-   * `metadataVersion`, or POSIX timestamps.
+   * Pre-populate a verified SHA-256 digest for `(fileIdentity, contentVersion)`.
+   * Does not touch `contentVersion`, `metadataVersion`, or POSIX timestamps.
    */
   registerVerifiedDigest(
     fileIdentity: FileIdentity,
@@ -282,8 +317,8 @@ export class VfsCompileCache {
 
   /**
    * Admit, validate, and compile an ordinary VFS executable from ONE retained `CapturedImageLease`.
-   * Handles `#!` shebang recursion (bounded to depth 4), enforces `+x` & `!noexec` via `VfsEngine`,
-   * pins optional generation-relative `resourceRoot` read-only, and guarantees zero lease leaks on error.
+   * When `resourceRootPath` is specified, opens the inode-bound generation root FIRST and admits
+   * the executable against THAT pinned generation so activation swaps never split exe & resources.
    */
   async admitExecutable(
     engine: VfsEngine,
@@ -294,84 +329,95 @@ export class VfsCompileCache {
     const profile = options.profile ?? DEFAULT_EXECUTABLE_PROFILE;
     const profileKey = formatProfileKey(profile);
     const maxBytes = options.maxExecutableBytes ?? DEFAULT_MAX_EXECUTABLE_BYTES;
-    const initialArgv = options.argv
-      ? Array.from(options.argv)
-      : [utf8Decoder.decode(encodeBytePath(path))];
+    const rawPath = encodeBytePath(path);
+    const initialArgv = options.argv ? Array.from(options.argv) : [utf8Decoder.decode(rawPath)];
 
-    const { imageLease, resolvedPath, argv } = await this.resolveWithShebangs(
-      engine,
-      encodeBytePath(path),
-      caller,
-      initialArgv,
-      0,
-    );
+    let rawResourceRoot: VfsRootedFilesystem | undefined;
+    let captureInsideRoot:
+      | { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array }
+      | undefined;
+    if (options.resourceRootPath !== undefined) {
+      rawResourceRoot = await engine.openRoot(
+        options.resourceRootPath,
+        { binding: "inode", absoluteSymlinks: "in-root" },
+        caller,
+      );
+      const rel =
+        options.executableRelativePath !== undefined
+          ? encodeBytePath(options.executableRelativePath)
+          : extractRelativeUnderPrefix(rawPath, encodeBytePath(options.resourceRootPath));
+      if (rel) {
+        captureInsideRoot = { root: rawResourceRoot, rel };
+      }
+    }
 
-    let resourceRoot: VfsRootedFilesystem | undefined;
+    let resolved: ShebangResolution | undefined;
     try {
-      if (imageLease.revision.size > BigInt(maxBytes)) {
+      resolved = await this.resolveWithShebangs(
+        engine,
+        rawPath,
+        caller,
+        initialArgv,
+        0,
+        profileKey,
+        Boolean(options.validateWasm),
+        captureInsideRoot,
+        undefined,
+        undefined,
+      );
+
+      // If caller passed a non-prefixed resourceRootPath, verify the admitted target actually
+      // belongs to that pinned generation directory (rejecting split-generation races with ESTALE).
+      if (rawResourceRoot && !captureInsideRoot) {
+        const primaryLease = resolved.scriptLease ?? resolved.imageLease;
+        const under = await engine.isInodeUnderRoot(
+          primaryLease.mountId,
+          primaryLease.retainedInode,
+          rawResourceRoot.mountId,
+          rawResourceRoot.rootInode,
+        );
+        if (!under) {
+          throw new VfsErrnoError(
+            Errno.ESTALE,
+            "Executable and resourceRootPath do not belong to the same generation",
+          );
+        }
+      }
+
+      if (resolved.imageLease.revision.size > BigInt(maxBytes)) {
         throw new VfsErrnoError(
           Errno.ENOMEM,
           "Executable exceeds maxExecutableBytes admission limit",
         );
       }
-      if (options.resourceRootPath !== undefined) {
-        resourceRoot = await engine.openRoot(
-          options.resourceRootPath,
-          { binding: "inode", absoluteSymlinks: "in-root" },
-          caller,
-        );
-      }
 
-      const compiled = await this.compileFromLease(
-        imageLease,
-        profile,
-        profileKey,
-        options.validateWasm,
-      );
+      const compiled = resolved.precompiled
+        ? {
+            module: resolved.precompiled.module,
+            digest: resolved.precompiled.digest,
+            compileCacheHit: true,
+            digestCacheHit: true,
+            metadataOnlyHit: true,
+          }
+        : await this.compileFromLease(
+            resolved.imageLease,
+            profile,
+            profileKey,
+            options.validateWasm,
+          );
 
-      let released = false;
-      const release = async (): Promise<void> => {
-        if (released) return;
-        released = true;
-        if (resourceRoot) await resourceRoot.close().catch(() => {});
-        await engine.releaseImageLease(imageLease).catch(() => {});
-      };
-
-      const lease: ExecutableLease = {
-        fileIdentity: imageLease.record.fileIdentity,
-        contentVersion: imageLease.revision.contentVersion,
-        metadataVersion: imageLease.record.metadataVersion,
-        namespaceGeneration: imageLease.entryVersion ?? "",
-        resolvedPath,
-        imageLease,
-        digest: compiled.digest,
-        size: imageLease.revision.size,
-        ...(resourceRoot ? { resourceRoot } : {}),
-        readRange: (offset, length) =>
-          readRevisionRange(imageLease.driver, imageLease.revision, offset, length),
-        readAll: () =>
-          readRevisionRange(
-            imageLease.driver,
-            imageLease.revision,
-            0n,
-            Number(imageLease.revision.size),
-          ),
-        release,
-      };
-
-      return {
-        lease,
-        module: compiled.module,
-        argv,
-        profileKey,
-        compileCacheHit: compiled.compileCacheHit,
-        digestCacheHit: compiled.digestCacheHit,
-        metadataOnlyHit: compiled.metadataOnlyHit,
-        release,
-      };
+      const readOnlyRoot = rawResourceRoot
+        ? createReadOnlyResourceRoot(rawResourceRoot)
+        : undefined;
+      return this.buildAdmittedResult(engine, resolved, compiled, profileKey, readOnlyRoot);
     } catch (err) {
-      if (resourceRoot) await resourceRoot.close().catch(() => {});
-      await engine.releaseImageLease(imageLease).catch(() => {});
+      if (resolved?.scriptLease) {
+        await engine.releaseImageLease(resolved.scriptLease).catch(() => {});
+      }
+      if (resolved) {
+        await engine.releaseImageLease(resolved.imageLease).catch(() => {});
+      }
+      if (rawResourceRoot) await rawResourceRoot.close().catch(() => {});
       throw err;
     }
   }
@@ -379,7 +425,7 @@ export class VfsCompileCache {
   /**
    * Exact-byte executable adoption (Spec §11.2): verifies the target matches `expectedVersion`,
    * conditionally promotes execute bits without touching `contentVersion`, and admits the file
-   * without conferring deletion ownership.
+   * (preserving script identity across `#!` shebang resolution) without conferring deletion ownership.
    */
   async adoptExecutable(
     engine: VfsEngine,
@@ -410,13 +456,94 @@ export class VfsCompileCache {
     }
     const admitted = await this.admitExecutable(engine, rawPath, caller, options);
     if (
-      admitted.lease.fileIdentity !== expectedVersion.file ||
-      admitted.lease.contentVersion !== expectedVersion.content
+      admitted.requestedFileIdentity !== expectedVersion.file ||
+      admitted.requestedContentVersion !== expectedVersion.content
     ) {
       await admitted.release();
       throw new VfsErrnoError(Errno.ESTALE, "Executable changed concurrently during adoption");
     }
     return admitted;
+  }
+
+  private buildAdmittedResult(
+    engine: VfsEngine,
+    resolved: ShebangResolution,
+    compiled: {
+      readonly module: WebAssembly.Module;
+      readonly digest: string;
+      readonly compileCacheHit: boolean;
+      readonly digestCacheHit: boolean;
+      readonly metadataOnlyHit: boolean;
+    },
+    profileKey: string,
+    resourceRoot: ReadOnlyResourceRoot | undefined,
+  ): AdmittedExecutable {
+    const { imageLease, scriptLease, scriptPath, resolvedPath, argv } = resolved;
+    let released = false;
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      if (resourceRoot) await resourceRoot.close().catch(() => {});
+      if (scriptLease) await engine.releaseImageLease(scriptLease).catch(() => {});
+      await engine.releaseImageLease(imageLease).catch(() => {});
+    };
+
+    const lease: ExecutableLease = {
+      fileIdentity: imageLease.record.fileIdentity,
+      contentVersion: imageLease.revision.contentVersion,
+      metadataVersion: imageLease.record.metadataVersion,
+      namespaceGeneration: imageLease.entryVersion ?? "",
+      resolvedPath,
+      imageLease,
+      digest: compiled.digest,
+      size: imageLease.revision.size,
+      ...(resourceRoot ? { resourceRoot } : {}),
+      readRange: (offset, length) =>
+        readRevisionRange(imageLease.driver, imageLease.revision, offset, length),
+      readAll: () =>
+        readRevisionRange(
+          imageLease.driver,
+          imageLease.revision,
+          0n,
+          Number(imageLease.revision.size),
+        ),
+      release,
+    };
+
+    const wrappedScript: ScriptLease | undefined = scriptLease
+      ? {
+          fileIdentity: scriptLease.record.fileIdentity,
+          contentVersion: scriptLease.revision.contentVersion,
+          metadataVersion: scriptLease.record.metadataVersion,
+          resolvedPath: scriptPath ?? resolvedPath,
+          imageLease: scriptLease,
+          size: scriptLease.revision.size,
+          readRange: (offset, length) =>
+            readRevisionRange(scriptLease.driver, scriptLease.revision, offset, length),
+          readAll: () =>
+            readRevisionRange(
+              scriptLease.driver,
+              scriptLease.revision,
+              0n,
+              Number(scriptLease.revision.size),
+            ),
+        }
+      : undefined;
+
+    const requestedLease = scriptLease ?? imageLease;
+    return {
+      lease,
+      ...(wrappedScript ? { scriptLease: wrappedScript } : {}),
+      requestedFileIdentity: requestedLease.record.fileIdentity,
+      requestedContentVersion: requestedLease.revision.contentVersion,
+      module: compiled.module,
+      argv,
+      profileKey,
+      compileCacheHit: compiled.compileCacheHit,
+      digestCacheHit: compiled.digestCacheHit,
+      metadataOnlyHit: compiled.metadataOnlyHit,
+      release,
+    };
   }
 
   private async resolveWithShebangs(
@@ -425,15 +552,45 @@ export class VfsCompileCache {
     caller: CallerContext,
     argv: readonly string[],
     depth: number,
-  ): Promise<{
-    readonly imageLease: CapturedImageLease;
-    readonly resolvedPath: Uint8Array;
-    readonly argv: readonly string[];
-  }> {
+    profileKey: string,
+    hasCustomValidator: boolean,
+    captureInsideRoot: { readonly root: VfsRootedFilesystem; readonly rel: Uint8Array } | undefined,
+    firstScriptLease: CapturedImageLease | undefined,
+    firstScriptPath: Uint8Array | undefined,
+  ): Promise<ShebangResolution> {
     if (depth > MAX_SHEBANG_DEPTH) {
+      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
       throw new VfsErrnoError(Errno.ELOOP, "Too many shebang interpreter indirections");
     }
-    const imageLease = await engine.captureImageLease(rawPath, caller);
+    const imageLease = captureInsideRoot
+      ? await engine.captureImageLeaseFromRoot(
+          captureInsideRoot.root,
+          captureInsideRoot.rel,
+          caller,
+        )
+      : await engine.captureImageLease(rawPath, caller);
+
+    // True metadata-only compile-cache fast path: ZERO `readPages()` calls when a verified digest
+    // (either persisted on the revision by streamed publication or cached in memory) already has a
+    // compiled module for `profileKey`!
+    const precompiled = await this.tryMetadataOnlyHit(
+      engine,
+      imageLease,
+      firstScriptLease,
+      profileKey,
+      hasCustomValidator,
+    );
+    if (precompiled) {
+      return {
+        imageLease,
+        scriptLease: firstScriptLease,
+        scriptPath: firstScriptPath,
+        resolvedPath: new Uint8Array(rawPath),
+        argv,
+        precompiled,
+      };
+    }
+
     try {
       const head = await readRevisionRange(
         imageLease.driver,
@@ -443,17 +600,26 @@ export class VfsCompileCache {
       );
       const shebang = parseShebang(head);
       if (shebang) {
-        await engine.releaseImageLease(imageLease);
-        const scriptPath = utf8Decoder.decode(rawPath);
+        const keepScript = firstScriptLease ?? imageLease;
+        const keepPath = firstScriptPath ?? new Uint8Array(rawPath);
+        if (firstScriptLease) {
+          await engine.releaseImageLease(imageLease);
+        }
+        const scriptPathStr = utf8Decoder.decode(rawPath);
         const nextArgv = shebang.arg
-          ? [shebang.interpreter, shebang.arg, scriptPath, ...argv.slice(1)]
-          : [shebang.interpreter, scriptPath, ...argv.slice(1)];
+          ? [shebang.interpreter, shebang.arg, scriptPathStr, ...argv.slice(1)]
+          : [shebang.interpreter, scriptPathStr, ...argv.slice(1)];
         return this.resolveWithShebangs(
           engine,
           encodeBytePath(shebang.interpreter),
           caller,
           nextArgv,
           depth + 1,
+          profileKey,
+          hasCustomValidator,
+          undefined,
+          keepScript,
+          keepPath,
         );
       }
       if (!isWasmBinaryHeader(head)) {
@@ -462,9 +628,43 @@ export class VfsCompileCache {
           "Executable is neither a valid Wasm module nor a #! script",
         );
       }
-      return { imageLease, resolvedPath: new Uint8Array(rawPath), argv };
+      return {
+        imageLease,
+        scriptLease: firstScriptLease,
+        scriptPath: firstScriptPath,
+        resolvedPath: new Uint8Array(rawPath),
+        argv,
+      };
     } catch (err) {
       await engine.releaseImageLease(imageLease).catch(() => {});
+      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
+      throw err;
+    }
+  }
+
+  private async tryMetadataOnlyHit(
+    engine: VfsEngine,
+    imageLease: CapturedImageLease,
+    firstScriptLease: CapturedImageLease | undefined,
+    profileKey: string,
+    hasCustomValidator: boolean,
+  ): Promise<{ readonly module: WebAssembly.Module; readonly digest: string } | undefined> {
+    if (hasCustomValidator) return undefined;
+    const preDigest =
+      imageLease.revision.verifiedDigest ??
+      this.lookupVerifiedDigest(imageLease.record.fileIdentity, imageLease.revision.contentVersion);
+    if (preDigest === undefined) return undefined;
+    const cachedMod = lruGet(this.modules, `${preDigest}\0${profileKey}`);
+    if (!cachedMod) return undefined;
+    try {
+      const mod = await cachedMod;
+      this.digestHits++;
+      this.compileHits++;
+      this.metadataOnlyHits++;
+      return { module: mod, digest: preDigest };
+    } catch (err) {
+      await engine.releaseImageLease(imageLease).catch(() => {});
+      if (firstScriptLease) await engine.releaseImageLease(firstScriptLease).catch(() => {});
       throw err;
     }
   }
@@ -482,17 +682,17 @@ export class VfsCompileCache {
     readonly metadataOnlyHit: boolean;
   }> {
     const digestKey = `${imageLease.record.fileIdentity}\0${imageLease.revision.contentVersion}`;
-    const cachedDigest = lruGet(this.digests, digestKey);
-    if (cachedDigest !== undefined) {
+    const knownDigest = imageLease.revision.verifiedDigest ?? lruGet(this.digests, digestKey);
+    if (knownDigest !== undefined) {
       this.digestHits++;
-      const modKey = `${cachedDigest}\0${profileKey}`;
+      const modKey = `${knownDigest}\0${profileKey}`;
       const cachedMod = lruGet(this.modules, modKey);
       if (cachedMod && !validateWasm) {
         this.compileHits++;
         this.metadataOnlyHits++;
         return {
           module: await cachedMod,
-          digest: cachedDigest,
+          digest: knownDigest,
           compileCacheHit: true,
           digestCacheHit: true,
           metadataOnlyHit: true,
@@ -508,14 +708,14 @@ export class VfsCompileCache {
       0n,
       Number(imageLease.revision.size),
     );
-    if (!isWasmBinaryHeader(bytes)) {
-      throw new VfsErrnoError(Errno.ENOEXEC, "Invalid WebAssembly binary header");
-    }
+    // Mandatory built-in Wasm binary, ABI import, memory-ceiling, and Wafflify profile gate!
+    validateWasmBinaryAndProfile(bytes, profile);
     if (validateWasm) {
-      await validateWasm(bytes, imageLease);
+      // Pass a defensive copy so custom validators can never mutate the bytes hashed/compiled!
+      await validateWasm(new Uint8Array(bytes), imageLease);
     }
 
-    let digest = cachedDigest;
+    let digest = knownDigest;
     if (digest === undefined) {
       const hasher = new Sha256Hasher();
       hasher.update(bytes);
@@ -537,7 +737,7 @@ export class VfsCompileCache {
         module: await existing,
         digest,
         compileCacheHit: true,
-        digestCacheHit: cachedDigest !== undefined,
+        digestCacheHit: knownDigest !== undefined,
         metadataOnlyHit: false,
       };
     }
@@ -551,7 +751,7 @@ export class VfsCompileCache {
         module: mod,
         digest,
         compileCacheHit: false,
-        digestCacheHit: cachedDigest !== undefined,
+        digestCacheHit: knownDigest !== undefined,
         metadataOnlyHit: false,
       };
     } catch (err) {

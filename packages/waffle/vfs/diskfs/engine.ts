@@ -1,5 +1,13 @@
 import { clampDirPageLimit } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+
+function digestToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
 import {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -633,12 +641,14 @@ export class DiskfsDriver implements FilesystemDriver {
         minAllocatedBlocks: this.allocator.currentAllocatedBlocks,
         minHighWaterMark: this.allocator.currentHighWaterMark,
       });
+      const verifiedDigest = node.verifiedDigest ? digestToHex(node.verifiedDigest) : undefined;
       return {
         inode: node.ino,
         contentVersion,
         metadataVersion,
         size: node.size,
         revisionToken: token,
+        ...(verifiedDigest ? { verifiedDigest } : {}),
       };
     });
   }

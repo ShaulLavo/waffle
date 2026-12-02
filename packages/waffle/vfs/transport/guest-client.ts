@@ -534,6 +534,63 @@ export class VfsGuestClient {
     return decodeDirectoryEntries(res.payload);
   }
 
+  /** Open a path relative to a capability directory preopen FD (e.g. `waffle:resources`). */
+  async openAt(
+    dirFd: number,
+    relPath: BytePath,
+    options: {
+      readonly access: "read" | "write" | "readwrite";
+      readonly create?: boolean;
+      readonly truncate?: boolean;
+      readonly append?: boolean;
+      readonly noFollow?: boolean;
+      readonly directory?: boolean;
+      readonly cloexec?: boolean;
+      readonly nonBlock?: boolean;
+    },
+  ): Promise<number> {
+    let flags = 0;
+    if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
+    if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
+    if (options.create) flags |= OpenFlagBit.CREATE;
+    if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
+    if (options.append) flags |= OpenFlagBit.APPEND;
+    if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+    if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+    if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
+    if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
+    const res = this.unwrapSimple(
+      await this.runSimpleAsync(
+        VfsOpcode.OPENAT,
+        flags,
+        BigInt(dirFd),
+        0n,
+        0n,
+        encodeBytePath(relPath),
+      ),
+    );
+    return Number(res.res);
+  }
+
+  /** Enumerate entries relative to a capability directory preopen FD (e.g. `waffle:resources`). */
+  async readdirFd(
+    dirFd: number,
+    relPath: BytePath = ".",
+    limit = 128,
+  ): Promise<readonly DirectoryEntry[]> {
+    const res = this.unwrapSimple(
+      await this.runSimpleAsync(
+        VfsOpcode.READDIR_FD,
+        0,
+        BigInt(dirFd),
+        BigInt(limit),
+        0n,
+        encodeBytePath(relPath),
+      ),
+    );
+    return decodeDirectoryEntries(res.payload);
+  }
+
   // ---- Phase 2 Canonical Syscalls (K5-K9) ----
 
   async dup2(

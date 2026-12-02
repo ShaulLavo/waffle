@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
 import type { VfsOpenFile } from "../ofd.js";
-import type { VfsRootedFilesystem } from "../rooted.js";
+import type { ReadOnlyResourceRoot } from "../rooted.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import type { KernelMemfd } from "./shm.js";
 
@@ -187,7 +187,7 @@ export type CanonicalOfdResource =
   | { readonly kind: "memfd"; readonly memfd: KernelMemfd }
   | {
       readonly kind: "dir_cap";
-      readonly root: VfsRootedFilesystem;
+      readonly root: ReadOnlyResourceRoot;
       readonly preopenName: string;
       readonly onClose?: () => Promise<void>;
     };
@@ -367,7 +367,8 @@ function accessStatusBits(ofd: CanonicalOfd): number {
   if (ofd.resource.kind === "pipe") {
     return ofd.resource.end.role === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
-  if (ofd.resource.kind === "socket") return STATUS_FLAG_RDWR;
+  if (ofd.resource.kind === "socket" || ofd.resource.kind === "memfd") return STATUS_FLAG_RDWR;
+  if (ofd.resource.kind === "dir_cap") return STATUS_FLAG_RDONLY;
   const access = ofd.resource.file.access;
   if (access === "read") return STATUS_FLAG_RDONLY;
   if (access === "write") return STATUS_FLAG_WRONLY;
@@ -647,17 +648,75 @@ export class ProcessFdTable {
     return child;
   }
 
-  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
-  async applyExecCloexec(): Promise<void> {
-    const toClose: ProcessFdEntry[] = [];
+  /**
+   * Synchronously commit `exec()` descriptor table changes all-or-nothing:
+   * checks post-CLOEXEC capacity and reserves `installResource` BEFORE mutating any slot,
+   * removes `FD_CLOEXEC` entries and any exact prior `removeOfd` match (by OFD identity, never
+   * FD number), installs the optional new resource OFD, and returns detached entries for async drop.
+   */
+  commitExecFds(options?: {
+    readonly removeOfd?: CanonicalOfd;
+    readonly installResource?: {
+      readonly ofd: CanonicalOfd;
+      readonly minFd: number;
+      readonly rights: bigint;
+    };
+  }): { readonly detached: ProcessFdEntry[]; readonly installedFd: number | undefined } {
+    const toDetach: ProcessFdEntry[] = [];
+    const detachingFds = new Set<number>();
     for (const entry of this.entries.values()) {
-      if (!entry.cloexec) continue;
-      this.entries.delete(entry.fd);
-      toClose.push(entry);
+      const isPriorResource = options?.removeOfd !== undefined && entry.ofd === options.removeOfd;
+      if (!entry.cloexec && !isPriorResource) continue;
+      toDetach.push(entry);
+      detachingFds.add(entry.fd);
     }
-    for (const entry of toClose) {
+    let installedFd: number | undefined;
+    if (options?.installResource) {
+      const postCount = this.entries.size - toDetach.length + this.reserved.size;
+      if (postCount >= MAX_OPEN_FDS_PER_PROCESS) {
+        throw new VfsErrnoError(
+          Errno.EMFILE,
+          "No descriptor slot available for exec resource root",
+        );
+      }
+      let fd = options.installResource.minFd;
+      while (
+        fd < MAX_OPEN_FDS_PER_PROCESS &&
+        (this.reserved.has(fd) || (this.entries.has(fd) && !detachingFds.has(fd)))
+      ) {
+        fd++;
+      }
+      if (fd >= MAX_OPEN_FDS_PER_PROCESS) {
+        throw new VfsErrnoError(Errno.EMFILE, "No descriptor slot >= minFd for exec resource root");
+      }
+      installedFd = fd;
+    }
+    for (const entry of toDetach) {
+      this.entries.delete(entry.fd);
+    }
+    if (options?.installResource && installedFd !== undefined) {
+      this.entries.set(installedFd, {
+        fd: installedFd,
+        slotId: nextFdSlotId++,
+        ofd: options.installResource.ofd,
+        cloexec: false,
+        rights: options.installResource.rights,
+      });
+    }
+    return { detached: toDetach, installedFd };
+  }
+
+  /** Release entries detached by `commitExecFds()` (POSIX close-any locks + OFD drops). */
+  async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
+    for (const entry of entries) {
       await this.releaseEntry(entry);
     }
+  }
+
+  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
+  async applyExecCloexec(): Promise<void> {
+    const { detached } = this.commitExecFds();
+    await this.releaseDetachedEntries(detached);
   }
 
   /** Close a single descriptor, enforcing POSIX close-any record lock release for this pid. */

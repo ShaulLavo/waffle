@@ -6,7 +6,7 @@ import {
   FD_RIGHT_STAT,
   type KernelProcessTable,
 } from "../kernel/index.js";
-import type { VfsRootedFilesystem } from "../rooted.js";
+import type { ReadOnlyResourceRoot } from "../rooted.js";
 import type { CapturedImageLease } from "../types.js";
 import type { AdmittedExecutable } from "./admission.js";
 
@@ -22,7 +22,7 @@ export class ProcessImageBinding implements ProcessImageHandle {
   readonly admitted: AdmittedExecutable;
   readonly exeLease: CapturedImageLease;
   readonly resolvedPath: Uint8Array;
-  readonly resourceRoot: VfsRootedFilesystem | undefined;
+  readonly resourceRoot: ReadOnlyResourceRoot | undefined;
 
   private refs = 1;
   private released = false;
@@ -61,8 +61,8 @@ export class ProcessImageBinding implements ProcessImageHandle {
 export interface ExecImageOptions {
   readonly comm: string;
   readonly cmdline?: readonly string[];
-  /** Optional explicit `resourceRoot` override (if not already attached to `admitted.lease`). */
-  readonly resourceRoot?: VfsRootedFilesystem;
+  /** Optional explicit read-only `resourceRoot` override (if not attached to `admitted.lease`). */
+  readonly resourceRoot?: ReadOnlyResourceRoot;
 }
 
 export interface ExecImageResult {
@@ -75,9 +75,10 @@ export interface ExecImageResult {
 /**
  * Atomically transition a running process to a newly admitted Wasm executable image (Spec §11.2–§11.3):
  * - Runs AFTER candidate admission & compilation have succeeded (failed exec never mutates process!).
- * - Applies `FD_CLOEXEC`, removes any prior `waffle:resources` preopen FD, installs the new read-only
- *   `waffle:resources` directory capability FD (`FD_RIGHT_READ | FD_RIGHT_STAT`, `cloexec: false`),
- *   updates `/proc/<pid>/exe` to point to the pinned `CapturedImageLease`, and retires the old image.
+ * - Reserves the new resource FD slot against the post-CLOEXEC table BEFORE committing any change.
+ * - Commits `FD_CLOEXEC`, prior `waffle:resources` removal (by OFD identity), new read-only
+ *   `waffle:resources` FD (`FD_RIGHT_READ | FD_RIGHT_STAT`, `cloexec: false`), `/proc/<pid>/exe`,
+ *   and image binding swap synchronously in ONE atomic step before releasing detached references.
  */
 export async function execProcessImage(
   processTable: KernelProcessTable,
@@ -85,31 +86,17 @@ export async function execProcessImage(
   admitted: AdmittedExecutable,
   options: ExecImageOptions,
 ): Promise<ExecImageResult> {
-  const proc = processTable.requireProcess(pid);
+  processTable.requireProcess(pid);
   const resourceRoot = options.resourceRoot ?? admitted.lease.resourceRoot;
   const binding = new ProcessImageBinding(admitted);
-  const prevResourceFd = proc.resourceFd;
 
-  // Apply FD_CLOEXEC, swap imageBinding (releasing old binding), and bump procfs generation
-  await processTable.execProcess(pid, {
-    comm: options.comm,
-    cmdline: options.cmdline ?? admitted.argv,
-    exePath: admitted.lease.resolvedPath,
-    imageBinding: binding,
-  });
-
-  // Remove stale resource preopen from previous image if still open
-  if (prevResourceFd !== undefined && proc.fds.get(prevResourceFd) !== undefined) {
-    await proc.fds.close(prevResourceFd).catch(() => {});
-  }
-
-  let resourceFd: number | undefined;
+  let capOfd: CanonicalOfd | undefined;
   if (resourceRoot) {
     // Retain the ProcessImageBinding from the dir_cap OFD so dup'd/forked FDs keep the
     // pinned generation root alive until both the image and all resource FDs have closed!
     const ownedByBinding = resourceRoot === admitted.lease.resourceRoot;
     if (ownedByBinding) binding.retain();
-    const capOfd = new CanonicalOfd(
+    capOfd = new CanonicalOfd(
       {
         kind: "dir_cap",
         root: resourceRoot,
@@ -118,18 +105,28 @@ export async function execProcessImage(
       },
       { label: WAFFLE_RESOURCE_PREOPEN_NAME },
     );
-    try {
-      resourceFd = proc.fds.install(capOfd, {
-        minFd: 3,
-        cloexec: false,
-        rights: FD_RIGHT_READ | FD_RIGHT_STAT,
-      });
-    } catch (err) {
-      await capOfd.drop().catch(() => {});
-      throw err;
-    }
   }
-  proc.resourceFd = resourceFd;
+
+  let resourceFd: number | undefined;
+  try {
+    resourceFd = await processTable.execProcess(pid, {
+      comm: options.comm,
+      cmdline: options.cmdline ?? admitted.argv,
+      exePath: admitted.lease.resolvedPath,
+      imageBinding: binding,
+      ...(capOfd
+        ? {
+            resourceOfd: capOfd,
+            resourceMinFd: 3,
+            resourceRights: FD_RIGHT_READ | FD_RIGHT_STAT,
+          }
+        : {}),
+    });
+  } catch (err) {
+    if (capOfd) await capOfd.drop().catch(() => {});
+    await binding.release().catch(() => {});
+    throw err;
+  }
 
   const env: Record<string, string> = {};
   if (resourceFd !== undefined) {
@@ -138,12 +135,16 @@ export async function execProcessImage(
   return { binding, resourceFd, env };
 }
 
-/** Retrieve the pinned `waffle:resources` `VfsRootedFilesystem` from a process's FD table (never trusts number alone). */
+/**
+ * Retrieve the narrow read-only `waffle:resources` capability from a process's FD table.
+ * Verifies descriptor identity and `FD_RIGHT_READ` — never trusts an FD number alone and
+ * never exposes write, unlink, rename, or chmod authority.
+ */
 export function resolveProcessResourceRoot(
   processTable: KernelProcessTable,
   pid: number,
   fd: number,
-): VfsRootedFilesystem {
+): ReadOnlyResourceRoot {
   const proc = processTable.requireProcess(pid);
   const entry = proc.fds.require(fd, FD_RIGHT_READ);
   if (entry.ofd.resource.kind !== "dir_cap") {

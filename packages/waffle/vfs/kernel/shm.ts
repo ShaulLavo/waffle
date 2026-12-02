@@ -37,7 +37,7 @@ export interface MemfdOptions {
 }
 
 export interface ActiveMapping {
-  readonly kind: "memfd-shared" | "memfd-private" | "private-snapshot" | "sealed-readonly";
+  readonly kind: "memfd-shared" | "memfd-private" | "private-snapshot";
   readonly view: Uint8Array;
   readonly offset: bigint;
   readonly length: number;
@@ -49,6 +49,15 @@ export interface ActiveMapping {
 
 const DEFAULT_MEMFD_MAX_BYTES = 16 * 1024 * 1024;
 let nextMemfdId = 1n;
+
+/** Detach all previously handed-out JS views on `buf` while preserving its exact bytes. */
+function detachArrayBuffer(buf: ArrayBuffer): ArrayBuffer {
+  const maybe = buf as { readonly transfer?: () => ArrayBuffer };
+  if (typeof maybe.transfer === "function") {
+    return maybe.transfer();
+  }
+  return structuredClone(buf, { transfer: [buf] });
+}
 
 /**
  * Canonical kernel anonymous shared-memory resource (`memfd`, Spec §11.4).
@@ -67,6 +76,7 @@ export class KernelMemfd {
   private seals: number;
   private totalSharedMaps = 0;
   private writableSharedMaps = 0;
+  private exposedSharedSab = false;
   private closed = false;
 
   constructor(options: MemfdOptions = {}) {
@@ -114,11 +124,19 @@ export class KernelMemfd {
     if ((mask & ~known) !== 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Unknown memfd seal flag");
     }
-    if ((mask & MemfdSeal.WRITE) !== 0 && this.writableSharedMaps > 0) {
-      throw new VfsErrnoError(
-        Errno.EBUSY,
-        "Cannot apply F_SEAL_WRITE while writable shared mappings are active",
-      );
+    if ((mask & MemfdSeal.WRITE) !== 0) {
+      if (this.writableSharedMaps > 0) {
+        throw new VfsErrnoError(
+          Errno.EBUSY,
+          "Cannot apply F_SEAL_WRITE while writable shared mappings are active",
+        );
+      }
+      if (this.isSharedBuffer && this.exposedSharedSab) {
+        throw new VfsErrnoError(
+          Errno.EBUSY,
+          "Cannot apply F_SEAL_WRITE to SharedArrayBuffer memfd after writable shared mapping exposure",
+        );
+      }
     }
     this.seals |= mask;
     return this.seals;
@@ -140,33 +158,25 @@ export class KernelMemfd {
       throw new VfsErrnoError(Errno.EPERM, "memfd is sealed against writes (F_SEAL_WRITE)");
     }
     if (target === this.byteSize) return;
-    if (this.isSharedBuffer && target > this.buffer.byteLength) {
-      if (this.totalSharedMaps > 0) {
-        throw new VfsErrnoError(
-          Errno.EBUSY,
-          "Cannot reallocate fixed SharedArrayBuffer memfd with active shared mappings",
-        );
-      }
-      const nextBuf = new SharedArrayBuffer(target);
-      new Uint8Array(nextBuf).set(new Uint8Array(this.buffer, 0, this.byteSize), 0);
-      this.buffer = nextBuf;
-      this.byteSize = target;
-      return;
-    }
-    if (!this.isSharedBuffer && target > this.buffer.byteLength) {
-      if (this.totalSharedMaps > 0) {
-        throw new VfsErrnoError(
-          Errno.EBUSY,
-          "Cannot reallocate memfd backing while shared mappings are active",
-        );
-      }
-      const nextBuf = new ArrayBuffer(target);
-      new Uint8Array(nextBuf).set(new Uint8Array(this.buffer, 0, this.byteSize), 0);
-      this.buffer = nextBuf;
+    if (target > this.buffer.byteLength) {
+      this.reallocateBacking(target);
     } else if (target < this.byteSize) {
       new Uint8Array(this.buffer, target, this.byteSize - target).fill(0);
     }
     this.byteSize = target;
+  }
+
+  private reallocateBacking(target: number): void {
+    if (this.totalSharedMaps > 0) {
+      throw new VfsErrnoError(
+        Errno.EBUSY,
+        "Cannot reallocate memfd backing while shared mappings are active",
+      );
+    }
+    const nextBuf = this.isSharedBuffer ? new SharedArrayBuffer(target) : new ArrayBuffer(target);
+    new Uint8Array(nextBuf).set(new Uint8Array(this.buffer, 0, this.byteSize), 0);
+    this.buffer = nextBuf;
+    this.exposedSharedSab = false;
   }
 
   seek(delta: bigint, whence: "start" | "current" | "end"): bigint {
@@ -229,6 +239,12 @@ export class KernelMemfd {
       throw new VfsErrnoError(Errno.EINVAL, "Specify exactly one of MAP_SHARED or MAP_PRIVATE");
     }
     const wantsWrite = (options.prot & MappingProt.WRITE) !== 0;
+    if (isShared && !wantsWrite) {
+      throw new VfsErrnoError(
+        Errno.ENOTSUP,
+        "Read-only MAP_SHARED on memfd cannot enforce write protection; use MAP_PRIVATE or read()",
+      );
+    }
     if (isShared && wantsWrite && (this.seals & MemfdSeal.WRITE) !== 0) {
       throw new VfsErrnoError(
         Errno.EPERM,
@@ -263,7 +279,10 @@ export class KernelMemfd {
     }
 
     this.totalSharedMaps++;
-    if (wantsWrite) this.writableSharedMaps++;
+    if (wantsWrite) {
+      this.writableSharedMaps++;
+      if (this.isSharedBuffer) this.exposedSharedSab = true;
+    }
     const view = new Uint8Array(this.buffer, start, options.length);
     let unmapped = false;
     return {
@@ -281,6 +300,11 @@ export class KernelMemfd {
         unmapped = true;
         this.totalSharedMaps = Math.max(0, this.totalSharedMaps - 1);
         if (wantsWrite) this.writableSharedMaps = Math.max(0, this.writableSharedMaps - 1);
+        // Truly detach ArrayBuffer views on final unmap so revoked mappings cannot mutate
+        // the backing buffer or bypass a subsequent F_SEAL_WRITE!
+        if (this.totalSharedMaps === 0 && this.buffer instanceof ArrayBuffer) {
+          this.buffer = detachArrayBuffer(this.buffer);
+        }
       },
     };
   }
@@ -354,36 +378,31 @@ async function mapVfsOpenFile(
   if (file.access === "write") {
     throw new VfsErrnoError(Errno.EACCES, "Mapping requires a readable open file description");
   }
-  if (isShared && wantsWrite) {
-    if (file.access !== "readwrite") {
+  if (isShared) {
+    if (wantsWrite && file.access !== "readwrite") {
       throw new VfsErrnoError(Errno.EACCES, "Writable MAP_SHARED requires O_RDWR");
     }
     throw new VfsErrnoError(
       Errno.ENOTSUP,
-      "Coherent writable MAP_SHARED is unsupported on ordinary files; use memfd",
+      "MAP_SHARED on ordinary files is unsupported; use MAP_PRIVATE or memfd",
     );
   }
   const st = await file.stat();
   if (st.kind !== "file") {
     throw new VfsErrnoError(Errno.ENODEV, "Only regular files or memfd can be mapped");
   }
-  if (isShared && !st.inodeSealed) {
-    throw new VfsErrnoError(
-      Errno.ENOTSUP,
-      "Read-only MAP_SHARED on diskfs/tmpfs requires an inode-sealed file (Spec §11.4)",
-    );
-  }
+  // Read from a retained immutable revision snapshot (Spec §11.4), never live block state.
   const buf = new Uint8Array(req.length);
-  const n = await file.read(buf, { offset: req.offset });
+  const n = await file.readSnapshot(buf, req.offset);
   if (n < req.length) buf.fill(0, n);
   let unmapped = false;
   return {
-    kind: isShared ? "sealed-readonly" : "private-snapshot",
+    kind: "private-snapshot",
     view: buf,
     offset: req.offset,
     length: req.length,
     prot: req.prot,
-    shared: isShared,
+    shared: false,
     get isUnmapped() {
       return unmapped;
     },

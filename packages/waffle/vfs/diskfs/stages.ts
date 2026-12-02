@@ -333,6 +333,7 @@ export async function applyStageCommitMutations(
   node.ctimeNs = now;
   node.contentVersion++;
   node.metadataVersion++;
+  node.verifiedDigest = stage.contentHash.digest();
 
   if (existingRaw) {
     await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);

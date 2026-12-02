@@ -111,6 +111,9 @@ export const VfsOpcode = {
   SOCK_RECV: 40,
   SOCK_SHUTDOWN: 41,
   PTY_IOCTL: 42,
+  // Phase 3 capability-relative directory preopen syscalls (§11.3)
+  OPENAT: 43,
+  READDIR_FD: 44,
 } as const;
 
 export type VfsOpcodeCode = (typeof VfsOpcode)[keyof typeof VfsOpcode];

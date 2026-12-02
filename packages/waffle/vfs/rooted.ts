@@ -100,6 +100,61 @@ export interface VfsRootedFilesystem {
   close(): Promise<void>;
 }
 
+/**
+ * Narrow read/traverse/enumerate directory capability exposed for `waffle:resources` preopens
+ * (Spec §11.3). Intentionally omits every write, create, unlink, rename, and chmod operation.
+ */
+export interface ReadOnlyResourceRoot {
+  readonly mountId: MountId;
+  readonly volume: VolumeId;
+  readonly rootInode: InodeId;
+  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat>;
+  openReadOnly(
+    path: BytePath,
+    options?: { readonly noFollow?: boolean; readonly directory?: boolean },
+  ): Promise<VfsOpenFile>;
+  openRevision(path: BytePath): Promise<VfsRevisionReader>;
+  readFile(
+    path: BytePath,
+    options?: { readonly maxBytes?: number },
+  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>;
+  readlink(path: BytePath): Promise<Uint8Array>;
+  readdir(
+    path: BytePath,
+    options?: { readonly pageEntries?: number },
+  ): AsyncIterable<readonly DirectoryEntry[]>;
+  close(): Promise<void>;
+}
+
+/** Wrap a `VfsRootedFilesystem` in a strict read-only capability object with zero write authority. */
+export function createReadOnlyResourceRoot(root: VfsRootedFilesystem): ReadOnlyResourceRoot {
+  return Object.freeze({
+    mountId: root.mountId,
+    volume: root.volume,
+    rootInode: root.rootInode,
+    stat: (path: BytePath, options?: { readonly follow?: boolean }) => root.stat(path, options),
+    openReadOnly: (
+      path: BytePath,
+      options?: { readonly noFollow?: boolean; readonly directory?: boolean },
+    ) =>
+      root.open(path, {
+        access: "read",
+        create: false,
+        truncate: false,
+        append: false,
+        ...(options?.noFollow !== undefined ? { noFollow: options.noFollow } : {}),
+        ...(options?.directory !== undefined ? { directory: options.directory } : {}),
+      }),
+    openRevision: (path: BytePath) => root.openRevision(path),
+    readFile: (path: BytePath, options?: { readonly maxBytes?: number }) =>
+      root.readFile(path, options),
+    readlink: (path: BytePath) => root.readlink(path),
+    readdir: (path: BytePath, options?: { readonly pageEntries?: number }) =>
+      root.readdir(path, options),
+    close: () => root.close(),
+  });
+}
+
 export interface EntryAnchor {
   readonly parent: InodeId;
   readonly name: Uint8Array;

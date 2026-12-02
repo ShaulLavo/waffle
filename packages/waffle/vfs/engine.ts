@@ -8,10 +8,21 @@ import {
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
+  applySymlinkTarget,
+  buildDefaultEphemeralMounts,
+  buildSharedOfdState,
   captureMountAncestorAnchors,
+  captureVerifiedImageLease,
+  createFileInMissingParent,
+  createIntermediateDirectory,
   createSocketInodeInParent,
+  isInodeDescendantOfRoot,
   reconstructCanonicalDirPath,
+  reconstructInodeDisplayPath,
+  resolveMagicSymlinkTarget,
+  revalidateEntryRootsForDriver,
   stepMountDotDot,
+  traverseMountedChildren,
 } from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
@@ -20,27 +31,19 @@ import {
   createOpenFileHandle,
   toPathStat,
   type OfdHost,
-  type SharedOfdState,
   type VfsOpenFile,
 } from "./ofd.js";
-import {
-  ACCESS_EXEC,
-  ACCESS_READ,
-  ACCESS_WRITE,
-  checkInodeAccess,
-  computeCreationAttributes,
-} from "./permissions.js";
+import { ACCESS_EXEC, ACCESS_READ, ACCESS_WRITE, checkInodeAccess } from "./permissions.js";
 import { ProcfsDriver } from "./procfs.js";
 import {
   createRootedHandle,
   openFusedRevisionStream,
-  verifyAnchorChain,
   type FusedReadStream,
   type RootedHost,
   type RootedRegistration,
   type VfsRootedFilesystem,
 } from "./rooted.js";
-import { TmpfsBudget, TmpfsDriver } from "./tmpfs.js";
+import { TmpfsBudget } from "./tmpfs.js";
 import {
   ROOT_CALLER,
   SYMLOOP_MAX,
@@ -120,6 +123,7 @@ interface ResolvePolicy {
   readonly createMissingDirsMode?: number;
   readonly confineToMount: boolean;
   readonly allowMagicLinks: boolean;
+  readonly retainMagicLease?: boolean;
   readonly absoluteSymlinks: "in-root" | "reject";
   readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
 }
@@ -355,21 +359,7 @@ export class VfsEngine {
     readonly procfs?: ProcfsDriver;
     readonly devfs?: DevfsDriver;
   }): Promise<void> {
-    const plan: MountDriverOptions[] = [
-      { at: "/", driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }) },
-      {
-        at: "/tmp",
-        driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o1777 }),
-        createMountPoint: true,
-      },
-      {
-        at: "/run",
-        driver: new TmpfsDriver({ budget: this.tmpfsBudget, rootMode: 0o755 }),
-        createMountPoint: true,
-      },
-    ];
-    if (options?.procfs) plan.push({ at: "/proc", driver: options.procfs, createMountPoint: true });
-    if (options?.devfs) plan.push({ at: "/dev", driver: options.devfs, createMountPoint: true });
+    const plan = buildDefaultEphemeralMounts(this.tmpfsBudget, options);
     const installed: MountId[] = [];
     try {
       for (const spec of plan) installed.push((await this.mount(spec)).id);
@@ -381,51 +371,103 @@ export class VfsEngine {
     }
   }
 
-  /** Capture a retained executable image lease for /proc/<pid>/exe (survives rename/unlink). */
+  /** Capture a retained executable image lease for /proc/<pid>/exe (atomic permission+revision). */
   async captureImageLease(
     path: BytePath,
     caller: CallerContext = ROOT_CALLER,
   ): Promise<CapturedImageLease> {
     const root = this.requireRootMount();
-    const target = await this.resolveExisting(
+    return this.captureImageLeaseWithPolicy(
       encodeBytePath(path),
       this.unconfinedPolicy(root, caller, true),
     );
-    if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EACCES, "Not a regular file");
-    checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
-    this.retainMountRef(target.mount.id);
-    target.mount.driver.retainOpen(target.inode.ino);
+  }
+
+  /** Capture an executable image lease confined inside a pinned `VfsRootedFilesystem` generation. */
+  async captureImageLeaseFromRoot(
+    rootHandle: VfsRootedFilesystem,
+    relativePath: BytePath,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<CapturedImageLease> {
+    const reg = this.resolveRegisteredRoot(rootHandle);
+    await reg.assertLive();
+    const mount = this.mounts.get(reg.mountId) ?? this.detachedMounts.get(reg.mountId);
+    if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Root mount is no longer active");
+    const policy: ResolvePolicy = {
+      caller,
+      startMount: mount,
+      startDir: reg.rootInode,
+      rootMount: mount,
+      rootDir: reg.rootInode,
+      followFinal: true,
+      allowMissingLeaf: false,
+      confineToMount: true,
+      allowMagicLinks: false,
+      absoluteSymlinks: "in-root",
+    };
+    return this.captureImageLeaseWithPolicy(encodeBytePath(relativePath), policy);
+  }
+
+  private async validateTargetMagicLease(
+    target: ExistingTarget,
+    caller: CallerContext,
+  ): Promise<CapturedImageLease> {
+    const lease = target.imageLease!;
     try {
-      const revision = await target.mount.driver.captureRevision(caller, target.inode.ino);
-      const lease: CapturedImageLease = {
-        mountId: target.mount.id,
-        driver: target.mount.driver,
-        record: target.inode,
-        revision,
-        retainedInode: target.inode.ino,
-        entryVersion: target.entryVersion,
-      };
-      this.leaseRefs.set(lease, 1);
+      if (target.inode.kind !== "file") {
+        throw new VfsErrnoError(Errno.EACCES, "Not a regular file");
+      }
+      checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
       return lease;
     } catch (err) {
-      target.mount.driver.releaseOpen(target.inode.ino);
-      await this.releaseMountRef(target.mount.id);
+      await this.releaseImageLease(lease).catch(() => {});
       throw err;
     }
   }
 
-  /** Increment refcount on an active executable image lease (e.g., on `fork()`). */
+  private async captureImageLeaseWithPolicy(
+    rawPath: Uint8Array,
+    policy: ResolvePolicy,
+  ): Promise<CapturedImageLease> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const target = await this.resolveExisting(rawPath, {
+        ...policy,
+        retainMagicLease: true,
+      });
+      if (target.imageLease) {
+        return this.validateTargetMagicLease(target, policy.caller);
+      }
+      const lease = await captureVerifiedImageLease({
+        mountId: target.mount.id,
+        driver: target.mount.driver,
+        flags: target.mount.flags,
+        inode: target.inode,
+        entryVersion: target.entryVersion,
+        caller: policy.caller,
+        retainMountRef: (id) => this.retainMountRef(id),
+        releaseMountRef: (id) => this.releaseMountRef(id),
+        registerLease: (l) => {
+          this.leaseRefs.set(l, 1);
+        },
+      });
+      if (lease) return lease;
+    }
+    throw new VfsErrnoError(Errno.ESTALE, "Executable modified concurrently during admission");
+  }
+
+  /** Retain an additional reference to a live executable image lease (e.g. fork / /proc/pid/exe). */
   retainImageLease(lease: CapturedImageLease): void {
     const refs = this.leaseRefs.get(lease);
     if (refs === undefined || refs <= 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Cannot retain a released image lease");
+      throw new VfsErrnoError(Errno.ENOENT, "Executable image lease is no longer active");
     }
     this.leaseRefs.set(lease, refs + 1);
   }
 
   /** Release a previously captured executable image lease. */
   async releaseImageLease(lease: CapturedImageLease): Promise<void> {
-    const refs = this.leaseRefs.get(lease) ?? 1;
+    const refs = this.leaseRefs.get(lease);
+    if (refs === undefined || refs <= 0) return;
     if (refs > 1) {
       this.leaseRefs.set(lease, refs - 1);
       return;
@@ -436,13 +478,27 @@ export class VfsEngine {
     await this.releaseMountRef(lease.mountId);
   }
 
-  /** Retain an additional reference to a live executable image lease (e.g. fork / /proc/pid/exe). */
-  retainImageLease(lease: CapturedImageLease): void {
-    const refs = this.leaseRefs.get(lease);
-    if (refs === undefined || refs <= 0) {
-      throw new VfsErrnoError(Errno.ENOENT, "Executable image lease is no longer active");
-    }
-    this.leaseRefs.set(lease, refs + 1);
+  /** Reconstruct live display path for an inode (`/proc/<pid>/exe` rename/deleted display). */
+  async reconstructInodePath(
+    mountId: MountId,
+    ino: InodeId,
+    fallbackPath: Uint8Array,
+  ): Promise<Uint8Array> {
+    const mount = this.mounts.get(mountId) ?? this.detachedMounts.get(mountId);
+    return reconstructInodeDisplayPath(mount, ino, fallbackPath);
+  }
+
+  /** Verify whether `(mountId, ino)` currently resides beneath `(rootMountId, rootInode)`. */
+  async isInodeUnderRoot(
+    mountId: MountId,
+    ino: InodeId,
+    rootMountId: MountId,
+    rootInode: InodeId,
+  ): Promise<boolean> {
+    if (mountId !== rootMountId) return false;
+    const mount = this.mounts.get(mountId) ?? this.detachedMounts.get(mountId);
+    if (!mount) return false;
+    return isInodeDescendantOfRoot(mount, ino, rootInode);
   }
 
   /** Obtain a mount-confined RootedFilesystem capability (Spec Sections 4.1, 12). */
@@ -756,29 +812,8 @@ export class VfsEngine {
     return reg;
   }
 
-  private async revalidateEntryBoundRoots(driver: FilesystemDriver): Promise<void> {
-    if (this.entryBoundRoots.size === 0) return;
-    for (const reg of Array.from(this.entryBoundRoots)) {
-      if (reg.isClosed()) {
-        this.entryBoundRoots.delete(reg);
-        continue;
-      }
-      const mount = this.mounts.get(reg.mountId);
-      if (!mount || mount.detached) {
-        reg.markExpired();
-        this.watches.expireOwner(reg.ownerToken, "replaced");
-        this.entryBoundRoots.delete(reg);
-        continue;
-      }
-      if (mount.driver !== driver || !reg.anchors) continue;
-      try {
-        await verifyAnchorChain(mount.driver, reg.anchors, reg.caller);
-      } catch {
-        reg.markExpired();
-        this.watches.expireOwner(reg.ownerToken, "replaced");
-        this.entryBoundRoots.delete(reg);
-      }
-    }
+  private revalidateEntryBoundRoots(driver: FilesystemDriver): Promise<void> {
+    return revalidateEntryRootsForDriver(this.entryBoundRoots, this.mounts, this.watches, driver);
   }
 
   private ofdHost(): OfdHost {
@@ -1076,15 +1111,56 @@ export class VfsEngine {
     policy: ResolvePolicy,
   ): Promise<UnifiedResolveResult> {
     const parsed = parseBytePath(rawPath);
-    let curMount = parsed.absolute ? policy.rootMount : policy.startMount;
+    const curMount = parsed.absolute ? policy.rootMount : policy.startMount;
     policy.onMountVisit?.(curMount.driver.kind);
-    let curInode = parsed.absolute ? policy.rootDir : policy.startDir;
-    let curRecord = await curMount.driver.getattr(policy.caller, curInode);
-    let curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
+    const curInode = parsed.absolute ? policy.rootDir : policy.startDir;
+    const curRecord = await curMount.driver.getattr(policy.caller, curInode);
+    const curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
     let curImageLease: CapturedImageLease | undefined;
+    const dropHeldLease = async (): Promise<void> => {
+      if (!curImageLease) return;
+      const prev = curImageLease;
+      curImageLease = undefined;
+      if (policy.retainMagicLease) await this.releaseImageLease(prev).catch(() => {});
+    };
 
-    const queue: Uint8Array[] = Array.from(parsed.components);
-    let requireFinalDir = parsed.trailingSlash;
+    try {
+      return await this.walkComponents(
+        curMount,
+        curInode,
+        curRecord,
+        curEntryVersion,
+        Array.from(parsed.components),
+        parsed.trailingSlash,
+        policy,
+        (next) => {
+          curImageLease = next;
+        },
+        dropHeldLease,
+      );
+    } catch (err) {
+      await dropHeldLease();
+      throw err;
+    }
+  }
+
+  private async walkComponents(
+    startMount: MountNode,
+    startInode: InodeId,
+    startRecord: InodeRecord,
+    startEntryVersion: string,
+    queue: Uint8Array[],
+    trailingSlash: boolean,
+    policy: ResolvePolicy,
+    setHeldLease: (lease: CapturedImageLease | undefined) => void,
+    dropHeldLease: () => Promise<void>,
+  ): Promise<UnifiedResolveResult> {
+    let curMount = startMount;
+    let curInode = startInode;
+    let curRecord = startRecord;
+    let curEntryVersion = startEntryVersion;
+    let curImageLease: CapturedImageLease | undefined;
+    let requireFinalDir = trailingSlash;
     let symlinksFollowed = 0;
     let linkChainTag = "";
 
@@ -1095,6 +1171,7 @@ export class VfsEngine {
         throw new VfsErrnoError(Errno.ENOTDIR, "Path component parent is not a directory");
       }
       checkInodeAccess(policy.caller, curRecord, ACCESS_EXEC, curMount.flags);
+      await dropHeldLease();
       curImageLease = undefined;
       if (isDot(comp)) continue;
       if (isDotDot(comp)) {
@@ -1110,13 +1187,16 @@ export class VfsEngine {
       const found = await curMount.driver.lookup(policy.caller, curInode, comp);
       if (!found) {
         if (policy.createMissingDirsMode !== undefined) {
-          const created = await this.createIntermediateDir(
-            curMount,
-            curRecord,
-            comp,
-            policy.createMissingDirsMode,
-            policy.caller,
-          );
+          const created = await createIntermediateDirectory({
+            mountId: curMount.id,
+            driver: curMount.driver,
+            flags: curMount.flags,
+            parent: curRecord,
+            name: comp,
+            mode: policy.createMissingDirsMode,
+            caller: policy.caller,
+            emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
+          });
           curInode = created.inode.ino;
           curRecord = created.inode;
           curEntryVersion = created.entryVersion;
@@ -1158,15 +1238,18 @@ export class VfsEngine {
         curRecord = stepped.record;
         curEntryVersion = stepped.entryVersion;
         curImageLease = stepped.imageLease;
+        setHeldLease(curImageLease);
         if (stepped.requireDir) requireFinalDir = true;
         continue;
       }
 
-      const crossed = await this.crossMountedChildren(
+      const crossed = await traverseMountedChildren(
         curMount,
         found.inode,
         found.entryVersion,
-        policy,
+        policy.caller,
+        policy.confineToMount,
+        policy.onMountVisit,
       );
       if (policy.createMissingDirsMode !== undefined && crossed.inode.kind !== "directory") {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
@@ -1189,70 +1272,6 @@ export class VfsEngine {
       trailingSlash: requireFinalDir,
       ...(curImageLease ? { imageLease: curImageLease } : {}),
     };
-  }
-
-  private async createIntermediateDir(
-    mount: MountNode,
-    parent: InodeRecord,
-    name: Uint8Array,
-    mode: number,
-    caller: CallerContext,
-  ): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
-    validateEntryName(name);
-    checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-    const attrs = computeCreationAttributes(caller, parent, mode, "directory");
-    const applied = await mount.driver.apply(caller, {
-      kind: "create",
-      parent: parent.ino,
-      name,
-      nodeKind: "directory",
-      mode: attrs.mode,
-      uid: attrs.uid,
-      gid: attrs.gid,
-      exclusive: true,
-      expectParentRevision: parent.dirRevision,
-    });
-    const created = applied.inode!;
-    await this.emitMutationAndInvalidate({
-      mountId: mount.id,
-      driver: mount.driver,
-      mutation: applied.mutationSeq,
-      kind: "create",
-      entryKind: "directory",
-      file: created.fileIdentity,
-      inode: created.ino,
-      parentInode: parent.ino,
-      name,
-    });
-    return { inode: created, entryVersion: applied.entryVersion! };
-  }
-
-  private async crossMountedChildren(
-    mount: MountNode,
-    inode: InodeRecord,
-    entryVersion: string,
-    policy: ResolvePolicy,
-  ): Promise<{
-    readonly mount: MountNode;
-    readonly inode: InodeRecord;
-    readonly entryVersion: string;
-  }> {
-    let curMount = mount;
-    let curInode = inode;
-    let curVersion = entryVersion;
-    let hops = 0;
-    while (curMount.children.has(curInode.ino)) {
-      if (policy.confineToMount) {
-        throw new VfsErrnoError(Errno.EXDEV, "Rooted filesystem cannot cross mount boundary");
-      }
-      hops++;
-      if (hops > SYMLOOP_MAX) throw new VfsErrnoError(Errno.ELOOP, "Mount stack loop");
-      curMount = curMount.children.get(curInode.ino)!;
-      policy.onMountVisit?.(curMount.driver.kind);
-      curInode = await curMount.driver.getattr(policy.caller, curMount.rootInode);
-      curVersion = `mount:${curMount.id}:${curMount.rootInode.toString(16)}`;
-    }
-    return { mount: curMount, inode: curInode, entryVersion: curVersion };
   }
 
   private async computeEntryVersionForDir(
@@ -1285,41 +1304,26 @@ export class VfsEngine {
   }> {
     const link = await curMount.driver.readlink(policy.caller, symlinkIno);
     if (link.magicLink) {
-      if (!policy.allowMagicLinks) {
-        throw new VfsErrnoError(Errno.EACCES, "Magic links are forbidden in rooted walks");
-      }
-      if (!link.imageLease) {
-        throw new VfsErrnoError(Errno.ENOENT, "Magic link has no bound kernel resource");
-      }
-      const leaseMount =
-        this.mounts.get(link.imageLease.mountId) ??
-        this.detachedMounts.get(link.imageLease.mountId);
-      if (!leaseMount) throw new VfsErrnoError(Errno.ENOENT, "Magic link image mount released");
-      if (policy.confineToMount && leaseMount !== policy.rootMount) {
-        throw new VfsErrnoError(Errno.EXDEV, "Magic link crosses mount boundary");
-      }
-      return {
-        mount: leaseMount,
-        inode: link.imageLease.retainedInode,
-        record: link.imageLease.record,
-        entryVersion: `lease:${link.imageLease.revision.contentVersion}`,
-        requireDir: false,
-        imageLease: link.imageLease,
-      };
+      return resolveMagicSymlinkTarget({
+        link,
+        allowMagicLinks: policy.allowMagicLinks,
+        retainMagicLease: Boolean(policy.retainMagicLease),
+        confineToMount: policy.confineToMount,
+        rootMount: policy.rootMount,
+        getMount: (id) => this.mounts.get(id) ?? this.detachedMounts.get(id),
+        retainImageLease: (lease) => this.retainImageLease(lease),
+        releaseImageLease: (lease) => this.releaseImageLease(lease),
+      });
     }
-    const linkParsed = parseBytePath(link.target);
-    let nextMount = curMount;
-    let nextInode = curDir;
-    if (linkParsed.absolute) {
-      if (policy.absoluteSymlinks === "reject") {
-        throw new VfsErrnoError(Errno.EACCES, "Absolute symlinks are rejected by root policy");
-      }
-      nextMount = policy.rootMount;
-      nextInode = policy.rootDir;
-    }
-    for (let i = linkParsed.components.length - 1; i >= 0; i--) {
-      queue.unshift(linkParsed.components[i]!);
-    }
+    const { nextMount, nextInode, trailingSlash } = applySymlinkTarget(
+      link.target,
+      curMount,
+      curDir,
+      policy.rootMount,
+      policy.rootDir,
+      policy.absoluteSymlinks,
+      queue,
+    );
     const record = await nextMount.driver.getattr(policy.caller, nextInode);
     const entryVersion = await this.computeEntryVersionForDir(nextMount, nextInode, policy.caller);
     return {
@@ -1327,7 +1331,7 @@ export class VfsEngine {
       inode: nextInode,
       record,
       entryVersion,
-      requireDir: isLast && linkParsed.trailingSlash,
+      requireDir: isLast && trailingSlash,
     };
   }
 
@@ -1446,86 +1450,88 @@ export class VfsEngine {
           target: await this.resolveExisting(rawPath, {
             ...policy,
             followFinal: !options.noFollow,
+            retainMagicLease: true,
           }),
           createdNow: false,
         };
     const { target, createdNow } = resolved;
-
-    if (target.inode.kind === "symlink") {
-      throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
-    }
-    if (target.inode.kind === "directory" && (wantsWrite || options.truncate)) {
-      throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
-    }
-    // Reject writes/truncates on a captured executable image lease BEFORE applying any mutation!
-    if (target.imageLease && (wantsWrite || options.truncate)) {
-      throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
-    }
-
-    const isDevice = target.inode.kind === "device";
-    if (!createdNow) {
-      const effectiveFlags = isDevice
-        ? { ...target.mount.flags, readOnly: false }
-        : target.mount.flags;
-      checkInodeAccess(policy.caller, target.inode, accessMaskFor(options.access), effectiveFlags);
-    }
-
-    // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
-    this.retainMountRef(target.mount.id);
-    target.mount.driver.retainOpen(target.inode.ino);
-    let ptyHandle: DevfsPtyHandle | undefined;
+    let leaseTransferred = false;
     try {
-      if (isDevice && target.mount.driver instanceof DevfsDriver) {
-        ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
+      if (target.inode.kind === "symlink") {
+        throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
       }
-    } catch (err) {
-      target.mount.driver.releaseOpen(target.inode.ino);
-      await this.releaseMountRef(target.mount.id);
-      throw err;
-    }
+      if (target.inode.kind === "directory" && (wantsWrite || options.truncate)) {
+        throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
+      }
+      // Reject writes/truncates on a captured executable image lease BEFORE applying any mutation!
+      if (target.imageLease && (wantsWrite || options.truncate)) {
+        throw new VfsErrnoError(Errno.ETXTBSY, "Cannot open process executable lease for writing");
+      }
 
-    let ofdImageRevision = undefined;
-    let onReleaseImageLease: (() => Promise<void>) | undefined;
-    if (target.imageLease) {
-      const lease = target.imageLease;
-      this.leaseRefs.set(lease, (this.leaseRefs.get(lease) ?? 1) + 1);
-      ofdImageRevision = lease.revision;
-      onReleaseImageLease = () => this.releaseImageLease(lease);
-    }
+      const isDevice = target.inode.kind === "device";
+      if (!createdNow) {
+        const effectiveFlags = isDevice
+          ? { ...target.mount.flags, readOnly: false }
+          : target.mount.flags;
+        checkInodeAccess(
+          policy.caller,
+          target.inode,
+          accessMaskFor(options.access),
+          effectiveFlags,
+        );
+      }
 
-    const shared: SharedOfdState = {
-      id: this.nextOfdId++,
-      mount: {
-        id: target.mount.id,
+      // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
+      this.retainMountRef(target.mount.id);
+      target.mount.driver.retainOpen(target.inode.ino);
+      let ptyHandle: DevfsPtyHandle | undefined;
+      try {
+        if (isDevice && target.mount.driver instanceof DevfsDriver) {
+          ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
+        }
+      } catch (err) {
+        target.mount.driver.releaseOpen(target.inode.ino);
+        await this.releaseMountRef(target.mount.id);
+        throw err;
+      }
+
+      let ofdImageRevision = undefined;
+      let onReleaseImageLease: (() => Promise<void>) | undefined;
+      if (target.imageLease) {
+        const lease = target.imageLease;
+        ofdImageRevision = lease.revision;
+        onReleaseImageLease = () => this.releaseImageLease(lease);
+        leaseTransferred = true;
+      }
+
+      const shared = buildSharedOfdState({
+        id: this.nextOfdId++,
+        mountId: target.mount.id,
         fsId: target.mount.driverRef.fsId,
         driver: target.mount.driver,
         flags: target.mount.flags,
-      },
-      inode: target.inode.ino,
-      access: options.access,
-      append: Boolean(options.append),
-      syncOnWrite: Boolean(options.sync),
-      ptyHandle,
-      imageRevision: ofdImageRevision,
-      ...(onReleaseImageLease ? { onReleaseImageLease } : {}),
-      offset: 0n,
-      refs: 1,
-      inFlightOps: 0,
-      closingFinal: false,
-      ptyClosePromise: undefined,
-      finalReleaseDone: false,
-      cursorChain: Promise.resolve(),
-    };
-    const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
-    const needsTruncate = Boolean(
-      options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow,
-    );
-    return needsTruncate
-      ? {
-          file,
-          pendingTruncate: { mount: target.mount, inode: target.inode, caller: policy.caller },
-        }
-      : { file };
+        inode: target.inode.ino,
+        options,
+        ptyHandle,
+        imageRevision: ofdImageRevision,
+        onReleaseImageLease,
+      });
+      const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
+      const needsTruncate = Boolean(
+        options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow,
+      );
+      return needsTruncate
+        ? {
+            file,
+            pendingTruncate: { mount: target.mount, inode: target.inode, caller: policy.caller },
+          }
+        : { file };
+    } catch (err) {
+      if (target.imageLease && !leaseTransferred) {
+        await this.releaseImageLease(target.imageLease).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   private async resolveOrCreateTarget(
@@ -1541,59 +1547,34 @@ export class VfsEngine {
         ...policy,
         followFinal,
         allowMissingLeaf: true,
+        retainMagicLease: true,
       });
       if (resolved.kind === "existing") {
-        if (options.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File already exists");
-        return { target: resolved, createdNow: false };
+        if (!options.exclusive) return { target: resolved, createdNow: false };
+        if (resolved.imageLease) {
+          await this.releaseImageLease(resolved.imageLease).catch(() => {});
+        }
+        throw new VfsErrnoError(Errno.EEXIST, "File already exists");
       }
-      if (resolved.trailingSlash) {
-        throw new VfsErrnoError(Errno.EISDIR, "Cannot create file with trailing slash");
-      }
-      checkInodeAccess(
-        policy.caller,
-        resolved.parent,
-        ACCESS_WRITE | ACCESS_EXEC,
-        resolved.mount.flags,
-      );
-      const attrs = computeCreationAttributes(
-        policy.caller,
-        resolved.parent,
-        options.mode ?? 0o666,
-        "file",
-      );
       try {
-        const applied = await resolved.mount.driver.apply(policy.caller, {
-          kind: "create",
-          parent: resolved.parent.ino,
-          name: resolved.leaf,
-          nodeKind: "file",
-          mode: attrs.mode,
-          uid: attrs.uid,
-          gid: attrs.gid,
-          exclusive: true,
-          expectParentRevision: resolved.parent.dirRevision,
-        });
-        const created = applied.inode!;
-        await this.emitMutationAndInvalidate({
+        const created = await createFileInMissingParent({
           mountId: resolved.mount.id,
           driver: resolved.mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "create",
-          entryKind: created.kind,
-          file: created.fileIdentity,
-          inode: created.ino,
-          parentInode: resolved.parent.ino,
-          name: resolved.leaf,
+          flags: resolved.mount.flags,
+          parent: resolved.parent,
+          leaf: resolved.leaf,
+          trailingSlash: resolved.trailingSlash,
+          linkChainTag: resolved.linkChainTag,
+          options,
+          caller: policy.caller,
+          emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
         });
-        const entryVersion = resolved.linkChainTag
-          ? `${applied.entryVersion!}${resolved.linkChainTag}`
-          : applied.entryVersion!;
         return {
           target: {
             kind: "existing",
             mount: resolved.mount,
-            inode: created,
-            entryVersion,
+            inode: created.inode,
+            entryVersion: created.entryVersion,
             linkChainTag: resolved.linkChainTag,
             trailingSlash: false,
           },
