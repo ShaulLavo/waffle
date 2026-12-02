@@ -11,7 +11,6 @@ import {
   applySymlinkTarget,
   buildDefaultEphemeralMounts,
   buildSharedOfdState,
-  captureMountAncestorAnchors,
   captureVerifiedImageLease,
   computeEntryVersionForDir,
   createFileInMissingParent,
@@ -22,6 +21,7 @@ import {
   reconstructInodeDisplayPath,
   resolveMagicSymlinkTarget,
   resolveParentAndLeafTarget,
+  retainAndVerifyRootDirectory,
   revalidateEntryRootsForDriver,
   stepMountDotDot,
   traverseMountedChildren,
@@ -526,12 +526,14 @@ export class VfsEngine {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
     const binding = options.binding ?? "entry";
-    const anchors =
-      binding === "entry"
-        ? await captureMountAncestorAnchors(resolved.mount, resolved.inode.ino, caller)
-        : undefined;
-    this.retainMountRef(resolved.mount.id);
-    resolved.mount.driver.retainOpen(resolved.inode.ino);
+    const anchors = await retainAndVerifyRootDirectory({
+      mount: resolved.mount,
+      inode: resolved.inode.ino,
+      binding,
+      caller,
+      retainMountRef: (id) => this.retainMountRef(id),
+      releaseMountRef: (id) => this.releaseMountRef(id),
+    });
     const ownerToken = Symbol("vfs-root");
     const { handle, registration } = createRootedHandle(
       this.rootedHost(),

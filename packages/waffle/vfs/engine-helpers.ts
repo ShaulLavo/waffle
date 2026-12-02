@@ -350,6 +350,9 @@ export async function createFileInMissingParent(params: {
   if (params.trailingSlash) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot create file with trailing slash");
   }
+  if (params.options.directory) {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Cannot create regular file with O_DIRECTORY");
+  }
   checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
   const attrs = computeCreationAttributes(
     params.caller,
@@ -701,4 +704,36 @@ export function validateOpenTarget(params: {
     accessMaskFor(params.options.access),
     effectiveFlags,
   );
+}
+
+/** Atomically retain an open directory pin for `openRoot`, verify liveness, and capture entry anchors. */
+export async function retainAndVerifyRootDirectory<
+  M extends WalkableMountNode & { readonly id: MountId },
+>(params: {
+  readonly mount: M;
+  readonly inode: InodeId;
+  readonly binding: "entry" | "inode";
+  readonly caller: CallerContext;
+  readonly retainMountRef: (id: MountId) => void;
+  readonly releaseMountRef: (id: MountId) => Promise<void>;
+}): Promise<readonly EntryAnchor[] | undefined> {
+  const retained = params.mount.driver.tryRetainOpen
+    ? params.mount.driver.tryRetainOpen(params.inode)
+    : (params.mount.driver.retainOpen(params.inode), true);
+  if (!retained) {
+    throw new VfsErrnoError(Errno.ENOENT, "Directory is being reclaimed");
+  }
+  params.retainMountRef(params.mount.id);
+  try {
+    const live = await params.mount.driver.getattr(params.caller, params.inode);
+    if (live.kind !== "directory") {
+      throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
+    }
+    if (params.binding !== "entry") return undefined;
+    return await captureMountAncestorAnchors(params.mount, params.inode, params.caller);
+  } catch (err) {
+    params.mount.driver.releaseOpen(params.inode);
+    await params.releaseMountRef(params.mount.id);
+    throw err;
+  }
 }

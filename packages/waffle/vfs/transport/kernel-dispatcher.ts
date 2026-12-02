@@ -633,6 +633,7 @@ export class VfsKernelDispatcher {
           truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
           append: (req.flags & OpenFlagBit.APPEND) !== 0,
           noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
+          directory: (req.flags & OpenFlagBit.DIRECTORY) !== 0,
           sync: (req.flags & OpenFlagBit.SYNC) !== 0,
           mode: Number(req.arg0) & 0o7777,
         },

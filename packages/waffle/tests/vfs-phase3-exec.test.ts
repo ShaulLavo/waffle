@@ -1083,6 +1083,29 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
       const dirOpenFd = await guest.openAt(resFd, "share", { access: "read", directory: true });
       await guest.closeFd(dirOpenFd);
 
+      // O_CREAT | O_DIRECTORY on missing path fails ENOTDIR without creating a regular file,
+      // and ordinary guest OPEN enforces O_DIRECTORY too!
+      await expectErrno(
+        engine.openPath(
+          "/ws/never-created-dir",
+          { access: "read", create: true, directory: true },
+          ROOT_CALLER,
+        ),
+        Errno.ENOTDIR,
+      );
+      await expectErrno(engine.statPath("/ws/never-created-dir"), Errno.ENOENT);
+      await expectErrno(
+        guest.open("/ws/app.wasm", { access: "read", directory: true }),
+        Errno.ENOTDIR,
+      );
+
+      // readdirPage() returns an afterName continuation without any closed handleId!
+      const directPage = await wsRoot.readdirPage(".", { pageEntries: 1 });
+      if (directPage.nextCursor) {
+        expect(directPage.nextCursor.handleId).toBeUndefined();
+        expect(directPage.nextCursor.afterName).toBeDefined();
+      }
+
       // READDIR_FD enumerates ALL 305 entries across multiple pages even AFTER uninstall!
       const page1 = await guest.readdirFdPage(resFd, "many", { limit: 100 });
       expect(page1.entries.length).toBe(100);

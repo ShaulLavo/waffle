@@ -415,6 +415,8 @@ export interface FilesystemDriver {
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void;
+  /** Atomically retain an open reference unless the inode is actively being reclaimed. */
+  tryRetainOpen?(inode: InodeId): boolean;
   releaseOpen(inode: InodeId): void;
 
   /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */

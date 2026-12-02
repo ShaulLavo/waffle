@@ -854,17 +854,28 @@ async function writeSealedFilePayload(
 /**
  * Reclaim a detached (unpinned, nlink === 0) inode; if it is a directory, iteratively detach
  * all unpinned descendant subtrees bottom-up while preserving any still-pinned child directories
- * intact in `openOrphans` until their own pins drop.
+ * intact in `openOrphans` until their own pins drop. Returns `false` if a concurrent open pinned
+ * `ino` before reclamation began.
  */
 export async function reclaimDetachedSubtreeIfDir(
   host: DiskfsStageHost,
   ino: InodeId,
-): Promise<void> {
+): Promise<boolean> {
   const raw = await host.btree.get(host.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
-  if (raw && decodeInode(raw).kind === "directory") {
-    await deleteSubtreeChildrenFromDiskfs(host, ino);
+  if (!raw) return true;
+  if (decodeInode(raw).kind !== "directory") {
+    if (host.isInodePinned(ino)) return false;
+    await host.deleteInodeAndBlocks(ino);
+    return true;
   }
-  await host.deleteInodeAndBlocks(ino);
+  if (!host.beginReclaimingDir(ino)) return false;
+  try {
+    await deleteSubtreeChildrenFromDiskfs(host, ino);
+    await host.deleteInodeAndBlocks(ino);
+    return true;
+  } finally {
+    host.endReclaimingDir(ino);
+  }
 }
 
 async function deleteSubtreeChildrenFromDiskfs(
@@ -879,7 +890,17 @@ async function deleteSubtreeChildrenFromDiskfs(
     await collectUnpinnedChildDirs(host, dirIno, visitStack);
   }
   for (let i = postOrder.length - 1; i >= 0; i--) {
-    await detachAllDirEntries(host, postOrder[i]!);
+    const dirIno = postOrder[i]!;
+    if (dirIno === rootDirIno) {
+      await detachAllDirEntries(host, dirIno);
+      continue;
+    }
+    if (!host.beginReclaimingDir(dirIno)) continue;
+    try {
+      await detachAllDirEntries(host, dirIno);
+    } finally {
+      host.endReclaimingDir(dirIno);
+    }
   }
 }
 

@@ -573,7 +573,9 @@ export function createRootedHandle(
       if (page.nextCursor?.handleId !== undefined) {
         mount.driver.closeDirectoryCursor?.(page.nextCursor);
       }
-      return page;
+      const last = page.entries[page.entries.length - 1];
+      const nextCursor = !page.done && last ? { afterName: new Uint8Array(last.name) } : undefined;
+      return { entries: page.entries, nextCursor, done: page.done };
     },
     watch: (options) => {
       if (closed || expired || mount.detached) {
