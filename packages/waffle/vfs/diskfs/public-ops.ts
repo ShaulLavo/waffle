@@ -882,32 +882,33 @@ async function deleteSubtreeChildrenFromDiskfs(
   host: DiskfsStageHost,
   rootDirIno: InodeId,
 ): Promise<void> {
+  // Claim each descendant directory TOP-DOWN BEFORE descending into its children and hold
+  // every claim until deletion completes. If a concurrent open pins a directory before its
+  // claim, skip that directory AND its entire subtree so `detachEntry` preserves it intact.
   const postOrder: InodeId[] = [];
+  const claimedChildren: InodeId[] = [];
   const visitStack: InodeId[] = [rootDirIno];
-  while (visitStack.length > 0) {
-    const dirIno = visitStack.pop()!;
-    postOrder.push(dirIno);
-    await collectUnpinnedChildDirs(host, dirIno, visitStack);
-  }
-  for (let i = postOrder.length - 1; i >= 0; i--) {
-    const dirIno = postOrder[i]!;
-    if (dirIno === rootDirIno) {
-      await detachAllDirEntries(host, dirIno);
-      continue;
+  try {
+    while (visitStack.length > 0) {
+      const dirIno = visitStack.pop()!;
+      postOrder.push(dirIno);
+      await collectAndClaimChildDirs(host, dirIno, visitStack, claimedChildren);
     }
-    if (!host.beginReclaimingDir(dirIno)) continue;
-    try {
-      await detachAllDirEntries(host, dirIno);
-    } finally {
+    for (let i = postOrder.length - 1; i >= 0; i--) {
+      await detachAllDirEntries(host, postOrder[i]!);
+    }
+  } finally {
+    for (const dirIno of claimedChildren) {
       host.endReclaimingDir(dirIno);
     }
   }
 }
 
-async function collectUnpinnedChildDirs(
+async function collectAndClaimChildDirs(
   host: DiskfsStageHost,
   dirIno: InodeId,
   visitStack: InodeId[],
+  claimedChildren: InodeId[],
 ): Promise<void> {
   const prefix = encodeDirEntryPrefix(dirIno);
   let afterKey: Uint8Array | undefined;
@@ -915,7 +916,8 @@ async function collectUnpinnedChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind === "directory" && !host.isInodePinned(child.targetIno)) {
+      if (child.kind === "directory" && host.beginReclaimingDir(child.targetIno)) {
+        claimedChildren.push(child.targetIno);
         visitStack.push(child.targetIno);
       }
     }

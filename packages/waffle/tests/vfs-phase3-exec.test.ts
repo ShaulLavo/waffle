@@ -1099,12 +1099,36 @@ describe("VFS Phase 3: Publish & Execute (K1 Wasm admission, waffle:resources, Â
         Errno.ENOTDIR,
       );
 
-      // readdirPage() returns an afterName continuation without any closed handleId!
-      const directPage = await wsRoot.readdirPage(".", { pageEntries: 1 });
-      if (directPage.nextCursor) {
-        expect(directPage.nextCursor.handleId).toBeUndefined();
-        expect(directPage.nextCursor.afterName).toBeDefined();
-      }
+      // readdirPage() on tmpfs (which allocates driver cursor handleIds) closes the handle
+      // and returns an afterName-only continuation that fetches the remaining pages cleanly!
+      const tmpRoot = await engine.openRoot("/tmp");
+      await tmpRoot.mkdir("paged", { mode: 0o755 });
+      await writeFile(engine, "/tmp/paged/a.txt", enc.encode("a"), 0o644);
+      await writeFile(engine, "/tmp/paged/b.txt", enc.encode("b"), 0o644);
+      await writeFile(engine, "/tmp/paged/c.txt", enc.encode("c"), 0o644);
+      const p1 = await tmpRoot.readdirPage("paged", { pageEntries: 1 });
+      expect(p1.done).toBe(false);
+      expect(p1.nextCursor).toBeDefined();
+      expect(p1.nextCursor!.handleId).toBeUndefined();
+      expect(p1.nextCursor!.afterName).toBeDefined();
+      const p2 = await tmpRoot.readdirPage("paged", {
+        pageEntries: 1,
+        afterName: p1.nextCursor!.afterName,
+      });
+      expect(p2.done).toBe(false);
+      expect(p2.nextCursor?.handleId).toBeUndefined();
+      const p3 = await tmpRoot.readdirPage("paged", {
+        pageEntries: 2,
+        afterName: p2.nextCursor!.afterName,
+      });
+      expect(p3.done).toBe(true);
+      expect(p3.nextCursor).toBeUndefined();
+      expect(p1.entries.concat(p2.entries, p3.entries).map((e) => dec.decode(e.name))).toEqual([
+        "a.txt",
+        "b.txt",
+        "c.txt",
+      ]);
+      await tmpRoot.close();
 
       // READDIR_FD enumerates ALL 305 entries across multiple pages even AFTER uninstall!
       const page1 = await guest.readdirFdPage(resFd, "many", { limit: 100 });

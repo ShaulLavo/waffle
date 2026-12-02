@@ -717,14 +717,16 @@ export async function retainAndVerifyRootDirectory<
   readonly retainMountRef: (id: MountId) => void;
   readonly releaseMountRef: (id: MountId) => Promise<void>;
 }): Promise<readonly EntryAnchor[] | undefined> {
-  const retained = params.mount.driver.tryRetainOpen
-    ? params.mount.driver.tryRetainOpen(params.inode)
-    : (params.mount.driver.retainOpen(params.inode), true);
-  if (!retained) {
-    throw new VfsErrnoError(Errno.ENOENT, "Directory is being reclaimed");
-  }
   params.retainMountRef(params.mount.id);
+  let inodeRetained = false;
   try {
+    const retained = params.mount.driver.tryRetainOpen
+      ? params.mount.driver.tryRetainOpen(params.inode)
+      : (params.mount.driver.retainOpen(params.inode), true);
+    if (!retained) {
+      throw new VfsErrnoError(Errno.ENOENT, "Directory is being reclaimed");
+    }
+    inodeRetained = true;
     const live = await params.mount.driver.getattr(params.caller, params.inode);
     if (live.kind !== "directory") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
@@ -732,7 +734,7 @@ export async function retainAndVerifyRootDirectory<
     if (params.binding !== "entry") return undefined;
     return await captureMountAncestorAnchors(params.mount, params.inode, params.caller);
   } catch (err) {
-    params.mount.driver.releaseOpen(params.inode);
+    if (inodeRetained) params.mount.driver.releaseOpen(params.inode);
     await params.releaseMountRef(params.mount.id);
     throw err;
   }

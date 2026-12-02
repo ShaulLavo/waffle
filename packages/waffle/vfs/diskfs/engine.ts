@@ -208,7 +208,7 @@ export class DiskfsDriver implements FilesystemDriver {
   /** Extents physically created on disk (never removed on rollback). */
   private readonly provisionedExtents = new Set<number>();
   private readonly openRefs = new Map<InodeId, number>();
-  private readonly reclaimingDirs = new Set<InodeId>();
+  private readonly reclaimingDirs = new Map<InodeId, number>();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
   private excludedAllocationExtents: ReadonlySet<number> | undefined;
@@ -700,11 +700,13 @@ export class DiskfsDriver implements FilesystemDriver {
       isInodePinned: (ino) => (this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino),
       beginReclaimingDir: (ino) => {
         if ((this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino)) return false;
-        this.reclaimingDirs.add(ino);
+        this.reclaimingDirs.set(ino, (this.reclaimingDirs.get(ino) ?? 0) + 1);
         return true;
       },
       endReclaimingDir: (ino) => {
-        this.reclaimingDirs.delete(ino);
+        const next = (this.reclaimingDirs.get(ino) ?? 0) - 1;
+        if (next > 0) this.reclaimingDirs.set(ino, next);
+        else this.reclaimingDirs.delete(ino);
       },
       deleteInodeAndBlocks: (ino) => this.deleteInodeAndBlocks(ino),
       allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
