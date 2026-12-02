@@ -89,6 +89,9 @@ export interface DiskfsStageHost {
   putInode(node: DiskInode): Promise<void>;
   attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
   detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  isInodePinned(ino: InodeId): boolean;
+  beginReclaimingDir(ino: InodeId): boolean;
+  endReclaimingDir(ino: InodeId): void;
   deleteInodeAndBlocks(ino: InodeId): Promise<void>;
   allocateDataBlock(bytes: Uint8Array): Promise<PhysicalRef>;
   flushPendingBlocksToDiskOnly(): Promise<void>;
@@ -352,6 +355,7 @@ export async function applyStageCommitMutations(
   node.ctimeNs = now;
   node.contentVersion++;
   node.metadataVersion++;
+  node.verifiedDigest = stage.contentHash.digest();
 
   if (existingRaw) {
     await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);

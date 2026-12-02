@@ -16,6 +16,7 @@ import {
   INLINE_DATA_MAX_BYTES,
   decodeDirEntry,
   decodeFileBlock,
+  decodeInode,
   decodeReceipt,
   encodeFileBlock,
   type DiskInode,
@@ -395,6 +396,7 @@ export async function applyDiskfsReplaceContent(
   }
 
   target.size = stage.size;
+  target.verifiedDigest = new Uint8Array(contentDigest);
   const now = nowNs();
   target.mtimeNs = now;
   target.ctimeNs = now;
@@ -678,10 +680,10 @@ export async function applyDiskfsUnpublishSealedTree(
     throw new VfsErrnoError(Errno.EPERM, "unpublishTree target is not a published sealed tree");
   }
 
-  // Detach children bottom-up inside this CoW transaction while all directory inodes exist,
-  // letting host.detachEntry honor openOrphans for any open file/revision inside the tree,
-  // then detach the published root directory itself from parent!
-  await deleteSubtreeChildrenFromDiskfs(host, target.ino);
+  // Detach the published root directory from parent. If any process holds an open
+  // capability/preopen on this tree (e.g. `waffle:resources`), `detachEntry` retains
+  // the root in `openOrphans` with all unopened descendant entries intact until its
+  // last pin drops; otherwise `detachEntry` reclaims the unpinned subtree immediately.
   await host.detachEntry(parent, name, target.ino);
 
   const mutSeq = host.nextMutationSeq();
@@ -849,26 +851,64 @@ async function writeSealedFilePayload(
   return { blocks };
 }
 
+/**
+ * Reclaim a detached (unpinned, nlink === 0) inode; if it is a directory, iteratively detach
+ * all unpinned descendant subtrees bottom-up while preserving any still-pinned child directories
+ * intact in `openOrphans` until their own pins drop. Returns `false` if a concurrent open pinned
+ * `ino` before reclamation began.
+ */
+export async function reclaimDetachedSubtreeIfDir(
+  host: DiskfsStageHost,
+  ino: InodeId,
+): Promise<boolean> {
+  const raw = await host.btree.get(host.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
+  if (!raw) return true;
+  if (decodeInode(raw).kind !== "directory") {
+    if (host.isInodePinned(ino)) return false;
+    await host.deleteInodeAndBlocks(ino);
+    return true;
+  }
+  if (!host.beginReclaimingDir(ino)) return false;
+  try {
+    await deleteSubtreeChildrenFromDiskfs(host, ino);
+    await host.deleteInodeAndBlocks(ino);
+    return true;
+  } finally {
+    host.endReclaimingDir(ino);
+  }
+}
+
 async function deleteSubtreeChildrenFromDiskfs(
   host: DiskfsStageHost,
   rootDirIno: InodeId,
 ): Promise<void> {
+  // Claim each descendant directory TOP-DOWN BEFORE descending into its children and hold
+  // every claim until deletion completes. If a concurrent open pins a directory before its
+  // claim, skip that directory AND its entire subtree so `detachEntry` preserves it intact.
   const postOrder: InodeId[] = [];
+  const claimedChildren: InodeId[] = [];
   const visitStack: InodeId[] = [rootDirIno];
-  while (visitStack.length > 0) {
-    const dirIno = visitStack.pop()!;
-    postOrder.push(dirIno);
-    await collectChildDirs(host, dirIno, visitStack);
-  }
-  for (let i = postOrder.length - 1; i >= 0; i--) {
-    await detachAllDirEntries(host, postOrder[i]!);
+  try {
+    while (visitStack.length > 0) {
+      const dirIno = visitStack.pop()!;
+      postOrder.push(dirIno);
+      await collectAndClaimChildDirs(host, dirIno, visitStack, claimedChildren);
+    }
+    for (let i = postOrder.length - 1; i >= 0; i--) {
+      await detachAllDirEntries(host, postOrder[i]!);
+    }
+  } finally {
+    for (const dirIno of claimedChildren) {
+      host.endReclaimingDir(dirIno);
+    }
   }
 }
 
-async function collectChildDirs(
+async function collectAndClaimChildDirs(
   host: DiskfsStageHost,
   dirIno: InodeId,
   visitStack: InodeId[],
+  claimedChildren: InodeId[],
 ): Promise<void> {
   const prefix = encodeDirEntryPrefix(dirIno);
   let afterKey: Uint8Array | undefined;
@@ -876,7 +916,9 @@ async function collectChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind === "directory") visitStack.push(child.targetIno);
+      if (child.kind !== "directory" || !host.beginReclaimingDir(child.targetIno)) continue;
+      claimedChildren.push(child.targetIno);
+      visitStack.push(child.targetIno);
     }
     if (batch.length < 128) break;
     afterKey = batch[batch.length - 1]!.key;

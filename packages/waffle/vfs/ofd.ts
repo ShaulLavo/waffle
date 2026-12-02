@@ -22,6 +22,7 @@ import {
 import type { MutationWatchEvent } from "./watch.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
+const MAX_REVISION_BATCH_PAGES = 64;
 
 let nextFdId = 1n;
 
@@ -54,6 +55,8 @@ export interface VfsOpenFile {
       readonly signal?: AbortSignal;
     },
   ): Promise<number>;
+  /** Read from a pinned immutable revision snapshot (used by §11.4 `MAP_PRIVATE` mappings). */
+  readSnapshot(into: Uint8Array, offset: bigint): Promise<number>;
   /**
    * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
    * across all frames so concurrent reads/writes never interleave offsets or split revisions.
@@ -183,6 +186,8 @@ export function toInodeStat(record: InodeRecord): InodeStat {
     atimeNs: record.atimeNs,
     mtimeNs: record.mtimeNs,
     ctimeNs: record.ctimeNs,
+    inodeSealed: record.inodeSealed,
+    treeSealed: record.treeSealed,
     version: {
       file: record.fileIdentity,
       content: record.contentVersion,
@@ -304,6 +309,21 @@ export function createOpenFileHandle(
           return n;
         }),
       );
+    },
+    readSnapshot: (into, offset) => {
+      ensureOpen();
+      if (shared.access === "write") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
+      }
+      return withInFlight(async () => {
+        const { rev, owned } = await tryCaptureOfdRevision(shared, caller);
+        try {
+          if (rev) return await readFromRevision(shared.mount.driver, rev, into, offset);
+          return await shared.mount.driver.readRange(caller, shared.inode, offset, into);
+        } finally {
+          if (owned && rev) shared.mount.driver.releaseRevision(rev);
+        }
+      });
     },
     readFramed: (maxBytes, chunkSize, onChunk, opts) => {
       ensureOpen();
@@ -878,11 +898,29 @@ export async function readFromRevision(
   if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
   if (into.byteLength === 0 || offset >= revision.size) return 0;
   const available = revision.size - offset;
-  const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
-  const startPage = offset / BLOCK_SIZE_BIG;
-  const endPage = (offset + BigInt(toRead) - 1n) / BLOCK_SIZE_BIG;
-  const pages = await driver.readPages(revision, startPage, Number(endPage - startPage) + 1);
-  return copyFromPages(pages, offset, into, toRead);
+  const totalToRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
+  let written = 0;
+  let curOff = offset;
+  while (written < totalToRead) {
+    const startPage = curOff / BLOCK_SIZE_BIG;
+    const pageOff = Number(curOff % BLOCK_SIZE_BIG);
+    const remaining = totalToRead - written;
+    const pagesNeeded = Math.min(
+      MAX_REVISION_BATCH_PAGES,
+      Math.ceil((pageOff + remaining) / BLOCK_SIZE),
+    );
+    const batchMaxBytes = Math.min(remaining, pagesNeeded * BLOCK_SIZE - pageOff);
+    const pages = await driver.readPages(revision, startPage, pagesNeeded);
+    const copied = copyFromPages(
+      pages,
+      curOff,
+      into.subarray(written, written + batchMaxBytes),
+      batchMaxBytes,
+    );
+    written += copied;
+    curOff += BigInt(copied);
+  }
+  return written;
 }
 
 function copyFromPages(

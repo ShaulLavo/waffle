@@ -43,6 +43,8 @@ export interface InodeStat {
   readonly atimeNs: bigint;
   readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
+  readonly inodeSealed?: boolean;
+  readonly treeSealed?: boolean;
   readonly version: InodeVersion;
 }
 
@@ -121,6 +123,7 @@ export interface OpenOptions {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly noFollow?: boolean;
+  readonly directory?: boolean;
   readonly mode?: number;
 }
 
@@ -211,6 +214,8 @@ export interface ContentRoot {
   readonly metadataVersion: MetadataVersion;
   readonly size: bigint;
   readonly revisionToken: bigint;
+  /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
+  readonly verifiedDigest?: string;
 }
 
 export interface ParentLink {
@@ -252,12 +257,15 @@ export interface CapturedImageLease {
   readonly record: InodeRecord;
   readonly revision: ContentRoot;
   readonly retainedInode: InodeId;
+  readonly entryVersion?: NamespaceVersion;
 }
 
 export interface ReadlinkResult {
   readonly target: Uint8Array;
   readonly magicLink: boolean;
   readonly imageLease?: CapturedImageLease;
+  /** Atomically retain and return the live executable lease when following a magic link. */
+  readonly acquireImageLease?: () => CapturedImageLease | undefined;
 }
 
 export type PreparedMutation =
@@ -407,6 +415,8 @@ export interface FilesystemDriver {
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void;
+  /** Atomically retain an open reference unless the inode is actively being reclaimed. */
+  tryRetainOpen?(inode: InodeId): boolean;
   releaseOpen(inode: InodeId): void;
 
   /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */

@@ -17,7 +17,6 @@ import {
   type InodeId,
   type InodeRecord,
   type LookupResult,
-  type NodeKind,
   type ParentLink,
   type PreparedMutation,
   type ReadlinkResult,
@@ -31,6 +30,8 @@ import {
   decodeDirEntry,
   decodeFileBlock,
   decodeInode,
+  digestToHex,
+  diskInodeToRecord,
   encodeDirEntry,
   encodeInode,
   encodeOrphan,
@@ -92,6 +93,7 @@ import {
   applyDiskfsUnpublishSealedTree,
   bootstrapDiskfsVolume,
   finalizeDiskfsPublicCommit,
+  reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicCommitMeta,
   type DiskfsPublicOpResult,
@@ -206,6 +208,7 @@ export class DiskfsDriver implements FilesystemDriver {
   /** Extents physically created on disk (never removed on rollback). */
   private readonly provisionedExtents = new Set<number>();
   private readonly openRefs = new Map<InodeId, number>();
+  private readonly reclaimingDirs = new Map<InodeId, number>();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
   private excludedAllocationExtents: ReadonlySet<number> | undefined;
@@ -550,12 +553,14 @@ export class DiskfsDriver implements FilesystemDriver {
         minAllocatedBlocks: this.allocator.currentAllocatedBlocks,
         minHighWaterMark: this.allocator.currentHighWaterMark,
       });
+      const verifiedDigest = node.verifiedDigest ? digestToHex(node.verifiedDigest) : undefined;
       return {
         inode: node.ino,
         contentVersion,
         metadataVersion,
         size: node.size,
         revisionToken: token,
+        ...(verifiedDigest ? { verifiedDigest } : {}),
       };
     });
   }
@@ -594,6 +599,12 @@ export class DiskfsDriver implements FilesystemDriver {
 
   retainOpen(inode: InodeId): void {
     this.openRefs.set(inode, (this.openRefs.get(inode) ?? 0) + 1);
+  }
+
+  tryRetainOpen(inode: InodeId): boolean {
+    if (this.reclaimingDirs.has(inode)) return false;
+    this.retainOpen(inode);
+    return true;
   }
 
   releaseOpen(inode: InodeId): void {
@@ -686,6 +697,17 @@ export class DiskfsDriver implements FilesystemDriver {
       putInode: (node) => this.putInode(node),
       attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
       detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
+      isInodePinned: (ino) => (this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino),
+      beginReclaimingDir: (ino) => {
+        if ((this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino)) return false;
+        this.reclaimingDirs.set(ino, (this.reclaimingDirs.get(ino) ?? 0) + 1);
+        return true;
+      },
+      endReclaimingDir: (ino) => {
+        const next = (this.reclaimingDirs.get(ino) ?? 0) - 1;
+        if (next > 0) this.reclaimingDirs.set(ino, next);
+        else this.reclaimingDirs.delete(ino);
+      },
       deleteInodeAndBlocks: (ino) => this.deleteInodeAndBlocks(ino),
       allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
       flushPendingBlocksToDiskOnly: () => this.flushPendingBlocksToDiskOnly(),
@@ -1125,9 +1147,9 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inRecovery = true;
     try {
       this.ownerEpoch++;
-      const res = await sweepRecoveryTrees(this.btree, this.roots, this.ownerEpoch, (ino) =>
-        this.deleteInodeAndBlocks(ino),
-      );
+      const res = await sweepRecoveryTrees(this.btree, this.roots, this.ownerEpoch, async (ino) => {
+        await reclaimDetachedSubtreeIfDir(this.stageHost(), ino);
+      });
       this.openOrphanCount = res.remainingOrphans;
       this.persistedStageCount = res.remainingStages;
       if (res.cleaned) {
@@ -1571,7 +1593,11 @@ export class DiskfsDriver implements FilesystemDriver {
     await this.putInode(child);
 
     if (child.nlink === 0n && child.ino !== this.rootInode) {
-      if ((this.openRefs.get(child.ino) ?? 0) > 0 || this.hasActiveRevision(child.ino)) {
+      const reclaimed =
+        (this.openRefs.get(child.ino) ?? 0) === 0 &&
+        !this.hasActiveRevision(child.ino) &&
+        (await reclaimDetachedSubtreeIfDir(this.stageHost(), child.ino));
+      if (!reclaimed) {
         const orphanKey = encodeU64Key(KeyTag.ORPHAN, child.ino);
         const alreadyOrphan = await this.btree.get(this.roots.openOrphans, orphanKey);
         this.roots.openOrphans = await this.btree.put(
@@ -1580,8 +1606,6 @@ export class DiskfsDriver implements FilesystemDriver {
           encodeOrphan({ ownerEpoch: this.ownerEpoch }),
         );
         if (!alreadyOrphan) this.openOrphanCount++;
-      } else {
-        await this.deleteInodeAndBlocks(child.ino);
       }
     }
     return child;
@@ -1591,7 +1615,7 @@ export class DiskfsDriver implements FilesystemDriver {
     const key = encodeU64Key(KeyTag.ORPHAN, ino);
     const orphan = await this.btree.get(this.roots.openOrphans, key);
     if (!orphan) return;
-    await this.deleteInodeAndBlocks(ino);
+    if (!(await reclaimDetachedSubtreeIfDir(this.stageHost(), ino))) return;
     this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, key);
     if (this.openOrphanCount > 0) this.openOrphanCount--;
     this.dirty = true;
@@ -1618,26 +1642,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private toRecord(node: DiskInode): InodeRecord {
-    return {
-      ino: node.ino,
-      dev: this.devId,
-      kind: node.kind as NodeKind,
-      mode: node.mode,
-      uid: node.uid,
-      gid: node.gid,
-      nlink: node.nlink,
-      size: node.size,
-      blocks: node.blocks,
-      atimeNs: node.atimeNs,
-      mtimeNs: node.mtimeNs,
-      ctimeNs: node.ctimeNs,
-      fileIdentity: `${this.volumeId}:${node.ino.toString(16)}:${node.generation.toString(16)}`,
-      contentVersion: this.formatContentVersion(node.contentVersion),
-      metadataVersion: this.formatMetadataVersion(node.metadataVersion),
-      dirRevision: node.dirRevision,
-      inodeSealed: node.inodeSealed,
-      treeSealed: node.treeSealed,
-    };
+    return diskInodeToRecord(this.volumeId, this.devId, node) as InodeRecord;
   }
 }
 

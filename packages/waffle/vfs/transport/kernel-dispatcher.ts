@@ -22,6 +22,7 @@ import {
 } from "../types.js";
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
+import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import {
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -546,7 +547,9 @@ export class VfsKernelDispatcher {
           (res, len) => this.finishOk(state, res, len),
           () => this.supervisor.bumpNamespaceEpoch(),
         );
-        const handled = await dispatchPhase2Op(host, state.pid, req, signal);
+        const handled =
+          (await dispatchPhase2Op(host, state.pid, req, signal)) ||
+          (await dispatchPhase3Op(host, state.pid, req));
         if (!handled) {
           throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
         }
@@ -579,18 +582,27 @@ export class VfsKernelDispatcher {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
     if (entry.ofd.resource.kind !== "vfs") {
       let kind: PathStat["kind"] = "device";
+      let size = 0n;
+      let mode = 0o600;
       if (entry.ofd.resource.kind === "socket") kind = "socket";
       else if (entry.ofd.resource.kind === "pipe") kind = "fifo";
+      else if (entry.ofd.resource.kind === "memfd") {
+        kind = "file";
+        size = entry.ofd.resource.memfd.size;
+      } else if (entry.ofd.resource.kind === "dir_cap") {
+        kind = "directory";
+        mode = 0o555;
+      }
       const now = BigInt(Date.now()) * 1_000_000n;
       const synth: PathStat = {
         ino: entry.ofd.id,
         dev: 0n,
         kind,
-        mode: 0o600,
+        mode,
         uid: req.caller.uid,
         gid: req.caller.gid,
         nlink: 1n,
-        size: 0n,
+        size,
         blocks: 0n,
         atimeNs: now,
         mtimeNs: now,
@@ -621,6 +633,7 @@ export class VfsKernelDispatcher {
           truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
           append: (req.flags & OpenFlagBit.APPEND) !== 0,
           noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
+          directory: (req.flags & OpenFlagBit.DIRECTORY) !== 0,
           sync: (req.flags & OpenFlagBit.SYNC) !== 0,
           mode: Number(req.arg0) & 0o7777,
         },
@@ -695,17 +708,7 @@ export class VfsKernelDispatcher {
     ofd.pinIo();
     try {
       if (ofd.resource.kind !== "vfs") {
-        if (req.opcode === VfsOpcode.PREAD) {
-          throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
-        }
-        const cap = Math.min(totalRequested, LANE_PAYLOAD_BYTES);
-        const buf = new Uint8Array(cap);
-        const ioOpts = { nonBlock: ofd.nonBlock, signal };
-        let n = 0;
-        if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
-        else n = await ofd.resource.socket.read(buf, ioOpts);
-        if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
-        if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
+        await this.readStreamOfd(state, req, ofd, totalRequested, signal);
         return;
       }
 
@@ -759,6 +762,35 @@ export class VfsKernelDispatcher {
     } finally {
       await ofd.unpinIo();
     }
+  }
+
+  private async readStreamOfd(
+    state: AttachedLaneState,
+    req: RequestSnapshot,
+    ofd: CanonicalOfd,
+    totalRequested: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (ofd.resource.kind === "dir_cap") {
+      throw new VfsErrnoError(Errno.EISDIR, "Cannot read from directory capability descriptor");
+    }
+    const buf = new Uint8Array(Math.min(totalRequested, LANE_PAYLOAD_BYTES));
+    if (ofd.resource.kind === "memfd") {
+      const off = req.opcode === VfsOpcode.PREAD ? req.arg1 : undefined;
+      const n = ofd.resource.memfd.read(buf, off);
+      if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
+      if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
+      return;
+    }
+    if (req.opcode === VfsOpcode.PREAD) {
+      throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
+    }
+    const ioOpts = { nonBlock: ofd.nonBlock, signal };
+    let n = 0;
+    if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
+    else if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
+    if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
+    if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
   }
 
   private createWriteFramePuller(
@@ -844,11 +876,20 @@ export class VfsKernelDispatcher {
     totalExpected: number,
     signal: AbortSignal,
   ): Promise<void> {
-    if (req.opcode === VfsOpcode.PWRITE) {
-      throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
+    if (ofd.resource.kind === "dir_cap") {
+      throw new VfsErrnoError(Errno.EISDIR, "Cannot write to directory capability descriptor");
     }
     const len = Math.min(totalExpected, req.frameLen, LANE_PAYLOAD_BYTES);
     const bytes = state.view.payload.slice(0, len);
+    if (ofd.resource.kind === "memfd") {
+      const off = req.opcode === VfsOpcode.PWRITE ? req.arg1 : undefined;
+      const written = ofd.resource.memfd.write(bytes, off);
+      if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
+      return;
+    }
+    if (req.opcode === VfsOpcode.PWRITE) {
+      throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
+    }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let written = 0;
     if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
@@ -901,9 +942,18 @@ export class VfsKernelDispatcher {
   }
 
   private async handleSeek(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const { ofd, file } = this.requireVfsEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
     const whence = (["start", "current", "end"] as const)[req.flags];
     if (!whence) throw new VfsErrnoError(Errno.EINVAL, "Invalid seek whence");
+    if (entry.ofd.resource.kind === "memfd") {
+      this.finishOk(state, entry.ofd.resource.memfd.seek(req.arg1, whence), 0);
+      return;
+    }
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support seek");
+    }
+    const ofd = entry.ofd;
+    const file = entry.ofd.resource.file;
     ofd.pinIo();
     try {
       this.finishOk(state, await file.seek(req.arg1, whence), 0);
@@ -925,7 +975,17 @@ export class VfsKernelDispatcher {
   }
 
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const { ofd, file } = this.requireVfsEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    if (entry.ofd.resource.kind === "memfd") {
+      entry.ofd.resource.memfd.truncate(req.arg1);
+      this.finishOk(state, 0n, 0);
+      return;
+    }
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support ftruncate");
+    }
+    const ofd = entry.ofd;
+    const file = entry.ofd.resource.file;
     ofd.pinIo();
     try {
       await file.truncate(req.arg1);
