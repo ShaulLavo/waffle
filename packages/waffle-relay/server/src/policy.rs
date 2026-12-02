@@ -1,0 +1,505 @@
+//! The compiled TCP policy: limits, the destination allowlist, Origins, the token key and the
+//! optional issuer, plus [`Policy::authorize`], the effective open policy both carriers share.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+
+use crate::admission::{Admissions, SubjectAdmission};
+use crate::destination::{Target, canonical_destination};
+use crate::error::TcpErrorCode;
+use crate::resolver::{Resolve, resolve_destination};
+use crate::token::{self, TokenKey};
+
+pub const MAX_OPEN_BYTES: u32 = 8192;
+pub const MIN_WINDOW_BYTES: u32 = 16_384;
+pub const MAX_WINDOW_BYTES: u32 = 262_144;
+const MAIL_PORTS: [u16; 3] = [25, 465, 587];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_connections: u32,
+    pub max_connections_per_subject: u32,
+    pub attempts_per_minute: u32,
+    pub max_subjects: u32,
+    pub max_open_bytes: u32,
+    pub header_timeout_ms: u32,
+    pub connect_timeout_ms: u32,
+    pub idle_timeout_ms: u32,
+    pub window_bytes: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            max_connections: 64,
+            max_connections_per_subject: 16,
+            attempts_per_minute: 30,
+            max_subjects: 4096,
+            max_open_bytes: MAX_OPEN_BYTES,
+            header_timeout_ms: 5000,
+            connect_timeout_ms: 10_000,
+            idle_timeout_ms: 900_000,
+            window_bytes: MAX_WINDOW_BYTES,
+        }
+    }
+}
+
+impl Limits {
+    /// The `tcp.limits` field names, in config order.
+    pub const FIELDS: [&'static str; 9] = [
+        "maxConnections",
+        "maxConnectionsPerSubject",
+        "attemptsPerMinute",
+        "maxSubjects",
+        "maxOpenBytes",
+        "headerTimeoutMs",
+        "connectTimeoutMs",
+        "idleTimeoutMs",
+        "windowBytes",
+    ];
+
+    /// Sets one field from a JSON integer, checking the range every limit shares: 1 through
+    /// 2^31 - 1, or 0 through 2^31 - 1 for `idleTimeoutMs` (0 disables the idle timer).
+    pub fn set(&mut self, field: &str, value: Option<i64>) -> Result<(), String> {
+        let minimum = if field == "idleTimeoutMs" { 0 } else { 1 };
+        let value = value
+            .filter(|value| (minimum..=i64::from(i32::MAX)).contains(value))
+            .ok_or_else(|| {
+                format!("tcp.limits.{field} must be an integer from {minimum} through 2147483647")
+            })?;
+        let value = value as u32;
+        let slot = match field {
+            "maxConnections" => &mut self.max_connections,
+            "maxConnectionsPerSubject" => &mut self.max_connections_per_subject,
+            "attemptsPerMinute" => &mut self.attempts_per_minute,
+            "maxSubjects" => &mut self.max_subjects,
+            "maxOpenBytes" => &mut self.max_open_bytes,
+            "headerTimeoutMs" => &mut self.header_timeout_ms,
+            "connectTimeoutMs" => &mut self.connect_timeout_ms,
+            "idleTimeoutMs" => &mut self.idle_timeout_ms,
+            "windowBytes" => &mut self.window_bytes,
+            _ => return Err(format!("unknown field tcp.limits.{field}")),
+        };
+        *slot = value;
+        Ok(())
+    }
+
+    /// Header and window limits may be lowered, never raised above the protocol maxima.
+    pub fn check_protocol(&self) -> Result<(), String> {
+        if self.max_open_bytes > MAX_OPEN_BYTES {
+            return Err(format!(
+                "tcp.limits.maxOpenBytes exceeds the protocol maximum {MAX_OPEN_BYTES}"
+            ));
+        }
+        if !(MIN_WINDOW_BYTES..=MAX_WINDOW_BYTES).contains(&self.window_bytes) {
+            return Err(format!(
+                "tcp.limits.windowBytes must be from {MIN_WINDOW_BYTES} through {MAX_WINDOW_BYTES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An allowed destination: the guest-visible key and an optional operator-only numeric override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub target: Target,
+    pub connect: Option<Target>,
+}
+
+/// A destination entry as configured, before policy checks.
+#[derive(Clone, Debug)]
+pub struct DestinationEntry {
+    pub target: Target,
+    pub connect: Option<Target>,
+    pub allow_mail: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Issuer {
+    pub credential: String,
+    pub ttl_seconds: u32,
+    pub destinations: Vec<Target>,
+}
+
+#[derive(Debug)]
+pub struct Policy {
+    pub destinations: HashMap<Target, Destination>,
+    pub origins: HashSet<String>,
+    pub key: TokenKey,
+    pub issuer: Option<Issuer>,
+    pub limits: Limits,
+}
+
+impl Policy {
+    pub fn new(
+        secret: &[u8],
+        entries: Vec<DestinationEntry>,
+        issuer: Option<Issuer>,
+        limits: Limits,
+        origins: Vec<String>,
+    ) -> Result<Policy, String> {
+        let key =
+            TokenKey::new(secret).ok_or("the TCP token secret must contain at least 32 bytes")?;
+        limits.check_protocol()?;
+        let mut destinations = HashMap::new();
+        for entry in entries {
+            let destination = allowed(entry)?;
+            let key = destination.target.clone();
+            if destinations.insert(key, destination).is_some() {
+                return Err("duplicate TCP destination".into());
+            }
+        }
+        if let Some(issuer) = &issuer {
+            check_issuer(issuer, secret, &destinations)?;
+        }
+        Ok(Policy {
+            destinations,
+            origins: origins.into_iter().collect(),
+            key,
+            issuer,
+            limits,
+        })
+    }
+
+    /// The effective open policy, in the TypeScript server's order: token, subject admission,
+    /// canonical request, token scope, allowlist, then resolution. A denial carries whatever it
+    /// had learned, for the denial log.
+    pub async fn authorize<R: Resolve>(
+        &self,
+        admissions: &Admissions,
+        resolver: &R,
+        open: &OpenRequest<'_>,
+    ) -> Result<Authorized, Denied> {
+        let claims = token::verify(&self.key, open.token, open.now_seconds)
+            .map_err(|_| Denied::new(TcpErrorCode::RelayAuth))?;
+        let subject = token::subject(&claims, open.token);
+        let deny = |code| Denied {
+            code,
+            subject: Some(subject.clone()),
+            destination: None,
+        };
+        let admission = admissions
+            .subject(&subject, open.now_ms)
+            .map_err(|_| deny(TcpErrorCode::Limit))?;
+        let requested = canonical_destination(open.host, open.port)
+            .map_err(|_| deny(TcpErrorCode::DestinationDenied))?;
+        let deny = |code| Denied {
+            code,
+            subject: Some(subject.clone()),
+            destination: Some(requested.clone()),
+        };
+        let in_scope = claims
+            .dst
+            .as_ref()
+            .is_none_or(|scope| scope.contains(&requested));
+        if !in_scope {
+            return Err(deny(TcpErrorCode::RelayAuth));
+        }
+        let entry = self
+            .destinations
+            .get(&requested)
+            .ok_or_else(|| deny(TcpErrorCode::DestinationDenied))?;
+        let peer = resolve_destination(entry, resolver).await.map_err(deny)?;
+        Ok(Authorized {
+            subject,
+            destination: requested,
+            peer,
+            admission,
+        })
+    }
+}
+
+fn allowed(entry: DestinationEntry) -> Result<Destination, String> {
+    let override_numeric = entry.connect.as_ref().is_none_or(|c| c.ip().is_some());
+    if !override_numeric {
+        return Err("TCP overrides must be numeric addresses".into());
+    }
+    let mail = MAIL_PORTS.contains(&entry.target.port)
+        || entry
+            .connect
+            .as_ref()
+            .is_some_and(|c| MAIL_PORTS.contains(&c.port));
+    if mail && !entry.allow_mail {
+        return Err("Mail ports (25, 465, 587) require allowMail".into());
+    }
+    Ok(Destination {
+        target: entry.target,
+        connect: entry.connect,
+    })
+}
+
+fn check_issuer(
+    issuer: &Issuer,
+    secret: &[u8],
+    destinations: &HashMap<Target, Destination>,
+) -> Result<(), String> {
+    if issuer.credential.as_bytes() == secret {
+        return Err("the issuer credential and the TCP token secret must be distinct".into());
+    }
+    let length = issuer.credential.len();
+    if !(32..=4096).contains(&length) || !crate::js::printable(&issuer.credential) {
+        return Err("the issuer credential must be 32 to 4096 printable ASCII characters".into());
+    }
+    if !(1..=86_400).contains(&issuer.ttl_seconds) {
+        return Err("tcp.issuer.ttlSeconds must be an integer from 1 through 86400".into());
+    }
+    if issuer
+        .destinations
+        .iter()
+        .any(|target| !destinations.contains_key(target))
+    {
+        return Err("the issuer scope exceeds the TCP allowlist".into());
+    }
+    Ok(())
+}
+
+/// The policy-relevant fields of an open header.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRequest<'a> {
+    pub token: &'a str,
+    pub host: &'a str,
+    /// The header's `port`, narrowed by [`crate::js::safe_integer`].
+    pub port: Option<i64>,
+    /// Unix seconds, for token expiry.
+    pub now_seconds: i64,
+    /// Monotonic milliseconds, for the per-minute admission window.
+    pub now_ms: u64,
+}
+
+/// An admitted open. Dropping it releases the subject admission.
+#[derive(Debug)]
+pub struct Authorized {
+    pub subject: String,
+    pub destination: Target,
+    pub peer: SocketAddr,
+    pub admission: SubjectAdmission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Denied {
+    pub code: TcpErrorCode,
+    pub subject: Option<String>,
+    pub destination: Option<Target>,
+}
+
+impl Denied {
+    fn new(code: TcpErrorCode) -> Denied {
+        Denied {
+            code,
+            subject: None,
+            destination: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::{Answer, Family};
+    use serde_json::json;
+
+    const SECRET: [u8; 32] = [3; 32];
+
+    struct Public;
+
+    impl Resolve for Public {
+        async fn lookup(&self, _: &str, family: Family) -> Answer {
+            match family {
+                Family::V4 => Answer::Complete(vec!["8.8.8.8".parse().unwrap()]),
+                Family::V6 => Answer::Complete(Vec::new()),
+            }
+        }
+    }
+
+    fn target(host: &str, port: u16) -> Target {
+        Target {
+            host: host.into(),
+            port,
+        }
+    }
+
+    fn entry(host: &str, port: u16) -> DestinationEntry {
+        DestinationEntry {
+            target: target(host, port),
+            connect: None,
+            allow_mail: false,
+        }
+    }
+
+    fn policy(entries: Vec<DestinationEntry>) -> Policy {
+        Policy::new(&SECRET, entries, None, Limits::default(), Vec::new()).unwrap()
+    }
+
+    fn token(claims: serde_json::Value) -> String {
+        token::mint(&TokenKey::new(&SECRET).unwrap(), &claims, 100).unwrap()
+    }
+
+    async fn open(
+        policy: &Policy,
+        admissions: &Admissions,
+        token: &str,
+        host: &str,
+    ) -> Result<Authorized, Denied> {
+        let request = OpenRequest {
+            token,
+            host,
+            port: Some(5432),
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        policy.authorize(admissions, &Public, &request).await
+    }
+
+    #[test]
+    fn mail_ports_need_permission_on_either_side() {
+        for port in MAIL_PORTS {
+            assert!(
+                Policy::new(
+                    &SECRET,
+                    vec![entry("mail.example", port)],
+                    None,
+                    Limits::default(),
+                    vec![]
+                )
+                .is_err()
+            );
+            let overridden = DestinationEntry {
+                connect: Some(target("127.0.0.1", port)),
+                ..entry("db.example", 5432)
+            };
+            assert!(
+                Policy::new(&SECRET, vec![overridden], None, Limits::default(), vec![]).is_err()
+            );
+            let allowed = DestinationEntry {
+                allow_mail: true,
+                ..entry("mail.example", port)
+            };
+            assert_eq!(policy(vec![allowed]).destinations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn overrides_are_numeric_and_keys_unique() {
+        let named = DestinationEntry {
+            connect: Some(target("db.example", 5432)),
+            ..entry("db.example", 5432)
+        };
+        assert!(Policy::new(&SECRET, vec![named], None, Limits::default(), vec![]).is_err());
+        let twice = vec![entry("db.example", 5432), entry("db.example", 5432)];
+        assert!(Policy::new(&SECRET, twice, None, Limits::default(), vec![]).is_err());
+        assert!(Policy::new(&[0; 31], vec![], None, Limits::default(), vec![]).is_err());
+    }
+
+    #[test]
+    fn issuer_scope_and_credential() {
+        let issuer = |credential: &str, destinations| Issuer {
+            credential: credential.into(),
+            ttl_seconds: 10,
+            destinations,
+        };
+        let entries = || vec![entry("db.example", 5432)];
+        let wide = issuer(&"a".repeat(32), vec![target("other.example", 5432)]);
+        assert!(Policy::new(&SECRET, entries(), Some(wide), Limits::default(), vec![]).is_err());
+        let same = issuer(std::str::from_utf8(&[b'a'; 32]).unwrap(), vec![]);
+        assert!(
+            Policy::new(
+                &[b'a'; 32],
+                entries(),
+                Some(same),
+                Limits::default(),
+                vec![]
+            )
+            .is_err()
+        );
+        let short = issuer(&"a".repeat(31), vec![]);
+        assert!(Policy::new(&SECRET, entries(), Some(short), Limits::default(), vec![]).is_err());
+        let good = issuer(&"a".repeat(32), vec![target("db.example", 5432)]);
+        assert!(Policy::new(&SECRET, entries(), Some(good), Limits::default(), vec![]).is_ok());
+    }
+
+    #[test]
+    fn limits_follow_the_published_ranges() {
+        let mut limits = Limits::default();
+        for value in [Some(0), Some(-1), None, Some(1 << 32)] {
+            assert!(limits.set("maxConnections", value).is_err());
+        }
+        assert!(limits.set("idleTimeoutMs", Some(0)).is_ok());
+        limits.window_bytes = MAX_WINDOW_BYTES + 1;
+        assert!(limits.check_protocol().is_err());
+        limits = Limits {
+            max_open_bytes: MAX_OPEN_BYTES + 1,
+            ..Limits::default()
+        };
+        assert!(limits.check_protocol().is_err());
+    }
+
+    #[tokio::test]
+    async fn authorize_checks_in_order() {
+        let policy = policy(vec![entry("db.example", 5432)]);
+        let admissions = Admissions::new(&policy.limits);
+        let granted = open(
+            &policy,
+            &admissions,
+            &token(json!({ "exp": 200, "sub": "s" })),
+            "DB.example.",
+        )
+        .await
+        .unwrap();
+        assert_eq!(granted.peer.to_string(), "8.8.8.8:5432");
+        assert_eq!(granted.destination, target("db.example", 5432));
+        drop(granted);
+
+        let bad = open(&policy, &admissions, "v1.x.y", "db.example")
+            .await
+            .unwrap_err();
+        assert_eq!(bad, Denied::new(TcpErrorCode::RelayAuth));
+
+        let scoped = token(
+            json!({ "exp": 200, "sub": "s", "dst": [{ "host": "other.example", "port": 5432 }] }),
+        );
+        let denied = open(&policy, &admissions, &scoped, "db.example")
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, TcpErrorCode::RelayAuth);
+        assert_eq!(denied.destination, Some(target("db.example", 5432)));
+
+        let any = token(json!({ "exp": 200, "sub": "s" }));
+        let unlisted = open(&policy, &admissions, &any, "other.example")
+            .await
+            .unwrap_err();
+        assert_eq!(unlisted.code, TcpErrorCode::DestinationDenied);
+        let ambiguous = open(&policy, &admissions, &any, "127.1").await.unwrap_err();
+        assert_eq!(ambiguous.code, TcpErrorCode::DestinationDenied);
+        assert_eq!(ambiguous.destination, None);
+        // Every denial released its subject admission.
+        assert_eq!(admissions.counts().subjects, 1);
+        assert_eq!(admissions.counts().active, 0);
+    }
+
+    #[tokio::test]
+    async fn unnamed_tokens_share_a_hash_subject() {
+        let limits = Limits {
+            max_connections_per_subject: 1,
+            ..Limits::default()
+        };
+        let policy = Policy::new(
+            &SECRET,
+            vec![entry("db.example", 5432)],
+            None,
+            limits,
+            vec![],
+        )
+        .unwrap();
+        let admissions = Admissions::new(&policy.limits);
+        let unnamed = token(json!({ "exp": 200 }));
+        let held = open(&policy, &admissions, &unnamed, "db.example")
+            .await
+            .unwrap();
+        let second = open(&policy, &admissions, &unnamed, "db.example")
+            .await
+            .unwrap_err();
+        assert_eq!(second.code, TcpErrorCode::Limit);
+        assert_eq!(second.subject.as_deref(), Some(held.subject.as_str()));
+    }
+}

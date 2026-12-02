@@ -1691,7 +1691,7 @@ jobs:
 
   gate:
     name: Complete CI gate
-    needs: [core, browser]
+    needs: [core, browser, relay-server]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1701,13 +1701,97 @@ jobs:
         run: |
           echo '::error::Mark this PR ready for review to run the required checks.'
           exit 1
-      - name: Require core and browser gates
+      - name: Require core, browser and relay-server gates
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
         env:
           CORE: ${{ needs.core.result }}
           BROWSER: ${{ needs.browser.result }}
+          RELAY_SERVER: ${{ needs.relay-server.result }}
         run: |
-          if [[ "$CORE" != success || "$BROWSER" != success ]]; then
-            echo "::error::Complete CI requires core ($CORE) and browser ($BROWSER) to succeed."
+          if [[ "$CORE" != success || "$BROWSER" != success || "$RELAY_SERVER" != success ]]; then
+            echo "::error::Complete CI requires core ($CORE), browser ($BROWSER) and relay-server ($RELAY_SERVER) to succeed."
             exit 1
           fi
+
+  relay-server:
+    name: Native relay server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: paths
+        continue-on-error: true
+        with:
+          base: ${{ github.ref }}
+          filters: |
+            server:
+              - ".github/workflows/ci.yml"
+              - ".github/actions/release-downloads/**"
+              - ".github/actions/save-release-downloads/**"
+              - ".github/actions/setup-tools/**"
+              - "tools/ci-*.ts"
+              - "packages/waffle-relay/server/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
+              - "packages/waffle-relay/conformance/vectors/**"
+      - name: Select relay server checks
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PATHS_OUTCOME: ${{ steps.paths.outcome }}
+          P_SERVER: ${{ steps.paths.outputs.server }}
+        run: |
+          set -euo pipefail
+          server=false
+          if [[ "$EVENT_NAME" == workflow_dispatch || "$PATHS_OUTCOME" != success || "$P_SERVER" == true ]]; then
+            server=true
+          fi
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust toolchain and relay server build
+        if: steps.select.outputs.server == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/waffle-relay/server/target
+          key: ${{ runner.os }}-${{ runner.arch }}-relay-server-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/**/*.rs') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-relay-server-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.select.outputs.server == 'true'
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          components: clippy,rustfmt
+      - uses: ./.github/actions/release-downloads
+        if: steps.select.outputs.server == 'true'
+      - uses: ./.github/actions/setup-tools
+        if: steps.select.outputs.server == 'true'
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Format, lint and test the relay server
+        if: steps.select.outputs.server == 'true'
+        working-directory: packages/waffle-relay/server
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Build the static musl binary once
+        if: steps.select.outputs.server == 'true'
+        id: binary
+        run: |
+          set -euo pipefail
+          binary=$(bun packages/waffle-relay/scripts/build-server.ts --target x86_64-unknown-linux-musl)
+          file "$binary" | tee /dev/stderr | grep -q "static"
+          echo "path=$binary" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.select.outputs.server == 'true'
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ steps.binary.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: ./.github/actions/save-release-downloads
+        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''

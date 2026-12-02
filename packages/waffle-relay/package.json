@@ -67,6 +67,7 @@
     "prepack": "bun run build",
     "pack:check": "bun scripts/pack-check.ts",
     "size": "bun scripts/size.ts",
+    "server:build": "bun scripts/build-server.ts",
     "test:worker": "bun scripts/test-worker.ts",
     "test:webtransport": "bun tests/tcp-webtransport-fixture.ts && node tests/tcp-webtransport-fixture.ts",
     "test:install": "bun scripts/install-check.ts"

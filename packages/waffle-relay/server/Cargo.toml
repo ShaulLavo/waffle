@@ -1,0 +1,39 @@
+[package]
+name = "waffle-relay-server"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "Native Waffle relay server"
+publish = false
+
+[[bin]]
+name = "waffle-relay"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.4"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+hmac = "0.13"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "io-util", "io-std"] }
+url = "2.5"
+
+[dev-dependencies]
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+proptest = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "unwind"
