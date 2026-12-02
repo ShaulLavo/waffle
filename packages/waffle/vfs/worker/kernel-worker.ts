@@ -9,12 +9,6 @@ import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
-import {
-  TakeoverCoordinator,
-  WORKSPACE_TAKEOVER_CHANNEL,
-  broadcastCoordination,
-  type CoordinationChannel,
-} from "../ownership/takeover.js";
 import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
@@ -65,6 +59,7 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
+import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_GUEST_UID = 1000;
@@ -85,12 +80,6 @@ interface WorkerMessageScope {
 
 /** Write and search rights are judged here; the publish already refused a read-only mount. */
 const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
-
-interface MountedDiskHandle {
-  readonly workspace: string;
-  readonly driver: DiskfsDriver;
-  readonly closeDisk: () => Promise<void>;
-}
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
 interface OpenedDisk {
@@ -345,15 +334,7 @@ export class VfsKernelWorkerHost {
   private readonly lifetime = new AbortController();
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
-  private takeover:
-    | { readonly coordinator: TakeoverCoordinator; readonly channel: CoordinationChannel }
-    | undefined;
-  /** Another owner took a workspace over: every later request is refused. */
-  private takenOver = false;
-  /** The one retirement every concurrent takeover request joins, and the workspaces it holds. */
-  private takeoverRetirement:
-    | { readonly workspaces: Set<string>; readonly receipts: Promise<Map<string, CommitReceipt>> }
-    | undefined;
+  private takeover: WorkspaceTakeover | undefined;
   private readonly hostWatches = new Map<number, AbortController>();
   private nextHostWatchId = 1;
   private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
@@ -445,7 +426,7 @@ export class VfsKernelWorkerHost {
     if (!this.initialized || this.disposed) {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
-    if (this.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
+    if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
     if (req.type === "drain") {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
@@ -983,87 +964,26 @@ export class VfsKernelWorkerHost {
 
   /** Answer `workspaces.requestTakeover` for every workspace this kernel mounts. */
   private serveTakeover(): void {
-    if (this.takeover) return;
-    const channel = broadcastCoordination(WORKSPACE_TAKEOVER_CHANNEL);
-    if (!channel) return;
-    const coordinator = new TakeoverCoordinator(channel);
-    coordinator.registerOwner({
-      ownerId: crypto.randomUUID(),
-      ownsVolume: (volume) => this.ownsWorkspace(volume),
-      drainAndRelease: (volume) => this.releaseForTakeover(volume),
+    this.takeover ??= WorkspaceTakeover.serve({
+      ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
+      quiesce: () => this.quiesceForTakeover(),
+      resume: () => {
+        this.takeoverLockWaits = new AbortController();
+        this.dispatcher.sealAdmission(false);
+      },
+      closeDisks: () => this.closeForTakeover(),
+      reportLost: (message) => this.reportOwnerLost(message),
     });
-    this.takeover = { coordinator, channel };
   }
 
-  /** Mounted and detached-but-open volumes: both hold their workspace lock. */
-  private ownedDisks(): MountedDiskHandle[] {
-    return this.mountedDisks.concat(Array.from(this.retiringDisks.keys()));
-  }
-
-  private ownsWorkspace(workspace: string): boolean {
-    const retiring = this.takeoverRetirement?.workspaces;
-    if (retiring) return retiring.has(workspace);
-    return this.ownedDisks().some((disk) => disk.workspace === workspace);
-  }
-
-  /**
-   * Another owner asked for `workspace`. Losing one workspace retires this whole runtime, so
-   * concurrent requests join one retirement and each gets its own workspace's last commit.
-   * A failed retirement is forgotten, so a later request tries again.
-   */
-  private async releaseForTakeover(workspace: string): Promise<CommitReceipt> {
-    if (!this.takeoverRetirement) {
-      const workspaces = new Set(this.ownedDisks().map((disk) => disk.workspace));
-      const receipts = this.retireForTakeover(workspace, workspaces);
-      this.takeoverRetirement = { workspaces, receipts };
-    }
-    const receipt = (await this.takeoverRetirement.receipts).get(workspace);
-    if (!receipt) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not open here`);
-    return receipt;
-  }
-
-  /**
-   * Fence every way in first: page requests, guest lanes and RuntimeView ports. Then unwind
-   * what waits on others (workspace locks, blocked guest calls), settle what was admitted,
-   * commit every disk, mounted or detached, and close them all before reporting the loss. A
-   * failed commit keeps every workspace and reopens admission; revoked views stay revoked.
-   * Once closed, this runtime owns nothing in `retiring` and stays silent to later requests.
-   */
-  private async retireForTakeover(
-    workspace: string,
-    retiring: Set<string>,
-  ): Promise<Map<string, CommitReceipt>> {
-    this.takenOver = true;
+  /** Revoked views stay revoked even when the takeover's commit then fails. */
+  private async quiesceForTakeover(): Promise<void> {
     this.dispatcher.sealAdmission(true);
-    let receipts: Map<string, CommitReceipt>;
-    try {
-      receipts = await this.commitForTakeover();
-    } catch (error) {
-      this.takenOver = false;
-      this.takeoverRetirement = undefined;
-      this.takeoverLockWaits = new AbortController();
-      this.dispatcher.sealAdmission(false);
-      throw error;
-    }
-    const failures = await this.closeForTakeover();
-    retiring.clear();
-    this.reportOwnerLost(`Workspace ${workspace} was taken over by another owner`);
-    if (failures.length > 0) throw new AggregateError(failures, "Closing workspaces failed");
-    return receipts;
-  }
-
-  private async commitForTakeover(): Promise<Map<string, CommitReceipt>> {
     await this.viewHost.revokeAll();
     await this.remote.closeWatches();
     this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"));
     this.dispatcher.interruptActiveRequests();
     await this.joinAdmitted();
-    const receipts = new Map<string, CommitReceipt>();
-    for (const mounted of this.ownedDisks()) {
-      if (mounted.driver.isReleased) continue;
-      receipts.set(mounted.workspace, await mounted.driver.sync(0n));
-    }
-    return receipts;
   }
 
   /**
@@ -1620,14 +1540,15 @@ export class VfsKernelWorkerHost {
     for (const ac of this.hostWatches.values()) ac.abort();
     this.hostWatches.clear();
     await this.remote.closeWatches();
-    this.takeover?.coordinator.close();
-    this.takeover?.channel.close();
+    // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
+    await this.takeover?.close();
     await attempt(() => this.joinAdmitted());
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());
     await attempt(() => this.dispatcher.close());
-    if (this.initialized) await attempt(() => this.engine.syncAll());
+    // A runtime taken over already committed and closed every disk.
+    if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
     for (const mounted of this.mountedDisks.splice(0).reverse()) {
       await attempt(() => mounted.closeDisk());
     }

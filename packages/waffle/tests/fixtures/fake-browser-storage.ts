@@ -253,7 +253,11 @@ class FakeBroadcastChannel {
     peers.add(this);
     channels.set(name, peers);
   }
+  /** Like a browser's, a closed channel refuses to post. */
   postMessage(data: unknown): void {
+    if (!channels.get(this.name)?.has(this)) {
+      throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
+    }
     const peers = Array.from(channels.get(this.name) ?? []).filter((peer) => peer !== this);
     setTimeout(() => {
       for (const peer of peers) peer.deliver(structuredClone(data));

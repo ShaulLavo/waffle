@@ -167,7 +167,10 @@ function createCatalog(name: string): WorkspaceCatalogStore & {
   };
 }
 
-/** Answer takeover requests for an open session by closing it and reporting its last commit. */
+/**
+ * Answer takeover requests for an open session by closing it and reporting its last commit.
+ * The channel stays open until every joined request's reply is posted on it.
+ */
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
@@ -177,16 +180,26 @@ function serveTakeover(
   if (!channel) return session;
   const coordinator = new TakeoverCoordinator(channel);
   let closing: Promise<void> | undefined;
-  const close = (): Promise<void> =>
+  let closed = false;
+  let retiring: Promise<void> | undefined;
+  const closeSession = (): Promise<void> =>
     (closing ??= session.close().finally(() => {
-      coordinator.close();
-      queueMicrotask(() => channel.close());
+      closed = true;
     }));
+  const retireChannel = (): Promise<void> =>
+    (retiring ??= closeSession()
+      .catch(() => undefined)
+      .then(() => coordinator.answered())
+      .then(() => {
+        coordinator.close();
+        channel.close();
+      }));
   coordinator.registerOwner({
     ownerId: crypto.randomUUID(),
-    ownsVolume: (volume) => volume === session.volume,
+    ownsVolume: (volume) => volume === session.volume && !closed,
     drainAndRelease: async () => {
-      await close();
+      void retireChannel();
+      await closeSession();
       const unsynced: CommitReceipt = {
         kind: "durable",
         volume: session.volume,
@@ -196,7 +209,7 @@ function serveTakeover(
       return lastCommit.get(session.volume) ?? unsynced;
     },
   });
-  return { ...session, close };
+  return { ...session, close: () => closeSession().finally(retireChannel) };
 }
 
 /**

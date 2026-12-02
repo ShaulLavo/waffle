@@ -200,6 +200,8 @@ export class DiskfsDriver implements FilesystemDriver {
   private commitChain: Promise<void> = Promise.resolve();
   private releasing: Promise<void> | undefined;
   private readonly retirement = Promise.withResolvers<void>();
+  /** The durable state `release()` closed on; absent until it committed. */
+  private closedOn: CommitReceipt | undefined;
 
   private constructor(
     disk: ExtentDisk,
@@ -834,6 +836,14 @@ export class DiskfsDriver implements FilesystemDriver {
     return this.released;
   }
 
+  /**
+   * The last commit of a released volume: what a successor finds. Undefined while the volume is
+   * open, or when its final commit failed.
+   */
+  get releaseReceipt(): CommitReceipt | undefined {
+    return this.closedOn;
+  }
+
   /** Resolves once `release()` has closed the disk, whichever reference released it last. */
   whenReleased(): Promise<void> {
     return this.retirement.promise;
@@ -851,7 +861,14 @@ export class DiskfsDriver implements FilesystemDriver {
 
   private async retire(): Promise<void> {
     const flushed = await this.flushBeforeRelease().then(
-      () => undefined,
+      () => {
+        this.closedOn = {
+          kind: "durable",
+          volume: this.volumeId,
+          commit: this.commitSequence,
+          throughMutation: this.committed.mutationSeq,
+        };
+      },
       (error: unknown) => ({ error }),
     );
     this.released = true;
