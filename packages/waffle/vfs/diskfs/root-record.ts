@@ -22,6 +22,8 @@ export interface DiskfsRoots {
   stages: PhysicalRef;
   retiringTrees: PhysicalRef;
   extents: PhysicalRef;
+  freeIntervals: PhysicalRef;
+  reservedIntervals: PhysicalRef;
 }
 
 export interface RootRecord {
@@ -47,6 +49,8 @@ export function createEmptyRoots(): DiskfsRoots {
     stages: NULL_PHYSICAL_REF,
     retiringTrees: NULL_PHYSICAL_REF,
     extents: NULL_PHYSICAL_REF,
+    freeIntervals: NULL_PHYSICAL_REF,
+    reservedIntervals: NULL_PHYSICAL_REF,
   };
 }
 
@@ -94,7 +98,9 @@ export function encodeRootRecord(record: RootRecord): Uint8Array {
   pos = writeRef(view, pos, record.roots.receipts);
   pos = writeRef(view, pos, record.roots.stages);
   pos = writeRef(view, pos, record.roots.retiringTrees);
-  writeRef(view, pos, record.roots.extents);
+  pos = writeRef(view, pos, record.roots.extents);
+  pos = writeRef(view, pos, record.roots.freeIntervals);
+  writeRef(view, pos, record.roots.reservedIntervals);
 
   const checksum = crc32(page, 0, ROOT_CRC_OFFSET);
   view.setUint32(ROOT_CRC_OFFSET, checksum, true);
@@ -142,6 +148,10 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
   const retiringTrees = readRef(view, pos);
   pos = retiringTrees.next;
   const extents = readRef(view, pos);
+  pos = extents.next;
+  const freeIntervals = readRef(view, pos);
+  pos = freeIntervals.next;
+  const reservedIntervals = readRef(view, pos);
 
   const nextIno = view.getBigUint64(16, true);
   const nextIncarnation = view.getBigUint64(24, true);
@@ -171,6 +181,8 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
     stages: stages.ref,
     retiringTrees: retiringTrees.ref,
     extents: extents.ref,
+    freeIntervals: freeIntervals.ref,
+    reservedIntervals: reservedIntervals.ref,
   };
   for (const ref of Object.values(roots)) {
     if (ref.pbn === NULL_PBN) continue;

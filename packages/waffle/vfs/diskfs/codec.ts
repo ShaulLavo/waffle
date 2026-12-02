@@ -87,11 +87,25 @@ export interface ReceiptRecord {
   readonly effect?: "published" | "detached-tree";
 }
 
+export const EXTENT_STATE_ACTIVE = 1;
+export const EXTENT_STATE_RECLAIMING = 2;
+
+export const EXTENT_GROUP_METADATA = 0;
+export const EXTENT_GROUP_DATA = 1;
+
+export type ExtentLocalityGroup = typeof EXTENT_GROUP_METADATA | typeof EXTENT_GROUP_DATA;
+
 export interface ExtentStateRecord {
   readonly extentId: number;
   readonly allocatedBlocks: number;
   readonly liveBlocks: number;
   readonly state: number; // 1 = active, 2 = reclaiming
+  readonly localityGroup?: ExtentLocalityGroup;
+}
+
+export interface FreeIntervalRecord {
+  readonly startPbn: bigint;
+  readonly blockCount: bigint;
 }
 
 export function encodeInode(inode: DiskInode): Uint8Array {
@@ -346,26 +360,52 @@ export function decodeReceipt(bytes: Uint8Array): ReceiptRecord {
 }
 
 export function encodeExtentState(rec: ExtentStateRecord): Uint8Array {
-  const out = new Uint8Array(16);
+  const out = new Uint8Array(20);
   const view = new DataView(out.buffer);
   view.setUint32(0, rec.extentId >>> 0, true);
   view.setUint32(4, rec.allocatedBlocks >>> 0, true);
   view.setUint32(8, rec.liveBlocks >>> 0, true);
   view.setUint32(12, rec.state >>> 0, true);
+  view.setUint32(16, (rec.localityGroup ?? EXTENT_GROUP_METADATA) >>> 0, true);
   return out;
 }
 
 export function decodeExtentState(bytes: Uint8Array): ExtentStateRecord {
-  if (bytes.byteLength !== 16) {
+  if (bytes.byteLength !== 20) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid extent state record length");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const group = view.getUint32(16, true);
+  if (group !== EXTENT_GROUP_METADATA && group !== EXTENT_GROUP_DATA) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Invalid extent locality group");
+  }
   return {
     extentId: view.getUint32(0, true),
     allocatedBlocks: view.getUint32(4, true),
     liveBlocks: view.getUint32(8, true),
     state: view.getUint32(12, true),
+    localityGroup: group,
   };
+}
+
+export function encodeFreeIntervalCount(blockCount: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, blockCount, true);
+  return out;
+}
+
+export function decodeFreeIntervalCount(bytes: Uint8Array): bigint {
+  if (bytes.byteLength !== 8) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Invalid free interval record length");
+  }
+  const count = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(
+    0,
+    true,
+  );
+  if (count === 0n) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Zero-length free interval record");
+  }
+  return count;
 }
 
 /** Verify a raw 4 KiB data block against its parent FileBlockRecord CRC-32. */

@@ -53,5 +53,32 @@ export {
   type OpfsIoRequest,
   type OpfsIoResponse,
 } from "./opfs-io-worker.js";
+export {
+  DiskfsAllocator,
+  type AllocateBlockOptions,
+  type AllocatorSnapshot,
+  type GcUniverseSnapshot,
+} from "./allocator.js";
+export {
+  EXTENT_GROUP_DATA,
+  EXTENT_GROUP_METADATA,
+  EXTENT_STATE_ACTIVE,
+  EXTENT_STATE_RECLAIMING,
+  type ExtentLocalityGroup,
+  type ExtentStateRecord,
+  type FreeIntervalRecord,
+  type ReceiptRecord,
+} from "./codec.js";
+export {
+  compactSparseExtents,
+  type CompactionOptions,
+  type CompactionResult,
+} from "./compaction.js";
+export {
+  PagedMarkSet,
+  resumeReclaimingExtents,
+  runBoundedTracingGc,
+  type GcMetrics,
+  type GcOptions,
+} from "./gc.js";
 export { DiskfsDriver, type DiskfsOpenOptions, type FileStageHandle } from "./engine.js";
-export { type ReceiptRecord } from "./codec.js";

@@ -47,6 +47,7 @@ export interface DiskFaultConfig {
   failMetaFlush?: boolean;
   dropExtentAfterPublish?: number;
   quotaExceededBlocks?: number;
+  failReclaimExtent?: number;
 }
 
 /**
@@ -256,6 +257,10 @@ export class FaultingMemoryDisk implements ExtentDisk {
 
   async reclaimExtent(extent: number): Promise<void> {
     this.assertWritable();
+    if (this.faults.failReclaimExtent === extent) {
+      this.faults.failReclaimExtent = undefined;
+      throw new VfsErrnoError(Errno.EIO, `Injected reclaim failure for e${extent}`);
+    }
     this.durableExtents.delete(extent);
     this.pendingExtents.delete(extent);
     this.provisionedDurable.delete(extent);
@@ -299,6 +304,16 @@ export class FaultingMemoryDisk implements ExtentDisk {
     next.durableMeta[0] = new Uint8Array(this.durableMeta[0]);
     next.durableMeta[1] = new Uint8Array(this.durableMeta[1]);
     return next;
+  }
+
+  /** List all durable extent IDs currently present on disk. */
+  listDurableExtentIds(): number[] {
+    return Array.from(this.provisionedDurable).sort((a, b) => a - b);
+  }
+
+  /** Count durable 4 KiB blocks stored inside one extent. */
+  durableBlockCountInExtent(extent: number): number {
+    return this.durableExtents.get(extent)?.size ?? 0;
   }
 
   /** Count total durable blocks stored across all extents. */
