@@ -1325,14 +1325,20 @@ function createSerializedReaddirIterator(
       innerIter = inner.readdir(path, options)[Symbol.asyncIterator]();
       openIterators.add(innerIter);
     }
+    let step: IteratorResult<readonly DirectoryEntry[]>;
     try {
-      const step = await innerIter.next();
-      if (step.done || closed) await detachAndCloseInner();
-      return closed ? { value: undefined, done: true } : step;
+      step = await innerIter.next();
     } catch (err) {
+      closed = true;
       await detachAndCloseInner();
       throw err;
     }
+    if (step.done || closed) {
+      closed = true;
+      await detachAndCloseInner();
+      return { value: undefined, done: true };
+    }
+    return step;
   };
   const closeIter = async (): Promise<IteratorResult<readonly DirectoryEntry[]>> => {
     closed = true;
