@@ -160,7 +160,7 @@ async function qualifyBackend(
     try {
       const offlinePage = await context.newPage();
       offlinePage.setDefaultTimeout(60_000);
-      await offlinePage.goto(origin, { waitUntil: "load" });
+      await navigateTestPage(offlinePage, origin, { waitUntil: "load" });
       offline = await offlinePage.evaluate(runInPage, {
         backend,
         volumeName,
