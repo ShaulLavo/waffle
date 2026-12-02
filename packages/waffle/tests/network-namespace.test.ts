@@ -88,6 +88,8 @@ test("namespace routes independent rings with duplex HTTP, identity and half-clo
       "POST /render?x=1 HTTP/1.1\r\nHost: localhost:32123\r\nContent-Length: 7\r\n\r\npayload";
     expect(client.write(conn, bytes(request))).toBe(request.length);
     expect(client.shutdown(conn)).toBe(OK);
+    expect(client.write(conn, bytes("late"))).toBe(ERROR);
+    expect(JSON.parse(String(client.error(conn))).code).toBe("EPIPE");
     expect(
       text(
         await until(
