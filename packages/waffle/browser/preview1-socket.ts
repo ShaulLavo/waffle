@@ -10,7 +10,7 @@ import {
 } from "../core/rights.js";
 import type { DescriptorTable, Readiness, Stream } from "../core/descriptors.js";
 import { NetHost } from "./net/host.js";
-import { AGAIN, BADF, type NetRequest } from "./net/protocol.js";
+import { AGAIN, BADF, UNSUPPORTED, type NetRequest } from "./net/protocol.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
 import {
   reflectApply,
@@ -23,6 +23,7 @@ import {
 
 const EAGAIN = 6;
 const EPIPE = 64;
+const NOTSUP = 58;
 const codes: Record<string, number> = {
   EACCES: 2,
   EADDRINUSE: 3,
@@ -166,11 +167,12 @@ class SocketStream implements Stream {
     this.checkActive();
     if (this.closed) return -8;
     if (this.initialError) return -this.initialError;
-    if (how & 1) this.host.shutdownRead(this.handle);
+    // SHUT_WR first: an external stream rejects it before either direction changes.
     if (how & 2) {
+      if (this.host.shutdown(this.handle) === UNSUPPORTED) return -NOTSUP;
       this.writeEnded = true;
-      this.host.shutdown(this.handle);
     }
+    if (how & 1) this.host.shutdownRead(this.handle);
     return 0;
   }
   close(): void {

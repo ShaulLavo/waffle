@@ -201,9 +201,9 @@ export class NetHelper {
         this.outbound.get(req.id)?.consumed(req.bytes);
         return;
       case "shutdown":
+        // External streams reject SHUT_WR in NetHost before any request is sent.
         if (this.sockets.has(req.id)) this.sockets.get(req.id)!.shutdown();
-        else if (this.outbound.has(req.id)) this.outbound.get(req.id)!.shutdown();
-        else this.close(req.id);
+        else if (!this.outbound.has(req.id)) this.close(req.id);
         return;
       case "write":
         this.connections.get(req.id)?.data(req.data);

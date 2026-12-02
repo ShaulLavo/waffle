@@ -10,10 +10,14 @@ export interface NetOutboundTarget {
 export interface NetOutboundStream {
   /** EOF is the peer's FIN. Errors reset the connection. Supply bounded, pull-driven chunks. */
   readonly readable: ReadableStream<Uint8Array>;
-  /** close() sends our FIN after queued bytes; abort() resets the connection. */
+  /** close() is the guest's final close after queued bytes; abort() resets the connection. */
   readonly writable: WritableStream<Uint8Array>;
-  /** Actual remote endpoint chosen by the connector. */
-  readonly remote: PeerAddr;
+  /**
+   * Remote endpoint the connector knows: the numeric target, or the address the connector dialed.
+   * `null` when an external proxy resolved a hostname and reported no address; address queries
+   * then return ENOTSUP. Never substitute an unrelated DNS answer.
+   */
+  readonly remote: PeerAddr | null;
 }
 
 /** Page-owned capability. Honor abort during opening and after open to release underlying I/O. */

@@ -28,7 +28,6 @@ export class OutboundSocket {
   private wake: (() => void) | undefined;
   private queued = 0;
   private blocked = false;
-  private writeEnded = false;
 
   constructor(
     private readonly id: number,
@@ -50,8 +49,8 @@ export class OutboundSocket {
       resetStream(stream);
       return;
     }
-    const peer = { ...stream.remote };
-    if (!isPeerAddr(peer)) {
+    const peer = stream.remote === null ? null : { ...stream.remote };
+    if (peer !== null && !isPeerAddr(peer)) {
       resetStream(stream);
       throw new TypeError("Outbound connector returned an invalid remote address");
     }
@@ -66,7 +65,7 @@ export class OutboundSocket {
     }
     const io: OpenStream = { reader, writer };
     this.state = { kind: "opening", io };
-    const local: PeerAddr = {
+    const local: PeerAddr | null = peer && {
       address: peer.family === "IPv6" ? "::" : "0.0.0.0",
       family: peer.family,
       port: 0,
@@ -74,7 +73,6 @@ export class OutboundSocket {
     await this.ring.write(this.id, Kind.Open, json({ local, peer }));
     if (this.state.kind !== "opening") return;
     this.state = { kind: "open", io };
-    if (this.writeEnded) void this.finishWrite(io).catch((error) => this.fail(error));
     void this.read(io).catch((error) => this.fail(error));
   }
 
@@ -115,14 +113,14 @@ export class OutboundSocket {
   }
 
   writableNow(): boolean {
-    return this.state.kind === "open" && !this.writeEnded && this.queued < WINDOW;
+    return this.state.kind === "open" && this.queued < WINDOW;
   }
 
   write(bytes: Uint8Array): number {
     const state = this.state;
     if (state.kind === "connecting" || state.kind === "opening") return AGAIN;
     if (state.kind === "failed") return TCP_RESET;
-    if (state.kind !== "open" || this.writeEnded) return TCP_PIPE;
+    if (state.kind !== "open") return TCP_PIPE;
     const count = Math.min(bytes.length, WINDOW - this.queued);
     if (count === 0 && bytes.length > 0) {
       this.blocked = true;
@@ -142,16 +140,9 @@ export class OutboundSocket {
 
   private settled(bytes: number): void {
     this.queued -= bytes;
-    if (this.state.kind !== "open" || !this.blocked || this.writeEnded) return;
+    if (this.state.kind !== "open" || !this.blocked) return;
     this.blocked = false;
     void this.ring.write(this.id, Kind.Writable);
-  }
-
-  shutdown(): void {
-    if (this.writeEnded) return;
-    this.writeEnded = true;
-    if (this.state.kind === "open")
-      void this.finishWrite(this.state.io).catch((error) => this.fail(error));
   }
 
   private finishWrite(io: OpenStream): Promise<void> {
@@ -166,7 +157,6 @@ export class OutboundSocket {
     if (state.kind === "connecting" || state.kind === "opening" || state.kind === "failed")
       return this.reset();
     this.state = { kind: "closing", io: state.io };
-    this.writeEnded = true;
     this.wakeReader();
     void this.drainClose(state.io);
   }
@@ -239,7 +229,9 @@ const CODES = new Set([
 ]);
 
 function connectError(error: unknown, target: NetOutboundTarget, opened: boolean): NetError {
-  const code = !opened && error instanceof Error && "code" in error ? error.code : undefined;
+  // Optimistic open (external-proxy profile): a destination failure reported after Open keeps
+  // its connector code, so the guest sees ECONNREFUSED rather than a generic reset.
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
   const mapped = typeof code === "string" && CODES.has(code) ? code : "ECONNRESET";
   return {
     name: "Error",

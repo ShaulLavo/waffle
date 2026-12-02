@@ -77,6 +77,8 @@ interface ConnHandle extends NetworkByteStream {
   pipe: number | null;
   writeEnded?: boolean;
   readEnded?: boolean;
+  /** External-proxy stream (ADR 006 profile): no directional shutdown, peer may be unavailable. */
+  external?: boolean;
 }
 
 type Handle = FetchHandle | LookupHandle | ListenerHandle | ConnHandle;
@@ -117,6 +119,7 @@ export class NetHost {
   private disposed = false;
   private seenGeneration: number;
   private lastError: NetError | null = null;
+  private callError: { readonly handle: number; readonly error: NetError } | null = null;
   /** Something changed without a ring record (a local pipe write or close): `poll` must not sleep. */
   private localNews = false;
   private readonly notificationSinks = new SetConstructor<Int32Array>();
@@ -438,6 +441,13 @@ export class NetHost {
   shutdown(handle: number): number {
     const h = this.handles.get(handle);
     if (h?.kind !== "conn") return BADF;
+    // Checked before any state change: the external proxy closes whole streams only.
+    if (h.external)
+      return this.unsupported(
+        handle,
+        "shutdown",
+        "write-side shutdown is not available on external streams",
+      );
     if (h.writeEnded) return OK;
     h.writeEnded = true;
     if (h.pipe === null)
@@ -453,6 +463,12 @@ export class NetHost {
   localAddr(handle: number): string | number {
     this.drain();
     const h = this.handles.get(handle);
+    if (h?.kind === "conn" && h.external && !h.connecting && !h.peer)
+      return this.unsupported(
+        handle,
+        "getsockname",
+        "local address is unavailable for a hostname target",
+      );
     if (h?.kind === "conn" && (h.connecting || !h.peer))
       return this.fail({ name: "Error", message: "socket is not connected", code: "ENOTCONN" });
     if (h?.kind !== "conn" && h?.kind !== "listener") return BADF;
@@ -674,6 +690,7 @@ export class NetHost {
       local: { address: "0.0.0.0", family: "IPv4", port: 0 },
       peer: null,
       connecting: status === TCP_PENDING,
+      external: status === TCP_PENDING,
       pipe: null,
       chunks: [],
       ended: false,
@@ -794,7 +811,8 @@ export class NetHost {
 
   error(handle: number): string | number {
     this.drain();
-    const err = handle === 0 ? this.lastError : (this.handles.get(handle)?.error ?? null);
+    const call = this.callError?.handle === handle ? this.callError.error : null;
+    const err = handle === 0 ? this.lastError : (this.handles.get(handle)?.error ?? call);
     if (handle !== 0 && !this.handles.has(handle)) return BADF;
     return JSON.stringify(err ?? { name: "Error", message: "no error" });
   }
@@ -803,6 +821,12 @@ export class NetHost {
     this.drain();
     const h = this.handles.get(handle);
     if (h?.kind !== "conn") return BADF;
+    if (h.external && !h.connecting && !h.peer)
+      return this.unsupported(
+        handle,
+        "getpeername",
+        "peer address is unavailable for a hostname target",
+      );
     if (h.connecting || !h.peer)
       return this.fail({ name: "Error", message: "socket is not connected", code: "ENOTCONN" });
     return JSON.stringify(h.peer);
@@ -933,10 +957,14 @@ export class NetHost {
   private onOpen(handle: number, payload: Uint8Array): void {
     const h = this.handles.get(handle);
     if (h?.kind !== "conn" || !h.connecting) return;
-    const opened = JSON.parse(decoder.decode(payload)) as { local: SocketAddr; peer: SocketAddr };
-    if (!isPeerAddr(opened.peer) || !isPeerAddr(opened.local, true))
+    const opened = JSON.parse(decoder.decode(payload)) as {
+      local: SocketAddr | null;
+      peer: SocketAddr | null;
+    };
+    const unavailable = opened.peer === null && opened.local === null;
+    if (!unavailable && (!isPeerAddr(opened.peer) || !isPeerAddr(opened.local, true)))
       throw new TypeError("Invalid outbound open record");
-    h.local = opened.local;
+    if (opened.local) h.local = opened.local;
     h.peer = opened.peer;
     h.connecting = false;
     this.news();
@@ -973,6 +1001,14 @@ export class NetHost {
       else stream.chunks[0] = chunk.subarray(count);
     }
     return out;
+  }
+
+  /** A per-call failure on an open handle; it is not the socket's sticky error. */
+  private unsupported(handle: number, syscall: string, message: string): number {
+    const error = { name: "Error", message, code: "ENOTSUP", syscall };
+    this.lastError = error;
+    this.callError = { handle, error };
+    return UNSUPPORTED;
   }
 
   private fail(err: NetError): number {
