@@ -51,7 +51,6 @@ import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
   BLOCKS_PER_EXTENT,
-  CorruptDiskError,
   EXTENT_SIZE,
   FORMAT_MAJOR_V1,
   LifecycleState,
@@ -62,8 +61,6 @@ import {
   SUPPORTED_RO_COMPAT_FEATURES,
   bytesToUuid,
   encodeSuperblockSlot,
-  isAllZeroBytes,
-  selectSuperblock,
   unpackPbn,
   type PhysicalRef,
   type SuperblockEnvelope,
@@ -93,6 +90,7 @@ import {
   applyDiskfsReplaceContent,
   applyDiskfsReplaceSymlinkWithReceipt,
   applyDiskfsUnpublishSealedTree,
+  bootstrapDiskfsVolume,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicOpResult,
   type DiskfsPublishTreeOptions,
@@ -100,14 +98,7 @@ import {
   type DiskfsReplaceSymlinkOptions,
   type DiskfsUnpublishTreeOptions,
 } from "./public-ops.js";
-import {
-  cloneRoots,
-  createEmptyRoots,
-  decodeRootRecord,
-  encodeRootRecord,
-  type DiskfsRoots,
-  type RootRecord,
-} from "./root-record.js";
+import { cloneRoots, encodeRootRecord, type DiskfsRoots, type RootRecord } from "./root-record.js";
 import {
   appendToFileStage,
   applyStageCommitMutations,
@@ -181,14 +172,6 @@ function assertValidFileRange(offset: bigint, length: bigint): bigint {
   const end = offset + length;
   if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
   return end;
-}
-
-function randomUuidBytes(): Uint8Array {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  return bytes;
 }
 
 function compareWriteItems(a: ExtentWriteBatchItem, b: ExtentWriteBatchItem): number {
@@ -283,114 +266,31 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Open an existing diskfs volume or format a fresh one when `formatIfEmpty: true`. */
   static async open(disk: ExtentDisk, options: DiskfsOpenOptions = {}): Promise<DiskfsDriver> {
-    const slot0 = new Uint8Array(BLOCK_SIZE);
-    const slot1 = new Uint8Array(BLOCK_SIZE);
-    await disk.readMeta(0, slot0);
-    await disk.readMeta(1, slot1);
-
-    // Spec §6.1: only treat genuinely all-zero slots as empty; corrupt non-empty disks MUST fail CORRUPT_DISK.
-    if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
-      if (!options.formatIfEmpty) {
-        throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
-      }
-      if (disk.readOnly || options.readOnly) {
-        throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
-      }
-      return DiskfsDriver.formatFresh(disk, options);
-    }
-
-    const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
-    const { envelope, activeSlot: slot, forcedReadOnly } = selection;
-    if (envelope.lifecycle !== LifecycleState.ACTIVE) {
-      throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
-    }
-    const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-
-    // Spec §6.1: never silently roll back when the newest valid envelope points to a missing/corrupt root.
-    const rootPage = new Uint8Array(BLOCK_SIZE);
-    try {
-      await disk.read(unpackPbn(envelope.rootRef.pbn), rootPage);
-    } catch (err) {
-      if (err instanceof CorruptDiskError) throw err;
-      throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
-    }
-    const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
-    if (rootRecord.highWaterMark !== envelope.highWaterMark) {
-      throw new CorruptDiskError(
-        "CORRUPT_DISK",
-        "Superblock highWaterMark does not match root record",
+    const boot = await bootstrapDiskfsVolume(disk, options);
+    if (boot.fresh) {
+      const driver = new DiskfsDriver(disk, boot.uuid, 1, 0n, boot.rootRecord, false, options);
+      driver.roots.inodes = await driver.btree.put(
+        driver.roots.inodes,
+        encodeU64Key(KeyTag.INODE, 1n),
+        encodeInode(boot.rootInode),
       );
+      driver.dirty = true;
+      await driver.commitInternal();
+      return driver;
     }
-
     const driver = new DiskfsDriver(
       disk,
-      envelope.uuid,
-      slot,
-      envelope.commitSequence,
-      rootRecord,
-      effectiveReadOnly,
+      boot.uuid,
+      boot.activeSlot,
+      boot.commitSequence,
+      boot.rootRecord,
+      boot.effectiveReadOnly,
       options,
     );
-    await driver.initAllocatorFromRoots(rootRecord);
-
-    if (!effectiveReadOnly) {
+    await driver.initAllocatorFromRoots(boot.rootRecord);
+    if (!boot.effectiveReadOnly) {
       await driver.runCrashRecovery();
     }
-    return driver;
-  }
-
-  private static async formatFresh(
-    disk: ExtentDisk,
-    options: DiskfsOpenOptions,
-  ): Promise<DiskfsDriver> {
-    let uuid: Uint8Array;
-    if (options.expectedUuid) {
-      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
-        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
-      }
-      uuid = new Uint8Array(options.expectedUuid);
-    } else {
-      uuid = randomUuidBytes();
-    }
-    const initialRecord: RootRecord = {
-      version: FORMAT_MAJOR_V1,
-      incarnation: 1n,
-      nextIno: 2n,
-      nextIncarnation: 2n,
-      mutationSeq: 0n,
-      ownerEpoch: 1n,
-      allocatedBlocks: 0n,
-      highWaterMark: 0n,
-      roots: createEmptyRoots(),
-    };
-    const driver = new DiskfsDriver(disk, uuid, 1, 0n, initialRecord, false, options);
-    const now = nowNs();
-    const rootInode: DiskInode = {
-      ino: 1n,
-      generation: 1n,
-      kind: "directory",
-      mode: (options.rootMode ?? 0o755) & 0o7777,
-      uid: options.uid ?? 0,
-      gid: options.gid ?? 0,
-      nlink: 2n,
-      size: 0n,
-      blocks: 0n,
-      atimeNs: now,
-      mtimeNs: now,
-      ctimeNs: now,
-      contentVersion: 1n,
-      metadataVersion: 1n,
-      dirRevision: 1n,
-      inodeSealed: false,
-      treeSealed: false,
-    };
-    driver.roots.inodes = await driver.btree.put(
-      driver.roots.inodes,
-      encodeU64Key(KeyTag.INODE, 1n),
-      encodeInode(rootInode),
-    );
-    driver.dirty = true;
-    await driver.commitInternal();
     return driver;
   }
 

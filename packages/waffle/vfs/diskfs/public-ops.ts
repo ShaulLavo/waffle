@@ -19,6 +19,15 @@ import {
   type DiskInode,
 } from "./codec.js";
 import { Sha256Hasher } from "./crc32.js";
+import type { ExtentDisk } from "./disk.js";
+import {
+  CorruptDiskError,
+  FORMAT_MAJOR_V1,
+  LifecycleState,
+  isAllZeroBytes,
+  selectSuperblock,
+  unpackPbn,
+} from "./format.js";
 import {
   KeyTag,
   decodeDirEntryName,
@@ -28,12 +37,132 @@ import {
   encodeFileBlockPrefix,
   encodeU64Key,
 } from "./keys.js";
+import { createEmptyRoots, decodeRootRecord, type RootRecord } from "./root-record.js";
 import { recordOperationReceipt, type DiskfsStageHost, type FileStageHandle } from "./stages.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
 function nowNs(): bigint {
   return BigInt(Date.now()) * 1_000_000n;
+}
+
+export type VolumeBootstrapResult =
+  | {
+      readonly fresh: true;
+      readonly uuid: Uint8Array;
+      readonly rootRecord: RootRecord;
+      readonly rootInode: DiskInode;
+    }
+  | {
+      readonly fresh: false;
+      readonly uuid: Uint8Array;
+      readonly activeSlot: 0 | 1;
+      readonly commitSequence: bigint;
+      readonly rootRecord: RootRecord;
+      readonly effectiveReadOnly: boolean;
+    };
+
+/** Validate and load existing diskfs superblock + root record, or prepare fresh volume state. */
+export async function bootstrapDiskfsVolume(
+  disk: ExtentDisk,
+  options: {
+    readonly formatIfEmpty?: boolean;
+    readonly readOnly?: boolean;
+    readonly expectedUuid?: Uint8Array;
+    readonly rootMode?: number;
+    readonly uid?: number;
+    readonly gid?: number;
+  },
+): Promise<VolumeBootstrapResult> {
+  const slot0 = new Uint8Array(BLOCK_SIZE);
+  const slot1 = new Uint8Array(BLOCK_SIZE);
+  await disk.readMeta(0, slot0);
+  await disk.readMeta(1, slot1);
+
+  if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
+    if (!options.formatIfEmpty) {
+      throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
+    }
+    if (disk.readOnly || options.readOnly) {
+      throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
+    }
+    let uuid: Uint8Array;
+    if (options.expectedUuid) {
+      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
+        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
+      }
+      uuid = new Uint8Array(options.expectedUuid);
+    } else {
+      uuid = new Uint8Array(16);
+      crypto.getRandomValues(uuid);
+      uuid[6] = (uuid[6]! & 0x0f) | 0x40;
+      uuid[8] = (uuid[8]! & 0x3f) | 0x80;
+    }
+    const now = nowNs();
+    return {
+      fresh: true,
+      uuid,
+      rootRecord: {
+        version: FORMAT_MAJOR_V1,
+        incarnation: 1n,
+        nextIno: 2n,
+        nextIncarnation: 2n,
+        mutationSeq: 0n,
+        ownerEpoch: 1n,
+        allocatedBlocks: 0n,
+        highWaterMark: 0n,
+        roots: createEmptyRoots(),
+      },
+      rootInode: {
+        ino: 1n,
+        generation: 1n,
+        kind: "directory",
+        mode: (options.rootMode ?? 0o755) & 0o7777,
+        uid: options.uid ?? 0,
+        gid: options.gid ?? 0,
+        nlink: 2n,
+        size: 0n,
+        blocks: 0n,
+        atimeNs: now,
+        mtimeNs: now,
+        ctimeNs: now,
+        contentVersion: 1n,
+        metadataVersion: 1n,
+        dirRevision: 1n,
+        inodeSealed: false,
+        treeSealed: false,
+      },
+    };
+  }
+
+  const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
+  const { envelope, activeSlot, forcedReadOnly } = selection;
+  if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+    throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
+  }
+  const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
+  const rootPage = new Uint8Array(BLOCK_SIZE);
+  try {
+    await disk.read(unpackPbn(envelope.rootRef.pbn), rootPage);
+  } catch (err) {
+    if (err instanceof CorruptDiskError) throw err;
+    throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
+  }
+  const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
+  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      "Superblock highWaterMark does not match root record",
+    );
+  }
+  return {
+    fresh: false,
+    uuid: envelope.uuid,
+    activeSlot,
+    commitSequence: envelope.commitSequence,
+    rootRecord,
+    effectiveReadOnly,
+  };
 }
 
 function makeOpBinding(
