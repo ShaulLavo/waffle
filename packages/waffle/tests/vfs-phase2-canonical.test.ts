@@ -5,11 +5,18 @@ import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
 import {
   FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
+  FD_RIGHT_SOCK,
   FD_RIGHT_STAT,
+  FD_RIGHT_WRITE,
   KernelProcessTable,
+  MAX_OPEN_FDS_PER_PROCESS,
+  PIPE_BUF,
   PollEvent,
+  STATUS_FLAG_APPEND,
+  STATUS_FLAG_NONBLOCK,
   SocketShutdownHow,
   TermiosLFlag,
+  pollDescriptors,
 } from "../vfs/kernel/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
 import {
@@ -613,6 +620,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       );
 
       const mid = await parkingReady;
+      expect(mid.workerCwd).toBe("/worker-dir");
+      expect(mid.appendShared).toBe(true);
+      expect(mid.ptyPollReady).toBe(true);
+      expect(mid.ptyText).toBe("pty-sync");
+      expect(mid.sockPollReady).toBe(true);
+      expect(mid.scmPayload).toBe("sync-scm");
       expect(mid.sharedText).toBe("main-wrote-this");
       expect((await mainLane.stat("/worker-dir/sibling.txt")).size).toBe(11n);
 
@@ -706,6 +719,360 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(dec.decode(mbuf.subarray(0, 3))).toBe("bye");
       expect(await proc.read(master, mbuf)).toBe(0);
       await proc.closeFd(master);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 2 P1 #1/#12: parked short reads never reenter, atomic PIPE_BUF writes, and 0-byte SCM_RIGHTS read() skip", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const p1 = h.spawnLane({ pid: 800, uid: 0, gid: 0, umask: 0o022 });
+      const p2 = h.spawnLane({ pid: 800, uid: 0, gid: 0, umask: 0o022 });
+
+      // 1. Parked short read on pipe with MORE bytes queued than requested returns exact first prefix!
+      const [pr, pw] = await p1.pipe();
+      const shortBuf = new Uint8Array(4);
+      const parkedPipeRead = p2.read(pr, shortBuf);
+      await new Promise((r) => setTimeout(r, 10));
+      await p1.write(pw, enc.encode("abcdefghij"));
+      expect(await parkedPipeRead).toBe(4);
+      expect(dec.decode(shortBuf)).toBe("abcd");
+      const restBuf = new Uint8Array(16);
+      expect(await p2.read(pr, restBuf)).toBe(6);
+      expect(dec.decode(restBuf.subarray(0, 6))).toBe("efghij");
+
+      // 2. Pipe writes <= PIPE_BUF (4096) are atomic: EAGAIN in nonblocking when space < len!
+      await p1.fcntlFd(pw, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
+      await p1.write(pw, new Uint8Array(64_000)); // 1536 bytes remain (< 2048 <= PIPE_BUF)
+      await expectErrno(p1.write(pw, new Uint8Array(2048)), Errno.EAGAIN);
+      expect(await p1.write(pw, new Uint8Array(1024))).toBe(1024);
+      await p1.closeFd(pr);
+      await p1.closeFd(pw);
+
+      // 3. Parked short socket read with 2 chunks & SCM_RIGHTS never reenters/double-consumes!
+      const [sA, sB] = await p1.socketpair();
+      const f1 = await p1.open("/r2-a.txt", { access: "readwrite", create: true, exclusive: true });
+      const f2 = await p1.open("/r2-b.txt", { access: "readwrite", create: true, exclusive: true });
+      const parkedSock = p2.recvMsg(sB, 2);
+      await new Promise((r) => setTimeout(r, 10));
+      await p1.sendMsg(sA, enc.encode("123456"), [f1]);
+      await p1.sendMsg(sA, enc.encode("789"), [f2]);
+      const m1 = await parkedSock;
+      expect(dec.decode(m1.data)).toBe("12");
+      expect(m1.fds.length).toBe(1);
+      const m2 = await p2.recvMsg(sB, 16);
+      expect(dec.decode(m2.data)).toBe("3456");
+      expect(m2.fds.length).toBe(0);
+      const m3 = await p2.recvMsg(sB, 16);
+      expect(dec.decode(m3.data)).toBe("789");
+      expect(m3.fds.length).toBe(1);
+      for (const fd of [...m1.fds, ...m3.fds]) await p1.closeFd(fd);
+
+      // 4. Plain read() on stream socket skips 0-byte ancillary-only chunk instead of returning false EOF!
+      await p1.sendMsg(sA, new Uint8Array(0), [f1]);
+      await p1.sendMsg(sA, enc.encode("after-zero"));
+      const afterBuf = new Uint8Array(16);
+      expect(await p2.read(sB, afterBuf)).toBe(10);
+      expect(dec.decode(afterBuf.subarray(0, 10))).toBe("after-zero");
+
+      await p1.closeFd(f1);
+      await p1.closeFd(f2);
+      await p1.closeFd(sA);
+      await p1.closeFd(sB);
+      expect(PIPE_BUF).toBe(4096);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 2 P1 #2/#3/#4: shared OFD across fork/SCM_RIGHTS, FD-slot lock cancel & non-stale POSIX release, and exitProcess lane retirement", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const p1 = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
+      const fd = await p1.open("/shared-ofd.txt", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+      });
+      await p1.write(fd, enc.encode("hi"));
+
+      // Fork shares ONE CanonicalOfd: F_SETFL O_NONBLOCK and O_APPEND propagate across fork!
+      await h.processTable.forkProcess(810, 811);
+      const child = h.spawnLane({ pid: 811, uid: 0, gid: 0, umask: 0o022 });
+      await p1.fcntlFd(fd, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK | STATUS_FLAG_APPEND));
+      const childFl = Number(await child.fcntlFd(fd, FcntlFdCmd.F_GETFL));
+      expect((childFl & STATUS_FLAG_NONBLOCK) !== 0).toBe(true);
+      expect((childFl & STATUS_FLAG_APPEND) !== 0).toBe(true);
+
+      // Shared PTY over fork: closing parent's copy MUST NOT close child's live PTY endpoint!
+      const master = await p1.open("/dev/ptmx", { access: "readwrite" });
+      const ptn = Number((await p1.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
+      const slave = await p1.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
+      await h.processTable.forkProcess(810, 812);
+      const ptyChild = h.spawnLane({ pid: 812, uid: 0, gid: 0, umask: 0o022 });
+      await p1.closeFd(slave);
+      await ptyChild.write(slave, enc.encode("still-open"));
+      const mb = new Uint8Array(16);
+      expect(await p1.read(master, mb)).toBe(10);
+      expect(dec.decode(mb.subarray(0, 10))).toBe("still-open");
+      await ptyChild.closeFd(slave);
+      await p1.closeFd(master);
+
+      // P1 #3: Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
+      // child's shared copy MUST NOT release a fresh POSIX lock acquired by parent after closing!
+      const p1b = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
+      await child.fcntlLock(fd, { style: "posix", type: "exclusive", start: 0n, length: 4n });
+      const parked = p1.fcntlLock(fd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 4n,
+        wait: true,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await p1b.closeFd(fd);
+      await expectErrno(parked, Errno.EBADF);
+
+      // Child releases its lock; parent reopens /shared-ofd.txt and takes a new POSIX lock;
+      // then child closes its inherited FD -> parent's new POSIX lock MUST remain held!
+      await child.fcntlLock(fd, { style: "posix", type: "unlock", start: 0n, length: 4n });
+      const p1NewFd = await p1.open("/shared-ofd.txt", { access: "readwrite" });
+      await p1.fcntlLock(p1NewFd, { style: "posix", type: "exclusive", start: 0n, length: 4n });
+      await child.closeFd(fd);
+      const observer = h.spawnLane({ pid: 813, uid: 0, gid: 0, umask: 0o022 });
+      const obsFd = await observer.open("/shared-ofd.txt", { access: "readwrite" });
+      const conflict = await observer.fcntlGetLock(obsFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 4n,
+      });
+      expect(conflict?.pid).toBe(810);
+      await observer.closeFd(obsFd);
+      await p1.closeFd(p1NewFd);
+
+      // P1 #4: Direct exitProcess() retires attached lanes cleanly (caller wakes with OWNER_LOST, never hangs!)
+      await h.processTable.exitProcess(812);
+      await expect(ptyChild.getcwd()).rejects.toThrow();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 2 P1 #5: inode-bound cwd survives rename, ignores recreated old path, and unlinked cwd fails ENOENT", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const proc = h.spawnLane({ pid: 820, uid: 0, gid: 0, umask: 0o022 });
+      await proc.mkdir("/cwd-old", 0o755);
+      await proc.chdir("/cwd-old");
+      const f = await proc.open("inside.txt", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+      });
+      await proc.write(f, enc.encode("original-dir"));
+      await proc.closeFd(f);
+
+      // Rename cwd AND recreate a fake directory at the old path!
+      await proc.rename("/cwd-old", "/cwd-new");
+      await proc.mkdir("/cwd-old", 0o755);
+      expect(dec.decode(await proc.getcwd())).toBe("/cwd-new");
+      expect(dec.decode((await proc.readFile("inside.txt", 1024)).bytes)).toBe("original-dir");
+
+      // Unlink cwd -> getcwd() MUST throw ENOENT (never return a partial path!)
+      await proc.unlink("inside.txt");
+      await proc.rmdir("/cwd-new");
+      await expectErrno(proc.getcwd(), Errno.ENOENT);
+      await proc.chdir("/");
+      expect(dec.decode(await proc.getcwd())).toBe("/");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 2 P1 #6/#7/#8/#9 & P2 #2: socket rights, EMFILE accept/SCM_RIGHTS safety, SCM_RIGHTS cycle GC, backlog & validation", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const p1 = h.spawnLane({ pid: 830, uid: 0, gid: 0, umask: 0o022 });
+      const p2 = h.spawnLane({ pid: 830, uid: 0, gid: 0, umask: 0o022 });
+
+      // P1 #9: sendMsg/recvMsg enforce FD_RIGHT_WRITE and FD_RIGHT_READ!
+      const [sA, sB] = await p1.socketpair();
+      await p1.fcntlFd(sA, FcntlFdCmd.ATTENUATE_RIGHTS, FD_RIGHT_SOCK | FD_RIGHT_READ);
+      await expectErrno(p1.sendMsg(sA, enc.encode("no-write")), Errno.EACCES);
+      await p1.fcntlFd(sB, FcntlFdCmd.ATTENUATE_RIGHTS, FD_RIGHT_SOCK | FD_RIGHT_WRITE);
+      await expectErrno(p1.recvMsg(sB, 16), Errno.EACCES);
+      await p1.closeFd(sA);
+      await p1.closeFd(sB);
+
+      // P2 #2: dgram client on stream listener -> EPROTOTYPE; invalid shutdown -> EINVAL; blocking backlog waits!
+      const srv = await p1.socket({ type: "stream" });
+      await p1.bind(srv, "/run/r2-sock.sock");
+      await p1.listen(srv, 1);
+      const dgramClient = await p1.socket({ type: "dgram" });
+      await expectErrno(p1.connect(dgramClient, "/run/r2-sock.sock"), Errno.EPROTOTYPE);
+      await p1.closeFd(dgramClient);
+
+      const c1 = await p1.socket({ type: "stream" });
+      await p1.connect(c1, "/run/r2-sock.sock");
+      await expectErrno(p1.shutdown(c1, 99), Errno.EINVAL);
+      // Backlog=1 is full: nonblocking connect gets EAGAIN; blocking connect parks until accept() frees a slot!
+      const cNb = await p1.socket({ type: "stream", nonBlock: true });
+      await expectErrno(p1.connect(cNb, "/run/r2-sock.sock"), Errno.EAGAIN);
+      await p1.closeFd(cNb);
+      const cBlk = await p1.socket({ type: "stream" });
+      const connectP = p2.connect(cBlk, "/run/r2-sock.sock");
+      await new Promise((r) => setTimeout(r, 15));
+      const a1 = await p1.accept(srv);
+      await connectP;
+      const a2 = await p1.accept(srv);
+      await p1.closeFd(a1);
+      await p1.closeFd(a2);
+      await p1.closeFd(c1);
+      await p1.closeFd(cBlk);
+
+      // P1 #7: accept() on EMFILE does NOT dequeue/strand the pending connection!
+      const cFull = await p1.socket({ type: "stream" });
+      await p1.connect(cFull, "/run/r2-sock.sock");
+      const fillerFds: number[] = [];
+      const baseFd = await p1.open("/emfile-seed.txt", {
+        access: "read",
+        create: true,
+        exclusive: true,
+      });
+      fillerFds.push(baseFd);
+      while (h.dispatcher.openFdCount(830) < MAX_OPEN_FDS_PER_PROCESS) {
+        fillerFds.push(await p1.dup(baseFd));
+      }
+      await expectErrno(p1.accept(srv, { nonBlock: true }), Errno.EMFILE);
+      // Free 1 slot -> pending connection MUST still be in backlog and accept cleanly!
+      await p1.closeFd(fillerFds.pop()!);
+      const aRecovered = await p1.accept(srv, { nonBlock: true });
+      await p1.closeFd(aRecovered);
+      await p1.closeFd(cFull);
+      await p1.closeFd(srv);
+      for (const fd of fillerFds) await p1.closeFd(fd);
+
+      // P1 #8: SCM_RIGHTS socket cycle GC drops cyclic sockets + retained VFS file on last external close!
+      const [cycA, cycB] = await p1.socketpair();
+      const trappedFile = await p1.open("/cycle-victim.txt", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+      });
+      const victimOfd = h.processTable.requireProcess(830).fds.require(trappedFile).ofd;
+      await p1.sendMsg(cycA, enc.encode("to-b"), [cycB, trappedFile]);
+      await p1.sendMsg(cycB, enc.encode("to-a"), [cycA]);
+      await p1.closeFd(trappedFile);
+      await p1.closeFd(cycA);
+      await p1.closeFd(cycB);
+      expect(victimOfd.isClosed).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("Round 2 P1 #10/#11 & P2 #4/#5: canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, /proc/self/exe lease, and poll error cleanup", async () => {
+    const h = await createPhase2Harness();
+    try {
+      const leader = h.spawnLane({ pid: 840, uid: 0, gid: 0, umask: 0o022 });
+      const foreign = h.spawnLane({ pid: 841, uid: 0, gid: 0, umask: 0o022 });
+      const master = await leader.open("/dev/ptmx", { access: "readwrite" });
+      const ptn = Number((await leader.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
+
+      // P1 #11: TIOCSCTTY rejects master FD (EINVAL), succeeds on slave for session leader, rejects foreign session (EPERM)
+      await expectErrno(leader.ptyIoctl(master, PtyIoctlCmd.TIOCSCTTY), Errno.EINVAL);
+      const slave = await leader.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
+      await leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSCTTY);
+      const foreignSlave = await foreign.open(`/dev/pts/${ptn}`, {
+        access: "readwrite",
+        noctty: true,
+      });
+      await expectErrno(foreign.ptyIoctl(foreignSlave, PtyIoctlCmd.TIOCSCTTY), Errno.EPERM);
+      // TIOCSPGRP rejects a pgid not belonging to the terminal's session!
+      await expectErrno(leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSPGRP, 841n), Errno.EPERM);
+
+      // P1 #10: Canonical PTY preserves per-line boundaries AND ordered VEOF between lines!
+      await leader.write(master, enc.encode("line1\n\x04line2\n"));
+      const buf = new Uint8Array(64);
+      const n1 = await leader.read(slave, buf);
+      expect(dec.decode(buf.subarray(0, n1))).toBe("line1\n");
+      expect(await leader.read(slave, buf)).toBe(0); // Ordered VEOF between line1 and line2!
+      const n2 = await leader.read(slave, buf);
+      expect(dec.decode(buf.subarray(0, n2))).toBe("line2\n");
+
+      // P1 #10: Reaching MAX_CANON does NOT prematurely flush before '\n' and preserves terminating '\n'!
+      await leader.write(master, new Uint8Array(4100).fill(0x61)); // 'a' * 4100 (no newline yet)
+      await leader.fcntlFd(slave, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
+      await expectErrno(leader.read(slave, buf), Errno.EAGAIN);
+      await leader.write(master, enc.encode("\n"));
+      const bigBuf = new Uint8Array(4096);
+      const nBig = await leader.read(slave, bigBuf);
+      expect(nBig).toBe(4096);
+      expect(bigBuf[4095]).toBe(0x0a);
+
+      // P1 #11: Closing master clears cttyPtyId -> /dev/tty returns ENXIO!
+      await leader.closeFd(master);
+      await expectErrno(leader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
+      await leader.closeFd(slave);
+      await foreign.closeFd(foreignSlave);
+
+      // P2 #5: /proc/self/exe follows captured executable lease even after unlink!
+      const exeFd = await leader.open("/bin-live", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+        mode: 0o755,
+      });
+      await leader.write(exeFd, enc.encode("live-image-bytes"));
+      await leader.closeFd(exeFd);
+      const lease = await h.engine.captureImageLease("/bin-live", {
+        pid: 840,
+        uid: 0,
+        gid: 0,
+        umask: 0o022,
+      });
+      await h.processTable.bindExeLease(840, lease);
+      await leader.unlink("/bin-live");
+      const exeRead = await leader.readFile("/proc/self/exe", 1024);
+      expect(dec.decode(exeRead.bytes)).toBe("live-image-bytes");
+
+      // P2 #4: pollDescriptors cleans up subscriptions if readiness() throws!
+      let unsubscribed = false;
+      await expect(
+        pollDescriptors([
+          {
+            fd: 1,
+            events: PollEvent.POLLIN,
+            readiness: () => {
+              throw new VfsErrnoError(Errno.EIO, "boom");
+            },
+            subscribe: () => () => {
+              unsubscribed = true;
+            },
+          },
+        ]),
+      ).rejects.toThrow("boom");
+      expect(unsubscribed).toBe(false); // threw on immediate scan before subscribing!
+      let calls = 0;
+      await expect(
+        pollDescriptors([
+          {
+            fd: 1,
+            events: PollEvent.POLLIN,
+            readiness: () => {
+              calls++;
+              if (calls === 2) throw new VfsErrnoError(Errno.EIO, "post-reg boom");
+              return 0;
+            },
+            subscribe: () => () => {
+              unsubscribed = true;
+            },
+          },
+        ]),
+      ).rejects.toThrow("post-reg boom");
+      expect(unsubscribed).toBe(true);
     } finally {
       await h.cleanup();
     }

@@ -25,13 +25,20 @@ const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
 let nextFdId = 1n;
 
+export interface LockHolderOverride {
+  readonly pid: number;
+  readonly fdId: bigint;
+}
+
 export interface VfsOpenFile {
   readonly ofdId: bigint;
   readonly mountId: MountId;
   readonly fsId: string;
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
+  readonly append: boolean;
   readonly ptyHandle?: DevfsPtyHandle;
+  setAppend(value: boolean): void;
   stat(): Promise<InodeStat>;
   read(
     into: Uint8Array,
@@ -80,12 +87,13 @@ export interface VfsOpenFile {
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
   sync(): Promise<SyncResult>;
-  lock(request: LockRequest): Promise<void>;
+  lock(request: LockRequest, holder?: LockHolderOverride): Promise<void>;
   getLock(
     request: Pick<LockRequest, "style" | "type" | "start" | "length">,
+    holder?: LockHolderOverride,
   ): LockConflict | undefined;
   duplicate(caller?: CallerContext): Promise<VfsOpenFile>;
-  close(): Promise<void>;
+  close(options?: { readonly skipPosixRelease?: boolean }): Promise<void>;
 }
 
 export interface VfsRevisionReader {
@@ -111,7 +119,7 @@ export interface SharedOfdState {
   readonly mount: OfdMountView;
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
-  readonly append: boolean;
+  append: boolean;
   readonly syncOnWrite: boolean;
   readonly ptyHandle: DevfsPtyHandle | undefined;
   readonly imageRevision: ContentRoot | undefined;
@@ -232,7 +240,11 @@ export function createOpenFileHandle(
     if (closed) throw new VfsErrnoError(Errno.EBADF, "File descriptor is closed");
   };
   const lockTarget = () => ({ fsId: shared.mount.fsId, ino: shared.inode });
-  const lockHolder = () => ({ pid: caller.pid, ofdId: shared.id, fdId });
+  const resolveLockHolder = (override?: LockHolderOverride) => ({
+    pid: override?.pid ?? caller.pid,
+    ofdId: shared.id,
+    fdId: override?.fdId ?? fdId,
+  });
 
   const withInFlight = async <T>(fn: () => Promise<T>): Promise<T> => {
     ensureOpen();
@@ -253,7 +265,14 @@ export function createOpenFileHandle(
     fsId: shared.mount.fsId,
     inode: shared.inode,
     access: shared.access,
+    get append(): boolean {
+      return shared.append;
+    },
     ...(shared.ptyHandle ? { ptyHandle: shared.ptyHandle } : {}),
+    setAppend: (value: boolean) => {
+      ensureOpen();
+      shared.append = value;
+    },
     stat: () =>
       withInFlight(async () => {
         const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -410,24 +429,26 @@ export function createOpenFileHandle(
         }
         return res;
       }),
-    lock: async (request) => {
+    lock: async (request, holder) => {
       ensureOpen();
       validateLockAccess(shared.access, request);
-      await host.locks.lock(lockTarget(), lockHolder(), request);
+      await host.locks.lock(lockTarget(), resolveLockHolder(holder), request);
     },
-    getLock: (request) => {
+    getLock: (request, holder) => {
       ensureOpen();
-      return host.locks.getRecordLock(lockTarget(), lockHolder(), request);
+      return host.locks.getRecordLock(lockTarget(), resolveLockHolder(holder), request);
     },
     duplicate: async (dupCaller) => {
       ensureOpen();
       shared.refs++;
       return createOpenFileHandle(host, shared, dupCaller ?? caller);
     },
-    close: async () => {
+    close: async (options) => {
       if (closed) return;
       closed = true;
-      host.locks.releaseOnFdClose(lockTarget(), lockHolder());
+      if (!options?.skipPosixRelease) {
+        host.locks.releaseOnFdClose(lockTarget(), resolveLockHolder());
+      }
       shared.refs--;
       if (shared.refs > 0) return;
       host.locks.releaseAllForOfd(lockTarget(), shared.id);
@@ -578,6 +599,28 @@ async function streamFromOfdLoop(
   return totalSent;
 }
 
+async function drainPtyFrame(
+  pty: DevfsPtyHandle,
+  chunk: Uint8Array,
+  priorTotal: number,
+  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
+): Promise<{ readonly written: number; readonly stop: boolean }> {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    let n: number;
+    try {
+      n = await pty.write(chunk.subarray(offset), opts);
+    } catch (err) {
+      if (priorTotal + offset > 0) return { written: offset, stop: true };
+      throw err;
+    }
+    if (n <= 0) return { written: offset, stop: true };
+    offset += n;
+    if (opts?.nonBlock && offset < chunk.byteLength) return { written: offset, stop: true };
+  }
+  return { written: offset, stop: false };
+}
+
 async function writePtyFramed(
   pty: DevfsPtyHandle,
   pullFrame: () => Promise<Uint8Array | undefined>,
@@ -585,9 +628,17 @@ async function writePtyFramed(
 ): Promise<number> {
   let total = 0;
   while (true) {
-    const chunk = await pullFrame();
+    let chunk: Uint8Array | undefined;
+    try {
+      chunk = await pullFrame();
+    } catch (err) {
+      if (total > 0) return total;
+      throw err;
+    }
     if (!chunk || chunk.byteLength === 0) break;
-    total += await pty.write(chunk, opts);
+    const step = await drainPtyFrame(pty, chunk, total, opts);
+    total += step.written;
+    if (step.stop) break;
   }
   return total;
 }

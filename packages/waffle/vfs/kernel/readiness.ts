@@ -25,24 +25,139 @@ export interface PollResult {
   readonly revents: number;
 }
 
+interface WaitOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
 /**
- * Lost-wake-safe level-triggered readiness notifier (Spec §14 K8/K9).
- * Monotonic `sequence` increments on every state change; waiters subscribe BEFORE
- * re-checking the predicate so no wakeup between scan and park can ever be lost.
+ * Shared lost-wake-safe & reentry-safe wait primitive backing both single-resource waits
+ * and multi-FD `poll()`. Subscribes BEFORE scanning, guards against reentrant notification
+ * while `check()` runs, and routes every throw/abort/timeout through one cleanup path.
+ */
+function waitForPredicate<T>(
+  subscribeAll: (onNotify: () => void) => readonly (() => void)[],
+  check: () => T | undefined,
+  timeoutResult: () => T,
+  interruptMessage: string,
+  options?: WaitOptions,
+): Promise<T> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(new VfsErrnoError(Errno.EINTR, interruptMessage));
+  }
+  try {
+    const immediate = check();
+    if (immediate !== undefined) return Promise.resolve(immediate);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  if (options?.timeoutMs !== undefined && options.timeoutMs <= 0) {
+    return Promise.resolve(timeoutResult());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let checking = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubs: (() => void)[] = [];
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      for (const fn of unsubs) fn();
+      unsubs.length = 0;
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const settleValue = (value: T): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const settleError = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const runCheck = (): boolean => {
+      if (settled || checking) return settled;
+      checking = true;
+      let hit: T | undefined;
+      try {
+        hit = check();
+      } catch (err) {
+        checking = false;
+        settleError(err);
+        return true;
+      }
+      checking = false;
+      if (hit === undefined) return false;
+      settleValue(hit);
+      return true;
+    };
+
+    const onAbort = (): void => {
+      settleError(new VfsErrnoError(Errno.EINTR, interruptMessage));
+    };
+
+    try {
+      for (const unsub of subscribeAll(runCheck)) {
+        unsubs.push(unsub);
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    } catch (err) {
+      settleError(err);
+      return;
+    }
+
+    if (runCheck()) return;
+
+    if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)) {
+      timer = setTimeout(() => {
+        settleValue(timeoutResult());
+      }, options.timeoutMs);
+    }
+  });
+}
+
+/**
+ * Lost-wake-safe, reentry-safe level-triggered readiness notifier (Spec §14 K8/K9).
+ * Nested `notify()` calls triggered by a listener's predicate are deferred until the active
+ * listener finishes settling so a waiter can never reenter itself and double-consume data.
  */
 export class ReadinessNotifier {
   private readonly listeners = new Set<() => void>();
-  private seq = 0;
-
-  get sequence(): number {
-    return this.seq;
-  }
+  private notifying = false;
+  private pendingNotify = false;
 
   notify(): void {
-    this.seq = (this.seq + 1) | 0;
     if (this.listeners.size === 0) return;
+    if (this.notifying) {
+      this.pendingNotify = true;
+      return;
+    }
+    this.notifying = true;
+    try {
+      do {
+        this.pendingNotify = false;
+        this.dispatchPass();
+      } while (this.pendingNotify && this.listeners.size > 0);
+    } finally {
+      this.notifying = false;
+      this.pendingNotify = false;
+    }
+  }
+
+  private dispatchPass(): void {
     for (const fn of Array.from(this.listeners)) {
-      fn();
+      if (this.listeners.has(fn)) fn();
     }
   }
 
@@ -55,91 +170,16 @@ export class ReadinessNotifier {
 
   /**
    * Wait until `check()` returns a defined result, aborting with `EINTR` on signal
-   * or returning `undefined` on timeout. Registers subscriber BEFORE scanning so
-   * concurrent `notify()` calls cannot be lost.
+   * or returning `undefined` on timeout.
    */
-  waitUntil<T>(
-    check: () => T | undefined,
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-  ): Promise<T | undefined> {
-    const immediate = check();
-    if (immediate !== undefined) return Promise.resolve(immediate);
-    const signal = options?.signal;
-    if (signal?.aborted) {
-      return Promise.reject(new VfsErrnoError(Errno.EINTR, "Interrupted while waiting"));
-    }
-    if (options?.timeoutMs !== undefined && options.timeoutMs <= 0) {
-      return Promise.resolve(undefined);
-    }
-
-    return new Promise<T | undefined>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let unsub: (() => void) | undefined;
-
-      const cleanup = (): void => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        unsub?.();
-        unsub = undefined;
-        signal?.removeEventListener("abort", onAbort);
-      };
-
-      const onNotify = (): void => {
-        if (settled) return;
-        let hit: T | undefined;
-        try {
-          hit = check();
-        } catch (err) {
-          settled = true;
-          cleanup();
-          reject(err);
-          return;
-        }
-        if (hit === undefined) return;
-        settled = true;
-        cleanup();
-        resolve(hit);
-      };
-
-      const onAbort = (): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new VfsErrnoError(Errno.EINTR, "Interrupted while waiting"));
-      };
-
-      unsub = this.subscribe(onNotify);
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      // Re-scan after registering to guarantee zero lost wakeups
-      let postReg: T | undefined;
-      try {
-        postReg = check();
-      } catch (err) {
-        settled = true;
-        cleanup();
-        reject(err);
-        return;
-      }
-      if (postReg !== undefined) {
-        settled = true;
-        cleanup();
-        resolve(postReg);
-        return;
-      }
-
-      if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)) {
-        timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(undefined);
-        }, options.timeoutMs);
-      }
-    });
+  waitUntil<T>(check: () => T | undefined, options?: WaitOptions): Promise<T | undefined> {
+    return waitForPredicate<T | undefined>(
+      (onNotify) => [this.subscribe(onNotify)],
+      check,
+      () => undefined,
+      "Interrupted while waiting",
+      options,
+    );
   }
 }
 
@@ -160,69 +200,16 @@ function scanPollTargets(targets: readonly PollTarget[]): PollResult[] {
  */
 export function pollDescriptors(
   targets: readonly PollTarget[],
-  options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  options?: WaitOptions,
 ): Promise<readonly PollResult[]> {
-  const signal = options?.signal;
-  if (signal?.aborted) {
-    return Promise.reject(new VfsErrnoError(Errno.EINTR, "poll interrupted by signal"));
-  }
-  const immediate = scanPollTargets(targets);
-  if (immediate.length > 0 || (options?.timeoutMs !== undefined && options.timeoutMs <= 0)) {
-    return Promise.resolve(immediate);
-  }
-
-  return new Promise<readonly PollResult[]>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsubs: (() => void)[] = [];
-
-    const cleanup = (): void => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      for (const fn of unsubs) fn();
-      unsubs.length = 0;
-      signal?.removeEventListener("abort", onAbort);
-    };
-
-    const onReady = (): void => {
-      if (settled) return;
+  return waitForPredicate<readonly PollResult[]>(
+    (onReady) => targets.map((target) => target.subscribe(onReady)),
+    () => {
       const hits = scanPollTargets(targets);
-      if (hits.length === 0) return;
-      settled = true;
-      cleanup();
-      resolve(hits);
-    };
-
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new VfsErrnoError(Errno.EINTR, "poll interrupted by signal"));
-    };
-
-    for (const target of targets) {
-      unsubs.push(target.subscribe(onReady));
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    // Re-scan after registering all subscriptions to eliminate lost-wake races
-    const postScan = scanPollTargets(targets);
-    if (postScan.length > 0) {
-      settled = true;
-      cleanup();
-      resolve(postScan);
-      return;
-    }
-
-    if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve([]);
-      }, options.timeoutMs);
-    }
-  });
+      return hits.length > 0 ? hits : undefined;
+    },
+    () => [],
+    "poll interrupted by signal",
+    options,
+  );
 }

@@ -5,6 +5,8 @@ import { PollEvent, ReadinessNotifier } from "./readiness.js";
 
 const DEFAULT_PTY_RING_CAPACITY = 65_536;
 const MAX_CANON_LINE_BYTES = 4096;
+const MAX_SLAVE_INPUT_ITEMS = 4096;
+const EMPTY_BYTES = new Uint8Array(0);
 
 /** POSIX termios local flags (c_lflag). */
 export const TermiosLFlag = {
@@ -100,15 +102,20 @@ class ByteQueue {
     }
     return take;
   }
+}
 
-  clear(): void {
-    this.head = 0;
-    this.len = 0;
-  }
+interface SlaveInputItem {
+  readonly data: Uint8Array;
+  offset: number;
+  readonly eof: boolean;
 }
 
 export interface KernelPtySignalCallback {
-  (pgid: number, signal: number): void;
+  (sessionId: number, pgid: number, signal: number): void;
+}
+
+export interface KernelPtyHangupCallback {
+  (ptyId: number, sessionId: number): void;
 }
 
 const SIGINT = 2;
@@ -118,7 +125,8 @@ const SIGWINCH = 28;
 
 /**
  * Shared state for one kernel PTY pair (master <-> slave) with POSIX line discipline,
- * termios, winsize, foreground process group, and lost-wake-safe readiness (Spec §14 K8).
+ * ordered canonical line/EOF boundaries with backpressure, termios, winsize, session-owned
+ * foreground process group, and lost-wake-safe readiness (Spec §14 K8).
  */
 export class KernelPtyPair {
   readonly id: number;
@@ -127,21 +135,22 @@ export class KernelPtyPair {
   readonly gid: number;
   readonly mode: number;
 
-  readonly masterToSlave = new ByteQueue(DEFAULT_PTY_RING_CAPACITY);
   readonly slaveToMaster = new ByteQueue(DEFAULT_PTY_RING_CAPACITY);
   readonly readiness = new ReadinessNotifier();
 
   termios: TermiosState = defaultTermios();
   winsize: PtyWinsize = { rows: 24, cols: 80 };
-  foregroundPgid: number;
-  sessionId: number;
+  foregroundPgid = 0;
+  sessionId = 0;
   masterOpen = true;
   slaveRefs = 0;
   hadSlave = false;
 
   private readonly canonLine: number[] = [];
-  private eofQueued = false;
+  private readonly slaveInputQueue: SlaveInputItem[] = [];
+  private slaveInputBytes = 0;
   private readonly onSignal: KernelPtySignalCallback | undefined;
+  private readonly onMasterHangup: KernelPtyHangupCallback | undefined;
   private readonly onDestroy: (id: number) => void;
 
   constructor(
@@ -149,6 +158,7 @@ export class KernelPtyPair {
     generation: bigint,
     owner: CallerContext,
     onSignal: KernelPtySignalCallback | undefined,
+    onMasterHangup: KernelPtyHangupCallback | undefined,
     onDestroy: (id: number) => void,
   ) {
     this.id = id;
@@ -156,9 +166,8 @@ export class KernelPtyPair {
     this.uid = owner.uid;
     this.gid = owner.gid;
     this.mode = 0o620;
-    this.foregroundPgid = owner.pid;
-    this.sessionId = owner.pid;
     this.onSignal = onSignal;
+    this.onMasterHangup = onMasterHangup;
     this.onDestroy = onDestroy;
   }
 
@@ -171,7 +180,7 @@ export class KernelPtyPair {
     this.termios = { ...this.termios, ...next };
     const nowCanon = (this.termios.lflag & TermiosLFlag.ICANON) !== 0;
     if (wasCanon && !nowCanon && this.canonLine.length > 0) {
-      this.flushCanonLine();
+      this.tryFlushCanonLine();
     }
     this.readiness.notify();
   }
@@ -188,8 +197,8 @@ export class KernelPtyPair {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid PTY winsize");
     }
     this.winsize = { rows: size.rows, cols: size.cols };
-    if (this.foregroundPgid > 0) {
-      this.onSignal?.(this.foregroundPgid, SIGWINCH);
+    if (this.sessionId > 0 && this.foregroundPgid > 0) {
+      this.onSignal?.(this.sessionId, this.foregroundPgid, SIGWINCH);
     }
   }
 
@@ -205,6 +214,18 @@ export class KernelPtyPair {
     this.foregroundPgid = pgid;
   }
 
+  hasMasterWriteSpace(): boolean {
+    if (!this.masterOpen) return false;
+    if (this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS) return false;
+    const canon = (this.termios.lflag & TermiosLFlag.ICANON) !== 0;
+    const needed = canon ? this.canonLine.length + 1 : 1;
+    return this.slaveInputBytes + needed <= DEFAULT_PTY_RING_CAPACITY;
+  }
+
+  hasSlaveReadable(): boolean {
+    return this.slaveInputQueue.length > 0 || !this.masterOpen;
+  }
+
   /** Write from master into slave input (runs POSIX line discipline: ICRNL, ISIG, ICANON, ECHO). */
   writeFromMaster(bytes: Uint8Array): number {
     if (!this.masterOpen) throw new VfsErrnoError(Errno.EIO, "PTY master is closed");
@@ -214,24 +235,75 @@ export class KernelPtyPair {
     const icrnl = (this.termios.iflag & TermiosIFlag.ICRNL) !== 0;
 
     let consumed = 0;
+    const rawBatch: number[] = [];
+
     for (let i = 0; i < bytes.byteLength; i++) {
       let b = bytes[i]!;
       if (icrnl && b === 0x0d) b = 0x0a;
       if (isig && this.handleSignalByte(b, echo)) {
+        rawBatch.length = 0;
         consumed++;
         continue;
       }
       if (canon) {
-        this.handleCanonByte(b, echo);
+        if (!this.handleCanonByte(b, echo)) break;
         consumed++;
         continue;
       }
-      if (!this.masterToSlave.pushByte(b)) break;
+      if (
+        this.slaveInputBytes + rawBatch.length >= DEFAULT_PTY_RING_CAPACITY ||
+        this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS
+      ) {
+        break;
+      }
+      rawBatch.push(b);
       if (echo) this.echoOutputByte(b);
       consumed++;
     }
+
+    if (rawBatch.length > 0) {
+      this.enqueueSlaveItem(new Uint8Array(rawBatch), false);
+    }
     if (consumed > 0) this.readiness.notify();
     return consumed;
+  }
+
+  /** Read from slave input queue preserving canonical line and EOF boundaries in exact order. */
+  readFromSlave(into: Uint8Array): number | undefined {
+    if (this.slaveInputQueue.length === 0) {
+      return this.masterOpen ? undefined : 0;
+    }
+    const head = this.slaveInputQueue[0]!;
+    if (head.eof) {
+      this.slaveInputQueue.shift();
+      this.readiness.notify();
+      return 0;
+    }
+    const canon = (this.termios.lflag & TermiosLFlag.ICANON) !== 0;
+    if (canon) {
+      const avail = head.data.byteLength - head.offset;
+      const take = Math.min(into.byteLength, avail);
+      into.set(head.data.subarray(head.offset, head.offset + take), 0);
+      head.offset += take;
+      this.slaveInputBytes -= take;
+      if (head.offset >= head.data.byteLength) this.slaveInputQueue.shift();
+      this.readiness.notify();
+      return take;
+    }
+    let copied = 0;
+    while (copied < into.byteLength && this.slaveInputQueue.length > 0) {
+      const cur = this.slaveInputQueue[0]!;
+      if (cur.eof) break;
+      const avail = cur.data.byteLength - cur.offset;
+      const take = Math.min(into.byteLength - copied, avail);
+      into.set(cur.data.subarray(cur.offset, cur.offset + take), copied);
+      cur.offset += take;
+      copied += take;
+      this.slaveInputBytes -= take;
+      if (cur.offset >= cur.data.byteLength) this.slaveInputQueue.shift();
+    }
+    this.readiness.notify();
+    return copied;
   }
 
   /** Write from slave into master output (applies OPOST | ONLCR when enabled). */
@@ -256,19 +328,15 @@ export class KernelPtyPair {
     return consumed;
   }
 
-  consumeSlaveEofIfQueued(): boolean {
-    if (!this.eofQueued) return false;
-    this.eofQueued = false;
-    return true;
-  }
-
-  hasSlaveReadable(): boolean {
-    return this.masterToSlave.size > 0 || this.eofQueued || !this.masterOpen;
-  }
-
   closeMaster(): void {
     if (!this.masterOpen) return;
     this.masterOpen = false;
+    const prevSid = this.sessionId;
+    this.sessionId = 0;
+    this.foregroundPgid = 0;
+    if (prevSid > 0) {
+      this.onMasterHangup?.(this.id, prevSid);
+    }
     this.readiness.notify();
     this.checkDestroy();
   }
@@ -305,45 +373,77 @@ export class KernelPtyPair {
     }
     if (sig === 0) return false;
     this.canonLine.length = 0;
-    this.masterToSlave.clear();
+    this.slaveInputQueue.length = 0;
+    this.slaveInputBytes = 0;
     if (echo) {
       this.slaveToMaster.pushByte(0x5e); // '^'
       this.slaveToMaster.pushByte(echoChar);
       this.echoOutputByte(0x0a);
     }
-    if (this.foregroundPgid > 0) {
-      this.onSignal?.(this.foregroundPgid, sig);
+    if (this.sessionId > 0 && this.foregroundPgid > 0) {
+      this.onSignal?.(this.sessionId, this.foregroundPgid, sig);
     }
     this.readiness.notify();
     return true;
   }
 
-  private handleCanonByte(b: number, echo: boolean): void {
+  private handleCanonByte(b: number, echo: boolean): boolean {
     if ((this.termios.verase !== 0 && b === this.termios.verase) || b === 0x08) {
-      if (this.canonLine.length === 0) return;
+      if (this.canonLine.length === 0) return true;
       this.canonLine.pop();
       if (echo && (this.termios.lflag & TermiosLFlag.ECHOE) !== 0) {
         this.slaveToMaster.pushBytes(new Uint8Array([0x08, 0x20, 0x08]));
       }
-      return;
+      return true;
     }
     if (this.termios.veof !== 0 && b === this.termios.veof) {
-      if (this.canonLine.length > 0) this.flushCanonLine();
-      else this.eofQueued = true;
-      return;
+      if (this.canonLine.length > 0) return this.tryFlushCanonLine();
+      if (this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS) return false;
+      this.enqueueSlaveItem(EMPTY_BYTES, true);
+      return true;
     }
-    if (this.canonLine.length < MAX_CANON_LINE_BYTES) {
+    if (b === 0x0a) {
+      if (
+        this.slaveInputBytes + this.canonLine.length + 1 > DEFAULT_PTY_RING_CAPACITY ||
+        this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS
+      ) {
+        return false;
+      }
       this.canonLine.push(b);
       if (echo) this.echoOutputByte(b);
+      this.enqueueSlaveItem(new Uint8Array(this.canonLine), false);
+      this.canonLine.length = 0;
+      return true;
     }
-    if (b === 0x0a || this.canonLine.length >= MAX_CANON_LINE_BYTES) this.flushCanonLine();
+    // Linux n_tty rule: reserve the final MAX_CANON slot for the terminating newline/delimiter
+    // and never publish a partial line before a delimiter arrives.
+    if (this.canonLine.length >= MAX_CANON_LINE_BYTES - 1) {
+      return true;
+    }
+    if (this.slaveInputBytes + this.canonLine.length + 2 > DEFAULT_PTY_RING_CAPACITY) {
+      return false;
+    }
+    this.canonLine.push(b);
+    if (echo) this.echoOutputByte(b);
+    return true;
   }
 
-  private flushCanonLine(): void {
-    for (const b of this.canonLine) {
-      this.masterToSlave.pushByte(b);
+  private tryFlushCanonLine(): boolean {
+    if (this.canonLine.length === 0) return true;
+    if (
+      this.slaveInputBytes + this.canonLine.length > DEFAULT_PTY_RING_CAPACITY ||
+      this.slaveInputQueue.length >= MAX_SLAVE_INPUT_ITEMS
+    ) {
+      return false;
     }
+    this.enqueueSlaveItem(new Uint8Array(this.canonLine), false);
     this.canonLine.length = 0;
+    return true;
+  }
+
+  private enqueueSlaveItem(data: Uint8Array, eof: boolean): void {
+    this.slaveInputQueue.push({ data, offset: 0, eof });
+    this.slaveInputBytes += data.byteLength;
   }
 
   private echoOutputByte(b: number): void {
@@ -377,7 +477,7 @@ export class KernelPtyEndpoint implements DevfsPtyHandle {
     if (this.role === "master") {
       const slaveGone = this.pair.hadSlave && this.pair.slaveRefs === 0;
       if (this.pair.slaveToMaster.size > 0 || slaveGone) mask |= PollEvent.POLLIN;
-      if (this.pair.masterToSlave.space > 0) mask |= PollEvent.POLLOUT;
+      if (this.pair.hasMasterWriteSpace()) mask |= PollEvent.POLLOUT;
       if (!this.pair.masterOpen || slaveGone) mask |= PollEvent.POLLHUP;
       return mask;
     }
@@ -409,13 +509,7 @@ export class KernelPtyEndpoint implements DevfsPtyHandle {
         if (!this.pair.masterOpen || (this.pair.hadSlave && this.pair.slaveRefs === 0)) return 0;
         return undefined;
       }
-      if (this.pair.masterToSlave.size > 0) {
-        const n = this.pair.masterToSlave.popInto(into);
-        this.pair.readiness.notify();
-        return n;
-      }
-      if (this.pair.consumeSlaveEofIfQueued() || !this.pair.masterOpen) return 0;
-      return undefined;
+      return this.pair.readFromSlave(into);
     };
 
     const immediate = tryPop();
@@ -471,14 +565,24 @@ export class KernelPtyManager {
   private nextPtyId = 0;
   private nextGeneration = 1n;
 
-  constructor(private readonly onSignal?: KernelPtySignalCallback) {}
+  constructor(
+    private readonly onSignal?: KernelPtySignalCallback,
+    private readonly onMasterHangup?: KernelPtyHangupCallback,
+  ) {}
 
   allocatePair(owner: CallerContext): KernelPtyEndpoint {
     const id = this.nextPtyId++;
     const generation = this.nextGeneration++;
-    const pair = new KernelPtyPair(id, generation, owner, this.onSignal, (deadId) => {
-      this.pairs.delete(deadId);
-    });
+    const pair = new KernelPtyPair(
+      id,
+      generation,
+      owner,
+      this.onSignal,
+      this.onMasterHangup,
+      (deadId) => {
+        this.pairs.delete(deadId);
+      },
+    );
     this.pairs.set(id, pair);
     return new KernelPtyEndpoint(pair, "master");
   }
