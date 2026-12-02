@@ -406,8 +406,11 @@ async function runSabGuestQualification(
     return { sabGuestVerified: true, waylandRunShmVerified };
   } finally {
     // Single awaited shutdown path: fences/wakes all lanes, closes all FDs/processes, awaits in-flight ops.
-    await dispatcher.close();
-    worker.terminate();
+    try {
+      await dispatcher.close();
+    } finally {
+      worker.terminate();
+    }
   }
 }
 
@@ -417,8 +420,10 @@ async function verifyPublicRuntimeRunPromotion(runtime: VfsRuntime): Promise<voi
   const procs = new KernelProcessTable(internals.engine);
   const p = procs.createProcess({ pid: 880 });
   let map: Awaited<ReturnType<typeof mapProcessDescriptor>> | undefined;
+  let file: Awaited<ReturnType<VfsEngine["openPath"]>> | undefined;
+  let fileInstalled = false;
   try {
-    const file = await internals.engine.openPath(
+    file = await internals.engine.openPath(
       "/run/public-rt-shm",
       { access: "readwrite", create: true, truncate: true, mode: 0o600 },
       ROOT_CALLER,
@@ -426,6 +431,7 @@ async function verifyPublicRuntimeRunPromotion(runtime: VfsRuntime): Promise<voi
     await file.write(enc.encode("rt-run-ok"), { offset: 0n });
     await runRoot.unlink("public-rt-shm");
     const fd = p.fds.install(new CanonicalOfd({ kind: "vfs", file }));
+    fileInstalled = true;
     // Fails with ENOTSUP if createVfsRuntime failed to enable allowSharedMapping on `/run`!
     map = await mapProcessDescriptor(p.fds.require(fd), {
       offset: 0n,
@@ -441,6 +447,7 @@ async function verifyPublicRuntimeRunPromotion(runtime: VfsRuntime): Promise<voi
     }
   } finally {
     map?.unmap();
+    if (file && !fileInstalled) await file.close().catch(() => {});
     await procs.exitAll();
     await runRoot.close();
   }

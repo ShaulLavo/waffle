@@ -525,18 +525,14 @@ export class PublicRootedHandle implements RootedFilesystem {
       pinsReleased: false,
       state: "open",
     };
-    // Serialize ALL stage reads, mutations, seal, and abort strictly FIFO so no read or
-    // lifecycle transition can observe an unregistered placeholder or drop a live pin early.
+    // Serialize ALL stage reads, mutations, seal, and abort strictly FIFO:
+    // admission is checked synchronously before enqueueing so ops admitted prior to seal()/abort()
+    // always run to completion before waitForStageDrain() resolves.
     const runStageOp = <T>(fn: () => Promise<T>): Promise<T> => {
       if (state.state !== "open") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open"));
       }
-      const next = state.opChain.then(async () => {
-        if (state.state !== "open") {
-          throw new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open");
-        }
-        return fn();
-      });
+      const next = state.opChain.then(fn);
       state.opChain = next.then(
         () => undefined,
         () => undefined,
@@ -629,7 +625,15 @@ export class PublicRootedHandle implements RootedFilesystem {
     return treeStage;
   }
 
-  async replaceFile<D extends Durability>(
+  replaceFile<D extends Durability>(
+    path: BytePath,
+    stage: FileStage,
+    options: PublishOptions<D>,
+  ): Promise<Publication<D>> {
+    return this.runInStageIfActive(() => this.replaceFileSerialized(path, stage, options));
+  }
+
+  private async replaceFileSerialized<D extends Durability>(
     path: BytePath,
     stage: FileStage,
     options: PublishOptions<D>,
@@ -744,7 +748,15 @@ export class PublicRootedHandle implements RootedFilesystem {
     return result;
   }
 
-  async replaceContent<D extends Durability>(
+  replaceContent<D extends Durability>(
+    path: BytePath,
+    stage: FileStage,
+    options: ReplaceContentOptions<D>,
+  ): Promise<Publication<D>> {
+    return this.runInStageIfActive(() => this.replaceContentSerialized(path, stage, options));
+  }
+
+  private async replaceContentSerialized<D extends Durability>(
     path: BytePath,
     stage: FileStage,
     options: ReplaceContentOptions<D>,
@@ -863,7 +875,15 @@ export class PublicRootedHandle implements RootedFilesystem {
     return result;
   }
 
-  async replaceSymlink<D extends Durability>(
+  replaceSymlink<D extends Durability>(
+    path: BytePath,
+    target: BytePath,
+    options: SymlinkPublishOptions<D>,
+  ): Promise<Publication<D>> {
+    return this.runInStageIfActive(() => this.replaceSymlinkSerialized(path, target, options));
+  }
+
+  private async replaceSymlinkSerialized<D extends Durability>(
     path: BytePath,
     target: BytePath,
     options: SymlinkPublishOptions<D>,
@@ -966,7 +986,15 @@ export class PublicRootedHandle implements RootedFilesystem {
     return result;
   }
 
-  async publishTree<D extends Durability>(
+  publishTree<D extends Durability>(
+    path: BytePath,
+    tree: SealedTree,
+    options: TreePublishOptions<D>,
+  ): Promise<Publication<D>> {
+    return this.runInStageIfActive(() => this.publishTreeSerialized(path, tree, options));
+  }
+
+  private async publishTreeSerialized<D extends Durability>(
     path: BytePath,
     tree: SealedTree,
     options: TreePublishOptions<D>,
@@ -1078,7 +1106,18 @@ export class PublicRootedHandle implements RootedFilesystem {
     );
   }
 
-  async unpublishTree(
+  unpublishTree(
+    path: BytePath,
+    options: {
+      readonly operation: OperationId;
+      readonly ifVersion: EntryVersion;
+      readonly durability: "durable";
+    },
+  ): Promise<RetirementReceipt> {
+    return this.runInStageIfActive(() => this.unpublishTreeSerialized(path, options));
+  }
+
+  private async unpublishTreeSerialized(
     path: BytePath,
     options: {
       readonly operation: OperationId;
@@ -1395,7 +1434,7 @@ async function readExternalLinkedFile(
   const reader = await openExternalRevisionReader(driver, targetIno);
   try {
     if (reader.size > BigInt(maxBytes)) {
-      throw new VfsErrnoError(Errno.EFBIG, "Linked file exceeds maxBytes");
+      throw new VfsErrnoError(Errno.ERANGE, "Linked file exceeds maxBytes");
     }
     const bytes = new Uint8Array(Number(reader.size));
     if (bytes.byteLength > 0) await reader.read(bytes, 0n);

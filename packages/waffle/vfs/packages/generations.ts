@@ -188,11 +188,12 @@ function resolveSymlinkStep(
   resolved: string[],
   remaining: string[],
   symlinkMap: ReadonlyMap<string, string>,
+  dirPrefixes: ReadonlySet<string>,
   linkPath: string,
   expansions: { count: number },
-): void {
+): boolean {
   const seg = remaining.shift()!;
-  if (seg.length === 0 || seg === ".") return;
+  if (seg.length === 0 || seg === ".") return true;
   if (seg === "..") {
     if (resolved.length === 0) {
       throw new VfsErrnoError(
@@ -201,22 +202,32 @@ function resolveSymlinkStep(
       );
     }
     resolved.pop();
-    return;
+    return true;
   }
   resolved.push(seg);
   const candidate = resolved.join("/");
   const target = symlinkMap.get(candidate);
-  if (target === undefined) return;
-  expansions.count++;
-  if (expansions.count > MAX_SYMLINK_EXPANSIONS) {
-    throw new VfsErrnoError(Errno.ELOOP, `Symlink loop or excessive chain at '${linkPath}'`);
+  if (target !== undefined) {
+    expansions.count++;
+    if (expansions.count > MAX_SYMLINK_EXPANSIONS) {
+      throw new VfsErrnoError(Errno.ELOOP, `Symlink loop or excessive chain at '${linkPath}'`);
+    }
+    assertValidSymlinkTargetSyntax(candidate, target);
+    resolved.pop();
+    remaining.unshift(...target.split("/"));
+    return true;
   }
-  assertValidSymlinkTargetSyntax(candidate, target);
-  resolved.pop();
-  remaining.unshift(...target.split("/"));
+  // POSIX lookup terminates with ENOENT or ENOTDIR when traversing through a missing path or non-directory.
+  if (remaining.length > 0 && !dirPrefixes.has(candidate)) {
+    return false;
+  }
+  return true;
 }
 
-function assertSymlinkClosureWithinGeneration(symlinks: readonly PackageSymlinkSpec[]): void {
+function assertSymlinkClosureWithinGeneration(
+  symlinks: readonly PackageSymlinkSpec[],
+  dirPrefixes: ReadonlySet<string>,
+): void {
   const symlinkMap = new Map<string, string>();
   for (const sym of symlinks) {
     assertValidSymlinkTargetSyntax(sym.path, sym.target);
@@ -225,9 +236,12 @@ function assertSymlinkClosureWithinGeneration(symlinks: readonly PackageSymlinkS
   for (const sym of symlinks) {
     const resolved = sym.path.split("/").slice(0, -1);
     const remaining = sym.target.split("/");
-    const expansions = { count: 0 };
+    // Count the starting symlink expansion itself to match POSIX/engine SYMLOOP_MAX = 40.
+    const expansions = { count: 1 };
     while (remaining.length > 0) {
-      resolveSymlinkStep(resolved, remaining, symlinkMap, sym.path, expansions);
+      if (!resolveSymlinkStep(resolved, remaining, symlinkMap, dirPrefixes, sym.path, expansions)) {
+        break;
+      }
     }
   }
 }
@@ -445,7 +459,7 @@ function parseGenerationManifest(bytes: Uint8Array): GenerationManifest {
   const symlinks = parsed.symlinks.map((item) =>
     parseManifestSymlink(item, leafPaths, dirPrefixes),
   );
-  assertSymlinkClosureWithinGeneration(symlinks);
+  assertSymlinkClosureWithinGeneration(symlinks, dirPrefixes);
   return {
     schema: 1,
     generationId: parsed.generationId,
@@ -455,6 +469,22 @@ function parseGenerationManifest(bytes: Uint8Array): GenerationManifest {
     symlinks,
     closureDigest: parsed.closureDigest,
   };
+}
+
+function assertExpectedActiveVersion(
+  activeStat: Awaited<ReturnType<RootedFilesystem["stat"]>> | undefined,
+  expected: EntryVersion | undefined,
+): void {
+  if (expected === undefined) return;
+  if (
+    !activeStat ||
+    activeStat.version.file !== expected.file ||
+    activeStat.version.entry !== expected.entry ||
+    activeStat.version.content !== expected.content ||
+    activeStat.version.metadata !== expected.metadata
+  ) {
+    throw new VfsErrnoError(Errno.ESTALE, "Active generation version mismatch");
+  }
 }
 
 function generationIdFromActiveLink(targetBytes: Uint8Array): string {
@@ -520,8 +550,12 @@ export class WpkgGenerationManager {
     return generationIdFromActiveLink(await this.root.readlink(".wpkg/active"));
   }
 
-  /** Return the durably recorded immediate predecessor generation ID (crash-safe across transition). */
-  async getPreviousGenerationId(): Promise<string | undefined> {
+  /** Return the durably recorded immediate predecessor generation ID (serialized & crash-safe). */
+  getPreviousGenerationId(): Promise<string | undefined> {
+    return this.withPackageLock(() => this.getPreviousGenerationIdLocked());
+  }
+
+  private async getPreviousGenerationIdLocked(): Promise<string | undefined> {
     const activeId = await this.getActiveGenerationId();
     const transition = await this.readTransitionRecord();
     if (
@@ -752,29 +786,49 @@ export class WpkgGenerationManager {
     const opPrefix = spec.operationPrefix ?? `wpkg-prep-${spec.generationId}`;
     const leafPaths = new Set<string>();
     const dirPrefixes = new Set<string>();
-    const normalizedFiles = spec.files
-      .map((file) => {
-        const path = normalizeGenerationRelativePath(file.path);
-        const mode = assertValidMode(file.mode);
-        assertRootOwnership(file.uid, file.gid);
-        registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
-        return { path, bytes: file.bytes, mode, uid: 0, gid: 0 };
-      })
-      .toSorted((a, b) => compareStrings(a.path, b.path));
+    const normalizedFiles: {
+      readonly path: string;
+      readonly bytes: Uint8Array;
+      readonly mode: number;
+      readonly uid: number;
+      readonly gid: number;
+    }[] = [];
+    for (let i = 0; i < spec.files.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(spec.files, i)) {
+        throw new VfsErrnoError(Errno.EINVAL, `Sparse hole in files array at index ${i}`);
+      }
+      const file = spec.files[i]!;
+      const path = normalizeGenerationRelativePath(file.path);
+      const mode = assertValidMode(file.mode);
+      assertRootOwnership(file.uid, file.gid);
+      registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
+      normalizedFiles.push({ path, bytes: file.bytes, mode, uid: 0, gid: 0 });
+    }
+    normalizedFiles.sort((a, b) => compareStrings(a.path, b.path));
 
-    const normalizedSymlinks = (spec.symlinks ?? [])
-      .map((sym) => {
-        const path = normalizeGenerationRelativePath(sym.path);
-        assertValidSymlinkTargetInGeneration(path, sym.target);
-        registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
-        return { path, target: sym.target };
-      })
-      .toSorted((a, b) => compareStrings(a.path, b.path));
-    assertSymlinkClosureWithinGeneration(normalizedSymlinks);
+    const rawSymlinks = spec.symlinks ?? [];
+    const normalizedSymlinks: PackageSymlinkSpec[] = [];
+    for (let i = 0; i < rawSymlinks.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(rawSymlinks, i)) {
+        throw new VfsErrnoError(Errno.EINVAL, `Sparse hole in symlinks array at index ${i}`);
+      }
+      const sym = rawSymlinks[i]!;
+      const path = normalizeGenerationRelativePath(sym.path);
+      assertValidSymlinkTargetInGeneration(path, sym.target);
+      registerPathWithoutConflicts(path, leafPaths, dirPrefixes);
+      normalizedSymlinks.push({ path, target: sym.target });
+    }
+    normalizedSymlinks.sort((a, b) => compareStrings(a.path, b.path));
+    assertSymlinkClosureWithinGeneration(normalizedSymlinks, dirPrefixes);
 
-    const validatedPackages = spec.packages
-      .map((pkg) => parseManifestPackage(pkg))
-      .toSorted(comparePackageSpecs);
+    const validatedPackages: { readonly name: string; readonly version: string }[] = [];
+    for (let i = 0; i < spec.packages.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(spec.packages, i)) {
+        throw new VfsErrnoError(Errno.EINVAL, `Sparse hole in packages array at index ${i}`);
+      }
+      validatedPackages.push(parseManifestPackage(spec.packages[i]));
+    }
+    validatedPackages.sort(comparePackageSpecs);
     const createdAt = spec.createdAt ?? Date.now();
     if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) {
       throw new VfsErrnoError(Errno.EINVAL, `Invalid generation createdAt (${String(createdAt)})`);
@@ -972,16 +1026,7 @@ export class WpkgGenerationManager {
     }
 
     // Validate caller-provided expectedActiveVersion BEFORE mutating any durable state.
-    if (
-      options?.expectedActiveVersion !== undefined &&
-      (!activeStat ||
-        activeStat.version.file !== options.expectedActiveVersion.file ||
-        activeStat.version.entry !== options.expectedActiveVersion.entry ||
-        activeStat.version.content !== options.expectedActiveVersion.content ||
-        activeStat.version.metadata !== options.expectedActiveVersion.metadata)
-    ) {
-      throw new VfsErrnoError(Errno.ESTALE, "Active generation version mismatch");
-    }
+    assertExpectedActiveVersion(activeStat, options?.expectedActiveVersion);
 
     // Validate and establish stable generation-agnostic entrypoints BEFORE switching `.wpkg/active`
     // so an incompatible existing `/bin` or `/usr` directory fails before any durable CAS commit.
@@ -990,15 +1035,12 @@ export class WpkgGenerationManager {
       await this.ensureEntrypointSymlink("bin", ".wpkg/active/bin");
     }
 
-    // Record the pending transition `{ from, to }` WITHOUT overwriting `.wpkg/previous` yet:
-    // if the active CAS fails or crashes before commit, `.wpkg/previous` stays intact;
-    // if we crash right after the active CAS commits, `transition.to === active` recovers `from`.
     const switchFrom =
       previousGenerationId !== undefined && previousGenerationId !== generationId
         ? previousGenerationId
         : undefined;
     if (switchFrom !== undefined) {
-      await this.writeTransitionRecord(switchFrom, generationId);
+      await this.preparePendingTransition(switchFrom, generationId);
     }
 
     const expectedVersion = options?.expectedActiveVersion ?? activeStat?.version;
@@ -1029,6 +1071,16 @@ export class WpkgGenerationManager {
       publication,
       durableReceipt,
     };
+  }
+
+  private async preparePendingTransition(switchFrom: string, generationId: string): Promise<void> {
+    // Flush any previously committed transition (`pending.to === switchFrom`) into `.wpkg/previous`
+    // before writing the new transition record so a crash or failed CAS cannot lose that predecessor.
+    const pending = await this.readTransitionRecord();
+    if (pending && pending.to === switchFrom && pending.from !== switchFrom) {
+      await this.recordPreviousGeneration(pending.from);
+    }
+    await this.writeTransitionRecord(switchFrom, generationId);
   }
 
   private async writeTransitionRecord(from: string, to: string): Promise<void> {
@@ -1099,7 +1151,7 @@ export class WpkgGenerationManager {
     const retainCount = Math.max(0, Math.floor(options?.retainRollbackCount ?? 1));
     const opPrefix = options?.operationPrefix ?? "wpkg-gc";
     const activeId = await this.getActiveGenerationId();
-    const previousId = await this.getPreviousGenerationId();
+    const previousId = await this.getPreviousGenerationIdLocked();
     const keepSet = new Set<string>(options?.pinnedGenerationIds ?? []);
     if (activeId) keepSet.add(activeId);
 

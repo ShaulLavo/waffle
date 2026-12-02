@@ -51,10 +51,6 @@ export interface ActiveMapping {
 }
 
 const DEFAULT_MEMFD_MAX_BYTES = 16 * 1024 * 1024;
-const EXPOSED_SAB_FINALIZER =
-  typeof FinalizationRegistry === "function"
-    ? new FinalizationRegistry<() => void>((release) => release())
-    : undefined;
 let nextMemfdId = 1n;
 
 /** Detach all previously handed-out JS views on `buf` while preserving its exact bytes. */
@@ -212,15 +208,15 @@ export class KernelMemfd {
       this.budget?.release(target);
       throw err;
     }
-    const oldBuf = this.buffer;
     const oldCharged = this.chargedBytes;
     const wasExposed = this.exposedSharedSab;
     this.buffer = nextBuf;
     this.chargedBytes = target;
     this.exposedSharedSab = false;
-    if (oldCharged > 0) {
-      if (wasExposed) this.deferExposedSabRelease(oldBuf, oldCharged);
-      else this.budget?.release(oldCharged);
+    // Only release old charge if no SharedArrayBuffer view was exposed; an exposed SAB cannot be
+    // detached in JS and may still be retained by a worker thread via its own SAB wrapper.
+    if (oldCharged > 0 && !wasExposed) {
+      this.budget?.release(oldCharged);
     }
   }
 
@@ -370,21 +366,11 @@ export class KernelMemfd {
 
   private releaseBudgetIfDormant(): void {
     if (!this.closed || this.totalSharedMaps > 0 || this.chargedBytes === 0) return;
+    // Keep exposed SharedArrayBuffer bytes charged because cross-worker wrappers cannot be detached.
+    if (this.exposedSharedSab) return;
     const bytes = this.chargedBytes;
     this.chargedBytes = 0;
-    if (this.exposedSharedSab) {
-      this.deferExposedSabRelease(this.buffer, bytes);
-      return;
-    }
     this.budget?.release(bytes);
-  }
-
-  private deferExposedSabRelease(buf: ArrayBuffer | SharedArrayBuffer, bytes: number): void {
-    const budget = this.budget;
-    if (!budget || bytes <= 0 || !EXPOSED_SAB_FINALIZER) return;
-    EXPOSED_SAB_FINALIZER.register(buf, () => {
-      budget.release(bytes);
-    });
   }
 }
 
