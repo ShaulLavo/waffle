@@ -1,5 +1,5 @@
 import type { DevfsPtyHandle } from "./devfs.js";
-import { Errno, VfsErrnoError } from "./errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertWritableMount } from "./permissions.js";
 import {
@@ -31,7 +31,26 @@ export interface VfsOpenFile {
   readonly inode: InodeId;
   stat(): Promise<InodeStat>;
   read(into: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  /**
+   * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
+   * across all frames so concurrent reads/writes never interleave offsets or split revisions.
+   */
+  readFramed(
+    maxBytes: number,
+    chunkSize: number,
+    onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+    options?: { readonly offset?: bigint; readonly signal?: AbortSignal },
+  ): Promise<number>;
   write(bytes: Uint8Array, options?: { readonly offset?: bigint }): Promise<number>;
+  /**
+   * Multi-frame write serializing per-inode/OFD mutations across all frames: chooses append
+   * placement once, streams bounded chunks without a whole-write buffer, preserves truthful
+   * accepted prefixes on mid-stream cancellation/error, and crosses O_SYNC once.
+   */
+  writeFramed(
+    pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
+    options?: { readonly offset?: bigint; readonly stageBuffer?: Uint8Array },
+  ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
   truncate(size: bigint): Promise<void>;
   sync(): Promise<SyncResult>;
@@ -80,9 +99,31 @@ export interface SharedOfdState {
   cursorChain: Promise<void>;
 }
 
+/** Per-inode write serializer so multi-frame writes/appends never interleave on the same inode. */
+export class InodeWriteSerializer {
+  private readonly chains = new Map<string, Promise<void>>();
+
+  run<T>(fsId: string, inode: InodeId, fn: () => Promise<T>): Promise<T> {
+    const key = `${fsId}:${inode.toString(16)}`;
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chains.set(key, tail);
+    void tail.finally(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    });
+    return next;
+  }
+}
+
 export interface OfdHost {
   readonly locks: VfsLockManager;
+  readonly inodeWrites: InodeWriteSerializer;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
+  notifyNamespaceChange(): void;
   emitWatchMutation(event: MutationWatchEvent): Promise<void>;
   emitWatchDurable(driver: FilesystemDriver, receipt: CommitReceipt): Promise<void>;
   releaseMountRef(mountId: MountId): Promise<void>;
@@ -207,6 +248,46 @@ export function createOpenFileHandle(
         }),
       );
     },
+    readFramed: (maxBytes, chunkSize, onChunk, opts) => {
+      ensureOpen();
+      if (shared.access === "write") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
+      }
+      if (maxBytes <= 0 || chunkSize <= 0) return Promise.resolve(0);
+      if (shared.ptyHandle) {
+        return withInFlight(() =>
+          readPtyFramed(shared.ptyHandle!, Math.min(maxBytes, chunkSize), onChunk),
+        );
+      }
+      if (opts?.offset !== undefined) {
+        return withInFlight(() =>
+          streamFromOfd(
+            shared,
+            caller,
+            opts.offset!,
+            maxBytes,
+            chunkSize,
+            onChunk,
+            opts.signal,
+            false,
+          ),
+        );
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, () =>
+          streamFromOfd(
+            shared,
+            caller,
+            shared.offset,
+            maxBytes,
+            chunkSize,
+            onChunk,
+            opts?.signal,
+            true,
+          ),
+        ),
+      );
+    },
     write: (bytes, opts) => {
       ensureOpen();
       if (shared.access === "read") {
@@ -214,10 +295,42 @@ export function createOpenFileHandle(
       }
       if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes));
       if (opts?.offset !== undefined) {
-        return withInFlight(() => writeToOfd(host, shared, caller, bytes, opts.offset));
+        return withInFlight(() =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            writeToOfd(host, shared, caller, bytes, opts.offset),
+          ),
+        );
       }
       return withInFlight(() =>
-        runOnCursorQueue(shared, () => writeToOfd(host, shared, caller, bytes, undefined)),
+        runOnCursorQueue(shared, () =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            writeToOfd(host, shared, caller, bytes, undefined),
+          ),
+        ),
+      );
+    },
+    writeFramed: (pullFrame, opts) => {
+      ensureOpen();
+      if (shared.access === "read") {
+        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
+      }
+      if (shared.ptyHandle) {
+        return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame));
+      }
+      const stageBuf = opts?.stageBuffer;
+      if (opts?.offset !== undefined) {
+        return withInFlight(() =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageBuf),
+          ),
+        );
+      }
+      return withInFlight(() =>
+        runOnCursorQueue(shared, () =>
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+            streamWriteToOfd(host, shared, caller, pullFrame, undefined, stageBuf),
+          ),
+        ),
       );
     },
     seek: (offset, whence) =>
@@ -235,29 +348,31 @@ export function createOpenFileHandle(
         }),
       ),
     truncate: (size) =>
-      withInFlight(async () => {
-        if (shared.access === "read") {
-          throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
-        }
-        assertWritableMount(shared.mount.flags);
-        await host.runSerializedMutation(async () => {
-          const applied = await shared.mount.driver.apply(caller, {
-            kind: "truncate",
-            inode: shared.inode,
-            size,
+      withInFlight(() =>
+        host.inodeWrites.run(shared.mount.fsId, shared.inode, async () => {
+          if (shared.access === "read") {
+            throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
+          }
+          assertWritableMount(shared.mount.flags);
+          await host.runSerializedMutation(async () => {
+            const applied = await shared.mount.driver.apply(caller, {
+              kind: "truncate",
+              inode: shared.inode,
+              size,
+            });
+            if (!applied.inode) return;
+            await host.emitWatchMutation({
+              mountId: shared.mount.id,
+              driver: shared.mount.driver,
+              mutation: applied.mutationSeq,
+              kind: "modify",
+              entryKind: applied.inode.kind,
+              file: applied.inode.fileIdentity,
+              inode: shared.inode,
+            });
           });
-          if (!applied.inode) return;
-          await host.emitWatchMutation({
-            mountId: shared.mount.id,
-            driver: shared.mount.driver,
-            mutation: applied.mutationSeq,
-            kind: "modify",
-            entryKind: applied.inode.kind,
-            file: applied.inode.fileIdentity,
-            inode: shared.inode,
-          });
-        });
-      }),
+        }),
+      ),
     sync: () =>
       withInFlight(async () => {
         const res = await shared.mount.driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
@@ -325,6 +440,260 @@ async function readFromOfd(
     return readFromRevision(shared.mount.driver, shared.imageRevision, into, offset);
   }
   return shared.mount.driver.readRange(caller, shared.inode, offset, into);
+}
+
+async function readPtyFramed(
+  pty: DevfsPtyHandle,
+  cap: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+): Promise<number> {
+  const buf = new Uint8Array(cap);
+  const n = await pty.read(buf);
+  if (n > 0) await onChunk(buf.subarray(0, n), true);
+  return n;
+}
+
+async function tryCaptureOfdRevision(
+  shared: SharedOfdState,
+  caller: CallerContext,
+): Promise<{ readonly rev: ContentRoot | undefined; readonly owned: boolean }> {
+  if (shared.imageRevision) return { rev: shared.imageRevision, owned: false };
+  try {
+    const rev = await shared.mount.driver.captureRevision(caller, shared.inode);
+    return { rev, owned: true };
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) {
+      return { rev: undefined, owned: false };
+    }
+    throw err;
+  }
+}
+
+function computeAvailableBytes(
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+  maxBytes: number,
+): number {
+  if (!rev) return maxBytes;
+  if (startOffset >= rev.size) return 0;
+  const rem = rev.size - startOffset;
+  const maxBig = BigInt(maxBytes);
+  return Number(rem < maxBig ? rem : maxBig);
+}
+
+async function streamFromOfd(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  startOffset: bigint,
+  maxBytes: number,
+  chunkSize: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+  signal: AbortSignal | undefined,
+  advanceCursor: boolean,
+): Promise<number> {
+  if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted");
+  const { rev, owned } = await tryCaptureOfdRevision(shared, caller);
+  try {
+    return await streamFromOfdLoop(
+      shared,
+      caller,
+      rev,
+      startOffset,
+      maxBytes,
+      chunkSize,
+      onChunk,
+      signal,
+      advanceCursor,
+    );
+  } finally {
+    if (owned && rev) shared.mount.driver.releaseRevision(rev);
+  }
+}
+
+async function streamFromOfdLoop(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+  maxBytes: number,
+  chunkSize: number,
+  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
+  signal: AbortSignal | undefined,
+  advanceCursor: boolean,
+): Promise<number> {
+  const available = computeAvailableBytes(rev, startOffset, maxBytes);
+  if (available === 0) return 0;
+  const scratch = new Uint8Array(Math.min(chunkSize, available));
+  let totalSent = 0;
+  let curOffset = startOffset;
+  while (totalSent < available) {
+    if (signal?.aborted) {
+      if (totalSent > 0) return totalSent;
+      throw new VfsErrnoError(Errno.EINTR, "Read interrupted");
+    }
+    const want = Math.min(available - totalSent, scratch.byteLength);
+    const slice = scratch.subarray(0, want);
+    const n = rev
+      ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
+      : await shared.mount.driver.readRange(caller, shared.inode, curOffset, slice);
+    if (n === 0) break;
+    const isFinal = totalSent + n >= available || n < want;
+    const keepGoing = await onChunk(slice.subarray(0, n), isFinal);
+    if (!keepGoing && !isFinal) break;
+    totalSent += n;
+    curOffset += BigInt(n);
+    if (advanceCursor) shared.offset = curOffset;
+    if (isFinal) break;
+  }
+  return totalSent;
+}
+
+async function writePtyFramed(
+  pty: DevfsPtyHandle,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+): Promise<number> {
+  let total = 0;
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    total += await pty.write(chunk);
+  }
+  return total;
+}
+
+async function streamWriteToOfd(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
+  explicitOffset: bigint | undefined,
+  stageBuffer: Uint8Array | undefined,
+): Promise<number> {
+  if (shared.mount.driver.writeDevice) {
+    const rec = await shared.mount.driver.getattr(caller, shared.inode);
+    if (rec.kind === "device") {
+      return writeDeviceFramed(shared.mount.driver, caller, shared.inode, pullFrame);
+    }
+  }
+  assertWritableMount(shared.mount.flags);
+  if (stageBuffer && stageBuffer.byteLength > 0) {
+    return stageAndPublishRegularWrite(
+      host,
+      shared,
+      caller,
+      pullFrame,
+      explicitOffset,
+      stageBuffer,
+    );
+  }
+  const useAppend = explicitOffset === undefined && shared.append;
+  const baseOffset = useAppend
+    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
+    : (explicitOffset ?? shared.offset);
+  let totalAccepted = 0;
+  let lastMutationSeq = 0n;
+  let lastInode: InodeRecord | undefined;
+  let mutated = false;
+
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    let applied;
+    try {
+      applied = await host.runSerializedMutation(() =>
+        shared.mount.driver.apply(caller, {
+          kind: "write",
+          inode: shared.inode,
+          offset: baseOffset + BigInt(totalAccepted),
+          bytes: chunk,
+          append: false,
+        }),
+      );
+    } catch (err) {
+      if (totalAccepted > 0) break;
+      throw err;
+    }
+    const count = applied.bytesWritten ?? 0;
+    totalAccepted += count;
+    if (explicitOffset === undefined) shared.offset = baseOffset + BigInt(totalAccepted);
+    if (applied.inode && count > 0 && !applied.noMutation) {
+      // Immediately advance namespaceEpoch whenever a live inode mutates so cached stats never lag!
+      host.notifyNamespaceChange();
+      lastMutationSeq = applied.mutationSeq;
+      lastInode = applied.inode;
+      mutated = true;
+    }
+    if (count < chunk.byteLength) break;
+  }
+
+  await finalizeFramedWrite(host, shared, mutated, lastInode, lastMutationSeq);
+  return totalAccepted;
+}
+
+async function stageAndPublishRegularWrite(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
+  explicitOffset: bigint | undefined,
+  staged: Uint8Array,
+): Promise<number> {
+  const cap = staged.byteLength;
+  let stagedLen = 0;
+  while (stagedLen < cap) {
+    const dst = staged.subarray(stagedLen);
+    const chunk = await pullFrame(dst);
+    if (!chunk || chunk.byteLength === 0) break;
+    const take = Math.min(chunk.byteLength, cap - stagedLen);
+    // Zero-copy when pullFrame wrote directly into `dst`; only copy if caller returned an external slice.
+    if (chunk.buffer !== staged.buffer || chunk.byteOffset !== staged.byteOffset + stagedLen) {
+      staged.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), stagedLen);
+    }
+    stagedLen += take;
+  }
+  if (stagedLen === 0) return 0;
+  return writeToOfd(host, shared, caller, staged.subarray(0, stagedLen), explicitOffset);
+}
+
+async function writeDeviceFramed(
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  pullFrame: () => Promise<Uint8Array | undefined>,
+): Promise<number> {
+  let total = 0;
+  while (true) {
+    const chunk = await pullFrame();
+    if (!chunk || chunk.byteLength === 0) break;
+    total += await driver.writeDevice!(caller, inode, chunk);
+  }
+  return total;
+}
+
+async function finalizeFramedWrite(
+  host: OfdHost,
+  shared: SharedOfdState,
+  mutated: boolean,
+  lastInode: InodeRecord | undefined,
+  lastMutationSeq: bigint,
+): Promise<void> {
+  if (mutated && lastInode) {
+    await host.emitWatchMutation({
+      mountId: shared.mount.id,
+      driver: shared.mount.driver,
+      mutation: lastMutationSeq,
+      kind: "modify",
+      entryKind: lastInode.kind,
+      file: lastInode.fileIdentity,
+      inode: shared.inode,
+    });
+  }
+  if (shared.syncOnWrite && mutated) {
+    const synced = await shared.mount.driver.sync(lastMutationSeq);
+    if (synced.kind === "durable") {
+      await host.emitWatchDurable(shared.mount.driver, synced);
+    }
+  }
 }
 
 async function writeToOfd(

@@ -24,6 +24,7 @@ import {
   type BytePath,
   type CallerContext,
   type CommitReceipt,
+  type ContentRoot,
   type DirectoryCursor,
   type DirectoryEntry,
   type EntryVersion,
@@ -75,6 +76,12 @@ export interface VfsRootedFilesystem {
     options?: { readonly ifVersion?: EntryVersion; readonly exclusive?: boolean },
   ): Promise<EntryVersion>;
   rename(
+    from: BytePath,
+    to: BytePath,
+    options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
+  ): Promise<void>;
+  renameFrom(
+    source: VfsRootedFilesystem,
     from: BytePath,
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
@@ -397,8 +404,27 @@ export function createRootedHandle(
     rename: async (from, to, options) => {
       assertWritableMount(mount.flags);
       await commitMutation(() =>
-        applyRename(host, mount, resolveParent, from, to, options, caller),
+        applyRename(host, mount, resolveParent, resolveParent, from, to, options, caller),
       );
+    },
+    renameFrom: async (source, from, to, options) => {
+      assertWritableMount(mount.flags);
+      await commitMutation(async () => {
+        const srcReg = host.resolveRegisteredRoot(source);
+        await srcReg.assertLive();
+        if (srcReg.mountId !== mount.id) {
+          throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
+        }
+        const resolveSrcParent = (path: BytePath) =>
+          host.resolveRootedParent(
+            srcReg.mountId,
+            srcReg.rootInode,
+            encodeBytePath(path),
+            absoluteSymlinks,
+            caller,
+          );
+        await applyRename(host, mount, resolveSrcParent, resolveParent, from, to, options, caller);
+      });
     },
     unlink: async (path, options) => {
       assertWritableMount(mount.flags);
@@ -473,7 +499,129 @@ export function createRootedHandle(
   return { handle: rooted, registration };
 }
 
-async function readFileAtomically(
+export interface FusedReadStream {
+  readonly size: bigint;
+  readonly version: EntryVersion;
+  readChunk(into: Uint8Array, offset: bigint): Promise<number>;
+  close(): Promise<void>;
+}
+
+async function tryCaptureRevisionOrUndefined(
+  mount: RootedMountView,
+  caller: CallerContext,
+  ino: InodeId,
+) {
+  try {
+    return await mount.driver.captureRevision(caller, ino);
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) return undefined;
+    throw err;
+  }
+}
+
+function createRevisionBackedStream(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  rev: ContentRoot,
+  releaseMountOnce: () => Promise<void>,
+): FusedReadStream {
+  let closed = false;
+  return {
+    size: rev.size,
+    version: {
+      file: target.inode.fileIdentity,
+      entry: target.entryVersion,
+      content: rev.contentVersion,
+      metadata: rev.metadataVersion,
+    },
+    readChunk: (into, offset) => readFromRevision(mount.driver, rev, into, offset),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      mount.driver.releaseRevision(rev);
+      await releaseMountOnce();
+    },
+  };
+}
+
+async function createVersionedFallbackSnapshot(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+  releaseMountOnce: () => Promise<void>,
+): Promise<FusedReadStream> {
+  // Non-revision virtual fallback is capped to <= 64 KiB and verified against before/after metadata!
+  const cap = Math.min(maxBytes, 65_536);
+  const before = await mount.driver.getattr(caller, target.inode.ino);
+  if (before.size > BigInt(cap)) {
+    throw new VfsErrnoError(Errno.ERANGE, `Fallback snapshot exceeds ceiling (${cap})`);
+  }
+  const snapBuf = new Uint8Array(Number(before.size));
+  const snapLen = await mount.driver.readRange(caller, target.inode.ino, 0n, snapBuf);
+  const after = await mount.driver.getattr(caller, target.inode.ino);
+  if (
+    after.contentVersion !== before.contentVersion ||
+    after.metadataVersion !== before.metadataVersion
+  ) {
+    throw new VfsErrnoError(Errno.ESTALE, "File changed while capturing non-revision snapshot");
+  }
+  const snapshot = snapLen === snapBuf.byteLength ? snapBuf : snapBuf.subarray(0, snapLen);
+  await releaseMountOnce();
+  return {
+    size: BigInt(snapshot.byteLength),
+    version: toPathStat(after, target.entryVersion).version,
+    readChunk: async (into, offset) => {
+      const start = Number(offset);
+      if (start >= snapshot.byteLength) return 0;
+      const n = Math.min(into.byteLength, snapshot.byteLength - start);
+      into.set(snapshot.subarray(start, start + n), 0);
+      return n;
+    },
+    close: async () => {},
+  };
+}
+
+/**
+ * Open a single-revision streaming reader for the fused readFile RPC (Spec §10.2).
+ * Revision-capable drivers stream directly from one pinned revision (zero whole-file buffers);
+ * non-revision virtual drivers capture a bounded <=64 KiB version-verified snapshot.
+ */
+export async function openFusedRevisionStream(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+  onReleaseMount: () => Promise<void>,
+): Promise<FusedReadStream> {
+  let mountReleased = false;
+  const releaseMountOnce = async (): Promise<void> => {
+    if (mountReleased) return;
+    mountReleased = true;
+    await onReleaseMount();
+  };
+  if (target.inode.kind !== "file") {
+    await releaseMountOnce();
+    throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+  }
+  try {
+    checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
+    const rev = await tryCaptureRevisionOrUndefined(mount, caller, target.inode.ino);
+    if (rev) {
+      if (rev.size > BigInt(maxBytes)) {
+        mount.driver.releaseRevision(rev);
+        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+      }
+      return createRevisionBackedStream(mount, target, rev, releaseMountOnce);
+    }
+    return await createVersionedFallbackSnapshot(mount, target, maxBytes, caller, releaseMountOnce);
+  } catch (err) {
+    await releaseMountOnce();
+    throw err;
+  }
+}
+
+export async function readFileAtomically(
   mount: RootedMountView,
   target: RootedResolvedTarget,
   maxBytes: number,
@@ -673,14 +821,15 @@ async function applyReplaceSymlink(
 async function applyRename(
   host: RootedHost,
   mount: RootedMountView,
-  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  resolveSrcParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
+  resolveDstParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
   from: BytePath,
   to: BytePath,
   options: { readonly noReplace?: boolean; readonly exchange?: boolean } | undefined,
   caller: CallerContext,
 ): Promise<void> {
-  const src = await resolveParent(from);
-  const dst = await resolveParent(to);
+  const src = await resolveSrcParent(from);
+  const dst = await resolveDstParent(to);
   if (src.mountId !== dst.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount rename");
   checkInodeAccess(caller, src.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   checkInodeAccess(caller, dst.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);

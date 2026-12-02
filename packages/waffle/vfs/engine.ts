@@ -10,6 +10,7 @@ import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsLockManager } from "./locks.js";
 import {
+  InodeWriteSerializer,
   createOpenFileHandle,
   toPathStat,
   type OfdHost,
@@ -26,8 +27,10 @@ import {
 import { ProcfsDriver } from "./procfs.js";
 import {
   createRootedHandle,
+  openFusedRevisionStream,
   verifyAnchorChain,
   type EntryAnchor,
+  type FusedReadStream,
   type RootedHost,
   type RootedRegistration,
   type VfsRootedFilesystem,
@@ -76,6 +79,7 @@ interface MountNode {
   readonly coveredInode: InodeId | undefined;
   readonly children: Map<InodeId, MountNode>;
   detached: boolean;
+  unmounting: boolean;
   refCount: number;
 }
 
@@ -112,6 +116,7 @@ interface ResolvePolicy {
   readonly confineToMount: boolean;
   readonly allowMagicLinks: boolean;
   readonly absoluteSymlinks: "in-root" | "reject";
+  readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
 }
 
 function accessMaskFor(access: OpenOptions["access"]): number {
@@ -151,7 +156,9 @@ export class VfsEngine {
   private readonly driverAttachments = new Map<FilesystemDriver, DriverAttachment>();
   private readonly registeredRoots = new WeakMap<VfsRootedFilesystem, RootedRegistration>();
   private readonly entryBoundRoots = new Set<RootedRegistration>();
+  private readonly namespaceListeners = new Set<() => void>();
   private readonly leaseRefs = new WeakMap<CapturedImageLease, number>();
+  private readonly inodeWrites = new InodeWriteSerializer();
   private rootMount: MountNode | undefined;
   private nextMountSeq = 1;
   private nextFsSeq = 1;
@@ -162,6 +169,27 @@ export class VfsEngine {
     this.tmpfsBudget = options.tmpfsBudget ?? new TmpfsBudget();
     this.locks = options.locks ?? new VfsLockManager();
     this.watches = options.watches ?? new VfsWatchManager();
+  }
+
+  /** Subscribe to every namespace, mount, or file/metadata change for transport cache invalidation. */
+  onNamespaceChange(listener: () => void): () => void {
+    this.namespaceListeners.add(listener);
+    return () => {
+      this.namespaceListeners.delete(listener);
+    };
+  }
+
+  private notifyNamespaceChange(): void {
+    for (const listener of this.namespaceListeners) {
+      listener();
+    }
+  }
+
+  private async emitMutationAndInvalidate(
+    event: Parameters<VfsWatchManager["emitMutation"]>[0],
+  ): Promise<void> {
+    this.notifyNamespaceChange();
+    await this.watches.emitMutation(event);
   }
 
   /** Serialize every namespace/metadata mutation and watch watermark publication. */
@@ -262,7 +290,10 @@ export class VfsEngine {
   }
 
   /** Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`. */
-  async unmount(id: MountId, options?: { readonly detach?: boolean }): Promise<void> {
+  async unmount(
+    id: MountId,
+    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
+  ): Promise<void> {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id);
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id");
@@ -272,6 +303,21 @@ export class VfsEngine {
       if (node.refCount > 0 && !options?.detach) {
         throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)");
       }
+      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
+      // if flush fails, reopen admission leaving the mount intact for retries!
+      node.unmounting = true;
+      if (node.refCount === 0 && options?.beforeDriverRelease) {
+        try {
+          await options.beforeDriverRelease();
+        } catch (err) {
+          node.unmounting = false;
+          throw err;
+        }
+      }
+      if (node.refCount > 0 && !options?.detach) {
+        node.unmounting = false;
+        throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount");
+      }
       node.detached = true;
       if (node.parentMount && node.coveredInode !== undefined) {
         node.parentMount.children.delete(node.coveredInode);
@@ -280,8 +326,7 @@ export class VfsEngine {
       }
       if (this.rootMount === node) this.rootMount = undefined;
       this.mounts.delete(id);
-      // Register in detachedMounts BEFORE invalidating watches so synchronous onDispose
-      // releaseMountRef calls find the mount and release its reference count cleanly.
+      this.notifyNamespaceChange();
       this.detachedMounts.set(id, node);
       this.watches.invalidateMount(id, "reopened");
       if (node.refCount > 0) return;
@@ -407,16 +452,7 @@ export class VfsEngine {
     const ownerToken = Symbol("vfs-root");
     const { handle, registration } = createRootedHandle(
       this.rootedHost(),
-      {
-        id: resolved.mount.id,
-        driver: resolved.mount.driver,
-        flags: resolved.mount.flags,
-        get detached() {
-          return resolved.mount.detached;
-        },
-        isCoveredBackingDir: (ino) => resolved.mount.driverRef.coveredInodes.has(ino),
-        hasViewChildMount: (ino) => resolved.mount.children.has(ino),
-      },
+      this.toRootedMountView(resolved.mount),
       resolved.inode.ino,
       anchors,
       options.absoluteSymlinks ?? "in-root",
@@ -440,6 +476,101 @@ export class VfsEngine {
       this.unconfinedPolicy(root, caller, options.follow ?? true),
     );
     return toPathStat(target.inode, target.entryVersion);
+  }
+
+  /** Resolve and stat across mounts while reporting whether all visited mounts are cacheable. */
+  async statPathWithCacheability(
+    path: BytePath,
+    options: { readonly follow?: boolean; readonly caller?: CallerContext } = {},
+  ): Promise<
+    | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }
+    | { readonly kind: "enoent"; readonly cacheable: boolean }
+  > {
+    const root = this.requireRootMount();
+    const caller = options.caller ?? ROOT_CALLER;
+    let cacheable = true;
+    const onMountVisit = (kind: FilesystemDriver["kind"]): void => {
+      if (kind !== "tmpfs" && kind !== "diskfs") cacheable = false;
+    };
+    try {
+      const target = await this.resolveExisting(encodeBytePath(path), {
+        ...this.unconfinedPolicy(root, caller, options.follow ?? true),
+        onMountVisit,
+      });
+      return { kind: "stat", stat: toPathStat(target.inode, target.entryVersion), cacheable };
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
+        return { kind: "enoent", cacheable };
+      }
+      throw err;
+    }
+  }
+
+  /** Open a single-revision stream for fused readFile without whole-file owner buffers (§10.2). */
+  async openFusedReadStream(
+    path: BytePath,
+    maxBytes: number,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<FusedReadStream> {
+    const root = this.requireRootMount();
+    const target = await this.resolveExisting(
+      encodeBytePath(path),
+      this.unconfinedPolicy(root, caller, true),
+    );
+    this.retainMountRef(target.mount.id);
+    return openFusedRevisionStream(
+      this.toRootedMountView(target.mount),
+      target,
+      maxBytes,
+      caller,
+      () => this.releaseMountRef(target.mount.id),
+    );
+  }
+
+  /** Read symlink target across mounts (ordinary guest VFS traversal). */
+  async readlinkPath(path: BytePath, caller: CallerContext = ROOT_CALLER): Promise<Uint8Array> {
+    const root = this.requireRootMount();
+    const target = await this.resolveExisting(
+      encodeBytePath(path),
+      this.unconfinedPolicy(root, caller, false),
+    );
+    return (await target.mount.driver.readlink(caller, target.inode.ino)).target;
+  }
+
+  /** Resolve a pathname's parent directory across mounts and return a temporary rooted handle on it. */
+  async openParentRootForPath(
+    path: BytePath,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<{
+    readonly mountId: MountId;
+    readonly parentRoot: VfsRootedFilesystem;
+    readonly leaf: Uint8Array;
+    readonly trailingSlash: boolean;
+  }> {
+    const root = this.requireRootMount();
+    const res = await this.resolveParentAndLeaf(
+      encodeBytePath(path),
+      this.unconfinedPolicy(root, caller, false),
+    );
+    this.retainMountRef(res.mount.id);
+    res.mount.driver.retainOpen(res.parent.ino);
+    const ownerToken = Symbol("vfs-parent-root");
+    const { handle, registration } = createRootedHandle(
+      this.rootedHost(),
+      this.toRootedMountView(res.mount),
+      res.parent.ino,
+      undefined,
+      "in-root",
+      caller,
+      ownerToken,
+    );
+    this.registeredRoots.set(handle, registration);
+    return {
+      mountId: res.mount.id,
+      parentRoot: handle,
+      leaf: res.leaf,
+      trailingSlash: res.trailingSlash,
+    };
   }
 
   /** Open a file across mounts (ordinary guest VFS traversal, crosses mounts). */
@@ -532,8 +663,10 @@ export class VfsEngine {
   private ofdHost(): OfdHost {
     return {
       locks: this.locks,
+      inodeWrites: this.inodeWrites,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
-      emitWatchMutation: (event) => this.watches.emitMutation(event),
+      notifyNamespaceChange: () => this.notifyNamespaceChange(),
+      emitWatchMutation: (event) => this.emitMutationAndInvalidate(event),
       emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
     };
@@ -543,7 +676,7 @@ export class VfsEngine {
     return {
       watches: this.watches,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
-      emitWatchMutation: (event) => this.watches.emitMutation(event),
+      emitWatchMutation: (event) => this.emitMutationAndInvalidate(event),
       emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       revalidateEntryBoundRoots: (driver) => this.revalidateEntryBoundRoots(driver),
       resolveRegisteredRoot: (handle) => this.resolveRegisteredRoot(handle),
@@ -689,10 +822,12 @@ export class VfsEngine {
       coveredInode: undefined,
       children: new Map(),
       detached: false,
+      unmounting: false,
       refCount: 0,
     };
     this.rootMount = node;
     this.mounts.set(id, node);
+    this.notifyNamespaceChange();
     return this.toMountInfo(node);
   }
 
@@ -720,12 +855,14 @@ export class VfsEngine {
       coveredInode,
       children: new Map(),
       detached: false,
+      unmounting: false,
       refCount: 0,
     };
     parentMount.children.set(coveredInode, node);
     parentMount.refCount++;
     incrementCoveredCount(parentMount.driverRef.coveredInodes, coveredInode);
     this.mounts.set(id, node);
+    this.notifyNamespaceChange();
     return this.toMountInfo(node);
   }
 
@@ -736,10 +873,26 @@ export class VfsEngine {
 
   private requireActiveMount(id: MountId): MountNode {
     const mount = this.mounts.get(id);
-    if (!mount || mount.detached) {
-      throw new VfsErrnoError(Errno.ESTALE, "Mount is no longer active");
+    if (!mount || mount.detached || mount.unmounting) {
+      throw new VfsErrnoError(
+        mount?.unmounting ? Errno.EBUSY : Errno.ESTALE,
+        "Mount is no longer active",
+      );
     }
     return mount;
+  }
+
+  private toRootedMountView(mount: MountNode) {
+    return {
+      id: mount.id,
+      driver: mount.driver,
+      flags: mount.flags,
+      get detached() {
+        return mount.detached;
+      },
+      isCoveredBackingDir: (ino: InodeId) => mount.driverRef.coveredInodes.has(ino),
+      hasViewChildMount: (ino: InodeId) => mount.children.has(ino),
+    };
   }
 
   private toMountInfo(node: MountNode): MountInfo {
@@ -755,6 +908,7 @@ export class VfsEngine {
   private retainMountRef(mountId: MountId): void {
     const mount = this.mounts.get(mountId) ?? this.detachedMounts.get(mountId);
     if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Mount is no longer active");
+    if (mount.unmounting) throw new VfsErrnoError(Errno.EBUSY, "Mount is unmounting");
     mount.refCount++;
   }
 
@@ -793,6 +947,7 @@ export class VfsEngine {
   ): Promise<UnifiedResolveResult> {
     const parsed = parseBytePath(rawPath);
     let curMount = parsed.absolute ? policy.rootMount : policy.startMount;
+    policy.onMountVisit?.(curMount.driver.kind);
     let curInode = parsed.absolute ? policy.rootDir : policy.startDir;
     let curRecord = await curMount.driver.getattr(policy.caller, curInode);
     let curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
@@ -815,6 +970,7 @@ export class VfsEngine {
       if (isDotDot(comp)) {
         const climbed = await this.stepDotDot(curMount, curInode, policy);
         curMount = climbed.mount;
+        policy.onMountVisit?.(curMount.driver.kind);
         curInode = climbed.inode;
         curRecord = await curMount.driver.getattr(policy.caller, curInode);
         curEntryVersion = await this.computeEntryVersionForDir(curMount, curInode, policy.caller);
@@ -867,6 +1023,7 @@ export class VfsEngine {
           policy,
         );
         curMount = stepped.mount;
+        policy.onMountVisit?.(curMount.driver.kind);
         curInode = stepped.inode;
         curRecord = stepped.record;
         curEntryVersion = stepped.entryVersion;
@@ -926,7 +1083,7 @@ export class VfsEngine {
       expectParentRevision: parent.dirRevision,
     });
     const created = applied.inode!;
-    await this.watches.emitMutation({
+    await this.emitMutationAndInvalidate({
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
@@ -961,6 +1118,7 @@ export class VfsEngine {
       hops++;
       if (hops > SYMLOOP_MAX) throw new VfsErrnoError(Errno.ELOOP, "Mount stack loop");
       curMount = curMount.children.get(curInode.ino)!;
+      policy.onMountVisit?.(curMount.driver.kind);
       curInode = await curMount.driver.getattr(policy.caller, curMount.rootInode);
       curVersion = `mount:${curMount.id}:${curMount.rootInode.toString(16)}`;
     }
@@ -1148,11 +1306,36 @@ export class VfsEngine {
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
-    const needsMutation = Boolean(options.create) || Boolean(options.truncate);
-    if (needsMutation) {
-      return this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive));
+    const opened = options.create
+      ? await this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive))
+      : await this.openInner(rawPath, options, policy, assertLive);
+    if (!opened.pendingTruncate) return opened.file;
+    const { mount, inode, caller } = opened.pendingTruncate;
+    try {
+      await this.inodeWrites.run(mount.driverRef.fsId, inode.ino, () =>
+        this.runSerializedMutation(async () => {
+          if (assertLive) await assertLive();
+          const applied = await mount.driver.apply(caller, {
+            kind: "truncate",
+            inode: inode.ino,
+            size: 0n,
+          });
+          await this.emitMutationAndInvalidate({
+            mountId: mount.id,
+            driver: mount.driver,
+            mutation: applied.mutationSeq,
+            kind: "modify",
+            entryKind: "file",
+            file: inode.fileIdentity,
+            inode: inode.ino,
+          });
+        }),
+      );
+    } catch (err) {
+      await opened.file.close().catch(() => {});
+      throw err;
     }
-    return this.openInner(rawPath, options, policy, assertLive);
+    return opened.file;
   }
 
   private async openInner(
@@ -1160,7 +1343,14 @@ export class VfsEngine {
     options: OpenOptions,
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
-  ): Promise<VfsOpenFile> {
+  ): Promise<{
+    readonly file: VfsOpenFile;
+    readonly pendingTruncate?: {
+      readonly mount: MountNode;
+      readonly inode: InodeRecord;
+      readonly caller: CallerContext;
+    };
+  }> {
     // Revalidate rooted capability liveness inside the commit turn BEFORE any open or truncate.
     if (assertLive) await assertLive();
     const wantsWrite = options.access === "write" || options.access === "readwrite";
@@ -1194,24 +1384,7 @@ export class VfsEngine {
       checkInodeAccess(policy.caller, target.inode, accessMaskFor(options.access), effectiveFlags);
     }
 
-    if (options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow) {
-      const applied = await target.mount.driver.apply(policy.caller, {
-        kind: "truncate",
-        inode: target.inode.ino,
-        size: 0n,
-      });
-      await this.watches.emitMutation({
-        mountId: target.mount.id,
-        driver: target.mount.driver,
-        mutation: applied.mutationSeq,
-        kind: "modify",
-        entryKind: "file",
-        file: target.inode.fileIdentity,
-        inode: target.inode.ino,
-      });
-    }
-
-    // Pin mount and inode refs BEFORE awaiting async device open, releasing on failure.
+    // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
     this.retainMountRef(target.mount.id);
     target.mount.driver.retainOpen(target.inode.ino);
     let ptyHandle: DevfsPtyHandle | undefined;
@@ -1257,7 +1430,16 @@ export class VfsEngine {
       finalReleaseDone: false,
       cursorChain: Promise.resolve(),
     };
-    return createOpenFileHandle(this.ofdHost(), shared, policy.caller);
+    const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
+    const needsTruncate = Boolean(
+      options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow,
+    );
+    return needsTruncate
+      ? {
+          file,
+          pendingTruncate: { mount: target.mount, inode: target.inode, caller: policy.caller },
+        }
+      : { file };
   }
 
   private async resolveOrCreateTarget(
@@ -1306,7 +1488,7 @@ export class VfsEngine {
           expectParentRevision: resolved.parent.dirRevision,
         });
         const created = applied.inode!;
-        await this.watches.emitMutation({
+        await this.emitMutationAndInvalidate({
           mountId: resolved.mount.id,
           driver: resolved.mount.driver,
           mutation: applied.mutationSeq,
