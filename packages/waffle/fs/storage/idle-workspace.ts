@@ -142,9 +142,14 @@ function checkSelection(selection: StoredWorkspaceSelection): void {
     throw new TypeError("A stored workspace needs a name");
 }
 
-function checkScope(scope: "indexeddb" | "all" | undefined): void {
-  if (scope !== undefined && scope !== "indexeddb" && scope !== "all")
+function checkScope(
+  scope: "indexeddb" | "all" | undefined,
+  fallback: "indexeddb" | "all",
+): "indexeddb" | "all" {
+  if (scope === undefined) return fallback;
+  if (scope !== "indexeddb" && scope !== "all")
     throw new TypeError("Workspace storage scope must be indexeddb or all");
+  return scope;
 }
 
 /** @public Lists saved Fast workspace names, including unreadable databases and candidates
@@ -184,12 +189,16 @@ export async function openIdleWorkspace(
   options: OpenIdleWorkspaceOptions = {},
 ): Promise<OpenIdleWorkspaceResult<boolean>> {
   checkSelection(selection);
-  if (options.create === "new" && options.writable !== true)
+  const { name } = selection;
+  const { writable, create, signal, openTimeoutMs } = options;
+  if (create === "new" && writable !== true)
     throw new TypeError("Creating a workspace requires a writable handle");
-  if (options.writable) checkScope(options.scope);
-  options.signal?.throwIfAborted();
+  const snapshot: OpenIdleWorkspaceOptions = writable
+    ? { writable: true, create, scope: checkScope(options.scope, "all"), signal, openTimeoutMs }
+    : { writable: false, create: false, signal, openTimeoutMs };
+  signal?.throwIfAborted();
   const { openIdle } = await import("../idle-owner.js");
-  return openIdle(selection.name, options);
+  return openIdle(name, snapshot);
 }
 
 export async function deleteWorkspace(
@@ -197,10 +206,12 @@ export async function deleteWorkspace(
   options: DeleteWorkspaceOptions = {},
 ): Promise<DeleteWorkspaceResult> {
   checkSelection(selection);
-  checkScope(options.scope);
-  options.signal?.throwIfAborted();
+  const { name } = selection;
+  const { beforeDelete, signal, openTimeoutMs } = options;
+  const scope = checkScope(options.scope, "all");
+  signal?.throwIfAborted();
   const { deleteIdle } = await import("./idle-maintenance.js");
-  return deleteIdle(selection.name, { ...options, scope: options.scope ?? "all" });
+  return deleteIdle(name, { beforeDelete, signal, openTimeoutMs, scope });
 }
 
 /** @public Resets a workspace only if validation under the claim still finds it unreadable. */
@@ -209,10 +220,12 @@ export async function deleteUnreadableWorkspace(
   options: DeleteUnreadableOptions = {},
 ): Promise<DeleteUnreadableResult> {
   checkSelection(selection);
-  checkScope(options.scope);
-  options.signal?.throwIfAborted();
+  const { name } = selection;
+  const { signal, openTimeoutMs } = options;
+  const scope = checkScope(options.scope, "indexeddb");
+  signal?.throwIfAborted();
   const { deleteIdle } = await import("./idle-maintenance.js");
-  return deleteIdle(selection.name, { ...options, unreadableOnly: true });
+  return deleteIdle(name, { signal, openTimeoutMs, scope, unreadableOnly: true });
 }
 
 /** @public Exports raw IndexedDB records from an unreadable workspace without repairing or deleting them. */

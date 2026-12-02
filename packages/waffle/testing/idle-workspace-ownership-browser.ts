@@ -250,6 +250,21 @@ async function allowIndexedDbScopeWithoutOpfs(name: string): Promise<void> {
     const settled = typeof deleted === "object" ? await deleted.settled : deleted;
     assert(settled === "deleted", "indexeddb delete succeeds without OPFS");
     assert(hook, "beforeDelete ran under indexeddb scope");
+
+    // Mutating options.scope synchronously after invocation cannot downgrade a captured "all" claim.
+    const mutableCreate: {
+      writable: true;
+      create: "new";
+      scope: "indexeddb" | "all";
+    } = { writable: true, create: "new", scope: "all" };
+    const createAttempt = openIdleWorkspace(selected(name), mutableCreate);
+    mutableCreate.scope = "indexeddb";
+    await rejects(createAttempt, /OPFS inspect/);
+
+    const mutableDelete: { scope: "indexeddb" | "all" } = { scope: "all" };
+    const deleteAttempt = deleteWorkspace(selected(name), mutableDelete);
+    mutableDelete.scope = "indexeddb";
+    await rejects(deleteAttempt, /OPFS inspect/);
   });
 }
 
