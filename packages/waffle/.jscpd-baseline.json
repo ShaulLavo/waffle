@@ -19,7 +19,7 @@
     "1e4c386a6f381b45": "Blocked on #780 (VFS phase 5), which edits this file: build the adopted-root WorkerProcessClient (transport, identity, unused codec, notice sink) for the three broker root-adoption tests from one fixture.",
     "27aff6e4cd5730dc": "Removed by #780 (VFS phase 5), which deletes tests/persistence.test.ts together with the legacy persistent filesystem it covers.",
     "3f4c179addf6e093": "Blocked on #780 (VFS phase 5), which edits this file: share the export-from-source, import-into-target inherited pipe reader setup between the manual and automatic relay tests.",
-    "4a7625d53a6e8fb5": "Blocked on #780 (VFS phase 5), which edits both files: move the tiny preview1 command module bytes, copied in ten test files, into one tests/fixtures module.",
+    "4a7625d53a6e8fb5": "Blocked on #780 (VFS phase 5), which rewrites the imports of both files and the lines right after these module bytes in browser-worker.test.ts: move the tiny preview1 command module, copied in ten test files, into one tests/fixtures module.",
     "9399bf1d0a2b7e5b": "Blocked on #780 (VFS phase 5), which edits this file: share the FakeWorker-backed identity, table and fixture-registry setup between the quiesce-fence and post-failure broker tests.",
     "bd3767c2e9a52898": "Blocked on #780 (VFS phase 5), which edits this file: build the two-binding transport, terminal stream and rejecting codec of both binding-rollback tests from one fixture taking the thrown value.",
     "d6cdb6ea5b6aa820": "Blocked on #780 (VFS phase 5), which edits this file: run both disposal-fence scripts through one Bun --eval subprocess helper that asserts a clean exit and parses its JSON report.",
