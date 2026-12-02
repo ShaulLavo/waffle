@@ -169,7 +169,7 @@ export class VfsLockManager {
     for (const [key, state] of this.inodes) {
       this.cancelWaitersMatching(
         state,
-        (waiter) => waiter.pid === pid && waiter.style === "posix",
+        (waiter) => waiter.pid === pid,
         new VfsErrnoError(Errno.EINTR, "Process exited"),
       );
       const removed = this.removeOwnerRanges(state, owner);

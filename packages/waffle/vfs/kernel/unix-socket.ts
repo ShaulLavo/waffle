@@ -1,8 +1,13 @@
 import { encodeBytePath } from "../bytes.js";
-import type { VfsEngine } from "../engine.js";
+import type { RetainedDirRef, VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { BytePath, CallerContext, InodeId } from "../types.js";
-import type { AncillaryDescriptor, KernelSocketResource } from "./ofd.js";
+import type {
+  AncillaryDescriptor,
+  CanonicalOfd,
+  FdSlotReservation,
+  KernelSocketResource,
+} from "./ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 
 const DEFAULT_SOCKET_BUFFER_BYTES = 65_536;
@@ -20,6 +25,15 @@ export const SocketShutdownHow = {
   WR: 1,
   RDWR: 2,
 } as const;
+
+export type UnixSocketState =
+  | "unbound"
+  | "binding"
+  | "bound"
+  | "listening"
+  | "connecting"
+  | "connected"
+  | "closed";
 
 interface QueuedChunk {
   data: Uint8Array;
@@ -40,11 +54,13 @@ let nextSocketId = 1n;
 
 /**
  * Authoritative AF_UNIX socket registry indexing active listening sockets by `(fsId, ino)`
- * (Linux/gVisor semantics: bind creates a real VFS `"socket"` inode; unlink removes the
- * directory entry so another bind can reuse the name while existing sockets stay live).
+ * and running Linux `net/unix/garbage.c`-style mark-sweep collection for abandoned
+ * `SCM_RIGHTS` reference cycles (Spec §14 K9).
  */
 export class UnixSocketRegistry {
   private readonly listeners = new Map<string, UnixSocketEndpoint>();
+  private readonly allSockets = new Set<UnixSocketEndpoint>();
+  private gcRunning = false;
 
   createSocket(socketType: "stream" | "dgram" = "stream"): UnixSocketEndpoint {
     return new UnixSocketEndpoint(this, socketType);
@@ -58,6 +74,14 @@ export class UnixSocketRegistry {
     a.attachPeer(b);
     b.attachPeer(a);
     return [a, b];
+  }
+
+  trackSocket(endpoint: UnixSocketEndpoint): void {
+    this.allSockets.add(endpoint);
+  }
+
+  untrackSocket(endpoint: UnixSocketEndpoint): void {
+    this.allSockets.delete(endpoint);
   }
 
   registerListener(key: BoundInodeKey, endpoint: UnixSocketEndpoint): void {
@@ -78,11 +102,54 @@ export class UnixSocketRegistry {
   lookupListener(key: BoundInodeKey): UnixSocketEndpoint | undefined {
     return this.listeners.get(makeSocketKey(key));
   }
+
+  /**
+   * Mark-sweep collector for unreachable `SCM_RIGHTS` cycles: any live socket with zero
+   * external FD references that is not reachable from externally referenced sockets has its
+   * unread receive queue discarded so all cyclic socket & VFS OFDs drop cleanly.
+   */
+  async collectCycles(): Promise<void> {
+    if (this.gcRunning || this.allSockets.size === 0) return;
+    this.gcRunning = true;
+    try {
+      const reachable = this.findReachableSockets();
+      const unreachable: UnixSocketEndpoint[] = [];
+      for (const sock of this.allSockets) {
+        if (!reachable.has(sock) && sock.hasQueuedItems()) {
+          unreachable.push(sock);
+        }
+      }
+      for (const sock of unreachable) {
+        await sock.discardUnreadQueue(true);
+      }
+    } finally {
+      this.gcRunning = false;
+    }
+  }
+
+  private findReachableSockets(): Set<UnixSocketEndpoint> {
+    const reachable = new Set<UnixSocketEndpoint>();
+    const queue: UnixSocketEndpoint[] = [];
+    for (const sock of this.allSockets) {
+      if (!sock.hasExternalRef()) continue;
+      reachable.add(sock);
+      queue.push(sock);
+    }
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      for (const child of cur.referencedSockets()) {
+        if (reachable.has(child)) continue;
+        reachable.add(child);
+        queue.push(child);
+      }
+    }
+    return reachable;
+  }
 }
 
 /**
- * Canonical AF_UNIX socket endpoint supporting `bind`/`listen`/`connect`/`accept`/`socketpair`,
- * `sendMsg`/`recvMsg` with `SCM_RIGHTS` OFD retention & unread cleanup, `shutdown`, and
+ * Canonical AF_UNIX socket endpoint supporting serialized `bind`/`listen`/`connect`/`accept`/`socketpair`,
+ * `sendMsg`/`recvMsg` with `SCM_RIGHTS` OFD retention & cycle collection, `shutdown`, and
  * lost-wake-safe `ReadinessNotifier` (Spec §14 K9).
  */
 export class UnixSocketEndpoint implements KernelSocketResource {
@@ -90,12 +157,14 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   readonly socketType: "stream" | "dgram";
   readonly readinessNotifier = new ReadinessNotifier();
 
-  private state: "unbound" | "bound" | "listening" | "connected" | "closed" = "unbound";
+  private state: UnixSocketState = "unbound";
+  private ownerOfd: CanonicalOfd | undefined;
   private boundKey: BoundInodeKey | undefined;
   private peer: UnixSocketEndpoint | undefined;
   private backlogLimit = DEFAULT_LISTEN_BACKLOG;
   private readonly acceptQueue: UnixSocketEndpoint[] = [];
   private readonly recvQueue: QueuedChunk[] = [];
+  private readonly closeWakeups = new Set<() => void>();
   private recvBufferedBytes = 0;
   private readShutdown = false;
   private writeShutdown = false;
@@ -105,25 +174,68 @@ export class UnixSocketEndpoint implements KernelSocketResource {
     socketType: "stream" | "dgram",
   ) {
     this.socketType = socketType;
+    registry.trackSocket(this);
   }
 
-  get socketState(): "unbound" | "bound" | "listening" | "connected" | "closed" {
+  get socketState(): UnixSocketState {
     return this.state;
   }
 
-  /** Bind socket by creating a real `"socket"` inode at `path` inside `engine`. */
-  async bind(engine: VfsEngine, caller: CallerContext, path: BytePath): Promise<void> {
-    if (this.state !== "unbound") {
-      throw new VfsErrnoError(Errno.EINVAL, "Socket is already bound or connected");
+  bindOwnerOfd(ofd: CanonicalOfd): void {
+    this.ownerOfd = ofd;
+  }
+
+  collectCycles(): Promise<void> {
+    return this.registry.collectCycles();
+  }
+
+  hasExternalRef(): boolean {
+    if (!this.ownerOfd) return true;
+    return this.ownerOfd.refCount > this.ownerOfd.inflightRefCount;
+  }
+
+  hasQueuedItems(): boolean {
+    return this.recvQueue.length > 0;
+  }
+
+  referencedSockets(): UnixSocketEndpoint[] {
+    const out: UnixSocketEndpoint[] = [];
+    for (const pending of this.acceptQueue) out.push(pending);
+    for (const chunk of this.recvQueue) {
+      for (const item of chunk.ancillary) {
+        if (
+          item.ofd.resource.kind === "socket" &&
+          item.ofd.resource.socket instanceof UnixSocketEndpoint
+        ) {
+          out.push(item.ofd.resource.socket);
+        }
+      }
     }
-    const created = await engine.createSocketNode(encodeBytePath(path), caller);
-    this.boundKey = { fsId: created.fsId, ino: created.ino };
-    this.state = "bound";
+    return out;
+  }
+
+  /** Bind socket by creating a real `"socket"` inode at `path` inside `engine`. */
+  async bind(
+    engine: VfsEngine,
+    caller: CallerContext,
+    path: BytePath,
+    cwd?: RetainedDirRef,
+  ): Promise<void> {
+    if (this.state !== "unbound") {
+      throw new VfsErrnoError(Errno.EINVAL, "Socket is already bound, connecting, or closed");
+    }
+    this.state = "binding";
     try {
-      this.registry.registerListener(this.boundKey, this);
+      const created = await engine.createSocketNode(encodeBytePath(path), caller, cwd);
+      if (this.state !== "binding") {
+        throw new VfsErrnoError(Errno.EBADF, "Socket closed during bind");
+      }
+      const key = { fsId: created.fsId, ino: created.ino };
+      this.registry.registerListener(key, this);
+      this.boundKey = key;
+      this.state = "bound";
     } catch (err) {
-      this.boundKey = undefined;
-      this.state = "unbound";
+      if (this.state === "binding") this.state = "unbound";
       throw err;
     }
   }
@@ -141,63 +253,87 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   }
 
   /** Connect to a listening AF_UNIX socket resolved via `engine` by `(fsId, ino)`. */
-  async connect(engine: VfsEngine, caller: CallerContext, path: BytePath): Promise<void> {
+  async connect(
+    engine: VfsEngine,
+    caller: CallerContext,
+    path: BytePath,
+    options?: {
+      readonly nonBlock?: boolean;
+      readonly signal?: AbortSignal;
+      readonly cwd?: RetainedDirRef;
+    },
+  ): Promise<void> {
     if (this.state === "connected") {
       throw new VfsErrnoError(Errno.EISCONN, "Socket is already connected");
+    }
+    if (this.state === "connecting") {
+      throw new VfsErrnoError(Errno.EALREADY, "Socket connection already in progress");
     }
     if (this.state !== "unbound" && this.state !== "bound") {
       throw new VfsErrnoError(Errno.EINVAL, "Socket cannot connect in current state");
     }
-    const resolved = await engine.resolveSocketNode(encodeBytePath(path), caller);
-    const listener = this.registry.lookupListener({ fsId: resolved.fsId, ino: resolved.ino });
-    if (!listener || listener.state !== "listening") {
-      throw new VfsErrnoError(Errno.ECONNREFUSED, "No active listener on socket inode");
+    const prevState = this.state;
+    this.state = "connecting";
+    try {
+      const resolved = await engine.resolveSocketNode(encodeBytePath(path), caller, options?.cwd);
+      if (this.state !== "connecting") {
+        throw new VfsErrnoError(Errno.EBADF, "Socket closed during connect");
+      }
+      const listener = this.registry.lookupListener({ fsId: resolved.fsId, ino: resolved.ino });
+      if (!listener || listener.state !== "listening") {
+        throw new VfsErrnoError(Errno.ECONNREFUSED, "No active listener on socket inode");
+      }
+      if (listener.socketType !== this.socketType) {
+        throw new VfsErrnoError(Errno.EPROTOTYPE, "Socket type mismatch with listener");
+      }
+      await this.enqueueConnect(listener, options);
+    } catch (err) {
+      if (this.state === "connecting") this.state = prevState;
+      throw err;
     }
-    if (listener.acceptQueue.length >= listener.backlogLimit) {
-      throw new VfsErrnoError(Errno.EAGAIN, "Listener accept backlog is full");
-    }
-    const serverSide = new UnixSocketEndpoint(this.registry, this.socketType);
-    this.attachPeer(serverSide);
-    serverSide.attachPeer(this);
-    listener.acceptQueue.push(serverSide);
-    listener.readinessNotifier.notify();
   }
 
-  /** Accept a pending incoming connection (lost-wake-safe & signal-interruptible). */
+  /**
+   * Accept a pending incoming connection. When `reserveSlot` is provided, it runs synchronously
+   * BEFORE dequeueing from `acceptQueue` so `EMFILE` or cancellation never strands a connection.
+   */
   async accept(options?: {
     readonly nonBlock?: boolean;
     readonly signal?: AbortSignal;
-  }): Promise<UnixSocketEndpoint> {
+    readonly reserveSlot?: () => FdSlotReservation;
+  }): Promise<{ readonly socket: UnixSocketEndpoint; readonly slot?: FdSlotReservation }> {
     if (this.state !== "listening") {
       throw new VfsErrnoError(Errno.EINVAL, "accept() requires a listening socket");
     }
-    const tryDequeue = (): UnixSocketEndpoint | undefined => {
+    const tryDequeue = ():
+      | { readonly socket: UnixSocketEndpoint; readonly slot?: FdSlotReservation }
+      | undefined => {
       if (this.state === "closed") {
         throw new VfsErrnoError(Errno.EBADF, "Listening socket closed");
       }
-      return this.acceptQueue.shift();
+      if (this.acceptQueue.length === 0) return undefined;
+      const slot = options?.reserveSlot?.();
+      const accepted = this.acceptQueue.shift()!;
+      this.readinessNotifier.notify();
+      return slot ? { socket: accepted, slot } : { socket: accepted };
     };
     const immediate = tryDequeue();
-    if (immediate) {
-      this.readinessNotifier.notify();
-      return immediate;
-    }
+    if (immediate) return immediate;
     if (options?.nonBlock) {
       throw new VfsErrnoError(Errno.EAGAIN, "No pending connection to accept");
     }
-    const accepted = await this.readinessNotifier.waitUntil(
+    const waited = await this.readinessNotifier.waitUntil(
       tryDequeue,
       options?.signal ? { signal: options.signal } : undefined,
     );
-    if (!accepted) throw new VfsErrnoError(Errno.EAGAIN, "accept() timed out");
-    this.readinessNotifier.notify();
-    return accepted;
+    if (!waited) throw new VfsErrnoError(Errno.EAGAIN, "accept() timed out");
+    return waited;
   }
 
   /**
    * Send payload bytes + optional already-retained `SCM_RIGHTS` OFDs to the connected peer.
    * Ownership of `ancillary` retained refs transfers into the peer's receive queue; on any
-   * failure before enqueue, `ancillary` refs are dropped so no OFD ever leaks!
+   * failure before enqueue, `ancillary` refs are dropped so no OFD ever leaks.
    */
   async sendMsg(
     bytes: Uint8Array,
@@ -234,6 +370,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
           throw new VfsErrnoError(Errno.EINVAL, "Datagram exceeds socket buffer");
         }
         if (bytes.byteLength > space && peer.recvQueue.length > 0) return undefined;
+        markAllInflight(ancillary);
         peer.recvQueue.push({
           data: new Uint8Array(bytes),
           offset: 0,
@@ -247,6 +384,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
       if (bytes.byteLength === 0 && ancillary.length === 0) return 0;
       if (space <= 0 && bytes.byteLength > 0) return undefined;
       const take = Math.min(bytes.byteLength, Math.max(space, 0));
+      markAllInflight(ancillary);
       peer.recvQueue.push({
         data: bytes.slice(0, take),
         offset: 0,
@@ -316,11 +454,19 @@ export class UnixSocketEndpoint implements KernelSocketResource {
     into: Uint8Array,
     options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
   ): Promise<number> {
-    const msg = await this.recvMsg(into.byteLength, options);
-    // Plain read() discards any unread ancillary OFDs safely without leaking!
-    if (msg.ancillary.length > 0) await dropAllAncillary(msg.ancillary);
-    into.set(msg.data, 0);
-    return msg.data.byteLength;
+    if (into.byteLength === 0) return 0;
+    while (true) {
+      const msg = await this.recvMsg(into.byteLength, options);
+      // Plain read() discards unread ancillary OFDs safely; on stream sockets skip 0-byte
+      // ancillary-only chunks rather than mistaking them for EOF when payload follows.
+      if (msg.ancillary.length > 0) await dropAllAncillary(msg.ancillary);
+      if (msg.data.byteLength > 0) {
+        into.set(msg.data, 0);
+        return msg.data.byteLength;
+      }
+      if (this.socketType === "stream" && msg.ancillary.length > 0) continue;
+      return 0;
+    }
   }
 
   write(
@@ -331,12 +477,19 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   }
 
   async shutdown(how: number): Promise<void> {
+    if (
+      how !== SocketShutdownHow.RD &&
+      how !== SocketShutdownHow.WR &&
+      how !== SocketShutdownHow.RDWR
+    ) {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid shutdown mode ${how}`);
+    }
     if (this.state !== "connected") {
       throw new VfsErrnoError(Errno.ENOTCONN, "Socket is not connected");
     }
     if (how === SocketShutdownHow.RD || how === SocketShutdownHow.RDWR) {
       this.readShutdown = true;
-      await this.discardUnreadQueue();
+      await this.discardUnreadQueue(false);
     }
     if (how === SocketShutdownHow.WR || how === SocketShutdownHow.RDWR) {
       this.writeShutdown = true;
@@ -365,6 +518,7 @@ export class UnixSocketEndpoint implements KernelSocketResource {
       this.peer !== undefined &&
       this.peer.state === "connected" &&
       !this.peer.readShutdown &&
+      this.peer.recvQueue.length < MAX_RECV_QUEUE_CHUNKS &&
       this.peer.recvBufferedBytes < DEFAULT_SOCKET_BUFFER_BYTES;
     if (peerWritable) mask |= PollEvent.POLLOUT;
     return mask;
@@ -382,17 +536,18 @@ export class UnixSocketEndpoint implements KernelSocketResource {
   async close(): Promise<void> {
     if (this.state === "closed") return;
     this.state = "closed";
+    this.registry.untrackSocket(this);
     if (this.boundKey) {
       this.registry.unregisterListener(this.boundKey, this);
       this.boundKey = undefined;
     }
-    // Close any unaccepted server-side sockets sitting in backlog
+    for (const wake of Array.from(this.closeWakeups)) wake();
+    this.closeWakeups.clear();
     const pendingAccepts = this.acceptQueue.splice(0);
     for (const sock of pendingAccepts) {
       await sock.close();
     }
-    // Drop all unread SCM_RIGHTS ancillary OFDs so zero descriptors leak on close!
-    await this.discardUnreadQueue();
+    await this.discardUnreadQueue(false);
     const peer = this.peer;
     this.readinessNotifier.notify();
     peer?.readinessNotifier.notify();
@@ -404,10 +559,60 @@ export class UnixSocketEndpoint implements KernelSocketResource {
     this.readinessNotifier.notify();
   }
 
+  async discardUnreadQueue(skipCycleGc: boolean): Promise<void> {
+    const items = this.recvQueue.splice(0);
+    this.recvBufferedBytes = 0;
+    for (const item of items) {
+      if (item.ancillary.length === 0) continue;
+      unmarkAllInflight(item.ancillary);
+      await dropAllAncillary(item.ancillary, skipCycleGc);
+    }
+  }
+
+  private async enqueueConnect(
+    listener: UnixSocketEndpoint,
+    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
+  ): Promise<void> {
+    const tryAttach = (): boolean | undefined => {
+      if (this.state !== "connecting") {
+        throw new VfsErrnoError(Errno.EBADF, "Socket closed during connect");
+      }
+      if (listener.state !== "listening") {
+        throw new VfsErrnoError(Errno.ECONNREFUSED, "Listener closed during connect");
+      }
+      if (listener.acceptQueue.length >= listener.backlogLimit) return undefined;
+      const serverSide = new UnixSocketEndpoint(this.registry, this.socketType);
+      this.attachPeer(serverSide);
+      serverSide.attachPeer(this);
+      listener.acceptQueue.push(serverSide);
+      listener.readinessNotifier.notify();
+      return true;
+    };
+
+    if (tryAttach()) return;
+    if (options?.nonBlock) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Listener accept backlog is full");
+    }
+    const wakeListener = (): void => {
+      listener.readinessNotifier.notify();
+    };
+    this.closeWakeups.add(wakeListener);
+    try {
+      const done = await listener.readinessNotifier.waitUntil(
+        tryAttach,
+        options?.signal ? { signal: options.signal } : undefined,
+      );
+      if (!done) throw new VfsErrnoError(Errno.EAGAIN, "connect() timed out");
+    } finally {
+      this.closeWakeups.delete(wakeListener);
+    }
+  }
+
   private drainRecvQueue(maxBytes: number): UnixSocketMessage {
     if (this.socketType === "dgram") {
       const head = this.recvQueue.shift()!;
       this.recvBufferedBytes -= head.data.byteLength;
+      unmarkAllInflight(head.ancillary);
       const outData = head.data.byteLength > maxBytes ? head.data.slice(0, maxBytes) : head.data;
       return { data: outData, ancillary: head.ancillary };
     }
@@ -418,11 +623,11 @@ export class UnixSocketEndpoint implements KernelSocketResource {
       const head = this.recvQueue[0]!;
       const avail = head.data.byteLength - head.offset;
       if (total >= maxBytes && avail > 0) break;
-      // Do not coalesce a second ancillary bundle into the same recvMsg call (Linux SCM boundary)
-      if (ancillary.length > 0 && head.ancillary.length > 0) break;
+      if (head.ancillary.length > 0 && (total > 0 || ancillary.length > 0)) break;
       if (head.ancillary.length > 0) {
         ancillary = head.ancillary;
         head.ancillary = [];
+        unmarkAllInflight(ancillary);
       }
       const take = Math.min(avail, maxBytes - total);
       if (take > 0) {
@@ -444,20 +649,21 @@ export class UnixSocketEndpoint implements KernelSocketResource {
     }
     return { data: merged, ancillary };
   }
-
-  private async discardUnreadQueue(): Promise<void> {
-    const items = this.recvQueue.splice(0);
-    this.recvBufferedBytes = 0;
-    for (const item of items) {
-      if (item.ancillary.length > 0) {
-        await dropAllAncillary(item.ancillary);
-      }
-    }
-  }
 }
 
-async function dropAllAncillary(items: readonly AncillaryDescriptor[]): Promise<void> {
+function markAllInflight(items: readonly AncillaryDescriptor[]): void {
+  for (const item of items) item.ofd.markInflight();
+}
+
+function unmarkAllInflight(items: readonly AncillaryDescriptor[]): void {
+  for (const item of items) item.ofd.unmarkInflight();
+}
+
+async function dropAllAncillary(
+  items: readonly AncillaryDescriptor[],
+  skipCycleGc = false,
+): Promise<void> {
   for (const item of items) {
-    await item.ofd.drop().catch(() => {});
+    await item.ofd.drop(skipCycleGc ? { skipCycleGc: true } : undefined).catch(() => {});
   }
 }

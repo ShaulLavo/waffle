@@ -9,6 +9,7 @@ import {
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
   captureMountAncestorAnchors,
+  createSocketInodeInParent,
   reconstructCanonicalDirPath,
   stepMountDotDot,
 } from "./engine-helpers.js";
@@ -143,6 +144,12 @@ export interface VfsEngineOptions {
   readonly tmpfsBudget?: TmpfsBudget;
   readonly locks?: VfsLockManager;
   readonly watches?: VfsWatchManager;
+}
+
+/** Retained mount + directory inode handle backing process `cwd` across renames and unlinks. */
+export interface RetainedDirRef {
+  readonly mountId: MountId;
+  readonly dirIno: InodeId;
 }
 
 /**
@@ -429,15 +436,25 @@ export class VfsEngine {
     await this.releaseMountRef(lease.mountId);
   }
 
+  /** Retain an additional reference to a live executable image lease (e.g. fork / /proc/pid/exe). */
+  retainImageLease(lease: CapturedImageLease): void {
+    const refs = this.leaseRefs.get(lease);
+    if (refs === undefined || refs <= 0) {
+      throw new VfsErrnoError(Errno.ENOENT, "Executable image lease is no longer active");
+    }
+    this.leaseRefs.set(lease, refs + 1);
+  }
+
   /** Obtain a mount-confined RootedFilesystem capability (Spec Sections 4.1, 12). */
   async openRoot(
     path: BytePath,
     options: RootOptions = {},
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<VfsRootedFilesystem> {
     const root = this.requireRootMount();
     const resolved = await this.resolveExisting(encodeBytePath(path), {
-      ...this.unconfinedPolicy(root, caller, true),
+      ...this.unconfinedPolicy(root, caller, true, cwd),
       allowMagicLinks: false,
       absoluteSymlinks: options.absoluteSymlinks ?? "in-root",
     });
@@ -483,7 +500,11 @@ export class VfsEngine {
   /** Resolve and stat across mounts while reporting whether all visited mounts are cacheable. */
   async statPathWithCacheability(
     path: BytePath,
-    options: { readonly follow?: boolean; readonly caller?: CallerContext } = {},
+    options: {
+      readonly follow?: boolean;
+      readonly caller?: CallerContext;
+      readonly cwd?: RetainedDirRef;
+    } = {},
   ): Promise<
     | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }
     | { readonly kind: "enoent"; readonly cacheable: boolean }
@@ -496,7 +517,7 @@ export class VfsEngine {
     };
     try {
       const target = await this.resolveExisting(encodeBytePath(path), {
-        ...this.unconfinedPolicy(root, caller, options.follow ?? true),
+        ...this.unconfinedPolicy(root, caller, options.follow ?? true, options.cwd),
         onMountVisit,
       });
       return { kind: "stat", stat: toPathStat(target.inode, target.entryVersion), cacheable };
@@ -513,11 +534,12 @@ export class VfsEngine {
     path: BytePath,
     maxBytes: number,
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<FusedReadStream> {
     const root = this.requireRootMount();
     const target = await this.resolveExisting(
       encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, true),
+      this.unconfinedPolicy(root, caller, true, cwd),
     );
     this.retainMountRef(target.mount.id);
     return openFusedRevisionStream(
@@ -530,11 +552,15 @@ export class VfsEngine {
   }
 
   /** Read symlink target across mounts (ordinary guest VFS traversal). */
-  async readlinkPath(path: BytePath, caller: CallerContext = ROOT_CALLER): Promise<Uint8Array> {
+  async readlinkPath(
+    path: BytePath,
+    caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
+  ): Promise<Uint8Array> {
     const root = this.requireRootMount();
     const target = await this.resolveExisting(
       encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, false),
+      this.unconfinedPolicy(root, caller, false, cwd),
     );
     return (await target.mount.driver.readlink(caller, target.inode.ino)).target;
   }
@@ -543,6 +569,7 @@ export class VfsEngine {
   async openParentRootForPath(
     path: BytePath,
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<{
     readonly mountId: MountId;
     readonly parentRoot: VfsRootedFilesystem;
@@ -552,7 +579,7 @@ export class VfsEngine {
     const root = this.requireRootMount();
     const res = await this.resolveParentAndLeaf(
       encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, false),
+      this.unconfinedPolicy(root, caller, false, cwd),
     );
     this.retainMountRef(res.mount.id);
     res.mount.driver.retainOpen(res.parent.ino);
@@ -580,12 +607,13 @@ export class VfsEngine {
     path: BytePath,
     options: OpenOptions,
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<VfsOpenFile> {
     const root = this.requireRootMount();
     return this.openUnderPolicy(
       encodeBytePath(path),
       options,
-      this.unconfinedPolicy(root, caller, !options.noFollow),
+      this.unconfinedPolicy(root, caller, !options.noFollow, cwd),
     );
   }
 
@@ -605,47 +633,21 @@ export class VfsEngine {
   async createSocketNode(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
     return this.runSerializedMutation(async () => {
-      const { mount, parent, leaf, trailingSlash } = await this.resolveParentAndLeaf(
+      const res = await this.resolveParentAndLeaf(
         rawPath,
-        this.unconfinedPolicy(this.requireRootMount(), caller, true),
+        this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
       );
-      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
-      if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
-      checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-      const attrs = computeCreationAttributes(caller, parent, 0o777, "socket");
-      try {
-        const applied = await mount.driver.apply(caller, {
-          kind: "create",
-          parent: parent.ino,
-          name: leaf,
-          nodeKind: "socket",
-          mode: attrs.mode,
-          uid: attrs.uid,
-          gid: attrs.gid,
-          exclusive: true,
-          expectParentRevision: parent.dirRevision,
-        });
-        const inode = applied.inode!;
-        await this.emitMutationAndInvalidate({
-          mountId: mount.id,
-          driver: mount.driver,
-          mutation: applied.mutationSeq,
-          kind: "create",
-          entryKind: "socket",
-          file: inode.fileIdentity,
-          inode: inode.ino,
-          parentInode: parent.ino,
-          name: leaf,
-        });
-        return { fsId: mount.driverRef.fsId, ino: inode.ino };
-      } catch (err) {
-        if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
-          throw new VfsErrnoError(Errno.EADDRINUSE, "Socket path already exists");
-        }
-        throw err;
-      }
+      return createSocketInodeInParent(
+        res.mount,
+        res.parent,
+        res.leaf,
+        res.trailingSlash,
+        caller,
+        (event) => this.emitMutationAndInvalidate(event),
+      );
     });
   }
 
@@ -653,10 +655,11 @@ export class VfsEngine {
   async resolveSocketNode(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
   ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
     const target = await this.resolveExisting(
       rawPath,
-      this.unconfinedPolicy(this.requireRootMount(), caller, true),
+      this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
     );
     if (target.inode.kind !== "socket") {
       throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
@@ -665,19 +668,56 @@ export class VfsEngine {
     return { fsId: target.mount.driverRef.fsId, ino: target.inode.ino };
   }
 
-  /** Resolve a directory path (verifying `+x` search access) to its canonical absolute byte path. */
-  async resolveDirectoryPath(
+  /** Retain a verified directory inode + mount reference for inode-bound process `cwd`. */
+  async retainDirectory(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
-  ): Promise<Uint8Array> {
+    cwd?: RetainedDirRef,
+  ): Promise<RetainedDirRef> {
     const target = await this.resolveExisting(
       rawPath,
-      this.unconfinedPolicy(this.requireRootMount(), caller, true),
+      this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
     );
-    if (target.inode.kind !== "directory")
+    if (target.inode.kind !== "directory") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+    }
     checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
-    return reconstructCanonicalDirPath(target.mount, target.inode.ino);
+    this.retainMountRef(target.mount.id);
+    target.mount.driver.retainOpen(target.inode.ino);
+    return { mountId: target.mount.id, dirIno: target.inode.ino };
+  }
+
+  /** Synchronously retain an additional reference to an already-retained directory (e.g. fork). */
+  cloneRetainedDirectory(ref: RetainedDirRef): RetainedDirRef {
+    const mount = this.mounts.get(ref.mountId) ?? this.detachedMounts.get(ref.mountId);
+    if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
+    this.retainMountRef(mount.id);
+    mount.driver.retainOpen(ref.dirIno);
+    return { mountId: ref.mountId, dirIno: ref.dirIno };
+  }
+
+  /** Release a directory reference retained by `retainDirectory()` or `cloneRetainedDirectory()`. */
+  async releaseRetainedDirectory(ref: RetainedDirRef): Promise<void> {
+    const mount = this.mounts.get(ref.mountId) ?? this.detachedMounts.get(ref.mountId);
+    if (!mount) return;
+    mount.driver.releaseOpen(ref.dirIno);
+    await this.releaseMountRef(ref.mountId);
+  }
+
+  /** Reconstruct the current canonical absolute path of a retained `cwd` directory (throws ENOENT if unlinked). */
+  async reconstructRetainedDirPath(
+    ref: RetainedDirRef,
+    caller: CallerContext = ROOT_CALLER,
+  ): Promise<Uint8Array> {
+    const mount = this.mounts.get(ref.mountId);
+    if (!mount || mount.detached) {
+      throw new VfsErrnoError(Errno.ENOENT, "Working directory mount is no longer mounted");
+    }
+    const stat = await mount.driver.getattr(caller, ref.dirIno);
+    if (stat.nlink === 0n) {
+      throw new VfsErrnoError(Errno.ENOENT, "Working directory has been unlinked");
+    }
+    return reconstructCanonicalDirPath(mount, ref.dirIno);
   }
 
   /** Sync every mounted filesystem. */
@@ -826,11 +866,20 @@ export class VfsEngine {
     root: MountNode,
     caller: CallerContext,
     followFinal: boolean,
+    cwd?: RetainedDirRef,
   ): ResolvePolicy {
+    let startMount = root;
+    let startDir = root.rootInode;
+    if (cwd) {
+      const m = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
+      if (!m) throw new VfsErrnoError(Errno.ENOENT, "Working directory mount released");
+      startMount = m;
+      startDir = cwd.dirIno;
+    }
     return {
       caller,
-      startMount: root,
-      startDir: root.rootInode,
+      startMount,
+      startDir,
       rootMount: root,
       rootDir: root.rootInode,
       followFinal,

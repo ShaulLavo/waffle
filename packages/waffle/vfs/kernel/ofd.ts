@@ -2,8 +2,6 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
 import type { VfsOpenFile } from "../ofd.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
-import type { CallerContext } from "../types.js";
-import type { KernelPtyEndpoint } from "./pty.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import type { KernelMemfd } from "./shm.js";
 
@@ -29,9 +27,14 @@ export const FD_RIGHTS_ALL =
   FD_RIGHT_SOCK;
 
 export const FD_FLAG_CLOEXEC = 1;
+export const STATUS_FLAG_RDONLY = 0x0;
+export const STATUS_FLAG_WRONLY = 0x1;
+export const STATUS_FLAG_RDWR = 0x2;
+export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
 
 export const MAX_OPEN_FDS_PER_PROCESS = 4096;
+export const PIPE_BUF = 4096;
 
 /** Structural interface implemented by canonical AF_UNIX socket resources (avoids cycles). */
 export interface KernelSocketResource {
@@ -47,6 +50,8 @@ export interface KernelSocketResource {
   ): Promise<number>;
   readiness(): number;
   subscribeReadiness(listener: () => void): () => void;
+  bindOwnerOfd?(ofd: CanonicalOfd): void;
+  collectCycles?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -61,7 +66,7 @@ class SharedKernelPipe {
   writers = 1;
 }
 
-/** Canonical kernel pipe endpoint with lost-wake-safe readiness and EOF/EPIPE semantics. */
+/** Canonical kernel pipe endpoint with atomic `PIPE_BUF` writes, readiness, and EOF/EPIPE semantics. */
 export class KernelPipeEnd {
   private closed = false;
 
@@ -78,10 +83,8 @@ export class KernelPipeEnd {
       if (this.pipe.writers === 0) mask |= PollEvent.POLLHUP | PollEvent.POLLIN;
       return mask;
     }
-    let mask = 0;
     if (this.pipe.readers === 0) return PollEvent.POLLERR | PollEvent.POLLHUP;
-    if (this.pipe.len < DEFAULT_PIPE_CAPACITY) mask |= PollEvent.POLLOUT;
-    return mask;
+    return this.pipe.len < DEFAULT_PIPE_CAPACITY ? PollEvent.POLLOUT : 0;
   }
 
   subscribeReadiness(listener: () => void): () => void {
@@ -132,12 +135,13 @@ export class KernelPipeEnd {
       throw new VfsErrnoError(Errno.EBADF, "Pipe endpoint not open for writing");
     }
     if (bytes.byteLength === 0) return 0;
+    const atomic = bytes.byteLength <= PIPE_BUF;
 
     const tryPush = (): number | undefined => {
       if (this.closed) throw new VfsErrnoError(Errno.EBADF, "Pipe endpoint closed");
       if (this.pipe.readers === 0) throw new VfsErrnoError(Errno.EPIPE, "Broken pipe");
       const space = DEFAULT_PIPE_CAPACITY - this.pipe.len;
-      if (space <= 0) return undefined;
+      if (atomic ? space < bytes.byteLength : space <= 0) return undefined;
       const take = Math.min(bytes.byteLength, space);
       for (let i = 0; i < take; i++) {
         this.pipe.buf[(this.pipe.head + this.pipe.len) % DEFAULT_PIPE_CAPACITY] = bytes[i]!;
@@ -178,7 +182,6 @@ export function createKernelPipe(): {
 
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
-  | { readonly kind: "pty"; readonly endpoint: KernelPtyEndpoint }
   | { readonly kind: "pipe"; readonly end: KernelPipeEnd }
   | { readonly kind: "socket"; readonly socket: KernelSocketResource }
   | { readonly kind: "memfd"; readonly memfd: KernelMemfd }
@@ -190,6 +193,7 @@ export type CanonicalOfdResource =
     };
 
 let nextCanonicalOfdId = 1n;
+let nextFdSlotId = 1n;
 
 /**
  * Refcounted kernel Open File Description (OFD) shared across `dup`, `fork`, and `SCM_RIGHTS`
@@ -202,6 +206,7 @@ export class CanonicalOfd {
   nonBlock: boolean;
 
   private refs = 1;
+  private inflightRefs = 0;
   private ioPins = 0;
   private dropped = false;
   private resourceClosed = false;
@@ -213,10 +218,17 @@ export class CanonicalOfd {
     this.resource = resource;
     this.label = options?.label ?? `${resource.kind}:${this.id.toString(16)}`;
     this.nonBlock = Boolean(options?.nonBlock);
+    if (resource.kind === "socket") {
+      resource.socket.bindOwnerOfd?.(this);
+    }
   }
 
   get refCount(): number {
     return this.refs;
+  }
+
+  get inflightRefCount(): number {
+    return this.inflightRefs;
   }
 
   get isClosed(): boolean {
@@ -227,6 +239,15 @@ export class CanonicalOfd {
   retain(): void {
     if (this.dropped) throw new VfsErrnoError(Errno.EBADF, "Cannot retain dropped OFD");
     this.refs++;
+  }
+
+  /** Track references held inside unread `SCM_RIGHTS` socket queues for cycle collection. */
+  markInflight(): void {
+    this.inflightRefs++;
+  }
+
+  unmarkInflight(): void {
+    if (this.inflightRefs > 0) this.inflightRefs--;
   }
 
   /** Pin an in-flight syscall without blocking stream/listener close wakeups on last FD drop. */
@@ -242,10 +263,20 @@ export class CanonicalOfd {
     }
   }
 
-  async drop(): Promise<void> {
+  async drop(options?: { readonly skipCycleGc?: boolean }): Promise<void> {
     if (this.dropped) return;
     this.refs--;
-    if (this.refs > 0) return;
+    if (this.refs > 0) {
+      if (
+        !options?.skipCycleGc &&
+        this.resource.kind === "socket" &&
+        this.inflightRefs > 0 &&
+        this.refs === this.inflightRefs
+      ) {
+        await this.resource.socket.collectCycles?.();
+      }
+      return;
+    }
     this.dropped = true;
     // Blocking stream/listener endpoints must close immediately on last FD drop to wake parked waits.
     if (this.resource.kind !== "vfs") {
@@ -263,9 +294,7 @@ export class CanonicalOfd {
     if (this.resourceClosed) return;
     this.resourceClosed = true;
     if (this.resource.kind === "vfs") {
-      await this.resource.file.close().catch(() => {});
-    } else if (this.resource.kind === "pty") {
-      await this.resource.endpoint.close().catch(() => {});
+      await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
     } else if (this.resource.kind === "pipe") {
       await this.resource.end.close().catch(() => {});
     } else if (this.resource.kind === "socket") {
@@ -286,7 +315,6 @@ export class CanonicalOfd {
       if (pty?.readiness) return pty.readiness();
       return PollEvent.POLLIN | PollEvent.POLLOUT;
     }
-    if (this.resource.kind === "pty") return this.resource.endpoint.readiness();
     if (this.resource.kind === "pipe") return this.resource.end.readiness();
     if (this.resource.kind === "socket") return this.resource.socket.readiness();
     if (this.resource.kind === "memfd") return this.resource.memfd.readiness();
@@ -300,29 +328,16 @@ export class CanonicalOfd {
       if (pty?.subscribeReadiness) return pty.subscribeReadiness(listener);
       return () => {};
     }
-    if (this.resource.kind === "pty") return this.resource.endpoint.subscribeReadiness(listener);
     if (this.resource.kind === "pipe") return this.resource.end.subscribeReadiness(listener);
     if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
     if (this.resource.kind === "memfd") return this.resource.memfd.subscribeReadiness(listener);
     return () => {};
   }
-
-  /** Duplicate an independent process-scoped VfsOpenFile handle sharing the underlying VFS OFD. */
-  async duplicateForProcess(caller: CallerContext): Promise<CanonicalOfd> {
-    if (this.resource.kind === "vfs") {
-      const dupFile = await this.resource.file.duplicate(caller);
-      return new CanonicalOfd(
-        { kind: "vfs", file: dupFile },
-        { label: this.label, nonBlock: this.nonBlock },
-      );
-    }
-    this.retain();
-    return this;
-  }
 }
 
 export interface ProcessFdEntry {
   readonly fd: number;
+  readonly slotId: bigint;
   readonly ofd: CanonicalOfd;
   cloexec: boolean;
   rights: bigint;
@@ -334,13 +349,39 @@ export interface AncillaryDescriptor {
   readonly rights: bigint;
 }
 
+/** Pre-reserved FD slot that commits atomically without stranding accepted resources on EMFILE. */
+export interface FdSlotReservation {
+  readonly fd: number;
+  commit(
+    ofd: CanonicalOfd,
+    options?: {
+      readonly cloexec?: boolean;
+      readonly rights?: bigint;
+      readonly retain?: boolean;
+    },
+  ): number;
+  release(): void;
+}
+
+function accessStatusBits(ofd: CanonicalOfd): number {
+  if (ofd.resource.kind === "pipe") {
+    return ofd.resource.end.role === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
+  }
+  if (ofd.resource.kind === "socket") return STATUS_FLAG_RDWR;
+  const access = ofd.resource.file.access;
+  if (access === "read") return STATUS_FLAG_RDONLY;
+  if (access === "write") return STATUS_FLAG_WRONLY;
+  return STATUS_FLAG_RDWR;
+}
+
 /**
  * Per-process canonical descriptor table shared across all threads of one process (Spec §14 K5/K7).
- * Separates per-FD `cloexec` & monotonic `rights` from refcounted OFDs, enforces POSIX close-any
- * record-lock release, and supports `dup`/`dup2`/`dup3`/`fcntl`/`fork`/`exec`/`SCM_RIGHTS`.
+ * Separates per-FD `cloexec`, monotonic `rights`, and unique `slotId` lock-wait identity from
+ * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`/`SCM_RIGHTS`.
  */
 export class ProcessFdTable {
   private readonly entries = new Map<number, ProcessFdEntry>();
+  private readonly reserved = new Set<number>();
   private readonly locks: VfsLockManager | undefined;
   private readonly pid: number;
 
@@ -372,6 +413,35 @@ export class ProcessFdTable {
     return Array.from(this.entries.values()).sort((a, b) => a.fd - b.fd);
   }
 
+  /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */
+  reserveSlot(minFd = 0): FdSlotReservation {
+    const fd = this.findFreeFd(minFd);
+    this.reserved.add(fd);
+    let active = true;
+    return {
+      fd,
+      commit: (ofd, options) => {
+        if (!active) throw new VfsErrnoError(Errno.EINVAL, "FD reservation already finalized");
+        active = false;
+        this.reserved.delete(fd);
+        if (options?.retain) ofd.retain();
+        this.entries.set(fd, {
+          fd,
+          slotId: nextFdSlotId++,
+          ofd,
+          cloexec: Boolean(options?.cloexec),
+          rights: options?.rights ?? FD_RIGHTS_ALL,
+        });
+        return fd;
+      },
+      release: () => {
+        if (!active) return;
+        active = false;
+        this.reserved.delete(fd);
+      },
+    };
+  }
+
   /** Install a newly created (already refcount=1) or retained OFD at the lowest free fd >= minFd. */
   install(
     ofd: CanonicalOfd,
@@ -382,26 +452,13 @@ export class ProcessFdTable {
       readonly retain?: boolean;
     },
   ): number {
-    const minFd = options?.minFd ?? 0;
-    if (!Number.isInteger(minFd) || minFd < 0 || minFd >= MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EINVAL, `Invalid minimum descriptor ${minFd}`);
+    const slot = this.reserveSlot(options?.minFd ?? 0);
+    try {
+      return slot.commit(ofd, options);
+    } catch (err) {
+      slot.release();
+      throw err;
     }
-    if (this.entries.size >= MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
-    }
-    let fd = minFd;
-    while (fd < MAX_OPEN_FDS_PER_PROCESS && this.entries.has(fd)) fd++;
-    if (fd >= MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EMFILE, "No available descriptor >= minFd");
-    }
-    if (options?.retain) ofd.retain();
-    this.entries.set(fd, {
-      fd,
-      ofd,
-      cloexec: Boolean(options?.cloexec),
-      rights: options?.rights ?? FD_RIGHTS_ALL,
-    });
-    return fd;
   }
 
   /** Atomically install two new OFDs (e.g. `pipe`, `socketpair`), preventing partial FD leaks on `EMFILE`. */
@@ -410,21 +467,20 @@ export class ProcessFdTable {
     ofdB: CanonicalOfd,
     options?: { readonly cloexec?: boolean; readonly rights?: bigint },
   ): readonly [number, number] {
-    if (this.entries.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
+    if (this.entries.size + this.reserved.size + 2 > MAX_OPEN_FDS_PER_PROCESS) {
       throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
     }
-    let fdA = 0;
-    while (fdA < MAX_OPEN_FDS_PER_PROCESS && this.entries.has(fdA)) fdA++;
-    let fdB = fdA + 1;
-    while (fdB < MAX_OPEN_FDS_PER_PROCESS && this.entries.has(fdB)) fdB++;
-    if (fdB >= MAX_OPEN_FDS_PER_PROCESS) {
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
+    const slotA = this.reserveSlot(0);
+    let slotB: FdSlotReservation;
+    try {
+      slotB = this.reserveSlot(slotA.fd + 1);
+    } catch (err) {
+      slotA.release();
+      throw err;
     }
     const cloexec = Boolean(options?.cloexec);
     const rights = options?.rights ?? FD_RIGHTS_ALL;
-    this.entries.set(fdA, { fd: fdA, ofd: ofdA, cloexec, rights });
-    this.entries.set(fdB, { fd: fdB, ofd: ofdB, cloexec, rights });
-    return [fdA, fdB];
+    return [slotA.commit(ofdA, { cloexec, rights }), slotB.commit(ofdB, { cloexec, rights })];
   }
 
   /** Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). */
@@ -440,10 +496,14 @@ export class ProcessFdTable {
     if (!Number.isInteger(targetFd) || targetFd < 0 || targetFd >= MAX_OPEN_FDS_PER_PROCESS) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${targetFd}`);
     }
+    if (this.reserved.has(targetFd)) {
+      throw new VfsErrnoError(Errno.EBUSY, `Descriptor ${targetFd} is currently reserved`);
+    }
     if (options?.retain) ofd.retain();
     const prev = this.entries.get(targetFd);
     this.entries.set(targetFd, {
       fd: targetFd,
+      slotId: nextFdSlotId++,
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -502,12 +562,21 @@ export class ProcessFdTable {
   }
 
   getStatusFlags(fd: number): number {
-    return this.require(fd).ofd.nonBlock ? STATUS_FLAG_NONBLOCK : 0;
+    const ofd = this.require(fd).ofd;
+    let flags = accessStatusBits(ofd);
+    if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK;
+    if (ofd.resource.kind === "vfs" && ofd.resource.file.append) {
+      flags |= STATUS_FLAG_APPEND;
+    }
+    return flags;
   }
 
   setStatusFlags(fd: number, flags: number): void {
-    const entry = this.require(fd);
-    entry.ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
+    const ofd = this.require(fd).ofd;
+    ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
+    if (ofd.resource.kind === "vfs") {
+      ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
+    }
   }
 
   /** Retain OFDs and their attenuated rights for `SCM_RIGHTS` sendmsg before enqueueing. */
@@ -521,68 +590,61 @@ export class ProcessFdTable {
     return out;
   }
 
-  /** Install received `SCM_RIGHTS` OFDs preserving attenuated rights and re-binding VFS handles. */
+  /**
+   * Atomically reserve slots and install received `SCM_RIGHTS` OFDs preserving shared OFD
+   * identity and attenuated rights. Zero awaits occur while mutating the table; on EMFILE,
+   * every received OFD is dropped cleanly.
+   */
   async importAncillary(
     items: readonly AncillaryDescriptor[],
-    options: { readonly cloexec?: boolean; readonly caller: CallerContext },
+    options?: { readonly cloexec?: boolean },
   ): Promise<number[]> {
-    if (this.entries.size + items.length > MAX_OPEN_FDS_PER_PROCESS) {
-      for (const item of items) await item.ofd.drop();
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient FD slots for SCM_RIGHTS");
+    const slots: FdSlotReservation[] = [];
+    try {
+      let nextMin = 0;
+      for (let i = 0; i < items.length; i++) {
+        const slot = this.reserveSlot(nextMin);
+        slots.push(slot);
+        nextMin = slot.fd + 1;
+      }
+    } catch (err) {
+      for (const slot of slots) slot.release();
+      for (const item of items) await item.ofd.drop().catch(() => {});
+      throw err;
     }
+    const cloexec = Boolean(options?.cloexec);
     const installed: number[] = [];
     for (let i = 0; i < items.length; i++) {
-      const { ofd: incoming, rights } = items[i]!;
-      let bound: CanonicalOfd | undefined;
-      let incomingDropped = false;
-      try {
-        bound =
-          incoming.resource.kind === "vfs"
-            ? await incoming.duplicateForProcess(options.caller)
-            : incoming;
-        if (bound !== incoming) {
-          await incoming.drop();
-          incomingDropped = true;
-        }
-        installed.push(
-          this.install(bound, {
-            cloexec: Boolean(options.cloexec),
-            rights,
-            retain: false,
-          }),
-        );
-      } catch (err) {
-        if (bound && bound !== incoming) await bound.drop().catch(() => {});
-        if (!incomingDropped) await incoming.drop().catch(() => {});
-        for (let j = i + 1; j < items.length; j++) {
-          await items[j]!.ofd.drop().catch(() => {});
-        }
-        for (const fd of installed) {
-          await this.close(fd).catch(() => {});
-        }
-        throw err;
-      }
+      const item = items[i]!;
+      installed.push(
+        slots[i]!.commit(item.ofd, {
+          cloexec,
+          rights: item.rights,
+          retain: false,
+        }),
+      );
     }
     return installed;
   }
 
-  /** Clone table for `fork()` (retains OFDs & cloexec/rights; POSIX record locks are NOT inherited). */
-  async cloneForFork(childPid: number, childCaller: CallerContext): Promise<ProcessFdTable> {
+  /**
+   * Synchronously snapshot & clone table for `fork()` (retains shared OFDs, cloexec, and rights;
+   * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
+   */
+  cloneForFork(childPid: number): ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks);
-    try {
-      for (const entry of this.listEntries()) {
-        const dupOfd = await entry.ofd.duplicateForProcess(childCaller);
-        await child.installAt(entry.fd, dupOfd, {
-          cloexec: entry.cloexec,
-          rights: entry.rights,
-          retain: false,
-        });
-      }
-      return child;
-    } catch (err) {
-      await child.closeAll();
-      throw err;
+    const snapshot = this.listEntries();
+    for (const entry of snapshot) {
+      entry.ofd.retain();
+      child.entries.set(entry.fd, {
+        fd: entry.fd,
+        slotId: nextFdSlotId++,
+        ofd: entry.ofd,
+        cloexec: entry.cloexec,
+        rights: entry.rights,
+      });
     }
+    return child;
   }
 
   /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
@@ -610,19 +672,38 @@ export class ProcessFdTable {
   async closeAll(): Promise<void> {
     const all = Array.from(this.entries.values());
     this.entries.clear();
+    this.reserved.clear();
     this.locks?.releaseAllForProcess(this.pid);
     for (const entry of all) {
       await entry.ofd.drop();
     }
   }
 
+  private findFreeFd(minFd: number): number {
+    if (!Number.isInteger(minFd) || minFd < 0 || minFd >= MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid minimum descriptor ${minFd}`);
+    }
+    if (this.entries.size + this.reserved.size >= MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
+    }
+    let fd = minFd;
+    while (fd < MAX_OPEN_FDS_PER_PROCESS && (this.entries.has(fd) || this.reserved.has(fd))) {
+      fd++;
+    }
+    if (fd >= MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EMFILE, "No available descriptor >= minFd");
+    }
+    return fd;
+  }
+
   private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
-    // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this pid on that inode!
+    // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this pid on that inode,
+    // and cancels any blocked waiter registered by this exact FD slot!
     if (this.locks && entry.ofd.resource.kind === "vfs") {
       const f = entry.ofd.resource.file;
       this.locks.releaseOnFdClose(
         { fsId: f.fsId, ino: f.inode },
-        { pid: this.pid, ofdId: f.ofdId, fdId: BigInt(entry.fd) },
+        { pid: this.pid, ofdId: f.ofdId, fdId: entry.slotId },
       );
     }
     await entry.ofd.drop();

@@ -5,7 +5,9 @@ import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
+  FD_RIGHT_READ,
   FD_RIGHT_SOCK,
+  FD_RIGHT_WRITE,
   KernelPtyEndpoint,
   PollEvent,
   SCM_MAX_FD,
@@ -57,7 +59,6 @@ function requireSocketOfd(ofd: CanonicalOfd): UnixSocketEndpoint {
 }
 
 function requirePtyEndpoint(ofd: CanonicalOfd): KernelPtyEndpoint {
-  if (ofd.resource.kind === "pty") return ofd.resource.endpoint;
   if (ofd.resource.kind === "vfs" && ofd.resource.file.ptyHandle instanceof KernelPtyEndpoint) {
     return ofd.resource.file.ptyHandle;
   }
@@ -115,7 +116,7 @@ export async function dispatchPhase2Op(
       await handleChdir(host, pid, req);
       return true;
     case VfsOpcode.GETCWD:
-      handleGetcwd(host, pid);
+      await handleGetcwd(host, pid);
       return true;
     case VfsOpcode.PIPE:
       handlePipe(host, pid, req);
@@ -130,7 +131,7 @@ export async function dispatchPhase2Op(
       handleSockPair(host, pid, req);
       return true;
     case VfsOpcode.SOCK_BIND:
-      await handleSockPathOp(host, pid, req, "bind");
+      await handleSockPathOp(host, pid, req, "bind", signal);
       return true;
     case VfsOpcode.SOCK_LISTEN:
       handleSockListen(host, pid, req);
@@ -139,7 +140,7 @@ export async function dispatchPhase2Op(
       await handleSockAccept(host, pid, req, signal);
       return true;
     case VfsOpcode.SOCK_CONNECT:
-      await handleSockPathOp(host, pid, req, "connect");
+      await handleSockPathOp(host, pid, req, "connect", signal);
       return true;
     case VfsOpcode.SOCK_SEND:
       await handleSockSend(host, pid, req, signal);
@@ -225,19 +226,26 @@ async function handleFcntlLock(
   const typeCode = (req.flags >>> 8) & 0xff;
   const lockType = LOCK_TYPE_BY_CODE[typeCode];
   if (!lockType) throw new VfsErrnoError(Errno.EINVAL, `Invalid fcntl lock type ${typeCode}`);
-  const style: "posix" | "ofd" =
+  const isPosixCmd =
+    cmd === FcntlLockCmd.POSIX_SETLK ||
+    cmd === FcntlLockCmd.POSIX_SETLKW ||
+    cmd === FcntlLockCmd.POSIX_GETLK;
+  const isOfdCmd =
     cmd === FcntlLockCmd.OFD_SETLK ||
     cmd === FcntlLockCmd.OFD_SETLKW ||
-    cmd === FcntlLockCmd.OFD_GETLK
-      ? "ofd"
-      : "posix";
+    cmd === FcntlLockCmd.OFD_GETLK;
+  if (!isPosixCmd && !isOfdCmd) {
+    throw new VfsErrnoError(Errno.EINVAL, `Unsupported fcntl lock cmd ${cmd}`);
+  }
+  const style: "posix" | "ofd" = isOfdCmd ? "ofd" : "posix";
   const start = req.arg1;
   const length = req.arg2;
   const file = entry.ofd.resource.file;
+  const holder = { pid: proc.pid, fdId: entry.slotId };
 
   if (cmd === FcntlLockCmd.POSIX_GETLK || cmd === FcntlLockCmd.OFD_GETLK) {
     if (lockType === "unlock") throw new VfsErrnoError(Errno.EINVAL, "F_GETLK forbids unlock");
-    const conflict = file.getLock({ style, type: lockType, start, length });
+    const conflict = file.getLock({ style, type: lockType, start, length }, holder);
     if (!conflict) {
       host.finishOk(0n, 0);
       return;
@@ -255,7 +263,7 @@ async function handleFcntlLock(
   const wait = cmd === FcntlLockCmd.POSIX_SETLKW || cmd === FcntlLockCmd.OFD_SETLKW;
   entry.ofd.pinIo();
   try {
-    await file.lock({ style, type: lockType, start, length, wait, signal });
+    await file.lock({ style, type: lockType, start, length, wait, signal }, holder);
     host.finishOk(0n, 0);
   } finally {
     await entry.ofd.unpinIo();
@@ -272,8 +280,8 @@ async function handleChdir(
   host.finishOk(0n, 0);
 }
 
-function handleGetcwd(host: Phase2DispatchHost, pid: number): void {
-  const cwd = host.processTable.getcwd(pid);
+async function handleGetcwd(host: Phase2DispatchHost, pid: number): Promise<void> {
+  const cwd = await host.processTable.getcwd(pid);
   if (cwd.byteLength > LANE_PAYLOAD_BYTES) {
     throw new VfsErrnoError(Errno.ERANGE, "cwd exceeds lane payload");
   }
@@ -414,15 +422,24 @@ async function handleSockPathOp(
   pid: number,
   req: Phase2OpRequest,
   op: "bind" | "connect",
+  signal: AbortSignal,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
   const sock = requireSocketOfd(entry.ofd);
-  const resolvedPath = host.processTable.resolvePathForProcess(pid, req.payload);
   entry.ofd.pinIo();
   try {
-    if (op === "bind") await sock.bind(host.engine, req.caller, resolvedPath);
-    else await sock.connect(host.engine, req.caller, resolvedPath);
+    await host.processTable.withCwdRef(pid, async (cwd) => {
+      if (op === "bind") {
+        await sock.bind(host.engine, req.caller, req.payload, cwd);
+      } else {
+        await sock.connect(host.engine, req.caller, req.payload, {
+          nonBlock: entry.ofd.nonBlock,
+          signal,
+          ...(cwd ? { cwd } : {}),
+        });
+      }
+    });
     host.finishOk(0n, 0);
   } finally {
     await entry.ofd.unpinIo();
@@ -450,8 +467,18 @@ async function handleSockAccept(
   const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
   entry.ofd.pinIo();
   try {
-    const accepted = await sock.accept({ nonBlock: entry.ofd.nonBlock, signal });
-    if (!host.canAdmit()) {
+    const { socket: accepted, slot } = await sock.accept({
+      nonBlock: entry.ofd.nonBlock,
+      signal,
+      reserveSlot: () => {
+        if (!host.canAdmit() || !proc.alive) {
+          throw new VfsErrnoError(Errno.EINTR, "Lane or process retired during accept");
+        }
+        return proc.fds.reserveSlot(0);
+      },
+    });
+    if (!slot || !host.canAdmit() || !proc.alive) {
+      slot?.release();
       await accepted.close();
       return;
     }
@@ -459,7 +486,7 @@ async function handleSockAccept(
       { kind: "socket", socket: accepted },
       { label: `socket:[${accepted.socketId}]`, nonBlock },
     );
-    const newFd = proc.fds.install(ofd, { cloexec });
+    const newFd = slot.commit(ofd, { cloexec });
     host.finishOk(BigInt(newFd), 0);
   } finally {
     await entry.ofd.unpinIo();
@@ -477,7 +504,7 @@ async function handleSockSend(
   signal: AbortSignal,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK | FD_RIGHT_WRITE);
   const sock = requireSocketOfd(entry.ofd);
   if (req.payload.byteLength < 4) throw new VfsErrnoError(Errno.EINVAL, "Truncated SOCK_SEND");
   const view = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
@@ -518,7 +545,7 @@ async function handleSockRecv(
   signal: AbortSignal,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK | FD_RIGHT_READ);
   const sock = requireSocketOfd(entry.ofd);
   const requested = Number(req.arg1);
   if (!Number.isSafeInteger(requested) || requested < 0) {
@@ -530,16 +557,13 @@ async function handleSockRecv(
   entry.ofd.pinIo();
   try {
     const msg = await sock.recvMsg(maxBytes, { nonBlock, signal });
-    if (!host.canAdmit()) {
+    if (!host.canAdmit() || !proc.alive) {
       for (const item of msg.ancillary) await item.ofd.drop();
       return;
     }
     const installedFds =
       msg.ancillary.length > 0
-        ? await proc.fds.importAncillary(msg.ancillary, {
-            cloexec: cmsgCloexec,
-            caller: proc.caller,
-          })
+        ? await proc.fds.importAncillary(msg.ancillary, { cloexec: cmsgCloexec })
         : [];
     const headerBytes = 4 + installedFds.length * 4;
     const dst = host.getPayloadView();
@@ -597,11 +621,17 @@ function handlePtyIoctl(host: Phase2DispatchHost, pid: number, req: Phase2OpRequ
     return;
   }
   if (cmd === PtyIoctlCmd.TIOCGPGRP) {
+    if (pty.pair.sessionId === 0 || (pty.role === "slave" && proc.cttyPtyId !== pty.id)) {
+      throw new VfsErrnoError(Errno.ENOTTY, "Terminal is not controlling terminal");
+    }
     host.finishOk(BigInt(pty.pair.foregroundPgid), 0);
     return;
   }
   if (cmd === PtyIoctlCmd.TIOCSPGRP) {
-    pty.pair.setForegroundPgid(Number(req.arg1));
+    if (pty.role === "slave" && proc.cttyPtyId !== pty.id) {
+      throw new VfsErrnoError(Errno.ENOTTY, "Descriptor is not process controlling terminal");
+    }
+    host.processTable.setForegroundProcessGroup(pid, pty.id, Number(req.arg1));
     host.finishOk(0n, 0);
     return;
   }
@@ -610,6 +640,9 @@ function handlePtyIoctl(host: Phase2DispatchHost, pid: number, req: Phase2OpRequ
     return;
   }
   if (cmd === PtyIoctlCmd.TIOCSCTTY) {
+    if (pty.role !== "slave") {
+      throw new VfsErrnoError(Errno.EINVAL, "TIOCSCTTY requires a slave PTY descriptor");
+    }
     host.processTable.setControllingTerminal(pid, pty.id);
     host.finishOk(0n, 0);
     return;

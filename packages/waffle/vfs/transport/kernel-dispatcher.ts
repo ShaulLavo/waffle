@@ -98,6 +98,7 @@ interface AttachedLaneState {
   readonly view: LaneView;
   readonly port: MessagePort;
   readonly pid: number;
+  readonly processGeneration: bigint;
   lastIncarnation: number;
   activeIncarnation: number;
   active: boolean;
@@ -204,6 +205,7 @@ export class VfsKernelDispatcher {
   private readonly unsubNamespace: () => void;
   private readonly unsubTerminate: () => void;
   private readonly unsubLaneRelease: () => void;
+  private readonly unsubProcessExit: () => void;
   private closed = false;
   private terminated = false;
 
@@ -229,23 +231,31 @@ export class VfsKernelDispatcher {
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId) => {
       this.detachLane(laneId);
     });
+    this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
+      for (const state of Array.from(this.attached.values())) {
+        if (state.pid === pid && state.processGeneration === generation) {
+          this.retireLaneState(state, true);
+        }
+      }
+    });
   }
 
   get activeScratchBytes(): number {
     return this.scratchBudget.usedBytes;
   }
 
-  /** Attach an admitted lane bound to a kernel-owned process identity and doorbell port. */
+  /** Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port. */
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
-    this.ensureProcess(caller);
+    const proc = this.ensureProcess(caller);
     const state: AttachedLaneState = {
       view,
       port,
       pid: caller.pid,
+      processGeneration: proc.incarnation,
       lastIncarnation: 0,
       activeIncarnation: 0,
       active: false,
@@ -256,9 +266,10 @@ export class VfsKernelDispatcher {
       unsubCancel: undefined,
     };
     state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
-      if (!state.active) return;
+      if (!state.active || state.cancelController === undefined) return;
+      if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
       Atomics.store(view.ctrl, WORD_CANCEL, 1);
-      state.cancelController?.abort();
+      state.cancelController.abort();
       const waiter = state.frameWaiter;
       if (waiter) {
         state.frameWaiter = undefined;
@@ -313,6 +324,7 @@ export class VfsKernelDispatcher {
     this.unsubNamespace();
     this.unsubTerminate();
     this.unsubLaneRelease();
+    this.unsubProcessExit();
     // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
     // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
     this.retireAllLanes(true);
@@ -359,7 +371,13 @@ export class VfsKernelDispatcher {
   }
 
   private canAdmit(state: AttachedLaneState): boolean {
-    return !this.closed && !this.terminated && !this.supervisor.isTerminated && !state.detached;
+    return (
+      !this.closed &&
+      !this.terminated &&
+      !this.supervisor.isTerminated &&
+      !state.detached &&
+      this.processTable.isIncarnationAlive(state.pid, state.processGeneration)
+    );
   }
 
   private onDoorbell(state: AttachedLaneState): void {
@@ -433,25 +451,25 @@ export class VfsKernelDispatcher {
 
   private async runRequest(state: AttachedLaneState): Promise<void> {
     const ctrl = state.view.ctrl;
-    const caller = this.getProcessCaller(state.pid);
-    const req = snapshotArgs(state.view, caller);
-    state.activeIncarnation = req.incarnation;
-    if (req.incarnation <= state.lastIncarnation) {
-      this.finishError(state, Errno.EINVAL);
-      state.active = false;
-      return;
-    }
-    state.lastIncarnation = req.incarnation;
-    const ac = new AbortController();
-    state.cancelController = ac;
-    if (Atomics.load(ctrl, WORD_CANCEL) !== 0) ac.abort();
-
     try {
+      const caller = this.getProcessCaller(state.pid, state.processGeneration);
+      const req = snapshotArgs(state.view, caller);
+      state.activeIncarnation = req.incarnation;
+      if (req.incarnation <= state.lastIncarnation) {
+        this.finishError(state, Errno.EINVAL);
+        return;
+      }
+      state.lastIncarnation = req.incarnation;
+      const ac = new AbortController();
+      state.cancelController = ac;
+      if (Atomics.load(ctrl, WORD_CANCEL) !== 0) ac.abort();
       await this.dispatchOp(state, req, ac.signal);
     } catch (err) {
       if (this.canAdmit(state)) {
         const errno = isVfsErrnoError(err) ? err.errno : Errno.EIO;
         this.finishError(state, errno);
+      } else if (!state.detached) {
+        this.retireLaneState(state, true);
       }
     } finally {
       this.cleanupAfterRequest(state);
@@ -539,18 +557,14 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private resolvePath(pid: number, raw: Uint8Array): Uint8Array {
-    return this.processTable.resolvePathForProcess(pid, raw);
-  }
-
   private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const epochBefore = this.supervisor.currentNamespaceEpoch;
-    const res = await this.engine.statPathWithCacheability(
-      this.resolvePath(state.pid, req.payload),
-      {
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.statPathWithCacheability(req.payload, {
         follow: (req.flags & StatFlagBit.FOLLOW) !== 0,
         caller: req.caller,
-      },
+        ...(cwd ? { cwd } : {}),
+      }),
     );
     const epochAfter = this.supervisor.currentNamespaceEpoch;
     const cacheable =
@@ -609,20 +623,22 @@ export class VfsKernelDispatcher {
   }
 
   private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const resolvedPath = this.resolvePath(state.pid, req.payload);
-    const file = await this.engine.openPath(
-      resolvedPath,
-      {
-        access: decodeOpenAccess(req.flags),
-        create: (req.flags & OpenFlagBit.CREATE) !== 0,
-        exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
-        truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
-        append: (req.flags & OpenFlagBit.APPEND) !== 0,
-        noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
-        sync: (req.flags & OpenFlagBit.SYNC) !== 0,
-        mode: Number(req.arg0) & 0o7777,
-      },
-      req.caller,
+    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openPath(
+        req.payload,
+        {
+          access: decodeOpenAccess(req.flags),
+          create: (req.flags & OpenFlagBit.CREATE) !== 0,
+          exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
+          truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
+          append: (req.flags & OpenFlagBit.APPEND) !== 0,
+          noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
+          sync: (req.flags & OpenFlagBit.SYNC) !== 0,
+          mode: Number(req.arg0) & 0o7777,
+        },
+        req.caller,
+        cwd,
+      ),
     );
     if (!this.canAdmit(state)) {
       await file.close().catch(() => {});
@@ -638,10 +654,15 @@ export class VfsKernelDispatcher {
       await file.close().catch(() => {});
       throw err;
     }
-    // POSIX ctty acquisition: opening a slave PTY without O_NOCTTY when process has no ctty
+    // POSIX ctty acquisition: opening an unowned slave PTY without O_NOCTTY when session leader has no ctty
     if (!noctty && file.ptyHandle instanceof KernelPtyEndpoint && file.ptyHandle.role === "slave") {
       const proc = this.processTable.getProcess(state.pid);
-      if (proc && proc.cttyPtyId === undefined && proc.pid === proc.sid) {
+      if (
+        proc &&
+        proc.cttyPtyId === undefined &&
+        proc.pid === proc.sid &&
+        file.ptyHandle.pair.sessionId === 0
+      ) {
         this.processTable.setControllingTerminal(state.pid, file.ptyHandle.id);
       }
     }
@@ -765,8 +786,7 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let n = 0;
-    if (ofd.resource.kind === "pty") n = await ofd.resource.endpoint.read(buf, ioOpts);
-    else if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
+    if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
     else if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
     if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
     if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
@@ -871,8 +891,7 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let written = 0;
-    if (ofd.resource.kind === "pty") written = await ofd.resource.endpoint.write(bytes, ioOpts);
-    else if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
+    if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
     else if (ofd.resource.kind === "socket") {
       written = await ofd.resource.socket.write(bytes, ioOpts);
     }
@@ -943,10 +962,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleTruncatePath(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = await this.engine.openPath(
-      this.resolvePath(state.pid, req.payload),
-      { access: "write" },
-      req.caller,
+    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openPath(req.payload, { access: "write" }, req.caller, cwd),
     );
     try {
       await file.truncate(req.arg0);
@@ -978,9 +995,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleMkdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
     );
     try {
       await res.parentRoot.mkdir(res.leaf, { mode: Number(req.arg0) & 0o7777 });
@@ -991,9 +1007,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleUnlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
     );
     try {
       if (res.trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on unlink");
@@ -1007,9 +1022,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleRmdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
     );
     try {
       await res.parentRoot.rmdir(res.leaf);
@@ -1021,58 +1035,67 @@ export class VfsKernelDispatcher {
 
   private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const fromRes = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload.subarray(0, split)),
-      req.caller,
-    );
-    try {
-      const toRes = await this.engine.openParentRootForPath(
-        this.resolvePath(state.pid, req.payload.subarray(split)),
+    await this.processTable.withCwdRef(state.pid, async (cwd) => {
+      const fromRes = await this.engine.openParentRootForPath(
+        req.payload.subarray(0, split),
         req.caller,
+        cwd,
       );
       try {
-        if (fromRes.mountId !== toRes.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-        await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
-          noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
-          exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
-        });
+        const toRes = await this.engine.openParentRootForPath(
+          req.payload.subarray(split),
+          req.caller,
+          cwd,
+        );
+        try {
+          if (fromRes.mountId !== toRes.mountId)
+            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+          await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
+            noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
+            exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
+          });
+        } finally {
+          await toRes.parentRoot.close();
+        }
       } finally {
-        await toRes.parentRoot.close();
+        await fromRes.parentRoot.close();
       }
-    } finally {
-      await fromRes.parentRoot.close();
-    }
+    });
     this.finishOk(state, 0n, 0);
   }
 
   private async handleLink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const srcRes = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload.subarray(0, split)),
-      req.caller,
-    );
-    try {
-      const dstRes = await this.engine.openParentRootForPath(
-        this.resolvePath(state.pid, req.payload.subarray(split)),
+    await this.processTable.withCwdRef(state.pid, async (cwd) => {
+      const srcRes = await this.engine.openParentRootForPath(
+        req.payload.subarray(0, split),
         req.caller,
+        cwd,
       );
       try {
-        if (srcRes.mountId !== dstRes.mountId) throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-        await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
+        const dstRes = await this.engine.openParentRootForPath(
+          req.payload.subarray(split),
+          req.caller,
+          cwd,
+        );
+        try {
+          if (srcRes.mountId !== dstRes.mountId)
+            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+          await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
+        } finally {
+          await dstRes.parentRoot.close();
+        }
       } finally {
-        await dstRes.parentRoot.close();
+        await srcRes.parentRoot.close();
       }
-    } finally {
-      await srcRes.parentRoot.close();
-    }
+    });
     this.finishOk(state, 0n, 0);
   }
 
   private async handleSymlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const split = req.payload.byteLength - req.auxLen;
-    const dstRes = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload.subarray(split)),
-      req.caller,
+    const dstRes = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload.subarray(split), req.caller, cwd),
     );
     try {
       await dstRes.parentRoot.symlink(req.payload.subarray(0, split), dstRes.leaf);
@@ -1083,9 +1106,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleReadlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const target = await this.engine.readlinkPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const target = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.readlinkPath(req.payload, req.caller, cwd),
     );
     if (target.byteLength > LANE_PAYLOAD_BYTES) {
       throw new VfsErrnoError(Errno.ERANGE, "Symlink target exceeds lane payload");
@@ -1095,9 +1117,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleChmod(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
     );
     try {
       await res.parentRoot.chmod(res.leaf, Number(req.arg0) & 0o7777);
@@ -1108,9 +1129,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleSetTimes(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.engine.openParentRootForPath(
-      this.resolvePath(state.pid, req.payload),
-      req.caller,
+    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
     );
     try {
       await res.parentRoot.setTimes(
@@ -1153,12 +1173,15 @@ export class VfsKernelDispatcher {
     if (!type) throw new VfsErrnoError(Errno.EINVAL, "Invalid flock mode");
     entry.ofd.pinIo();
     try {
-      await entry.ofd.resource.file.lock({
-        style: "flock",
-        type,
-        wait: (req.flags & 1) === 0,
-        signal,
-      });
+      await entry.ofd.resource.file.lock(
+        {
+          style: "flock",
+          type,
+          wait: (req.flags & 1) === 0,
+          signal,
+        },
+        { pid: state.pid, fdId: entry.slotId },
+      );
       this.finishOk(state, 0n, 0);
     } finally {
       await entry.ofd.unpinIo();
@@ -1166,10 +1189,8 @@ export class VfsKernelDispatcher {
   }
 
   private async handleReaddir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const root = await this.engine.openRoot(
-      this.resolvePath(state.pid, req.payload),
-      {},
-      req.caller,
+    const root = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      this.engine.openRoot(req.payload, {}, req.caller, cwd),
     );
     try {
       const limit = Math.max(1, Math.min(256, Number(req.arg0) || 128));
@@ -1212,10 +1233,8 @@ export class VfsKernelDispatcher {
     const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
-      const stream = await this.engine.openFusedReadStream(
-        this.resolvePath(state.pid, req.payload),
-        maxBytes,
-        req.caller,
+      const stream = await this.processTable.withCwdRef(state.pid, (cwd) =>
+        this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
       );
       try {
         await this.streamFusedReply(state, stream, signal);
@@ -1399,7 +1418,11 @@ export class VfsKernelDispatcher {
   ): void {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
-    Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
+    const inc = state.activeIncarnation;
+    // Clear cancelController BEFORE publishing DONE so a late signal cannot cancel the next request.
+    state.cancelController = undefined;
+    state.frameWaiter = undefined;
+    Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
     storeI64(ctrl, WORD_RES_LO, WORD_RES_HI, resultVal);
     Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
     Atomics.store(ctrl, WORD_FRAME_EOF, 1);
@@ -1418,7 +1441,10 @@ export class VfsKernelDispatcher {
   ): void {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
-    Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
+    const inc = state.activeIncarnation;
+    state.cancelController = undefined;
+    state.frameWaiter = undefined;
+    Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
     Atomics.store(ctrl, WORD_FRAME_LEN, 0);
     Atomics.store(ctrl, WORD_FRAME_EOF, 1);
     Atomics.store(ctrl, WORD_REPLY_FLAGS, replyFlags);
@@ -1428,7 +1454,7 @@ export class VfsKernelDispatcher {
     wakeLaneWaiters(ctrl);
   }
 
-  private ensureProcess(caller: CallerContext): void {
+  private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {
     const existing = this.processTable.getProcess(caller.pid);
     if (existing) {
       const next = cloneCaller(caller);
@@ -1436,14 +1462,13 @@ export class VfsKernelDispatcher {
         this.processTable.setCaller(caller.pid, next);
         this.supervisor.bumpNamespaceEpoch();
       }
-      return;
+      return existing;
     }
-    this.processTable.ensureProcess(cloneCaller(caller));
+    return this.processTable.ensureProcess(cloneCaller(caller));
   }
 
-  private getProcessCaller(pid: number): CallerContext {
-    const proc = this.processTable.getProcess(pid);
-    if (!proc) throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
+  private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
+    const proc = this.processTable.requireProcess(pid, expectedGeneration);
     return cloneCaller(proc.caller);
   }
 
