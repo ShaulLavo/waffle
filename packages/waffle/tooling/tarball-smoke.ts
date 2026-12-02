@@ -124,6 +124,7 @@ async function run(): Promise<void> {
     },
   );
   assertWasiLibcBuildInputs(join(consumerDirectory, "node_modules/@waffle-os/runtime"));
+  await isolatedPlaywrightConsumer(archive);
   await pageRunnerConsumer(consumerDirectory);
   await frameworkConsumer(consumerDirectory, "packed");
   await sourceInstallParity(packedRoot);
@@ -386,6 +387,52 @@ export async function run(factory: (scratch: string) => Driver) {
   return runPageSuite(adapter, factory, { resultPath: "/absolute/result.json", ...options });
 }
 `;
+async function isolatedPlaywrightConsumer(archive: string): Promise<void> {
+  const directory = join(scratch, "isolated-consumer");
+  await mkdir(directory);
+  await writeFile(
+    join(directory, "package.json"),
+    JSON.stringify({
+      name: "waffle-isolated-consumer",
+      private: true,
+      type: "module",
+      dependencies: { "@waffle-os/runtime": `file:${archive}`, playwright: "1.64.1" },
+      devDependencies: { typescript: "7.0.2", "@types/bun": "1.4.4" },
+    }),
+  );
+  await writeFile(
+    join(directory, "bunfig.toml"),
+    '[install]\nlinker = "isolated"\nglobalStore = true\n',
+  );
+  await writeFile(
+    join(directory, "driver.ts"),
+    'import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";\nvoid PlaywrightDriver;\n',
+  );
+  await writeFile(
+    join(directory, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        target: "ES2023",
+        module: "ESNext",
+        moduleResolution: "bundler",
+        types: ["bun"],
+        lib: ["ES2023", "DOM", "DOM.Iterable"],
+      },
+      files: ["driver.ts"],
+    }),
+  );
+  consumerCommand(directory, "bun", [
+    "install",
+    "--no-progress",
+    "--ignore-scripts",
+    "--linker=isolated",
+  ]);
+  consumerCommand(directory, "bun", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"]);
+  consumerCommand(directory, "bun", ["driver.ts"]);
+}
 async function pageRunnerConsumer(directory: string): Promise<void> {
   await writeFile(
     join(directory, "page.ts"),

@@ -323,14 +323,10 @@
     "webdriverio": "9.29.1"
   },
   "peerDependencies": {
-    "playwright": "^1.64.1",
-    "playwright-core": "1.64.1"
+    "playwright": "^1.64.1"
   },
   "peerDependenciesMeta": {
     "playwright": {
-      "optional": true
-    },
-    "playwright-core": {
       "optional": true
     }
   },
