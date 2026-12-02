@@ -747,6 +747,7 @@ export class DiskfsDriver implements FilesystemDriver {
     readonly entryVersion: EntryVersion;
     readonly mutationSeq: bigint;
     readonly receipt: CommitReceipt;
+    readonly replayed: boolean;
   }> {
     this.assertWritable();
     return this.runSerializedCommit(async () => {
@@ -769,20 +770,14 @@ export class DiskfsDriver implements FilesystemDriver {
           current.fileIdentity === idempotent.entryVersion.file &&
           current.contentVersion === idempotent.entryVersion.content &&
           current.metadataVersion === idempotent.entryVersion.metadata;
-        return matchesVersion
-          ? {
-              targetIno: idempotent.targetIno,
-              inode: current,
-              entryVersion: idempotent.entryVersion,
-              mutationSeq: idempotent.receipt.throughMutation,
-              receipt: idempotent.receipt,
-            }
-          : {
-              targetIno: idempotent.targetIno,
-              entryVersion: idempotent.entryVersion,
-              mutationSeq: idempotent.receipt.throughMutation,
-              receipt: idempotent.receipt,
-            };
+        return {
+          targetIno: idempotent.targetIno,
+          ...(matchesVersion ? { inode: current } : {}),
+          entryVersion: idempotent.entryVersion,
+          mutationSeq: idempotent.receipt.throughMutation,
+          receipt: idempotent.receipt,
+          replayed: true,
+        };
       }
       const committedStage = await this.withOpRollback(() =>
         applyStageCommitMutations(this.stageHost(), stage, parentIno, name, options),
@@ -799,6 +794,7 @@ export class DiskfsDriver implements FilesystemDriver {
         entryVersion: committedStage.entryVersion,
         mutationSeq: this.mutationSeq,
         receipt,
+        replayed: false,
       };
     });
   }
@@ -875,7 +871,13 @@ export class DiskfsDriver implements FilesystemDriver {
     );
   }
 
-  private runDiskfsPublicOp<T extends object>(
+  private runDiskfsPublicOp<
+    T extends {
+      readonly mutationSeq: bigint;
+      readonly replayed?: boolean;
+      readonly replayedCommit?: bigint;
+    },
+  >(
     durable: boolean,
     fn: () => Promise<T>,
     onCommitted?: () => void,
@@ -884,7 +886,14 @@ export class DiskfsDriver implements FilesystemDriver {
     return this.runSerializedCommit(async () => {
       this.assertWritable();
       const res = await this.withOpRollback(fn);
-      const receipt = await this.finishPublicDiskfsCommit(durable);
+      const receipt: CommitReceipt = res.replayed
+        ? {
+            kind: "durable",
+            volume: this.volumeId,
+            commit: res.replayedCommit ?? this.commitSequence,
+            throughMutation: res.mutationSeq,
+          }
+        : await this.finishPublicDiskfsCommit(durable);
       onCommitted?.();
       return { ...res, receipt };
     });
@@ -917,6 +926,10 @@ export class DiskfsDriver implements FilesystemDriver {
     expectedFingerprint: Uint8Array,
   ): Promise<ReceiptRecord | undefined> {
     return reconcileOpReceipt(this.btree, this.committed.roots.receipts, opId, expectedFingerprint);
+  }
+
+  get isReleased(): boolean {
+    return this.released;
   }
 
   async release(): Promise<void> {

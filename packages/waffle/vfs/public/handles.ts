@@ -476,22 +476,25 @@ export class PublicRootedHandle implements RootedFilesystem {
           );
           stageState.state = "consumed";
           const version = committed.entryVersion;
-          await ctx.emitMutation(
-            "create",
-            "file",
-            committed.targetIno,
-            version.file,
-            committed.mutationSeq,
-            ctx.parent.ino,
-            ctx.leaf,
-          );
-          if (options.durability === "durable") durableCommit = committed.receipt;
+          if (!committed.replayed) {
+            await ctx.emitMutation(
+              "create",
+              "file",
+              committed.targetIno,
+              version.file,
+              committed.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+            if (options.durability === "durable") durableCommit = committed.receipt;
+          }
           return this.buildPublication(
             options.operation,
             options.durability,
             version,
             committed.mutationSeq,
-            durableCommit,
+            options.durability === "durable" ? committed.receipt : undefined,
+            committed.replayed,
           );
         }
         if (!(ctx.driver instanceof TmpfsDriver)) {
@@ -590,22 +593,25 @@ export class PublicRootedHandle implements RootedFilesystem {
           );
           stageState.state = "consumed";
           const version = updated.entryVersion;
-          await ctx.emitMutation(
-            "modify",
-            "file",
-            updated.inode.ino,
-            version.file,
-            updated.mutationSeq,
-            ctx.parent.ino,
-            ctx.leaf,
-          );
-          if (options.durability === "durable") durableCommit = updated.receipt;
+          if (!updated.replayed) {
+            await ctx.emitMutation(
+              "modify",
+              "file",
+              updated.targetIno,
+              version.file,
+              updated.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+            if (options.durability === "durable") durableCommit = updated.receipt;
+          }
           return this.buildPublication(
             options.operation,
             options.durability,
             version,
             updated.mutationSeq,
-            durableCommit,
+            options.durability === "durable" ? updated.receipt : undefined,
+            updated.replayed,
           );
         }
         if (!(ctx.driver instanceof TmpfsDriver)) {
@@ -683,22 +689,25 @@ export class PublicRootedHandle implements RootedFilesystem {
             },
           );
           const version = updated.entryVersion;
-          await ctx.emitMutation(
-            "create",
-            "symlink",
-            updated.inode.ino,
-            version.file,
-            updated.mutationSeq,
-            ctx.parent.ino,
-            ctx.leaf,
-          );
-          if (options.durability === "durable") durableCommit = updated.receipt;
+          if (!updated.replayed) {
+            await ctx.emitMutation(
+              "create",
+              "symlink",
+              updated.targetIno,
+              version.file,
+              updated.mutationSeq,
+              ctx.parent.ino,
+              ctx.leaf,
+            );
+            if (options.durability === "durable") durableCommit = updated.receipt;
+          }
           return this.buildPublication(
             options.operation,
             options.durability,
             version,
             updated.mutationSeq,
-            durableCommit,
+            options.durability === "durable" ? updated.receipt : undefined,
+            updated.replayed,
           );
         }
         const applied = await ctx.driver.apply(ROOT_CALLER, {
@@ -797,7 +806,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           await ctx.emitMutation(
             "create",
             "directory",
-            pub.inode.ino,
+            pub.targetIno,
             version.file,
             pub.mutationSeq,
             ctx.parent.ino,
@@ -977,6 +986,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     version: EntryVersion,
     mutationSeq: bigint,
     commitReceipt: CommitReceipt | undefined,
+    replayed = false,
   ): Publication<D> {
     if (durability === "visible") {
       return {
@@ -988,20 +998,26 @@ export class PublicRootedHandle implements RootedFilesystem {
     if (!commitReceipt || commitReceipt.kind !== "durable") {
       throw new VfsErrnoError(Errno.EIO, "Durable publication failed to earn a durable commit");
     }
-    const receipt: DurableReceipt = {
-      kind: "durable",
-      volume: commitReceipt.volume,
-      commit: commitReceipt.commit,
-      throughMutation: commitReceipt.throughMutation,
-      effect: "published",
-      operation,
-      version,
-    };
-    this.internals.receipts.set(operation, receipt);
+    const existing = replayed ? this.internals.receipts.get(operation) : undefined;
+    const receipt: DurableReceipt =
+      existing && existing.effect === "published"
+        ? existing
+        : {
+            kind: "durable",
+            volume: commitReceipt.volume,
+            commit: commitReceipt.commit,
+            throughMutation: commitReceipt.throughMutation,
+            effect: "published",
+            operation,
+            version,
+          };
+    if (!existing) {
+      this.internals.receipts.set(operation, receipt);
+    }
     return {
       durability: "durable",
-      version,
-      mutation: commitReceipt.throughMutation,
+      version: receipt.version,
+      mutation: receipt.throughMutation,
       receipt,
     } as Publication<D>;
   }
@@ -1021,7 +1037,7 @@ export async function reconcileOperationOnDriver(
   operation: OperationId,
 ): Promise<ReconcileResult> {
   assertValidOperationId(operation);
-  if (!(driver instanceof DiskfsDriver)) {
+  if (!(driver instanceof DiskfsDriver) || driver.isReleased) {
     return { status: "unknown", reason: "unavailable" };
   }
   const diskRec = await driver.reconcile(operation, new Uint8Array(0));

@@ -1,4 +1,5 @@
 import { clampDirPageLimit, encodeBytePath, parseBytePath } from "./bytes.js";
+import { Sha256Hasher } from "./diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
   createRevisionReader,
@@ -98,6 +99,21 @@ export interface RootedPublishContext {
   ): Promise<void>;
 }
 
+const MAX_INLINE_LINK_CHAIN_CHARS = 512;
+const utf8ChainEncoder = new TextEncoder();
+
+/**
+ * Bound symlink-chain entry-version tags so deep symlink chains with long volume IDs stay well
+ * below Diskfs B+tree leaf limits while still detecting any mutation to any symlink in the chain.
+ */
+export function compactLinkChainTag(rawChain: string): string {
+  if (!rawChain || rawChain.length <= MAX_INLINE_LINK_CHAIN_CHARS) return rawChain;
+  const hasher = new Sha256Hasher();
+  hasher.update(utf8ChainEncoder.encode(rawChain));
+  const hex = Array.from(hasher.digest(), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `>chain:${hex}`;
+}
+
 /** Follow final symlink chain for rooted publish operations (bounded by SYMLOOP_MAX). */
 export async function followPublishFinalSymlinks<
   T extends {
@@ -119,7 +135,7 @@ export async function followPublishFinalSymlinks<
   while (true) {
     const found = await cur.driver.lookup(caller, cur.parent.ino, cur.leaf);
     if (!found || found.inode.kind !== "symlink") {
-      return { ...cur, linkChainTag: chain };
+      return { ...cur, linkChainTag: compactLinkChainTag(chain) };
     }
     hops++;
     if (hops > SYMLOOP_MAX) {

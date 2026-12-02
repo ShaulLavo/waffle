@@ -26,6 +26,7 @@ import {
 } from "./permissions.js";
 import { ProcfsDriver } from "./procfs.js";
 import {
+  compactLinkChainTag,
   createRootedHandle,
   followPublishFinalSymlinks,
   openFusedRevisionStream,
@@ -674,7 +675,7 @@ export class VfsEngine {
         parent: target.parent,
         leaf: target.leaf,
         trailingSlash: target.trailingSlash,
-        linkChainTag: target.linkChainTag,
+        linkChainTag: compactLinkChainTag(target.linkChainTag),
         emitMutation: (kind, entryKind, inode, file, mutation, parentInode, name) =>
           this.emitMutationAndInvalidate({
             mountId: target.mount.id,
@@ -768,7 +769,7 @@ export class VfsEngine {
           parent: res.parent,
           leaf: res.leaf,
           trailingSlash: res.trailingSlash,
-          linkChainTag: res.linkChainTag,
+          linkChainTag: compactLinkChainTag(res.linkChainTag),
         };
       },
       openRooted: async (
@@ -1124,7 +1125,7 @@ export class VfsEngine {
       kind: "existing",
       mount: curMount,
       inode: curRecord,
-      entryVersion: linkChainTag ? `${curEntryVersion}${linkChainTag}` : curEntryVersion,
+      entryVersion: `${curEntryVersion}${compactLinkChainTag(linkChainTag)}`,
       linkChainTag,
       trailingSlash: requireFinalDir,
       ...(curImageLease ? { imageLease: curImageLease } : {}),
@@ -1569,9 +1570,7 @@ export class VfsEngine {
           parentInode: resolved.parent.ino,
           name: resolved.leaf,
         });
-        const entryVersion = resolved.linkChainTag
-          ? `${applied.entryVersion!}${resolved.linkChainTag}`
-          : applied.entryVersion!;
+        const entryVersion = `${applied.entryVersion!}${compactLinkChainTag(resolved.linkChainTag)}`;
         return {
           target: {
             kind: "existing",

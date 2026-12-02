@@ -82,7 +82,6 @@ export async function createVfsRuntime(
   let supervisor: LaneSupervisor | undefined;
   let engine: VfsEngine | undefined;
   let coordinator: VolumeCoordinator | undefined;
-  const installedNonDiskMountIds: string[] = [];
 
   try {
     const ownerId = Symbol("waffle-vfs-runtime");
@@ -126,6 +125,17 @@ export async function createVfsRuntime(
       if (info.volume) driversByVolumeId.set(info.volume, driver);
     };
 
+    const unregisterMountDriver = (id: string): void => {
+      const removed = driversByMountId.get(id);
+      driversByMountId.delete(id);
+      const volume = removed?.volumeId;
+      if (!volume) return;
+      for (const info of engine!.listMounts()) {
+        if (info.volume === volume) return;
+      }
+      driversByVolumeId.delete(volume);
+    };
+
     const installNonDiskMount = async (spec: MountSpec): Promise<MountInfo> => {
       if (spec.type === "diskfs") {
         throw new VfsErrnoError(
@@ -154,7 +164,6 @@ export async function createVfsRuntime(
         ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
       });
       registerMountDriver(info, driver);
-      installedNonDiskMountIds.push(info.id);
       return info;
     };
 
@@ -295,12 +304,12 @@ export async function createVfsRuntime(
         if (coordinator) {
           const handled = await coordinator.unmountMountById(id, unmountOptions);
           if (handled) {
-            driversByMountId.delete(id);
+            unregisterMountDriver(id);
             return;
           }
         }
         await engine!.unmount(id, unmountOptions);
-        driversByMountId.delete(id);
+        unregisterMountDriver(id);
       },
     };
 
@@ -362,7 +371,9 @@ export async function createVfsRuntime(
           }
           openRoots.clear();
           supervisor!.terminateOwner("Runtime disposed");
-          await unmountAllDeepestFirst(engine!, coordinator);
+          await unmountAllReverse(engine!, coordinator);
+          driversByMountId.clear();
+          driversByVolumeId.clear();
         } finally {
           activeRuntimeGuard = false;
         }
@@ -370,7 +381,7 @@ export async function createVfsRuntime(
     };
   } catch (err) {
     if (engine) {
-      await unmountAllDeepestFirst(engine, coordinator).catch(() => undefined);
+      await unmountAllReverse(engine, coordinator).catch(() => undefined);
     } else if (coordinator) {
       await coordinator.drainAndReleaseAll().catch(() => undefined);
     }
@@ -381,19 +392,16 @@ export async function createVfsRuntime(
 }
 
 /**
- * Unmount every active mount (both diskfs and non-diskfs, including interleaved hierarchies like
- * diskfs `/` -> tmpfs `/bridge` -> diskfs `/bridge/nested`) strictly deepest-first so no parent
- * mount ever fails `EBUSY` and every diskfs lease drains and releases cleanly.
+ * Unmount every active mount in reverse attachment order so children always unmount before
+ * their parents (even when mounted through shorter symlinked paths) and every diskfs lease
+ * drains and releases cleanly.
  */
-async function unmountAllDeepestFirst(
+async function unmountAllReverse(
   engine: VfsEngine,
   coordinator: VolumeCoordinator | undefined,
 ): Promise<void> {
-  const ordered = engine
-    .listMounts()
-    .map((info, idx) => ({ info, idx }))
-    .toSorted((a, b) => b.info.at.byteLength - a.info.at.byteLength || b.idx - a.idx);
-  for (const { info } of ordered) {
+  const ordered = engine.listMounts().toReversed();
+  for (const info of ordered) {
     try {
       if (coordinator && (await coordinator.unmountMountById(info.id, { detach: true }))) {
         continue;

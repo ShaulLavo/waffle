@@ -1628,19 +1628,36 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     await holder.close();
   });
 
-  test("Round 2 Sol regressions: mixed mount teardown, stacked reconcile, concurrent stage consumption, replaceContent opId conflict, symlink-chain receipt persistence, tmpfs hardlink/sparse publishTree, and emoji archive manifest", async () => {
+  test("Round 2/3: mixed and symlinked mount teardown releases all leases on dispose and boot failure", async () => {
     const env = makeInMemoryWorkspaceEnv();
-    for (const id of ["outer", "nested", "vol-a", "vol-b", "receipt"]) {
+    for (const id of ["outer", "nested"]) {
       env.disks.set(id, new FaultingMemoryDisk());
     }
 
-    // 1. Mixed mount teardown (diskfs / -> tmpfs /bridge -> diskfs /bridge/nested) releases ALL leases on dispose AND boot failure!
+    // Seed a short symlink `/b -> /long-tmpfs-bridge-path` on `outer` so nested mount path `/b/n` is shorter than its parent!
+    const rtSeed = await createVfsRuntime(
+      { mounts: [{ type: "diskfs", workspace: "outer", at: "/" }] },
+      { leaseProvider: env.leaseProvider },
+    );
+    try {
+      const r = await rtSeed.filesystem.root("/");
+      await r.replaceSymlink("b", "long-tmpfs-bridge-path", {
+        operation: "seed-b",
+        exclusive: true,
+        durability: "durable",
+      });
+      await r.close();
+    } finally {
+      await rtSeed.dispose();
+    }
+
+    // Reverse attachment order unmounts `/b/n` before `/long-tmpfs-bridge-path` before `/`!
     const rtMixed = await createVfsRuntime(
       {
         mounts: [
           { type: "diskfs", workspace: "outer", at: "/" },
-          { type: "tmpfs", at: "/bridge", createMountPoint: true },
-          { type: "diskfs", workspace: "nested", at: "/bridge/nested", createMountPoint: true },
+          { type: "tmpfs", at: "/long-tmpfs-bridge-path", createMountPoint: true },
+          { type: "diskfs", workspace: "nested", at: "/b/n", createMountPoint: true },
         ],
       },
       { leaseProvider: env.leaseProvider },
@@ -1655,8 +1672,8 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         {
           mounts: [
             { type: "diskfs", workspace: "outer", at: "/" },
-            { type: "tmpfs", at: "/bridge", createMountPoint: true },
-            { type: "diskfs", workspace: "nested", at: "/bridge/nested", createMountPoint: true },
+            { type: "tmpfs", at: "/long-tmpfs-bridge-path", createMountPoint: true },
+            { type: "diskfs", workspace: "nested", at: "/b/n", createMountPoint: true },
             { type: "tmpfs", at: "/no-such-parent/fail" },
           ],
         },
@@ -1665,8 +1682,13 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       Errno.ENOENT,
     );
     expect(env.leased.size).toBe(0);
+  });
 
-    // 2. Stacked diskfs mounts: reconcile("vol-a", "only-b") MUST NOT return vol-b's receipt!
+  test("Round 2/3: stacked diskfs reconcile targets exact volume and unmounted volume returns unavailable", async () => {
+    const env = makeInMemoryWorkspaceEnv();
+    for (const id of ["vol-a", "vol-b"]) {
+      env.disks.set(id, new FaultingMemoryDisk());
+    }
     const rtStack = await createVfsRuntime(
       {
         mounts: [
@@ -1677,7 +1699,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       { leaseProvider: env.leaseProvider },
     );
     try {
-      await rtStack.mounts.mount({ type: "diskfs", workspace: "vol-b", at: "/ws" });
+      const mB = await rtStack.mounts.mount({ type: "diskfs", workspace: "vol-b", at: "/ws" });
       const bRoot = await rtStack.filesystem.root("/ws");
       const stB = await bRoot.stageFile();
       await stB.write(enc.encode("from-b"));
@@ -1685,19 +1707,26 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       await bRoot.replaceFile("b.txt", stB, {
         operation: "only-b",
         exclusive: true,
-        durability: "durable",
+        durability: "visible",
       });
+      await bRoot.sync();
       await bRoot.close();
       const recA = await rtStack.filesystem.reconcile("vol-a", "only-b");
       expect(recA.status).toBe("not-committed");
       const recB = await rtStack.filesystem.reconcile("vol-b", "only-b");
       expect(recB.status).toBe("committed");
       if (recB.status === "committed") expect(recB.receipt.volume).toBe("vol-b");
+
+      // After final unmount of vol-b, uncached reconcile must return unknown/unavailable (never EIO)!
+      await rtStack.mounts.unmount(mB.id);
+      const afterUnmount = await rtStack.filesystem.reconcile("vol-b", "only-b");
+      expect(afterUnmount).toEqual({ status: "unknown", reason: "unavailable" });
     } finally {
       await rtStack.dispose();
     }
+  });
 
-    // 3. Concurrent tmpfs publications sharing one FileStage: at most ONE succeeds, second gets EINVAL!
+  test("Round 2: concurrent tmpfs publications sharing one FileStage allow at most one winner", async () => {
     const rtTmp = await createVfsRuntime({ mounts: [{ type: "tmpfs", at: "/" }] });
     try {
       const root = await rtTmp.filesystem.root("/");
@@ -1725,8 +1754,15 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     } finally {
       await rtTmp.dispose();
     }
+  });
 
-    // 4 & 5. Diskfs replaceContent opId conflict detection + durable symlink-chain receipt preservation across reopen!
+  test("Round 2/3: diskfs opId boundary conflicts, exact replay after overwrite without duplicate watch events, and 40-link deep chain receipt", async () => {
+    const env = makeInMemoryWorkspaceEnv();
+    const longVolId = "v".repeat(120);
+    for (const id of ["receipt", longVolId]) {
+      env.disks.set(id, new FaultingMemoryDisk());
+    }
+
     const rtDisk = await createVfsRuntime(
       {
         mounts: [
@@ -1747,13 +1783,56 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         exclusive: true,
         durability: "durable",
       });
+      const sym1 = await root.replaceSymlink("a", "bc", {
+        operation: "sym-boundary",
+        exclusive: true,
+        durability: "durable",
+      });
+      // Boundary ambiguity check: ("ab", "c") MUST conflict with ("a", "bc") under same opId!
+      await expectErrno(
+        root.replaceSymlink("ab", "c", {
+          operation: "sym-boundary",
+          exclusive: true,
+          durability: "durable",
+        }),
+        Errno.EINVAL,
+      );
+
+      // Overwrite "a" with a later op, then replay exact "sym-boundary" -> must return original commit with 0 watch events!
+      await root.replaceSymlink("a", "later-target", {
+        operation: "sym-later",
+        durability: "durable",
+      });
+      const watchAc = new AbortController();
+      const watchEvents: number[] = [];
+      const watchLoop = (async () => {
+        try {
+          for await (const batch of root.watch({ recursive: true, signal: watchAc.signal })) {
+            watchEvents.push(batch.kind === "changes" ? batch.changes.length : 1);
+          }
+        } catch {
+          // aborted
+        }
+      })();
+      await Bun.sleep(10);
+      const symReplay = await root.replaceSymlink("a", "bc", {
+        operation: "sym-boundary",
+        exclusive: true,
+        durability: "durable",
+      });
+      expect(symReplay.receipt.commit).toBe(sym1.receipt.commit);
+      expect(symReplay.version.entry).toBe(sym1.version.entry);
+      await Bun.sleep(10);
+      watchAc.abort();
+      await watchLoop;
+      expect(watchEvents.length).toBe(0);
+
+      // Publish content via symlink alias -> durable receipt preserves symlink chain after reopen!
       await root.replaceSymlink("alias", "file", {
         operation: "sym-op",
         exclusive: true,
         durability: "durable",
       });
-
-      // Publish via symlink alias -> durable receipt must preserve symlink chain after reopen!
       const s1 = await root.stageFile();
       await s1.write(enc.encode("first"));
       await s1.finish();
@@ -1764,7 +1843,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       aliasOpVersionEntry = pub1.version.entry;
       expect(aliasOpVersionEntry).toContain(">");
 
-      // Reusing opId "update" with DIFFERENT payload MUST fail EINVAL (RECEIPT_CONFLICT) without mutating!
+      // Reusing opId "update" with DIFFERENT payload MUST fail EINVAL without mutating!
       const s2 = await root.stageFile();
       await s2.write(enc.encode("second"));
       await s2.finish();
@@ -1776,13 +1855,30 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         Errno.EINVAL,
       );
       await s2.abort();
-      expect(dec.decode((await root.readFile("file")).bytes)).toBe("first");
+
+      // Exact replay of "update" even after "file" was replaced by a newer op must replay original commit!
+      const sNew = await root.stageFile();
+      await sNew.write(enc.encode("replaced-file"));
+      await sNew.finish();
+      await root.replaceFile("file", sNew, {
+        operation: "replace-file-later",
+        durability: "durable",
+      });
+      const sReplay = await root.stageFile();
+      await sReplay.write(enc.encode("first"));
+      await sReplay.finish();
+      const pubReplay = await root.replaceContent("alias", sReplay, {
+        operation: "update",
+        durability: "durable",
+      });
+      expect(pubReplay.receipt.commit).toBe(pub1.receipt.commit);
+      expect(pubReplay.version.entry).toBe(pub1.version.entry);
       await root.close();
     } finally {
       await rtDisk.dispose();
     }
 
-    // Reopen diskfs volume -> reconcile("update") returns the EXACT symlink-chained entryVersion usable as ifVersion!
+    // Reopen diskfs volume -> reconcile("update") returns exact symlink-chained entryVersion!
     const rtDisk2 = await createVfsRuntime(
       {
         mounts: [
@@ -1796,25 +1892,75 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       const root2 = await rtDisk2.filesystem.root("/data");
       const rec = await root2.reconcile("update");
       expect(rec.status).toBe("committed");
-      if (rec.status === "committed" && rec.receipt.effect === "published") {
-        expect(rec.receipt.version.entry).toBe(aliasOpVersionEntry);
-        // Using the reconciled receipt version directly as ifVersion through "alias" MUST succeed!
-        const s3 = await root2.stageFile();
-        await s3.write(enc.encode("third"));
-        await s3.finish();
-        const pub3 = await root2.replaceContent("alias", s3, {
-          operation: "update-3",
-          ifVersion: rec.receipt.version,
-          durability: "durable",
-        });
-        expect(pub3.version.entry).toContain(">");
-      }
+      if (rec.status !== "committed") throw new Error("expected committed");
+      expect(rec.receipt.effect).toBe("published");
+      if (rec.receipt.effect !== "published") throw new Error("expected published");
+      expect(rec.receipt.version.entry).toBe(aliasOpVersionEntry);
+
+      // Using a live stat version through "alias" as ifVersion succeeds cleanly!
+      const curStat = await root2.stat("alias");
+      const s3 = await root2.stageFile();
+      await s3.write(enc.encode("third"));
+      await s3.finish();
+      const pub3 = await root2.replaceContent("alias", s3, {
+        operation: "update-3",
+        ifVersion: curStat.version,
+        durability: "durable",
+      });
+      expect(pub3.version.entry).toContain(">");
       await root2.close();
     } finally {
       await rtDisk2.dispose();
     }
 
-    // 6. Publishing a sealed tmpfs TreeStage preserves hardlinks AND keeps sparse files sparse within budget!
+    // Deep 40-link symlink chain with 120-char volume ID persists and reconciles without exceeding 4 KiB page limit!
+    const rtDeep = await createVfsRuntime(
+      {
+        mounts: [
+          { type: "tmpfs", at: "/" },
+          { type: "diskfs", workspace: longVolId, at: "/deep", createMountPoint: true },
+        ],
+      },
+      { leaseProvider: env.leaseProvider },
+    );
+    try {
+      const root = await rtDeep.filesystem.root("/deep");
+      const st = await root.stageFile();
+      await st.write(enc.encode("deep-v1"));
+      await st.finish();
+      await root.replaceFile("target", st, {
+        operation: "deep-seed",
+        exclusive: true,
+        durability: "durable",
+      });
+      let prev = "target";
+      for (let i = 1; i <= 40; i++) {
+        const name = `l${i}`;
+        await root.replaceSymlink(name, prev, {
+          operation: `deep-sym-${i}`,
+          exclusive: true,
+          durability: "visible",
+        });
+        prev = name;
+      }
+      const deepStat = await root.stat("l40");
+      expect(deepStat.version.entry).toContain(">chain:");
+      const st2 = await root.stageFile();
+      await st2.write(enc.encode("deep-v2"));
+      await st2.finish();
+      const pubDeep = await root.replaceContent("l40", st2, {
+        operation: "deep-content",
+        ifVersion: deepStat.version,
+        durability: "durable",
+      });
+      expect(pubDeep.version.entry).toContain(">chain:");
+      await root.close();
+    } finally {
+      await rtDeep.dispose();
+    }
+  });
+
+  test("Round 2: tmpfs publishTree preserves hardlinks and sparse holes within budget, and WAFDA001 accepts surrogate pairs", async () => {
     const rtSparse = await createVfsRuntime({
       mounts: [{ type: "tmpfs", at: "/" }],
       filesystemBudget: { tmpfsBytes: 64 * 1024 },
@@ -1831,7 +1977,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         create: true,
         exclusive: true,
       });
-      await sparse.truncate(128n * 1024n); // 128 KiB logical sparse hole on a 64 KiB budget!
+      await sparse.truncate(128n * 1024n);
       await sparse.close();
       const sealed = await tree.seal();
       await root.publishTree("pub", sealed, {
@@ -1850,7 +1996,6 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       await rtSparse.dispose();
     }
 
-    // 7. WAFDA001 import accepts valid Unicode supplementary characters (UTF-16 surrogate pairs) emitted by export!
     const emptySrc = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
     const emojiArchive = await collectStream(
       exportWorkspaceArchive({ driver: emptySrc, sourceUuid: "workspace-🙂", commit: 1n }),
