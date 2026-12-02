@@ -43,6 +43,8 @@ export interface InodeStat {
   readonly atimeNs: bigint;
   readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
+  readonly inodeSealed?: boolean;
+  readonly treeSealed?: boolean;
   readonly version: InodeVersion;
 }
 
@@ -209,6 +211,7 @@ export interface CapturedImageLease {
   readonly record: InodeRecord;
   readonly revision: ContentRoot;
   readonly retainedInode: InodeId;
+  readonly entryVersion?: NamespaceVersion;
 }
 
 export interface ReadlinkResult {

@@ -25,6 +25,7 @@ export {
   KernelProcessTable,
   type CreateProcessOptions,
   type KernelProcessState,
+  type ProcessImageHandle,
 } from "./process-table.js";
 export {
   KernelPtyEndpoint,
@@ -46,6 +47,16 @@ export {
   type PollResult,
   type PollTarget,
 } from "./readiness.js";
+export {
+  KernelMemfd,
+  MappingFlags,
+  MappingProt,
+  MemfdSeal,
+  mapProcessDescriptor,
+  type ActiveMapping,
+  type MappingRequest,
+  type MemfdOptions,
+} from "./shm.js";
 export {
   SCM_MAX_FD,
   SocketShutdownHow,

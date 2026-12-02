@@ -396,6 +396,7 @@ export class VfsEngine {
         record: target.inode,
         revision,
         retainedInode: target.inode.ino,
+        entryVersion: target.entryVersion,
       };
       this.leaseRefs.set(lease, 1);
       return lease;
@@ -404,6 +405,15 @@ export class VfsEngine {
       await this.releaseMountRef(target.mount.id);
       throw err;
     }
+  }
+
+  /** Increment refcount on an active executable image lease (e.g., on `fork()`). */
+  retainImageLease(lease: CapturedImageLease): void {
+    const refs = this.leaseRefs.get(lease);
+    if (refs === undefined || refs <= 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot retain a released image lease");
+    }
+    this.leaseRefs.set(lease, refs + 1);
   }
 
   /** Release a previously captured executable image lease. */

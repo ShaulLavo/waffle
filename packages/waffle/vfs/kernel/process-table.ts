@@ -2,13 +2,25 @@ import { encodeBytePath, joinPathComponents, parseBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
-import { ROOT_CALLER, type BytePath, type CallerContext } from "../types.js";
+import {
+  ROOT_CALLER,
+  type BytePath,
+  type CallerContext,
+  type CapturedImageLease,
+} from "../types.js";
 import { ProcessFdTable } from "./ofd.js";
 import { KernelPtyManager } from "./pty.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
 const utf8Encoder = new TextEncoder();
 const ROOT_BYTES = new Uint8Array([0x2f]);
+
+/** Structural refcounted handle to a process's active executable image lease (avoids cycles). */
+export interface ProcessImageHandle {
+  readonly exeLease: CapturedImageLease;
+  retain(): void;
+  release(): Promise<void>;
+}
 
 export interface KernelProcessState {
   readonly pid: number;
@@ -19,6 +31,8 @@ export interface KernelProcessState {
   comm: string;
   cmdline: Uint8Array;
   exePath: Uint8Array;
+  imageBinding: ProcessImageHandle | undefined;
+  resourceFd: number | undefined;
   caller: CallerContext;
   cwd: Uint8Array;
   cttyPtyId: number | undefined;
@@ -119,6 +133,8 @@ export class KernelProcessTable {
       comm: options.comm ?? "waffle-proc",
       cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
       exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
+      imageBinding: undefined,
+      resourceFd: undefined,
       caller,
       cwd,
       cttyPtyId: options.cttyPtyId,
@@ -261,6 +277,7 @@ export class KernelProcessTable {
     }
     const childCaller = cloneCaller(parent.caller, childPid);
     const childFds = await parent.fds.cloneForFork(childPid, childCaller);
+    parent.imageBinding?.retain();
     const child: KernelProcessState = {
       pid: childPid,
       ppid: parentPid,
@@ -270,6 +287,8 @@ export class KernelProcessTable {
       comm: parent.comm,
       cmdline: new Uint8Array(parent.cmdline),
       exePath: new Uint8Array(parent.exePath),
+      imageBinding: parent.imageBinding,
+      resourceFd: parent.resourceFd,
       caller: childCaller,
       cwd: new Uint8Array(parent.cwd),
       cttyPtyId: parent.cttyPtyId,
@@ -284,7 +303,7 @@ export class KernelProcessTable {
 
   /**
    * K7 `exec()`: close all `FD_CLOEXEC` descriptors, keep non-cloexec descriptors,
-   * bump `procfs` generation, and update image metadata.
+   * bump `procfs` generation, swap executable image binding, and update image metadata.
    */
   async execProcess(
     pid: number,
@@ -292,19 +311,25 @@ export class KernelProcessTable {
       readonly comm: string;
       readonly cmdline: readonly string[];
       readonly exePath: BytePath;
+      readonly imageBinding?: ProcessImageHandle;
     },
   ): Promise<void> {
     const proc = this.requireProcess(pid);
     await proc.fds.applyExecCloexec();
+    const prevBinding = proc.imageBinding;
     proc.generation = this.nextGeneration++;
     proc.comm = next.comm;
     proc.cmdline = encodeCmdline(next.cmdline);
     proc.exePath = encodeBytePath(next.exePath);
+    proc.imageBinding = next.imageBinding;
+    if (prevBinding && prevBinding !== next.imageBinding) {
+      await prevBinding.release().catch(() => {});
+    }
   }
 
   /**
    * K6 process exit: mark exited, wake all parked thread waits, release ALL POSIX record locks
-   * held by `pid` (even across forked OFD shares!), and drop every FD in `pid`'s table.
+   * held by `pid` (even across forked OFD shares!), drop every FD, and release image leases.
    */
   async exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
@@ -315,6 +340,10 @@ export class KernelProcessTable {
     }
     proc.threadCancels.clear();
     await proc.fds.closeAll();
+    const binding = proc.imageBinding;
+    proc.imageBinding = undefined;
+    proc.resourceFd = undefined;
+    if (binding) await binding.release().catch(() => {});
   }
 
   async exitAll(): Promise<void> {
@@ -349,6 +378,7 @@ export class KernelProcessTable {
           comm: proc.comm,
           cmdline: proc.cmdline,
           exePath: proc.exePath,
+          ...(proc.imageBinding ? { exeLease: proc.imageBinding.exeLease } : {}),
           generation: proc.generation,
           alive: proc.alive,
           fds: proc.fds.listEntries().map((entry) => ({

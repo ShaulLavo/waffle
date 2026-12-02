@@ -169,6 +169,8 @@ export function toInodeStat(record: InodeRecord): InodeStat {
     atimeNs: record.atimeNs,
     mtimeNs: record.mtimeNs,
     ctimeNs: record.ctimeNs,
+    inodeSealed: record.inodeSealed,
+    treeSealed: record.treeSealed,
     version: {
       file: record.fileIdentity,
       content: record.contentVersion,

@@ -1,9 +1,11 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
 import type { VfsOpenFile } from "../ofd.js";
+import type { VfsRootedFilesystem } from "../rooted.js";
 import type { CallerContext } from "../types.js";
 import type { KernelPtyEndpoint } from "./pty.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
+import type { KernelMemfd } from "./shm.js";
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -178,7 +180,14 @@ export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
   | { readonly kind: "pty"; readonly endpoint: KernelPtyEndpoint }
   | { readonly kind: "pipe"; readonly end: KernelPipeEnd }
-  | { readonly kind: "socket"; readonly socket: KernelSocketResource };
+  | { readonly kind: "socket"; readonly socket: KernelSocketResource }
+  | { readonly kind: "memfd"; readonly memfd: KernelMemfd }
+  | {
+      readonly kind: "dir_cap";
+      readonly root: VfsRootedFilesystem;
+      readonly preopenName: string;
+      readonly onClose?: () => Promise<void>;
+    };
 
 let nextCanonicalOfdId = 1n;
 
@@ -259,8 +268,14 @@ export class CanonicalOfd {
       await this.resource.endpoint.close().catch(() => {});
     } else if (this.resource.kind === "pipe") {
       await this.resource.end.close().catch(() => {});
-    } else {
+    } else if (this.resource.kind === "socket") {
       await this.resource.socket.close().catch(() => {});
+    } else if (this.resource.kind === "memfd") {
+      await this.resource.memfd.close().catch(() => {});
+    } else if (this.resource.onClose) {
+      await this.resource.onClose().catch(() => {});
+    } else {
+      await this.resource.root.close().catch(() => {});
     }
   }
 
@@ -273,7 +288,9 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pty") return this.resource.endpoint.readiness();
     if (this.resource.kind === "pipe") return this.resource.end.readiness();
-    return this.resource.socket.readiness();
+    if (this.resource.kind === "socket") return this.resource.socket.readiness();
+    if (this.resource.kind === "memfd") return this.resource.memfd.readiness();
+    return PollEvent.POLLIN;
   }
 
   subscribeReadiness(listener: () => void): () => void {
@@ -285,7 +302,9 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pty") return this.resource.endpoint.subscribeReadiness(listener);
     if (this.resource.kind === "pipe") return this.resource.end.subscribeReadiness(listener);
-    return this.resource.socket.subscribeReadiness(listener);
+    if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
+    if (this.resource.kind === "memfd") return this.resource.memfd.subscribeReadiness(listener);
+    return () => {};
   }
 
   /** Duplicate an independent process-scoped VfsOpenFile handle sharing the underlying VFS OFD. */
