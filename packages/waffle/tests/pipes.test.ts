@@ -25,6 +25,24 @@ function pipe(capacity = 8) {
   const writer = controller.retain(2, "write");
   return { controller, reader, writer };
 }
+/**
+ * Registry-published manual relay: process 1 reads, process 2 writes, and process 4 inherits
+ * the reader so `first` can die while `active` keeps receiving the relayed bytes.
+ */
+function inheritedRelayPipe() {
+  const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 32 });
+  for (const pid of [1, 2, 4]) registry.registerProcess(pid);
+  const controller = new PipeController({ capacity: 8, registry, relay: "manual" });
+  controllers.push(controller);
+  const first = controller.retain(1, "read");
+  return {
+    registry,
+    controller,
+    first,
+    active: first.forProcess(4),
+    writer: controller.retain(2, "write"),
+  };
+}
 function output(endpoint: ReturnType<PipeController["retain"]>, capacity = 64) {
   const bytes = new Uint8Array(capacity);
   const count = endpoint.tryRead([bytes]);
@@ -772,15 +790,7 @@ describe("relay shared-queue regressions", () => {
 
   for (const death of ["close", "registry"] as const) {
     test(`unconsumed delivery survives reader ${death} and precedes later source bytes`, () => {
-      const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 32 });
-      registry.registerProcess(1);
-      registry.registerProcess(2);
-      registry.registerProcess(4);
-      const controller = new PipeController({ capacity: 8, registry, relay: "manual" });
-      controllers.push(controller);
-      const first = controller.retain(1, "read"),
-        active = first.forProcess(4),
-        writer = controller.retain(2, "write");
+      const { registry, controller, first, active, writer } = inheritedRelayPipe();
       writer.tryWrite([encode.encode("abc")]);
       expect(output(first, 3)).toBe(-PipeErrno.AGAIN);
       controller.pumpRelay();
@@ -1070,15 +1080,7 @@ describe("ordered record adversarial boundaries", () => {
 
 describe("relay recovery exactness and scheduling", () => {
   test("only the exact unread suffix of a partially consumed dead delivery is recovered", () => {
-    const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 32 });
-    registry.registerProcess(1);
-    registry.registerProcess(2);
-    registry.registerProcess(4);
-    const controller = new PipeController({ capacity: 8, registry, relay: "manual" });
-    controllers.push(controller);
-    const first = controller.retain(1, "read"),
-      active = first.forProcess(4),
-      writer = controller.retain(2, "write");
+    const { registry, controller, first, active, writer } = inheritedRelayPipe();
     writer.tryWrite([encode.encode("abcdef")]);
     expect(output(first)).toBe(-PipeErrno.AGAIN);
     controller.pumpRelay();
@@ -1097,15 +1099,7 @@ describe("relay recovery exactness and scheduling", () => {
   });
 
   test("guest and dead-delivery reclaimer compete on the same canonical consumed CAS", () => {
-    const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 32 });
-    registry.registerProcess(1);
-    registry.registerProcess(2);
-    registry.registerProcess(4);
-    const controller = new PipeController({ capacity: 8, registry, relay: "manual" });
-    controllers.push(controller);
-    const first = controller.retain(1, "read"),
-      active = first.forProcess(4),
-      writer = controller.retain(2, "write");
+    const { registry, controller, first, active, writer } = inheritedRelayPipe();
     writer.tryWrite([encode.encode("abcdef")]);
     expect(output(first)).toBe(-PipeErrno.AGAIN);
     controller.pumpRelay();
