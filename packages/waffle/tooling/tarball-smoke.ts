@@ -130,6 +130,10 @@ async function run(): Promise<void> {
   await sourceInstallParity(packedRoot);
   await networkInstallParity(packedRoot);
   const metadata = record(JSON.parse(await readFile(join(packedRoot, "package.json"), "utf8")));
+  const peers = record(metadata.peerDependencies);
+  const peerMeta = record(record(metadata.peerDependenciesMeta).playwright);
+  if (typeof peers.playwright !== "string" || peerMeta.optional !== true)
+    throw new Error("packed Playwright peer must be optional");
   const exports = record(metadata.exports);
   const nodeSpecifiers: string[] = [];
   for (const [key, target] of Object.entries(exports)) {
