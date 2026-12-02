@@ -1177,9 +1177,16 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(Number((await child.ptyIoctl(childTty, PtyIoctlCmd.TIOCGPGRP)).res)).toBe(910);
       await child.closeFd(childTty);
       await leader.closeFd(ls);
-      // Both session members exit while holder keeps master open -> reused PID/SID 910 must NOT inherit old ctty!
-      await h.processTable.exitProcess(911);
+      // Leader exits while child 911 is still alive -> leader's PID 910 stays reserved (EEXIST)!
       await h.processTable.exitProcess(910);
+      expect(() =>
+        h.processTable.createProcess({
+          pid: 910,
+          caller: { pid: 910, uid: 0, gid: 0, umask: 0o022 },
+        }),
+      ).toThrow(VfsErrnoError);
+      // Child exits too -> session ctty clears AND PID 910 can be reused cleanly with ENXIO on /dev/tty!
+      await h.processTable.exitProcess(911);
       h.processTable.createProcess({
         pid: 910,
         caller: { pid: 910, uid: 0, gid: 0, umask: 0o022 },
@@ -1230,6 +1237,30 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       ]);
       expect(syncPoll.length).toBe(1);
       expect(syncSubCleaned).toBe(true);
+
+      // Sync abort triggered inside subscribe() settles EINTR and cleans up subscriptions!
+      const ac = new AbortController();
+      let abortSubCleaned = false;
+      await expectErrno(
+        pollDescriptors(
+          [
+            {
+              fd: 4,
+              events: PollEvent.POLLIN,
+              readiness: () => 0,
+              subscribe: () => {
+                ac.abort();
+                return () => {
+                  abortSubCleaned = true;
+                };
+              },
+            },
+          ],
+          { signal: ac.signal },
+        ),
+        Errno.EINTR,
+      );
+      expect(abortSubCleaned).toBe(true);
     } finally {
       await h.cleanup();
     }

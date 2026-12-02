@@ -120,6 +120,10 @@ function waitForPredicate<T>(
     }
     registering = false;
 
+    if (signal?.aborted) {
+      settleError(new VfsErrnoError(Errno.EINTR, interruptMessage));
+      return;
+    }
     if (runCheck()) return;
 
     if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)) {

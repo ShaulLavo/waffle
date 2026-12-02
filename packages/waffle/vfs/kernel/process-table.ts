@@ -112,10 +112,7 @@ export class KernelProcessTable {
   }
 
   createProcess(options: CreateProcessOptions): KernelProcessState {
-    const existing = this.processes.get(options.pid);
-    if (existing?.alive) {
-      throw new VfsErrnoError(Errno.EEXIST, `Process ${options.pid} already exists`);
-    }
+    this.assertPidAvailable(options.pid);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
       pid: options.pid,
@@ -263,11 +260,24 @@ export class KernelProcessTable {
   ): Promise<T> {
     const proc = this.requireProcess(pid);
     const pinned = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let bodyErr: unknown;
+    let hasBodyErr = false;
+    let result!: T;
     try {
-      return await fn(pinned);
-    } finally {
-      if (pinned) await this.engine.releaseRetainedDirectory(pinned);
+      result = await fn(pinned);
+    } catch (err) {
+      hasBodyErr = true;
+      bodyErr = err;
     }
+    if (pinned) {
+      try {
+        await this.engine.releaseRetainedDirectory(pinned);
+      } catch (releaseErr) {
+        if (!hasBodyErr) throw releaseErr;
+      }
+    }
+    if (hasBodyErr) throw bodyErr;
+    return result;
   }
 
   /** Change process current working directory by retaining the verified directory `(mountId, ino)`. */
@@ -349,10 +359,7 @@ export class KernelProcessTable {
    */
   async forkProcess(parentPid: number, childPid: number): Promise<KernelProcessState> {
     const parent = this.requireProcess(parentPid);
-    const existing = this.processes.get(childPid);
-    if (existing?.alive) {
-      throw new VfsErrnoError(Errno.EEXIST, `Child pid ${childPid} already exists`);
-    }
+    this.assertPidAvailable(childPid);
     const childCaller = cloneCaller(parent.caller, childPid);
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     let childExeLease: CapturedImageLease | undefined;
@@ -491,6 +498,23 @@ export class KernelProcessTable {
         };
       },
     };
+  }
+
+  /** Enforce POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
+  private assertPidAvailable(pid: number): void {
+    const existing = this.processes.get(pid);
+    if (existing?.alive) {
+      throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
+    }
+    for (const member of this.processes.values()) {
+      if (!member.alive) continue;
+      if (member.sid === pid || member.pgid === pid) {
+        throw new VfsErrnoError(
+          Errno.EEXIST,
+          `PID ${pid} is reserved while active session or process group members remain`,
+        );
+      }
+    }
   }
 
   private cleanupEmptySessionCtty(sid: number): void {

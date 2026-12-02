@@ -649,8 +649,13 @@ export class ProcessFdTable {
     return toClose;
   }
 
-  /** Release entries detached by `detachExecCloexec()` (synchronously clears POSIX locks BEFORE awaiting drops). */
+  /** Release entries detached by `detachExecCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
   async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
+    // Pass 1: cancel waiters for the entire detached batch BEFORE any POSIX lock release can wake them!
+    for (const entry of entries) {
+      this.cancelWaitersForEntry(entry);
+    }
+    // Pass 2: synchronously release POSIX locks for every detached entry BEFORE the first await!
     for (const entry of entries) {
       this.releasePosixLocksForEntry(entry);
     }
@@ -705,6 +710,16 @@ export class ProcessFdTable {
       throw new VfsErrnoError(Errno.EMFILE, "No available descriptor >= minFd");
     }
     return fd;
+  }
+
+  private cancelWaitersForEntry(entry: ProcessFdEntry): void {
+    if (this.locks && entry.ofd.resource.kind === "vfs") {
+      const f = entry.ofd.resource.file;
+      this.locks.cancelWaitersForFdSlot(
+        { fsId: f.fsId, ino: f.inode },
+        { pid: this.pid, ofdId: f.ofdId, fdId: entry.slotId },
+      );
+    }
   }
 
   private releasePosixLocksForEntry(entry: ProcessFdEntry): void {

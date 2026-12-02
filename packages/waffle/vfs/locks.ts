@@ -148,6 +148,19 @@ export class VfsLockManager {
     await this.applyRecordLock(target, holder, request);
   }
 
+  /** Cancel blocked waits belonging to one closing FD without yet waking other waiters. */
+  cancelWaitersForFdSlot(target: LockIdentity, holder: LockHolder): void {
+    const key = inodeKeyOf(target);
+    const state = this.inodes.get(key);
+    if (!state) return;
+    this.cancelWaitersMatching(
+      state,
+      (waiter) => waiter.fdId === holder.fdId,
+      new VfsErrnoError(Errno.EBADF, "Descriptor closed while waiting for lock"),
+    );
+    this.pruneIfEmpty(key, state);
+  }
+
   /** Cancel blocked waits belonging to one closing FD and release process POSIX locks on target. */
   releaseOnFdClose(target: LockIdentity, holder: LockHolder): void {
     const key = inodeKeyOf(target);
