@@ -14,6 +14,7 @@ import type { CowBTree } from "./btree.js";
 import {
   INLINE_DATA_MAX_BYTES,
   decodeDirEntry,
+  decodeInode,
   decodeOrphan,
   decodeReceipt,
   decodeStage,
@@ -84,6 +85,7 @@ export interface DiskfsStageHost {
   markDirty(): void;
   onStageCreated(): void;
   onStageRemoved(): void;
+  onOrphanRemoved(): void;
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
@@ -444,7 +446,11 @@ export async function sweepRecoveryTrees(
       remainingOrphans++;
       continue;
     }
-    await deleteInodeAndBlocks(decodeU64Key(entry.key));
+    const orphanIno = decodeU64Key(entry.key);
+    const rawInode = await btree.get(roots.inodes, encodeU64Key(KeyTag.INODE, orphanIno));
+    if (!rawInode || decodeInode(rawInode).nlink === 0n) {
+      await deleteInodeAndBlocks(orphanIno);
+    }
     roots.openOrphans = await btree.delete(roots.openOrphans, entry.key);
     cleaned = true;
   }

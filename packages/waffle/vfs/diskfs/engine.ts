@@ -4,7 +4,6 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
-  MAX_FILE_SIZE,
   type AppliedMutation,
   type CallerContext,
   type CommitReceipt,
@@ -91,8 +90,11 @@ import {
   applyDiskfsReplaceContent,
   applyDiskfsReplaceSymlinkWithReceipt,
   applyDiskfsUnpublishSealedTree,
+  assertValidFileRange,
   bootstrapDiskfsVolume,
+  compareWriteItems,
   finalizeDiskfsPublicCommit,
+  nowNs,
   reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicCommitMeta,
@@ -165,22 +167,6 @@ interface PinnedDiskRevision {
   readonly btree: CowBTree;
   readonly minAllocatedBlocks: bigint;
   readonly minHighWaterMark: bigint;
-}
-
-function nowNs(): bigint {
-  return BigInt(Date.now()) * 1_000_000n;
-}
-
-function assertValidFileRange(offset: bigint, length: bigint): bigint {
-  if (offset < 0n || length < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file offset");
-  const end = offset + length;
-  if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
-  return end;
-}
-
-function compareWriteItems(a: ExtentWriteBatchItem, b: ExtentWriteBatchItem): number {
-  if (a.address.extent !== b.address.extent) return a.address.extent - b.address.extent;
-  return a.address.block - b.address.block;
 }
 
 /**
@@ -691,6 +677,9 @@ export class DiskfsDriver implements FilesystemDriver {
       },
       onStageRemoved: () => {
         if (this.persistedStageCount > 0) this.persistedStageCount--;
+      },
+      onOrphanRemoved: () => {
+        if (this.openOrphanCount > 0) this.openOrphanCount--;
       },
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),

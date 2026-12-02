@@ -535,7 +535,11 @@ export function buildDefaultEphemeralMounts(
     },
     {
       at: "/run",
-      driver: new TmpfsDriver({ budget: tmpfsBudget, rootMode: 0o755 }),
+      driver: new TmpfsDriver({
+        budget: tmpfsBudget,
+        rootMode: 0o755,
+        allowSharedMapping: true,
+      }),
       createMountPoint: true,
     },
   ];

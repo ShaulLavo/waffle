@@ -17,6 +17,8 @@ import {
   type MountId,
   type OpenOptions,
   type PathStat,
+  type SharedMemoryBacking,
+  type SharedMemoryPromotionRequest,
   type SyncResult,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
@@ -57,6 +59,10 @@ export interface VfsOpenFile {
   ): Promise<number>;
   /** Read from a pinned immutable revision snapshot (used by §11.4 `MAP_PRIVATE` mappings). */
   readSnapshot(into: Uint8Array, offset: bigint): Promise<number>;
+  /** Atomically promote an eligible `/run` tmpfs regular file to canonical shared memory (§11.4). */
+  promoteToSharedBacking?<T extends SharedMemoryBacking, R>(
+    request: SharedMemoryPromotionRequest<T, R>,
+  ): R;
   /**
    * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
    * across all frames so concurrent reads/writes never interleave offsets or split revisions.
@@ -325,6 +331,17 @@ export function createOpenFileHandle(
         }
       });
     },
+    ...(shared.mount.driver.promoteToSharedBacking
+      ? {
+          promoteToSharedBacking: <T extends SharedMemoryBacking, R>(
+            request: SharedMemoryPromotionRequest<T, R>,
+          ): R => {
+            ensureOpen();
+            assertWritableMount(shared.mount.flags);
+            return shared.mount.driver.promoteToSharedBacking!(shared.inode, request);
+          },
+        }
+      : {}),
     readFramed: (maxBytes, chunkSize, onChunk, opts) => {
       ensureOpen();
       if (shared.access === "write") {
