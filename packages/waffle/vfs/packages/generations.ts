@@ -224,6 +224,28 @@ function resolveSymlinkStep(
   return true;
 }
 
+function validateSingleSymlinkClosure(
+  sym: PackageSymlinkSpec,
+  symlinkMap: ReadonlyMap<string, string>,
+  dirPrefixes: ReadonlySet<string>,
+): void {
+  const resolved = sym.path.split("/").slice(0, -1);
+  const remaining = sym.target.split("/");
+  // Count the starting symlink expansion itself to match POSIX/engine SYMLOOP_MAX = 40.
+  const expansions = { count: 1 };
+  while (remaining.length > 0) {
+    const keepGoing = resolveSymlinkStep(
+      resolved,
+      remaining,
+      symlinkMap,
+      dirPrefixes,
+      sym.path,
+      expansions,
+    );
+    if (!keepGoing) return;
+  }
+}
+
 function assertSymlinkClosureWithinGeneration(
   symlinks: readonly PackageSymlinkSpec[],
   dirPrefixes: ReadonlySet<string>,
@@ -234,15 +256,7 @@ function assertSymlinkClosureWithinGeneration(
     symlinkMap.set(sym.path, sym.target);
   }
   for (const sym of symlinks) {
-    const resolved = sym.path.split("/").slice(0, -1);
-    const remaining = sym.target.split("/");
-    // Count the starting symlink expansion itself to match POSIX/engine SYMLOOP_MAX = 40.
-    const expansions = { count: 1 };
-    while (remaining.length > 0) {
-      if (!resolveSymlinkStep(resolved, remaining, symlinkMap, dirPrefixes, sym.path, expansions)) {
-        break;
-      }
-    }
+    validateSingleSymlinkClosure(sym, symlinkMap, dirPrefixes);
   }
 }
 
@@ -579,8 +593,14 @@ export class WpkgGenerationManager {
   private async readTransitionRecord(): Promise<
     { readonly from: string; readonly to: string } | undefined
   > {
+    let bytes: Uint8Array;
     try {
-      const { bytes } = await this.root.readFile(TRANSITION_RECORD_PATH);
+      bytes = (await this.root.readFile(TRANSITION_RECORD_PATH)).bytes;
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+      throw err;
+    }
+    try {
       const parsed = JSON.parse(dec.decode(bytes)) as Record<string, unknown> | null;
       if (!parsed || typeof parsed.from !== "string" || typeof parsed.to !== "string") {
         return undefined;
@@ -736,7 +756,7 @@ export class WpkgGenerationManager {
     }
     for (const sym of manifest.symlinks) {
       if (!(await this.verifySealedAncestors(genPath, sym.path, verifiedDirs, reasons))) continue;
-      await this.verifySingleManifestSymlink(`${genPath}/${sym.path}`, sym, reasons);
+      await this.verifySingleManifestSymlink(genPath, sym, reasons);
     }
   }
 
@@ -765,10 +785,11 @@ export class WpkgGenerationManager {
   }
 
   private async verifySingleManifestSymlink(
-    fullPath: string,
+    genPath: string,
     sym: PackageSymlinkSpec,
     reasons: string[],
   ): Promise<void> {
+    const fullPath = `${genPath}/${sym.path}`;
     const st = await statOrUndefined(this.root, fullPath, false);
     if (!st || st.kind !== "symlink") {
       reasons.push(`missing-symlink:${sym.path}`);
@@ -778,7 +799,93 @@ export class WpkgGenerationManager {
     const actual = dec.decode(await this.root.readlink(fullPath));
     if (actual !== sym.target) {
       reasons.push(`symlink-target-mismatch:${sym.path}`);
+      return;
     }
+    await this.verifySymlinkResolutionInPublishedTree(genPath, sym, reasons);
+  }
+
+  private async verifySymlinkResolutionInPublishedTree(
+    genPath: string,
+    sym: PackageSymlinkSpec,
+    reasons: string[],
+  ): Promise<void> {
+    const resolved = sym.path.split("/").slice(0, -1);
+    const remaining = sym.target.split("/");
+    const expansions = { count: 1 };
+    while (remaining.length > 0) {
+      const keepGoing = await this.stepPublishedSymlinkResolution(
+        genPath,
+        sym.path,
+        resolved,
+        remaining,
+        expansions,
+        reasons,
+      );
+      if (!keepGoing) return;
+    }
+  }
+
+  private async stepPublishedSymlinkResolution(
+    genPath: string,
+    linkPath: string,
+    resolved: string[],
+    remaining: string[],
+    expansions: { count: number },
+    reasons: string[],
+  ): Promise<boolean> {
+    const seg = remaining.shift()!;
+    if (seg.length === 0 || seg === ".") return true;
+    if (seg === "..") {
+      if (resolved.length === 0) {
+        reasons.push(`symlink-escapes-generation:${linkPath}`);
+        return false;
+      }
+      resolved.pop();
+      return true;
+    }
+    resolved.push(seg);
+    const candidatePath = `${genPath}/${resolved.join("/")}`;
+    const st = await statOrUndefined(this.root, candidatePath, false);
+    if (!st) return false;
+    if (st.kind === "symlink") {
+      return this.expandPublishedSymlinkTarget(
+        candidatePath,
+        linkPath,
+        resolved,
+        remaining,
+        expansions,
+        reasons,
+      );
+    }
+    if (st.kind !== "directory") return remaining.length === 0;
+    if (!st.treeSealed) {
+      reasons.push(`unconfined-ancestor:${linkPath}`);
+      return false;
+    }
+    return true;
+  }
+
+  private async expandPublishedSymlinkTarget(
+    candidatePath: string,
+    linkPath: string,
+    resolved: string[],
+    remaining: string[],
+    expansions: { count: number },
+    reasons: string[],
+  ): Promise<boolean> {
+    expansions.count++;
+    if (expansions.count > MAX_SYMLINK_EXPANSIONS) {
+      reasons.push(`symlink-loop:${linkPath}`);
+      return false;
+    }
+    const target = dec.decode(await this.root.readlink(candidatePath));
+    if (target.length === 0 || target.includes("\0") || target.startsWith("/")) {
+      reasons.push(`symlink-escapes-generation:${linkPath}`);
+      return false;
+    }
+    resolved.pop();
+    remaining.unshift(...target.split("/"));
+    return true;
   }
 
   private async prepareGenerationLocked(spec: PackageGenerationSpec): Promise<PreparedGeneration> {

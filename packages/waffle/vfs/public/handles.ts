@@ -414,7 +414,7 @@ export class PublicRootedHandle implements RootedFilesystem {
   }
 
   readlink(path: BytePath): Promise<Uint8Array> {
-    return this.internals.inner.readlink(path);
+    return this.runInStageIfActive(() => this.internals.inner.readlink(path));
   }
 
   chmod(
@@ -1197,7 +1197,10 @@ export class PublicRootedHandle implements RootedFilesystem {
     path: BytePath,
     options?: { readonly pageEntries?: number },
   ): AsyncIterable<readonly DirectoryEntry[]> {
-    return this.internals.inner.readdir(path, options);
+    if (!this.treeStageLinkContext) return this.internals.inner.readdir(path, options);
+    const runOp = this.treeStageLinkContext.runStageOp;
+    const inner = this.internals.inner;
+    return createSerializedReaddirIterable(runOp, inner, path, options);
   }
 
   watch(options?: {
@@ -1286,6 +1289,32 @@ export class PublicRootedHandle implements RootedFilesystem {
       receipt,
     } as Publication<D>;
   }
+}
+
+async function collectReaddirPages(
+  inner: VfsRootedFilesystem,
+  path: BytePath,
+  options?: { readonly pageEntries?: number },
+): Promise<(readonly DirectoryEntry[])[]> {
+  const collected: (readonly DirectoryEntry[])[] = [];
+  for await (const page of inner.readdir(path, options)) {
+    collected.push(page);
+  }
+  return collected;
+}
+
+function createSerializedReaddirIterable(
+  runOp: <T>(fn: () => Promise<T>) => Promise<T>,
+  inner: VfsRootedFilesystem,
+  path: BytePath,
+  options?: { readonly pageEntries?: number },
+): AsyncIterable<readonly DirectoryEntry[]> {
+  return {
+    async *[Symbol.asyncIterator](): AsyncIterator<readonly DirectoryEntry[]> {
+      const pages = await runOp(() => collectReaddirPages(inner, path, options));
+      for (const page of pages) yield page;
+    },
+  };
 }
 
 function finishSealedTreePublish(sealed: SealedTreeInternals): void {
