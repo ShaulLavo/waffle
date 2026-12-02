@@ -57,6 +57,7 @@ export interface DiskfsGcHost {
   readonly pendingBlocks: ReadonlyMap<bigint, Uint8Array>;
   readonly pinnedRevisions: Iterable<GcPinnedRevision>;
   readonly readRawBlock: (pbn: bigint) => Promise<Uint8Array>;
+  readonly readRawBlockDirect: (pbn: bigint) => Promise<Uint8Array>;
   readonly markDirty: () => void;
   readonly isReclamationDisabled: () => boolean;
   readonly setReclamationDisabled: (disabled: boolean) => void;
@@ -136,6 +137,7 @@ async function traceSingleRootSet(
   roots: DiskfsRoots,
   marks: PagedMarkSet,
   tracedNodes: Set<bigint>,
+  verifiedDataFromDisk: Set<bigint>,
   verifyDataCrc: boolean,
   bypassCache: boolean,
   counters: { metadataPages: number; dataVerified: number },
@@ -154,11 +156,18 @@ async function traceSingleRootSet(
         for (const entry of leafEntries) {
           const fb = decodeFileBlock(entry.value);
           const firstSeen = marks.mark(fb.ref.pbn);
-          if (verifyDataCrc && firstSeen) {
-            const raw = await host.readRawBlock(fb.ref.pbn);
-            verifyDataBlock(raw, fb.ref);
-            counters.dataVerified++;
+          if (!verifyDataCrc) continue;
+          const needDirect = bypassCache && !verifiedDataFromDisk.has(fb.ref.pbn);
+          if (!firstSeen && !needDirect) continue;
+          const raw =
+            bypassCache || !host.pendingBlocks.has(fb.ref.pbn)
+              ? await host.readRawBlockDirect(fb.ref.pbn)
+              : await host.readRawBlock(fb.ref.pbn);
+          verifyDataBlock(raw, fb.ref);
+          if (bypassCache || !host.pendingBlocks.has(fb.ref.pbn)) {
+            verifiedDataFromDisk.add(fb.ref.pbn);
           }
+          if (firstSeen) counters.dataVerified++;
         }
       },
       { bypassCache, visitedNodes: nodeDedup },
@@ -208,6 +217,7 @@ async function readAndTraceSuperblockSlot(
   slot: 0 | 1,
   marks: PagedMarkSet,
   tracedNodes: Set<bigint>,
+  verifiedDataFromDisk: Set<bigint>,
   verifyDataCrc: boolean,
   counters: { metadataPages: number; dataVerified: number },
   isFallback: boolean,
@@ -237,6 +247,7 @@ async function readAndTraceSuperblockSlot(
       rootRec.roots,
       marks,
       tracedNodes,
+      verifiedDataFromDisk,
       verifyDataCrc,
       isFallback,
       counters,
@@ -275,6 +286,7 @@ export async function runBoundedTracingGc(
   const universe = host.allocator.snapshotForGc();
   const marks = new PagedMarkSet();
   const tracedNodes = new Set<bigint>();
+  const verifiedDataFromDisk = new Set<bigint>();
   const counters = { metadataPages: 0, dataVerified: 0 };
 
   // Mark active superblock slot + fallback superblock slot (bypassing cache on fallback!).
@@ -285,6 +297,7 @@ export async function runBoundedTracingGc(
     activeSlot,
     marks,
     tracedNodes,
+    verifiedDataFromDisk,
     verifyDataCrc,
     counters,
     false,
@@ -294,6 +307,7 @@ export async function runBoundedTracingGc(
     fallbackSlot,
     marks,
     tracedNodes,
+    verifiedDataFromDisk,
     verifyDataCrc,
     counters,
     true,
@@ -316,6 +330,7 @@ export async function runBoundedTracingGc(
     host.workingRoots,
     marks,
     tracedNodes,
+    verifiedDataFromDisk,
     verifyDataCrc,
     false,
     counters,

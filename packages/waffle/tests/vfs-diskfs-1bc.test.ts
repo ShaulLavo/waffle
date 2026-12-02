@@ -455,7 +455,18 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       expect(gc.blocksReclaimed).toBeGreaterThanOrEqual(64n);
 
       const availBefore = drv.freeBlockCount + BigInt(drv.reservedMetadataBlockCount);
-      for (let i = 0; i < 20; i++) await drv.rotateFallbackSlot();
+      for (let i = 0; i < 20; i++) {
+        await drv.rotateFallbackSlot();
+        // Verify exact disk-vs-memory reserve parity after EVERY single commit (zero scratch leak)!
+        const probeDisk = disk.cloneAfterCrash();
+        const probeDrv = await DiskfsDriver.open(probeDisk, {
+          readOnly: true,
+          maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
+        });
+        expect(probeDrv.reservedMetadataBlockCount).toBe(drv.reservedMetadataBlockCount);
+        expect(probeDrv.freeBlockCount).toBe(drv.freeBlockCount);
+        await probeDrv.release();
+      }
       const availAfter = drv.freeBlockCount + BigInt(drv.reservedMetadataBlockCount);
       // Exact bulk serialization uses ~2 blocks/commit (RootRecord + reservedIntervals), never leaking scratch!
       expect(availBefore - availAfter).toBeLessThanOrEqual(56n);

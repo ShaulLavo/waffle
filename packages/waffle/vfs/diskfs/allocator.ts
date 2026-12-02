@@ -378,8 +378,9 @@ export class DiskfsAllocator {
     const minReserveAfter = hasGcFree ? 4 : 0;
     const batchMargin = this.freeBlockCount > 0n ? 12 : minReserveAfter;
     for (let pass = 0; pass < 4; pass++) {
-      if (plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
-      const target = plan.totalNeed + batchMargin;
+      if (plan.exact && plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
+      const neededBase = Math.max(plan.totalNeed, plan.exact ? 0 : plan.usableReserved + 1);
+      const target = neededBase + Math.max(plan.exact ? 0 : 1, batchMargin);
       const added = await this.replenishMetadataReserve(
         target,
         opts.maxBlocks,
@@ -388,12 +389,15 @@ export class DiskfsAllocator {
       );
       if (added > 0) rewriteAll = true;
       plan = this.computeCommitPlan(rewriteAll, opts.excludeExtents, opts.pendingGcFree);
-      if (plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
+      if (plan.exact && plan.usableReserved >= plan.totalNeed + minReserveAfter) break;
       if (added === 0) break;
     }
 
-    if (plan.usableReserved < plan.totalNeed) {
-      throw new VfsErrnoError(Errno.ENOSPC, "Insufficient reserved space for allocator commit");
+    if (!plan.exact || plan.usableReserved < plan.totalNeed) {
+      throw new VfsErrnoError(
+        Errno.ENOSPC,
+        "Insufficient reserved space for exact allocator commit",
+      );
     }
 
     // 2. Pop EXACTLY `plan.totalNeed` blocks from `reservedBlocks` into `commitScratchBlocks`.
@@ -409,6 +413,12 @@ export class DiskfsAllocator {
       const rootPbn = this.popCommitScratch(opts.excludeExtents);
       if (rootPbn === undefined) {
         throw new VfsErrnoError(Errno.ENOSPC, "Missing commit scratch block for RootRecord");
+      }
+      if (this.commitScratchBlocks.length !== 0) {
+        throw new VfsErrnoError(
+          Errno.EIO,
+          `Allocator commit scratch mismatch: ${this.commitScratchBlocks.length} unconsumed blocks`,
+        );
       }
       this.dirtyTrees = false;
       return { extents, freeIntervals, reservedIntervals, rootPbn };
@@ -517,6 +527,7 @@ export class DiskfsAllocator {
     excludeExtents: ReadonlySet<number> | undefined,
     pendingGcFree: readonly FreeIntervalRecord[] | undefined,
   ): {
+    readonly exact: boolean;
     readonly extEntries: BTreeEntry[];
     readonly freeEntries: BTreeEntry[];
     readonly resEntries: BTreeEntry[];
@@ -531,16 +542,20 @@ export class DiskfsAllocator {
 
     let resPages = 0;
     let resEntries: BTreeEntry[] = [];
+    let exact = false;
     for (let iter = 0; iter < 6; iter++) {
       const need = extPages + freePages + resPages + 1;
       const remaining = this.simulateRemainingReserved(need, excludeExtents);
       resEntries = buildReservedEntries(remaining);
       const nextResPages = computeBulkLoadPageCount(resEntries);
-      if (nextResPages === resPages) break;
-      if (nextResPages < resPages && iter >= 2) break;
+      if (nextResPages === resPages) {
+        exact = true;
+        break;
+      }
       resPages = nextResPages;
     }
     return {
+      exact,
       extEntries,
       freeEntries,
       resEntries,

@@ -964,6 +964,7 @@ export class DiskfsDriver implements FilesystemDriver {
       pendingBlocks: this.pendingBlocks,
       pinnedRevisions: this.revisions.values(),
       readRawBlock: (pbn) => this.readRawBlock(pbn),
+      readRawBlockDirect: (pbn) => this.readRawBlockDirectFromDisk(pbn),
       markDirty: () => {
         this.dirty = true;
       },
