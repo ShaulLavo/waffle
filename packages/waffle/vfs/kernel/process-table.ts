@@ -81,6 +81,8 @@ export class KernelProcessTable {
 
   private readonly processes = new Map<number, KernelProcessState>();
   private readonly sessionCtty = new Map<number, number>();
+  private readonly liveSidCounts = new Map<number, number>();
+  private readonly livePgidCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
   private nextIncarnation = 1n;
@@ -134,6 +136,7 @@ export class KernelProcessTable {
       alive: true,
     };
     this.processes.set(options.pid, proc);
+    this.incrementLiveGroupCounts(proc.sid, proc.pgid);
     return proc;
   }
 
@@ -389,6 +392,7 @@ export class KernelProcessTable {
         alive: true,
       };
       this.processes.set(childPid, child);
+      this.incrementLiveGroupCounts(child.sid, child.pgid);
       return child;
     } catch (err) {
       if (childExeLease) await this.engine.releaseImageLease(childExeLease).catch(() => {});
@@ -436,6 +440,7 @@ export class KernelProcessTable {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) return;
     proc.alive = false;
+    this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     const detachedFds = proc.fds.detachAllForExit();
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
@@ -500,29 +505,37 @@ export class KernelProcessTable {
     };
   }
 
-  /** Enforce POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
+  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
   private assertPidAvailable(pid: number): void {
     const existing = this.processes.get(pid);
     if (existing?.alive) {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
     }
-    for (const member of this.processes.values()) {
-      if (!member.alive) continue;
-      if (member.sid === pid || member.pgid === pid) {
-        throw new VfsErrnoError(
-          Errno.EEXIST,
-          `PID ${pid} is reserved while active session or process group members remain`,
-        );
-      }
+    if (this.liveSidCounts.has(pid) || this.livePgidCounts.has(pid)) {
+      throw new VfsErrnoError(
+        Errno.EEXIST,
+        `PID ${pid} is reserved while active session or process group members remain`,
+      );
     }
+  }
+
+  private incrementLiveGroupCounts(sid: number, pgid: number): void {
+    this.liveSidCounts.set(sid, (this.liveSidCounts.get(sid) ?? 0) + 1);
+    this.livePgidCounts.set(pgid, (this.livePgidCounts.get(pgid) ?? 0) + 1);
+  }
+
+  private decrementLiveGroupCounts(sid: number, pgid: number): void {
+    const nextSid = (this.liveSidCounts.get(sid) ?? 1) - 1;
+    if (nextSid <= 0) this.liveSidCounts.delete(sid);
+    else this.liveSidCounts.set(sid, nextSid);
+    const nextPgid = (this.livePgidCounts.get(pgid) ?? 1) - 1;
+    if (nextPgid <= 0) this.livePgidCounts.delete(pgid);
+    else this.livePgidCounts.set(pgid, nextPgid);
   }
 
   private cleanupEmptySessionCtty(sid: number): void {
     const ptyId = this.sessionCtty.get(sid);
-    if (ptyId === undefined) return;
-    for (const member of this.processes.values()) {
-      if (member.alive && member.sid === sid) return;
-    }
+    if (ptyId === undefined || this.liveSidCounts.has(sid)) return;
     this.sessionCtty.delete(sid);
     this.ptyManager.getPair(ptyId)?.detachSession(sid);
   }
