@@ -193,7 +193,7 @@ D1 must record the versioned install, private Mesh route, service, exact native 
 
 Removal is `systemctl --user disable --now waffle-relay.service`, removal of the task's Mesh route, and deletion of the versioned service directory only after its sockets and consumers are stopped. D1 owns that deployment and its removal. N3 does not deploy or retain a service.
 
-For reproducible package checks, build the relay, set `WAFFLE_PACKAGE_ARCHIVE` to the matching prepared Waffle archive, and run `bun run --cwd packages/waffle-relay test:install`. This verifies clean npm and Bun installs, optional-native loading, native checksum equality and actual executable startup. Server behaviour is checked by the conformance suite in `conformance/` (see its README). `test:conformance` runs the loopback rows and is part of `relay:check`. `test:conformance:webtransport` runs the WebTransport rows in the pinned Playwright Chromium and needs the native addon prebuild. Use the host's heavy runner for the browser rows.
+For reproducible package checks, build the relay, set `WAFFLE_PACKAGE_ARCHIVE` to the matching prepared Waffle archive, and run `bun run --cwd packages/waffle-relay test:install`. This verifies clean npm and Bun installs, optional-native loading, native checksum equality and actual executable startup. Server behaviour is checked by the conformance suite in `conformance/` (see its README). `test:conformance` runs the loopback rows and is part of `relay:check`. `test:conformance:webtransport` runs the WebTransport rows in the pinned Playwright Chromium (`RELAY_ENGINE=firefox` selects Firefox) and needs the native addon prebuild. Use the host's heavy runner for the browser rows.
 
 ## Publish the public WebSocket checkpoint image
 
