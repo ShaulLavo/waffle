@@ -1475,4 +1475,22 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
     await root.close();
   });
+
+  test("devfs /dev/urandom fills SharedArrayBuffer-backed views across chunk boundaries", async () => {
+    const vfs = new VfsEngine();
+    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
+    await vfs.mount({ at: "/", driver: tmp });
+    await vfs.mount({ at: "/dev", driver: new DevfsDriver(), createMountPoint: true });
+    const devRoot = await vfs.openRoot("/dev");
+    const urandom = await devRoot.open("urandom", { access: "read" });
+    try {
+      const shared = new Uint8Array(new SharedArrayBuffer(70_000));
+      const read = await urandom.read(shared, { offset: 0n });
+      expect(read).toBe(70_000);
+      expect(shared.some((byte) => byte !== 0)).toBe(true);
+    } finally {
+      await urandom.close();
+      await devRoot.close();
+    }
+  });
 });

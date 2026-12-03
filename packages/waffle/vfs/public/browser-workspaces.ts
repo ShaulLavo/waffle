@@ -1,23 +1,34 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { RemovalSlotStates, TombstoneRemovalBackend } from "../ownership/removal.js";
+import type {
+  RemoveExtentContext,
+  RemovalSlotStates,
+  TombstoneRemovalBackend,
+} from "../ownership/removal.js";
 import {
   TakeoverCoordinator,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
 } from "../ownership/takeover.js";
 import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
+import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
 import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
 import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
 
 const STORE = "workspaces";
+const DEFAULT_DELETE_TIMEOUT_MS = 1_000;
 
 export interface BrowserWorkspacesOptions {
   /** IndexedDB database holding the workspace catalog. */
   readonly catalogName?: string;
   /** BroadcastChannel name carrying takeover requests between owners. */
   readonly channelName?: string;
+  /**
+   * Maximum time to wait for a blocked or Firefox-stalled `indexedDB.deleteDatabase` before
+   * returning `{ status: "queued", settled }` with the exclusive workspace lock still held.
+   */
+  readonly deleteTimeoutMs?: number;
 }
 
 /**
@@ -47,8 +58,47 @@ function openCatalogDatabase(name: string): Promise<IDBDatabase> {
   return settle(request);
 }
 
-async function deleteDatabase(name: string): Promise<void> {
-  await settle(indexedDB.deleteDatabase(name));
+function deleteDatabase(name: string, context?: RemoveExtentContext): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    let settled = false;
+    let signaled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimer = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+    const signalBlocked = (): void => {
+      if (settled || signaled) return;
+      signaled = true;
+      clearTimer();
+      context?.onBlocked?.();
+    };
+    if (context?.onBlocked && context.timeoutMs !== undefined) {
+      timer = setTimeout(signalBlocked, Math.max(0, context.timeoutMs));
+    }
+    request.onblocked = signalBlocked;
+    request.onsuccess = () => {
+      settled = true;
+      clearTimer();
+      resolve();
+    };
+    request.onerror = () => {
+      settled = true;
+      clearTimer();
+      reject(request.error ?? new VfsErrnoError(Errno.EIO, `Failed to delete ${name}`));
+    };
+  });
+}
+
+function deleteDatabaseBounded(name: string, timeoutMs: number): Promise<void> {
+  const outcome = Promise.withResolvers<void>();
+  const completion = deleteDatabase(name, {
+    onBlocked: () => outcome.resolve(),
+    timeoutMs,
+  });
+  void completion.then(outcome.resolve, outcome.reject);
+  void completion.catch(() => {});
+  return outcome.promise;
 }
 
 async function retention(): Promise<WorkspaceInfo["retention"]> {
@@ -58,15 +108,26 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
 }
 
 /** Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name. */
-function tryLockWorkspace(id: WorkspaceId): Promise<() => void> {
-  return new Promise((resolve, reject) => {
-    navigator.locks
-      .request(workspaceLockName(id), { mode: "exclusive", ifAvailable: true }, (lock) => {
-        if (!lock) return reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
-        return new Promise<void>((release) => resolve(release));
-      })
-      .catch(reject);
-  });
+function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
+  const acquired = Promise.withResolvers<() => Promise<void>>();
+  const released = Promise.withResolvers<void>();
+  const done = navigator.locks.request(
+    workspaceLockName(id),
+    { mode: "exclusive", ifAvailable: true },
+    (lock) => {
+      if (!lock) {
+        acquired.reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
+        return;
+      }
+      acquired.resolve(() => {
+        released.resolve();
+        return done.then(() => undefined);
+      });
+      return released.promise;
+    },
+  );
+  void done.catch(acquired.reject);
+  return acquired.promise;
 }
 
 /** Probe whether an exclusive owner holds `id`; shared probes never conflict with each other. */
@@ -96,6 +157,8 @@ async function openDriver(
       volumeId: id,
       readOnly: options.readOnly,
       formatIfEmpty: options.create,
+      uid: DEFAULT_GUEST_UID,
+      gid: DEFAULT_GUEST_GID,
     });
   } catch (error) {
     await disk.close();
@@ -104,7 +167,10 @@ async function openDriver(
 }
 
 /** IndexedDB catalog: `list()` and `inspect()` read only these rows, never a disk or a lock. */
-function createCatalog(name: string): WorkspaceCatalogStore & {
+function createCatalog(
+  name: string,
+  deleteTimeoutMs: number,
+): WorkspaceCatalogStore & {
   get(id: WorkspaceId): Promise<CatalogRow | undefined>;
   put(row: CatalogRow): Promise<void>;
 } {
@@ -132,7 +198,7 @@ function createCatalog(name: string): WorkspaceCatalogStore & {
   };
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
     await transact("readwrite", (store) => store.delete(id));
-    await deleteDatabase(diskName(id));
+    await deleteDatabaseBounded(diskName(id), deleteTimeoutMs);
   };
   const issue = async (workspaceName: string, state: CatalogRow["state"]) => {
     const info: WorkspaceInfo = {
@@ -222,7 +288,17 @@ function serveTakeover(
  */
 export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {}): WorkspacesApi {
   const channelName = options.channelName ?? WORKSPACE_TAKEOVER_CHANNEL;
-  const catalog = createCatalog(options.catalogName ?? "waffle-workspace-catalog-v1");
+  const deleteTimeoutMs = options.deleteTimeoutMs ?? DEFAULT_DELETE_TIMEOUT_MS;
+  if (!Number.isFinite(deleteTimeoutMs) || deleteTimeoutMs < 0) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      "BrowserWorkspacesOptions.deleteTimeoutMs must be a non-negative finite number",
+    );
+  }
+  const catalog = createCatalog(
+    options.catalogName ?? "waffle-workspace-catalog-v1",
+    deleteTimeoutMs,
+  );
   /** The driver under each workspace's exclusive lease, only while the lease is held. */
   const leased = new Map<WorkspaceId, DiskfsDriver>();
 
@@ -245,12 +321,12 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   const removalBackend: TombstoneRemovalBackend = {
     async openExclusiveExisting(id) {
       const release = await tryLockWorkspace(id);
-      const row = await catalog.get(id).catch((error: unknown) => {
-        release();
+      const row = await catalog.get(id).catch(async (error: unknown) => {
+        await release();
         throw error;
       });
       if (!row) {
-        release();
+        await release();
         throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       }
       let slots = row.slots ?? (["active", "active"] as const);
@@ -263,8 +339,12 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
           slots = next;
         },
         listExtentIds: async () => [0],
-        removeExtent: () => deleteDatabase(diskName(id)),
-        closeRetainingAnchor: async () => release(),
+        removeExtent: (_extentId, context) =>
+          deleteDatabase(diskName(id), {
+            ...(context?.onBlocked ? { onBlocked: context.onBlocked } : {}),
+            timeoutMs: context?.timeoutMs ?? deleteTimeoutMs,
+          }),
+        closeRetainingAnchor: () => release(),
       };
     },
   };

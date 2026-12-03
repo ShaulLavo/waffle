@@ -1,0 +1,282 @@
+// An independent protocol v1 client for the WebSocket carrier, written from docs/reference.md
+// ("TCP protocol v1"). It imports no relay code, so it can drive any server.
+import { WebSocket } from "ws";
+import type { RunningServer } from "../launcher.ts";
+import { refuseLate, Tracked, type Owner } from "./ownership.ts";
+import { mint } from "./token.ts";
+
+export interface OpenOptions {
+  readonly token?: string;
+  readonly window?: number;
+  /** Origin header value(s); `null` sends none. */
+  readonly origin?: string | readonly string[] | null;
+  /** Raw first message instead of the JSON header. */
+  readonly rawFirst?: string | Uint8Array;
+  /** Sends the JSON header as a fragmented WebSocket text message. */
+  readonly fragmented?: boolean;
+  /** Credit mode: `auto` credits consumed bytes at a quarter window and on peer FIN. */
+  readonly credit?: "auto" | "manual";
+  /** Called before the header is sent, with the open socket. */
+  readonly beforeHeader?: (ws: WebSocket) => void;
+  readonly ms?: number;
+}
+
+export type OpenResult =
+  | { readonly ok: true; readonly stream: WireStream; readonly reply: Record<string, unknown> }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      /** Close code of the carrier, when it closed. */
+      readonly close?: number;
+      readonly reply?: Record<string, unknown>;
+      readonly closed: Promise<{ code: number; at: number }>;
+    };
+
+export interface CloseResult {
+  readonly code: number;
+  readonly reason: string;
+  readonly at: number;
+}
+
+const sockets = new Tracked<WebSocket>("socket");
+
+export function wsUrl(server: RunningServer): string {
+  return server.endpoint.replace(/^http/, "ws") + "v1/tcp";
+}
+
+/** Opens one stream (one WebSocket) and resolves after the open reply or a pre-open failure. */
+export function open(
+  server: RunningServer,
+  destination: { host: string; port: number },
+  options: OpenOptions = {},
+): Promise<OpenResult> {
+  const origin = options.origin === undefined ? server.origin : options.origin;
+  const headers: Record<string, string | string[]> = {};
+  if (typeof origin === "string") headers.Origin = origin;
+  else if (origin) headers.Origin = origin.slice();
+  refuseLate("socket");
+  const ws = new WebSocket(wsUrl(server), { headers, perMessageDeflate: false });
+  // Before tracking: a socket destroyed as a late arrival must not raise an unhandled error.
+  ws.on("error", () => {});
+  sockets.add(ws);
+  ws.binaryType = "nodebuffer";
+  const window = options.window ?? 262144;
+  const closed = new Promise<{ code: number; at: number }>((resolve) =>
+    ws.once("close", (code) => {
+      sockets.delete(ws);
+      resolve({ code, at: performance.now() });
+    }),
+  );
+  ws.on("error", () => {});
+  const ms = options.ms ?? 15_000;
+  return new Promise<OpenResult>((resolve) => {
+    let settled = false;
+    const done = (result: OpenResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ws.removeListener("message", onMessage);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      ws.terminate();
+      done({ ok: false, code: "open-hang", closed });
+    }, ms);
+    ws.once("open", () => {
+      options.beforeHeader?.(ws);
+      if (options.rawFirst !== undefined) {
+        ws.send(options.rawFirst);
+        return;
+      }
+      const header = JSON.stringify({
+        v: 1,
+        token: options.token ?? mint(server.secret),
+        host: destination.host,
+        port: destination.port,
+        window,
+      });
+      if (!options.fragmented) {
+        ws.send(header);
+        return;
+      }
+      ws.send(header.slice(0, 7), { fin: false });
+      ws.send(header.slice(7, 20), { fin: false });
+      ws.send(header.slice(20), { fin: true });
+    });
+    void closed.then(({ code }) =>
+      done({ ok: false, code: "carrier-closed", close: code, closed }),
+    );
+    const onMessage = (data: Buffer, binary: boolean) => {
+      if (binary) {
+        done({ ok: false, code: "binary-before-reply", closed });
+        return;
+      }
+      const reply = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (reply.ok !== true) {
+        done({ ok: false, code: String(reply.code), reply, closed });
+        return;
+      }
+      const stream = new WireStream(
+        ws,
+        window,
+        Number(reply.window),
+        options.credit ?? "auto",
+        closed,
+      );
+      done({ ok: true, stream, reply });
+    };
+    ws.on("message", onMessage);
+  });
+}
+
+/** One open stream with explicit receive accounting. */
+export class WireStream {
+  readonly carrier = "websocket" as const;
+  /** Credit the peer granted us that we have not used. */
+  sendCredit: number;
+  /** Cumulative payload received. */
+  received = 0;
+  /** Cumulative payload released to the consumer (credited or eligible for credit). */
+  released = 0;
+  /** Cumulative credit sent to the peer. */
+  creditHanded = 0;
+  /** Cumulative payload sent. */
+  sent = 0;
+  /** Highest received-but-uncredited count. Never above our advertised window. */
+  maxUncredited = 0;
+  peerFin = false;
+  localFin = false;
+  readonly closed: Promise<CloseResult>;
+  private consumed = 0;
+  private waiters = new Set<() => void>();
+  private onData: (bytes: Uint8Array) => void = () => {};
+  private isClosed = false;
+  constructor(
+    readonly ws: WebSocket,
+    readonly window: number,
+    readonly peerWindow: number,
+    private mode: "auto" | "manual",
+    carrierClosed: Promise<{ code: number; at: number }>,
+  ) {
+    this.sendCredit = peerWindow;
+    this.closed = new Promise((resolve) => {
+      ws.once("close", (code, reason) => {
+        this.isClosed = true;
+        this.wake();
+        resolve({ code, reason: reason.toString(), at: performance.now() });
+      });
+    });
+    void carrierClosed;
+    ws.on("message", (data: Buffer, binary: boolean) => this.frame(data, binary));
+  }
+  /** Bytes received and not yet credited to the peer. */
+  get uncredited(): number {
+    return this.received - this.creditHanded;
+  }
+  get isOpen(): boolean {
+    return !this.isClosed && this.ws.readyState === WebSocket.OPEN;
+  }
+  setReader(onData: (bytes: Uint8Array) => void): void {
+    this.onData = onData;
+  }
+  /** Manual mode: releases `bytes` of received payload to the consumer and credits them now. */
+  release(bytes: number): void {
+    const amount = Math.min(bytes, this.received - this.consumed);
+    this.consumed += amount;
+    this.released += amount;
+    this.credit(this.consumed - this.creditHanded);
+  }
+  /** Switches to automatic credit and releases everything received. */
+  resume(): void {
+    this.mode = "auto";
+    this.release(Infinity);
+  }
+  private frame(data: Buffer, binary: boolean): void {
+    if (!binary) throw new Error("text message after open");
+    const type = data[0];
+    if (type === 0) {
+      const bytes = new Uint8Array(data.buffer, data.byteOffset + 1, data.length - 1);
+      this.received += bytes.length;
+      this.maxUncredited = Math.max(this.maxUncredited, this.uncredited);
+      this.onData(bytes);
+      if (this.mode === "auto") {
+        this.consumed = this.received;
+        this.released = this.received;
+        if (this.consumed - this.creditHanded >= this.window / 4)
+          this.credit(this.consumed - this.creditHanded);
+      }
+    } else if (type === 1) {
+      this.peerFin = true;
+      // Peer-FIN flush: credit every consumed byte at once (S0 clarification).
+      this.credit(this.consumed - this.creditHanded);
+    } else if (type === 2) {
+      this.sendCredit += data.readUInt32BE(1);
+    }
+    this.wake();
+  }
+  private credit(bytes: number): void {
+    if (bytes <= 0 || !this.isOpen) return;
+    const frame = Buffer.alloc(5);
+    frame[0] = 2;
+    frame.writeUInt32BE(bytes, 1);
+    this.ws.send(frame);
+    this.creditHanded += bytes;
+  }
+  private wake(): void {
+    for (const wake of this.waiters) wake();
+    this.waiters.clear();
+  }
+  /** Waits for a condition re-checked on every frame and close, with a hang cap. */
+  async until(predicate: () => boolean, ms = 10_000, label = "stream condition"): Promise<void> {
+    const end = performance.now() + ms;
+    while (!predicate()) {
+      const remaining = end - performance.now();
+      if (remaining <= 0) throw new Error(`${label} not reached in ${ms} ms`);
+      await Promise.race([
+        new Promise<void>((resolve) => this.waiters.add(resolve)),
+        Bun.sleep(Math.min(remaining, 50)),
+      ]);
+    }
+  }
+  /** Sends bytes as DATA frames of at most 64 KiB, waiting for credit. */
+  async write(bytes: Uint8Array, ms = 30_000): Promise<void> {
+    for (let at = 0; at < bytes.length;) {
+      if (!this.isOpen) throw new Error("carrier closed during write");
+      if (this.sendCredit === 0) {
+        await this.until(() => this.sendCredit > 0 || !this.isOpen, ms, "send credit");
+        continue;
+      }
+      const length = Math.min(65536, this.sendCredit, bytes.length - at);
+      const frame = Buffer.alloc(length + 1);
+      frame.set(bytes.subarray(at, at + length), 1);
+      this.ws.send(frame);
+      this.sendCredit -= length;
+      this.sent += length;
+      at += length;
+    }
+  }
+  fin(): void {
+    this.localFin = true;
+    this.ws.send(Uint8Array.of(1));
+  }
+  /** Sends a raw binary or text message (protocol violation rows). */
+  raw(message: Uint8Array | string): void {
+    this.ws.send(message);
+  }
+  terminate(): void {
+    this.ws.terminate();
+  }
+  /** Resolves with the close, or fails after `ms`. */
+  async close(ms = 10_000): Promise<CloseResult> {
+    const result = await Promise.race([this.closed, Bun.sleep(ms).then(() => undefined)]);
+    if (!result) throw new Error(`stream did not close within ${ms} ms`);
+    return result;
+  }
+}
+
+/** Terminates the sockets `owner` still holds (all without an owner). Returns how many. */
+export function terminateAll(owner?: Owner): number {
+  const open = sockets.take(owner);
+  for (const ws of open) ws.terminate();
+  return open.length;
+}

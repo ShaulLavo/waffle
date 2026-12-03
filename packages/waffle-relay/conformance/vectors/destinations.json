@@ -1,0 +1,240 @@
+{
+  "vectors": [
+    {
+      "input": {
+        "host": "db.example",
+        "port": 5432
+      },
+      "canonical": {
+        "host": "db.example",
+        "port": 5432
+      }
+    },
+    {
+      "input": {
+        "host": "DB.Example.",
+        "port": 5432
+      },
+      "canonical": {
+        "host": "db.example",
+        "port": 5432
+      }
+    },
+    {
+      "input": {
+        "host": "bücher.example",
+        "port": 80
+      },
+      "canonical": {
+        "host": "xn--bcher-kva.example",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "xn--bcher-kva.example",
+        "port": 80
+      },
+      "canonical": {
+        "host": "xn--bcher-kva.example",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "127.0.0.1",
+        "port": 80
+      },
+      "canonical": {
+        "host": "127.0.0.1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "10.0.0.1.",
+        "port": 80
+      },
+      "canonical": {
+        "host": "10.0.0.1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "0x7f.1",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "0177.0.0.1",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "2130706433",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "127.1",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "::1",
+        "port": 80
+      },
+      "canonical": {
+        "host": "::1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "[::1]",
+        "port": 80
+      },
+      "canonical": {
+        "host": "::1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "::FFFF:127.0.0.1",
+        "port": 80
+      },
+      "canonical": {
+        "host": "127.0.0.1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "::ffff:7f00:1",
+        "port": 80
+      },
+      "canonical": {
+        "host": "127.0.0.1",
+        "port": 80
+      }
+    },
+    {
+      "input": {
+        "host": "2001:DB8::0:1",
+        "port": 443
+      },
+      "canonical": {
+        "host": "2001:db8::1",
+        "port": 443
+      }
+    },
+    {
+      "input": {
+        "host": "fe80::1%eth0",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "user@db.example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example:80",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example/path",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": " db.example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "a..example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "-bad.example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "under_score.example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example..",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "",
+        "port": 80
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example",
+        "port": 0
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example",
+        "port": 65536
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "db.example",
+        "port": 80.5
+      },
+      "result": "destination-denied"
+    },
+    {
+      "input": {
+        "host": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.example",
+        "port": 80
+      },
+      "result": "destination-denied"
+    }
+  ]
+}

@@ -55,7 +55,7 @@ Cloudflare references:
 
 ## Verify without deployment
 
-From the repository root, prepare Waffle's existing verified network artifact and run its ordinary build, then run `bun run relay:check`. That command checks types, shared policy fixtures, real local Node and Bun HTTP/HTTPS fixtures, actual local workerd behavior, and packed exports. The workerd fixture uses the site's pinned Miniflare dependency and its supported October 13, 2026 compatibility date. Install the site dependencies before running the full gate. Native fixtures create only loopback servers and one temporary TLS certificate directory, then remove both.
+From the repository root, prepare Waffle's existing verified network artifact and run its ordinary build, then run `bun run relay:check`. That command checks types, shared policy fixtures, the loopback conformance rows against the TCP server, real local Node and Bun HTTP/HTTPS fixtures, actual local workerd behavior, and packed exports. The workerd fixture uses the site's pinned Miniflare dependency and its supported October 13, 2026 compatibility date. Install the site dependencies before running the full gate. Native fixtures create only loopback servers and one temporary TLS certificate directory, then remove both.
 
 `bun run --cwd packages/waffle-relay size` checks the initial runtime graph and reports optional client and Worker sizes. No public service, private Mesh app, token, or external target is required for these checks. The local workerd run is not an installed or published Cloudflare deployment.
 
@@ -193,7 +193,7 @@ D1 must record the versioned install, private Mesh route, service, exact native 
 
 Removal is `systemctl --user disable --now waffle-relay.service`, removal of the task's Mesh route, and deletion of the versioned service directory only after its sockets and consumers are stopped. D1 owns that deployment and its removal. N3 does not deploy or retain a service.
 
-For reproducible package checks, build the relay, set `WAFFLE_PACKAGE_ARCHIVE` to the matching prepared Waffle archive, and run `bun run --cwd packages/waffle-relay test:install`. This verifies clean npm and Bun installs, optional-native loading, native checksum equality and actual executable startup. `test:webtransport` runs the local Chromium carrier fixture under Node and Bun. Set `WAFFLE_TEST_WINDOW=65536` to repeat its paused-direction matrix with a 64 KiB receive window. Both carriers advertise mandatory peer windows and use consumer-boundary application credit. Native write settlement alone is not a receive-memory bound. It requires the pinned Playwright Chromium installation and `NETWORK_SCRATCH_ROOT` on a data drive. Use the host's heavy runner for these fixtures.
+For reproducible package checks, build the relay, set `WAFFLE_PACKAGE_ARCHIVE` to the matching prepared Waffle archive, and run `bun run --cwd packages/waffle-relay test:install`. This verifies clean npm and Bun installs, optional-native loading, native checksum equality and actual executable startup. Server behaviour is checked by the conformance suite in `conformance/` (see its README). `test:conformance` runs the loopback rows and is part of `relay:check`. `test:conformance:webtransport` runs the WebTransport rows in the pinned Playwright Chromium and needs the native addon prebuild. Use the host's heavy runner for the browser rows.
 
 ## Publish the public WebSocket checkpoint image
 
