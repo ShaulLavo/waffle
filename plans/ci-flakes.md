@@ -320,6 +320,10 @@ body and teardown passed, then the host collector failed with `TimeoutError: The
 out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in the same run. Same
 signature, a different control again; attribution only.
 
+WebKit A/B on 2026-12-03 (PC heavy runner, several WebKit control sets in parallel): the
+`host-storage` controls alone failed 2 of 4 runs on ff89b4bb and 2 of 4 on 33d38dc0, mostly
+`group-timeout` in the `list` group and `Incorrect accepted ledger`. Load-driven, not a commit.
+
 ## Relay rejected connect skipped pending on WebKit, 2026-12-03
 
 `packages/waffle/tests/network-relay-browser-runner.ts webkit` failed once on main 286da8ec with
@@ -377,3 +381,27 @@ at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame 
 WebTransport download has the same signature. Root-causing it is a separate task, required before
 S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
 loop as the net log; no core was kept for it.
+
+## WebKit browser teardown did not settle, 2026-12-03
+
+PR 800's CI run 47080528309 (job 144162962324) failed WebKit `canonical-ownership` with `Process
+browser resource closure did not settle during teardown`, for both the persistent context and its
+browser. The Playwright log shows `gracefully close start` for that MiniBrowser and no `process did
+exit` before the run reported, while every other WebKit browser in the run exited about 60 ms after
+its close began. The control only creates and removes one OPFS directory in a plain page; it starts
+no Waffle runtime, so PR 801 (process-tree labels) is not on its path.
+
+Not reproduced locally: 200 + 200 runs of `canonical-ownership` alone on main and ff89b4bb under load,
+300 standalone WebKit persistent-context closes after the same OPFS create and remove (0 stalls,
+close p99 2.3 s, max 2.7 s), and the full WebKit control set on main, 33d38dc0 and ff89b4bb. In
+Playwright 1.64.1 a second `close()` waits on the same graceful close and never escalates to a
+kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: capture the
+MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
+passes its bound.
+
+The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
+on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
+4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
+WebKit to exit; WebKit took 0.754 s. Fixed by the PR that adds this entry: the padding now runs
+after the real close and covers only the remainder, so the total stays 4.25 s unless WebKit itself
+needs longer.

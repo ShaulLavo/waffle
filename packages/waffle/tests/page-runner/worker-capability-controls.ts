@@ -2,6 +2,7 @@ import { runPageSuite, type SuiteAdapter } from "@waffle-os/runtime/testing/page
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
 import { browserBundle } from "../../testing/browser-runner-lifecycle.js";
 import { observeWebKitPage } from "../../testing/webkit-diagnostics.js";
+import { slowClose } from "./slow-close.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DriverCleanup } from "../../testing/page-runner/driver.js";
@@ -80,15 +81,15 @@ class ControlDriver extends PlaywrightDriver {
     const context = this.current().context();
     const browser = context.browser();
     assert(browser, "Expected WebKit launcher for persistent context");
-    const closeContext = context.close.bind(context);
-    const closeBrowser = browser.close.bind(browser);
+    // Each close stays inside the 5 s per-resource bound; together they outlast the 12 s
+    // cleanup budget minus the 5 s verification hold, so teardown must not inherit a shared deadline.
+    const closeContext = slowClose(context.close.bind(context), 4250);
+    const closeBrowser = slowClose(browser.close.bind(browser), 3650);
     context.close = async (options) => {
-      await Bun.sleep(4250);
       await closeContext(options);
       this.nativeCloses++;
     };
     browser.close = async (options) => {
-      await Bun.sleep(3650);
       await closeBrowser(options);
       this.nativeCloses++;
     };
