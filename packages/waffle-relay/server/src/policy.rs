@@ -215,12 +215,13 @@ impl Policy {
             .destinations
             .get(&requested)
             .ok_or_else(|| deny(TcpErrorCode::DestinationDenied))?;
-        let peer = resolve_destination(entry, resolver, deadline)
-            .await
-            .map_err(deny)?;
+        let resolved = resolve_destination(entry, resolver, deadline).await;
+        // The deadline decides first: a lookup that ends at or after it is dns-failed whatever it
+        // returned, the same outcome as when the timer is polled before the answers.
         if remaining(deadline).is_none() {
             return Err(deny(TcpErrorCode::DnsFailed));
         }
+        let peer = resolved.map_err(deny)?;
         Ok(Authorized {
             subject,
             destination: requested,
@@ -407,19 +408,26 @@ mod tests {
         }
     }
 
-    /// A resolver whose answers become ready only when the test opens the gate.
-    struct Gated(tokio::sync::watch::Receiver<bool>);
+    /// A resolver whose answer (one IPv4 address) becomes ready only when the test opens the gate.
+    struct Gated {
+        gate: tokio::sync::watch::Receiver<bool>,
+        v4: &'static str,
+    }
 
     impl Resolve for Gated {
         async fn lookup(&self, _: &str, family: Family) -> Answer {
-            let mut gate = self.0.clone();
+            let mut gate = self.gate.clone();
             let _ = gate.wait_for(|open| *open).await;
-            Public.lookup("", family).await
+            match family {
+                Family::V4 => Answer::Complete(vec![self.v4.parse().unwrap()]),
+                Family::V6 => Answer::Complete(Vec::new()),
+            }
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn answers_ready_at_the_deadline_do_not_grant_the_open() {
+    /// Runs one open whose lookup answers `v4` only after its 1,000 ms budget has run out exactly,
+    /// with the answers ready before the next poll. Returns the outcome and the active slot count.
+    async fn answer_at_the_deadline(v4: &'static str) -> (Result<(), TcpErrorCode>, u32) {
         let limits = Limits {
             connect_timeout_ms: 1000,
             ..Limits::default()
@@ -428,7 +436,7 @@ mod tests {
         let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
         let admissions = Admissions::new(&policy.limits);
         let (open_gate, gate) = tokio::sync::watch::channel(false);
-        let resolver = Gated(gate);
+        let resolver = Gated { gate, v4 };
         let token = token(json!({ "exp": 200, "sub": "s" }));
         let request = OpenRequest {
             token: &token,
@@ -444,12 +452,22 @@ mod tests {
             _ = &mut pending => panic!("the gated lookup cannot finish"),
             () = tokio::task::yield_now() => {}
         }
-        // The budget runs out exactly, and the answers become ready before the next poll.
         tokio::time::advance(std::time::Duration::from_millis(1000)).await;
         open_gate.send(true).unwrap();
-        let denied = pending.await.unwrap_err();
-        assert_eq!(denied.code, TcpErrorCode::DnsFailed);
-        assert_eq!(admissions.counts().active, 0);
+        // The slot count is read after the outcome (and any grant) is dropped.
+        let outcome = pending.await.map(drop).map_err(|denied| denied.code);
+        (outcome, admissions.counts().active)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_ready_at_the_deadline_do_not_grant_the_open() {
+        // A valid answer and a private answer that arrive at the deadline both end the open as
+        // dns-failed, the same outcome as when the timer is polled first, and release the slot.
+        for v4 in ["8.8.8.8", "10.0.0.1"] {
+            let (outcome, active) = answer_at_the_deadline(v4).await;
+            assert_eq!(outcome, Err(TcpErrorCode::DnsFailed), "{v4}");
+            assert_eq!(active, 0, "{v4}");
+        }
     }
 
     #[tokio::test]

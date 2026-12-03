@@ -160,18 +160,21 @@ where
     }
     let diagnostics_leases = Leases::new(DIAGNOSTICS_LEASES);
     tokio::pin!(shutdown);
+    let mut turns = Turns::default();
     loop {
-        // Shutdown wins over a connection that is ready in the same poll.
-        tokio::select! {
-            biased;
-            () = &mut shutdown => break,
-            accepted = listener.accept() => {
-                serve(accepted, &relay.leases, &relay, logger, Route::Relay).await;
-            }
-            accepted = accept(diagnostics.as_ref()) => {
-                serve(accepted, &diagnostics_leases, &relay, logger, Route::Diagnostics).await;
-            }
-        }
+        let next = turns.next(
+            &mut shutdown,
+            listener.accept(),
+            accept(diagnostics.as_ref()),
+        );
+        let Some((route, accepted)) = next.await else {
+            break;
+        };
+        let leases = match route {
+            Route::Relay => &relay.leases,
+            Route::Diagnostics => &diagnostics_leases,
+        };
+        serve(accepted, leases, &relay, logger, route).await;
     }
     relay.revoked.store(true, Ordering::Release);
     drop(listener);
@@ -237,10 +240,57 @@ async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, S
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Relay,
     Diagnostics,
+}
+
+/// Picks the next accept. Shutdown always wins, even over an accept ready in the same poll, so no
+/// connection is served once shutdown has started. Between the two listeners the first poll
+/// alternates each turn, so an always-ready relay listener (for example one whose lease pool is
+/// full, closing each socket at once) cannot starve diagnostics.
+#[derive(Default)]
+struct Turns {
+    diagnostics_first: bool,
+}
+
+impl Turns {
+    async fn next<S, R, D, T>(
+        &mut self,
+        shutdown: &mut S,
+        relay: R,
+        diagnostics: D,
+    ) -> Option<(Route, T)>
+    where
+        S: Future<Output = ()> + Unpin,
+        R: Future<Output = T>,
+        D: Future<Output = T>,
+    {
+        let diagnostics_first = self.diagnostics_first;
+        self.diagnostics_first = !diagnostics_first;
+        let relay = async { (Route::Relay, relay.await) };
+        let diagnostics = async { (Route::Diagnostics, diagnostics.await) };
+        if diagnostics_first {
+            return first_ready(shutdown, diagnostics, relay).await;
+        }
+        first_ready(shutdown, relay, diagnostics).await
+    }
+}
+
+/// Shutdown, then `first`, then `second`, in that order of preference when several are ready.
+async fn first_ready<S, A, B, T>(shutdown: &mut S, first: A, second: B) -> Option<T>
+where
+    S: Future<Output = ()> + Unpin,
+    A: Future<Output = T>,
+    B: Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown => None,
+        value = first => Some(value),
+        value = second => Some(value),
+    }
 }
 
 /// Serves one HTTP/1.1 request per connection. Without a lease the socket is dropped (closed)
@@ -344,6 +394,7 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use crate::policy::Limits;
+    use std::future::{pending, ready};
 
     #[test]
     fn budget_sums_every_phase() {
@@ -358,5 +409,38 @@ mod tests {
                 + budget.dns_lookups * budget.dns_bytes
                 + budget.log_events * budget.log_event_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_wins_over_ready_accepts() {
+        let mut turns = Turns::default();
+        for _ in 0..2 {
+            let mut shutdown = ready(());
+            let next = turns.next(&mut shutdown, ready(1), ready(2)).await;
+            assert_eq!(next, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_always_ready_relay_listener_does_not_starve_diagnostics() {
+        let mut turns = Turns::default();
+        let mut served = Vec::new();
+        for _ in 0..4 {
+            let mut shutdown = pending::<()>();
+            served.push(turns.next(&mut shutdown, ready(1), ready(2)).await);
+        }
+        assert_eq!(
+            served,
+            [
+                Some((Route::Relay, 1)),
+                Some((Route::Diagnostics, 2)),
+                Some((Route::Relay, 1)),
+                Some((Route::Diagnostics, 2)),
+            ]
+        );
+        // A turn that prefers diagnostics still serves the relay listener when only it is ready.
+        let mut shutdown = pending::<()>();
+        let next = turns.next(&mut shutdown, ready(1), pending()).await;
+        assert_eq!(next, Some((Route::Relay, 1)));
     }
 }
