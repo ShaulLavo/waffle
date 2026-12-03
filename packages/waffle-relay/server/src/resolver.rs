@@ -1,8 +1,8 @@
 //! The resolver contract.
 //!
 //! - A and AAAA are looked up together, under one deadline for the whole resolution of an open. A
-//!   reply that holds only a CNAME is followed with another question for its target, at most
-//!   eight times, under the same deadline.
+//!   reply can contain up to eight CNAME hops. If the final name has no address of the queried
+//!   type, the resolver can ask up to eight follow-up questions under the same deadline.
 //! - "No records" (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family
 //!   (a server failure, a refusal, the resolver's own timeout, a malformed reply, or a reply that
 //!   is not NOERROR) fails closed as `dns-failed`. Both families empty is a DNS denial.
@@ -24,15 +24,18 @@
 //! across opens. The open's deadline bounds the whole resolution and wins over any retry.
 
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use hickory_resolver::config::{
     ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig, ResolverOpts,
 };
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::runtime::{DnsUdpSocket, RuntimeProvider, TokioRuntimeProvider};
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
 use hickory_resolver::net::{DnsError, NetError};
@@ -40,6 +43,7 @@ use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, Respons
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
+use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::address::is_public;
@@ -152,7 +156,7 @@ pub struct SystemResolver {
     hosts: Hosts,
 }
 
-/// hickory's limit on the CNAME hops it follows.
+/// The limit on CNAME hops within one reply and on follow-up questions per family.
 const MAX_CHAIN: usize = 8;
 
 impl SystemResolver {
@@ -237,15 +241,15 @@ fn system_servers(config: &ResolverConfig) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// hickory's tokio connections, except that a UDP query is sent once rather than retransmitted
-/// within its timeout: resolv.conf(5) counts every query as an attempt.
+/// Hickory's TCP exchange and a UDP exchange that sends each query once. On Linux, a UDP socket
+/// reports ICMP errors such as a refused port, so an attempt can fail before its deadline.
 #[derive(Clone, Default)]
-pub struct OneQuery(TokioRuntimeProvider);
+struct OneQuery(ResolverRuntime);
 
 impl ConnectionProvider for OneQuery {
-    type Conn = DnsExchange<TokioRuntimeProvider>;
+    type Conn = DnsExchange<ResolverRuntime>;
     type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>> + Send + 'static>>;
-    type RuntimeProvider = TokioRuntimeProvider;
+    type RuntimeProvider = ResolverRuntime;
 
     fn new_connection(
         &self,
@@ -265,8 +269,107 @@ impl ConnectionProvider for OneQuery {
         Ok(Box::pin(async move { Ok(builder.exchange()) }))
     }
 
-    fn runtime_provider(&self) -> &TokioRuntimeProvider {
+    fn runtime_provider(&self) -> &ResolverRuntime {
         &self.0
+    }
+}
+
+#[derive(Clone, Default)]
+struct ResolverRuntime(TokioRuntimeProvider);
+
+impl RuntimeProvider for ResolverRuntime {
+    type Handle = <TokioRuntimeProvider as RuntimeProvider>::Handle;
+    type Timer = <TokioRuntimeProvider as RuntimeProvider>::Timer;
+    type Tcp = <TokioRuntimeProvider as RuntimeProvider>::Tcp;
+    type Udp = ResolverUdpSocket;
+
+    fn create_handle(&self) -> Self::Handle {
+        self.0.create_handle()
+    }
+
+    fn connect_tcp(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'static, io::Result<Self::Tcp>> {
+        self.0.connect_tcp(server, bind, timeout)
+    }
+
+    fn bind_udp(
+        &self,
+        local: SocketAddr,
+        server: SocketAddr,
+    ) -> BoxFuture<'static, io::Result<Self::Udp>> {
+        let socket = self.0.bind_udp(local, server);
+        Box::pin(async move {
+            let socket = socket.await?;
+            #[cfg(target_os = "linux")]
+            receive_udp_errors(&socket, server)?;
+            Ok(ResolverUdpSocket(socket))
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn receive_udp_errors(socket: &UdpSocket, server: SocketAddr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (level, option) = if server.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_RECVERR)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+    };
+    let enabled: libc::c_int = 1;
+    // SAFETY: the socket owns a live fd and enabled is a valid int of the supplied size.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct ResolverUdpSocket(UdpSocket);
+
+impl DnsUdpSocket for ResolverUdpSocket {
+    type Time = <UdpSocket as DnsUdpSocket>::Time;
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        DnsUdpSocket::poll_recv_from(&self.0, cx, buffer)
+    }
+
+    // Hickory's default calls poll_recv_from. Tokio's async recv_from also wakes on socket errors.
+    fn recv_from<'socket, 'buffer, 'future>(
+        &'socket self,
+        buffer: &'buffer mut [u8],
+    ) -> BoxFuture<'future, io::Result<(usize, SocketAddr)>>
+    where
+        'socket: 'future,
+        'buffer: 'future,
+        Self: 'future,
+    {
+        Box::pin(self.0.recv_from(buffer))
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+        target: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        DnsUdpSocket::poll_send_to(&self.0, cx, buffer, target)
     }
 }
 
@@ -292,7 +395,7 @@ impl Resolve for SystemResolver {
         };
         let query = Query::query(name.clone(), record_type);
         if let Some(lookup) = self.hosts.lookup_static_host(&query) {
-            return Answer::Complete(addresses(lookup.answers(), record_type));
+            return Answer::Complete(addresses(lookup.answers(), &name, record_type));
         }
         let mut question = name;
         for _ in 0..=MAX_CHAIN {
@@ -345,38 +448,35 @@ impl SystemResolver {
     }
 }
 
-/// A NOERROR reply's addresses of `record_type`; failing those, the CNAME chain it holds for the
-/// question; failing that, no records.
+/// A NOERROR reply can answer for the final name, or send the resolver there for another question.
 fn decide(response: &DnsResponse, question: &Name, record_type: RecordType) -> Step {
     let code = response.metadata.response_code;
     if code != ResponseCode::NoError {
         return coded(code);
     }
-    let found = addresses(&response.answers, record_type);
-    if !found.is_empty() {
-        return Step::Done(Answer::Complete(found));
+    let Some(owner) = chain_end(&response.answers, question) else {
+        return Step::Done(Answer::Incomplete);
+    };
+    let found = addresses(&response.answers, owner, record_type);
+    if found.is_empty() && owner != question {
+        return Step::Alias(owner.clone());
     }
-    match chain_end(&response.answers, question) {
-        Some(target) => Step::Alias(target),
-        None => Step::Done(Answer::Complete(Vec::new())),
-    }
+    Step::Done(Answer::Complete(found))
 }
 
-/// Where the CNAME records for `question` lead, when there are any. Each record is followed at
-/// most once, so a loop ends.
-fn chain_end(records: &[Record], question: &Name) -> Option<Name> {
-    let mut name = question.clone();
-    for _ in 0..records.len() {
+/// Returns the last name reached, or None if the reply requires more than MAX_CHAIN hops.
+fn chain_end<'a>(records: &'a [Record], mut name: &'a Name) -> Option<&'a Name> {
+    for _ in 0..=MAX_CHAIN {
         let next = records.iter().find_map(|record| match &record.data {
-            RData::CNAME(target) if record.name == name => Some(target.0.clone()),
+            RData::CNAME(target) if &record.name == name => Some(&target.0),
             _ => None,
         });
         let Some(target) = next else {
-            break;
+            return Some(name);
         };
         name = target;
     }
-    (name != *question).then_some(name)
+    None
 }
 
 fn failed(error: &NetError) -> Step {
@@ -395,11 +495,10 @@ fn coded(code: ResponseCode) -> Step {
     }
 }
 
-/// The addresses of the queried type; the CNAMEs of the chain are skipped.
-fn addresses(records: &[Record], record_type: RecordType) -> Vec<IpAddr> {
+fn addresses(records: &[Record], owner: &Name, record_type: RecordType) -> Vec<IpAddr> {
     records
         .iter()
-        .filter(|record| record.record_type() == record_type)
+        .filter(|record| &record.name == owner && record.record_type() == record_type)
         .filter_map(|record| record.data.ip_addr())
         .collect()
 }

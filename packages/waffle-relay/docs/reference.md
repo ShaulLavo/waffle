@@ -214,18 +214,20 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. A reply that holds only a CNAME
-is followed with a query for its target, and each family uses the addresses of its own record type
-from a NOERROR reply. "No records"
-(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
-resolver's own timeout, a malformed reply or another response code) fails the open with
+because grant keys are exact names, and caches nothing between opens. Each family uses addresses of
+its requested type owned by the final name in a NOERROR reply. The resolver follows up to eight
+CNAME hops within a reply. If a CNAME chain ends at a name with no address of the requested type,
+the resolver queries that name separately, with up to eight follow-up questions per family.
+Exceeding either limit fails resolution. "No records" (NXDOMAIN or NODATA) is an empty family.
+Any other outcome in either family (SERVFAIL, REFUSED, the resolver's own timeout, a malformed reply
+or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
 After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
 one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
-after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. Each question,
-the name and then each CNAME target, is asked on its own: one query to one nameserver gets one
-`timeout`, which also covers the TCP retry after a truncated reply, and a question that runs out of
-it goes to the next nameserver. With the
+after a failure. On Linux, a UDP port refusal ends that attempt immediately. NXDOMAIN is an answer.
+Each question, the name and then each CNAME target, is asked on its own. One query to one nameserver
+gets one `timeout`, which also covers the TCP retry after a truncated reply. A question that runs
+out of time goes to the next nameserver. With the
 system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
 from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
 runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
