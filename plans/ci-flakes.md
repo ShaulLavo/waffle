@@ -349,8 +349,8 @@ Seen in `packages/waffle-relay` `test:conformance:webtransport` (Chromium, TypeS
 the PC heavy runner, while #785 was in review.
 
 **Generic writable stop after a header rejection.** `g5.wt.negative-not-allowlisted` failed once in
-17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40
-to 50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
+17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40 to
+50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
 `g2.wt.missing-window` failed 1 of 20 with the same signature at a load average near 40. In both, the header write succeeded, the rejection reply
 and FIN arrived (`readable: "fin"`), and the writable side ended with
 `stopped:NetworkError: The stream was aborted by the remote server` instead of `stopped:1`, so the

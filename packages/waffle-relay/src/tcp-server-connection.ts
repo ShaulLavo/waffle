@@ -27,7 +27,7 @@ export class TcpServerConnection {
   readonly done: Promise<void>;
   private readonly abort = new AbortController();
   private flow: TcpFlow | undefined;
-  private refusal: Promise<void> | undefined;
+  private openingFailure: Promise<void> | undefined;
   private target: TcpTargetSocket | undefined;
   private handedReply = false;
   private budget: CleanupBudget | undefined;
@@ -157,20 +157,9 @@ export class TcpServerConnection {
   }
   private async rejectOpen(error: unknown): Promise<void> {
     if (this.abort.signal.aborted || this.handedReply) throw error;
-    await this.wait(this.refuse(error instanceof TcpFailure ? error.code : targetError(error)));
-  }
-  /**
-   * The one owner of an open refusal: its reply, transport FIN and, from cleanup, STOP_SENDING.
-   * Starting it disarms the header or connect deadline, so no later deadline can reset the stream
-   * mid-reply or start a second reply.
-   */
-  private refuse(code: TcpErrorCode): Promise<void> {
-    clearTimeout(this.timer);
-    if (this.refusal) return this.refusal;
+    const code = error instanceof TcpFailure ? error.code : targetError(error);
     this.reason = code;
-    this.refusal = this.transport.handoffHeader({ v: 1, ok: false, code }, () => {});
-    void this.refusal.catch(() => {});
-    return this.refusal;
+    await this.wait(this.transport.handoffHeader({ v: 1, ok: false, code }, () => {}));
   }
   private async upload(): Promise<void> {
     for (;;) {
@@ -208,8 +197,12 @@ export class TcpServerConnection {
       this.idle = setTimeout(() => this.fail(2, "idle-timeout"), this.policy.limits.idleTimeoutMs);
   }
   private openingTimeout(): void {
-    if (this.handedReply || this.abort.signal.aborted || this.refusal) return;
-    void this.refuse("target-timeout");
+    if (this.handedReply || this.abort.signal.aborted) return;
+    this.openingFailure = this.transport.handoffHeader(
+      { v: 1, ok: false, code: "target-timeout" },
+      () => {},
+    );
+    void this.openingFailure.catch(() => {});
     this.fail(1, "target-timeout");
   }
   private fail(code: ResetCode, reason: string): void {
@@ -223,20 +216,15 @@ export class TcpServerConnection {
     this.abort.abort(new TcpFailure("protocol"));
     void this.target?.close();
     void this.flow?.reset(new TcpFailure("protocol"), code, this.budget);
-    if (!this.flow && !this.refusal) void this.transport.reset(code, this.budget).catch(() => {});
+    if (!this.flow && !this.openingFailure)
+      void this.transport.reset(code, this.budget).catch(() => {});
   }
   private async cleanup(): Promise<void> {
     clearTimeout(this.timer);
     clearTimeout(this.idle);
-    try {
-      if (this.target) await deadline(this.target.close(), this.budget?.remaining() ?? DRAIN_MS);
-    } catch (error) {
-      // fail() leaves a refusal's reset to cleanup. A target close that misses its budget ends
-      // cleanup here, so start that reset now, as fail() does without a refusal.
-      if (this.refusal) void this.transport.reset(this.resetCode, this.budget).catch(() => {});
-      throw error;
-    }
-    if (this.refusal) await this.awaitRefusal();
+    if (this.target) await deadline(this.target.close(), this.budget?.remaining() ?? DRAIN_MS);
+    if (this.openingFailure)
+      await deadline(this.openingFailure, this.budget?.remaining() ?? DRAIN_MS);
     if (this.reason !== "fin") {
       const reset = this.flow
         ? this.flow.reset(new TcpFailure("protocol"), this.resetCode, this.budget)
@@ -251,16 +239,6 @@ export class TcpServerConnection {
     this.releaseSubject?.();
     this.release();
     this.readAhead = 0;
-  }
-  /**
-   * Gives a refusal's reply and FIN the remaining budget. A failed, late or out-of-budget reply
-   * (an expired budget throws from `remaining()`) still falls through to the reset, which must
-   * stay reachable because fail() defers it here.
-   */
-  private async awaitRefusal(): Promise<void> {
-    try {
-      await deadline(this.refusal!, this.budget?.remaining() ?? DRAIN_MS);
-    } catch {}
   }
   private log(event: "open" | "close"): void {
     try {

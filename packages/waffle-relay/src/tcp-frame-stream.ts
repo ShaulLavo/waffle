@@ -105,8 +105,6 @@ export class StreamTransport implements FrameTransport {
   attach(_flow: TcpFlow): void {}
   async handoffHeader(reply: OpenReply, handoff: () => void): Promise<void> {
     this.opened = true;
-    // A refusal's reply and FIN go out before any STOP_SENDING (cleanup sends it). Firefox before
-    // 160 discards a bidirectional stream's unread input when STOP_SENDING arrives.
     handoff();
     await this.channel.writer.write(encodeOpenHeader(reply));
     if (!reply.ok) await this.channel.writer.close();
