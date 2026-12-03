@@ -23,6 +23,36 @@ function recordedPid(path: string): number | undefined {
   const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
   return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
 }
+/** Signals the recorded child, if any, and forgets it. */
+function stopRecordedChild(signal: (pid: number) => void): void {
+  const pid = childPid;
+  childPid = undefined;
+  if (pid !== undefined) signal(pid);
+}
+/**
+ * Runs a layer read against a fake tar that records `pidSource` in tar.pid and then emits bytes
+ * the decoder rejects. Afterwards `childPid` holds whatever tar.pid recorded.
+ */
+async function liveTarCase(name: string, pidSource: string): Promise<void> {
+  const bin = join(scratch, `bin-${name}`);
+  mkdirSync(bin);
+  const pidFile = join(bin, "tar.pid");
+  writeFileSync(
+    join(bin, "tar"),
+    `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},${pidSource});process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = bin;
+  try {
+    await mustReject(
+      archivedLayer("unused", `${"b".repeat(64)}/layer.tar`),
+      `decoder failure stops and joins live tar (${name} pid file)`,
+    );
+  } finally {
+    process.env.PATH = oldPath;
+    childPid = recordedPid(pidFile);
+  }
+}
 async function mustReject(promise: Promise<unknown>, label: string) {
   const timeout = Symbol("unsettled");
   const resolved = Symbol("resolved");
@@ -142,40 +172,21 @@ try {
     );
   });
   await control(async () => {
-    const empty = join(scratch, "empty.pid");
-    writeFileSync(empty, "");
-    const requested: number[] = [];
-    const pid = recordedPid(empty);
-    if (pid !== undefined) requested.push(pid);
-    assert.deepEqual(requested, [], "an empty pid file must not request a signal");
-    console.log("PASS empty pid file requests no signal");
-  });
-  await control(async () => {
-    const bin = join(scratch, "bin");
-    mkdirSync(bin);
-    const pidFile = join(scratch, "tar.pid");
-    writeFileSync(
-      join(bin, "tar"),
-      `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
-      { mode: 0o755 },
-    );
-    process.env.PATH = bin;
-    try {
-      await mustReject(
-        archivedLayer("unused", `${"b".repeat(64)}/layer.tar`),
-        "decoder failure stops and joins live tar",
-      );
-    } finally {
-      process.env.PATH = oldPath;
-      childPid = recordedPid(pidFile);
-    }
+    await liveTarCase("live", "String(process.pid)");
     assert.ok(childPid);
     assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
     childPid = undefined;
   });
+  await control(async () => {
+    await liveTarCase("empty", '""');
+    const requested: number[] = [];
+    stopRecordedChild((pid) => requested.push(pid));
+    assert.deepEqual(requested, [], "an empty tar.pid must not request a signal");
+    console.log("PASS empty tar.pid requests no signal");
+  });
 } finally {
   process.env.PATH = oldPath;
-  if (childPid !== undefined) process.kill(childPid, "SIGKILL");
+  stopRecordedChild((pid) => process.kill(pid, "SIGKILL"));
   rmSync(scratch, { recursive: true, force: true });
 }
 assert.equal(errors.length, 0, errors.map(String).join("\n"));
