@@ -174,8 +174,8 @@ impl Policy {
     /// an admitted open carries it in [`Authorized`].
     ///
     /// The open's budget, `connectTimeoutMs`, starts here. Resolution must finish within it: a
-    /// lookup that completes at or after the deadline is `dns-failed`, even when its answers were
-    /// ready before the timer was polled. [`Authorized::remaining`] carries what is left to the
+    /// lookup that completes at or after the deadline is `target-timeout`, even when its answers
+    /// were ready before the timer was polled. `dns-failed` is the resolver's own failure. [`Authorized::remaining`] carries what is left to the
     /// dial.
     pub async fn authorize<R: Resolve>(
         &self,
@@ -216,10 +216,10 @@ impl Policy {
             .get(&requested)
             .ok_or_else(|| deny(TcpErrorCode::DestinationDenied))?;
         let resolved = resolve_destination(entry, resolver, deadline).await;
-        // The deadline decides first: a lookup that ends at or after it is dns-failed whatever it
-        // returned, the same outcome as when the timer is polled before the answers.
+        // The deadline decides first: a lookup that ends at or after it is target-timeout whatever
+        // it returned, the same outcome as when the timer is polled before the answers.
         if remaining(deadline).is_none() {
-            return Err(deny(TcpErrorCode::DnsFailed));
+            return Err(deny(TcpErrorCode::TargetTimeout));
         }
         let peer = resolved.map_err(deny)?;
         Ok(Authorized {
@@ -312,7 +312,7 @@ impl Authorized {
 }
 
 /// The one deadline check: the budget has run out at the deadline itself, not only after it.
-fn remaining(deadline: Instant) -> Option<Duration> {
+pub fn remaining(deadline: Instant) -> Option<Duration> {
     let left = deadline.saturating_duration_since(Instant::now());
     (!left.is_zero()).then_some(left)
 }
@@ -462,10 +462,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn answers_ready_at_the_deadline_do_not_grant_the_open() {
         // A valid answer and a private answer that arrive at the deadline both end the open as
-        // dns-failed, the same outcome as when the timer is polled first, and release the slot.
+        // target-timeout, the same outcome as when the timer is polled first, and release the slot.
         for v4 in ["8.8.8.8", "10.0.0.1"] {
             let (outcome, active) = answer_at_the_deadline(v4).await;
-            assert_eq!(outcome, Err(TcpErrorCode::DnsFailed), "{v4}");
+            assert_eq!(outcome, Err(TcpErrorCode::TargetTimeout), "{v4}");
             assert_eq!(active, 0, "{v4}");
         }
     }

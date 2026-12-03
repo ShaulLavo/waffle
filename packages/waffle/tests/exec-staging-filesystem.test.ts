@@ -1,0 +1,1034 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import type { RuntimeWorkerRequest } from "../browser/worker.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import { declareModuleMemory } from "../memory/declarations.js";
+import { shareFileResource } from "../core/open-file.js";
+import {
+  SharedMemoryLedger,
+  bytes,
+  declareSharedMemoryPlatform,
+  type RuntimeReservations,
+} from "../memory/reservations.js";
+import { runCommand } from "../proc/command-runner.js";
+import { commandTransferBytes } from "../proc/command-transfer.js";
+import type { HostCommand } from "../proc/command.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessTable } from "../proc/table.js";
+import { ProcessErrno, type ExecRequest, type ProcessContext } from "../proc/types.js";
+import {
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  workerProcessState,
+  type WorkerDescriptorCodec,
+  type WorkerProcessMessage,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.js";
+import { PipePublicationRegistry } from "../proc/pipes.js";
+import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { encodeBytePath } from "../vfs/bytes.js";
+import type { VfsEngine } from "../vfs/engine.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { CanonicalOfd } from "../vfs/kernel/ofd.js";
+import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import { ROOT_CALLER } from "../vfs/types.js";
+import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
+import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { testReservations } from "./fixtures/shared-memory-platform.js";
+
+// One memory page with a declared maximum, so a bounded ledger can admit the image.
+const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
+const module = new WebAssembly.Module(moduleBytes);
+declareModuleMemory(module, moduleBytes);
+const encoder = new TextEncoder();
+const ALL_RIGHTS = (1n << 29n) - 1n;
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+async function until(check: () => boolean, label: string): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(`hang cap: ${label}`);
+    await Bun.sleep(1);
+  }
+}
+
+/**
+ * The page process broker over a real `SharedFilesystem` and kernel worker host in this realm.
+ * Guest images are fake Workers; the test drives each image's process client itself.
+ */
+async function fixture(
+  run: HostCommand = async () => 0,
+  reservations: RuntimeReservations = testReservations(),
+  scope: "runtime" | "command" = "runtime",
+) {
+  const previous = globalThis.Worker;
+  const workers: FakeWorker[] = [];
+  class FakeWorker {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onerror: ((event: ErrorEvent) => void) | null = null;
+    request!: RuntimeWorkerRequest;
+    constructor() {
+      workers.push(this);
+    }
+    postMessage(value: RuntimeWorkerRequest) {
+      this.request = value;
+    }
+    /** A terminated image is unreachable from the page, as a real Worker's would be. */
+    terminate() {
+      workers.splice(workers.indexOf(this), 1);
+    }
+    emit(data: unknown) {
+      this.onmessage?.({ data } as MessageEvent);
+    }
+  }
+  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  cleanup.push(() => {
+    globalThis.Worker = previous;
+  });
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel();
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: () => fake as unknown as Worker },
+    undefined,
+    reservations,
+  );
+  await fs.ready();
+  const identities = new ProcessIdentityAllocator();
+  const table = new ProcessTable(identities);
+  const registry = new ExecutableRegistry();
+  // A command root admits guest programs only through their own launch; it still takes a Worker.
+  registry.register("source", {
+    adapter: "fixture",
+    module,
+    interruptible: true,
+    execution: { kind: "guest", launch: (context) => launchImage(context) },
+  });
+  registry.register("cmd", { command: { load: async () => run } });
+  const diagnostics: unknown[] = [];
+  const broker: BrowserProcessBroker = new BrowserProcessBroker({
+    identities,
+    table,
+    registry,
+    reservations,
+    onError: (error) => diagnostics.push(error),
+    filesystem: {
+      connect: (identity, headroom) => fs.connect(identity, headroom),
+      connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
+      detachSibling: (sibling) => fs.detachSibling(sibling),
+      revoke: (identity) => fs.revoke(identity),
+      reap: (identity) => fs.reap(identity),
+      quiesce: (identity) => fs.quiesce(identity),
+      stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
+      discardFd: (transferId) => fs.discardFd(transferId),
+    },
+    launch: (context) => launchImage(context),
+    launchCommand: (context, capabilities) => runCommand(context, capabilities),
+  });
+  function launchImage(context: ProcessContext) {
+    return broker.launchWorker(context, {
+      worker: "http://localhost/exec-staging-fixture.ts",
+      request: { module: context.module, args: context.request.argv, env: context.request.env },
+    });
+  }
+  cleanup.push(async () => {
+    await broker.dispose().catch(() => {});
+    await fs.dispose();
+  });
+  const plain = createWorkerProcessTransport({ identity: identities.buffer, capacity: 64 });
+  // A command root owns a transfer buffer its scoped execs hand off and confirm through.
+  const root =
+    scope === "command"
+      ? { ...plain, commandTransfer: new SharedArrayBuffer(commandTransferBytes(plain.directory)) }
+      : plain;
+  const notices: WorkerProcessMessage[] = [];
+  const pipeRegistry = new PipePublicationRegistry({
+    wake: workerProcessState(root).wake,
+    allocate: (initial, maximum) =>
+      reservations.buffer("pipe-registry", {
+        kind: "growable-buffer",
+        initial,
+        maximum: bytes(maximum),
+      }),
+  });
+  pipeRegistry.registerProcess(root.pid);
+  const pipes = new WorkerPipeHost({
+    transport: root,
+    registry: pipeRegistry,
+    postMessage: (message) => notices.push(message),
+  });
+  root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() };
+  const parent = new WorkerProcessClient({
+    transport: root,
+    descriptors: new DescriptorTable(),
+    codec: pipes.codec(),
+    postMessage: (message) => notices.push(message),
+    registerRevocation: () => () => {},
+    prepareSpawn(pid) {
+      pipes.registry.registerProcess(pid);
+      return { data: { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() } };
+    },
+  });
+  async function flush(sender: number) {
+    for (const message of notices.splice(0)) await broker.runtimeMessage(message, sender);
+  }
+  if (scope === "command") await broker.ready();
+  if (scope === "command")
+    await broker.adoptCommandRoot(
+      root,
+      {
+        memory: [],
+        filesystem: (root.data as { filesystem: VfsIdentity }).filesystem,
+        stop: () => {},
+      },
+      "guest",
+    );
+  else await broker.adoptRuntimeRoot(root, { memory: [] });
+  const supervisor = await broker.ready();
+  const kernel = fake.kernel;
+  // Every page request passes this hook first, in arrival order; a returned promise holds it.
+  const hooks: { onRequest?: (req: KernelWorkerRequest) => void | Promise<void> } = {};
+  const handle = kernel.handleRequest.bind(kernel);
+  kernel.handleRequest = async (req, port) => {
+    await hooks.onRequest?.(req);
+    return handle(req, port);
+  };
+  const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
+  const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  const lanes = () =>
+    (
+      Reflect.get(Reflect.get(kernel, "supervisor") as LaneSupervisor, "lanes") as Map<
+        number,
+        unknown
+      >
+    ).size;
+  const charges = () =>
+    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+
+  /** Spawn and start one guest source image; returns its process client. */
+  async function source() {
+    const pid = parent.spawn(root.pid, {
+      executable: "source",
+      argv: ["source"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+    });
+    await flush(root.pid);
+    await supervisor.start(pid);
+    supervisor.started(pid);
+    const worker = workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
+    const transport = worker.request.runtimeProcess as WorkerProcessTransport;
+    const identity = (transport.data as { filesystem: VfsIdentity }).filesystem;
+    await fs.drain();
+    const exit = supervisor.waitForExit(root.pid, pid).then(async (result) => {
+      // The page stops the image before its parent reaps it.
+      await until(() => !workers.includes(worker), "image stop");
+      parent.wait(root.pid, pid);
+      await flush(root.pid);
+      return result;
+    });
+    // A test that ends with the source still running leaves this to teardown; awaiters still see it.
+    exit.catch(() => {});
+    /** What a real guest posts once a SIGKILL has unwound it. */
+    const unwound = () => worker.emit({ type: "exit", code: 137, signal: 9, sleep: "atomics" });
+    return { pid, worker, transport, identity, exit, unwound };
+  }
+
+  /** The guest image's own exec: kept kernel fds travel as descriptions, never as tokens. */
+  function exec(
+    image: Awaited<ReturnType<typeof source>>,
+    descriptors: DescriptorTable,
+    request: ExecRequest,
+    resourceName = "file",
+  ) {
+    const codec: WorkerDescriptorCodec = {
+      export(descriptor) {
+        const resource = descriptor.resource;
+        if (resource.kind !== "file") throw new TypeError("fixture keeps files only");
+        // As the guest codec does: share the offset cell, describe the kernel fd.
+        const offset = shareFileResource(resource, image.identity);
+        return { kind: "filesystem", resource: resourceName, kernelFd: resource.handle, offset };
+      },
+      import() {
+        throw new TypeError("guest imports nothing here");
+      },
+      discard() {},
+    };
+    const client = new WorkerProcessClient({
+      transport: image.transport,
+      descriptors,
+      codec,
+      postMessage: (message) => notices.push(message),
+      registerRevocation: () => () => {},
+      prepareExec: () => ({ data: {} }),
+    });
+    const completion = client.exec(image.pid, request);
+    return { completion, admitted: flush(image.pid) };
+  }
+
+  /** Open `path` in the source's kernel table, as the guest's own open would. */
+  async function openKernelFile(pid: number, path: string, mode: "append" | "read" = "append") {
+    const flags =
+      mode === "append"
+        ? ({ access: "write", create: true, append: true, mode: 0o644 } as const)
+        : ({ access: "read" } as const);
+    const file = await engine.openPath(encodeBytePath(path), flags, ROOT_CALLER);
+    const ofd = new CanonicalOfd({ kind: "vfs", file }, { label: path });
+    return processTable.requireProcess(pid).fds.install(ofd);
+  }
+
+  return {
+    hooks,
+    fs,
+    fake,
+    kernel,
+    processTable,
+    supervisor,
+    broker,
+    registry,
+    root,
+    workers,
+    diagnostics,
+    lanes,
+    charges,
+    source,
+    exec,
+    openKernelFile,
+    readFile: (path: string) => fs.readText(path),
+    /** Lanes the page facade still reaches, attached or staged. */
+    pageLanes: () =>
+      (Reflect.get(fs, "lanes") as Map<number, unknown>).size +
+      (Reflect.get(fs, "stagedPorts") as Map<number, unknown>).size,
+    alive: (pid: number) => processTable.getProcess(pid) !== undefined,
+  };
+}
+
+function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest {
+  return { executable, argv: [executable], env: {}, cwd: "/", fds };
+}
+
+/** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
+async function collect(): Promise<void> {
+  for (let round = 0; round < 5; round++) {
+    Bun.gc(true);
+    await Bun.sleep(5);
+  }
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Outcome = "attach-refused" | "killed-in-clone" | "retired";
+
+/**
+ * One exec of a fresh source that keeps a file, into `cmd`, ending in `outcome`. Resolves to the
+ * successor's VFS pid after the source exited, its parent waited and the filesystem drained.
+ */
+async function execOnce(f: Fixture, outcome: Outcome): Promise<number> {
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "spawnFds") return;
+    successor = req.childPid;
+    // A kill while the clone is in flight: the clone and attach still land, then roll back.
+    if (outcome === "killed-in-clone") f.supervisor.kill(image.pid, 9);
+  };
+  const claim = f.processTable.claimSpawned;
+  if (outcome === "attach-refused")
+    f.processTable.claimSpawned = () => {
+      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+    };
+  try {
+    const kept = request("cmd", [{ parent: 5, child: 1 }]);
+    const { completion, admitted } = f.exec(image, descriptors, kept);
+    await admitted;
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    const result = readExecCompletion(completion)!.result;
+    expect(result === 0).toBe(outcome === "retired");
+  } finally {
+    f.processTable.claimSpawned = claim;
+    f.hooks.onRequest = undefined;
+  }
+  if (outcome === "retired") image.worker.emit({ type: "replaced" });
+  if (outcome === "attach-refused") f.supervisor.kill(image.pid, 9);
+  if (outcome !== "retired") image.unwound();
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  return successor;
+}
+
+for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
+  test(`the successor's lane and record are released when its exec is ${outcome}`, async () => {
+    const f = await fixture();
+    const charges = f.charges();
+    const successor = await execOnce(f, outcome);
+    expect(successor).toBeGreaterThan(0);
+    expect(f.alive(successor)).toBe(false);
+    // Nothing on the page or in the kernel still reaches the successor's lane.
+    expect(f.pageLanes()).toBe(0);
+    expect(f.lanes()).toBe(0);
+    expect(f.diagnostics).toEqual([]);
+    await collect();
+    // Only the root's lane stays charged, plus one rolled-back lane the facade keeps to reuse.
+    expect(f.charges()).toBeLessThanOrEqual(charges + (outcome === "retired" ? 0 : 1));
+  });
+
+test("repeated execs return every successor's lane charge to the runtime ledger", async () => {
+  const f = await fixture();
+  const charges = f.charges();
+  const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
+  for (let round = 0; round < 8; round++)
+    for (const outcome of cycles) expect(f.alive(await execOnce(f, outcome))).toBe(false);
+  await collect();
+  // 24 execs stage 24 successor lanes and 24 source lanes; a leak in any path would keep 8+.
+  expect(f.charges()).toBeLessThanOrEqual(charges + 2);
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+});
+
+test("a rolled-back successor's lane is capacity an immediate retry uses at the budget limit", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(256 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const f = await fixture(async () => 0, reservations);
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  // Exactly one more lane fits the budget.
+  const available = reservations.snapshot().availableBytes!;
+  const filler = reservations.buffer("control", {
+    kind: "fixed-buffer",
+    length: bytes(available - VFS_LANE_BYTES),
+  });
+  async function attempt(): Promise<number> {
+    const { completion, admitted } = f.exec(
+      image,
+      descriptors,
+      request("cmd", [{ parent: 5, child: 1 }]),
+    );
+    await admitted;
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    return readExecCompletion(completion)!.result;
+  }
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  const refused = await attempt();
+  f.processTable.claimSpawned = claim;
+  expect(refused).toBe(-ProcessErrno.SRCH);
+  // No collection runs in between: the retry takes the rolled-back lane, not new budget.
+  expect(await attempt()).toBe(0);
+  image.worker.emit({ type: "replaced" });
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+  expect(filler.byteLength).toBe(available - VFS_LANE_BYTES);
+});
+
+/** A fresh source keeping `/kept` at fd 5, as `execOnce` sets it up. */
+async function keptSource(f: Fixture) {
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  return { image, descriptors };
+}
+
+test("a failed exec reports its result only after the successor's kernel exit settles", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  let successor = 0;
+  let exitHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    exitHeld = true;
+    return held.promise;
+  };
+  // Staging succeeds; the executable lookup fails after it.
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("missing", [{ parent: 5, child: 1 }]),
+  );
+  await admitted;
+  await until(() => exitHeld, "successor exit");
+  // A later page request is answered while the exec result still waits for the exit.
+  await f.readFile("/kept");
+  expect(readExecCompletion(completion)).toBeNull();
+  held.resolve();
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  expect(f.alive(successor)).toBe(false);
+  f.hooks.onRequest = undefined;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+});
+
+for (const scope of ["runtime", "command"] as const)
+  test(`a refused staging whose rollback exit fails reaches the ${scope} cleanup report`, async () => {
+    const f = await fixture(async () => 0, testReservations(), scope);
+    const { image, descriptors } = await keptSource(f);
+    let successor = 0;
+    f.hooks.onRequest = (req) => {
+      if (req.type === "spawnFds") successor = req.childPid;
+    };
+    // The kernel answers the successor's exit with a failure.
+    const exit = f.processTable.exitProcess;
+    f.processTable.exitProcess = (pid) =>
+      pid === successor
+        ? Promise.reject(new Error("injected exit failure"))
+        : exit.call(f.processTable, pid);
+    const claim = f.processTable.claimSpawned;
+    f.processTable.claimSpawned = () => {
+      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+    };
+    const { completion, admitted } = f.exec(
+      image,
+      descriptors,
+      request("cmd", [{ parent: 5, child: 1 }]),
+    );
+    await admitted.catch(() => {});
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    f.processTable.claimSpawned = claim;
+    f.processTable.exitProcess = exit;
+    f.hooks.onRequest = undefined;
+    expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
+    if (scope === "command") {
+      // A command's failed transfer cleanup is held by its scope for the command's own join.
+      await until(() => failedCleanup(f) !== undefined, "command cleanup failure");
+      expect(String((failedCleanup(f) as Error).cause)).toContain("injected exit failure");
+    } else {
+      await until(() => f.diagnostics.length > 0, "cleanup failure report");
+      expect(String(f.diagnostics)).toContain("injected exit failure");
+    }
+    // The page dropped what it could; the kernel record it could not exit is still there.
+    expect(f.alive(successor)).toBe(true);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    // A runtime source exits; a command scope keeps the failed cleanup as its debt.
+    if (scope === "runtime") await image.exit;
+    descriptors.dispose();
+  });
+
+function failedCleanup(f: Fixture): unknown {
+  try {
+    f.broker.checkCommandCleanup(f.root, true);
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+const refusals = [
+  { errno: Errno.ENOMEM, wasi: 48, step: "attach" },
+  { errno: Errno.EBADF, wasi: 8, step: "clone" },
+] as const;
+for (const refusal of refusals)
+  test(`a kernel ${refusal.step} refusal reaches the exec caller as its own errno`, async () => {
+    const f = await fixture();
+    const { image, descriptors } = await keptSource(f);
+    const refuse = () => {
+      throw new VfsErrnoError(refusal.errno, `${refusal.step} refused for the test`);
+    };
+    const table = f.processTable;
+    const restore = { claim: table.claimSpawned, spawn: table.spawnProcess };
+    if (refusal.step === "attach") table.claimSpawned = refuse;
+    else table.spawnProcess = refuse;
+    const { completion, admitted } = f.exec(
+      image,
+      descriptors,
+      request("cmd", [{ parent: 5, child: 1 }]),
+    );
+    await admitted;
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    table.claimSpawned = restore.claim;
+    table.spawnProcess = restore.spawn;
+    expect(readExecCompletion(completion)!.result).toBe(-refusal.wasi);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await image.exit;
+    descriptors.dispose();
+    await f.fs.drain();
+    expect(f.lanes()).toBe(0);
+    expect(f.diagnostics).toEqual([]);
+  });
+
+test("an exec description naming an unknown resource is refused before any clone", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const staged: KernelWorkerRequest["type"][] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds" || req.type === "attachSpawnedLane") staged.push(req.type);
+  };
+  const kept = request("cmd", [{ parent: 5, child: 1 }]);
+  const malformed = f.exec(image, descriptors, kept, "socket");
+  await malformed.admitted;
+  await until(() => readExecCompletion(malformed.completion) !== null, "exec completion");
+  expect(readExecCompletion(malformed.completion)!.result).toBe(-ProcessErrno.INVAL);
+  expect(staged).toEqual([]);
+  // The source image is untouched and can still exec.
+  const valid = f.exec(image, descriptors, kept);
+  await valid.admitted;
+  await until(() => readExecCompletion(valid.completion) !== null, "exec completion");
+  expect(readExecCompletion(valid.completion)!.result).toBe(0);
+  expect(staged).toEqual(["spawnFds", "attachSpawnedLane"]);
+  f.hooks.onRequest = undefined;
+  image.worker.emit({ type: "replaced" });
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+});
+
+/** Counts what a host-command successor's stdio must never need: token imports, second lanes. */
+function stdioWatch(f: Fixture) {
+  const imports = spyOn(VfsGuestClient.prototype, "importFd");
+  cleanup.push(() => imports.mockRestore());
+  const attaches: KernelWorkerRequest["type"][] = [];
+  let successor = 0;
+  let detaches = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "detachLane") detaches++;
+    if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
+  };
+  return { imports, attaches, successor: () => successor, detaches: () => detaches };
+}
+
+test("a host-command successor appends to an inherited file through its own lane and fds", async () => {
+  const f = await fixture(async (command) => {
+    await command.stdout.write(encoder.encode("one\n"));
+    // fd 2 aliases fd 1's description: same file, same append offset.
+    await command.stderr.write(encoder.encode("two\n"));
+    return 0;
+  });
+  await f.fs.writeFile("/out", "zero\n");
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/out");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  const watch = stdioWatch(f);
+  const kept = request("cmd", [
+    { parent: 5, child: 1 },
+    { parent: 5, child: 2 },
+  ]);
+  const { completion, admitted } = f.exec(image, descriptors, kept);
+  await admitted;
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBe(0);
+  image.worker.emit({ type: "replaced" });
+  expect(await image.exit).toMatchObject({ kind: "exited", code: 0 });
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(await f.readFile("/out")).toBe("zero\none\ntwo\n");
+  expect(watch.imports).not.toHaveBeenCalled();
+  // The successor's one lane was attached at staging; its command connected to that lane.
+  expect(watch.attaches).toEqual(["attachSpawnedLane"]);
+  expect(f.alive(watch.successor())).toBe(false);
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("stopping a host-command successor during a pending stdin read releases its record after the read", async () => {
+  const reading = Promise.withResolvers<void>();
+  const f = await fixture(async (command) => {
+    await command.stdout.write(encoder.encode("one\n"));
+    reading.resolve();
+    await command.stdin.read();
+    return 0;
+  });
+  await f.fs.writeFile("/in", "input");
+  await f.fs.writeFile("/out", "zero\n");
+  const image = await f.source();
+  const input = await f.openKernelFile(image.identity.pid, "/in", "read");
+  const output = await f.openKernelFile(image.identity.pid, "/out");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: input, offset: 0, append: false }, ALL_RIGHTS, 0n);
+  descriptors.openAt(6, { kind: "file", handle: output, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  const watch = stdioWatch(f);
+  // The real read lands in the kernel; its completion on the page is held.
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  const entered = Promise.withResolvers<void>();
+  const readv = VfsGuestClient.prototype.readv;
+  const spy = spyOn(VfsGuestClient.prototype, "readv").mockImplementation(async function (
+    this: VfsGuestClient,
+    ...args: Parameters<VfsGuestClient["readv"]>
+  ) {
+    const count = await readv.apply(this, args);
+    entered.resolve();
+    await held.promise;
+    return count;
+  });
+  cleanup.push(() => spy.mockRestore());
+  const kept = request("cmd", [
+    { parent: 5, child: 0 },
+    { parent: 6, child: 1 },
+  ]);
+  const { completion, admitted } = f.exec(image, descriptors, kept);
+  await admitted;
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBe(0);
+  image.worker.emit({ type: "replaced" });
+  await reading.promise;
+  await entered.promise;
+  f.supervisor.kill(image.pid, 9);
+  // Revocation detaches the lane at once; a later page request is answered after it.
+  await until(() => watch.detaches() > 0, "successor lane detach");
+  await f.readFile("/in");
+  // The record and both fds still wait for the read.
+  expect(f.alive(watch.successor())).toBe(true);
+  expect(f.processTable.requireProcess(watch.successor()).fds.listEntries()).toHaveLength(2);
+  held.resolve();
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.alive(watch.successor())).toBe(false);
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+  expect(await f.readFile("/out")).toBe("zero\none\n");
+  expect(watch.imports).not.toHaveBeenCalled();
+  expect(watch.attaches).toEqual(["attachSpawnedLane"]);
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("a source killed while its successor's attach is held finishes retiring only after rollback", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const job = f.supervisor.table.require(image.pid).job;
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  const attaching = Promise.withResolvers<void>();
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "attachSpawnedLane") return;
+    attaching.resolve();
+    return held.promise;
+  };
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  // The exec message settles only with the exec, so the held attach is the barrier.
+  await attaching.promise;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  // The physical stop still runs: the source's Worker terminates during the held attach.
+  await until(() => !f.workers.includes(image.worker), "source worker stop");
+  expect(f.supervisor.jobRetired(job)).toBe(false);
+  expect(f.processTable.requireProcess(successor).fds.listEntries()).toHaveLength(1);
+  held.resolve();
+  await admitted;
+  await until(() => f.supervisor.jobRetired(job), "source retirement");
+  expect(f.alive(successor)).toBe(false);
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  f.hooks.onRequest = undefined;
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+});
+
+test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await refused.admitted;
+  await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
+  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  expect(spares()).toHaveLength(1);
+  const spare = new WeakRef(spares()[0]!);
+  // A second refusal whose kernel exit is held until disposal has begun.
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  let successor = 0;
+  let exitHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    exitHeld = true;
+    return held.promise;
+  };
+  const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await until(() => exitHeld, "held rollback exit");
+  f.processTable.claimSpawned = claim;
+  const disposed = f.fs.dispose();
+  expect(spares()).toHaveLength(0);
+  held.resolve();
+  await late.admitted;
+  await disposed;
+  expect(spares()).toHaveLength(0);
+  f.hooks.onRequest = undefined;
+  await collect();
+  // The facade is still reachable; the spare's buffer is not.
+  expect(f.fs).toBeDefined();
+  expect(spare.deref()).toBeUndefined();
+});
+
+test("disposal releases an idle spare lane", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await refused.admitted;
+  f.processTable.claimSpawned = claim;
+  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  expect(spares()).toHaveLength(1);
+  const spare = new WeakRef(spares()[0]!);
+  await f.fs.dispose();
+  expect(spares()).toHaveLength(0);
+  await collect();
+  // The facade is still reachable; the idle spare's buffer is not.
+  expect(f.fs).toBeDefined();
+  expect(spare.deref()).toBeUndefined();
+});
+
+/**
+ * Two exec requests from one source image: the first is held in executable resolution, after
+ * its staging, when the second arrives. A second attach that does arrive is held too. The
+ * second is a fresh exec from the image, or a replay of the first's notice with its own
+ * completion, as a stale guest could post it while the first's command handoff is pending.
+ */
+async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") {
+  const { image, descriptors } = await keptSource(f);
+  let posted: Extract<WorkerProcessMessage, { operation: "exec" }> | undefined;
+  const runtimeMessage = f.broker.runtimeMessage.bind(f.broker);
+  f.broker.runtimeMessage = (message, sender) => {
+    if (message.operation === "exec") posted ??= message;
+    return runtimeMessage(message, sender);
+  };
+  const resolving = Promise.withResolvers<void>();
+  const resolved = Promise.withResolvers<void>();
+  cleanup.push(() => resolved.resolve());
+  const resolve = f.registry.resolve.bind(f.registry);
+  f.registry.resolve = async (...args) => {
+    f.registry.resolve = resolve;
+    resolving.resolve();
+    await resolved.promise;
+    return resolve(...args);
+  };
+  const successors: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successors.push(req.childPid);
+  };
+  const kept = request("cmd", [{ parent: 5, child: 1 }]);
+  const first = f.exec(image, descriptors, kept);
+  await resolving.promise;
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  let attachHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successors.push(req.childPid);
+    if (req.type !== "attachSpawnedLane") return;
+    attachHeld = true;
+    return held.promise;
+  };
+  const next = second === "exec" ? f.exec(image, descriptors, kept) : replay(f, image.pid, posted!);
+  const settled = () => readExecCompletion(next.completion) !== null || attachHeld;
+  await until(settled, "second exec admission");
+  return { image, descriptors, first, second: next, successors, resolved, held };
+}
+
+function replay(
+  f: Fixture,
+  sender: number,
+  message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+) {
+  // A separately delivered copy: its own transport object and completion, the same cells.
+  const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES);
+  const copy = { ...message, transport: { ...message.transport, resources: [] }, completion };
+  return { completion, admitted: f.broker.runtimeMessage(copy, sender) };
+}
+
+test("a second exec from an image whose first exec is resolving is refused before staging", async () => {
+  // Generation 2 runs until the second request has settled.
+  const running = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  cleanup.push(() => finish.resolve());
+  const f = await fixture(async () => {
+    running.resolve();
+    await finish.promise;
+    return 0;
+  });
+  const run = await overlappingExecs(f);
+  try {
+    // The first exec commits, and its successor image is installed and running.
+    run.resolved.resolve();
+    await until(() => readExecCompletion(run.first.completion) !== null, "first exec completion");
+    expect(readExecCompletion(run.first.completion)!.result).toBe(0);
+    run.image.worker.emit({ type: "replaced" });
+    await running.promise;
+    run.held.resolve();
+    await until(() => readExecCompletion(run.second.completion) !== null, "second completion");
+    // The old image's second request stays refused and staged nothing.
+    expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+    expect(run.successors).toHaveLength(1);
+  } finally {
+    // An early failure must not leave generation 2 or a held request blocking teardown.
+    f.hooks.onRequest = undefined;
+    run.held.resolve();
+    finish.resolve();
+  }
+  await run.second.admitted;
+  await run.image.exit;
+  run.descriptors.dispose();
+  await f.fs.drain();
+  expect(f.alive(run.successors[0]!)).toBe(false);
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("a source killed while its first exec resolves retires after every staged hold is released", async () => {
+  const f = await fixture();
+  const run = await overlappingExecs(f);
+  const job = f.supervisor.table.require(run.image.pid).job;
+  f.supervisor.kill(run.image.pid, 9);
+  run.image.unwound();
+  run.resolved.resolve();
+  await until(() => f.supervisor.jobRetired(job), "source retirement");
+  // No staged successor outlives the source's retirement.
+  for (const pid of run.successors) expect(f.alive(pid)).toBe(false);
+  run.held.resolve();
+  await run.first.admitted;
+  await run.second.admitted;
+  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0);
+  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+  f.hooks.onRequest = undefined;
+  await run.image.exit;
+  run.descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+});
+
+test("a refused replay of a command exec leaves its handoff, so quiescence waits for rollback", async () => {
+  const f = await fixture(async () => 0, testReservations(), "command");
+  const run = await overlappingExecs(f, "replay");
+  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+  expect(run.successors).toHaveLength(1);
+  const successor = run.successors[0]!;
+  let quiescent = false;
+  cleanup.push(
+    f.supervisor.onProcessQuiescent((event) => {
+      if (event.pid === run.image.pid) quiescent = true;
+    }),
+  );
+  const exit = Promise.withResolvers<void>();
+  cleanup.push(() => exit.resolve());
+  let exitHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    exitHeld = true;
+    return exit.promise;
+  };
+  f.supervisor.kill(run.image.pid, 9);
+  run.image.unwound();
+  await until(() => exitHeld, "held successor exit");
+  // A later page request is answered while quiescence still waits for the rollback.
+  await f.readFile("/kept");
+  expect(quiescent).toBe(false);
+  expect(f.alive(successor)).toBe(true);
+  exit.resolve();
+  await until(() => quiescent, "source quiescence");
+  expect(f.alive(successor)).toBe(false);
+  run.resolved.resolve();
+  f.hooks.onRequest = undefined;
+  await run.first.admitted;
+  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0);
+  run.descriptors.dispose();
+});
+
+test("a failed staging rollback after the source is killed fails the source's retirement", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const job = f.supervisor.table.require(image.pid).job;
+  const attach = Promise.withResolvers<void>();
+  cleanup.push(() => attach.resolve());
+  const attaching = Promise.withResolvers<void>();
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "attachSpawnedLane") return;
+    attaching.resolve();
+    return attach.promise;
+  };
+  // The kernel answers the successor's exit with a failure and stays live.
+  const exit = f.processTable.exitProcess;
+  f.processTable.exitProcess = (pid) =>
+    pid === successor
+      ? Promise.reject(new Error("injected exit failure"))
+      : exit.call(f.processTable, pid);
+  cleanup.push(() => {
+    f.processTable.exitProcess = exit;
+  });
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  await attaching.promise;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await until(() => !f.workers.includes(image.worker), "source worker stop");
+  attach.resolve();
+  await admitted.catch(() => {});
+  const retirement = () => {
+    try {
+      return f.supervisor.jobRetired(job) ? "complete" : undefined;
+    } catch (error) {
+      return error;
+    }
+  };
+  await until(() => retirement() !== undefined, "source retirement");
+  // The successor's kernel record outlived the failed rollback: retirement reports the failure.
+  expect(retirement()).toMatchObject({ errno: 29 });
+  expect(f.alive(successor)).toBe(true);
+  expect(String(f.diagnostics)).toContain("injected exit failure");
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  f.processTable.exitProcess = exit;
+  f.hooks.onRequest = undefined;
+  descriptors.dispose();
+});

@@ -343,7 +343,8 @@ export async function buildNodeModules(
     await visit(directory);
   for (const file of ["index.ts", "runtime.ts", "workspaces.ts", "vite.ts", "support.ts"])
     if (existsSync(join(root, file))) await emit(file);
-  if (existsSync(join(root, "testing/interrupt.ts"))) await emit("testing/interrupt.ts");
+  for (const file of ["testing/interrupt.ts", "testing/filesystem.ts"])
+    if (existsSync(join(root, file))) await emit(file);
   if (existsSync(join(root, "tooling/program"))) {
     await visit("tooling/program");
     // Derivations bind original TypeScript bytes, not transpiler output.

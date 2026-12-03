@@ -35,7 +35,7 @@ import {
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { dispatchWasiOp } from "../vfs/transport/kernel-ops-wasi.js";
 import type { Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
-import { FcntlFdCmd, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { FcntlFdCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 import { link } from "./fixtures/runtime-fs-guest.js";
@@ -484,7 +484,7 @@ describe("trailing-slash metadata mutations are atomic", () => {
   });
 });
 
-describe("guest spawn and exec lanes are charged to the admitted control grant", () => {
+describe("guest spawn lanes are charged to the admitted control grant", () => {
   function admittedGrant() {
     const platform = declareSharedMemoryPlatform({
       kind: "bounded",
@@ -569,7 +569,7 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
 
   test("a child's lane comes out of the grant and is reported to the ledger", () => {
     const { reservations, launched, grant, receipts, allocateShared } = admittedGrant();
-    const { options, identities, pid } = guestBindings(allocateShared);
+    const { options, identities } = guestBindings(allocateShared);
     const charged = reservations.snapshot();
     expect(charged.holders).toContainEqual(
       expect.objectContaining({ label: "guest-control", declaredBytes: CONTROL_GRANT_BYTES }),
@@ -579,21 +579,21 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
     expect(childLane(spawn).byteLength).toBe(VFS_LANE_BYTES);
     expect(receipts).toContain(childLane(spawn));
     expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
-    const exec = options.prepareExec!(pid);
-    expect(receipts).toContain(childLane(exec));
-    expect(consumedControlBytes(grant)).toBe(2 * VFS_LANE_BYTES);
+    // The page stages an exec successor's lane from its own reservation, never from the grant.
+    const exec = options.prepareExec!([]);
+    expect(exec.data).not.toHaveProperty("filesystem");
+    expect(receipts).toHaveLength(1);
+    expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
     expect(reservations.snapshot().reservedBytes).toBe(charged.reservedBytes);
     spawn.cancel?.();
-    exec.cancel?.();
-    exec.release?.();
 
     launched.stopped();
-    expect(reservations.snapshot().debtBytes).toBe(2 * VFS_LANE_BYTES);
+    expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES);
   });
 
-  test("spawn and exec are refused when the grant cannot fit another lane", () => {
+  test("spawn is refused when the grant cannot fit another lane, and exec needs none", () => {
     const { grant, receipts, allocateShared } = admittedGrant();
-    const { fs, options, identities, pid } = guestBindings(allocateShared);
+    const { fs, options, identities } = guestBindings(allocateShared);
     Atomics.store(
       new BigInt64Array(grant.state),
       0,
@@ -609,13 +609,10 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
       }
       throw new Error("expected a refusal");
     };
-    for (const error of [
-      refused(() => options.prepareSpawn!(identities.pid())),
-      refused(() => options.prepareExec!(pid)),
-    ]) {
-      expect(error).toBeInstanceOf(ProcessError);
-      expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
-    }
+    const error = refused(() => options.prepareSpawn!(identities.pid()));
+    expect(error).toBeInstanceOf(ProcessError);
+    expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
+    expect(options.prepareExec!([]).data).not.toHaveProperty("filesystem");
     expect(receipts).toEqual([]);
     expect(Atomics.load(counter, 0)).toBe(nextLane);
   });
@@ -635,5 +632,276 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
     } finally {
       fs.release(dir);
     }
+  });
+});
+
+describe("cooperative resolution edge cases", () => {
+  function coop(
+    fs: TestVfs,
+    root: FileHandle,
+    path: string,
+    expectedAlias: number | null = null,
+    machineId = true,
+  ) {
+    const lease = fs.resolveCooperative(root, path, true, { expectedAlias, machineId });
+    if (typeof lease === "number") return lease;
+    try {
+      return lease.result;
+    } finally {
+      lease.release();
+    }
+  }
+
+  test("execute-only /dev and parent directories permit cooperative opens without read permission", () => {
+    const fs = testVfs();
+    fs.mkdirp("/dev");
+    fs.mkdirp("/exec-only");
+    fs.writeFile("/exec-only/secret.txt", "readable");
+    fs.mkdirp("/wx-only");
+    const root = fs.preopen("/");
+    const dev = fs.resolve(root, "dev", false, true);
+    const execOnly = fs.resolve(root, "exec-only", false, true);
+    const wxOnly = fs.resolve(root, "wx-only", false, true);
+    if (
+      typeof dev === "number" ||
+      dev.node === undefined ||
+      typeof execOnly === "number" ||
+      execOnly.node === undefined ||
+      typeof wxOnly === "number" ||
+      wxOnly.node === undefined
+    ) {
+      throw new Error("missing test directories");
+    }
+    expect(fs.setMode(dev.node, 0o100)).toBe(0);
+    expect(fs.setMode(execOnly.node, 0o100)).toBe(0);
+    expect(fs.setMode(wxOnly.node, 0o300)).toBe(0);
+    expect(coop(fs, root, "dev/stdout", 1)).toEqual({ kind: "alias", logical: 1 });
+    expect(coop(fs, root, "dev/null", null)).toEqual({ kind: "null" });
+
+    // Opening a readable file inside an execute-only (0o100) parent must succeed via cooperative lease.
+    const readableLease = fs.resolveCooperative(root, "exec-only/secret.txt", true, {
+      expectedAlias: null,
+      machineId: false,
+    });
+    if (typeof readableLease === "number") {
+      throw new Error(`expected inode lease, got errno ${readableLease}`);
+    }
+    try {
+      expect(readableLease.result.kind).toBe("inode");
+      if (readableLease.result.kind !== "inode" || readableLease.result.node === undefined) {
+        throw new Error("missing readable file node");
+      }
+      const buf = new Uint8Array(16);
+      const n = fs.read(readableLease.result.node, [buf], 0);
+      expect(new TextDecoder().decode(buf.subarray(0, n))).toBe("readable");
+    } finally {
+      readableLease.release();
+    }
+
+    // Creating a file inside a write+execute (0o300, no read) parent pins the resolved directory
+    // inode across a rename + replacement between lookup and create.
+    const createLease = fs.resolveCooperative(root, "wx-only/created.txt", true, {
+      expectedAlias: null,
+      machineId: false,
+    });
+    if (typeof createLease === "number") {
+      throw new Error(`expected missing-entry lease, got errno ${createLease}`);
+    }
+    try {
+      expect(createLease.result.kind).toBe("inode");
+      if (createLease.result.kind !== "inode") throw new Error("expected inode result");
+      // Rename the original 0o300 directory away and place a fresh replacement at `/wx-only`.
+      const srcDir = fs.resolve(root, "wx-only", false, true);
+      const dstDir = fs.resolve(root, "wx-moved", false, true);
+      if (typeof srcDir === "number" || typeof dstDir === "number") {
+        throw new Error("resolve rename targets");
+      }
+      expect(fs.rename(srcDir, dstDir)).toBe(0);
+      fs.mkdirp("/wx-only");
+      const created = fs.create(createLease.result, "file", true);
+      expect(typeof created).toBe("number");
+      if (typeof created === "number") fs.release(created);
+      // The new file must land in the original moved directory inode, not the replacement.
+      const inOriginal = fs.resolve(root, "wx-moved/created.txt", false, true);
+      expect(typeof inOriginal !== "number" && inOriginal.node !== undefined).toBe(true);
+      const inReplacement = fs.resolve(root, "wx-only/created.txt", false, true);
+      expect(typeof inReplacement !== "number" && inReplacement.node === undefined).toBe(true);
+    } finally {
+      createLease.release();
+    }
+
+    expect(fs.setMode(dev.node, 0o600)).toBe(0);
+    expect(coop(fs, root, "dev/stdout", 1)).toBe(2);
+    expect(fs.setMode(execOnly.node, 0o600)).toBe(0);
+    expect(coop(fs, root, "exec-only/secret.txt", null)).toBe(2);
+  });
+
+  test("deep 96-directory descent and climb back to /dev/null never evicts ancestors", () => {
+    const fs = testVfs();
+    const parts = Array.from({ length: 96 }, (_, i) => `d${i}`);
+    fs.mkdirp(`/${parts.join("/")}`);
+    const root = fs.preopen("/");
+    const deepPath = parts
+      .concat(
+        Array.from({ length: 96 }, () => ".."),
+        ["dev", "null"],
+      )
+      .join("/");
+    expect(coop(fs, root, deepPath, null)).toEqual({ kind: "null" });
+  });
+
+  test("symlink to /dev/stdout rejects child access and /dev/fd symlink does not shadow target dir", () => {
+    const fs = testVfs();
+    fs.mkdirp("/dev/stdout");
+    fs.writeFile("/dev/stdout/child", "blocked");
+    fs.mkdirp("/names");
+    fs.writeFile("/names/3", "ordinary");
+    const root = fs.preopen("/");
+    const portableSlot = fs.resolve(root, "portable", false, true);
+    if (typeof portableSlot === "number") throw new Error("resolve portable");
+    expect(fs.symlink(portableSlot, "/dev/stdout")).toBe(0);
+    const devFdSlot = fs.resolve(root, "dev/fd", false, true);
+    if (typeof devFdSlot === "number") throw new Error("resolve dev/fd");
+    expect(fs.symlink(devFdSlot, "/names")).toBe(0);
+
+    // Direction A: portable -> /dev/stdout must reject child access as ENOTDIR, never open physical child.
+    expect(coop(fs, root, "portable/child", null)).toBe(54);
+    // Direction B: /dev/fd -> /names must NOT treat /names as a reserved descriptor directory.
+    const ordinary = coop(fs, root, "names/3", null);
+    expect(
+      typeof ordinary === "object" && ordinary.kind === "inode" && ordinary.node !== undefined,
+    ).toBe(true);
+    expect(coop(fs, root, "dev/fd/3", 3)).toBe(76);
+  });
+
+  test("a normal tmpfs /proc/self symlink is never mistaken for procfs", () => {
+    const fs = testVfs();
+    fs.mkdirp("/proc/17/fd");
+    const root = fs.preopen("/");
+    const selfSlot = fs.resolve(root, "proc/self", false, true);
+    if (typeof selfSlot === "number") throw new Error("resolve proc/self");
+    expect(fs.symlink(selfSlot, "17")).toBe(0);
+    expect(coop(fs, root, "proc/self/fd/7", 7)).toBe(76);
+  });
+
+  test("cooperative O_CREAT pins parent FD before leaf lookup across rename+replacement before retain", () => {
+    const fs = testVfs();
+    fs.mkdirp("/wx-fast");
+    fs.mkdirp("/wx-walk");
+    const root = fs.preopen("/");
+    const fastDir = fs.resolve(root, "wx-fast", false, true);
+    const walkDir = fs.resolve(root, "wx-walk", false, true);
+    const linkSlot = fs.resolve(root, "link-to-walk", false, true);
+    if (
+      typeof fastDir === "number" ||
+      fastDir.node === undefined ||
+      typeof walkDir === "number" ||
+      walkDir.node === undefined ||
+      typeof linkSlot === "number"
+    ) {
+      throw new Error("setup failed");
+    }
+    expect(fs.setMode(fastDir.node, 0o300)).toBe(0);
+    expect(fs.setMode(walkDir.node, 0o300)).toBe(0);
+    expect(fs.symlink(linkSlot, "/wx-walk")).toBe(0);
+
+    const runMidLookupSwap = (coopPath: string, origName: string, movedName: string): void => {
+      const origResolve = fs.resolve.bind(fs);
+      let swapped = false;
+      fs.resolve = (dir, rel, follow, rooted) => {
+        const res = origResolve(dir, rel, follow, rooted);
+        if (!swapped && rel === "created.txt") {
+          swapped = true;
+          const src = origResolve(root, origName, false, true);
+          const dst = origResolve(root, movedName, false, true);
+          if (typeof src === "number" || typeof dst === "number") throw new Error("swap resolve");
+          expect(fs.rename(src, dst)).toBe(0);
+          fs.mkdirp(`/${origName}`);
+        }
+        return res;
+      };
+      try {
+        const lease = fs.resolveCooperative(root, coopPath, true, {
+          expectedAlias: null,
+          machineId: false,
+        });
+        if (typeof lease === "number") throw new Error(`unexpected errno ${lease}`);
+        try {
+          expect(swapped).toBe(true);
+          expect(lease.result.kind).toBe("inode");
+          if (lease.result.kind !== "inode") throw new Error("expected inode");
+          const created = fs.create(lease.result, "file", true);
+          expect(typeof created).toBe("number");
+          if (typeof created === "number") fs.release(created);
+        } finally {
+          lease.release();
+        }
+      } finally {
+        fs.resolve = origResolve;
+      }
+      expect(exists(fs, root, `${movedName}/created.txt`)).toBe(true);
+      expect(exists(fs, root, `${origName}/created.txt`)).toBe(false);
+    };
+
+    runMidLookupSwap("wx-fast/created.txt", "wx-fast", "wx-fast-moved");
+    runMidLookupSwap("link-to-walk/created.txt", "wx-walk", "wx-walk-moved");
+  });
+
+  test("plain OPEN with O_SEARCH denies READDIR_FD on readable dirs and O_SEARCH|O_CREAT never creates files", () => {
+    const fs = testVfs();
+    fs.mkdirp("/readable-dir");
+    fs.writeFile("/readable-dir/child.txt", "ok");
+    const root = fs.preopen("/");
+    const rootFd = kernelFd(fs, root);
+
+    const openReply = fs.client.invokeSync(
+      VfsOpcode.OPEN,
+      OpenFlagBit.SEARCH | OpenFlagBit.DIRECTORY,
+      0n,
+      0n,
+      0n,
+      encodePathBytes("/readable-dir"),
+    );
+    expect(openReply.errno).toBe(0);
+    const searchFd = Number(openReply.res);
+    try {
+      const readdirReply = fs.client.invokeSync(VfsOpcode.READDIR_FD, 0, BigInt(searchFd), 0n, 16n);
+      expect(readdirReply.errno).toBe(Errno.EACCES);
+
+      const childReply = fs.client.invokeSync(
+        VfsOpcode.OPENAT,
+        OpenFlagBit.READ,
+        BigInt(searchFd),
+        0n,
+        0n,
+        encodePathBytes("child.txt"),
+      );
+      expect(childReply.errno).toBe(0);
+      fs.client.closeFdSync(Number(childReply.res));
+    } finally {
+      fs.client.closeFdSync(searchFd);
+    }
+
+    const createOpen = fs.client.invokeSync(
+      VfsOpcode.OPEN,
+      OpenFlagBit.SEARCH | OpenFlagBit.CREATE,
+      BigInt(0o644),
+      0n,
+      0n,
+      encodePathBytes("/readable-dir/ghost-open.txt"),
+    );
+    expect(createOpen.errno).toBe(Errno.ENOTDIR);
+    expect(exists(fs, root, "readable-dir/ghost-open.txt")).toBe(false);
+
+    const createOpenAt = fs.client.invokeSync(
+      VfsOpcode.OPENAT,
+      OpenFlagBit.SEARCH | OpenFlagBit.CREATE,
+      BigInt(rootFd),
+      BigInt(0o644),
+      0n,
+      encodePathBytes("readable-dir/ghost-openat.txt"),
+    );
+    expect(createOpenAt.errno).toBe(Errno.ENOTDIR);
+    expect(exists(fs, root, "readable-dir/ghost-openat.txt")).toBe(false);
   });
 });

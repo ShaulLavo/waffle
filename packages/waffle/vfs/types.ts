@@ -3,9 +3,12 @@ export type InodeId = bigint;
 export type MountId = string;
 export type VolumeId = string;
 export type FileIdentity = string;
-type ContentVersion = string;
-type MetadataVersion = string;
-type NamespaceVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type ContentVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type MetadataVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type NamespaceVersion = string;
 
 export const NAME_MAX = 255;
 export const PATH_MAX = 4096;
@@ -76,7 +79,8 @@ export interface CommitReceipt {
   readonly throughMutation: bigint;
 }
 
-interface VolatileBarrier {
+/** @public A package entry exports it because public signatures name it. */
+export interface VolatileBarrier {
   readonly kind: "volatile";
   readonly throughMutation: bigint;
 }
@@ -119,7 +123,7 @@ export const ROOT_CALLER: CallerContext = Object.freeze({
 });
 
 export interface OpenOptions {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access: "read" | "write" | "readwrite" | "search";
   readonly create?: boolean;
   readonly exclusive?: boolean;
   readonly truncate?: boolean;
@@ -149,7 +153,30 @@ export interface LockConflict {
 export interface RootOptions {
   readonly binding?: "entry" | "inode";
   readonly absoluteSymlinks?: "in-root" | "reject";
+  /**
+   * `"reject"` refuses to traverse any symlink, wherever it sits in a path, with `ELOOP`, like
+   * Linux `RESOLVE_NO_SYMLINKS`. Calls that act on a final link itself (`stat` with
+   * `follow: false`, `readlink`, `unlink`, `rename`) still work. Overrides `absoluteSymlinks`.
+   */
+  readonly symlinks?: "reject";
 }
+
+/**
+ * How a rooted walk treats symlinks: `"in-root"` follows every link and resolves absolute targets
+ * from the root, `"reject"` refuses absolute targets with `EACCES`, and `"reject-all"` refuses every
+ * link with `ELOOP` (`RootOptions.symlinks: "reject"`).
+ */
+export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
+
+/**
+ * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`, without
+ * following any symlink: a link in the tree is removed, not its target, and a link earlier in the
+ * path fails with `ELOOP`. It returns `false` for a missing entry and refuses with `EBUSY`, before
+ * removing anything, a tree with a mount anywhere inside it.
+ */
+export type UnlinkOptions =
+  | { readonly ifVersion?: EntryVersion; readonly recursive?: false }
+  | { readonly recursive: true; readonly ifVersion?: never };
 
 export interface WatchChange {
   readonly kind: "create" | "remove" | "modify" | "metadata" | "rename";
@@ -197,7 +224,7 @@ export interface RootedCommonOperations {
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
   ): Promise<void>;
-  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean>;
   rmdir(path: BytePath): Promise<void>;
   readdir(
     path: BytePath,
@@ -397,6 +424,12 @@ export interface FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage>;
   closeDirectoryCursor?(cursor: DirectoryCursor): void;
+  /**
+   * Up to `limit` entries of a directory, in no set order, read live: no cursor, no snapshot and no
+   * budget charge. Only for a caller that holds the namespace mutation lock and removes what it
+   * reads (recursive unlink), so a full volume can still free space.
+   */
+  peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
   sync(throughMutation: bigint): Promise<SyncResult>;
 

@@ -498,15 +498,32 @@ fn serves_health_and_diagnostics_then_stops_on_sigterm() {
     let diagnostics_port = running.port("diagnostics");
     assert_ne!(port, 0);
     assert_eq!(running.ready["listen"]["host"], "127.0.0.1");
+    // The worst-case budget follows the ready line: 3 streams, 3 + 8 + 4 leases.
+    let budget = next_event(&running.lines);
+    assert_eq!(budget["event"], "budget");
+    assert_eq!(
+        (budget["streams"].as_u64(), budget["leases"].as_u64()),
+        (Some(3), Some(15))
+    );
+    let figure = |field: &str| budget[field].as_u64().unwrap();
+    assert_eq!(
+        figure("totalBytes"),
+        figure("leases") * figure("preAuthBytes")
+            + figure("streams") * figure("streamBytes")
+            + figure("dnsLookups") * figure("dnsBytes")
+            + figure("logEvents") * figure("logEventBytes")
+    );
 
     assert_eq!(get(port, "/healthz"), (200, r#"{"ok":true}"#.into()));
     assert_eq!(get(port, "/readyz"), (200, r#"{"ok":true}"#.into()));
     assert_eq!(get(port, "/healthz?x").0, 404);
     assert_eq!(get(port, "/diagnostics").0, 404);
     assert_eq!(get(diagnostics_port, "/healthz").0, 404);
+    // Each request above holds its lease until the relay sees that client's socket close.
+    until(|| diagnostics(diagnostics_port)["activeLeases"] == 0);
     assert_eq!(
         diagnostics(diagnostics_port),
-        json!({ "ready": true, "activeStreams": 0, "activeSessions": null, "activeLeases": 0, "flows": [] })
+        json!({ "ready": true, "activeStreams": 0, "activeSessions": 0, "activeLeases": 0, "flows": [] })
     );
 
     running.signal(libc::SIGTERM);

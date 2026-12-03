@@ -6,8 +6,6 @@ import {
   F_UNLCK,
   PROBE_PATH_LIMIT,
   permissionsFor,
-  retainCooperativePath,
-  type CooperativePath,
   type CooperativePathLease,
   type CooperativeResolveOptions,
   type DirectoryEntry,
@@ -27,7 +25,6 @@ import {
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { validateMachineId } from "../../core/devices.js";
-import { normalize } from "../../core/path.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno } from "../errno.js";
@@ -57,7 +54,6 @@ import {
   joinRel,
   lockErrno,
   mapErrno,
-  matchCooperativeSpecial,
   preopenPath,
   pushDirent,
   ScopedCache,
@@ -65,6 +61,7 @@ import {
   takeDirents,
   type DirCursor,
 } from "./adapter-helpers.js";
+import { resolveCooperativePath } from "./cooperative.js";
 import {
   encodeProbePayload,
   encodeWasiDirents,
@@ -106,6 +103,7 @@ type HandleRecord =
       dirFd: number;
       relPath: string;
       rooted: boolean;
+      readonly forRead?: true;
     };
 
 type CachedStatAt =
@@ -180,6 +178,18 @@ export class VfsWasiFileSystem implements FileSystem {
     } finally {
       this.client.closeFdSync(fd);
     }
+  }
+
+  /** The kernel fd behind an open handle, for a page-run clone into an exec successor. */
+  kernelFd(handle: FileHandle): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    return fd;
+  }
+
+  /** Take ownership of a kernel fd the page cloned into this process's own table. */
+  adoptKernelFd(fd: number, kind: FileStat["kind"]): FileHandle {
+    return this.registerOpen(this.adoptFd(fd), kind);
   }
 
   exportHandle(handle: FileHandle): bigint {
@@ -257,7 +267,7 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     if (rec.kind === "parent") {
       const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
-        access: "read",
+        access: rec.forRead ? "read" : "search",
         directory: true,
         rooted: rec.rooted,
       });
@@ -312,7 +322,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (followFinal && res.kind === "stat" && res.stat.kind === "symlink") {
       return this.resolveFinalLink(dirFd, path, rooted);
     }
-    return this.resolvedAt(dirFd, path, followFinal, rooted, res);
+    return this.resolvedAt(dirFd, path, followFinal, rooted, res, directory);
   }
 
   /** The entry a final link chain lands on, or the missing name it would create. */
@@ -333,15 +343,20 @@ export class VfsWasiFileSystem implements FileSystem {
     follow: boolean,
     rooted: boolean,
     res: CachedStatAt,
+    openDir?: FileHandle,
   ): ResolvedPath | number {
     const { parent, leaf, trailingSlash, terminalDot } = splitParentAndLeaf(path);
     if (res.kind === "enoent" && !res.parentExists) return 44;
-    const parentHandle = this.registerTransient({
-      kind: "parent",
-      dirFd,
-      relPath: parent,
-      rooted,
-    });
+    const reuseOpenDir =
+      parent === "" && openDir !== undefined && this.handles.get(openDir)?.kind === "open";
+    const parentHandle = reuseOpenDir
+      ? openDir
+      : this.registerTransient({
+          kind: "parent",
+          dirFd,
+          relPath: parent,
+          rooted,
+        });
     if (res.kind === "enoent") {
       return { parent: parentHandle, name: leaf, node: undefined, trailingSlash, terminalDot };
     }
@@ -363,44 +378,7 @@ export class VfsWasiFileSystem implements FileSystem {
     followFinal: boolean,
     options: CooperativeResolveOptions,
   ): CooperativePathLease | number {
-    let norm = "";
-    if (path.startsWith("/")) norm = normalize(path);
-    else if (this.preopens.get("/") === directory) norm = normalize(`/${path}`);
-    const special = norm ? matchCooperativeSpecial(norm, options) : null;
-    if (special !== null) return retainCooperativePath(this, special);
-    if (followFinal) {
-      const symlinkSpecial = this.resolveCooperativeViaSymlinks(directory, path, options);
-      if (symlinkSpecial !== null) return retainCooperativePath(this, symlinkSpecial);
-    }
-    const resolved = this.resolve(directory, path, followFinal, true);
-    if (typeof resolved === "number") return resolved;
-    return retainCooperativePath(this, { kind: "inode", ...resolved });
-  }
-
-  private resolveCooperativeViaSymlinks(
-    directory: FileHandle,
-    path: string,
-    options: CooperativeResolveOptions,
-  ): CooperativePath | null {
-    const raw = this.resolve(directory, path, false, true);
-    if (typeof raw !== "number" && raw.node !== undefined) {
-      const st = this.stat(raw.node);
-      if (st.kind === "symlink") {
-        const target = this.readlink(raw.node);
-        const { parent } = splitParentAndLeaf(path);
-        const joined = target.startsWith("/") ? target : joinRel(parent, target);
-        const normTarget = normalize(joined.startsWith("/") ? joined : `/${joined}`);
-        const match = matchCooperativeSpecial(normTarget, options);
-        if (match !== null) return match;
-      }
-      return null;
-    }
-    const { parent, leaf } = splitParentAndLeaf(path);
-    if (!parent || !leaf) return null;
-    const realParent = this.realpath(directory, parent, true);
-    if (typeof realParent !== "string") return null;
-    const normResolved = normalize(`${realParent}/${leaf}`);
-    return matchCooperativeSpecial(normResolved, options);
+    return resolveCooperativePath(this, directory, path, followFinal, options);
   }
 
   realpath(directory: FileHandle, path: string, rooted = false): string | number {
@@ -841,6 +819,7 @@ export class VfsWasiFileSystem implements FileSystem {
         dirFd: loc.dirFd,
         relPath: loc.relPath,
         rooted: loc.rooted,
+        forRead: true,
       });
     }
     if (kind === "socket") {
@@ -1224,7 +1203,7 @@ export class VfsWasiFileSystem implements FileSystem {
     dirFd: number,
     relPath: string,
     options: {
-      readonly access: "read" | "write" | "readwrite";
+      readonly access: "read" | "write" | "readwrite" | "search";
       readonly directory?: boolean;
       readonly noFollow?: boolean;
       readonly rooted?: boolean;
@@ -1233,6 +1212,7 @@ export class VfsWasiFileSystem implements FileSystem {
     },
   ): number {
     let flags = 0;
+    if (options.access === "search") flags |= OpenFlagBit.SEARCH;
     if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
     if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
     if (options.directory) flags |= OpenFlagBit.DIRECTORY;

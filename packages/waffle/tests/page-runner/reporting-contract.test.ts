@@ -162,14 +162,15 @@ test("retry uses one owned envelope, including mutating nested toJSON", async ()
   expect(bodies).toHaveLength(2);
   expect(bodies[0]).toBe(bodies[1]);
 });
-for (const response of [
-  () => Response.json(true),
-  () => Response.json({ kind: "live", retire: false }, { status: 503 }),
-]) {
-  test("control replies require current schema and successful HTTP status", async () => {
-    const reporter = new OrderedReporter<object>("run");
-    await expect(reporter.hostReply(response())).rejects.toThrow("control reply");
+for (const [kind, response] of [
+  ["malformed HTTP 200 reply", () => Response.json(true)],
+  ["HTTP 503", () => Response.json({ kind: "live", retire: false }, { status: 503 })],
+] as const) {
+  test(`control replies require current schema and successful HTTP status: ${kind}`, async () => {
+    const reporter = new OrderedReporter<object>("run", async () => response());
+    await expect(reporter.control("/retire")).rejects.toThrow("control reply");
     expect(reporter.signal.aborted).toBe(true);
+    expect(reporter.observation.failure).toContain(`(${kind})`);
   });
 }
 

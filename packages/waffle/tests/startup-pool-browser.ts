@@ -1,5 +1,6 @@
 import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
+import { preview1CommandBytes } from "./fixtures/preview1-command.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -11,15 +12,6 @@ async function until(check: () => boolean): Promise<void> {
     await pause();
   }
   throw new Error("startup pool observation timed out");
-}
-function program(loop = false): Uint8Array {
-  const header = [
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0,
-  ];
-  return new Uint8Array(
-    header.concat(loop ? [10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11] : [10, 4, 1, 2, 0, 11]),
-  );
 }
 
 export async function browserStartupPool(): Promise<void> {
@@ -74,7 +66,7 @@ export async function browserStartupPool(): Promise<void> {
     assert(created.length === expected, `idle workers created after ${expected} launches`);
     assert(stopped.size === expected, `workers retained after ${expected} exits`);
   };
-  const source = program();
+  const source = preview1CommandBytes();
   const remove = runtime.registerProgram("/app", {
     adapter: "fixture",
     source: () => {
@@ -82,7 +74,10 @@ export async function browserStartupPool(): Promise<void> {
       return source;
     },
   });
-  runtime.registerProgram("/loop", { adapter: "fixture", source: program(true) });
+  runtime.registerProgram("/loop", {
+    adapter: "fixture",
+    source: preview1CommandBytes({ loop: true }),
+  });
   const service = await runtime.processes();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
@@ -109,7 +104,7 @@ export async function browserStartupPool(): Promise<void> {
   };
   try {
     await runtime.filesystem.writeFile("/app", source);
-    await runtime.filesystem.writeFile("/loop", program(true));
+    await runtime.filesystem.writeFile("/loop", preview1CommandBytes({ loop: true }));
     await service.adoptRuntimeRoot(root, { memory: [] });
     supervisor = await service.ready();
     await wait(await spawn("first"));

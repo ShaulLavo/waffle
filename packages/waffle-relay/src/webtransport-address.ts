@@ -14,7 +14,8 @@ export interface WebTransportAddressOptions {
 
 export interface WebTransportAddressSnapshot {
   readonly bind: WebTransportBind;
-  readonly advertisedUrl: string;
+  /** Absent for bind port 0: the URL needs the port the endpoint binds. */
+  readonly advertisedUrl?: string;
   readonly advertisedHostname: string;
 }
 
@@ -32,7 +33,7 @@ export function snapshotWebTransportAddress(
   const advertised = parseAdvertised(options.advertisedUrl, bind);
   return Object.freeze({
     bind: Object.freeze(bind),
-    advertisedUrl: advertised.url,
+    ...(advertised.url === undefined ? {} : { advertisedUrl: advertised.url }),
     advertisedHostname: advertised.hostname,
   });
 }
@@ -46,24 +47,24 @@ function parseBind(value: WebTransportBind): WebTransportBind {
   if (typeof host !== "string")
     throw new TypeError("WebTransport bind requires a numeric address and port");
   const identity = parseIp(host);
-  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
-    throw new TypeError("WebTransport bind requires a port from 1 through 65535");
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65535)
+    throw new TypeError("WebTransport bind requires a port from 0 through 65535");
   return { host: identity.value, port };
 }
 
 function parseAdvertised(
   value: string | URL | undefined,
   bind: WebTransportBind,
-): { readonly url: string; readonly hostname: string } {
+): { readonly url?: string; readonly hostname: string } {
   if (value === undefined) {
     const bindIdentity = parseIp(bind.host);
     if (!bindIdentity.loopback)
       throw new TypeError("WebTransport advertisedUrl is required for a non-loopback bind");
-    return {
-      url: serializeUrl(bindIdentity.value, bind.port),
-      hostname: bindIdentity.value,
-    };
+    const hostname = bindIdentity.value;
+    if (bind.port === 0) return { hostname };
+    return { url: webTransportUrl(hostname, bind.port), hostname };
   }
+  if (bind.port === 0) throw new TypeError("WebTransport advertisedUrl requires a fixed bind port");
   if (typeof value !== "string" && !(value instanceof URL))
     throw new TypeError("WebTransport advertisedUrl must be a URL");
   const serialized = typeof value === "string" ? value : value.href;
@@ -137,7 +138,7 @@ function unbracket(value: string): string {
   return value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
 }
 
-function serializeUrl(host: string, port: number): string {
+export function webTransportUrl(host: string, port: number): string {
   const authority = host.includes(":") ? `[${host}]` : host;
   return `https://${authority}:${port}${WEBTRANSPORT_PATH}`;
 }

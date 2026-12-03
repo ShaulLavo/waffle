@@ -17,7 +17,14 @@ import {
   connectTestVfsPair as connectFilesystemIdentity,
   createTestVfsIdentity as createFilesystemIdentity,
 } from "./vfs-test-fs.js";
-import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
+import {
+  reapVfsIdentity,
+  revokeVfsIdentity as revokeFilesystem,
+  waitForVfsQuiescence,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
 import { beginDirectoryAdmission } from "../proc/directory.js";
@@ -48,7 +55,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { bytes } from "../memory/reservations.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
@@ -83,10 +90,24 @@ function sealed(
   return Reflect.get(f.groups().owner(group)!, "admission") === "sealed";
 }
 
+interface StagedFixture {
+  readonly identity: ReturnType<typeof createFilesystemIdentity>;
+  readonly kept: readonly number[];
+  published: number;
+  rolledBack: number;
+}
+
 async function fixture(
   options: {
     stop?: () => void | Promise<void>;
-    quiesce?: () => void | Promise<void>;
+    /** Whether Worker `index` claims its bootstrap when it is posted; every Worker by default. */
+    claims?: (index: number) => boolean;
+    /** User spawn metadata an exec caller adds beside the runtime's own entries. */
+    execData?: () => Record<string, unknown>;
+    revoke?: (identity: Parameters<typeof revokeFilesystem>[0]) => void;
+    quiesce?: (identity: Parameters<typeof revokeFilesystem>[0]) => void | Promise<void>;
+    /** Runs while the page stages an exec successor; a throw refuses the staging. */
+    stageSuccessor?: (successor: StagedFixture) => void | Promise<void>;
     construct?: () => void;
     launch?: (
       context: ProcessContext,
@@ -112,6 +133,7 @@ async function fixture(
   const contexts: ProcessContext[] = [];
   const diagnostics: unknown[] = [];
   const reaped: number[] = [];
+  const successors: StagedFixture[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -123,6 +145,7 @@ async function fixture(
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
+      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.runtimeProcess);
     }
     terminate() {
       this.stops++;
@@ -169,12 +192,43 @@ async function fixture(
         ports.push(pair.client.port, pair.server.port);
         return pair.client;
       },
-      revoke: revokeFilesystem,
+      revoke: (identity) => {
+        options.revoke?.(identity);
+        revokeFilesystem(identity);
+      },
       reap: (identity) => {
         reaped.push(identity.owner);
+        reapVfsIdentity(identity);
       },
-      async quiesce() {
-        await options.quiesce?.();
+      async quiesce(identity) {
+        await options.quiesce?.(identity);
+      },
+      async stageSuccessor(_source, keptFds) {
+        const successor: StagedFixture = {
+          identity: createFilesystemIdentity(),
+          kept: keptFds.slice(),
+          published: 0,
+          rolledBack: 0,
+        };
+        successors.push(successor);
+        const rollback = async () => {
+          successor.rolledBack++;
+          revokeFilesystem(successor.identity);
+        };
+        try {
+          await options.stageSuccessor?.(successor);
+        } catch (error) {
+          await rollback();
+          throw error;
+        }
+        return {
+          identity: successor.identity,
+          kernelFds: Array.from(keptFds, (_fd, index) => 100 + index),
+          publish: () => {
+            successor.published++;
+          },
+          rollback,
+        };
       },
     },
     launch(context) {
@@ -236,9 +290,10 @@ async function fixture(
         };
       },
       prepareExec() {
+        // The page stages the successor's filesystem; the guest adds only its own entries.
         return {
-          data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-          codec: host.codec(undefined, true),
+          data: { ...options.execData?.(), pipeRegistry: host.registry.handle() },
+          codec: host.codec(),
         };
       },
     });
@@ -278,7 +333,14 @@ async function fixture(
     retiring.emit({ type: "replaced" });
     await until(() => workers.length === previousCount + 1);
     await supervisor.start(pid);
-    caller = client(workers[workers.length - 1]!.request.runtimeProcess!);
+    // The successor's own transport claims its bootstrap, as its guest would; a successor
+    // modelled as never claiming is driven through the broker's transport instead.
+    const index = workers.length - 1;
+    caller = client(
+      (options.claims?.(index) ?? true)
+        ? workers[index]!.request.runtimeProcess!
+        : broker.transportFor(pid)!,
+    );
   }
   async function close() {
     try {
@@ -309,6 +371,7 @@ async function fixture(
       return groups;
     },
     reaped,
+    successors,
     client,
     get caller() {
       return caller;
@@ -408,8 +471,10 @@ test("a pending adapter can still join before the terminal seal, and live siblin
     const next = new Int32Array(f.workers[1]!.request.memoryGroup!.reply);
     expect(Atomics.load(next, WAIT_CLOSED)).toBe(0);
     f.supervisor.kill(sibling, 9);
-    await until(() => f.workers[1]!.stops === 1);
-    expect(sealed(f, group)).toBe(true);
+    // A member that never reported its start is terminated at revocation, before its stop
+    // requests the seal; wait for the seal itself.
+    await until(() => f.workers[1]!.stops === 1 && sealed(f, group));
+    expect(f.workers[1]!.stops).toBe(1);
     expect(Atomics.load(next, WAIT_CLOSED)).toBe(1);
     const unrelated = f.groups().admit(92, workerProcessDirectoryId(f.root), "new");
     const extra = f.groups().admit(93, workerProcessDirectoryId(f.root), unrelated.group);
@@ -696,6 +761,67 @@ test("exec preserves aliases, pipe flags and EOF continuity while closing omitte
   }
 });
 
+for (const failure of ["refused", "killed", "lookup"] as const)
+  test(`a ${failure} successor staging rolls back only its own holds before the commit`, async () => {
+    const waiting = deferred();
+    const staging = deferred();
+    const f = await fixture({
+      async stageSuccessor() {
+        staging.resolve();
+        if (failure === "refused") throw new ProcessError(ProcessErrno.NOMEM, "no lane");
+        if (failure === "killed") await waiting.promise;
+      },
+    });
+    const record = f.table.require(f.pid);
+    try {
+      const retained = spyOn(Reflect.get(f.broker, "pipes") as WorkerPipeBroker, "retainSuccessor");
+      const [reader, writer] = f.caller.host.createPipe();
+      const fd = f.caller.fds.open(writer, 0n, 0n);
+      await f.flush(f.pid);
+      const completion = f.caller.service.exec(
+        f.pid,
+        request({
+          executable: failure === "lookup" ? "missing" : "fixture",
+          fds: [{ parent: fd, child: 1 }],
+        }),
+      );
+      // The page's admission of the exec waits on the staging, so the flush settles after it.
+      const flushing = f.flush(f.pid);
+      await staging.promise;
+      if (failure === "killed") {
+        f.supervisor.kill(f.pid, 9);
+        waiting.resolve();
+      }
+      await flushing;
+      await until(() => readExecCompletion(completion) !== null);
+      // ENOENT (44) for the unregistered target.
+      const errno = { refused: ProcessErrno.NOMEM, killed: ProcessErrno.SRCH, lookup: 44 };
+      expect(readExecCompletion(completion)!.result).toBe(-errno[failure]);
+      // Exactly the staged successor was released, and it never became visible.
+      expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual([[1, 0]]);
+      expect(f.workers).toHaveLength(1);
+      if (failure !== "killed") {
+        expect(record.result).toBeNull();
+        expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(
+          1,
+        );
+      }
+      // Pipe ends are retained only after the staging succeeds, and a later failure closes the
+      // retained reference: either way the source's close stays the last one.
+      expect(retained).toHaveBeenCalledTimes(failure === "lookup" ? 1 : 0);
+      if (failure !== "killed") {
+        expect(writer.tryWrite([new Uint8Array([5])])).toBe(1);
+        expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
+        f.caller.fds.close(fd);
+        expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
+      }
+      reader.close();
+    } finally {
+      waiting.resolve();
+      await f.close();
+    }
+  });
+
 test("replacement waits for captured physical stop before launching", async () => {
   const stopping = deferred();
   const f = await fixture({ stop: () => stopping.promise });
@@ -740,6 +866,297 @@ for (const cancellation of ["kill", "dispose"] as const)
     }
   });
 
+// The process entered under generation 1, so entry alone does not prove the successor Worker
+// handled its own bootstrap; only its claim does.
+test("a killed exec successor that never claimed its bootstrap is terminated before its filesystem is released", async () => {
+  const stopsAtRevoke: number[] = [];
+  let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
+  const f = await fixture({
+    claims: (index) => index === 0,
+    revoke(identity) {
+      if (successor?.request.filesystem.sab === identity.sab) stopsAtRevoke.push(successor.stops);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(stopsAtRevoke.length).toBeGreaterThan(0);
+    expect(stopsAtRevoke.every((stops) => stops === 1)).toBe(true);
+    // Its filesystem identity is reaped: a terminated Worker never finishes its sections.
+    expect(f.reaped.length).toBe(reaped + 1);
+    expect(f.workers.map((worker) => worker.stops)).toEqual([1, 1]);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const outcome of ["pending", "rejected"] as const)
+  test(`an early-retired successor's ${outcome} termination is joined by its physical stop`, async () => {
+    const stopping = deferred();
+    const failure = new Error("native stop failure");
+    let calls = 0;
+    const f = await fixture({
+      claims: (index) => index === 0,
+      stop: () => (calls++ === 0 ? undefined : stopping.promise),
+    });
+    try {
+      await f.replace();
+      const record = f.table.require(f.pid);
+      let complete = false;
+      f.supervisor.kill(f.pid, 9);
+      await until(() => record.result !== null && f.workers[1]!.stops === 1);
+      const settled = record.stopping!.complete.then(
+        () => (complete = true),
+        () => (complete = true),
+      );
+      await Bun.sleep(20);
+      expect(complete).toBe(false);
+      if (outcome === "pending") {
+        stopping.resolve();
+        await settled;
+        expect(f.workers[1]!.stops).toBe(1);
+        return;
+      }
+      stopping.reject(failure);
+      await settled;
+      await expect(f.broker.dispose()).rejects.toBeInstanceOf(AggregateError);
+    } finally {
+      stopping.resolve();
+      await f.close().catch(() => {});
+    }
+  });
+
+// A real Worker can run its program body before the page receives its worker-start report.
+// The claim, not a report, decides: this successor claimed and is inside a filesystem section.
+test("a killed exec successor that claimed its bootstrap but has not reported keeps the fenced stop", async () => {
+  let joining = false;
+  let successor: { request: RuntimeWorkerRequest } | undefined;
+  const f = await fixture({
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joining = true;
+      return waitForVfsQuiescence(identity);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const section = new FilesystemSection(successor.request.filesystem);
+    section.enter();
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => joining);
+    await Bun.sleep(20);
+    // The fence joins the running guest's section before terminate(); nothing is reaped.
+    expect(f.workers[1]!.stops).toBe(0);
+    section.exit();
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(f.workers[1]!.stops).toBe(1);
+    expect(f.reaped.length).toBe(reaped);
+  } finally {
+    await f.close();
+  }
+});
+
+// A custom worker commits entry through WorkerProcessClient.started() rather than bootstrap().
+// Building that client from the bootstrap's transport claims the image, so the broker keeps the
+// fenced stop and joins the terminal section the guest holds.
+test("a custom-worker exec successor that started through its client keeps the fenced stop for a terminal section", async () => {
+  const f = await fixture({ claims: (index) => index === 0 });
+  try {
+    await f.replace();
+    const successor = f.workers[1]!;
+    const transport = successor.request.runtimeProcess!;
+    const guest = f.client(transport);
+    expect(guest.service.started()).toBe(true);
+    successor.emit({ type: "phase", name: "worker-start", duration: 0 });
+    const state = workerProcessState(transport);
+    expect(enterTerminalSection(state)).toBe(true);
+    let held = true;
+    try {
+      const record = f.table.require(f.pid);
+      f.supervisor.kill(f.pid, 9);
+      await Bun.sleep(20);
+      expect(successor.stops).toBe(0);
+      expect(record.result).toBeNull();
+      held = false;
+      leaveTerminalSection(state, transport.directory);
+      await until(() => record.result !== null);
+      await record.stopping?.complete;
+      expect(successor.stops).toBe(1);
+    } finally {
+      if (held) leaveTerminalSection(state, transport.directory);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+// The filesystem identity nested in the bootstrap's transport counts sections on the same word
+// as its connection, so a section entered through it claims the image like any other reader.
+test("a never-reported successor in a section of its transport's nested filesystem identity keeps the fenced stop", async () => {
+  let joining = false;
+  let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joining = true;
+      return waitForVfsQuiescence(identity);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const nested = (successor.request.runtimeProcess!.data as { filesystem: VfsIdentity })
+      .filesystem;
+    expect(nested.sections).toBe(successor.request.filesystem.sections);
+    const section = new FilesystemSection(nested);
+    section.enter();
+    let held = true;
+    try {
+      const record = f.table.require(f.pid);
+      const reaped = f.reaped.length;
+      f.supervisor.kill(f.pid, 9);
+      await until(() => joining || successor!.stops > 0);
+      await Bun.sleep(20);
+      expect(successor.stops).toBe(0);
+      held = false;
+      section.exit();
+      await until(() => record.result !== null);
+      await record.stopping?.complete;
+      expect(successor.stops).toBe(1);
+      expect(f.reaped.length).toBe(reaped);
+    } finally {
+      if (held) section.exit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+// Each object the bootstrap carries that holds shared memory directly is an identity, handle
+// or token over shared counters, so the broker publishes every one with the image's claim.
+test("every identity, handle and token a successor's bootstrap carries holds its image's claim", async () => {
+  const f = await fixture();
+  try {
+    const [reader, writer] = f.caller.host.createPipe();
+    const fd = f.caller.fds.open(writer, 0n, 0n);
+    await f.flush(f.pid);
+    await f.replace(request({ fds: [{ parent: fd, child: 7 }] }));
+    const bootstrap = f.workers[1]!.request;
+    const claim = bootstrap.runtimeProcess!.bootstrapClaim!;
+    expect(claim).toBeInstanceOf(SharedArrayBuffer);
+    const unclaimed: string[] = [];
+    // User metadata in `data` is not a capability, and the outcome's cells are read only
+    // through the stamped outcome itself.
+    const opaque = (path: string) =>
+      path.startsWith("outcome.") ||
+      (/^runtimeProcess\.data\.[^.]+/.test(path) &&
+        !/^runtimeProcess\.data\.(filesystem|pipeRegistry)(\.|$)/.test(path));
+    const visit = (value: unknown, path: string): void => {
+      if (opaque(path)) return;
+      if (Array.isArray(value)) {
+        for (const [index, item] of value.entries()) visit(item, `${path}[${index}]`);
+        return;
+      }
+      if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype)
+        return;
+      const entries = Object.entries(value);
+      const shared = entries.some(([, field]) => field instanceof SharedArrayBuffer);
+      if (shared && (value as { bootstrapClaim?: unknown }).bootstrapClaim !== claim)
+        unclaimed.push(path);
+      for (const [key, field] of entries) visit(field, `${path}.${key}`);
+    };
+    for (const key of ["filesystem", "runtimeProcess", "outcome", "startupStderr"] as const)
+      visit(bootstrap[key], key);
+    expect(unclaimed).toEqual([]);
+    const data = bootstrap.runtimeProcess!.data as {
+      filesystem: VfsIdentity;
+      pipeRegistry: { bootstrapClaim?: SharedArrayBuffer };
+    };
+    expect(data.filesystem.bootstrapClaim).toBe(claim);
+    expect(data.pipeRegistry.bootstrapClaim).toBe(claim);
+    const token = bootstrap.runtimeProcess!.resources.find(
+      (resource) => (resource as { kind?: string }).kind === "pipe",
+    ) as { endpoint: { bootstrapClaim?: SharedArrayBuffer } };
+    expect(token.endpoint.bootstrapClaim).toBe(claim);
+    f.caller.fds.close(7);
+    reader.close();
+  } finally {
+    await f.close();
+  }
+});
+
+// The broker claims only its own capability records. User spawn metadata beside them reaches
+// the successor as it was given: cycles, shared references and its own fields intact.
+test("an exec successor's user spawn metadata is published unchanged beside its claimed records", async () => {
+  const shared = { label: "shared" };
+  const cyclic: Record<string, unknown> = { shared };
+  cyclic.self = cyclic;
+  const index = new Map([["entry", shared]]);
+  const userClaim = new SharedArrayBuffer(4);
+  const metadata = { cyclic, again: shared, index, bootstrapClaim: userClaim };
+  const f = await fixture({ execData: () => metadata });
+  try {
+    await f.replace();
+    const bootstrap = f.workers[1]!.request;
+    const data = bootstrap.runtimeProcess!.data as typeof metadata & {
+      filesystem: VfsIdentity;
+      pipeRegistry: { bootstrapClaim?: SharedArrayBuffer };
+    };
+    expect(data.cyclic).toBe(cyclic);
+    expect(data.cyclic.self).toBe(cyclic);
+    expect(data.again).toBe(shared);
+    expect(data.index).toBe(index);
+    expect(data.index.get("entry")).toBe(shared);
+    expect(data.bootstrapClaim).toBe(userClaim);
+    expect(Object.keys(shared)).toEqual(["label"]);
+    const claim = bootstrap.runtimeProcess!.bootstrapClaim!;
+    expect(claim).not.toBe(userClaim);
+    expect(data.filesystem.bootstrapClaim).toBe(claim);
+    expect(data.pipeRegistry.bootstrapClaim).toBe(claim);
+    // The real publication structured-clones the request; the cycle and sharing survive it.
+    const cloned = structuredClone(data);
+    expect(cloned.cyclic.self).toBe(cloned.cyclic);
+    expect(cloned.cyclic.shared).toBe(cloned.again);
+  } finally {
+    await f.close();
+  }
+});
+
+// The reap path never joins sections, so the fence completes even for an abandoned one, and
+// the dispose that revokes every process afterwards does not undo the reap.
+test("a retired successor's filesystem identity is reaped without joining its sections", async () => {
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce: (identity) => waitForVfsQuiescence(identity),
+  });
+  try {
+    await f.replace();
+    const identity = f.workers[1]!.request.filesystem;
+    // The bootstrap's own identity would claim the image, so model the abandoned section, as
+    // a crashed Worker leaves it, through a claim-free view of the same section count.
+    new FilesystemSection({ ...identity, bootstrapClaim: undefined }).enter();
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(f.workers[1]!.stops).toBe(1);
+    expect(f.reaped.length).toBe(reaped + 1);
+    expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(1);
+    expect(Atomics.load(new Int32Array(identity.revocations.at(-1)!), 0)).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
+
 for (const failure of ["worker-error", "cleanup-error"] as const)
   test(`${failure} before replaced selects 126 and settles native return`, async () => {
     const f = await fixture();
@@ -776,10 +1193,18 @@ test("exec resets handlers, preserves ignore and applies a pending terminating s
     expect(signalDisposition(record.signalState, 12)).toBe(SignalDisposition.IGNORE);
     setSignalDisposition(record.signalState, 15, SignalDisposition.HANDLE, record.interrupt);
     f.supervisor.kill(f.pid, 15);
+    const source = workerProcessState(f.broker.transportFor(f.pid)!);
     await f.stage();
     await until(() => record.result !== null);
     expect(record.result).toMatchObject({ kind: "signaled", code: 15 });
     expect(f.workers.length).toBe(2);
+    // The signal lands after the commit: the source's admission stays closed and the second
+    // successor is rolled back unpublished.
+    expect(controlLoad(source.imageAdmission)).toBe(-2);
+    expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual([
+      [0, 1],
+      [1, 0],
+    ]);
   } finally {
     await f.close();
   }
@@ -922,7 +1347,11 @@ for (const phase of ["in-flight", "resolving"] as const)
       await record.stopping?.complete;
       expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
       expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
-      expect(f.reaped).toHaveLength(1);
+      // Cancelled before the page took the request, nothing was staged; cancelled while the
+      // target resolved, the staged successor rolls back once and is never published.
+      expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual(
+        phase === "in-flight" ? [] : [[1, 0]],
+      );
       loading.resolve(module);
       await Promise.resolve();
       expect(f.workers).toHaveLength(1);
@@ -933,7 +1362,7 @@ for (const phase of ["in-flight", "resolving"] as const)
     }
   });
 
-test("an export failure before post closes only exported successor lifetimes", async () => {
+test("an export failure before post leaves the source's descriptors untouched", async () => {
   const f = await fixture();
   try {
     const [reader, writer] = f.caller.host.createPipe();
@@ -944,19 +1373,7 @@ test("an export failure before post closes only exported successor lifetimes", a
       0n,
     );
     await f.flush(f.pid);
-    const prepare = f.caller.service.options.prepareExec!;
-    let cancelled = 0,
-      released = 0,
-      posted = 0;
-    f.caller.service.options.prepareExec = (pid) => ({
-      ...prepare(pid),
-      cancel() {
-        cancelled++;
-      },
-      release() {
-        released++;
-      },
-    });
+    let posted = 0;
     f.caller.service.options.postMessage = () => {
       posted++;
     };
@@ -971,7 +1388,8 @@ test("an export failure before post closes only exported successor lifetimes", a
         }),
       ),
     ).toThrow();
-    expect([cancelled, released, posted]).toEqual([1, 1, 0]);
+    expect(posted).toBe(0);
+    expect(f.successors).toEqual([]);
     expect(writer.tryWrite([new Uint8Array([7])])).toBe(1);
     expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
     expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
@@ -1023,6 +1441,7 @@ test("generation 2 terminal sections are joined by the next handoff and final qu
     leaveTerminalSection(state, transport.directory);
     held = false;
     await until(() => f.workers.length === 3);
+    // The successor handled its own bootstrap before it enters a section.
     transport = f.workers[2]!.request.runtimeProcess!;
     state = workerProcessState(transport);
     held = enterTerminalSection(state);
@@ -1581,8 +2000,8 @@ test("postcommit old-image threads are rejected and successor admission reopens"
   try {
     const old = f.caller.service;
     expect((await f.stage()).result).toBe(0);
-    const rollback = f.table.require(f.pid).replacement!.admission!.rollback;
-    rollback();
+    // The signal reset commits the exec and drops the precommit rollback with it.
+    expect(f.table.require(f.pid).replacement!.admission).toBeUndefined();
     expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(-1);
     expect(() => old.spawn(f.pid, { ...request(), job: -1, processKind: "thread" })).toThrow(
       expect.objectContaining({ errno: ProcessErrno.SRCH }),
@@ -1593,7 +2012,6 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     f.workers[0]!.emit({ type: "replaced" });
     await until(() => f.workers.length === 2);
     const successor = f.client(f.workers[1]!.request.runtimeProcess!);
-    rollback();
     expect(
       controlLoad(workerProcessState(f.workers[1]!.request.runtimeProcess!).imageAdmission),
     ).toBe(2);

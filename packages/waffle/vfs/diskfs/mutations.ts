@@ -1,5 +1,6 @@
 import { bytesEqual, validateEntryName } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { isDirectoryAncestor } from "../parent-chain.js";
 import { assertUnsealedDirectory, assertUnsealedForContent } from "../permissions.js";
 import {
   BLOCK_SIZE,
@@ -394,7 +395,10 @@ async function applyRename(
     return { mutationSeq: host.currentMutationSeq(), inode: host.toRecord(node), noMutation: true };
   }
   const srcNode = await host.requireInode(srcEntry.targetIno);
-  if (srcNode.kind === "directory" && (await isAncestor(host, srcNode.ino, toParent.ino))) {
+  if (
+    srcNode.kind === "directory" &&
+    (await isDirectoryAncestor(host, srcNode.ino, toParent.ino))
+  ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own descendant");
   }
   const replacedRecord = dstEntry
@@ -478,10 +482,16 @@ async function applyRenameExchange(
 ): Promise<AppliedMutation> {
   const srcNode = await host.requireInode(srcIno);
   const dstNode = await host.requireInode(dstIno);
-  if (srcNode.kind === "directory" && (await isAncestor(host, srcNode.ino, toParent.ino))) {
+  if (
+    srcNode.kind === "directory" &&
+    (await isDirectoryAncestor(host, srcNode.ino, toParent.ino))
+  ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
   }
-  if (dstNode.kind === "directory" && (await isAncestor(host, dstNode.ino, fromParent.ino))) {
+  if (
+    dstNode.kind === "directory" &&
+    (await isDirectoryAncestor(host, dstNode.ino, fromParent.ino))
+  ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
   }
   const now = nowNs();
@@ -566,22 +576,6 @@ async function touchParentsAndNode(
   node.ctimeNs = now;
   node.metadataVersion++;
   await host.putInode(node);
-}
-
-async function isAncestor(
-  host: DiskfsMutationHost,
-  possibleAncestor: InodeId,
-  descendant: InodeId,
-): Promise<boolean> {
-  let cur: InodeId | undefined = descendant;
-  const seen = new Set<InodeId>();
-  while (cur !== undefined && !seen.has(cur)) {
-    if (cur === possibleAncestor) return true;
-    seen.add(cur);
-    const parent = await host.getDirectoryParent(cur);
-    cur = parent?.parent;
-  }
-  return false;
 }
 
 async function applyWrite(

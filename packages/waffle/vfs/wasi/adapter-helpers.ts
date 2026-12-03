@@ -7,8 +7,6 @@ import {
   F_RDLCK,
   F_WRLCK,
   F_UNLCK,
-  type CooperativePath,
-  type CooperativeResolveOptions,
 } from "../../core/filesystem.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
@@ -79,24 +77,6 @@ export function mapErrno(err: unknown): number {
 export function lockErrno(err: unknown): number {
   if (err instanceof ExecutionUnwind) throw err;
   return mapErrno(err);
-}
-
-export function matchCooperativeSpecial(
-  norm: string,
-  options: CooperativeResolveOptions,
-): CooperativePath | null {
-  if (norm === "/dev/null") return { kind: "null" };
-  if (norm === "/etc/machine-id" && options.machineId) return { kind: "machine-id" };
-  if (options.expectedAlias === null) return null;
-  let prefix = "";
-  if (norm.startsWith("/dev/fd/")) prefix = "/dev/fd/";
-  else if (norm.startsWith("/proc/self/fd/")) prefix = "/proc/self/fd/";
-  if (!prefix) return null;
-  const tail = norm.slice(prefix.length);
-  if (!/^\d+$/.test(tail)) return null;
-  const fd = Number(tail);
-  if (!Number.isSafeInteger(fd) || fd !== options.expectedAlias) return null;
-  return { kind: "alias", logical: fd };
 }
 
 export function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {

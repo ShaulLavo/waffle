@@ -5,6 +5,7 @@ import {
   type WatchBatch,
 } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
@@ -124,6 +125,8 @@ export interface VfsIdentity {
   readonly allocator: SharedArrayBuffer;
   readonly caller: CallerContext;
   readonly machineId?: string;
+  /** The Worker image's claim word on a bootstrap's own connection; see bootstrap-claim. */
+  readonly bootstrapClaim?: SharedArrayBuffer;
 }
 
 /**
@@ -253,6 +256,8 @@ export function createSiblingVfsIdentity(
     allocator: parent.allocator,
     caller: parent.caller,
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
+    // It shares the parent's section count, so it carries the parent image's claim.
+    ...(parent.bootstrapClaim !== undefined ? { bootstrapClaim: parent.bootstrapClaim } : {}),
   };
 }
 
@@ -275,9 +280,8 @@ export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
 /** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
 export function revokeVfsIdentity(identity: VfsIdentity): void {
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
-  if (ownRevocation) {
-    Atomics.store(new Int32Array(ownRevocation), 0, 1);
-  }
+  // A later revoke must never undo a reap: quiescence would then join abandoned sections.
+  if (ownRevocation) Atomics.compareExchange(new Int32Array(ownRevocation), 0, 0, 1);
   const states = new Int32Array(identity.ownerStates);
   if (identity.owner < states.length) {
     Atomics.store(states, identity.owner, 2);
@@ -354,6 +358,9 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   private disposed = false;
 
   constructor(connection: VfsConnection) {
+    // A bootstrap's own connection opens nothing once the broker retired its Worker image.
+    if (!claimBootstrap(connection))
+      throw new FilesystemError(11, "Filesystem image was retired before it started");
     const guest = new VfsGuestClient({
       laneId: connection.laneId,
       sab: connection.sab,

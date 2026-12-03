@@ -48,6 +48,7 @@ import {
   createRootedHandle,
   followPublishFinalSymlinks,
   openFusedRevisionStream,
+  rootSymlinkPolicy,
   type FusedReadStream,
   type RootedHost,
   type RootedPublishContext,
@@ -305,16 +306,15 @@ export class VfsEngine {
     const resolved = await this.resolveExisting(encodeBytePath(path), {
       ...this.unconfinedPolicy(root, caller, true, cwd),
       allowMagicLinks: false,
-      absoluteSymlinks: options.absoluteSymlinks ?? "in-root",
+      absoluteSymlinks: rootSymlinkPolicy(options),
     });
     if (resolved.inode.kind !== "directory") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
-    const binding = options.binding ?? "entry";
     const anchors = await retainAndVerifyRootDirectory({
       mount: resolved.mount,
       inode: resolved.inode.ino,
-      binding,
+      binding: options.binding ?? "entry",
       caller,
       retainMountRef: (id) => this.retainMountRef(id),
       releaseMountRef: (id) => this.releaseMountRef(id),
@@ -325,7 +325,7 @@ export class VfsEngine {
       this.toRootedMountView(resolved.mount),
       resolved.inode.ino,
       anchors,
-      options.absoluteSymlinks ?? "in-root",
+      rootSymlinkPolicy(options),
       caller,
       ownerToken,
     );
@@ -611,7 +611,7 @@ export class VfsEngine {
         ? await followPublishFinalSymlinks(
             { ...initial, driver: initial.mount.driver },
             reg.caller,
-            policy.absoluteSymlinks === "in-root" ? "in-root" : "reject",
+            reg.absoluteSymlinks,
             async (cur, nextPath) => {
               const res = await this.resolveParentAndLeaf(nextPath, {
                 ...policy,
@@ -780,7 +780,7 @@ export class VfsEngine {
     rootInode: InodeId,
     caller: CallerContext,
     followFinal: boolean,
-    absoluteSymlinks: "in-root" | "reject" | "reject-eperm",
+    absoluteSymlinks: ResolvePolicy["absoluteSymlinks"],
     confineToMount = true,
   ): ResolvePolicy {
     return {
@@ -906,7 +906,7 @@ export class VfsEngine {
       get detached() {
         return mount.detached;
       },
-      isCoveredBackingDir: (ino: InodeId) => mount.driverRef.coveredInodes.has(ino),
+      coveredBackingDirs: mount.driverRef.coveredInodes,
       hasViewChildMount: (ino: InodeId) => mount.children.has(ino),
     };
   }
@@ -1115,7 +1115,7 @@ export class VfsEngine {
     readonly requireDir: boolean;
   }> {
     const link = await curMount.driver.readlink(policy.caller, symlinkIno);
-    if (link.magicLink) rejectMagicSymlink(policy.allowMagicLinks);
+    if (link.magicLink) rejectMagicSymlink(policy);
     const { nextMount, nextInode, trailingSlash } = applySymlinkTarget(
       link.target,
       curMount,

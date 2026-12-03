@@ -24,6 +24,7 @@ import {
 } from "../../proc/node-wasi.js";
 import { createWorkerProcessTransport, WorkerProcessClient } from "../../proc/worker-client.js";
 import { WorkerPipeBroker, WorkerPipeHost } from "../../proc/worker-pipes.js";
+import { preview1CommandModule as guest } from "./preview1-command.js";
 
 function isPipeEndpointHandle(value: unknown): value is PipeEndpointHandle {
   if (typeof value !== "object" || value === null) return false;
@@ -43,12 +44,6 @@ function isPipeEndpointHandle(value: unknown): value is PipeEndpointHandle {
   });
 }
 
-const guest = new WebAssembly.Module(
-  new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-  ]),
-);
 type WasiCall = (...args: (number | bigint)[]) => number;
 
 function fixture(root: string) {

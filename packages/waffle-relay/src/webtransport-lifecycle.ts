@@ -18,6 +18,8 @@ export interface RotationTestDependencies {
 export interface ManagedEndpoint {
   readonly ready: Promise<unknown>;
   readonly closed: Promise<unknown>;
+  /** The bound UDP port. Valid once `ready` has resolved. */
+  port(): number;
   start(): void;
   fence(reason: "shutdown" | "certificate-rotation", budget?: LifecycleBudget): void;
   stop(budget: LifecycleBudget): Promise<void>;
@@ -63,7 +65,7 @@ interface LifecycleOptions {
     record: Pick<EndpointRecord, "generation" | "certificate">,
     live: () => boolean,
   ) => ManagedEndpoint;
-  readonly discovery: (certificate: CertificateMaterial) => TcpDiscovery;
+  readonly discovery: (certificate: CertificateMaterial, port: number) => TcpDiscovery;
   readonly onEndpointFailure?: (failure: EndpointFailure) => void | Promise<void>;
   readonly log: (event: Record<string, unknown>) => void;
 }
@@ -107,7 +109,7 @@ export class WebTransportLifecycle {
   discovery(): TcpDiscovery | null {
     this.check();
     if (this.state !== "serving" || !this.current?.open) return null;
-    return this.options.discovery(this.current.certificate);
+    return this.options.discovery(this.current.certificate, this.current.endpoint.port());
   }
   status() {
     this.check();
@@ -122,6 +124,8 @@ export class WebTransportLifecycle {
     };
   }
   closeBudget(): LifecycleBudget {
+    // Once closed, nothing is left under the old deadline: each later attempt bounds itself.
+    if (this.state === "closed") return new LifecycleBudget(this.dependencies.monotonicNow);
     this.terminalBudget ??= this.budget ?? new LifecycleBudget(this.dependencies.monotonicNow);
     return this.terminalBudget;
   }
@@ -130,20 +134,36 @@ export class WebTransportLifecycle {
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    this.terminal = true;
-    this.cancelSchedule();
-    const budget = this.closeBudget();
-    this.fence("shutdown", budget);
-    budget.abort.abort(new Error("WebTransport closed"));
-    const cleanup = this.operation ? this.operation.catch(() => {}) : this.cleanupOwned(budget);
-    this.closing = cleanup.then(
-      () => this.assertClosed(),
-      (error: unknown) => {
-        this.setState("failed");
-        throw this.retainCleanupFailure(error);
-      },
-    );
-    return this.closing;
+    // Published before anything runs: fencing and aborting can call back into close().
+    const closing = Promise.withResolvers<void>();
+    this.closing = closing.promise;
+    // A failed attempt takes its deadline with it, and the next call tries again.
+    void closing.promise.catch(() => {
+      this.closing = undefined;
+      this.terminalBudget = undefined;
+    });
+    closing.resolve(this.closeOwned());
+    return closing.promise;
+  }
+  /** Joins a rotation in flight, however far it got, then closes every endpoint still owned. */
+  private async closeOwned(): Promise<void> {
+    try {
+      this.terminal = true;
+      this.cancelSchedule();
+      // This attempt judges what is owned now, not what an earlier cleanup could not finish.
+      this.cleanupFailure = undefined;
+      const budget = this.closeBudget();
+      this.fence("shutdown", budget);
+      budget.abort.abort(new Error("WebTransport closed"));
+      // A caller inside a rotation's own report runs before that rotation is recorded or done.
+      await Promise.resolve();
+      await this.operation?.catch(() => {});
+      await this.cleanupOwned(budget);
+      this.assertClosed();
+    } catch (error) {
+      this.setState("failed");
+      throw this.retainCleanupFailure(error);
+    }
   }
   private check(): void {
     if (this.terminal || this.fatal || this.state !== "serving" || !this.current) return;
@@ -309,10 +329,11 @@ export class WebTransportLifecycle {
     const stopped = (record.stopping ??= record.endpoint.stop(budget));
     void stopped.then(
       () => this.owned.delete(record),
-      () => {},
+      () => {
+        record.stopping = undefined;
+      },
     );
     await budget.cleanup(stopped);
-    this.owned.delete(record);
   }
   private retainCleanupFailure(error: unknown): Error {
     this.cleanupFailure ??= new Error(
@@ -322,10 +343,8 @@ export class WebTransportLifecycle {
     return this.cleanupFailure;
   }
   private assertClosed(): void {
-    if (this.cleanupFailure || this.generationWork || this.owned.size) {
-      this.setState("failed");
-      throw this.retainCleanupFailure(new Error("WebTransport cleanup is unsettled"));
-    }
+    if (this.cleanupFailure || this.generationWork || this.owned.size)
+      throw new Error("WebTransport cleanup is unsettled");
     this.setState("closed");
   }
   private validate(certificate: CertificateMaterial): void {

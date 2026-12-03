@@ -65,6 +65,27 @@ export function createNodeServer(
     }
   });
   let closing: Promise<void> | undefined;
+  // `server.listening` drops before the close callback runs, so only this promise confirms it.
+  let listener: Promise<void> | undefined;
+  const closeListener = () => {
+    if (server.listening)
+      listener = new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    return listener ?? Promise.resolve();
+  };
+  // The latest attempt's TCP cleanup, which holds that attempt's deadline until it settles.
+  let tcpCleanup: Promise<unknown> | undefined;
+  const attemptClose = () => {
+    const budget = tcp?.closeBudget();
+    tcp?.revoke();
+    for (const socket of disabledUpgrades) socket.destroy();
+    const stopped = shutdown(relay, server, closeListener);
+    const closed = tcp?.close();
+    tcpCleanup = closed?.catch(() => {});
+    const joined = Promise.all([stopped, closed]);
+    return budget ? budget.cleanup(joined) : joined;
+  };
   return Object.freeze({
     server,
     relay,
@@ -77,13 +98,14 @@ export function createNodeServer(
       if (closing) return closing;
       const completion = Promise.withResolvers<void>();
       closing = completion.promise;
-      const budget = tcp?.closeBudget();
-      tcp?.revoke();
-      for (const socket of disabledUpgrades) socket.destroy();
-      const joined = Promise.all([shutdown(relay, server), tcp?.close()]);
-      void (budget ? budget.cleanup(joined) : joined).then(
+      // A retry joins what the failed attempt left, then takes a deadline of its own.
+      const attempt = tcpCleanup ? tcpCleanup.then(attemptClose) : attemptClose();
+      void attempt.then(
         () => completion.resolve(),
-        completion.reject,
+        (error: unknown) => {
+          closing = undefined;
+          completion.reject(error);
+        },
       );
       return closing;
     },
@@ -93,16 +115,11 @@ export function createNodeServer(
 async function shutdown(
   relay: ReturnType<typeof createRelayHandler>,
   server: Server,
+  closeListener: () => Promise<void>,
 ): Promise<void> {
   relay.revoke();
   server.closeIdleConnections();
-  const closed = new Promise<void>((resolve, reject) => {
-    if (!server.listening) {
-      resolve();
-      return;
-    }
-    server.close((error) => (error ? reject(error) : resolve()));
-  });
+  const closed = closeListener();
   server.closeAllConnections();
   await relay.close();
   await closed;

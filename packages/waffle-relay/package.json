@@ -1,6 +1,6 @@
 {
   "name": "@waffle-os/relay",
-  "version": "0.0.170",
+  "version": "0.0.172",
   "description": "Optional authenticated HTTP and TCP relay for Waffle runtimes.",
   "license": "MIT",
   "repository": {
@@ -72,6 +72,7 @@
     "prepack": "bun run build",
     "pack:check": "bun scripts/pack-check.ts",
     "size": "bun scripts/size.ts",
+    "server:build": "bun scripts/build-server.ts",
     "test:worker": "bun scripts/test-worker.ts",
     "test:install": "bun scripts/install-check.ts"
   },

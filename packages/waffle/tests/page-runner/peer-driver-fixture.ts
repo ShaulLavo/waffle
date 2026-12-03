@@ -129,11 +129,9 @@ class PeerDocument {
     );
   }
   private async pollRetirement(): Promise<void> {
-    const url = new URL(this.url);
-    const response = await fetch(
-      `${url.origin}/retire?run=${String(this.config.run)}&doc=${this.reporter.observation.doc}`,
+    const command = await this.reporter.control(
+      `/retire?run=${String(this.config.run)}&doc=${this.reporter.observation.doc}`,
     );
-    const command = await this.reporter.hostReply(response);
     if (command.kind === "cancelled") {
       clearInterval(this.retiring);
       return;

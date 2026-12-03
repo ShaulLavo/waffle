@@ -28,6 +28,29 @@ in one runtime, including a memory root, share a 512 MiB budget. A write past it
 OPFS work runs in a second worker, the OPFS I/O worker, so synchronous access handles never block
 the kernel worker's turn.
 
+## Rooted filesystems
+
+`runtime.filesystem.root(path, options)` returns a `RootedFilesystem` confined to one directory
+of one mount. `..` stops at the root, and a path that would cross into another mount fails with
+`EXDEV`. Symlinks are followed inside the root by default. Two options tighten that:
+
+| Option             | Effect                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `absoluteSymlinks` | `"reject"` refuses a link whose target is absolute with `EACCES`. The default `"in-root"` resolves it from the root. |
+| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.  |
+
+Under `symlinks: "reject"`, calls that act on a final link itself still work: `stat` with
+`follow: false`, `readlink`, `rename` and `unlink`.
+
+`unlink(path, { recursive: true })` removes a file, a link or a whole directory tree, like
+`rm -rf`, but it never follows a link. A link inside the tree is removed and its target is left
+alone, and a link earlier in `path` fails with `ELOOP`. It returns `false` when nothing is there,
+including when a parent is missing, and fails with `EBUSY`, before removing anything, when a mount
+sits anywhere inside the tree. It needs no free space, so it can empty a full tmpfs. Like `rm -rf`,
+it removes an empty directory the caller cannot read, as `rmdir` would. Another error, such as
+`EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
+not reached yet.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For IndexedDB, the kernel worker takes
@@ -63,6 +86,29 @@ doorbell and waits with `Atomics.wait` until the reply lands. Larger reads and w
 
 The page's own calls, such as `runtime.filesystem.writeFile`, go to the same worker as
 asynchronous messages.
+
+## Unit tests without a browser
+
+`@waffle-os/runtime/testing/filesystem` runs the production kernel host and page client in the
+test process, joined by a `MessageChannel`, so Bun and Node unit tests get the same rooted
+filesystems, handles, watches and errno codes as a runtime, with no browser or Worker.
+
+```ts
+import { Errno } from "@waffle-os/runtime";
+import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
+
+const fs = await createTestFilesystem({ storage: "disk" });
+const project = await fs.root("/");
+await project.mkdir("src");
+await project.mkdir("src").catch((error) => error.errno === Errno.EEXIST); // true
+await fs.dispose();
+```
+
+`root`, `sync` and `reconcile` match `runtime.filesystem`. `storage: "memory"`, the default, mounts
+tmpfs at `/` with a 64 MiB budget you can change with `maxBytes`. `storage: "disk"` mounts diskfs
+over an in-memory disk, the format IndexedDB and OPFS workspaces use, so `durability: "durable"`
+publications return receipts. `dispose()` tears the kernel down as `runtime.dispose()` does. The
+runtime and the kernel worker never import this module.
 
 ## Virtual `/etc/machine-id`
 

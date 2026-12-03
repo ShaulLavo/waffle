@@ -28,6 +28,17 @@ export interface SpawnPlan {
   readonly command: string;
   readonly args: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
+  /** Runs once the process has exited, however it stopped (a container left by a killed CLI). */
+  readonly cleanup?: () => void;
+  /** Delivers a signal to the server itself when `command` is a wrapper such as a container CLI. */
+  readonly signal?: (name: NodeJS.Signals) => void;
+  /** Maps the wrapper's exit to the server's own. */
+  readonly status?: (exit: ExitStatus) => ExitStatus;
+}
+
+export interface ExitStatus {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
 }
 
 export interface Launcher {
@@ -118,9 +129,14 @@ export function scratchRoot(): string {
 const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
-export async function launch(spec: ServerSpec): Promise<RunningServer> {
+export function launch(spec: ServerSpec): Promise<RunningServer> {
+  return launchWith(spec, launcherFor(serverRole().server));
+}
+
+/** `launch` with a given launcher (meta tests use stub launchers). */
+export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<RunningServer> {
   refuseLate("server");
-  const kind = serverRole().server;
+  const kind = launcher.kind;
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-"));
   const secret = spec.tokenSecret ?? randomBytes(32).toString("hex");
   const issuerCredential = spec.issuer ? `issuer-${randomBytes(24).toString("hex")}` : undefined;
@@ -140,7 +156,7 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
       ...(spec.webtransport
         ? {
             webtransport: {
-              bind: { host: "127.0.0.1", port: kind === "native" ? 0 : await freeUdpPort() },
+              bind: { host: "127.0.0.1", port: 0 },
               ...(typeof spec.webtransport === "object"
                 ? { rotationMs: spec.webtransport.rotationMs }
                 : {}),
@@ -150,13 +166,13 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
     },
     diagnostics: { host: "127.0.0.1", port: 0 },
   };
-  const plan = launcherFor(kind).plan(config, scratch);
+  const plan = launcher.plan(config, scratch);
   const child = spawn(plan.command, plan.args, {
     // stdin stays open for the server's lifetime so the TypeScript wrapper can exit with its harness.
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
-  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential);
+  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan);
 }
 
 /** Kills the servers `owner` left running (all servers without an owner) and names them. */
@@ -173,7 +189,10 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
+  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status">,
 ): Promise<RunningServer> {
+  const cleanup = plan.cleanup ?? (() => {});
+  const deliver = plan.signal ?? ((name: NodeJS.Signals) => void child.kill(name));
   const logs: LogEvent[] = [];
   let out = "";
   let err = "";
@@ -181,11 +200,12 @@ function attach(
   const readyLine = Promise.withResolvers<ReadyLine>();
   // A server created after its row ended is killed at registration, before anyone awaits this.
   void readyLine.promise.catch(() => {});
+  const status = plan.status ?? ((exit: ExitStatus) => exit);
   // The server process's own exit, and the end of its output: `close` fires once every pipe it
   // shared has closed, so a stopped server's log is complete. A process it started can hold the
   // pipes past its exit, so the two are waited for, and bounded, apart.
   const exited = new Promise<ExitStatus>((resolve) =>
-    child.once("exit", (code, signal) => resolve({ code, signal })),
+    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
   );
   const drained = new Promise<true>((resolve) => child.once("close", () => resolve(true)));
   void exited.then((status) =>
@@ -270,17 +290,32 @@ function attach(
       }
     },
     signal(name: NodeJS.Signals) {
-      child.kill(name);
+      deliver(name);
     },
     stop(signal: NodeJS.Signals = "SIGTERM", expected: ExitStatus = cleanExit(signal)) {
       stopped ??= (async () => {
         clearTimeout(timer);
         running.delete(server);
+        // Cleanup runs however the stop ended, and its own failure is reported with the stop's.
+        let status: ExitStatus | undefined;
+        const failures: unknown[] = [];
         try {
-          return await settle(signal, expected);
-        } finally {
-          rmSync(scratch, { recursive: true, force: true });
+          status = await settle(signal, expected);
+        } catch (error) {
+          failures.push(error);
         }
+        try {
+          cleanup();
+        } catch (error) {
+          failures.push(error);
+        }
+        rmSync(scratch, { recursive: true, force: true });
+        if (!status || failures.length)
+          throw failures.length === 1
+            ? failures[0]
+            : new AggregateError(failures, "server stop failed");
+        if (server.ready) await portsReleased(server.ready);
+        return status;
       })();
       return stopped;
     },
@@ -295,13 +330,27 @@ function attach(
       `server output not drained within ${DRAIN_MS} ms of its exit: a process it started holds its pipes`,
     );
   }
+  /** Kills the process, then waits for its exit and output under their caps. */
+  async function kill(): Promise<boolean> {
+    child.kill("SIGKILL");
+    const killed = await within(exited, KILL_MS);
+    await drain().catch(() => {});
+    return Boolean(killed);
+  }
+  /**
+   * Delivers `signal` and waits for the exit under the stop cap and the output under its own. A
+   * failed delivery or a hang kills the process. Returns the exit status when it is `expected`.
+   */
   async function settle(signal: NodeJS.Signals, expected: ExitStatus): Promise<ExitStatus> {
-    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    try {
+      if (child.exitCode === null && child.signalCode === null) deliver(signal);
+    } catch (error) {
+      await kill();
+      throw error;
+    }
     const status = await within(exited, STOP_MS);
     if (!status) {
-      child.kill("SIGKILL");
-      const killed = await within(exited, KILL_MS);
-      await drain().catch(() => {});
+      const killed = await kill();
       throw new Error(
         `server did not exit within ${STOP_MS} ms of ${signal}${killed ? "" : `, nor within ${KILL_MS} ms of SIGKILL`}`,
       );
@@ -311,7 +360,6 @@ function attach(
       throw new Error(
         `server stopped with ${signal} ended ${status.signal ? `by ${status.signal}` : `with exit ${status.code}`}`,
       );
-    if (server.ready) await portsReleased(server.ready);
     return status;
   }
   running.add(server);
@@ -357,17 +405,6 @@ async function bindUdp(host: string, port: number): Promise<void> {
       );
       socket.bind(port, host, () => resolve());
     });
-  } finally {
-    await new Promise<void>((resolve) => socket.close(() => resolve()));
-  }
-}
-
-/** The TypeScript WebTransport adapter cannot bind port 0 and report it, so its launcher picks one. */
-async function freeUdpPort(): Promise<number> {
-  const socket = createSocket("udp4");
-  try {
-    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
-    return socket.address().port;
   } finally {
     await new Promise<void>((resolve) => socket.close(() => resolve()));
   }
