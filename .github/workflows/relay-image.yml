@@ -28,7 +28,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Require the exact canonical ref and repository
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REPOSITORY" = ShaulLavo/waffle
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       - name: Set the image staging path
@@ -37,16 +41,8 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: "1.4.4"
-      - name: Cache the relay Cargo inputs
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/waffle-relay/server/target
-          key: relay-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/.cargo/config.toml', 'packages/waffle-relay/server/Cargo.toml') }}
-          restore-keys: relay-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/relay-cargo-cache
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, installs Rust 1.98.1
         with:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
@@ -60,22 +56,7 @@ jobs:
         id: image
         run: |
           bun packages/waffle-relay/scripts/stage-server.ts "$STAGE" x86_64-unknown-linux-musl
-          docker buildx create --name relay-image --driver docker-container
-          docker buildx build --builder relay-image --platform linux/amd64 --provenance=false --sbom=false \
-            --build-arg "SOURCE_COMMIT=$GITHUB_SHA" \
-            --output "type=oci,dest=$STAGE/image.tar" \
-            --file packages/waffle-relay/server/Dockerfile "$STAGE/x86_64-unknown-linux-musl"
-          skopeo inspect --raw "oci-archive:$STAGE/image.tar" > "$STAGE/manifest.json"
-          digest=$(skopeo manifest-digest "$STAGE/manifest.json")
-          docker run -d --name relay-smoke-registry -p 127.0.0.1::5000 \
-            docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
-          endpoint=$(docker port relay-smoke-registry 5000/tcp)
-          curl --fail --silent --show-error --retry 5 --retry-connrefused "http://$endpoint/v2/"
-          reference="$endpoint/waffle-relay@$digest"
-          printf 'digest=%s\nreference=%s\n' "$digest" "$reference" >> "$GITHUB_OUTPUT"
-          skopeo copy --dest-tls-verify=false --preserve-digests "oci-archive:$STAGE/image.tar" "docker://$reference"
-          docker pull --platform linux/amd64 "$reference"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$reference")" = "$GITHUB_SHA"
+          bun tools/ci-relay-oci.ts build "$STAGE"
       - name: Run the smoke rows on the image digest
         working-directory: packages/waffle-relay
         env:
@@ -112,11 +93,10 @@ jobs:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           reference="$IMAGE@$DIGEST"
-          skopeo copy --src-no-creds --preserve-digests "docker://$reference" "dir:$STAGE/readback"
-          cmp "$STAGE/manifest.json" "$STAGE/readback/manifest.json"
+          bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"
           printf '%s\n' "$reference" | tee "$STAGE/reference" >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$GITHUB_SHA" > "$STAGE/source"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-image-${{ github.sha }}
           path: |
@@ -126,18 +106,9 @@ jobs:
           if-no-files-found: error
       - name: Remove local publication resources
         if: always() && env.STAGE != ''
-        env:
-          SMOKE_IMAGE: ${{ steps.image.outputs.reference }}
         run: |
-          if [[ -n "$SMOKE_IMAGE" ]] && docker image inspect "$SMOKE_IMAGE" >/dev/null 2>&1; then
-            docker image rm "$SMOKE_IMAGE"
-          fi
-          if docker container inspect relay-smoke-registry >/dev/null 2>&1; then
-            docker rm -fv relay-smoke-registry
-          fi
-          if docker buildx inspect relay-image >/dev/null 2>&1; then
-            docker buildx rm relay-image
-          fi
-          rm -rf "$STAGE"
+          if [[ ! -d "$STAGE" ]]; then exit 0; fi
+          trap 'rm -rf "$STAGE"' EXIT
+          bun tools/ci-relay-oci.ts cleanup "$STAGE"
       - uses: ./.github/actions/save-release-downloads
         if: always() && env.CI_RELEASE_CACHE_INITIAL != ''

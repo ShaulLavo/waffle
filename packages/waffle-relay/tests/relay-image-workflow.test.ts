@@ -1,6 +1,9 @@
 import { YAML } from "bun";
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 interface Step {
   id?: string;
@@ -39,7 +42,20 @@ test("only a dispatch on canonical main can run the image publisher", () => {
     "id-token": "write",
     attestations: "write",
   });
-  expect(publish.steps[0]?.with?.ref).toBe("${{ github.sha }}");
+  const guard = publish.steps[0];
+  expect(guard?.name).toBe("Require the exact canonical ref and repository");
+  expect(publish.steps[1]?.with?.ref).toBe("${{ github.sha }}");
+  for (const [ref, repository, allowed] of [
+    ["refs/heads/main", "ShaulLavo/waffle", true],
+    ["refs/heads/Main", "ShaulLavo/waffle", false],
+    ["refs/heads/main", "fork/waffle", false],
+    ["refs/heads/main", "shaullavo/waffle", false],
+  ] as const) {
+    const result = Bun.spawnSync(["bash", "-e", "-c", String(guard?.run)], {
+      env: { ...process.env, GITHUB_REF: ref, GITHUB_REPOSITORY: repository },
+    });
+    expect(result.exitCode === 0, `${ref} in ${repository}`).toBe(allowed);
+  }
 });
 
 test("smoke and publication use the same manifest digest", () => {
@@ -50,10 +66,8 @@ test("smoke and publication use the same manifest digest", () => {
   const push = index("Push the tested OCI archive by digest");
   const attest = steps.findIndex((step) => step.uses?.startsWith("actions/attest@"));
   const readback = index("Pull anonymously and verify the published digest");
-  expect(steps.filter((step) => step.run?.includes("docker buildx build"))).toHaveLength(1);
-  expect(steps[build]?.run).toContain('skopeo inspect --raw "oci-archive:$STAGE/image.tar"');
-  expect(steps[build]?.run).toContain('reference="$endpoint/waffle-relay@$digest"');
-  expect(steps[build]?.run).toContain('docker pull --platform linux/amd64 "$reference"');
+  expect(steps.filter((step) => step.run?.includes("scripts/stage-server.ts"))).toHaveLength(1);
+  expect(steps[build]?.run).toContain('bun tools/ci-relay-oci.ts build "$STAGE"');
   expect(smoke).toBeGreaterThan(build);
   expect(steps[smoke]?.env?.WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.reference }}");
   expect(steps[smoke]?.run).toContain("bun conformance/run.ts");
@@ -69,9 +83,8 @@ test("smoke and publication use the same manifest digest", () => {
   });
   expect(readback).toBeGreaterThan(attest);
   expect(steps[readback]?.env?.DIGEST).toBe("${{ steps.image.outputs.digest }}");
-  expect(steps[readback]?.run).toContain("skopeo copy --src-no-creds --preserve-digests");
   expect(steps[readback]?.run).toContain(
-    'cmp "$STAGE/manifest.json" "$STAGE/readback/manifest.json"',
+    'bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"',
   );
 });
 
@@ -89,8 +102,104 @@ test("the release packages both architectures after Changesets and verifies befo
   expect(steps[build]?.run).toContain("x86_64-unknown-linux-musl");
   expect(steps[build]?.run).toContain("aarch64-unknown-linux-musl");
   expect(steps[build]?.run).toContain("waffle-relay-dependency-licenses.txt");
+  expect(steps[build]?.run).toContain('sha256sum "$inventory" > "$inventory.sha256"');
   expect(attach).toBeGreaterThan(build);
   expect(steps[attach]?.env?.RELAY_TAG).toBe("${{ steps.relay-release.outputs.tag }}");
   expect(steps[attach]?.run).toContain("sha256sum --check");
   expect(steps[attach]?.run).not.toContain("--clobber");
+});
+
+test("the publisher pins remote actions and all three workflows use the shared relay Cargo cache", () => {
+  const ci = workflow("ci.yml").jobs["relay-server"]!;
+  for (const { steps } of [publish, ci, release])
+    expect(
+      steps.filter((step) => step.uses === "./.github/actions/relay-cargo-cache"),
+    ).toHaveLength(1);
+  for (const { uses } of publish.steps)
+    if (uses && !uses.startsWith("./")) expect(uses).toMatch(/@[a-f0-9]{40}$/);
+  const cache = readFileSync(
+    new URL("../../../.github/actions/relay-cargo-cache/action.yml", import.meta.url),
+    "utf8",
+  );
+  expect(cache).toMatch(/uses: actions\/cache@[a-f0-9]{40}/);
+  expect(cache).toContain("packages/waffle-relay/server/target");
+});
+
+test("relay release retries replace incomplete assets and reject a mismatched completed asset", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-relay-attach-"));
+  try {
+    const assets = join(scratch, "relay-release", "assets");
+    const bin = join(scratch, "bin");
+    mkdirSync(assets, { recursive: true });
+    mkdirSync(bin);
+    const inventory = "waffle-relay-dependency-licenses.txt";
+    const archive = "waffle-relay-x86_64-unknown-linux-musl.tar.gz";
+    const digest = (data: string) => createHash("sha256").update(data).digest("hex");
+
+    for (const [file, data] of [
+      [inventory, "MIT\n"],
+      [archive, "archive bytes"],
+    ] as const) {
+      writeFileSync(join(assets, file), data);
+      writeFileSync(join(assets, `${file}.sha256`), `${digest(data)}  ${file}\n`);
+    }
+
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/bin/sh
+set -eu
+if [ "$*" = "api --paginate --slurp repos/ShaulLavo/waffle/releases/123/assets" ]; then
+  printf '%s' "$REMOTE_ASSETS"
+  exit
+fi
+printf '%s\\n' "$*" >> "$GH_WRITES"
+`,
+      { mode: 0o755 },
+    );
+    const attach = release.steps.find(
+      (step) => step.name === "Attach verified relay release assets",
+    );
+    const uploadLog = join(scratch, "writes");
+    const run = (remote: readonly Record<string, unknown>[]) => {
+      writeFileSync(uploadLog, "");
+      return Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(attach?.run)], {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          RUNNER_TEMP: scratch,
+          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          RELEASE_ID: "123",
+          RELAY_TAG: "@waffle-os/relay@1.2.3",
+          GH_WRITES: uploadLog,
+          REMOTE_ASSETS: JSON.stringify([remote]),
+        },
+      });
+    };
+    const starter = { id: 20, name: archive, state: "starter", size: 0 };
+    const empty = { id: 21, name: `${archive}.sha256`, state: "uploaded", size: 0 };
+    const completed = {
+      id: 22,
+      name: inventory,
+      state: "uploaded",
+      size: 4,
+      digest: `sha256:${digest("MIT\n")}`,
+    };
+    const retry = run([starter, empty, completed]);
+    expect(retry.exitCode, retry.stderr.toString()).toBe(0);
+    expect(readFileSync(uploadLog, "utf8").trim().split("\n")).toEqual([
+      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/20",
+      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/21",
+      `release upload @waffle-os/relay@1.2.3 ${inventory}.sha256 ${archive} ${archive}.sha256 --repo ShaulLavo/waffle`,
+    ]);
+
+    const mismatch = run([
+      { ...starter, name: inventory },
+      { ...completed, name: archive, digest: "sha256:wrong" },
+    ]);
+    expect(mismatch.exitCode).toBe(1);
+    expect(mismatch.stdout.toString()).toContain("differs from the tagged build");
+    expect(readFileSync(uploadLog, "utf8")).toBe("");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

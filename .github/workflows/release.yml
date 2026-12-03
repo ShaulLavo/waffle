@@ -100,14 +100,10 @@ jobs:
           id=$(jq -er 'select(.isDraft == false) | .databaseId' <<< "$release")
           printf 'tag=%s\nid=%s\n' "$tag" "$id" >> "$GITHUB_OUTPUT"
 
-      - name: Cache the relay Cargo inputs
+      - uses: ./.github/actions/relay-cargo-cache
         if: steps.relay-release.outputs.tag != ''
-        uses: actions/cache@v4
         with:
-          path: |
-            packages/waffle-relay/server/target
-          key: relay-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/.cargo/config.toml', 'packages/waffle-relay/server/Cargo.toml') }}
-          restore-keys: relay-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-
+          targets: x86_64-aarch64
 
       - name: Install the pinned relay musl targets
         if: steps.relay-release.outputs.tag != ''
@@ -137,7 +133,9 @@ jobs:
               -cf - waffle-relay LICENSE dependency-licenses.txt | gzip -n > "$out/assets/$archive"
             (cd "$out/assets" && sha256sum "$archive" > "$archive.sha256")
           done
-          cp "$out/$x86/dependency-licenses.txt" "$out/assets/waffle-relay-dependency-licenses.txt"
+          inventory=waffle-relay-dependency-licenses.txt
+          cp "$out/$x86/dependency-licenses.txt" "$out/assets/$inventory"
+          (cd "$out/assets" && sha256sum "$inventory" > "$inventory.sha256")
 
       - name: Attach verified relay release assets
         if: steps.relay-release.outputs.tag != ''
@@ -149,9 +147,16 @@ jobs:
           sha256sum --check ./*.sha256
           existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets")
           missing=()
+          incomplete=()
           for file in *; do
             asset=$(jq -c --arg name "$file" '[.[][] | select(.name == $name)] | first // null' <<< "$existing")
             if [[ "$asset" == null ]]; then
+              missing+=("$file")
+              continue
+            fi
+            if jq -e '.state == "starter" or .size == 0' <<< "$asset" >/dev/null; then
+              id=$(jq -er '.id | numbers' <<< "$asset")
+              incomplete+=("$id")
               missing+=("$file")
               continue
             fi
@@ -161,6 +166,9 @@ jobs:
               echo "::error::Relay release asset $file differs from the tagged build."
               exit 1
             fi
+          done
+          for id in "${incomplete[@]}"; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
           done
           if (( ${#missing[@]} )); then
             gh release upload "$RELAY_TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
