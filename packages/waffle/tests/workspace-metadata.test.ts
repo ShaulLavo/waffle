@@ -343,6 +343,25 @@ test("a revoked Proxy, or a trap that throws anything, fails EINVAL", async () =
   expect(await api.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
 });
 
+test("a trap that rethrows an earlier call's EFBIG fails EINVAL", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "rethrow" });
+  const earlier = await rejection(
+    api.setMetadata(id, metadataOfBytes(MAX_WORKSPACE_METADATA_BYTES + 1)),
+  );
+  expect(earlier).toMatchObject({ errno: Errno.EFBIG });
+  const rethrows = new Proxy(
+    {},
+    {
+      ownKeys: () => {
+        throw earlier;
+      },
+    },
+  );
+  const error = await rejection(api.setMetadata(id, rethrows as WorkspaceMetadata));
+  expect(error).toMatchObject({ errno: Errno.EINVAL });
+});
+
 test("an IndexedDB open that throws synchronously fails with an errno", async () => {
   const open = storage.idb.open.bind(storage.idb);
   let failure = new DOMException("denied", "SecurityError");

@@ -65,7 +65,7 @@ The default filesystem is in memory. Set `filesystem: { storage: "indexeddb", na
 
 ## `VfsError` with code `WORKSPACE_BUSY`
 
-Another runtime, usually in another tab, owns the workspace. Close that runtime first, or for an IndexedDB workspace set `filesystem.onBusy` to `"wait"` so startup waits for the lease. Tabs cannot share a live workspace. See [Storage ownership](storage.md).
+Another runtime, usually in another tab, owns the workspace. Close that runtime first, or set `filesystem.onBusy` to `"wait"` so startup waits for the lease. Tabs cannot share a live workspace. See [Storage ownership](storage.md).
 
 ## `VfsError` with code `UNSUPPORTED_FORMAT`
 

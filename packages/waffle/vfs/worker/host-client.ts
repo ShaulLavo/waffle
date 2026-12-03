@@ -20,6 +20,7 @@ import type {
 import {
   UnsupportedFormatError,
   type AdmittedGuestLane,
+  type Entry,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
@@ -30,7 +31,6 @@ import {
   type MountTableResult,
   type RemoteObjectRef,
   type RemoteValue,
-  type SerializedDirectoryEntry,
 } from "./protocol.js";
 
 interface PendingRequest {
@@ -322,8 +322,8 @@ export class VfsWorkerHostClient {
     return this.call({ type: "rename", from, to }) as Promise<void>;
   }
 
-  readdir(path: string): Promise<readonly SerializedDirectoryEntry[]> {
-    return this.call({ type: "readdir", path }) as Promise<readonly SerializedDirectoryEntry[]>;
+  lookup(path: string): Promise<Entry | undefined> {
+    return this.call({ type: "lookup", path }) as Promise<Entry | undefined>;
   }
 
   listFiles(path: string): Promise<readonly string[]> {

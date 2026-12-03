@@ -123,6 +123,41 @@ interface OpfsSyncFileHandle extends FileSystemFileHandle {
   createSyncAccessHandle(): Promise<OpfsSyncAccessHandle>;
 }
 
+/**
+ * WebKit can release a closing tab's Web Lock slightly before its storage process finishes closing
+ * that tab's `FileSystemSyncAccessHandle`s, so `createSyncAccessHandle()` on `meta` or an extent
+ * briefly throws a lock error. Each volume open starts one handoff window; lock errors are retried
+ * only inside it, and every later open fails on its first error.
+ */
+const SYNC_HANDLE_HANDOFF_MS = 1_000;
+const SYNC_HANDLE_RETRY_MS = 20;
+const SYNC_HANDLE_LOCK_ERRORS = new Set([
+  "InvalidStateError",
+  "NoModificationAllowedError",
+  "NotReadableError",
+]);
+
+function isSyncHandleLockError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { readonly name?: unknown }).name;
+  return typeof name === "string" && SYNC_HANDLE_LOCK_ERRORS.has(name);
+}
+
+async function openSyncAccessHandle(
+  handle: OpfsSyncFileHandle,
+  handoffDeadline: number,
+): Promise<OpfsSyncAccessHandle> {
+  for (;;) {
+    try {
+      return await handle.createSyncAccessHandle();
+    } catch (error) {
+      if (!isSyncHandleLockError(error) || performance.now() >= handoffDeadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, SYNC_HANDLE_RETRY_MS));
+      if (performance.now() >= handoffDeadline) throw error;
+    }
+  }
+}
+
 interface ExtentHandleSlot {
   readonly extent: number;
   readonly handle: OpfsSyncAccessHandle;
@@ -147,6 +182,8 @@ export class OpfsIoWorkerEngine {
   private maxExtentHandles = 15;
   private pendingOpens = 0;
   private useClock = 0;
+
+  private handoffDeadline = 0;
 
   async handle(
     req: OpfsIoRequest,
@@ -259,7 +296,8 @@ export class OpfsIoWorkerEngine {
     const dir = await disksDir.getDirectoryHandle(dirName, { create });
     // Acquire meta sync handle FIRST (acts as exclusive physical ownership lease, §6.2).
     const metaFile = await dir.getFileHandle("meta", { create });
-    const meta = await (metaFile as OpfsSyncFileHandle).createSyncAccessHandle();
+    this.handoffDeadline = performance.now() + SYNC_HANDLE_HANDOFF_MS;
+    const meta = await openSyncAccessHandle(metaFile as OpfsSyncFileHandle, this.handoffDeadline);
     this.dirHandle = dir;
     this.metaHandle = meta;
     this.incarnation = incarnation;
@@ -285,7 +323,7 @@ export class OpfsIoWorkerEngine {
     this.pendingOpens++;
     try {
       const fh = await this.dirHandle.getFileHandle(`e${extent}`, { create });
-      const handle = await (fh as OpfsSyncFileHandle).createSyncAccessHandle();
+      const handle = await openSyncAccessHandle(fh as OpfsSyncFileHandle, this.handoffDeadline);
       const slot: ExtentHandleSlot = { extent, handle, dirty: false, lastUsed: ++this.useClock };
       this.extentHandles.set(extent, slot);
       return slot;

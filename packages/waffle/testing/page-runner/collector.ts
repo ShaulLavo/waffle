@@ -6,7 +6,12 @@ import {
 } from "./stall-diagnostics.js";
 import { bounded, type DriverObservation } from "./driver.js";
 import type { HostConsumers } from "./owned-consumers.js";
-import { reportingFailure, type HostReply } from "./report-control.js";
+import {
+  reportingDetail,
+  reportingFailure,
+  reportingFailureDetail,
+  type HostReply,
+} from "./report-control.js";
 import { ReportChunks, type ReportAck } from "./report-chunks.js";
 import {
   exactInventory,
@@ -604,6 +609,7 @@ export class Collector {
       !record(value) ||
       value.kind !== "heartbeat" ||
       !reportingFailure(value.failure) ||
+      !reportingDetail(value.detail) ||
       !state ||
       !this.owns(state)
     )
@@ -611,7 +617,7 @@ export class Collector {
     state.heartbeatAt = this.now();
     if (value.failure !== null && !this.reportingFailed.has(state)) {
       this.reportingFailed.add(state);
-      this.fail("page-reporting", value.failure, state);
+      this.fail("page-reporting", reportingFailureDetail(value.failure, value.detail), state);
     }
     return this.reply(false, state);
   }
