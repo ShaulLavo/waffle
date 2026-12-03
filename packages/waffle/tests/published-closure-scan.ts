@@ -1,19 +1,35 @@
 import { posix, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 
-// The published-closure scans, shared by its unit tests and run in a timed child process.
+// The published-closure scans, shared by its unit tests and run in timed child processes.
 // A published file may only import or path-load other published files. The helpers behind
 // `./testing/*` live in `testing/`; this check keeps them (and everything else that ships)
 // from reaching back into `tests/` or any other directory the package leaves out.
-export const root = resolve(import.meta.dir, "..");
-const packed = Bun.spawnSync(["bun", "pm", "pack", "--dry-run", "--ignore-scripts"], { cwd: root });
-if (packed.exitCode !== 0) throw new Error(packed.stderr.toString());
-export const published = new Set(
-  Array.from(
+// Importing this module reads nothing: every package listing and file read happens in a child
+// run under the test file's subprocess budget, so a stalled read is stopped by its owner.
+const root = resolve(import.meta.dir, "..");
+
+type Exports = Record<string, Record<string, string>>;
+/** What `bun pm pack` would publish, and the manifest's exports. Run only in a child. */
+export interface PackageListing {
+  published: string[];
+  exports: Exports;
+}
+
+function packageListing(): PackageListing {
+  const packed = Bun.spawnSync(["bun", "pm", "pack", "--dry-run", "--ignore-scripts"], {
+    cwd: root,
+  });
+  if (packed.exitCode !== 0) throw new Error(packed.stderr.toString());
+  const published = Array.from(
     packed.stdout.toString().matchAll(/^packed \S+ (.+)$/gm),
     (match) => match[1] as string,
-  ),
-);
+  );
+  const manifest: { exports: Exports } = JSON.parse(
+    readFileSync(resolve(root, "package.json"), "utf8"),
+  );
+  return { published, exports: manifest.exports };
+}
 // `dist/` is emitted by prepare and `.build/` holds separately installed tools. Neither has to
 // exist in a source checkout, so references into them are not checked here. The installed-archive
 // smoke in `tooling/tarball-smoke.ts` covers the shipped `dist/` exports and bootstrap. Nothing
@@ -21,14 +37,17 @@ export const published = new Set(
 // wasm-opt to be installed there unless `WASM_OPT` names it.
 const generated = /^dist\/|(?:^|\/)\.build\//;
 
-const directories = new Set<string>();
-for (const entry of published)
-  for (let at = entry.indexOf("/"); at !== -1; at = entry.indexOf("/", at + 1))
-    directories.add(entry.slice(0, at));
-
-export function isPublished(path: string): boolean {
-  if (generated.test(path) || published.has(path)) return true;
-  return directories.has(path.endsWith("/") ? path.slice(0, -1) : path);
+/** Whether a path is published, generated, or a directory that holds published files. */
+export function publishedIndex(files: readonly string[]): (path: string) => boolean {
+  const published = new Set(files);
+  const directories = new Set<string>();
+  for (const entry of published)
+    for (let at = entry.indexOf("/"); at !== -1; at = entry.indexOf("/", at + 1))
+      directories.add(entry.slice(0, at));
+  return (path) => {
+    if (generated.test(path) || published.has(path)) return true;
+    return directories.has(path.endsWith("/") ? path.slice(0, -1) : path);
+  };
 }
 
 // A module specifier may name the .ts source with a .js extension, because the bundler and the
@@ -62,7 +81,7 @@ const directoryPattern =
 export function referencedPaths(
   file: string,
   rawSource: string,
-  available: (path: string) => boolean = isPublished,
+  available: (path: string) => boolean,
   entry = false,
 ): string[] {
   const source = rawSource
@@ -157,18 +176,19 @@ const scannerSources = new Set([
   "tests/published-closure-scan.ts",
 ]);
 
-export function unpublishedReferences(): string[] {
+function unpublishedReferences(published: readonly string[]): string[] {
+  const isPublished = publishedIndex(published);
   const missing: string[] = [];
   for (const file of published) {
     if (!file.endsWith(".ts") || file.endsWith(".d.ts")) continue;
     const source = readFileSync(resolve(root, file), "utf8");
-    for (const path of referencedPaths(file, source))
+    for (const path of referencedPaths(file, source, isPublished))
       if (path !== "") missing.push(`${file} -> ${path}`);
   }
   return missing;
 }
 
-export function staleTrackedEntries(): string[] {
+function staleTrackedEntries(): string[] {
   const stale: string[] = [];
   for (const file of trackedTypeScript(listTracked)) {
     if (scannerSources.has(file) || writesOwnEntry.has(file)) continue;
@@ -178,7 +198,12 @@ export function staleTrackedEntries(): string[] {
   return stale;
 }
 
-if (import.meta.main) {
-  const scan = process.argv[2] === "published" ? unpublishedReferences : staleTrackedEntries;
-  process.stdout.write(JSON.stringify(scan()));
+/** The published scan takes the parent's listing on stdin, so the package is packed once. */
+async function main(mode: string | undefined): Promise<unknown> {
+  if (mode === "listing") return packageListing();
+  if (mode === "published") return unpublishedReferences(JSON.parse(await Bun.stdin.text()));
+  if (mode === "tracked") return staleTrackedEntries();
+  throw new Error(`unknown scan ${mode}`);
 }
+
+if (import.meta.main) process.stdout.write(JSON.stringify(await main(process.argv[2])));
