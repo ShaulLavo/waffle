@@ -21,21 +21,25 @@ export function findHandwrittenJavaScript(
 export function fileUrlPathnameLines(source: string, path: string): number[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines: number[] = [];
-  const bindings = new Map<ts.Node, Map<string, boolean>>();
+  const bindings = new Map<ts.Node, Map<string, "url" | "resolved" | "other">>();
+  function isResolved(node: ts.Node): boolean {
+    return (
+      node.getText(file).startsWith("import.meta.resolve(") ||
+      (ts.isIdentifier(node) && binding(node) === "resolved")
+    );
+  }
   function isFileUrl(node: ts.Node): boolean {
     if (!ts.isNewExpression(node) || node.expression.getText(file) !== "URL") return false;
     const args = node.arguments;
     if (!args) return false;
-    if (args.length === 1) return args[0]?.getText(file) === "import.meta.url";
+    if (args.length === 1)
+      return !!args[0] && (args[0].getText(file) === "import.meta.url" || isResolved(args[0]));
     if (args.length !== 2) return false;
     const first = args[0];
     const base = args[1];
     if (!first || !base) return false;
     if (ts.isStringLiteral(first) && /^[a-z][a-z0-9+.-]*:/i.test(first.text)) return false;
-    return (
-      base.getText(file) === "import.meta.url" ||
-      base.getText(file).startsWith("import.meta.resolve(")
-    );
+    return base.getText(file) === "import.meta.url" || isResolved(base);
   }
   function scope(node: ts.Node): ts.Node | undefined {
     for (let parent = node.parent; parent; parent = parent.parent) {
@@ -43,23 +47,39 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
     }
     return undefined;
   }
-  function collect(node: ts.Node): void {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-      const owner = scope(node);
-      if (owner) {
-        const names = bindings.get(owner) ?? new Map<string, boolean>();
-        names.set(node.name.text, !!node.initializer && isFileUrl(node.initializer));
-        bindings.set(owner, names);
-      }
-    }
-    ts.forEachChild(node, collect);
-  }
-  function isFileBinding(node: ts.Identifier): boolean {
+  function binding(node: ts.Identifier): "url" | "resolved" | "other" | undefined {
     for (let owner = scope(node); owner; owner = scope(owner)) {
       const value = bindings.get(owner)?.get(node.text);
       if (value !== undefined) return value;
     }
-    return false;
+    return undefined;
+  }
+  function collect(node: ts.Node): void {
+    if (
+      ts.isParameter(node) &&
+      ts.isIdentifier(node.name) &&
+      ts.isFunctionLike(node.parent) &&
+      "body" in node.parent &&
+      node.parent.body &&
+      ts.isBlock(node.parent.body)
+    ) {
+      const names =
+        bindings.get(node.parent.body) ?? new Map<string, "url" | "resolved" | "other">();
+      names.set(node.name.text, "other");
+      bindings.set(node.parent.body, names);
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      const owner = scope(node);
+      if (owner) {
+        const names = bindings.get(owner) ?? new Map<string, "url" | "resolved" | "other">();
+        let kind: "url" | "resolved" | "other" = "other";
+        if (node.initializer && isFileUrl(node.initializer)) kind = "url";
+        if (node.initializer && isResolved(node.initializer)) kind = "resolved";
+        names.set(node.name.text, kind);
+        bindings.set(owner, names);
+      }
+    }
+    ts.forEachChild(node, collect);
   }
   collect(file);
   function visit(node: ts.Node): void {
@@ -67,7 +87,7 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
       ts.isPropertyAccessExpression(node) &&
       node.name.text === "pathname" &&
       (isFileUrl(node.expression) ||
-        (ts.isIdentifier(node.expression) && isFileBinding(node.expression)))
+        (ts.isIdentifier(node.expression) && binding(node.expression) === "url"))
     ) {
       lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
     }

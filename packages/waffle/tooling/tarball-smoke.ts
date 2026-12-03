@@ -519,6 +519,7 @@ const bootstrapLookupScript = `
   import { createFrameworkHost } from "@waffle-os/runtime/testing/page-runner/framework";
   import { mkdir, readFile } from "node:fs/promises";
   import { join } from "node:path";
+  import { fileURLToPath } from "node:url";
   const scratch = join(process.cwd(), "bootstrap-lookup-scratch");
   await mkdir(scratch, { recursive: true });
   process.env.STORAGE_SCRATCH_ROOT = scratch;
@@ -531,7 +532,7 @@ const bootstrapLookupScript = `
   });
   host.mount({ stack: [], use() {} });
   const installed = import.meta.resolve("@waffle-os/runtime/testing/page-runner/framework");
-  const packageRoot = Bun.fileURLToPath(installed).replace(/\\/(?:dist\\/)?testing\\/page-runner\\/framework\\.(?:js|ts)$/, "");
+  const packageRoot = fileURLToPath(installed).replace(/\\/(?:dist\\/)?testing\\/page-runner\\/framework\\.(?:js|ts)$/, "");
   const bootstrap = (await readFile(join(packageRoot, "dist/testing/page-runner/framework-bootstrap.js"), "utf8")).replaceAll("</script", "<\\\\/script");
   let html = "";
   await host.run(async (registerClose) => {
