@@ -132,10 +132,10 @@ class SharedSession {
   }
   /** Stop selecting this session while its existing streams drain. */
   retire(): void {
-    if (!this.usable) return;
-    if (!this.transport || !this.reservations) return this.close();
+    if (!this.usable || !this.transport) return;
     this.holdTransport();
     this.host.retired(this);
+    if (!this.reservations) this.close();
   }
   private holdTransport(): ReturnType<typeof Promise.withResolvers<void>> {
     if (this.closeDispatched) return this.closeDispatched;
@@ -359,8 +359,8 @@ export class WebTransportCarrier {
       if (replied) throw error;
       if (admitted) throw new WebTransportAttemptError(false);
       if (lease && !lease.createdForConnect) {
-        // Existing leases drain before a replacement can construct a transport. If the slot is
-        // already taken, the session being retired is still waiting and has no streams to reset.
+        // Existing leases drain before a replacement can construct a transport. A replacement
+        // waiting for the slot has no transport to retire, so its other waiters keep probing.
         lease.session.retire();
         throw new ReusedSessionAttemptError();
       }

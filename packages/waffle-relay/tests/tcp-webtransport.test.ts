@@ -1381,7 +1381,7 @@ test("a cached allocation failure lets the established connection drain before r
   }
 });
 
-test("retiring a waiting replacement leaves the draining transport intact", async () => {
+test("a timed-out waiter leaves the draining transport and the replacement probe intact", async () => {
   const replacement = controlledSession();
   const run = cachedAllocation(replacement.factory);
   const clock = spyOn(globalThis, "setTimeout");
@@ -1402,7 +1402,12 @@ test("retiring a waiting replacement leaves the draining transport intact", asyn
     const fire = clock.mock.calls.slice(firstCall).find(([, ms]) => ms === 3000)?.[0];
     if (typeof fire !== "function") throw new Error("missing the waiting connect's probe timer");
     fire();
-    await Promise.all([raced, sharedWaiter]);
+    await sharedWaiter;
+    const raceState = await Promise.race([
+      raced.then(() => "connected"),
+      nextTurn().then(() => "waiting"),
+    ]);
+    expect(raceState).toBe("waiting");
     expect({
       carrier: run.relay.carrier,
       transports: run.transports(),
@@ -1410,14 +1415,14 @@ test("retiring a waiting replacement leaves the draining transport intact", asyn
     }).toEqual({
       carrier: "websocket",
       transports: 1,
-      sockets: 2,
+      sockets: 1,
     });
 
     run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
     expect((await reader.read()).value).toEqual(Uint8Array.of(42));
     expect(run.closes()).toBe(0);
     await reader.cancel();
-    await run.connect();
+    await raced;
     expect(run.relay.carrier).toBe("webtransport");
     expect(run.transports()).toBe(2);
   } finally {
