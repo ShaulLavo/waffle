@@ -133,11 +133,19 @@ test("actual host reservations keep execution ancestry separate from logical pro
   const f = fixture();
   const s = f.supervisor,
     root = f.root.pid;
-  const first = s.reserveSpawn(root, request());
+  const first = s.reserveSpawn(root, request({ cgroup: "tree" }));
   const second = s.reserveSpawn(root, request({ worker: { opaque: true } }));
   const thread = s.reserveSpawn(first, request({ processKind: "thread" }));
   const nested = s.reserveSpawn(thread, request({ processKind: "thread", worker: {} }));
   const child = s.reserveSpawn(thread, request());
+  code(
+    () => s.reserveSpawn(root, request({ processKind: "thread", cgroup: "tree" })),
+    ProcessErrno.PERM,
+  );
+  code(
+    () => s.reserveSpawn(first, request({ processKind: "thread", cgroup: "x" })),
+    ProcessErrno.PERM,
+  );
   expect([first, second, thread, nested, child]).toEqual([2, 3, 4, 5, 6]);
   expect(s.get(first)!.processIdentity).toEqual({ pid: first, parentPid: root });
   expect(s.get(second)!.processIdentity).toEqual({ pid: second, parentPid: root });
@@ -146,17 +154,34 @@ test("actual host reservations keep execution ancestry separate from logical pro
   expect(s.get(child)!.processIdentity).toEqual({ pid: child, parentPid: first });
   expect(s.get(child)!.parentPid).toBe(thread);
   code(() => s.wait(first, child), ProcessErrno.CHILD);
+  expect([first, second, thread, nested, child].map((pid) => s.get(pid)!.cgroup)).toEqual([
+    "tree",
+    undefined,
+    "tree",
+    "tree",
+    "tree",
+  ]);
   await s.start(thread);
   expect(f.contexts[0]!.processIdentity).toEqual({ pid: first, parentPid: root });
+  expect(f.contexts[0]!.cgroup).toBe("tree");
   expect(Object.isFrozen(f.contexts[0]!.processIdentity)).toBe(true);
 });
 
 test("worker and nested-worker admission copies the caller pair before delivery", async () => {
   const f = fixture();
-  const child = await f.spawn(f.parent);
+  const child = await f.spawn(f.parent, request({ cgroup: "tree" }));
   const thread = await f.spawn(child.client, request({ processKind: "thread" }));
   const nested = await f.spawn(thread.client, request({ processKind: "thread" }));
   const grandchild = await f.spawn(thread.client, request());
+  for (const member of [child, thread, nested, grandchild]) {
+    expect(member.transport.cgroup).toBe("tree");
+    expect(f.supervisor.get(member.pid)!.cgroup).toBe("tree");
+  }
+  expect(f.contexts.map((context) => context.cgroup)).toEqual(["tree", "tree", "tree", "tree"]);
+  code(
+    () => f.parent.spawn(f.root.pid, request({ processKind: "thread", cgroup: "tree" })),
+    ProcessErrno.PERM,
+  );
   expect(thread.client.processIdentity).toEqual({ pid: child.pid, parentPid: f.root.pid });
   expect(nested.client.processIdentity).toEqual(thread.client.processIdentity);
   expect(grandchild.client.processIdentity).toEqual({ pid: grandchild.pid, parentPid: child.pid });
@@ -176,7 +201,7 @@ test("worker and nested-worker admission copies the caller pair before delivery"
 test("delayed adoption uses the published pair after creator collection", async () => {
   const f = fixture();
   const thread = await f.spawn(f.parent, request({ processKind: "thread" }));
-  const pid = thread.client.spawn(thread.pid, request());
+  const pid = thread.client.spawn(thread.pid, request({ cgroup: "tree" }));
   const notice = f.take();
   const pair = workerProcessState(notice.transport).processIdentity;
   f.supervisor.exit(thread.pid, 0);
@@ -185,6 +210,9 @@ test("delayed adoption uses the published pair after creator collection", async 
   await f.broker.handle(notice, thread.pid);
   expect(f.supervisor.get(pid)!.processIdentity).toEqual(pair);
   expect(pair).toEqual({ pid, parentPid: f.root.pid });
+  await f.supervisor.start(pid);
+  expect(f.contexts.at(-1)!.pid).toBe(pid);
+  expect(f.contexts.at(-1)!.cgroup).toBe("tree");
 });
 
 for (const kind of [null, 0, "unknown", {}, []]) {
@@ -212,7 +240,7 @@ test("worker metadata is independent from explicit process kind", async () => {
 for (const collectParent of [false, true]) {
   test(`admitted transfer requires its captured pair after parent collection=${collectParent}`, async () => {
     const f = fixture();
-    const creator = await f.spawn(f.parent);
+    const creator = await f.spawn(f.parent, request({ cgroup: "tree" }));
     const pid = creator.client.spawn(creator.pid, request({ processKind: "thread" }));
     const notice = f.take(),
       state = workerProcessState(notice.transport);
@@ -262,6 +290,10 @@ for (const collectParent of [false, true]) {
     f.supervisor.reserveAdmittedSpawn(creator.pid, notice.request, reservation, retained);
     mutablePair.pid = 700;
     expect(f.supervisor.get(pid)!.processIdentity).toEqual(state.processIdentity);
+    expect(f.supervisor.get(pid)!.cgroup).toBe("tree");
+    await f.supervisor.start(pid);
+    expect(f.contexts.at(-1)!.pid).toBe(pid);
+    expect(f.contexts.at(-1)!.cgroup).toBe("tree");
     retained.dispose();
   });
 }

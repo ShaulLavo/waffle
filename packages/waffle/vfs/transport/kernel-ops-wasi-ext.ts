@@ -198,9 +198,6 @@ export class WasiExtRegistry {
 }
 
 function watchedNode(ofd: CanonicalOfd): { readonly mountId: MountId; readonly inode: InodeId } {
-  if (ofd.resource.kind === "dir_cap") {
-    return { mountId: ofd.resource.root.mountId, inode: ofd.resource.root.rootInode };
-  }
   if (ofd.resource.kind === "vfs") {
     return { mountId: ofd.resource.file.mountId, inode: ofd.resource.file.inode };
   }
@@ -359,9 +356,6 @@ export async function dispatchWasiExtOp(
 function extractVfsDirRef(ofd: CanonicalOfd) {
   if (ofd.resource.kind === "vfs") {
     return { mountId: ofd.resource.file.mountId, dirIno: ofd.resource.file.inode };
-  }
-  if (ofd.resource.kind === "dir_cap") {
-    return { mountId: ofd.resource.root.mountId, dirIno: ofd.resource.root.rootInode };
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
 }

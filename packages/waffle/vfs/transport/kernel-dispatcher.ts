@@ -25,7 +25,7 @@ import {
 } from "../types.js";
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
-import { dispatchPhase3Op } from "./kernel-ops-p3.js";
+import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
@@ -171,6 +171,7 @@ function callersEqual(a: CallerContext, b: CallerContext): boolean {
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
+  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
   const r = (flags & OpenFlagBit.READ) !== 0;
   const w = (flags & OpenFlagBit.WRITE) !== 0;
   if (r && w) return "readwrite";
@@ -270,10 +271,6 @@ export class VfsKernelDispatcher {
     });
   }
 
-  get activeScratchBytes(): number {
-    return this.scratchBudget.usedBytes;
-  }
-
   /** Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port. */
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
@@ -312,21 +309,6 @@ export class VfsKernelDispatcher {
     } else if (this.useWaitAsyncDoorbell) {
       this.armWaitAsyncDoorbell(state);
     }
-  }
-
-  /**
-   * Update kernel-owned authenticated credentials (including supplementary groups) for `pid`
-   * and atomically bump `namespaceEpoch` so guest stat caches cannot serve stale results.
-   */
-  setProcessCaller(pid: number, caller: CallerContext): void {
-    const normalized = cloneCaller({ ...caller, pid });
-    const existing = this.processTable.getProcess(pid);
-    if (existing) {
-      this.processTable.setCaller(pid, normalized);
-    } else {
-      this.processTable.ensureProcess(normalized);
-    }
-    this.supervisor.bumpNamespaceEpoch();
   }
 
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
@@ -368,16 +350,6 @@ export class VfsKernelDispatcher {
     while (this.inFlightPromises.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightPromises));
     }
-  }
-
-  /** Retire all lanes bound to `pid`, mark the process exited, release POSIX locks, and close all FDs. */
-  async closeProcess(pid: number): Promise<void> {
-    await this.processTable.exitProcess(pid);
-  }
-
-  /** Inspect active open FD count for a process (diagnostic/test helper). */
-  openFdCount(pid: number): number {
-    return this.processTable.getProcess(pid)?.fds.size ?? 0;
   }
 
   discardExportedFd(transferId: bigint): Promise<void> {
@@ -695,18 +667,8 @@ export class VfsKernelDispatcher {
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
     if (entry.ofd.resource.kind !== "vfs") {
-      let kind: PathStat["kind"] = "device";
-      let size = 0n;
-      let mode = 0o600;
-      if (entry.ofd.resource.kind === "socket") kind = "socket";
-      else if (entry.ofd.resource.kind === "pipe") kind = "fifo";
-      else if (entry.ofd.resource.kind === "memfd") {
-        kind = "file";
-        size = entry.ofd.resource.memfd.size;
-      } else if (entry.ofd.resource.kind === "dir_cap") {
-        kind = "directory";
-        mode = 0o555;
-      }
+      const kind: PathStat["kind"] = entry.ofd.resource.kind === "socket" ? "socket" : "fifo";
+      const mode = 0o600;
       const now = BigInt(Date.now()) * 1_000_000n;
       const synth: PathStat = {
         ino: entry.ofd.id,
@@ -716,7 +678,7 @@ export class VfsKernelDispatcher {
         uid: req.caller.uid,
         gid: req.caller.gid,
         nlink: 1n,
-        size,
+        size: 0n,
         blocks: 0n,
         atimeNs: now,
         mtimeNs: now,
@@ -737,11 +699,12 @@ export class VfsKernelDispatcher {
   }
 
   private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
+    const access = decodeOpenAccess(req.flags);
     const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
       this.engine.openPath(
         req.payload,
         {
-          access: decodeOpenAccess(req.flags),
+          access,
           create: (req.flags & OpenFlagBit.CREATE) !== 0,
           exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
           truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
@@ -764,7 +727,11 @@ export class VfsKernelDispatcher {
     const noctty = (req.flags & OpenFlagBit.NOCTTY) !== 0;
     let fd: number;
     try {
-      fd = this.installVfsFile(state.pid, file, { cloexec, nonBlock });
+      fd = this.installVfsFile(state.pid, file, {
+        cloexec,
+        nonBlock,
+        ...(access === "search" ? { rights: openRightsFor(access) } : {}),
+      });
     } catch (err) {
       await file.close().catch(() => {});
       throw err;
@@ -885,17 +852,7 @@ export class VfsKernelDispatcher {
     totalRequested: number,
     signal: AbortSignal,
   ): Promise<void> {
-    if (ofd.resource.kind === "dir_cap") {
-      throw new VfsErrnoError(Errno.EISDIR, "Cannot read from directory capability descriptor");
-    }
     const buf = new Uint8Array(Math.min(totalRequested, LANE_PAYLOAD_BYTES));
-    if (ofd.resource.kind === "memfd") {
-      const off = req.opcode === VfsOpcode.PREAD ? req.arg1 : undefined;
-      const n = ofd.resource.memfd.read(buf, off);
-      if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
-      if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
-      return;
-    }
     if (req.opcode === VfsOpcode.PREAD) {
       throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
     }
@@ -994,17 +951,8 @@ export class VfsKernelDispatcher {
     totalExpected: number,
     signal: AbortSignal,
   ): Promise<void> {
-    if (ofd.resource.kind === "dir_cap") {
-      throw new VfsErrnoError(Errno.EISDIR, "Cannot write to directory capability descriptor");
-    }
     const len = Math.min(totalExpected, req.frameLen, LANE_PAYLOAD_BYTES);
     const bytes = state.view.payload.slice(0, len);
-    if (ofd.resource.kind === "memfd") {
-      const off = req.opcode === VfsOpcode.PWRITE ? req.arg1 : undefined;
-      const written = ofd.resource.memfd.write(bytes, off);
-      if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
-      return;
-    }
     if (req.opcode === VfsOpcode.PWRITE) {
       throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
     }
@@ -1081,10 +1029,6 @@ export class VfsKernelDispatcher {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
     const whence = (["start", "current", "end"] as const)[req.flags];
     if (!whence) throw new VfsErrnoError(Errno.EINVAL, "Invalid seek whence");
-    if (entry.ofd.resource.kind === "memfd") {
-      this.finishOk(state, entry.ofd.resource.memfd.seek(req.arg1, whence), 0);
-      return;
-    }
     if (entry.ofd.resource.kind !== "vfs") {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support seek");
     }
@@ -1112,11 +1056,6 @@ export class VfsKernelDispatcher {
 
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
-    if (entry.ofd.resource.kind === "memfd") {
-      entry.ofd.resource.memfd.truncate(req.arg1);
-      this.finishOk(state, 0n, 0);
-      return;
-    }
     if (entry.ofd.resource.kind !== "vfs") {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support ftruncate");
     }
@@ -1627,7 +1566,7 @@ export class VfsKernelDispatcher {
   private installVfsFile(
     pid: number,
     file: VfsOpenFile,
-    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean },
+    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean; readonly rights?: bigint },
   ): number {
     if (this.closed || this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
@@ -1638,7 +1577,11 @@ export class VfsKernelDispatcher {
       { kind: "vfs", file },
       { label: `vfs:${file.mountId}:${file.inode}`, nonBlock: Boolean(opts?.nonBlock) },
     );
-    return proc.fds.install(ofd, { minFd: 0, cloexec: Boolean(opts?.cloexec) });
+    return proc.fds.install(ofd, {
+      minFd: 0,
+      cloexec: Boolean(opts?.cloexec),
+      ...(opts?.rights !== undefined ? { rights: opts.rights } : {}),
+    });
   }
 
   private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {

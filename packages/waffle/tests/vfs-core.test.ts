@@ -1,3 +1,4 @@
+import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js";
 import { describe, expect, test } from "bun:test";
 import {
   DevfsDriver,
@@ -19,6 +20,8 @@ import {
   type VfsRootedFilesystem,
   type WatchBatch,
 } from "../vfs/index.js";
+import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js";
+import { ROOT_CALLER } from "../vfs/types.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -67,7 +70,7 @@ async function readAllBytes(file: {
 describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, watch", () => {
   test("raw byte paths preserve invalid UTF-8 and reject unpaired surrogates / limits", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     // Non-UTF-8 raw byte filename (0xff 0xfe 0x80)
@@ -94,7 +97,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("hardlinks, unlink-open orphan lifetime, sparse files, truncate, and revision leases", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     const f1 = await root.open("a.txt", { access: "readwrite", create: true, exclusive: true });
@@ -158,7 +161,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("shared OFD position across dup, pread/pwrite preservation, and atomic append", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     const f1 = await root.open("log.txt", { access: "readwrite", create: true, append: true });
@@ -187,7 +190,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("atomic rename, noreplace, exchange, ancestry check, and cross-mount EXDEV", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     const fa = await root.open("a", { access: "write", create: true });
@@ -277,7 +280,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const bin = await adminRoot.open("prog", { access: "write", create: true, mode: 0o755 });
     await bin.close();
     expect((await adminRoot.stat("prog")).mode).toBe(0o755);
-    await expectErrno(vfs.checkExecutable("/prog"), Errno.EACCES);
+    const prog = await tmpDriver.lookup(ROOT_CALLER, tmpDriver.rootInode, enc.encode("prog"));
+    const mountFlags = { readOnly: false, noexec: true, nodev: false };
+    expect(() => checkInodeAccess(ROOT_CALLER, prog!.inode, ACCESS_EXEC, mountFlags)).toThrow(
+      "noexec",
+    );
 
     // Ordinary user creating a writable FD with mode 0o000 succeeds at creation time,
     // while reopening that existing file checks mode and fails with EACCES.
@@ -326,7 +333,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("three-class advisory locks: flock, POSIX record (with EDEADLK & close-any), OFD record", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const p1: CallerContext = { pid: 101, uid: 0, gid: 0, umask: 0o022 };
     const p2: CallerContext = { pid: 202, uid: 0, gid: 0, umask: 0o022 };
 
@@ -393,7 +400,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("rooted confinement: entry-bound ancestor move -> ESTALE, inode-bound survives, symlink policies", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
     await root.mkdir("a/b", { recursive: true });
     const f = await root.open("a/b/file.txt", { access: "write", create: true });
@@ -454,17 +461,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await exe.write(enc.encode("WASM-V1"));
     await exe.close();
 
-    // Capture immutable executable lease at exec time, then unlink and replace /app.wasm!
-    const exeLease = await vfs.captureImageLease("/app.wasm");
-    await rootCap.unlink("app.wasm");
-    const replacement = await rootCap.open("app.wasm", {
-      access: "write",
-      create: true,
-      mode: 0o755,
-    });
-    await replacement.write(enc.encode("REPLACED"));
-    await replacement.close();
-
     let alive = true;
     const procs = new Map<number, ProcfsProcessSnapshot>([
       [
@@ -481,7 +477,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           comm: "app",
           cmdline: enc.encode("app\0--flag\0"),
           exePath: enc.encode("/app.wasm"),
-          exeLease,
           fds: [{ fd: 0, label: enc.encode("/dev/null") }],
         },
       ],
@@ -525,10 +520,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(dec.decode(await readAllBytes(statusFd))).toContain("Pid:\t42");
     await statusFd.close();
 
-    // Ordinary VFS walk opens /proc/self/exe and reads original captured image even after unlink + replacement!
-    const exeFd = await vfs.openPath("/proc/self/exe", { access: "read" }, caller42);
-    expect(dec.decode(await readAllBytes(exeFd))).toBe("WASM-V1");
-    await exeFd.close();
+    // /proc/self/exe names the executable, but no live image stands behind the magic link
+    await expectErrno(vfs.openPath("/proc/self/exe", { access: "read" }, caller42), Errno.ENOENT);
 
     // BOM-prefixed virtual names must NOT match literal device/proc names (raw byte comparison!)
     const bomNull = new Uint8Array([0xef, 0xbb, 0xbf, 0x6e, 0x75, 0x6c, 0x6c]);
@@ -544,11 +537,13 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const procRoot = await vfs.openRoot("/proc", {}, caller42);
     // Rooted IDE walk refuses magic link /proc/self/exe with EACCES!
     await expectErrno(procRoot.stat("self/exe", { follow: true }), Errno.EACCES);
+    // A root that refuses every symlink refuses a magic link the same way, with ELOOP.
+    const strictProc = await vfs.openRoot("/proc", { symlinks: "reject" }, caller42);
+    await expectErrno(strictProc.stat("42/exe", { follow: true }), Errno.ELOOP);
 
     // Dead process invalidates new lookups
     alive = false;
     await expectErrno(vfs.statPath("/proc/42/status", { caller: caller42 }), Errno.ENOENT);
-    await vfs.releaseImageLease(exeLease);
 
     // /dev/null, /dev/zero, /dev/urandom, /dev/ptmx
     const devNull = await vfs.openPath("/dev/null", { access: "readwrite" });
@@ -631,7 +626,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("regression #1/#2/#3: serialized commit agreement, full EntryVersion CAS, and unified path rules", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     // Concurrent non-exclusive O_CREAT opens on an absent file must BOTH succeed cleanly!
@@ -764,7 +759,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("regression #4/#5: mount/bind/revision lifetimes, stacked mounts, serialized OFD dup I/O", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     // Bind mount survives unmounting the source mount (shared driver refcount + pinned root inode)
@@ -941,7 +936,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("regression #7/#8/#9/#10: watch ordering/bind/exchange/expiry, key-ordered readdir, tmpfs bounds", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
     await root.mkdir("dir/sub", { recursive: true });
 
@@ -1029,7 +1024,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
 
   test("regression R2 #1-#10: O_TRUNC revalidation, symlink CAS, bind covered/masked watch, PTY duplex, snapshot readdir, virtual generations", async () => {
     const vfs = new VfsEngine();
-    await vfs.mountDefaultEphemeral();
+    await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
     // R2 #1: Entry-bound O_TRUNC queued behind rename must reject ESTALE without truncating file!
@@ -1182,12 +1177,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(c1.done).toBe(false);
     expect(c2.done).toBe(true);
 
-    // R2 #10: Opening /proc/self/exe with write+truncate rejects ETXTBSY WITHOUT emptying file,
+    // R2 #10: Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file,
     // PID reuse invalidates old cmdline FD, and devfs readdir clones name bytes!
     const exeF = await root.open("bin.wasm", { access: "write", create: true, mode: 0o755 });
     await exeF.write(enc.encode("KEEP-ME"));
     await exeF.close();
-    const lease = await vfs.captureImageLease("/bin.wasm");
     let procGen = 1n;
     let procCmd = enc.encode("first-proc\0");
     const procDriver = new ProcfsDriver({
@@ -1204,7 +1198,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               comm: "p",
               cmdline: procCmd,
               exePath: enc.encode("/bin.wasm"),
-              exeLease: lease,
               fds: [],
             }
           : undefined,
@@ -1213,7 +1206,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const c99: CallerContext = { pid: 99, uid: 0, gid: 0, umask: 0o022 };
     await expectErrno(
       vfs.openPath("/proc2/self/exe", { access: "write", truncate: true }, c99),
-      Errno.ETXTBSY,
+      Errno.ENOENT,
     );
     expect(dec.decode((await root.readFile("bin.wasm")).bytes)).toBe("KEEP-ME");
     const cmdFd = await vfs.openPath("/proc2/99/cmdline", { access: "read" }, c99);
@@ -1221,7 +1214,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     procCmd = enc.encode("second-proc\0");
     await expectErrno(cmdFd.read(new Uint8Array(32)), Errno.ENOENT);
     await cmdFd.close();
-    await vfs.releaseImageLease(lease);
     await vfs.unmount(pm.id);
 
     // Mutating returned devfs readdir name bytes does NOT corrupt device lookup

@@ -9,6 +9,7 @@ import { createRuntimeNetwork, type RuntimeNetwork } from "../browser/net/runtim
 import { createPreview1Network } from "../browser/preview1-network.js";
 import type { Preview1SocketBinding } from "../browser/preview1-network-types.js";
 import type { NetConnect, NetOutboundStream } from "../browser/net/outbound.js";
+import type { RuntimeNetworkProcessOwner } from "../browser/net/listeners.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 
 export async function socketModule(name = "preview1-socket-imports.wat") {
@@ -96,6 +97,7 @@ export async function socketGuest(options: {
   sockets?: number[];
   bindings?: readonly Preview1SocketBinding[];
   network?: Pick<RuntimeNetwork, "createHelper">;
+  owner?: RuntimeNetworkProcessOwner;
 }) {
   const owner = options.network ? undefined : await createRuntimeNetwork(() => {});
   const runtimeNetwork = options.network ?? owner?.network;
@@ -104,6 +106,7 @@ export async function socketGuest(options: {
     { network: async () => runtimeNetwork },
     {
       connect: options.connect,
+      owner: options.owner,
       sockets:
         options.bindings ??
         (options.sockets ?? [3]).map((fd) => ({

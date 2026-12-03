@@ -3,9 +3,9 @@ export type InodeId = bigint;
 export type MountId = string;
 export type VolumeId = string;
 export type FileIdentity = string;
-export type ContentVersion = string;
-export type MetadataVersion = string;
-export type NamespaceVersion = string;
+type ContentVersion = string;
+type MetadataVersion = string;
+type NamespaceVersion = string;
 
 export const NAME_MAX = 255;
 export const PATH_MAX = 4096;
@@ -119,7 +119,7 @@ export const ROOT_CALLER: CallerContext = Object.freeze({
 });
 
 export interface OpenOptions {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access: "read" | "write" | "readwrite" | "search";
   readonly create?: boolean;
   readonly exclusive?: boolean;
   readonly truncate?: boolean;
@@ -149,7 +149,30 @@ export interface LockConflict {
 export interface RootOptions {
   readonly binding?: "entry" | "inode";
   readonly absoluteSymlinks?: "in-root" | "reject";
+  /**
+   * `"reject"` refuses to traverse any symlink, wherever it sits in a path, with `ELOOP`, like
+   * Linux `RESOLVE_NO_SYMLINKS`. Calls that act on a final link itself (`stat` with
+   * `follow: false`, `readlink`, `unlink`, `rename`) still work. Overrides `absoluteSymlinks`.
+   */
+  readonly symlinks?: "reject";
 }
+
+/**
+ * How a rooted walk treats symlinks: `"in-root"` follows every link and resolves absolute targets
+ * from the root, `"reject"` refuses absolute targets with `EACCES`, and `"reject-all"` refuses every
+ * link with `ELOOP` (`RootOptions.symlinks: "reject"`).
+ */
+export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
+
+/**
+ * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`, without
+ * following any symlink: a link in the tree is removed, not its target, and a link earlier in the
+ * path fails with `ELOOP`. It returns `false` for a missing entry and refuses with `EBUSY`, before
+ * removing anything, a tree with a mount anywhere inside it.
+ */
+export type UnlinkOptions =
+  | { readonly ifVersion?: EntryVersion; readonly recursive?: false }
+  | { readonly recursive: true; readonly ifVersion?: never };
 
 export interface WatchChange {
   readonly kind: "create" | "remove" | "modify" | "metadata" | "rename";
@@ -197,7 +220,7 @@ export interface RootedCommonOperations {
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
   ): Promise<void>;
-  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean>;
   rmdir(path: BytePath): Promise<void>;
   readdir(
     path: BytePath,
@@ -254,21 +277,9 @@ export interface LookupResult {
   readonly entryVersion: NamespaceVersion;
 }
 
-export interface CapturedImageLease {
-  readonly mountId: MountId;
-  readonly driver: FilesystemDriver;
-  readonly record: InodeRecord;
-  readonly revision: ContentRoot;
-  readonly retainedInode: InodeId;
-  readonly entryVersion?: NamespaceVersion;
-}
-
 export interface ReadlinkResult {
   readonly target: Uint8Array;
   readonly magicLink: boolean;
-  readonly imageLease?: CapturedImageLease;
-  /** Atomically retain and return the live executable lease when following a magic link. */
-  readonly acquireImageLease?: () => CapturedImageLease | undefined;
 }
 
 export type PreparedMutation =
@@ -372,27 +383,6 @@ export interface AppliedMutation {
   readonly noMutation?: boolean;
 }
 
-export interface SharedMemoryBudgetHooks {
-  reserve(bytes: number): void;
-  release(bytes: number): void;
-}
-
-/** Canonical shared-memory backing promoted from `/run` tmpfs files for coherent Wayland `MAP_SHARED` (Spec §11.4). */
-export interface SharedMemoryBacking {
-  readonly size: bigint;
-  read(into: Uint8Array, offset?: bigint): number;
-  write(bytes: Uint8Array, offset?: bigint): number;
-  truncate(nextSize: bigint): void;
-  close(): void | Promise<void>;
-}
-
-export interface SharedMemoryPromotionRequest<T extends SharedMemoryBacking, R> {
-  readonly maxBytes: number;
-  readonly validateRange: (fileSize: bigint) => void;
-  readonly createBacking: (initialBytes: Uint8Array, budget: SharedMemoryBudgetHooks) => T;
-  readonly onReady: (backing: T) => R;
-}
-
 /**
  * Canonical driver boundary (Spec Section 3.2).
  * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
@@ -430,6 +420,12 @@ export interface FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage>;
   closeDirectoryCursor?(cursor: DirectoryCursor): void;
+  /**
+   * Up to `limit` entries of a directory, in no set order, read live: no cursor, no snapshot and no
+   * budget charge. Only for a caller that holds the namespace mutation lock and removes what it
+   * reads (recursive unlink), so a full volume can still free space.
+   */
+  peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
   sync(throughMutation: bigint): Promise<SyncResult>;
 
@@ -458,12 +454,6 @@ export interface FilesystemDriver {
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;
-
-  /** Optional atomic promotion of an eligible `/run` tmpfs regular file to canonical shared memory (§11.4). */
-  promoteToSharedBacking?<T extends SharedMemoryBacking, R>(
-    inode: InodeId,
-    request: SharedMemoryPromotionRequest<T, R>,
-  ): R;
 
   release(): Promise<void>;
 }

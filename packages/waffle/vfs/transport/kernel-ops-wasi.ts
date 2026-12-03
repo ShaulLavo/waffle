@@ -1,6 +1,6 @@
 import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { FD_RIGHT_READ, FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
+import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
   fchmodOpenFile,
   fsetTimesOpenFile,
@@ -89,7 +89,7 @@ async function withDirFd<T>(
     return host.processTable.withCwdRef(pid, fn);
   }
   const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(dirFd, FD_RIGHT_READ);
+  const entry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   const ofd = entry.ofd;
   const dirRef = extractDirRef(ofd);
   ofd.pinIo();
@@ -162,9 +162,6 @@ function withParentPair<T>(
 function extractDirRef(ofd: CanonicalOfd): RetainedDirRef {
   if (ofd.resource.kind === "vfs") {
     return { mountId: ofd.resource.file.mountId, dirIno: ofd.resource.file.inode };
-  }
-  if (ofd.resource.kind === "dir_cap") {
-    return { mountId: ofd.resource.root.mountId, dirIno: ofd.resource.root.rootInode };
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
 }

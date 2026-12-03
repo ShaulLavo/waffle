@@ -29,8 +29,6 @@ import {
   type ParentLink,
   type PreparedMutation,
   type ReadlinkResult,
-  type SharedMemoryBacking,
-  type SharedMemoryPromotionRequest,
   type SyncResult,
   type VolumeId,
 } from "./types.js";
@@ -85,7 +83,6 @@ interface TmpInode {
   removedFrom?: InodeId;
   readonly parentLinks: Map<string, ParentLink>;
   symlinkTarget: Uint8Array | undefined;
-  sharedBacking?: SharedMemoryBacking;
 }
 
 interface PinnedRevision {
@@ -102,7 +99,6 @@ export interface TmpfsDriverOptions {
   readonly rootMode?: number;
   readonly uid?: number;
   readonly gid?: number;
-  readonly allowSharedMapping?: boolean;
 }
 
 /**
@@ -124,7 +120,6 @@ export class TmpfsDriver implements FilesystemDriver {
   private readonly incarnationPrefix: string;
   private nextIno = 2n;
   private mutationSeq = 0n;
-  private readonly allowSharedMapping: boolean;
   private nextEntrySeq = 1n;
   private nextRevisionToken = 1n;
   private released = false;
@@ -133,7 +128,6 @@ export class TmpfsDriver implements FilesystemDriver {
     this.volumeId = options.volumeId ?? `tmpfs-${crypto.randomUUID()}`;
     this.devId = options.devId ?? nextTmpfsDevId++;
     this.budget = options.budget ?? new TmpfsBudget();
-    this.allowSharedMapping = Boolean(options.allowSharedMapping);
     this.incarnationPrefix = crypto.randomUUID().slice(0, 8);
 
     const now = nowNs();
@@ -228,7 +222,6 @@ export class TmpfsDriver implements FilesystemDriver {
     const node = this.requireInode(inode);
     if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
-    if (node.sharedBacking) return node.sharedBacking.read(into, offset);
     if (into.byteLength === 0 || offset >= node.size) return 0;
     const available = node.size - offset;
     const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
@@ -284,6 +277,12 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
+  // The last entries, so removing them does not shift the rest of the sorted array.
+  peekDirectory(inode: InodeId, limit: number): readonly DirectoryEntry[] {
+    const tail = this.requireDirectory(inode).sortedEntries.slice(-limit);
+    return tail.map((item) => ({ name: item.name, ino: item.inode.ino, kind: item.inode.kind }));
+  }
+
   closeDirectoryCursor(cursor: DirectoryCursor): void {
     this.dirCursors.close(cursor);
   }
@@ -326,12 +325,6 @@ export class TmpfsDriver implements FilesystemDriver {
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     const node = this.requireInode(inode);
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-    if (node.sharedBacking) {
-      throw new VfsErrnoError(
-        Errno.ENOTSUP,
-        "Cannot capture immutable revision of shared-memory-promoted file",
-      );
-    }
     const pages = new Map<number, CowPage>();
     for (const [pageIdx, cow] of node.pages) {
       cow.refs++;
@@ -410,59 +403,9 @@ export class TmpfsDriver implements FilesystemDriver {
   /** Seal an inode against payload, size, mode, uid/gid, and mtime mutations (Spec Section 11.1). */
   sealInode(inode: InodeId): void {
     const node = this.requireInode(inode);
-    if (node.sharedBacking) {
-      throw new VfsErrnoError(Errno.EBUSY, "Cannot seal shared-memory-promoted tmpfs inode");
-    }
     node.inodeSealed = true;
     node.metadataSeq++;
     node.ctimeNs = nowNs();
-  }
-
-  /** Atomically promote an eligible `/run` tmpfs file to canonical shared memory (Spec §11.4). */
-  promoteToSharedBacking<T extends SharedMemoryBacking, R>(
-    inode: InodeId,
-    request: SharedMemoryPromotionRequest<T, R>,
-  ): R {
-    if (!this.allowSharedMapping) {
-      throw new VfsErrnoError(
-        Errno.ENOTSUP,
-        "MAP_SHARED on ordinary tmpfs files is unsupported; use /run or memfd",
-      );
-    }
-    const node = this.requireInode(inode);
-    if (node.kind !== "file") throw new VfsErrnoError(Errno.ENODEV, "Not a regular file");
-    if (node.inodeSealed || node.revisionRefs > 0) {
-      throw new VfsErrnoError(Errno.EPERM, "Cannot promote sealed or revision-pinned tmpfs file");
-    }
-    if (node.sharedBacking) {
-      request.validateRange(node.sharedBacking.size);
-      return request.onReady(node.sharedBacking as T);
-    }
-    if (node.size > BigInt(request.maxBytes)) {
-      throw new VfsErrnoError(Errno.EFBIG, "Shared-memory promotion exceeds memfd maxBytes");
-    }
-    request.validateRange(node.size);
-    const sizeNum = Number(node.size);
-    this.budget.reserve(sizeNum);
-    let tempReserved = sizeNum;
-    let backing: T | undefined;
-    let committed = false;
-    try {
-      const initial = new Uint8Array(sizeNum);
-      if (sizeNum > 0) readSparsePages(node.pages, 0n, initial, sizeNum);
-      backing = request.createBacking(initial, this.budget);
-      this.budget.release(tempReserved);
-      tempReserved = 0;
-      const result = request.onReady(backing);
-      for (const cow of node.pages.values()) this.releaseCowPage(cow);
-      node.pages.clear();
-      node.sharedBacking = backing;
-      committed = true;
-      return result;
-    } finally {
-      if (tempReserved > 0) this.budget.release(tempReserved);
-      if (!committed && backing) void backing.close();
-    }
   }
 
   /** Internal owner-authorized metadata/seal restore for archive import & sealed publish (§16.2). */
@@ -1313,21 +1256,16 @@ export class TmpfsDriver implements FilesystemDriver {
         noMutation: true,
       };
     }
-    if (node.sharedBacking) {
-      node.sharedBacking.write(tx.bytes, startOffset);
-      node.size = node.sharedBacking.size;
-    } else {
-      const firstPage = Number(startOffset / BLOCK_SIZE_BIG);
-      const lastPage = Number((endOffset - 1n) / BLOCK_SIZE_BIG);
-      let pagesNeeded = 0;
-      for (let p = firstPage; p <= lastPage; p++) {
-        const existing = node.pages.get(p);
-        if (!existing || existing.refs > 1) pagesNeeded++;
-      }
-      this.budget.reserve(pagesNeeded * BLOCK_SIZE);
-      this.writeSparseCowPages(node.pages, startOffset, tx.bytes);
-      if (endOffset > node.size) node.size = endOffset;
+    const firstPage = Number(startOffset / BLOCK_SIZE_BIG);
+    const lastPage = Number((endOffset - 1n) / BLOCK_SIZE_BIG);
+    let pagesNeeded = 0;
+    for (let p = firstPage; p <= lastPage; p++) {
+      const existing = node.pages.get(p);
+      if (!existing || existing.refs > 1) pagesNeeded++;
     }
+    this.budget.reserve(pagesNeeded * BLOCK_SIZE);
+    this.writeSparseCowPages(node.pages, startOffset, tx.bytes);
+    if (endOffset > node.size) node.size = endOffset;
     const now = nowNs();
     node.mtimeNs = now;
     node.ctimeNs = now;
@@ -1347,15 +1285,8 @@ export class TmpfsDriver implements FilesystemDriver {
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
     assertUnsealedForContent(this.toRecord(node));
     assertValidRange(tx.size, 0n);
-    if (node.sharedBacking) {
-      node.sharedBacking.truncate(tx.size);
-      node.size = node.sharedBacking.size;
-    } else if (tx.size < node.size) {
-      this.shrinkSparsePages(node, tx.size);
-      node.size = tx.size;
-    } else {
-      node.size = tx.size;
-    }
+    if (tx.size < node.size) this.shrinkSparsePages(node, tx.size);
+    node.size = tx.size;
     const now = nowNs();
     node.mtimeNs = now;
     node.ctimeNs = now;
@@ -1542,10 +1473,6 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   private releaseNodeMemory(node: TmpInode): void {
-    if (node.sharedBacking) {
-      node.sharedBacking.close();
-      node.sharedBacking = undefined;
-    }
     for (const cow of node.pages.values()) {
       this.releaseCowPage(cow);
     }

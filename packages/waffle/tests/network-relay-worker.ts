@@ -26,7 +26,11 @@ function progress(host: NetHost, operation: () => Uint8Array | number): Uint8Arr
     host.poll(100);
   }
 }
-function open(host: NetHost, target: { host: string; port: number }, first = false): number {
+/** Tells the page this connect was seen pending; the page holds each connector until then. */
+function observedPending(): void {
+  self.postMessage({ kind: "pending" } satisfies RelayGuestMessage);
+}
+function open(host: NetHost, target: { host: string; port: number }): number {
   const handle = host.connect(target.host, target.port);
   check(handle > 0, "NetHost did not allocate a connecting handle");
   check(
@@ -34,7 +38,7 @@ function open(host: NetHost, target: { host: string; port: number }, first = fal
     "Pending zero-length hostWrite must return AGAIN",
   );
   check(host.read(handle, 1) === AGAIN, "Pending hostRead must return AGAIN");
-  if (first) self.postMessage({ kind: "pending" } satisfies RelayGuestMessage);
+  observedPending();
   check(
     progress(host, () => host.write(handle, new Uint8Array())) === 0,
     `NetHost connect failed ${host.error(handle)}`,
@@ -81,6 +85,7 @@ function rejected(host: NetHost, target: { host: string; port: number }, code: s
   const handle = host.connect(target.host, target.port);
   check(handle > 0, "Rejected connect did not start pending");
   check(host.write(handle, new Uint8Array()) === AGAIN, "Rejected connect skipped pending");
+  observedPending();
   check(
     progress(host, () => host.write(handle, new Uint8Array())) === ERROR,
     "Rejected connect became writable",
@@ -97,7 +102,7 @@ function run(request: RelayGuestRequest): void {
   );
   let completed = false;
   try {
-    const handle = open(host, request.targets.echo, true);
+    const handle = open(host, request.targets.echo);
     if (request.kind === "hold") {
       completed = true;
       self.postMessage({ kind: "result", bytes: 0 } satisfies RelayGuestMessage);
