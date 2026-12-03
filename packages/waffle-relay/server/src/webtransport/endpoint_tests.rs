@@ -22,6 +22,7 @@ use super::*;
 use crate::destination::Target;
 use crate::policy::{DestinationEntry, Limits, Policy};
 use crate::protocol;
+use crate::webtransport::DEFAULT_SESSION_IDLE_TIMEOUT_MS;
 
 const ORIGIN_ALLOWED: &str = "https://page.example";
 
@@ -36,6 +37,10 @@ struct Running {
 }
 
 async fn running(limits: Limits) -> Running {
+    running_with_idle(limits, DEFAULT_SESSION_IDLE_TIMEOUT_MS).await
+}
+
+async fn running_with_idle(limits: Limits, session_idle_timeout_ms: u32) -> Running {
     let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let connect = echo.local_addr().unwrap();
     let echo = tokio::spawn(async move {
@@ -64,6 +69,7 @@ async fn running(limits: Limits) -> Running {
         advertised_url: None,
         certificate: Certificate::RotatingHash,
         rotation_ms: None,
+        session_idle_timeout_ms,
     };
     let listener = bind(&config, relay.policy.limits.window_bytes).unwrap();
     let (log_output, logs) = tokio::io::duplex(1 << 20);
@@ -483,6 +489,7 @@ async fn an_invalid_replacement_is_never_advertised() {
         advertised_url: None,
         certificate: Certificate::RotatingHash,
         rotation_ms: None,
+        session_idle_timeout_ms: DEFAULT_SESSION_IDLE_TIMEOUT_MS,
     };
     let mut listener = bind(&config, Limits::default().window_bytes).unwrap();
     let state = State::default();
@@ -605,6 +612,56 @@ async fn an_authenticated_session_outlives_its_own_deadline() {
     round_trip(&mut send, &mut recv, b"past the deadline").await;
     assert!(session.close_reason().is_none());
     assert_eq!(running.relay.webtransport.active_sessions(), 1);
+}
+
+/// Advances the relay's clock without letting virtual timers race real socket I/O.
+async fn advance_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn an_authenticated_session_closes_after_its_last_stream_stays_closed() {
+    let idle_ms = 4000;
+    let limits = Limits {
+        idle_timeout_ms: 0,
+        ..Limits::default()
+    };
+    let mut running = running_with_idle(limits, idle_ms).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (_first_send, mut first_recv) = running.opened(&session).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    first_recv.stop(0).unwrap();
+    running.until_log(|event| event["event"] == "close").await;
+
+    let idle = Duration::from_millis(idle_ms.into());
+    advance_clock(idle + Duration::from_secs(1)).await;
+    round_trip(&mut send, &mut recv, b"one stream remains").await;
+    recv.stop(0).unwrap();
+    running.until_log(|event| event["event"] == "close").await;
+
+    advance_clock(idle / 2).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    advance_clock(idle).await;
+    round_trip(&mut send, &mut recv, b"reused before expiry").await;
+    recv.stop(0).unwrap();
+    running.until_log(|event| event["event"] == "close").await;
+
+    advance_clock(idle + Duration::from_secs(1)).await;
+    let error = tokio::time::timeout(Duration::from_secs(10), session.closed())
+        .await
+        .expect("the idle session was never closed");
+    assert_eq!(closed_with(error), (2, "session-idle".into()));
+    running
+        .until_log(|event| event["event"] == "session-idle")
+        .await;
+    until("idle close did not release its slot and lease", || {
+        running.relay.webtransport.active_sessions() == 0
+            && running.relay.webtransport.leases.counts().active == 0
+    })
+    .await;
 }
 
 /// A datagram naming another session is discarded like any other. The library reports it as an
@@ -813,6 +870,7 @@ async fn a_failing_rotation_is_retried_after_a_pause() {
         advertised_url: None,
         certificate: Certificate::RotatingHash,
         rotation_ms: None,
+        session_idle_timeout_ms: DEFAULT_SESSION_IDLE_TIMEOUT_MS,
     };
     let mut listener = bind(&config, Limits::default().window_bytes).unwrap();
     // Due at once and on every check after.

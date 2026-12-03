@@ -16,7 +16,8 @@
 //!   does. Streams opened before that are bounded by
 //!   the transport's stream limits and receive windows. Each bidirectional stream takes a global
 //!   admission on arrival, or is reset and stopped with code 3. Unidirectional streams are stopped
-//!   with code 3 and datagrams are discarded.
+//!   with code 3 and datagrams are discarded. An authenticated session closes with code 2
+//!   after `sessionIdleTimeoutMs` without streams.
 //! - **Certificates.** A replacement is built into a server config before it is installed, and the
 //!   listener and discovery switch together under one lock. quinn applies a new server config to
 //!   new connections only, so live sessions keep working across a rotation. A rotation that fails
@@ -170,6 +171,7 @@ pub struct Listener {
     transport: Arc<quinn::TransportConfig>,
     material: Material,
     rotation: Option<Duration>,
+    session_idle_timeout: Duration,
 }
 
 /// Binds the UDP socket and checks the first certificate, before the ready line.
@@ -222,6 +224,7 @@ pub fn bind(config: &WebTransport, window_bytes: u32) -> Result<Listener, String
         transport,
         material,
         rotation,
+        session_idle_timeout: Duration::from_millis(config.session_idle_timeout_ms.into()),
     })
 }
 
@@ -283,7 +286,12 @@ impl Listener {
         *lock(&state.advertised) = Some(advertised(&self.url, &self.material));
         log_certificate(logger, "started", &self.material);
         let endpoint = self.endpoint.clone();
-        relay.spawn(accept(self.endpoint.clone(), relay.clone(), logger.clone()));
+        relay.spawn(accept(
+            self.endpoint.clone(),
+            relay.clone(),
+            logger.clone(),
+            self.session_idle_timeout,
+        ));
         let generate = certificate::generate;
         relay.spawn(check_certificate(
             self,
@@ -336,7 +344,12 @@ fn log_certificate(logger: &Logger, result: &'static str, material: &Material) {
 }
 
 /// Hands each connection attempt to its own task with a lease, or refuses it.
-async fn accept(endpoint: quinn::Endpoint, relay: Arc<Relay>, logger: Logger) {
+async fn accept(
+    endpoint: quinn::Endpoint,
+    relay: Arc<Relay>,
+    logger: Logger,
+    session_idle_timeout: Duration,
+) {
     loop {
         let incoming = tokio::select! {
             biased;
@@ -351,12 +364,24 @@ async fn accept(endpoint: quinn::Endpoint, relay: Arc<Relay>, logger: Logger) {
             continue;
         };
         // Not dropped by the hard stop: the session closes itself with code 4. See `server::stop`.
-        relay.track(connection(incoming, lease, relay.clone(), logger.clone()));
+        relay.track(connection(
+            incoming,
+            lease,
+            relay.clone(),
+            logger.clone(),
+            session_idle_timeout,
+        ));
     }
 }
 
 /// One connection: handshake, request, decision, then its session.
-async fn connection(incoming: quinn::Incoming, lease: Lease, relay: Arc<Relay>, logger: Logger) {
+async fn connection(
+    incoming: quinn::Incoming,
+    lease: Lease,
+    relay: Arc<Relay>,
+    logger: Logger,
+    session_idle_timeout: Duration,
+) {
     let deadline = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
     let handshake = async {
         let connection = incoming.accept().ok()?.await.ok()?;
@@ -384,7 +409,7 @@ async fn connection(incoming: quinn::Incoming, lease: Lease, relay: Arc<Relay>, 
         session = tokio::time::timeout(DRAIN, request.ok()) => session.ok().and_then(Result::ok),
     };
     if let Some(session) = accepted {
-        run_session(session, &relay, &logger).await;
+        run_session(session, &relay, &logger, session_idle_timeout).await;
     }
     drop(slot);
     drop(lease);
@@ -417,19 +442,34 @@ enum Ending {
 
 /// Accepts the session's streams until it ends, then closes it once its streams have, and returns
 /// once the library's close task has let go of the connection.
-async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
+async fn run_session(
+    session: Session,
+    relay: &Arc<Relay>,
+    logger: &Logger,
+    idle_timeout: Duration,
+) {
     let streams = TaskTracker::new();
+    // Closing enables wait() to observe an empty tracker. It still accepts new tasks.
+    streams.close();
     let authenticated = CancellationToken::new();
     let unauthenticated = expires_unless(&authenticated, AUTH_DEADLINE);
-    tokio::pin!(unauthenticated);
+    let idle = session_idle(&authenticated, &streams, idle_timeout);
+    tokio::pin!(unauthenticated, idle);
     let ending = loop {
         tokio::select! {
             biased;
             () = relay.shutdown.cancelled() => break Ending::Close(4, b"shutdown"),
             () = &mut unauthenticated => break Ending::Close(3, b"authentication-timeout"),
+            () = &mut idle => {
+                logger.emit(Event::SessionIdle);
+                break Ending::Close(2, b"session-idle");
+            },
             accepted = session.accept_bi() => {
                 let Ok((send, recv)) = accepted else { break Ending::Gone };
-                spawn_stream(Wt::new(send, recv), relay, logger, &streams, &authenticated);
+                let started = spawn_stream(Wt::new(send, recv), relay, logger, &streams, &authenticated);
+                if started {
+                    idle.set(session_idle(&authenticated, &streams, idle_timeout));
+                }
             }
             accepted = session.accept_uni() => {
                 let Ok(mut recv) = accepted else { break Ending::Gone };
@@ -448,7 +488,6 @@ async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
     if let Ending::Close(3, reason) = ending {
         session.close(3, reason);
     }
-    streams.close();
     streams.wait().await;
     if let Ending::Close(code, reason) = ending {
         session.close(code, reason);
@@ -467,6 +506,14 @@ async fn expires_unless(done: &CancellationToken, deadline: Duration) {
     }
 }
 
+/// Waits for authentication and the last stream's cleanup, then gives the client time to reuse
+/// the session. The accept loop replaces this future when it starts another stream.
+async fn session_idle(authenticated: &CancellationToken, streams: &TaskTracker, timeout: Duration) {
+    authenticated.cancelled().await;
+    streams.wait().await;
+    tokio::time::sleep(timeout).await;
+}
+
 /// Starts one stream's task with a global admission, or resets it with code 3 when every
 /// admission is taken.
 fn spawn_stream(
@@ -475,7 +522,7 @@ fn spawn_stream(
     logger: &Logger,
     streams: &TaskTracker,
     authenticated: &CancellationToken,
-) {
+) -> bool {
     let id = relay.next_id();
     let Ok(reservation) = relay.admissions.reserve() else {
         wt.refuse_on_arrival();
@@ -487,7 +534,7 @@ fn spawn_stream(
             reason: crate::error::TcpErrorCode::Limit.as_str(),
             duration_ms: 0,
         }));
-        return;
+        return false;
     };
     let (relay_task, logger, authenticated) =
         (relay.clone(), logger.clone(), authenticated.clone());
@@ -495,6 +542,7 @@ fn spawn_stream(
         let authenticated = move || authenticated.cancel();
         wt_stream::serve(wt, &relay_task, &logger, reservation, id, authenticated).await;
     }));
+    true
 }
 
 /// Checks the wall clock against the certificate every minute, and at a generated certificate's

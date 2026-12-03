@@ -264,8 +264,8 @@ close 4001; a refused upgrade (origin or limit) closes with 1000 after its reply
 [TCP tokens and issuer](#tcp-tokens-and-issuer). Without `tcp.webtransport`, discovery returns
 `{ v: 1, webtransport: null }`.
 
-**WebTransport.** With `tcp.webtransport` (the same fields as the Node CLI), a QUIC endpoint binds
-the configured UDP address before the TCP listener, and a busy port is a startup error. Without
+**WebTransport.** With `tcp.webtransport`, a QUIC endpoint binds the configured UDP address
+before the TCP listener, and a busy port is a startup error. Without
 `advertisedUrl` the URL is derived from the bound loopback address and port.
 
 - *Connections.* quinn queues at most 144 connection attempts of up to 64 KiB each. The relay takes
@@ -285,10 +285,14 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   global admission when it arrives, so WebSocket and WebTransport streams share `maxConnections`. A
   stream that finds every admission taken is reset and stopped with code 3 and logged as `denied`
   with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded,
-  including one naming another session. After authentication a session lasts until the client
-  closes it or its connection is lost (30 seconds without an answer to the relay's keep-alives); a
-  session with no streams is not closed. Firefox 157 keeps a closed page's session open until the
-  browser exits.
+  including one naming another session. After authentication, the relay closes the session with
+  application code 2 and logs `session-idle` when no admitted bidirectional streams remain for
+  `tcp.webtransport.sessionIdleTimeoutMs`. The default is 30,000 ms to allow reuse between
+  connects. The setting accepts integers from 1 through 2,147,483,647 and applies even if the
+  per-stream `idleTimeoutMs` is 0. A new admitted stream restarts the idle period after its
+  cleanup. Once the browser reports the idle close, the client makes a new WebTransport session
+  on the next connect. QUIC still closes a connection after 30 seconds without a response to
+  keep-alives.
 - *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
   3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
   up to five seconds for the client's transport FIN and its acknowledgement of everything sent;
@@ -325,7 +329,8 @@ is full, events are dropped and the next line is a `log-dropped` event with the 
 after `ready` is a `budget` event: the count cap and per-unit byte figure of each phase (connection
 leases, QUIC connection leases with `tcp.webtransport`, admitted streams, DNS lookups and the log
 queue) and their sum, the application's worst
-case. Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
+case. With WebTransport enabled, the budget also includes the effective `sessionIdleTimeoutMs`.
+Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
 after cleanup, with `reason` (`fin`, `target-reset`, `idle-timeout`, `drain-expired`, `shutdown`,
 `protocol`, `header-timeout` or `carrier-loss`) and `resetCode` for 4001 to 4004. A refused open,
 including a refused upgrade, is one `denied` event with its `reason`, never a `close`. Shutdown
