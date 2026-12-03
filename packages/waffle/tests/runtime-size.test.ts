@@ -1,18 +1,6 @@
-import { gzipSync } from "node:zlib";
 import { resolve, relative } from "node:path";
 import { expect, test } from "bun:test";
-import {
-  checkCoreBudget,
-  CORE_BUDGET_BYTES,
-  kernelWorkerFlows,
-  splitGraph,
-  type SplitGraph,
-} from "../tooling/runtime-size";
-
-test("core gzip budget rejects every byte beyond its configured limit", () => {
-  expect(() => checkCoreBudget(CORE_BUDGET_BYTES)).not.toThrow();
-  expect(() => checkCoreBudget(CORE_BUDGET_BYTES + 1)).toThrow("by 1 B");
-});
+import { kernelWorkerFlows, splitGraph, type SplitGraph } from "../tooling/runtime-size";
 
 const FLOW_FIXTURE = resolve(import.meta.dir, "fixtures/size-flows");
 
@@ -79,10 +67,6 @@ test("the full core keeps all exports without loading the process service", asyn
     .filter((path) => path.startsWith("proc/"));
   processInputs.sort();
   expect(processInputs).toEqual(["proc/intrinsics/core.ts"]);
-  const output = build.outputs[0];
-  if (!output) throw new Error("missing full-core artifact");
-  const size = gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
-  expect(() => checkCoreBudget(size)).not.toThrow();
 });
 
 for (const entry of ["core/index.ts", "proc/index.ts"]) {

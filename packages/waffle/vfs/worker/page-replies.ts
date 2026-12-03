@@ -4,6 +4,7 @@ import {
   REPLY_SEND_FAILED,
   type Entry,
   type EntryMetadata,
+  type KernelWorkerInitResult,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
 } from "./protocol.js";
@@ -79,8 +80,12 @@ function postReply(
       return;
     }
   }
+  if (request.type === "init") {
+    const { value, mounts } = reply.result as KernelWorkerInitResult;
+    postPages(post, reply.id, mounts, mountBytes, (page) => ({ value, mounts: page }));
+    return;
+  }
   if (
-    request.type === "init" ||
     request.type === "mountList" ||
     request.type === "mountAdd" ||
     request.type === "mountBind" ||

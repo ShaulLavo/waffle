@@ -1,4 +1,4 @@
-import type { BytePath, CallerContext, RootOptions } from "../types.js";
+import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 
@@ -23,6 +23,9 @@ export interface KernelWorkerMountConfig {
   readonly at: string;
   readonly type: "tmpfs" | "diskfs" | "procfs" | "devfs";
   readonly workspace?: string;
+  /** An issued id from the workspace catalog: refused unless the catalog lists it. */
+  readonly catalog?: boolean;
+  /** Backend of a named volume outside the catalog; a catalog row names its own. */
   readonly backend?: "opfs" | "indexeddb";
   readonly readOnly?: boolean;
   readonly maxBytes?: number;
@@ -31,6 +34,11 @@ export interface KernelWorkerMountConfig {
   readonly noexec?: boolean;
   readonly nodev?: boolean;
   readonly opfsPort?: MessagePort;
+  /**
+   * The page posts here when the OPFS I/O Worker behind `opfsPort` fails. Only a disk opened over
+   * `opfsPort` reads it, so a mount that resolved to IndexedDB never depends on that Worker.
+   */
+  readonly opfsLost?: MessagePort;
 }
 
 export interface KernelWorkerInitConfig {
@@ -44,8 +52,6 @@ export interface KernelWorkerInitConfig {
   readonly reloadGraceMs?: number;
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number;
-  /** Backend for diskfs volumes mounted later through `runtime.mounts.mount()`. */
-  readonly diskBackend?: "opfs" | "indexeddb";
 }
 
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
@@ -278,6 +284,16 @@ export type KernelWorkerRequest =
   /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
   | { readonly id: number; readonly type: "cancelLockWaits" }
   | { readonly id: number; readonly type: "dispose" };
+
+/**
+ * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may
+ * choose over the requested storage; absent without a diskfs root. Unless it is `"opfs"`, the
+ * kernel closed the page's OPFS port, and the page retires its OPFS I/O Worker.
+ */
+export interface KernelWorkerInitResult {
+  readonly value: { readonly rootBackend?: "opfs" | "indexeddb" };
+  readonly mounts: readonly MountInfo[];
+}
 
 export interface HostWatchNotification {
   readonly type: "watch-event";

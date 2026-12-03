@@ -1,4 +1,10 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
+import {
+  WORKSPACE_CATALOG_NAME,
+  WORKSPACE_CATALOG_STORE,
+  isVisibleRow,
+  type CatalogRow,
+} from "../diskfs/workspace-catalog.js";
 import { workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
@@ -19,12 +25,9 @@ import {
   type WorkspaceCatalogStore,
 } from "./workspaces.js";
 
-const STORE = "workspaces";
 const DEFAULT_DELETE_TIMEOUT_MS = 1_000;
 
 export interface BrowserWorkspacesOptions {
-  /** IndexedDB database holding the workspace catalog. */
-  readonly catalogName?: string;
   /** BroadcastChannel name carrying takeover requests between owners. */
   readonly channelName?: string;
   /**
@@ -34,19 +37,7 @@ export interface BrowserWorkspacesOptions {
   readonly deleteTimeoutMs?: number;
 }
 
-/**
- * One catalog row per issued workspace. A row starts as a draft while its volume is formatted
- * or imported, and stays behind as the tombstone anchor once removal publishes `slots`.
- */
-interface CatalogRow {
-  readonly info: WorkspaceInfo;
-  readonly state: "draft" | "active";
-  readonly slots?: RemovalSlotStates;
-}
-
 const diskName = (id: WorkspaceId): string => `waffle-diskfs-${id}`;
-const visible = (row: CatalogRow | undefined): row is CatalogRow =>
-  row?.state === "active" && !row.slots;
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -55,9 +46,9 @@ function settle<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function openCatalogDatabase(name: string): Promise<IDBDatabase> {
-  const request = indexedDB.open(name, 1);
-  request.onupgradeneeded = () => request.result.createObjectStore(STORE);
+function openCatalogDatabase(): Promise<IDBDatabase> {
+  const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
+  request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
   return settle(request);
 }
 
@@ -170,10 +161,7 @@ async function openDriver(
 }
 
 /** IndexedDB catalog: `list()` and `inspect()` read only these rows, never a disk or a lock. */
-function createCatalog(
-  name: string,
-  deleteTimeoutMs: number,
-): WorkspaceCatalogStore & {
+function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   get(id: WorkspaceId): Promise<CatalogRow | undefined>;
   put(row: CatalogRow): Promise<void>;
 } {
@@ -182,14 +170,14 @@ function createCatalog(
     mode: IDBTransactionMode,
     body: (store: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
-    database ??= openCatalogDatabase(name).catch((error: unknown) => {
+    database ??= openCatalogDatabase().catch((error: unknown) => {
       database = undefined;
       throw error;
     });
     const db = await database;
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, mode, { durability: "strict" });
-      const request = body(tx.objectStore(STORE));
+      const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
+      const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
       tx.oncomplete = () => resolve(request.result);
       tx.onabort = () => reject(tx.error ?? new VfsErrnoError(Errno.EIO, "Catalog write aborted"));
     });
@@ -232,11 +220,11 @@ function createCatalog(
         "readonly",
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
-      return rows.filter(visible).map((row) => row.info);
+      return rows.filter(isVisibleRow).map((row) => row.info);
     },
     async getRecord(id) {
       const row = await get(id);
-      return visible(row) ? row.info : undefined;
+      return isVisibleRow(row) ? row.info : undefined;
     },
     publishImportedRecord: (info) => put({ info, state: "active" }),
   };
@@ -298,10 +286,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
       "BrowserWorkspacesOptions.deleteTimeoutMs must be a non-negative finite number",
     );
   }
-  const catalog = createCatalog(
-    options.catalogName ?? "waffle-workspace-catalog-v1",
-    deleteTimeoutMs,
-  );
+  const catalog = createCatalog(deleteTimeoutMs);
   /** The driver under each workspace's exclusive lease, only while the lease is held. */
   const leased = new Map<WorkspaceId, DiskfsDriver>();
 

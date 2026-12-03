@@ -43,6 +43,28 @@ and removal backend.
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
 
+## Mounting catalog workspaces
+
+A diskfs entry in `mounts`, or one passed to `runtime.mounts.mount()`, names a workspace id the
+catalog issued. The kernel worker takes the workspace's lock, the same lock `open` and `remove`
+take, and reads the catalog row while holding it. It mounts the existing volume on the backend the
+row records and never formats one: only `create` and `import` format storage. A removed id, an id
+the catalog never issued, and an id still being created fail with `ENOENT`, so a stale route
+cannot bring a deleted workspace back empty. A named root (`filesystem.name`) outside the catalog
+is formatted on first use, unless its name is a removed catalog id. A catalog that cannot be read
+fails the mount with `EIO`, or `EACCES` where the browser denies storage, never `ENOENT`. A named
+root whose name is a catalog id opens on the row's backend, and `runtime.filesystem.vfs.storage`
+reports that backend once `ready()` resolves. The page starts its OPFS I/O Worker before the
+catalog is read, so the two load in parallel. It reports that Worker's failure to the kernel, which
+fails startup with `EIO` or ends a running runtime, but only if its disk opened over it. When the
+backend is IndexedDB, the page stops the Worker once the runtime is ready.
+
+```ts
+const { id } = await workspaces.create({ name: "project" });
+const runtime = createRuntime({ mounts: [{ at: "/", type: "diskfs", workspace: id }] });
+await runtime.filesystem.ready();
+```
+
 ## Archives
 
 The `WAFDA001` archive streams one frame at a time, each frame carrying at most 64 KiB. The exporter

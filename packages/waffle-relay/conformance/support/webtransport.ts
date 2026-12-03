@@ -1,10 +1,11 @@
-// An independent protocol v1 client for the WebTransport carrier, run in headless Chromium (the
+// An independent protocol v1 client for the WebTransport carrier, run in a headless browser (the
 // pinned Node WebTransport client sends no Origin). The page speaks the length-framed stream
-// protocol from docs/reference.md directly; it imports no relay code.
+// protocol from docs/reference.md directly; it imports no relay code. `RELAY_ENGINE` picks the
+// Playwright engine: chromium (default) or firefox.
 import { createServer, type Server } from "node:http";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, firefox, type Browser, type Page } from "playwright";
 import { fillPayload } from "./payload.ts";
 import { refuseLate } from "./ownership.ts";
 import { onTeardown } from "./rows.ts";
@@ -97,12 +98,20 @@ export interface WtPage {
   close(): Promise<void>;
 }
 
+/** The browser engine the rows run in. Chromium alone writes a net log. */
+export const engine: "chromium" | "firefox" = (() => {
+  const name = process.env.RELAY_ENGINE ?? "chromium";
+  if (name !== "chromium" && name !== "firefox") throw new Error(`unknown RELAY_ENGINE ${name}`);
+  return name;
+})();
+const launcher = { chromium, firefox }[engine];
+
 let browser: Browser | undefined;
 const pages = new Set<WtPage>();
 
 async function sharedBrowser(): Promise<Browser> {
   // Bun's test runner kills processes left by a failed row, the browser included.
-  if (!browser?.isConnected()) browser = await chromium.launch({ headless: true });
+  if (!browser?.isConnected()) browser = await launcher.launch({ headless: true });
   return browser;
 }
 
@@ -116,9 +125,10 @@ export async function closeBrowser(): Promise<number> {
 }
 
 /**
- * A page on its own loopback origin. With `netLog`, the page gets a dedicated browser that writes a
- * Chromium net log there when the page closes, so a row can read the HTTP/3 status the server sent
- * whatever the WebTransport API reports. `files` serves extra scripts by URL path.
+ * A page on its own loopback origin. With `netLog` on Chromium, the page gets a dedicated browser
+ * that writes a net log there when the page closes, so a row can read the HTTP/3 status the server
+ * sent whatever the WebTransport API reports; other engines ignore it. `files` serves extra scripts
+ * by URL path.
  */
 export async function wtPage(
   options: { netLog?: string; files?: Readonly<Record<string, string>> } = {},
@@ -135,12 +145,13 @@ export async function wtPage(
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("page server address");
   const origin = `http://127.0.0.1:${address.port}`;
-  const own = options.netLog
-    ? await chromium.launch({
-        headless: true,
-        args: [`--log-net-log=${options.netLog}`, "--net-log-capture-mode=Everything"],
-      })
-    : undefined;
+  const own =
+    options.netLog && engine === "chromium"
+      ? await chromium.launch({
+          headless: true,
+          args: [`--log-net-log=${options.netLog}`, "--net-log-capture-mode=Everything"],
+        })
+      : undefined;
   const context = await (own ?? (await sharedBrowser())).newContext();
   const page = await context.newPage();
   await page.goto(origin);

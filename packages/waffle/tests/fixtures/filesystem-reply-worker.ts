@@ -4,6 +4,7 @@ import { VfsEngine } from "../../vfs/engine.js";
 import type { MountInfo, SyncResult } from "../../vfs/types.js";
 import type {
   Entry,
+  KernelWorkerInitResult,
   KernelWorkerRequest,
   KernelWorkerResponse,
 } from "../../vfs/worker/protocol.js";
@@ -40,8 +41,11 @@ const worker = {
 };
 
 function replyArrayBytes(result: unknown): number {
-  if (!Array.isArray(result)) return 0;
-  return (result as (MountInfo | SyncResult | string)[]).reduce((sum, row) => {
+  const rows = Array.isArray(result)
+    ? (result as (MountInfo | SyncResult | string)[])
+    : (result as KernelWorkerInitResult | undefined)?.mounts;
+  if (!rows) return 0;
+  return rows.reduce((sum, row) => {
     if (typeof row === "string") return sum + 2 * row.length;
     if (typeof row !== "object" || row === null) return sum;
     const pathBytes = "at" in row ? row.at.byteLength : 0;

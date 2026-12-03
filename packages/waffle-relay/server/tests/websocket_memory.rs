@@ -102,7 +102,7 @@ fn decoder_charge() -> usize {
         allow_mail: false,
     };
     let policy = Policy::new(&[1; 32], vec![entry], None, Limits::default(), Vec::new()).unwrap();
-    let pre_auth = server::budget(&policy).pre_auth_bytes as usize;
+    let pre_auth = server::budget(&policy, false).pre_auth_bytes as usize;
     pre_auth - MAX_HEAD_BYTES - websocket::WRITE_BUFFER_BYTES - MAX_OPEN_BYTES
 }
 

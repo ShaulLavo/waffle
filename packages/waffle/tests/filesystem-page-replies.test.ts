@@ -3,6 +3,7 @@ import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Errno } from "../vfs/errno.js";
 import { connectRuntimeView } from "../vfs/public/view.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+import type { KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 
 const fixture = new URL("./fixtures/filesystem-reply-worker.ts", import.meta.url);
 const target = "t".repeat(3_800);
@@ -107,6 +108,24 @@ test("a large mount table reaches the page in bounded replies", async () => {
     await source.close();
   } finally {
     await fs.dispose();
+  }
+});
+
+test("a paged startup mount table retains the selected root backend", async () => {
+  const base = `/${"d".repeat(255)}`.repeat(14);
+  const paths = Array.from({ length: 74 }, (_, index) => `${base}/mount-${index}`);
+  const root: KernelWorkerMountConfig[] = [
+    { at: "/", type: "diskfs", workspace: "startup", backend: "indexeddb" },
+  ];
+  const mounts = root.concat(paths.map((at) => ({ at, type: "tmpfs", createMountPoint: true })));
+  const worker = new Worker(fixture, { type: "module" });
+  const { client, ready } = VfsWorkerHostClient.create({ mounts }, { worker });
+  try {
+    expect(await ready).toEqual({ rootBackend: "indexeddb" });
+    const decode = new TextDecoder();
+    expect(client.mounts.list().map(({ at }) => decode.decode(at))).toEqual(["/"].concat(paths));
+  } finally {
+    await client.dispose().finally(() => worker.terminate());
   }
 });
 

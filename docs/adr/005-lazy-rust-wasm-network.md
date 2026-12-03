@@ -28,7 +28,7 @@ Source preparation requires the pinned Rust toolchain, `wasm32-unknown-unknown`,
 
 The separate native Binaryen 133 program optimizer is unchanged. The network translator adds only an attribution header and `export` to its factory output. Generated JavaScript, Wasm and stamps remain ignored. Prepared archives contain both forms beside source and Node loaders. Preparation verifies them before touching `dist`, with no compiler or download. Only standalone `waffle/network` users must serve `network.wasm` beside that loader.
 
-CI builds both forms once. Source input identity, separate checksums and the exact-artifact allocator growth trace travel outside `dist`. Every consumer verifies before installing, forbidding Cargo and translation. Compiler and Rust caches belong to the producer. `size:network` independently gates Wasm, raw generated JavaScript, its minified chunk and both loaders. The core gate is unchanged.
+CI builds both forms once. Source input identity, separate checksums and the exact-artifact allocator growth trace travel outside `dist`. Every consumer verifies before installing, forbidding Cargo and translation. Compiler and Rust caches belong to the producer. `size:network` measures Wasm, raw generated JavaScript, its minified chunk and both loaders.
 
 ## Virtual resource policy and failure
 

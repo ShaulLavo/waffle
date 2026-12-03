@@ -53,7 +53,7 @@ for (const location of locations) {
         new Response(child.stderr).text(),
       ]);
       expect(await child.exited, output.concat(errors)).toBe(0);
-      expect(errors).toContain("9 pass");
+      expect(errors).toContain("10 pass");
       expect(errors).toContain("3 skip");
       expect(errors).toContain("0 fail");
     } finally {

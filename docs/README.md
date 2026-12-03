@@ -49,7 +49,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 ## Decisions
 
 - [Development](development.md): repository layout, toolchains, verification commands, and browser suites.
-- [Quality gates](quality.md): lint, structural checks (`unknot`), formatting, type checks, and bundle budgets.
+- [Quality gates](quality.md): lint, structural checks (`unknot`), formatting, type checks, and artifact size reports.
 - [Private process authority](private-authority.md): keeping runtime capabilities away from guest-mutable JavaScript builtins.
 - [Source provenance](bun-patches.md): upstream sources, revisions, patches, and license notices.
 - [Architecture Decision Records (ADRs)](adr/):
