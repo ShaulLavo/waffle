@@ -716,6 +716,14 @@ export class VfsKernelWorkerHost {
     }
     try {
       const internals = this.ownedRoot(req.root);
+      // A tree stage keeps its own engine and resolves its external links itself, so a view
+      // bound to its inner root would bypass both.
+      if (internals.engine !== this.engine) {
+        throw new VfsErrnoError(
+          Errno.EBADF,
+          "Cannot grant a RuntimeView from a staging or foreign RootedFilesystem",
+        );
+      }
       const viewId = `view-${this.nextViewId++}`;
       const { clientPort } = this.viewHost.openScopedViewFromRoot(viewId, internals.inner, {
         readOnly: !req.writable,
@@ -761,9 +769,6 @@ export class VfsKernelWorkerHost {
         gid: DEFAULT_GUEST_GID,
         ...(spec.maxBytes !== undefined ? { maxBytes: spec.maxBytes } : {}),
         ...(spec.rootMode !== undefined ? { rootMode: spec.rootMode } : {}),
-        ...(spec.allowSharedMapping !== undefined
-          ? { allowSharedMapping: spec.allowSharedMapping }
-          : {}),
       });
       return this.engine.mount({
         at: spec.at,
@@ -1662,13 +1667,7 @@ function defaultMounts(): readonly KernelWorkerMountConfig[] {
   return [
     { at: "/", type: "tmpfs", rootMode: 0o755 },
     { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-    {
-      at: "/run",
-      type: "tmpfs",
-      rootMode: 0o755,
-      createMountPoint: true,
-      allowSharedMapping: true,
-    },
+    { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
     { at: "/proc", type: "procfs", createMountPoint: true },
     { at: "/dev", type: "devfs", createMountPoint: true },
   ];

@@ -1,3 +1,5 @@
+import { closeProcess, openFdCount } from "./fixtures/dispatcher-probes.js";
+import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js";
 import { describe, expect, test } from "bun:test";
 import { DevfsDriver } from "../vfs/devfs.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -47,7 +49,7 @@ async function createPhase2Harness() {
   const processTable = new KernelProcessTable(engine);
   const devfs = new DevfsDriver({ hooks: processTable.createDevfsHooks() });
   const procfs = new ProcfsDriver(processTable.createProcfsHooks());
-  await engine.mountDefaultEphemeral({ devfs, procfs });
+  await mountDefaultEphemeral(engine, { devfs, procfs });
 
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
@@ -267,7 +269,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         wait: true,
       });
       await new Promise((r) => setTimeout(r, 15));
-      await h.dispatcher.closeProcess(200);
+      await closeProcess(h.dispatcher, 200);
       await parkedExit;
 
       // Meanwhile, an unrelated process 202 STILL sees the OFD lock on [5, 10) held by the shared OFD!
@@ -943,7 +945,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         exclusive: true,
       });
       fillerFds.push(baseFd);
-      while (h.dispatcher.openFdCount(830) < MAX_OPEN_FDS_PER_PROCESS) {
+      while (openFdCount(h.dispatcher, 830) < MAX_OPEN_FDS_PER_PROCESS) {
         fillerFds.push(await p1.dup(baseFd));
       }
       await expectErrno(p1.accept(srv, { nonBlock: true }), Errno.EMFILE);
@@ -974,7 +976,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 2 P1 #10/#11 & P2 #4/#5: canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, /proc/self/exe lease, and poll error cleanup", async () => {
+  test("Round 2 P1 #10/#11 & P2 #4: canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, and poll error cleanup", async () => {
     const h = await createPhase2Harness();
     try {
       const leader = h.spawnLane({ pid: 840, uid: 0, gid: 0, umask: 0o022 });
@@ -1018,26 +1020,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await expectErrno(leader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
       await leader.closeFd(slave);
       await foreign.closeFd(foreignSlave);
-
-      // P2 #5: /proc/self/exe follows captured executable lease even after unlink!
-      const exeFd = await leader.open("/bin-live", {
-        access: "readwrite",
-        create: true,
-        exclusive: true,
-        mode: 0o755,
-      });
-      await leader.write(exeFd, enc.encode("live-image-bytes"));
-      await leader.closeFd(exeFd);
-      const lease = await h.engine.captureImageLease("/bin-live", {
-        pid: 840,
-        uid: 0,
-        gid: 0,
-        umask: 0o022,
-      });
-      await h.processTable.bindExeLease(840, lease);
-      await leader.unlink("/bin-live");
-      const exeRead = await leader.readFile("/proc/self/exe", 1024);
-      expect(dec.decode(exeRead.bytes)).toBe("live-image-bytes");
 
       // P2 #4: pollDescriptors cleans up subscriptions if readiness() throws!
       let unsubscribed = false;

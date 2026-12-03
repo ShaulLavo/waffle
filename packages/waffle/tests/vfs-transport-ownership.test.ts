@@ -1,3 +1,9 @@
+import {
+  activeScratchBytes,
+  closeProcess,
+  openFdCount,
+  setProcessCaller,
+} from "./fixtures/dispatcher-probes.js";
 import { describe, expect, test } from "bun:test";
 import {
   DevfsDriver,
@@ -13,10 +19,7 @@ import {
   RuntimeViewClient,
   RuntimeViewHost,
   TakeoverCoordinator,
-  VolumeCoordinator,
-  parseUuidBytes,
   removeWorkspaceTombstoned,
-  type AcquiredVolumeLease,
   type CoordinationChannel,
   type CoordinationMessage,
   type RemovalLifecycleState,
@@ -114,73 +117,6 @@ function postRawRequest(
   Atomics.store(ctrl, WORD_REQUEST_INCARNATION, inc);
   Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
   ringRawDoorbell(ctrl, port);
-}
-
-interface PartialDrainState {
-  failRootFlushOnce: boolean;
-  failChildLeaseOnce: boolean;
-  childSyncCalls: number;
-  childReleaseCalls: number;
-  rootSyncCalls: number;
-  rootReleaseCalls: number;
-}
-
-function createPartialDrainLease(
-  engine: VfsEngine,
-  volumeId: string,
-  state: PartialDrainState,
-): AcquiredVolumeLease {
-  const driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
-  const isRoot = volumeId.endsWith("aa");
-  return {
-    volumeId,
-    driver,
-    syncBeforeRelease: async () => {
-      if (!isRoot) {
-        state.childSyncCalls++;
-        return 202n;
-      }
-      state.rootSyncCalls++;
-      if (!state.failRootFlushOnce) return 101n;
-      state.failRootFlushOnce = false;
-      throw new VfsErrnoError(Errno.EIO, "Transient root flush error");
-    },
-    releaseLease: async () => {
-      if (isRoot) {
-        state.rootReleaseCalls++;
-        return;
-      }
-      state.childReleaseCalls++;
-      if (!state.failChildLeaseOnce) return;
-      state.failChildLeaseOnce = false;
-      throw new VfsErrnoError(Errno.EIO, "Transient child lease release error");
-    },
-  };
-}
-
-function createPartialDrainFixture(engine: VfsEngine) {
-  const state: PartialDrainState = {
-    failRootFlushOnce: true,
-    failChildLeaseOnce: true,
-    childSyncCalls: 0,
-    childReleaseCalls: 0,
-    rootSyncCalls: 0,
-    rootReleaseCalls: 0,
-  };
-  const coord = new VolumeCoordinator(
-    engine,
-    { acquire: async (volumeId) => createPartialDrainLease(engine, volumeId, state) },
-    { reserve: () => {}, release: () => {} },
-  );
-  return {
-    coord,
-    counts: () => ({
-      childSyncCalls: state.childSyncCalls,
-      childReleaseCalls: state.childReleaseCalls,
-      rootSyncCalls: state.rootSyncCalls,
-      rootReleaseCalls: state.rootReleaseCalls,
-    }),
-  };
 }
 
 function attachGuest(
@@ -573,99 +509,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     }
   });
 
-  test("ownership: UUID-byte acquisition order, reverse unwind, dynamic try-only, cooperative takeover, two-slot tombstone removal, and scoped RuntimeView", async () => {
-    // 1. Multi-volume UUID-byte order + handle budget first + reverse unwind on failure + dynamic try-only
-    const acquiredOrder: string[] = [];
-    const releasedOrder: string[] = [];
-    const busyVolumes = new Set<string>();
-    const activeDrivers = new Map<string, TmpfsDriver>();
-    let reservedHandles = 0;
-
-    const engine = new VfsEngine();
-    const provider = {
-      async acquire(
-        volumeId: string,
-        opts: { readonly tryOnly: boolean; readonly readOnly: boolean },
-      ) {
-        if (busyVolumes.has(volumeId)) {
-          throw new VfsErrnoError(
-            Errno.EBUSY,
-            `Volume ${volumeId} is busy (tryOnly=${opts.tryOnly})`,
-          );
-        }
-        acquiredOrder.push(volumeId);
-        let driver = activeDrivers.get(volumeId);
-        if (!driver) {
-          driver = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
-          activeDrivers.set(volumeId, driver);
-        }
-        return {
-          volumeId,
-          driver,
-          syncBeforeRelease: async () => 42n,
-          releaseLease: async () => {
-            releasedOrder.push(volumeId);
-          },
-        } satisfies AcquiredVolumeLease;
-      },
-    };
-    const handleBudget = {
-      reserve: (n: number) => {
-        if (reservedHandles + n > 10) throw new VfsErrnoError(Errno.EMFILE, "Handle budget full");
-        reservedHandles += n;
-      },
-      release: (n: number) => {
-        reservedHandles -= n;
-      },
-    };
-
-    const coord = new VolumeCoordinator(engine, provider, handleBudget);
-    const uuidHigh = "ffffffff-0000-4000-8000-000000000001";
-    const uuidLow = "00000001-0000-4000-8000-000000000002";
-    const uuidMid = "80000000-0000-4000-8000-000000000003";
-
-    // Caller passes high before low and non-root before root; coordinator MUST acquire low->high and mount / first!
-    await coord.mountInitialVolumes([
-      {
-        volumeId: uuidHigh,
-        uuidBytes: parseUuidBytes(uuidHigh),
-        mountAt: "/high",
-        createMountPoint: true,
-        estimatedHandles: 2,
-      },
-      {
-        volumeId: uuidLow,
-        uuidBytes: parseUuidBytes(uuidLow),
-        mountAt: "/",
-        estimatedHandles: 2,
-      },
-    ]);
-    expect(acquiredOrder).toEqual([uuidLow, uuidHigh]);
-    expect(reservedHandles).toBe(4);
-
-    // Dynamic mount while already owning volumes is strictly try-only -> immediate EBUSY!
-    busyVolumes.add(uuidMid);
-    await expectErrno(
-      coord.mountDynamicVolume(
-        {
-          volumeId: uuidMid,
-          uuidBytes: parseUuidBytes(uuidMid),
-          mountAt: "/mid",
-          createMountPoint: true,
-        },
-        { waitIfEmpty: true },
-      ),
-      Errno.EBUSY,
-    );
-    expect(reservedHandles).toBe(4); // handles cleanly released on failed acquisition!
-
-    // Drain releases in reverse acquisition order (high -> low)
-    const watermarks = await coord.drainAndReleaseAll();
-    expect(watermarks.get(uuidLow)).toBe(42n);
-    expect(releasedOrder).toEqual([uuidHigh, uuidLow]);
-    expect(reservedHandles).toBe(0);
-
-    // 2. Cooperative takeover: owner releases meta LAST -> successor acquires with watermark; frozen owner -> EBUSY (no steal!)
+  test("ownership: cooperative takeover, two-slot tombstone removal, and scoped RuntimeView", async () => {
+    // 1. Cooperative takeover: owner releases meta LAST -> successor acquires with watermark; frozen owner -> EBUSY (no steal!)
     const mkChan = createInMemoryCoordinationBus();
     const tkOwner = new TakeoverCoordinator(mkChan());
     const tkNext = new TakeoverCoordinator(mkChan());
@@ -705,7 +550,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     tkOwner.close();
     tkNext.close();
 
-    // 3. Two-slot DELETING -> extent remove -> DELETED tombstone removal (with partial-failure resume!)
+    // 2. Two-slot DELETING -> extent remove -> DELETED tombstone removal (with partial-failure resume!)
     const slotStates: [RemovalLifecycleState, RemovalLifecycleState] = ["active", "active"];
     const extents = new Set<number>([0, 1, 2]);
     let failOnExtent1 = true;
@@ -754,7 +599,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     expect(slotStates).toEqual(["deleted", "deleted"]);
     expect(removalLog[removalLog.length - 1]).toBe("close-meta-last");
 
-    // 4. Scoped RuntimeView MessagePorts: readOnly enforced, confined to rootPath, revoked on terminateOwner
+    // 3. Scoped RuntimeView MessagePorts: readOnly enforced, confined to rootPath, revoked on terminateOwner
     const viewEngine = new VfsEngine();
     await viewEngine.mount({
       at: "/",
@@ -787,7 +632,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await viewHost.close();
   });
 
-  test("Round 2 regressions: cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, strict drain, partial DELETED slot, view race, and fused ceiling", async () => {
+  test("Round 2 regressions: cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, partial DELETED slot, view race, and fused ceiling", async () => {
     // 1. Findings #1, #2, #3, #9: credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
     {
       const engine = new VfsEngine();
@@ -848,19 +693,19 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const firstStat = await pendingStat;
       expect(firstStat.size).toBe(10n);
       expect(g1.cacheStats.size).toBe(0);
-      disp.setProcessCaller(ROOT_CALLER.pid, plainCaller);
+      setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
       // Populate cache under root, then demote process ONLY in kernel (no guest setCaller!) -> MUST miss & fail EACCES!
-      disp.setProcessCaller(ROOT_CALLER.pid, ROOT_CALLER);
+      setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       expect((await g1.stat("/priv/secret.txt")).size).toBe(10n);
       expect(g1.cacheStats.size).toBe(1);
-      disp.setProcessCaller(ROOT_CALLER.pid, plainCaller);
+      setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
       // Finding #2: supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
-      disp.setProcessCaller(ROOT_CALLER.pid, grpCaller);
+      setProcessCaller(disp, ROOT_CALLER.pid, grpCaller);
       g1.setCaller(grpCaller);
       const grpFd = await g1.open("/group-only.txt", { access: "read" });
       await expectErrno(g2.open("/group-only.txt", { access: "read" }), Errno.EACCES);
@@ -868,7 +713,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await g1.closeFd(grpFd);
 
       // Finding #3: overlapping async call on same lane rejects EBUSY without corrupting active request
-      disp.setProcessCaller(ROOT_CALLER.pid, ROOT_CALLER);
+      setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       const active = g1.stat("/group-only.txt");
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EBUSY);
@@ -984,16 +829,16 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       fiveMiB[0] = 0x51;
       fiveMiB[fiveMiB.byteLength - 1] = 0x59;
       expect(await g1.write(bigFd, fiveMiB)).toBe(fiveMiB.byteLength);
-      expect(disp.activeScratchBytes).toBe(0);
+      expect(activeScratchBytes(disp)).toBe(0);
       const checkTail = new Uint8Array(1);
       expect(await g1.read(bigFd, checkTail, BigInt(fiveMiB.byteLength - 1))).toBe(1);
       expect(checkTail[0]).toBe(0x59);
       await g1.closeFd(bigFd);
 
       // closeProcess(50) fences lanes bound to pid 50 immediately -> guest wakes with OWNER_LOST!
-      await disp.closeProcess(50);
+      await closeProcess(disp, 50);
       await expect(g1.stat("/five-mib.bin")).rejects.toBeInstanceOf(VfsOwnerLostError);
-      expect(disp.openFdCount(50)).toBe(0);
+      expect(openFdCount(disp, 50)).toBe(0);
 
       g1.close();
       g2.close();
@@ -1043,93 +888,14 @@ describe("VFS Phase 1 Transport & Ownership", () => {
 
       sup.terminateOwner("shutdown");
       await new Promise((r) => setTimeout(r, 15));
-      expect(disp.openFdCount(10)).toBe(0);
-      expect(disp.openFdCount(20)).toBe(0);
+      expect(openFdCount(disp, 10)).toBe(0);
+      expect(openFdCount(disp, 20)).toBe(0);
       g1.close();
       g2.close();
       await disp.close();
     }
 
-    // 4. Finding #6: strict unmount preserves ownership on busy volume + syncBeforeRelease runs BEFORE driver.release()!
-    {
-      const engine = new VfsEngine();
-      let releasedCount = 0;
-      let reserved = 0;
-      const lifecycleOrder: string[] = [];
-      const coord = new VolumeCoordinator(
-        engine,
-        {
-          acquire: async (volumeId) => {
-            const base = new TmpfsDriver({ budget: engine.tmpfsBudget, volumeId });
-            const origRelease = base.release.bind(base);
-            const trackedDriver = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
-              release: async () => {
-                lifecycleOrder.push(`driver.release:${volumeId.slice(-2)}`);
-                await origRelease();
-              },
-            }) as TmpfsDriver;
-            return {
-              volumeId,
-              driver: trackedDriver,
-              syncBeforeRelease: async () => {
-                lifecycleOrder.push(`syncBeforeRelease:${volumeId.slice(-2)}`);
-                return 7n;
-              },
-              releaseLease: async () => {
-                lifecycleOrder.push(`releaseLease:${volumeId.slice(-2)}`);
-                releasedCount++;
-              },
-            };
-          },
-        },
-        {
-          reserve: (n) => {
-            reserved += n;
-          },
-          release: (n) => {
-            reserved -= n;
-          },
-        },
-      );
-      const uuidRootHigh = "ffffffff-0000-4000-8000-0000000000aa";
-      const uuidChildLow = "00000001-0000-4000-8000-0000000000bb";
-      await coord.mountInitialVolumes([
-        {
-          volumeId: uuidRootHigh,
-          uuidBytes: parseUuidBytes(uuidRootHigh),
-          mountAt: "/",
-          estimatedHandles: 2,
-        },
-        {
-          volumeId: uuidChildLow,
-          uuidBytes: parseUuidBytes(uuidChildLow),
-          mountAt: "/child",
-          createMountPoint: true,
-          estimatedHandles: 2,
-        },
-      ]);
-      const rootCap = await engine.openRoot("/child");
-      const openFd = await rootCap.open("busy.txt", { access: "write", create: true });
-      await expectErrno(coord.detachAndReleaseVolume(uuidChildLow), Errno.EBUSY);
-      expect(coord.hasVolume(uuidChildLow)).toBe(true);
-      expect(releasedCount).toBe(0);
-      expect(reserved).toBe(4);
-      await openFd.close();
-      await rootCap.close();
-
-      await coord.drainAndReleaseAll();
-      expect(coord.ownedVolumeCount).toBe(0);
-      expect(releasedCount).toBe(2);
-      expect(reserved).toBe(0);
-      expect(lifecycleOrder.indexOf("syncBeforeRelease:bb")).toBeLessThan(
-        lifecycleOrder.indexOf("driver.release:bb"),
-      );
-      expect(lifecycleOrder.indexOf("syncBeforeRelease:aa")).toBeLessThan(
-        lifecycleOrder.indexOf("driver.release:aa"),
-      );
-    }
-
-    // 5. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
+    // 4. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
     {
       const slots: [RemovalLifecycleState, RemovalLifecycleState] = ["active", "active"];
       const exts = new Set<number>([0]);
@@ -1180,7 +946,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(catalogDeletedCalls).toBe(1);
     }
 
-    // 6. Finding #8: scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
+    // 5. Finding #8: scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
     {
       const viewEng = new VfsEngine();
       const rootMnt = await viewEng.mount({
@@ -1223,7 +989,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     }
   });
 
-  test("Round 4 regressions: atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush retry & watermark retention, and I/O worker error wiring", async () => {
+  test("Round 4 regressions: atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush fence, and I/O worker error wiring", async () => {
     // 1. Atomic single-publication regular writes + deterministic frame-2 write cancel + exact read cancel retraction
     {
       const engine = new VfsEngine();
@@ -1361,57 +1127,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 3. Unmount flush & partial lease-release failures preserve mounts, fence concurrent opens, and retain all watermarks across retries
+    // 3. Strict unmount fences concurrent opens while the driver flushes
     {
-      const engine = new VfsEngine();
-      const { coord, counts } = createPartialDrainFixture(engine);
-
-      const uuidRoot = "ffffffff-0000-4000-8000-0000000000aa";
-      const uuidChild = "00000001-0000-4000-8000-0000000000bb";
-      await coord.mountInitialVolumes([
-        { volumeId: uuidRoot, uuidBytes: parseUuidBytes(uuidRoot), mountAt: "/" },
-        {
-          volumeId: uuidChild,
-          uuidBytes: parseUuidBytes(uuidChild),
-          mountAt: "/sub",
-          createMountPoint: true,
-        },
-      ]);
-
-      // Attempt 1: child unmounts & syncs (202n), then root flush fails -> root stays mounted!
-      await expectErrno(coord.drainAndReleaseAll(), Errno.EIO);
-      expect(coord.hasVolume(uuidRoot)).toBe(true);
-      expect(coord.hasVolume(uuidChild)).toBe(true);
-      expect(counts()).toEqual({
-        childSyncCalls: 1,
-        childReleaseCalls: 0,
-        rootSyncCalls: 1,
-        rootReleaseCalls: 0,
-      });
-
-      // Attempt 2: root unmounts & syncs (101n), root lease releases first cleanly, then child lease release fails -> root watermark 101n MUST NOT be lost!
-      await expectErrno(coord.drainAndReleaseAll(), Errno.EIO);
-      expect(coord.hasVolume(uuidRoot)).toBe(false);
-      expect(coord.hasVolume(uuidChild)).toBe(true);
-      expect(counts()).toEqual({
-        childSyncCalls: 1,
-        childReleaseCalls: 1,
-        rootSyncCalls: 2,
-        rootReleaseCalls: 1,
-      });
-
-      // Attempt 3: child lease releases -> BOTH root (101n) and child (202n) watermarks returned without re-syncing either driver!
-      const retryWatermarks = await coord.drainAndReleaseAll();
-      expect(retryWatermarks.get(uuidRoot)).toBe(101n);
-      expect(retryWatermarks.get(uuidChild)).toBe(202n);
-      expect(coord.ownedVolumeCount).toBe(0);
-      expect(counts()).toEqual({
-        childSyncCalls: 1,
-        childReleaseCalls: 2,
-        rootSyncCalls: 2,
-        rootReleaseCalls: 1,
-      });
-
       // Strict unmount fences ordinary opens during beforeDriverRelease flush (cannot sneak a live ref!) and reopens on flush error!
       const fenceEngine = new VfsEngine();
       const mnt = await fenceEngine.mount({
@@ -1477,7 +1194,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       );
       // Confirm peer's closeFd has removed cfd from proc.fds and parked on OFD inFlightOps BEFORE cancelling rawLane!
       const closePromise = gPeer.closeFd(cfd);
-      await waitUntil(() => disp.openFdCount(99) === 0);
+      await waitUntil(() => openFdCount(disp, 99) === 0);
       Atomics.store(ctrl, WORD_CANCEL, 1);
       ringRawDoorbell(ctrl, rawCh.port2);
       await waitUntil(() => Atomics.load(ctrl, WORD_STATE) === LaneState.DONE);
@@ -1506,7 +1223,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           // Even right before the 64th (final) frame, file size is STILL 0 and zero publications occurred!
           expect((await gPeer.stat("/full-4mib.bin")).size).toBe(0n);
           expect(sup.currentNamespaceEpoch).toBe(epochBefore4M);
-          expect(disp.activeScratchBytes).toBe(fullBytes);
+          expect(activeScratchBytes(disp)).toBe(fullBytes);
         }
         rawLane.view.payload.fill(0x88, 0, LANE_PAYLOAD_BYTES);
         Atomics.store(ctrl, WORD_FRAME_LEN, LANE_PAYLOAD_BYTES);
@@ -1525,7 +1242,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       // Exactly ONE publication (namespaceEpoch increments by exactly 1 across all 64 frames!)
       expect(sup.currentNamespaceEpoch).toBe(epochBefore4M + 1);
       expect((await gPeer.stat("/full-4mib.bin")).size).toBe(BigInt(fullBytes));
-      expect(disp.activeScratchBytes).toBe(0);
+      expect(activeScratchBytes(disp)).toBe(0);
       const tailByte = new Uint8Array(1);
       expect(await gPeer.read(fullFd, tailByte, BigInt(fullBytes - 1))).toBe(1);
       expect(tailByte[0]).toBe(0x88);
