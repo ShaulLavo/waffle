@@ -224,7 +224,9 @@ or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
 After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
 one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
-after a failure. On Linux, a UDP port refusal ends that attempt immediately. NXDOMAIN is an answer.
+after a failure. On Linux, a UDP port refusal that quotes the complete outgoing DNS question
+and its destination ends that attempt immediately. Other UDP error notifications leave the
+resolver waiting for a reply within the question's timeout. NXDOMAIN is an answer.
 Each question, the name and then each CNAME target, is asked on its own. One query to one nameserver
 gets one `timeout`, which also covers the TCP retry after a truncated reply. A question that runs
 out of time goes to the next nameserver. With the
