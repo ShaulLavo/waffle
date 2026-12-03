@@ -27,6 +27,8 @@ export interface SpawnPlan {
   readonly env?: Readonly<Record<string, string>>;
   /** Runs once the process has exited, however it stopped (a container left by a killed CLI). */
   readonly cleanup?: () => void;
+  /** Delivers a signal to the server itself when `command` is a wrapper such as a container CLI. */
+  readonly signal?: (name: NodeJS.Signals) => void;
 }
 
 export interface Launcher {
@@ -141,7 +143,7 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
-  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan.cleanup);
+  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan);
 }
 
 /** Stops every server a row left running and fails if any was left. */
@@ -159,8 +161,10 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
-  cleanup: () => void = () => {},
+  plan: Pick<SpawnPlan, "cleanup" | "signal">,
 ): Promise<RunningServer> {
+  const cleanup = plan.cleanup ?? (() => {});
+  const deliver = plan.signal ?? ((name: NodeJS.Signals) => void child.kill(name));
   const logs: LogEvent[] = [];
   let out = "";
   let err = "";
@@ -251,12 +255,12 @@ function attach(
       }
     },
     signal(name: NodeJS.Signals) {
-      child.kill(name);
+      deliver(name);
     },
     stop(signal: NodeJS.Signals = "SIGTERM") {
       stopped ??= (async () => {
         clearTimeout(timer);
-        if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+        if (child.exitCode === null && child.signalCode === null) deliver(signal);
         const status = await Promise.race([exited, Bun.sleep(STOP_MS).then(() => undefined)]);
         running.delete(server);
         if (!status) {
