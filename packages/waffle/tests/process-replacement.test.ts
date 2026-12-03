@@ -406,8 +406,10 @@ test("a pending adapter can still join before the terminal seal, and live siblin
     const next = new Int32Array(f.workers[1]!.request.memoryGroup!.reply);
     expect(Atomics.load(next, WAIT_CLOSED)).toBe(0);
     f.supervisor.kill(sibling, 9);
-    await until(() => f.workers[1]!.stops === 1);
-    expect(sealed(f, group)).toBe(true);
+    // A member that never reported its start is terminated at revocation, before its stop
+    // requests the seal; wait for the seal itself.
+    await until(() => f.workers[1]!.stops === 1 && sealed(f, group));
+    expect(f.workers[1]!.stops).toBe(1);
     expect(Atomics.load(next, WAIT_CLOSED)).toBe(1);
     const unrelated = f.groups().admit(92, workerProcessDirectoryId(f.root), "new");
     const extra = f.groups().admit(93, workerProcessDirectoryId(f.root), unrelated.group);

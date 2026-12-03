@@ -130,7 +130,7 @@ export class WorkerImage {
   ): Promise<void> {
     const worker = this.#worker;
     if (!worker) return;
-    let ended: void | Promise<void>;
+    let ended: void | Promise<void> = undefined;
     // A busy Wasm thread cannot reliably be terminated on iOS Safari. Select SIGKILL
     // and allow bounded unwind first. Exec replacement stops the image without ending
     // the process. See "Stop polling" in docs/host-abi.md.
@@ -140,7 +140,8 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
-      ended = worker.terminate();
+      // retireUnstarted() already terminated it; terminate exactly once.
+      if (!this.#retiredUnstarted) ended = worker.terminate();
     } finally {
       group?.stopRequested();
     }
