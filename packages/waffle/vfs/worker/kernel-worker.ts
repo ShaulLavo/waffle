@@ -907,7 +907,8 @@ export class VfsKernelWorkerHost {
   /**
    * An OPFS volume holds the same workspace Web Lock as an IndexedDB one, for as long as its
    * disk is open, so `workspaces.requestTakeover` and every other owner see it busy. The disk
-   * takes over the lock this kernel already holds.
+   * takes over the lock this kernel already holds. Losing the I/O Worker cancels the open from
+   * the legacy probe on, so a Worker that dies mid-probe fails the mount and frees the lock.
    */
   private async openOpfsDisk(
     workspace: string,
@@ -917,32 +918,14 @@ export class VfsKernelWorkerHost {
     openSignal: AbortSignal,
     releaseLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
-    await rejectLegacyOpfsWorkspace(workspace, undefined, openSignal);
-    const opened = await this.openOpfsExtentDisk(workspace, create, spec, config, openSignal);
-    return {
-      disk: opened.disk,
-      close: () => opened.close().finally(releaseLock),
-      ...(opened.abort ? { abort: opened.abort } : {}),
-    };
-  }
-
-  private async openOpfsExtentDisk(
-    workspace: string,
-    create: boolean,
-    spec: KernelWorkerMountConfig,
-    config: KernelWorkerInitConfig,
-    signal: AbortSignal,
-  ): Promise<OpenedDisk> {
-    if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
-    const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
-    if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
+    if (openSignal.aborted) throw abortError(openSignal, "OPFS open cancelled");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
     this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = new AbortController();
+    const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
-    // Listen before opening: a Worker that dies while bootstrapping must not strand the open.
     // A lost I/O Worker fails the disk terminally and fences the whole runtime.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
@@ -965,19 +948,26 @@ export class VfsKernelWorkerHost {
       }
     };
     try {
+      await rejectLegacyOpfsWorkspace(workspace, undefined, signal);
+      const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
+      if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
       disk = await OpfsExtentDisk.open({
         port: io.port,
         dirName: workspace,
         incarnation: 1,
         create,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        signal: AbortSignal.any([signal, lost.signal]),
+        signal,
       });
     } catch (error) {
       await close().catch(() => {});
       throw error;
     }
-    return { disk, close, abort: (error) => disk?.fail(error) };
+    return {
+      disk,
+      close: () => close().finally(releaseLock),
+      abort: (error) => disk?.fail(error),
+    };
   }
 
   private spawnOpfsWorker(config: KernelWorkerInitConfig): {
