@@ -1379,7 +1379,10 @@ calls (`path_open_cooperative`, `path_permissions_get`, `path_filestat_set_mode`
   from each other and from literal UTF-8 `0xef 0xbf 0xbd`.
 - Host and workspace APIs use one canonical string codec (valid UTF-8 plus low-surrogate byte
   escapes for invalid bytes) and reject alternate spellings of the same byte sequence with
-  `EINVAL` (28).
+  `EINVAL` (28). This covers the page filesystem's path arguments and the names it returns:
+  `lookup()` children, `listFiles()`, `stat()` and `resolvePath()` results, symlink targets, and
+  watch event names. Raw `0xff` is `"\uDCFF"`, distinct from a literal `"\uFFFD"`, and a leading
+  `U+FEFF` stays part of the name, so every listed key looks up the entry it came from.
 - Process JSON (`spawn` and `exec`), `runtime_proc.cwd`, and executable lookup or access queries
   (`runtime_proc.access_start`) remain strict UTF-8.
 
