@@ -2,12 +2,26 @@
 // alternating pairs (ABBA order), then an A/A session of the baseline against itself. Each row's
 // statistic is the median of per-pair ratios, oriented so above 1 means the candidate is better.
 // A row's noise allowance is the largest deviation from 1 in that row's A/A ratios; the row passes
-// at 1 - allowance or better. The session is rejected, with a non-zero exit, when any bench run is
-// rejected, misses an expected scenario or metric, reports a non-finite value, lacks endpoint
-// headroom or ran too briefly to judge it (bench/load.ts MIN_HEADROOM_SECONDS), comes from another server or runtime than its role selects, or ran another window,
-// size or scenario list than the session's first report, and when any row lacks a ratio for
-// every pair. Run it on a held host: a shared host's
-// noise widens every allowance.
+// at its floor, 1 - allowance, or better.
+//
+// Headroom (design: Gates, part B, "Headroom"). A saturated generator or target endpoint (main
+// thread busy HEADROOM or more of its interval) understates the server it measures:
+//   - baseline: every endpoint must have headroom; a saturated baseline would inflate the ratio, so
+//     it rejects the session;
+//   - candidate: a run with a saturated endpoint is a lower bound. Its row is marked `lowerBound`
+//     with the saturated endpoints (pair, role, thread, cores), and can only pass by clearing the
+//     floor; below the floor it is `inconclusive`, which rejects the session like a failure but
+//     says that a faster receiver, not the candidate, is needed to decide. A number written from a
+//     lower-bound row is a lower bound;
+//   - either side: an interval shorter than MIN_HEADROOM_SECONDS is unjudged and rejects the
+//     session; too short to judge is not saturated.
+//
+// The session is also rejected, with a non-zero exit, when any bench run is rejected, misses an
+// expected scenario, metric or endpoint, or reports a non-finite value; when it comes from another
+// server or runtime than its role selects (support/role.ts, the calculation bench/run.ts reports),
+// or states another window, size or scenario list than the command asked for (bench/workload.ts);
+// and when any row lacks a ratio for every pair. Run it on a held host: a shared host's noise
+// widens every allowance.
 //
 //   bun conformance/bench/paired.ts --pairs 5 \
 //     --candidate "WAFFLE_RELAY_CONFORMANCE_SERVER=native WAFFLE_RELAY_SERVER_BIN=/path/to/bin" \
@@ -17,13 +31,21 @@
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { describe } from "../support/describe.ts";
+import { serverRole } from "../support/role.ts";
+import { HEADROOM, MIN_HEADROOM_SECONDS } from "./load.ts";
+import { endpointCount, workload } from "./workload.ts";
 
+interface Endpoint {
+  readonly role?: string;
+  readonly seconds?: number;
+  readonly mainCores?: number;
+}
 interface Row {
   readonly scenario: string;
   readonly mibPerSecond?: number;
   readonly cpuPerGiB?: number;
   readonly latencyMs?: { p50: number; p99: number };
-  readonly headroom?: { limit: number; busiest: number | null; unjudged?: readonly string[] };
+  readonly endpoints?: readonly Endpoint[];
 }
 interface Bench {
   readonly server?: string;
@@ -34,6 +56,19 @@ interface Bench {
   readonly rows?: readonly Row[];
   readonly rejected?: string;
 }
+type Side = "candidate" | "baseline";
+/** A saturated endpoint in one candidate run. */
+interface Saturated {
+  readonly pair: number;
+  readonly role: string;
+  readonly thread: "main";
+  readonly cores: number;
+}
+/** One bench run: its metric values keyed like `expectedKeys`, and its saturated endpoints. */
+interface Run {
+  readonly values: Map<string, number>;
+  readonly saturated: Map<string, Omit<Saturated, "pair">[]>;
+}
 
 /** Metric name, how to read it, whether higher is better, and the scenarios that report it. */
 const METRICS: readonly [string, (row: Row) => number | undefined, boolean, RegExp][] = [
@@ -42,19 +77,20 @@ const METRICS: readonly [string, (row: Row) => number | undefined, boolean, RegE
   ["open p50 ms", (row) => row.latencyMs?.p50, false, /^(latency|burst)$/],
   ["open p99 ms", (row) => row.latencyMs?.p99, false, /^(latency|burst)$/],
 ];
-const DEFAULT_SCENARIOS = "up1,down1,up8,down8,latency,burst";
 
 const separator = process.argv.indexOf("--");
 const own = process.argv.slice(2, separator < 0 ? undefined : separator);
 const benchArgs = separator < 0 ? [] : process.argv.slice(separator + 1);
-const option = (name: string, list: readonly string[] = own) => {
-  const index = list.indexOf(name);
-  return index < 0 ? undefined : list[index + 1];
+const option = (name: string) => {
+  const index = own.indexOf(name);
+  return index < 0 ? undefined : own[index + 1];
 };
 const pairs = Number(option("--pairs") ?? 5);
 if (!Number.isInteger(pairs) || pairs < 5) throw new TypeError("--pairs is at least 5");
 const script = option("--bench") ?? new URL("./run.ts", import.meta.url).pathname;
-const scenarios = (option("--scenarios", benchArgs) ?? DEFAULT_SCENARIOS).split(",");
+/** What every report must state it ran. */
+const requested = workload(benchArgs);
+const scenarios = requested.scenarios;
 /** Every row key the session must produce: scenario and metric. */
 const expectedKeys = scenarios.flatMap((scenario) =>
   METRICS.filter(([, , , applies]) => applies.test(scenario)).map(
@@ -62,6 +98,7 @@ const expectedKeys = scenarios.flatMap((scenario) =>
   ),
 );
 if (!expectedKeys.length) throw new TypeError(`no metrics for scenarios ${scenarios.join(",")}`);
+const scenarioOf = (key: string) => key.slice(0, key.indexOf(" "));
 const environment = (text: string | undefined) =>
   Object.fromEntries(
     (text ?? "")
@@ -72,19 +109,54 @@ const environment = (text: string | undefined) =>
 const candidate = environment(option("--candidate"));
 const baseline = environment(option("--baseline"));
 
-/** The server and runtime a role's environment selects, as bench/run.ts reports them. */
-function role(env: Record<string, string>): { server: string; runtime: string } {
-  const merged: Record<string, string | undefined> = { ...process.env, ...env };
-  const server = merged.WAFFLE_RELAY_CONFORMANCE_SERVER ?? "typescript";
-  const runtime = server === "typescript" ? (merged.WAFFLE_RELAY_TS_RUNTIME ?? "node") : "native";
-  return { server, runtime };
+/**
+ * A scenario's endpoints: every one it runs must be there and judged over at least
+ * MIN_HEADROOM_SECONDS (else this throws), and the ones without headroom are returned.
+ */
+function saturatedEndpoints(row: Row, label: string): Omit<Saturated, "pair">[] {
+  const endpoints = row.endpoints ?? [];
+  const wanted = endpointCount(row.scenario);
+  if (endpoints.length !== wanted)
+    throw new Error(
+      `${label}: ${row.scenario} ${endpoints.length} of ${wanted} endpoints reported`,
+    );
+  const unjudged = endpoints.filter((entry) => !((entry.seconds ?? 0) >= MIN_HEADROOM_SECONDS));
+  if (unjudged.length)
+    throw new Error(
+      `${label}: ${row.scenario} intervals too short to judge headroom for ${unjudged.map((entry) => `${entry.role} (${entry.seconds} s)`).join(", ")}; use a larger --gib`,
+    );
+  return endpoints
+    .filter((entry) => !((entry.mainCores ?? Infinity) < HEADROOM))
+    .map((entry) => ({ role: String(entry.role), thread: "main", cores: Number(entry.mainCores) }));
 }
 
-/** The workload every report in the session must share, set by the first report. */
-let workload: string | undefined;
+/** Why a report's identity or workload is not the one this role asked for, or undefined. */
+function identityProblem(result: Bench, env: Record<string, string>): string | undefined {
+  // A report from another implementation than the role asked for would compare the wrong thing.
+  const wanted = serverRole({ ...process.env, ...env });
+  if (result.server !== wanted.server || result.runtime !== wanted.runtime)
+    return `asked for ${wanted.server}/${wanted.runtime}, the report is from ${result.server}/${result.runtime}`;
+  const stated = JSON.stringify({
+    window: result.window,
+    gib: result.gib,
+    scenarios: result.scenarios,
+  });
+  const asked = JSON.stringify({ window: requested.window, gib: requested.gib, scenarios });
+  return stated === asked ? undefined : `the report ran ${stated}, the command asked for ${asked}`;
+}
 
-/** The metric values of one bench run, keyed like `expectedKeys`; throws unless all are there. */
-function bench(env: Record<string, string>, label: string): Map<string, number> {
+/** The metric values of one scenario row; throws unless all are there and finite. */
+function metrics(row: Row, label: string): [string, number][] {
+  return METRICS.filter(([, , , applies]) => applies.test(row.scenario)).map(([name, read]) => {
+    const value = read(row);
+    if (value === undefined || !Number.isFinite(value) || value <= 0)
+      throw new Error(`${label}: ${row.scenario} ${name} is ${String(value)}`);
+    return [`${row.scenario} ${name}`, value];
+  });
+}
+
+/** One bench run for `side`; throws when it cannot count as evidence for that side. */
+function bench(env: Record<string, string>, label: string, side: Side): Run {
   const run = spawnSync("bun", [script].concat(benchArgs), {
     env: { ...process.env, ...env },
     encoding: "utf8",
@@ -98,48 +170,24 @@ function bench(env: Record<string, string>, label: string): Map<string, number> 
   }
   if (run.status !== 0 || result.rejected)
     throw new Error(`${label} bench rejected: ${result.rejected ?? run.stderr.slice(-2000)}`);
-  // A report from another implementation than the role asked for would compare the wrong thing.
-  const wanted = role(env);
-  if (result.server !== wanted.server || result.runtime !== wanted.runtime)
-    throw new Error(
-      `${label}: asked for ${wanted.server}/${wanted.runtime}, the report is from ${result.server}/${result.runtime}`,
-    );
-  const shape = JSON.stringify({
-    window: result.window,
-    gib: result.gib,
-    scenarios: result.scenarios,
-  });
-  if (JSON.stringify(result.scenarios) !== JSON.stringify(scenarios))
-    throw new Error(
-      `${label}: ran ${JSON.stringify(result.scenarios)}, not ${scenarios.join(",")}`,
-    );
-  workload ??= shape;
-  if (shape !== workload)
-    throw new Error(`${label}: workload ${shape} differs from the session's ${workload}`);
+  const identity = identityProblem(result, env);
+  if (identity) throw new Error(`${label}: ${identity}`);
   const values = new Map<string, number>();
+  const saturated = new Map<string, Omit<Saturated, "pair">[]>();
   for (const scenario of scenarios) {
     const row = result.rows?.find((entry) => entry.scenario === scenario);
     if (!row) throw new Error(`${label}: no ${scenario} row`);
-    const headroom = row.headroom;
-    // The gate needs every endpoint judged: an interval too short to measure proves nothing.
-    if (headroom?.unjudged?.length)
+    const busy = saturatedEndpoints(row, label);
+    // A saturated baseline understates the baseline and inflates every ratio against it.
+    if (busy.length && side === "baseline")
       throw new Error(
-        `${label}: ${scenario} intervals too short to judge headroom for ${headroom.unjudged.join(", ")}; use a larger --gib`,
+        `${label}: ${scenario} baseline has no endpoint headroom: ${busy.map((entry) => `${entry.role} ${entry.thread} thread at ${entry.cores.toFixed(2)} cores`).join(", ")} (limit ${HEADROOM})`,
       );
-    if (!headroom || headroom.busiest === null || !(headroom.busiest < headroom.limit))
-      throw new Error(
-        `${label}: ${scenario} has no endpoint headroom: ${JSON.stringify(headroom)}`,
-      );
-    for (const [name, read, , applies] of METRICS) {
-      if (!applies.test(scenario)) continue;
-      const value = read(row);
-      if (value === undefined || !Number.isFinite(value) || value <= 0)
-        throw new Error(`${label}: ${scenario} ${name} is ${String(value)}`);
-      values.set(`${scenario} ${name}`, value);
-    }
+    if (busy.length) saturated.set(scenario, busy);
+    for (const [key, value] of metrics(row, label)) values.set(key, value);
   }
   process.stderr.write(`${label}: ${values.size} metrics\n`);
-  return values;
+  return { values, saturated };
 }
 
 /** Per-pair ratios for every expected key, oriented so above 1 favours `a`. */
@@ -154,24 +202,36 @@ function ratios(a: Map<string, number>, b: Map<string, number>): Map<string, num
   );
 }
 
+interface Session {
+  readonly ratios: Map<string, number[]>;
+  /** Saturated `a` endpoints per row key, by pair. */
+  readonly saturated: Map<string, Saturated[]>;
+}
+
 function session(
   a: Record<string, string>,
+  aSide: Side,
   b: Record<string, string>,
   label: string,
-): Map<string, number[]> {
+): Session {
   const collected = new Map<string, number[]>(expectedKeys.map((key) => [key, []]));
+  const saturated = new Map<string, Saturated[]>(expectedKeys.map((key) => [key, []]));
   for (let pair = 0; pair < pairs; pair++) {
     // ABBA: alternate which side runs first so drift does not favour one side.
     const first = pair % 2 === 0;
-    const left = first ? bench(a, `${label} pair ${pair + 1} A`) : undefined;
-    const right = bench(b, `${label} pair ${pair + 1} B`);
-    const lateLeft = left ?? bench(a, `${label} pair ${pair + 1} A`);
-    for (const [key, value] of ratios(lateLeft, right)) collected.get(key)!.push(value);
+    const left = first ? bench(a, `${label} pair ${pair + 1} A`, aSide) : undefined;
+    const right = bench(b, `${label} pair ${pair + 1} B`, "baseline");
+    const lateLeft = left ?? bench(a, `${label} pair ${pair + 1} A`, aSide);
+    for (const [key, value] of ratios(lateLeft.values, right.values)) {
+      collected.get(key)!.push(value);
+      const busy = lateLeft.saturated.get(scenarioOf(key)) ?? [];
+      saturated.get(key)!.push(...busy.map((entry) => ({ pair: pair + 1, ...entry })));
+    }
   }
   for (const [key, values] of collected)
     if (values.length !== pairs || !values.every(Number.isFinite))
       throw new Error(`${label}: ${key} has ${values.length} of ${pairs} finite ratios`);
-  return collected;
+  return { ratios: collected, saturated };
 }
 
 const median = (values: readonly number[]) => {
@@ -180,21 +240,34 @@ const median = (values: readonly number[]) => {
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
 };
 
+/**
+ * A row's verdict. A lower bound (any pair's candidate run saturated) understates the candidate,
+ * so its median is a lower bound too: at or above the floor it passes, below it decides nothing.
+ */
+function verdict(statistic: number, floor: number, lowerBound: boolean) {
+  if (statistic >= floor) return lowerBound ? "pass (lower bound)" : "pass";
+  return lowerBound ? "inconclusive" : "fail";
+}
+
 try {
-  const compared = session(candidate, baseline, "candidate/baseline");
-  const aa = session(baseline, baseline, "A/A");
+  const compared = session(candidate, "candidate", baseline, "candidate/baseline");
+  const aa = session(baseline, "baseline", baseline, "A/A");
   const rows = expectedKeys.map((key) => {
-    const values = compared.get(key)!;
+    const values = compared.ratios.get(key)!;
     const statistic = median(values);
-    const allowance = Math.max(...aa.get(key)!.map((value) => Math.abs(value - 1)));
+    const allowance = Math.max(...aa.ratios.get(key)!.map((value) => Math.abs(value - 1)));
     const floor = 1 - allowance;
+    const saturated = compared.saturated.get(key)!;
+    const lowerBound = saturated.length > 0;
     return {
       row: key,
       ratios: values,
       median: statistic,
       allowance,
       floor,
-      pass: statistic >= floor,
+      lowerBound,
+      saturated,
+      verdict: verdict(statistic, floor, lowerBound),
     };
   });
   const report = {
@@ -202,18 +275,22 @@ try {
     candidate,
     baseline,
     benchArgs,
-    aa: Object.fromEntries(aa),
+    aa: Object.fromEntries(aa.ratios),
     rows,
   };
   const text = JSON.stringify(report, null, 2) + "\n";
   const output = option("--output");
   if (output) writeFileSync(output, text);
   process.stdout.write(text);
-  for (const row of rows)
+  for (const row of rows) {
+    const busy = row.saturated
+      .map((entry) => `pair ${entry.pair} ${entry.role} ${entry.cores.toFixed(2)}`)
+      .join(", ");
     process.stderr.write(
-      `${row.pass ? "pass" : "FAIL"}  ${row.row}: median ${row.median.toFixed(3)} (floor ${row.floor.toFixed(3)})\n`,
+      `${row.verdict}  ${row.row}: median ${row.median.toFixed(3)} (floor ${row.floor.toFixed(3)})${busy ? `; saturated: ${busy}` : ""}\n`,
     );
-  process.exit(rows.every((row) => row.pass) ? 0 : 1);
+  }
+  process.exit(rows.every((row) => row.verdict.startsWith("pass")) ? 0 : 1);
 } catch (error) {
   process.stderr.write(`session rejected: ${describe(error)}\n`);
   process.exit(1);

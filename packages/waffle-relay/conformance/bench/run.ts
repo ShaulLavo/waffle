@@ -9,10 +9,15 @@
 // against one computed before the interval. Each endpoint's headroom is its CPU over its own
 // interval, go to its own last byte (bench/load.ts); the server's is over the scenario's.
 //
-// A run is rejected, and reports no numbers, unless every open, byte, digest and close completed
-// and every endpoint process kept headroom: its main thread busy under HEADROOM of its interval.
-// An interval shorter than MIN_HEADROOM_SECONDS is reported unjudged; bench/paired.ts refuses it.
-// A saturated generator or target would measure itself, not the server.
+// The open scenarios repeat rounds of OPENS opens (sequential for latency, all at once for burst)
+// until the client has run for MIN_HEADROOM_SECONDS, so their CPU interval can be judged too; the
+// percentiles cover every open.
+//
+// A run is rejected, and reports no numbers, unless every open, byte, digest and close completed.
+// Each scenario's `headroom` names every endpoint whose main thread was busy HEADROOM or more of
+// its interval (`saturated`, with its cores) and every interval shorter than MIN_HEADROOM_SECONDS
+// (`unjudged`). A saturated generator or target measures itself, not the server, so its numbers
+// understate the server; bench/paired.ts decides what that means for each role.
 //
 //   bun conformance/bench/run.ts [--scenarios up1,down1,up8,down8,latency,burst] [--gib 1]
 //     [--window 262144] [--output result.json]
@@ -23,21 +28,23 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { createInterface } from "node:readline";
-import { launch, selectedKind, stopAll, type RunningServer } from "../launcher.ts";
+import { launch, stopAll, type RunningServer } from "../launcher.ts";
+import { serverRole } from "../support/role.ts";
 import { newSeed } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
-import { endpointLoads, type Cpu, type Load } from "./load.ts";
+import { endpointLoads, MIN_HEADROOM_SECONDS, type Cpu, type Load } from "./load.ts";
 import { benchDigest, FRAME, processCpu } from "./stream.ts";
+import { workload } from "./workload.ts";
 import { describe } from "../support/describe.ts";
 
 const HOST = "bench.conformance.test";
 const ENDPOINT = new URL("./endpoint.ts", import.meta.url).pathname;
-const args = new Map<string, string>();
-for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i]!, process.argv[i + 1]!);
-const scenarios = (args.get("--scenarios") ?? "up1,down1,up8,down8,latency,burst").split(",");
-const totalBytes = Math.round(Number(args.get("--gib") ?? 1) * 2 ** 30);
-const windowBytes = Number(args.get("--window") ?? 262144);
-if (windowBytes < FRAME) throw new RangeError(`--window must be at least ${FRAME}`);
+const argv = process.argv.slice(2);
+const output = argv.includes("--output") ? argv[argv.indexOf("--output") + 1] : undefined;
+const requested = workload(argv);
+const { scenarios, totalBytes, window: windowBytes } = requested;
+/** Opens per round; also the burst width. */
+const OPENS = 200;
 const limits = {
   maxConnections: 20_000,
   maxConnectionsPerSubject: 20_000,
@@ -120,9 +127,11 @@ interface Measured {
   readonly cpuSeconds: number;
   readonly cpuPerGiB?: number;
   readonly latencyMs?: { p50: number; p99: number; max: number };
+  /** Open scenarios: opens measured, rounds run and opens in flight at once. */
+  readonly opens?: { count: number; rounds: number; width: number };
   readonly rssBytes: number;
   readonly serverCores: number;
-  /** Every endpoint process, with its load; all under HEADROOM or the run is rejected. */
+  /** Every endpoint process, with its load; `headroom` names the saturated and unjudged ones. */
   readonly endpoints: readonly Load[];
   readonly headroom: ReturnType<typeof endpointLoads>["headroom"];
   /**
@@ -254,21 +263,28 @@ async function transfer(
 }
 
 async function opens(scenario: "latency" | "burst"): Promise<Measured> {
-  const count = 200;
   const target = endpoint("target", ["target", "sink"]);
   const port = Number((await target.next("ready", 30_000)).port);
   const relay = await launch({
     destinations: [{ host: HOST, port: 9000, connect: { host: "127.0.0.1", port } }],
     limits,
   });
-  const client = endpoint("client", ["client", scenario, String(count)], clientEnv(relay, 9000));
+  const client = endpoint(
+    "client",
+    ["client", scenario, String(OPENS), String(MIN_HEADROOM_SECONDS)],
+    clientEnv(relay, 9000),
+  );
   await client.next("ready", 30_000);
   const before = snapshot([relay.pid, target.child.pid!, client.child.pid!]);
   const started = performance.timeOrigin + performance.now();
   await client.go(relay.pid);
   // Opening and closing is the workload here, so the interval ends when the last stream closed.
   const done = await client.next("done", 120_000);
-  const eofs = await Promise.all(Array.from({ length: count }, () => target.next("done", 30_000)));
+  const times = (done.times as number[]).toSorted((a, b) => a - b);
+  const rounds = Number(done.rounds);
+  if (!(rounds >= 1) || times.length !== rounds * OPENS)
+    throw new Error(`${scenario}: ${times.length} opens in ${rounds} rounds of ${OPENS}`);
+  const eofs = await Promise.all(times.map(() => target.next("done", 30_000)));
   const ended = performance.timeOrigin + performance.now();
   const seconds = (ended - started) / 1000;
   const load = loads(relay, [target, client], before, started, {
@@ -278,8 +294,6 @@ async function opens(scenario: "latency" | "burst"): Promise<Measured> {
   const rss = rssBytes(relay.pid);
   if (eofs.some((entry) => entry.bytes !== 0))
     throw new Error(`${scenario}: a target received bytes`);
-  const times = (done.times as number[]).toSorted((a, b) => a - b);
-  if (times.length !== count) throw new Error(`${scenario}: ${times.length} of ${count} opens`);
   await relay.stop();
   target.child.kill();
   client.child.kill();
@@ -287,6 +301,7 @@ async function opens(scenario: "latency" | "burst"): Promise<Measured> {
   return {
     scenario,
     seconds,
+    opens: { count: times.length, rounds, width: scenario === "burst" ? OPENS : 1 },
     cpuSeconds: load.server.total,
     latencyMs: { p50: at(0.5), p99: at(0.99), max: times.at(-1)! },
     rssBytes: rss,
@@ -307,12 +322,10 @@ const result: {
   rows: Measured[];
   rejected?: string;
 } = {
-  server: selectedKind(),
-  runtime:
-    process.env.WAFFLE_RELAY_TS_RUNTIME ?? (selectedKind() === "typescript" ? "node" : "native"),
+  ...serverRole(),
   window: windowBytes,
-  gib: totalBytes / 2 ** 30,
-  scenarios,
+  gib: requested.gib,
+  scenarios: Array.from(scenarios),
   host: { cpus: availableParallelism(), loadBefore: loadavg() },
   rows: [],
 };
@@ -334,6 +347,6 @@ try {
   result.host.loadAfter = loadavg();
 }
 const text = JSON.stringify(result, null, 2) + "\n";
-if (args.get("--output")) writeFileSync(args.get("--output")!, text);
+if (output) writeFileSync(output, text);
 process.stdout.write(text);
 process.exit(result.rejected ? 1 : 0);

@@ -20,7 +20,9 @@ import type {
 import { typescriptLauncher } from "./launchers/typescript.ts";
 import { nativeLauncher } from "./launchers/native.ts";
 
-export type ServerKind = "typescript" | "native";
+import { serverRole, type ServerKind } from "./support/role.ts";
+
+export type { ServerKind };
 
 export interface SpawnPlan {
   readonly command: string;
@@ -93,18 +95,23 @@ export interface RunningServer {
   signal(name: NodeJS.Signals): void;
   /**
    * Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were
-   * released. A graceful stop must end with exit 0; a SIGKILL stop must end by SIGKILL. Anything
-   * else (a crash, a nonzero exit) fails the stop.
+   * released. The exit status must equal `expected`: by default exit 0 for a graceful stop and death
+   * by SIGKILL for a SIGKILL stop. A row passes another status only for a recorded divergence.
+   * Anything else (a crash, a nonzero exit) fails the stop, and an accepted stop still fails when a
+   * reported port is not released.
    */
-  stop(signal?: NodeJS.Signals): Promise<ExitStatus>;
+  stop(signal?: NodeJS.Signals, expected?: ExitStatus): Promise<ExitStatus>;
   readonly exited: Promise<ExitStatus>;
 }
 
-export function selectedKind(): ServerKind {
-  const value = process.env.WAFFLE_RELAY_CONFORMANCE_SERVER ?? "typescript";
-  if (value !== "typescript" && value !== "native")
-    throw new TypeError("WAFFLE_RELAY_CONFORMANCE_SERVER is typescript or native");
-  return value;
+export interface ExitStatus {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+/** The status a stop by `signal` must end with unless a row expects another. */
+export function cleanExit(signal: NodeJS.Signals): ExitStatus {
+  return signal === "SIGKILL" ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null };
 }
 
 function launcherFor(kind: ServerKind): Launcher {
@@ -119,7 +126,7 @@ const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export function launch(spec: ServerSpec): Promise<RunningServer> {
-  return launchWith(spec, launcherFor(selectedKind()));
+  return launchWith(spec, launcherFor(serverRole().server));
 }
 
 /** `launch` with a given launcher (meta tests use stub launchers). */
@@ -190,8 +197,10 @@ function attach(
   // A server created after its row ended is killed at registration, before anyone awaits this.
   void readyLine.promise.catch(() => {});
   const status = plan.status ?? ((exit: ExitStatus) => exit);
+  // `close`, not `exit`: it fires after the server's output has drained, so a stopped server's log
+  // is complete.
   const exited = new Promise<ExitStatus>((resolve) =>
-    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
+    child.once("close", (code, signal) => resolve(status({ code, signal }))),
   );
   void exited.then((status) =>
     readyLine.reject(
@@ -277,7 +286,7 @@ function attach(
     signal(name: NodeJS.Signals) {
       deliver(name);
     },
-    stop(signal: NodeJS.Signals = "SIGTERM") {
+    stop(signal: NodeJS.Signals = "SIGTERM", expected: ExitStatus = cleanExit(signal)) {
       stopped ??= (async () => {
         clearTimeout(timer);
         running.delete(server);
@@ -299,11 +308,7 @@ function attach(
           throw failures.length === 1
             ? failures[0]
             : new AggregateError(failures, "server stop failed");
-        const clean =
-          signal === "SIGKILL"
-            ? status.signal === "SIGKILL"
-            : status.code === 0 && status.signal === null;
-        if (!clean)
+        if (status.code !== expected.code || status.signal !== expected.signal)
           throw new Error(
             `server stopped with ${signal} ended ${status.signal ? `by ${status.signal}` : `with exit ${status.code}`}`,
           );

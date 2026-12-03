@@ -1,13 +1,14 @@
-// The WebTransport page client calls a transport EOF graceful only after both protocol FINs with
-// every byte credited both ways. The real page client runs here against a scripted stand-in for
-// the browser's WebTransport, so a server that ends the stream without its FIN, or without
-// returning credit, fails every row that expects a graceful close.
+// The WebTransport page client calls a transport EOF graceful only at a frame boundary, after both
+// protocol FINs with every byte credited both ways. The real page client runs here against a
+// scripted stand-in for the browser's WebTransport, so a server that ends the stream without its
+// FIN, without returning credit, or partway through a frame fails every row that expects a graceful
+// close.
 import { expect, test } from "bun:test";
 import { fillPayload } from "../support/payload.ts";
 import { pageClient } from "../support/webtransport.ts";
 
 const WINDOW = 65536;
-type Ending = "graceful" | "no-fin" | "no-credit";
+type Ending = "graceful" | "no-fin" | "no-credit" | "truncated";
 
 /** Reads exactly `n` bytes from a byte stream reader, keeping leftovers. */
 function byteReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
@@ -59,6 +60,8 @@ async function relay(
   }
   if (ending !== "no-credit") await down.write(Uint8Array.of(2, ...u32(received)));
   if (ending !== "no-fin") await down.write(Uint8Array.of(1));
+  // Full credit and FIN, then the stream ends two bytes into a CREDIT frame's length.
+  if (ending === "truncated") await down.write(Uint8Array.of(2, 0, 0));
   await down.close();
 }
 
@@ -105,4 +108,8 @@ test("EOF without the relay's FIN is not graceful", async () => {
 
 test("EOF before the relay returned credit is not graceful", async () => {
   expect(await end("no-credit")).toBe(`eof:send-credit ${WINDOW - 1000}/${WINDOW}`);
+});
+
+test("EOF partway through a frame is not graceful, even after FIN and full credit", async () => {
+  expect(await end("truncated")).toBe("eof:mid-frame");
 });

@@ -13,7 +13,7 @@
       "row": "g1.ws.denial-log-destination-denied",
       "server": "typescript",
       "summary": "S2: a policy denial is logged as a close event",
-      "typescript": "one close event with resetCode 1",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
       "native": "one denied event naming the reason, no close event",
       "enforcedFrom": "S3"
     },
@@ -21,7 +21,7 @@
       "row": "g1.ws.denial-log-target-refused",
       "server": "typescript",
       "summary": "S2: a refused dial is logged as a close event",
-      "typescript": "one close event with resetCode 1",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
       "native": "one denied event naming the reason, no close event",
       "enforcedFrom": "S3"
     },
