@@ -21,6 +21,8 @@ export interface SpawnLatencyOptions extends SpawnLatencyGuests {
   readonly spawns: number;
   readonly fsWorker: string | URL;
   readonly preview1Worker: string;
+  /** The process-owner Worker, on trees that have one; bundled pages must name it. */
+  readonly processOwnerWorker?: string;
   /** Sample memory once the run finished, before disposal. */
   readonly memory?: () => Promise<number | undefined>;
 }
@@ -47,7 +49,10 @@ export async function measureSpawnLatency(
   options: SpawnLatencyOptions,
 ): Promise<SpawnLatencyReport> {
   const runtime = createRuntime({
-    workers: { fs: options.fsWorker },
+    workers: {
+      fs: options.fsWorker,
+      ...(options.processOwnerWorker ? { processOwner: options.processOwnerWorker } : {}),
+    },
     filesystem: { storage: "memory" },
   });
   try {
@@ -101,6 +106,15 @@ export interface SpawnLatencyWire {
 
 type MemorySample = () => Promise<{ bytes: number }>;
 
+/** Engines may expose the sampler yet refuse it, as headless Chromium does. */
+async function sampleMemory(sample: MemorySample): Promise<number | undefined> {
+  try {
+    return (await sample.call(performance)).bytes;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The in-page half of a browser run: fetch one workload's guests and measure `runs` times.
  * The last run samples memory where the engine supports it.
@@ -109,6 +123,7 @@ export async function measureSpawnLatencyPage(options: {
   readonly runs: number;
   readonly spawns: number;
   readonly wire: SpawnLatencyWire;
+  readonly processOwnerWorker?: string;
 }): Promise<SpawnLatencyReport[]> {
   const load = async (name: string) => new Uint8Array(await (await fetch(name)).arrayBuffer());
   const guests = {
@@ -121,13 +136,14 @@ export async function measureSpawnLatencyPage(options: {
   const results: SpawnLatencyReport[] = [];
   for (let run = 0; run < options.runs; run++) {
     const last = run === options.runs - 1 && sample && crossOriginIsolated;
-    const memory = last ? async () => (await sample.call(performance)).bytes : undefined;
+    const memory = last ? () => sampleMemory(sample) : undefined;
     results.push(
       await measureSpawnLatency({
         ...guests,
         spawns: options.spawns,
         fsWorker: "/fs-worker.js",
         preview1Worker: "/preview1-worker.js",
+        ...(options.processOwnerWorker ? { processOwnerWorker: options.processOwnerWorker } : {}),
         ...(memory ? { memory } : {}),
       }),
     );

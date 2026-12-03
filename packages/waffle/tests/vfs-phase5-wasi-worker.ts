@@ -1,5 +1,6 @@
 import { Wasi } from "../core/wasi.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { FcntlFdCmd } from "../vfs/transport/lane-layout.js";
 import type { CallerContext } from "../vfs/types.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 
@@ -213,12 +214,13 @@ function testCooperativeSocketsWatchesAndHandles(
   const expRes = fs.resolve(root, "sub/watched.txt", true, true);
   assert(typeof expRes !== "number" && expRes.node !== undefined, "resolve watched.txt failed");
   fs.retain(expRes.node);
-  const token = fs.exportHandle(expRes.node);
-  const imported = fs.importHandle(token, "file");
+  // A kernel fd already in this process's table, as a page clone leaves one, is adopted as a handle.
+  const cloned = Number(fs.client.fcntlFdSync(fs.kernelFd(expRes.node), FcntlFdCmd.F_DUPFD));
+  const imported = fs.adoptKernelFd(cloned, "file");
+  assert(fs.kernelFd(imported) === cloned, "adopted kernel fd");
   const impBuf = new Uint8Array(16);
   const impRead = fs.read(imported, [impBuf], 0);
   assert(impRead === 8 && dec.decode(impBuf.subarray(0, impRead)) === "watch-me", "imported read");
-  fs.discardHandle(fs.exportHandle(imported));
   fs.release(imported);
   fs.release(expRes.node);
 }

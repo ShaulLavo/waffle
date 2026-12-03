@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   compileSpawnLatencyGuests,
@@ -92,11 +93,22 @@ function wire(workload: SpawnLatencyWorkload): SpawnLatencyWire {
   };
 }
 
-const pageSources = {
+// `main` before owner spawn has no process-owner Worker; the same script measures both trees.
+const OWNER_SOURCE = "../browser/process-owner-worker.ts";
+const ownerWorker = existsSync(new URL(OWNER_SOURCE, import.meta.url))
+  ? "/process-owner-worker.js"
+  : undefined;
+const pageSources: Record<string, string> = {
   "/tests.js": "fixtures/spawn-latency.ts",
   "/fs-worker.js": "../browser/fs-worker.ts",
   "/preview1-worker.js": "../browser/preview1-worker.ts",
 };
+if (ownerWorker) pageSources[ownerWorker] = OWNER_SOURCE;
+const pageOptions = (workload: SpawnLatencyWorkload) =>
+  Object.assign(
+    { runs, spawns, wire: wire(workload) },
+    ownerWorker ? { processOwnerWorker: ownerWorker } : {},
+  );
 
 function routeGuest(path: string, headers: Record<string, string>): Response | undefined {
   const [, workload, name] = path.split("/");
@@ -123,8 +135,8 @@ async function serve(port: number): Promise<void> {
 <title>spawn latency</title><pre id="out">running</pre><script type="module">
 const out = document.getElementById("out");
 const module = await import("/tests.js");
-for (const [workload, wire] of ${JSON.stringify(workloads.map((workload) => [workload, wire(workload)]))}) {
-  const reports = await module.measureSpawnLatencyPage({ runs: ${runs}, spawns: ${spawns}, wire });
+for (const [workload, options] of ${JSON.stringify(workloads.map((workload) => [workload, pageOptions(workload)]))}) {
+  const reports = await module.measureSpawnLatencyPage(options);
   await fetch("/result", { method: "POST", body: JSON.stringify({ workload, reports, agent: navigator.userAgent }) });
   out.textContent += "\\n" + workload + " " + JSON.stringify(reports.map((r) => r.spawnMedianUs));
 }
@@ -157,7 +169,7 @@ out.textContent += "\\ndone";
   try {
     await finished.promise;
   } finally {
-    await server.stop(true);
+    await server.stop();
   }
 }
 
@@ -178,14 +190,11 @@ if (browsers.length) {
       const target = page.context().browser()?.browserType().name() ?? "browser";
       const all: SpawnLatencyReport[][] = [];
       for (const workload of workloads) {
-        const reports = await page.evaluate(
-          async (options) => {
-            const path = "/tests.js";
-            const module = (await import(path)) as typeof import("./fixtures/spawn-latency.js");
-            return module.measureSpawnLatencyPage(options);
-          },
-          { runs, spawns, wire: wire(workload) },
-        );
+        const reports = await page.evaluate(async (options) => {
+          const path = "/tests.js";
+          const module = (await import(path)) as typeof import("./fixtures/spawn-latency.js");
+          return module.measureSpawnLatencyPage(options);
+        }, pageOptions(workload));
         summarize(target, workload, reports);
         all.push(reports);
       }

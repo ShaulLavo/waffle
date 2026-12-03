@@ -38,7 +38,7 @@ import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
-import { controlCas, controlLoad } from "./control.js";
+import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
   directoryState,
@@ -527,6 +527,14 @@ export class WorkerProcessClient {
     if (commandTransferFailed(this.options.transport.commandTransfer))
       throw new ProcessError(ProcessErrno.SRCH, "command transfer cleanup failed");
   }
+  /**
+   * The owner's own source check. Once an exec commit or a physical stop closes this image's
+   * admission, the owner retires its port and drops any request on it without a reply.
+   */
+  private checkImage(admission: ControlCells): void {
+    if (controlLoad(admission) !== this.options.transport.generation)
+      throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
+  }
   private checkAlive(): void {
     if (readOutcome(this.signals.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
@@ -671,6 +679,8 @@ export class WorkerProcessClient {
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
     const body = this.ownerRequest(parentPid, request, description);
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+    const admission = workerProcessState(this.options.transport).imageAdmission;
+    this.checkImage(admission);
     const lane = turns.lane;
     const id = lane.publish();
     try {
@@ -684,6 +694,7 @@ export class WorkerProcessClient {
         const result = lane.result(id);
         if (result === undefined) {
           if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+          this.checkImage(admission);
           return undefined;
         }
         if (result < 0) throw new ProcessError(-result, "spawn refused");

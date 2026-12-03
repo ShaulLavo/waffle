@@ -18,7 +18,12 @@ import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import { ProcessErrno, type ExecRequest, type ProcessContext } from "../proc/types.js";
+import {
+  ProcessErrno,
+  type ExecRequest,
+  type ProcessContext,
+  type SpawnRequest,
+} from "../proc/types.js";
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
@@ -41,6 +46,7 @@ import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
 
 // One memory page with a declared maximum, so a bounded ledger can admit the image.
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
@@ -120,6 +126,7 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
+    processOwnerWorker: ownerWorker(previous),
     filesystem: {
       connect: (identity, headroom) => fs.connect(identity, headroom),
       connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
@@ -128,7 +135,10 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
-      discardFd: (transferId) => fs.discardFd(transferId),
+      attachSpawned: (template, child) => fs.attachSpawned(template, child),
+      exitSpawned: (pid) => fs.exitSpawned(pid),
+      bindSpawnPort: (port) => fs.bindSpawnPort(port),
+      fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),
@@ -172,10 +182,6 @@ async function fixture(
     codec: pipes.codec(),
     postMessage: (message) => notices.push(message),
     registerRevocation: () => () => {},
-    prepareSpawn(pid) {
-      pipes.registry.registerProcess(pid);
-      return { data: { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() } };
-    },
   });
   async function flush(sender: number) {
     for (const message of notices.splice(0)) await broker.runtimeMessage(message, sender);
@@ -192,6 +198,12 @@ async function fixture(
       "guest",
     );
   else await broker.adoptRuntimeRoot(root, { memory: [] });
+  if (scope !== "command") attachOwner(broker, parent);
+  /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
+  const spawnFromRoot = (spec: SpawnRequest) =>
+    scope === "command"
+      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
   // Every page request passes this hook first, in arrival order; a returned promise holds it.
@@ -215,7 +227,7 @@ async function fixture(
 
   /** Spawn and start one guest source image; returns its process client. */
   async function source() {
-    const pid = parent.spawn(root.pid, {
+    const pid = await spawnFromRoot({
       executable: "source",
       argv: ["source"],
       env: {},
@@ -224,6 +236,7 @@ async function fixture(
       fds: [],
     });
     await flush(root.pid);
+    await broker.admitted(pid);
     await supervisor.start(pid);
     supervisor.started(pid);
     const worker = workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
@@ -609,10 +622,8 @@ test("an exec description naming an unknown resource is refused before any clone
   expect(f.diagnostics).toEqual([]);
 });
 
-/** Counts what a host-command successor's stdio must never need: token imports, second lanes. */
+/** Counts what a host-command successor's stdio must never need: second lanes. */
 function stdioWatch(f: Fixture) {
-  const imports = spyOn(VfsGuestClient.prototype, "importFd");
-  cleanup.push(() => imports.mockRestore());
   const attaches: KernelWorkerRequest["type"][] = [];
   let successor = 0;
   let detaches = 0;
@@ -621,7 +632,7 @@ function stdioWatch(f: Fixture) {
     if (req.type === "detachLane") detaches++;
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
-  return { imports, attaches, successor: () => successor, detaches: () => detaches };
+  return { attaches, successor: () => successor, detaches: () => detaches };
 }
 
 test("a host-command successor appends to an inherited file through its own lane and fds", async () => {
@@ -650,7 +661,6 @@ test("a host-command successor appends to an inherited file through its own lane
   descriptors.dispose();
   await f.fs.drain();
   expect(await f.readFile("/out")).toBe("zero\none\ntwo\n");
-  expect(watch.imports).not.toHaveBeenCalled();
   // The successor's one lane was attached at staging; its command connected to that lane.
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.alive(watch.successor())).toBe(false);
@@ -717,7 +727,6 @@ test("stopping a host-command successor during a pending stdin read releases its
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(await f.readFile("/out")).toBe("zero\none\n");
-  expect(watch.imports).not.toHaveBeenCalled();
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.diagnostics).toEqual([]);
 });

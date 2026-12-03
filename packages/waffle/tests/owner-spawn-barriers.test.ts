@@ -324,7 +324,7 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
     f.client.spawnAsync(f.root.pid, request),
   ]);
   // Each spawn got its own child, in call order.
-  expect(pids).toEqual(pids.toSorted((a, b) => a - b));
+  expect([...pids]).toEqual(pids.toSorted((a, b) => a - b));
   expect(new Set(pids).size).toBe(3);
   for (const pid of pids) await f.owner.admitted(pid);
   const launched = () => new Set(f.launched.map((context) => context.pid));
