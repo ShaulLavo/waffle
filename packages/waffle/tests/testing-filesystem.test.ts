@@ -156,9 +156,55 @@ for (const storage of ["memory", "disk"] as const) {
     expect(await errnoOf(listing.next())).toBe(EBADF);
     expect(await errnoOf(watch.next())).toBe(EBADF);
     expect(await errnoOf(root.stat("."))).toBe(EBADF);
-    expect(() => root.readdir("/")).toThrow(expect.objectContaining({ errno: EBADF }));
+    expect(await errnoOf(root.readdir("/")[Symbol.asyncIterator]().next())).toBe(EBADF);
     expect(await errnoOf(fs.root("/"))).toBe(EBADF);
     expect(await errnoOf(fs.sync())).toBe(EBADF);
+  });
+
+  test(`dispose waits for a ${storage} duplicate already in flight and still revokes it`, async () => {
+    const fs = await createTestFilesystem({ storage });
+    const root = await fs.root("/");
+    await writeText(root, "f", "x");
+    const file = await root.open("f", { access: "read" });
+    const duplicating = file.duplicate();
+    const disposing = fs.dispose();
+
+    const duplicate = await duplicating;
+    await disposing;
+    expect(await errnoOf(duplicate.read(new Uint8Array(1), { offset: 0n }))).toBe(EBADF);
+    expect(fs.dispose()).toBe(disposing);
+  });
+
+  test(`a ${storage} watch subscribes on its first pull, as in the browser`, async () => {
+    await withFilesystem({ storage }, async (fs) => {
+      const root = await fs.root("/");
+      const watch = root.watch()[Symbol.asyncIterator]();
+      await writeText(root, "before-first-pull", "");
+      const pulled = watch.next();
+      await writeText(root, "after-first-pull", "");
+
+      const seen: string[] = [];
+      for (let batch = await pulled; !batch.done; batch = await watch.next()) {
+        if (batch.value.kind !== "changes") continue;
+        for (const change of batch.value.changes) seen.push(dec.decode(change.path));
+        if (seen.includes("after-first-pull")) break;
+      }
+      await watch.return?.();
+      expect(seen).toContain("after-first-pull");
+      expect(seen).not.toContain("before-first-pull");
+    });
+  });
+
+  test(`a closed ${storage} root refuses every later call with EBADF`, async () => {
+    await withFilesystem({ storage }, async (fs) => {
+      const root = await fs.root("/");
+      const other = await fs.root("/");
+      await root.close();
+      expect(await errnoOf(root.stat("."))).toBe(EBADF);
+      expect(await errnoOf(root.stageFile())).toBe(EBADF);
+      expect(await errnoOf(root.readdir("/")[Symbol.asyncIterator]().next())).toBe(EBADF);
+      expect((await other.stat(".")).kind).toBe("directory");
+    });
   });
 
   test(`a ${storage} filesystem reports the browser runtime's ownership`, async () => {

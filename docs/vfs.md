@@ -66,8 +66,9 @@ asynchronous messages.
 
 ## Unit tests without a browser
 
-`@waffle-os/runtime/testing/filesystem` runs the same engine and drivers in-process, so Bun and
-Node unit tests get real rooted filesystems, errno codes included, with no browser or Worker.
+`@waffle-os/runtime/testing/filesystem` runs the production kernel host and page client in the
+test process, joined by a `MessageChannel`, so Bun and Node unit tests get the same rooted
+filesystems, handles, watches and errno codes as a runtime, with no browser or Worker.
 
 ```ts
 import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
@@ -82,7 +83,8 @@ await fs.dispose();
 `root`, `sync` and `reconcile` match `runtime.filesystem`. `storage: "memory"`, the default, mounts
 tmpfs at `/` with a 64 MiB budget you can change with `maxBytes`. `storage: "disk"` mounts diskfs
 over an in-memory disk, the format IndexedDB and OPFS workspaces use, so `durability: "durable"`
-publications return receipts. The runtime and the kernel worker never import this module.
+publications return receipts. `dispose()` tears the kernel down as `runtime.dispose()` does. The
+runtime and the kernel worker never import this module.
 
 ## Virtual `/etc/machine-id`
 
