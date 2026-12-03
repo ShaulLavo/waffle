@@ -16,7 +16,6 @@ import {
   OpfsHandleBudget,
   OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
-  configureRuntimeOpfsHandleBudget,
   crc32,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
@@ -68,16 +67,6 @@ function connectMockOpfsWorker(): {
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
     await promise;
-    throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
-  } catch (err) {
-    expect(err).toBeInstanceOf(VfsErrnoError);
-    expect((err as VfsErrnoError).errno).toBe(expected);
-  }
-}
-
-function expectSyncErrno(fn: () => unknown, expected: ErrnoCode): void {
-  try {
-    fn();
     throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
   } catch (err) {
     expect(err).toBeInstanceOf(VfsErrnoError);
@@ -980,10 +969,6 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(closedHandles).toContain("e1");
         expect(closedHandles).toContain("meta");
 
-        // Configure the single private runtime OPFS budget once to 64 BEFORE opening any volume (Spec §6.2)
-        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
-        expectSyncErrno(() => configureRuntimeOpfsHandleBudget(32), Errno.EBUSY);
-
         // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
         files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
         const ch2 = connectMockOpfsWorker();
@@ -1041,30 +1026,15 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         tornMeta.set(validSlot0, 0);
         tornMeta.set(zeroLastByteSlot1.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
         files.set("meta", tornMeta);
-        // Open with maxHandles: 40 (> default 32!) proves the configured 64-handle cap is active!
         const chTorn = connectMockOpfsWorker();
         const tornDisk = await OpfsExtentDisk.open({
           port: chTorn.port1,
           dirName: "test-vol",
           incarnation: 4,
           create: false,
-          maxHandles: 40,
+          maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES),
         });
-        // Mixed admission against the single 64-handle runtime cap: 40 + 26 > 64 -> EMFILE!
-        const chMix = connectMockOpfsWorker();
-        await expectErrno(
-          OpfsExtentDisk.open({
-            port: chMix.port1,
-            dirName: "test-vol",
-            incarnation: 5,
-            create: false,
-            maxHandles: 26,
-            handleBudget: new OpfsHandleBudget(32),
-          }),
-          Errno.EMFILE,
-        );
-        chMix.port1.close();
-        chMix.port2.close();
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1271,7 +1241,15 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
       expect(toHex(streamHasher.digest())).not.toBe(toHex(subtleStream));
 
-      // Verify fresh module state: opening & closing a volume BEFORE any explicit configure locks the budget (exact EBUSY)!
+      // Configuring the runtime budget requires a fresh process because opening any volume locks it.
+      const budgetProbe = new URL("./fixtures/opfs-runtime-budget-probe.ts", import.meta.url);
+      const budgetCheck = Bun.spawnSync([process.execPath, budgetProbe.pathname], {
+        stderr: "pipe",
+        timeout: 10_000,
+      });
+      expect(budgetCheck.exitCode, budgetCheck.stderr.toString()).toBe(0);
+
+      // Opening and closing a volume before any explicit configuration also locks the budget.
       const opfsUrl = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).href;
       const errnoUrl = new URL("../vfs/errno.ts", import.meta.url).href;
       const lockCheck = Bun.spawnSync([
