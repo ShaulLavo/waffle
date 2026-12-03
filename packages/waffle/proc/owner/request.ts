@@ -2,6 +2,7 @@ import { allocateSharedControl } from "../../memory/control.ts";
 import {
   atomicsCompareExchange,
   atomicsLoad,
+  atomicsNotify,
   atomicsStore,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
@@ -20,13 +21,19 @@ import { ProcessErrno, ProcessError } from "../types.ts";
  *
  * Layout: BigInt64 word 0 is the state, `(id << 8) | phase`. Word 1 is the lane token the
  * owner binds to the sending image on first use. Int32 word 4 is the opcode, words 5..12 the
- * arguments and word 13 the result. Bytes from 64 are payload, unused by the slice-1 opcodes.
+ * arguments, word 13 the result and word 14 the owner's armed flag. Bytes from 64 are payload,
+ * unused by the slice-1 opcodes.
+ *
+ * The first request on a lane travels as a postMessage, which authenticates the sender and binds
+ * the lane to its image. Where `Atomics.waitAsync` exists the owner then arms the lane and waits
+ * on the state word, so later requests only notify it (./lanes.ts).
  */
 export const OWNER_LANE_BYTES = 65536;
 export const OWNER_LANE_ARGUMENTS = 8;
 const OPCODE = 4;
 const ARGUMENTS = 5;
 const RESULT = ARGUMENTS + OWNER_LANE_ARGUMENTS;
+const ARMED = RESULT + 1;
 const MAX_REQUEST_ID = 0x7fffffff;
 
 export const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
@@ -85,6 +92,14 @@ export class OwnerRequestLane {
     if (atomicsLoad(this.state, 0) !== packed(id, OwnerLanePhase.DONE)) return undefined;
     return atomicsLoad(this.words, RESULT);
   }
+  /** The owner waits on this lane, so a published request needs only `ring()`. */
+  armed(): boolean {
+    return atomicsLoad(this.words, ARMED) === 1;
+  }
+  /** Wakes the owner's waiter after `publish`. */
+  ring(): void {
+    atomicsNotify(this.state, 0);
+  }
   /** True when cancellation won. False means the owner claimed first and will finish. */
   cancel(id: number): boolean {
     const pending = packed(id, OwnerLanePhase.PENDING);
@@ -103,9 +118,10 @@ export interface OwnerClaim {
 
 /** The page half. A claim and a cancellation race on the exact `(id, pending)` word. */
 export class OwnerLaneView {
-  private readonly state: BigInt64Array;
+  /** The state word, `(id << 8) | phase`, which the owner's waiter watches. */
+  readonly state: BigInt64Array;
   private readonly words: Int32Array;
-  private constructor(buffer: SharedArrayBuffer) {
+  private constructor(readonly buffer: SharedArrayBuffer) {
     this.state = new BigInt64ArrayConstructor(buffer, 0, 2);
     this.words = new Int32ArrayConstructor(buffer);
   }
@@ -116,6 +132,19 @@ export class OwnerLaneView {
   }
   get token(): number {
     return Number(atomicsLoad(this.state, 1));
+  }
+  /** The pending request's id in an observed state word, if any. */
+  static pendingId(observed: bigint): number | undefined {
+    if (Number(observed & 0xffn) !== OwnerLanePhase.PENDING) return undefined;
+    return Number(observed >> 8n);
+  }
+  /** Set while the owner waits on this lane; cleared before the waiter stops. */
+  setArmed(armed: boolean): void {
+    atomicsStore(this.words, ARMED, armed ? 1 : 0);
+  }
+  /** Releases the owner's own waiter, for teardown. */
+  release(): void {
+    atomicsNotify(this.state, 0);
   }
   /** Claim before touching owner state. A late notice for a cancelled id claims nothing. */
   claim(id: unknown): OwnerClaim | undefined {

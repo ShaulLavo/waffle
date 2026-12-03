@@ -768,13 +768,15 @@ export class WorkerProcessClient {
     const lane = (this.lane ??= new OwnerRequestLane());
     const id = lane.publish(opcode, args);
     try {
-      this.options.postMessage({
-        type: "runtime-proc",
-        operation: "request",
-        transport: this.options.transport,
-        lane: lane.buffer,
-        id,
-      });
+      if (lane.armed()) lane.ring();
+      else
+        this.options.postMessage({
+          type: "runtime-proc",
+          operation: "request",
+          transport: this.options.transport,
+          lane: lane.buffer,
+          id,
+        });
     } catch (error) {
       lane.cancel(id);
       throw error;

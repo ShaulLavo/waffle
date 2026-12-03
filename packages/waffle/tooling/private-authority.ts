@@ -65,6 +65,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
   "proc/stub.ts": "Page-only lazy process facade, not a guest Worker implementation.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
+  "proc/owner/lanes.ts": "Page-owned request-lane waiters, not imported by the guest bootstrap.",
   "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",
   "vfs/worker/kernel-worker.ts":
     "VFS kernel runs in its dedicated trusted Worker, not the guest realm.",

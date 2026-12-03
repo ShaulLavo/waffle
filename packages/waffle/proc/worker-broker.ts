@@ -25,7 +25,8 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { requestSignal, type SignalTransport } from "./signals.js";
-import { OwnerLaneView } from "./owner/request.js";
+import { OwnerLaneWaiters } from "./owner/lanes.js";
+import { OwnerLaneView, type OwnerClaim } from "./owner/request.js";
 import { checkSpawnMembership, selectProcessGroup, serveGroupRequest } from "./owner/groups.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
@@ -119,6 +120,12 @@ export class WorkerProcessBroker {
   private readonly ownedJobs = new Map<string, Promise<void>>();
   /** Owner request lanes, bound to the exact registered image that first used them. */
   private readonly lanes = new WeakMap<WorkerProcessTransport, number>();
+  private readonly laneWaiters = new OwnerLaneWaiters({
+    current: (sender) => this.liveSender(sender),
+    serve: (lane, claim, sender) =>
+      this.serveRequest(lane, claim, sender, () => (this.liveSender(sender) ? sender : undefined)),
+    report: (error) => this.report(error),
+  });
   private acknowledgingJob?: number;
   private supervisor?: ProcessSupervisor;
   private activation?: Promise<ProcessSupervisor>;
@@ -472,10 +479,23 @@ export class WorkerProcessBroker {
     const lane = OwnerLaneView.attach(message.lane);
     const claim = lane?.claim(message.id);
     if (!lane || !claim) return;
+    const sender = this.serveRequest(lane, claim, message.transport, () =>
+      this.requestSender(message, lane.token, senderPid),
+    );
+    // Later requests from this image only notify the lane.
+    if (sender) this.laneWaiters.park(lane, sender);
+  }
+  /** One owner turn for a claimed request; the result is published before the wake. */
+  private serveRequest(
+    lane: OwnerLaneView,
+    claim: OwnerClaim,
+    requester: WorkerProcessTransport,
+    authenticate: () => WorkerProcessTransport | undefined,
+  ): WorkerProcessTransport | undefined {
     let result = -ProcessErrno.SRCH;
     let sender: WorkerProcessTransport | undefined;
     try {
-      sender = this.requestSender(message, lane.token, senderPid);
+      sender = authenticate();
       const owner = sender;
       if (owner)
         result = serveGroupRequest(owner, claim, (targets, signal) =>
@@ -483,7 +503,18 @@ export class WorkerProcessBroker {
         );
     } finally {
       lane.complete(claim.id, result);
-      wakeRequester(sender ?? message.transport);
+      wakeRequester(sender ?? requester);
+    }
+    return sender;
+  }
+  /** The exact registered image of a live process. */
+  private liveSender(sender: WorkerProcessTransport): boolean {
+    if (this.disposed || this.get(sender.pid) !== sender) return false;
+    try {
+      return !readOutcome(workerProcessState(sender).signals.outcome);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      return false;
     }
   }
   /** The sender is the registered current image of a live process, and owns this lane. */
@@ -1038,6 +1069,7 @@ export class WorkerProcessBroker {
     if (this.disposed) return;
     this.disposed = true;
     this.accesses.dispose();
+    this.laneWaiters.dispose();
     const cleanup = new Map<number, { complete: boolean }>();
     for (const [pid, transport] of this.transports) {
       const record = this.supervisor?.get(pid);

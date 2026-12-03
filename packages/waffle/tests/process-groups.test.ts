@@ -297,3 +297,43 @@ test("the broker serves a lane only for the registered current image that bound 
   expect(lane.result(id)).toBeUndefined();
   broker.dispose();
 });
+
+test("after its first request, an armed lane is served by notify alone", async () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const broker = new WorkerProcessBroker({
+    supervisor: () => new Promise(() => {}),
+    codec: unusedCodec,
+  });
+  broker.adoptRoot(root);
+  const lane = new OwnerRequestLane();
+  const answered = async (id: number) => {
+    for (let turn = 0; lane.result(id) === undefined && turn < 1000; turn++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    return lane.result(id);
+  };
+  const first = lane.publish(OwnerRequest.SETSID, []);
+  void broker.handle(
+    { type: "runtime-proc", operation: "request", transport: root, lane: lane.buffer, id: first },
+    root.pid,
+  );
+  expect(lane.result(first)).toBe(-ProcessErrno.PERM);
+  expect(lane.armed()).toBe(true);
+  // A notified request is served without a message.
+  const notified = lane.publish(OwnerRequest.SETSID, []);
+  lane.ring();
+  expect(await answered(notified)).toBe(-ProcessErrno.PERM);
+  // The waiter parks on a cancelled request's state and still serves the next one.
+  const cancelled = lane.publish(OwnerRequest.SETSID, []);
+  expect(lane.cancel(cancelled)).toBe(true);
+  lane.ring();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(lane.result(cancelled)).toBeUndefined();
+  const next = lane.publish(OwnerRequest.SETPGID, [-1, 0]);
+  lane.ring();
+  expect(await answered(next)).toBe(-ProcessErrno.INVAL);
+  // Dispose releases the waiter, and the guest falls back to posting.
+  broker.dispose();
+  for (let turn = 0; lane.armed() && turn < 1000; turn++)
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  expect(lane.armed()).toBe(false);
+});

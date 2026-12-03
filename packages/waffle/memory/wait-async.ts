@@ -6,6 +6,9 @@ interface AsyncAtomics {
 }
 
 const asyncAtomics = Atomics as unknown as AsyncAtomics;
+/** Some engines lack `Atomics.waitAsync`; callers keep a message path there. */
+export const waitAsyncAvailable =
+  typeof (Atomics as Partial<AsyncAtomics>).waitAsync === "function";
 const sharedByteLength =
   typeof SharedArrayBuffer === "function"
     ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
