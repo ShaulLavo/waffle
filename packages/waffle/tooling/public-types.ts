@@ -112,6 +112,16 @@ function rightmost(name: ts.Node): ts.Node {
   return ts.isQualifiedName(name) ? name.right : name;
 }
 
+/** `Omit<…>` or `Pick<…>`, written as a type or as a base in an `extends` clause. */
+function isProjection(
+  node: ts.Node,
+): node is ts.TypeReferenceNode | ts.ExpressionWithTypeArguments {
+  let name: ts.Node | undefined;
+  if (ts.isTypeReferenceNode(node)) name = node.typeName;
+  if (ts.isExpressionWithTypeArguments(node)) name = node.expression;
+  return name !== undefined && ts.isIdentifier(name) && PROJECTIONS.has(name.text);
+}
+
 function declarationLabel(node: ts.Node, enclosing: string): string {
   if (!("name" in node)) return enclosing;
   const name = node.name as ts.Node | undefined;
@@ -162,16 +172,11 @@ function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedT
   };
 
   /** Visit only the members a projection keeps; its base stays unnamed. */
-  const project = (node: ts.TypeReferenceNode, label: string): void => {
+  const project = (node: ts.NodeWithTypeArguments, label: string): void => {
     for (const property of checker.getPropertiesOfType(checker.getTypeFromTypeNode(node))) {
       queue(property, `${label}.${property.name}`);
     }
     for (const key of node.typeArguments?.slice(1) ?? []) visit(key, label);
-  };
-
-  const isProjection = (node: ts.Node): node is ts.TypeReferenceNode => {
-    if (!ts.isTypeReferenceNode(node) || !ts.isIdentifier(node.typeName)) return false;
-    return PROJECTIONS.has(node.typeName.text);
   };
 
   const visit = (node: ts.Node, label: string): void => {
