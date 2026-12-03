@@ -1,4 +1,4 @@
-import type { BytePath, CallerContext, DirectoryEntry, MountInfo, RootOptions } from "../types.js";
+import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 
 export class UnsupportedFormatError extends Error {
@@ -150,7 +150,7 @@ export type KernelWorkerRequest =
       readonly ifContent?: Uint8Array;
     }
   | { readonly id: number; readonly type: "rename"; readonly from: string; readonly to: string }
-  | { readonly id: number; readonly type: "readdir"; readonly path: string }
+  | { readonly id: number; readonly type: "lookup"; readonly path: string }
   | { readonly id: number; readonly type: "listFiles"; readonly path: string }
   | { readonly id: number; readonly type: "readlink"; readonly path: string }
   | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
@@ -297,8 +297,14 @@ export type HostResolvedPath = { readonly path: string } & (
   | { readonly kind: "symlink"; readonly target: string }
 );
 
-export interface SerializedDirectoryEntry {
-  readonly name: string;
-  readonly ino: bigint;
-  readonly kind: DirectoryEntry["kind"];
+interface EntryStat {
+  ino: number;
+  mtime: number;
+  ctime: number;
 }
+
+type LeafEntry = EntryStat &
+  ({ kind: "file" } | { kind: "socket" } | { kind: "symlink"; target: string });
+
+export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
+export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });

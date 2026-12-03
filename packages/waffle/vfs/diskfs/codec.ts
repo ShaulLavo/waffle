@@ -1,7 +1,13 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE, type EntryVersion, type NodeKind } from "../types.js";
 import { crc32 } from "./crc32.js";
-import { CorruptDiskError, type PhysicalRef } from "./format.js";
+import {
+  copyBytes,
+  CorruptDiskError,
+  readView,
+  type PhysicalRef,
+  type ReadonlyBytes,
+} from "./format.js";
 
 export const INLINE_DATA_MAX_BYTES = 256;
 
@@ -169,11 +175,11 @@ export function encodeInode(inode: DiskInode): Uint8Array {
   return out;
 }
 
-export function decodeInode(bytes: Uint8Array): DiskInode {
+export function decodeInode(bytes: ReadonlyBytes): DiskInode {
   if (bytes.byteLength < INODE_FIXED_BYTES) {
     throw new CorruptDiskError("CORRUPT_DISK", "Truncated inode record");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = readView(bytes);
   const kind = CODE_TO_KIND[bytes[16]!];
   if (!kind) throw new CorruptDiskError("CORRUPT_DISK", `Unknown inode kind code ${bytes[16]}`);
   const flags = bytes[17]!;
@@ -204,10 +210,10 @@ export function decodeInode(bytes: Uint8Array): DiskInode {
     inodeSealed: (flags & FLAG_INODE_SEALED) !== 0,
     treeSealed: (flags & FLAG_TREE_SEALED) !== 0,
     ...(hasInline
-      ? { inlineData: bytes.slice(INODE_FIXED_BYTES, INODE_FIXED_BYTES + inlineLen) }
+      ? { inlineData: copyBytes(bytes, INODE_FIXED_BYTES, INODE_FIXED_BYTES + inlineLen) }
       : {}),
     ...(hasDigest
-      ? { verifiedDigest: bytes.slice(digestStart, digestStart + VERIFIED_DIGEST_BYTES) }
+      ? { verifiedDigest: copyBytes(bytes, digestStart, digestStart + VERIFIED_DIGEST_BYTES) }
       : {}),
   };
 }
@@ -221,11 +227,11 @@ export function encodeDirEntry(entry: DirEntryRecord): Uint8Array {
   return out;
 }
 
-export function decodeDirEntry(bytes: Uint8Array): DirEntryRecord {
+export function decodeDirEntry(bytes: ReadonlyBytes): DirEntryRecord {
   if (bytes.byteLength !== 17) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid directory entry record length");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = readView(bytes);
   const kind = CODE_TO_KIND[bytes[16]!];
   if (!kind) throw new CorruptDiskError("CORRUPT_DISK", `Unknown dir entry kind ${bytes[16]}`);
   return {
@@ -244,11 +250,11 @@ export function encodeFileBlock(rec: FileBlockRecord): Uint8Array {
   return out;
 }
 
-export function decodeFileBlock(bytes: Uint8Array): FileBlockRecord {
+export function decodeFileBlock(bytes: ReadonlyBytes): FileBlockRecord {
   if (bytes.byteLength !== 20) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid file block record length");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = readView(bytes);
   return {
     ref: {
       pbn: view.getBigUint64(0, true),
