@@ -1115,7 +1115,7 @@ export class VfsEngine {
     readonly requireDir: boolean;
   }> {
     const link = await curMount.driver.readlink(policy.caller, symlinkIno);
-    if (link.magicLink) rejectMagicSymlink(policy.allowMagicLinks);
+    if (link.magicLink) rejectMagicSymlink(policy);
     const { nextMount, nextInode, trailingSlash } = applySymlinkTarget(
       link.target,
       curMount,

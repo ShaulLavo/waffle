@@ -44,10 +44,12 @@ Under `symlinks: "reject"`, calls that act on a final link itself still work: `s
 
 `unlink(path, { recursive: true })` removes a file, a link or a whole directory tree, like
 `rm -rf`, but it never follows a link. A link inside the tree is removed and its target is left
-alone, and a link earlier in `path` fails with `ELOOP`. It returns `false` when nothing is there
-and fails with `EBUSY`, before removing anything, when a mount sits anywhere inside the tree. It
-needs no free space, so it can empty a full tmpfs. Another error, such as `EACCES` on one
-directory, stops it partway and leaves what it had not reached yet.
+alone, and a link earlier in `path` fails with `ELOOP`. It returns `false` when nothing is there,
+including when a parent is missing, and fails with `EBUSY`, before removing anything, when a mount
+sits anywhere inside the tree. It needs no free space, so it can empty a full tmpfs. Like `rm -rf`,
+it removes an empty directory the caller cannot read, as `rmdir` would. Another error, such as
+`EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
+not reached yet.
 
 ## Workspace leases
 

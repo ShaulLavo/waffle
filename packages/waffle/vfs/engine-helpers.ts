@@ -419,8 +419,13 @@ export async function createIntermediateDirectory(params: {
  * Following a magic symlink (`/proc/<pid>/exe`, `/proc/<pid>/fd/<n>`) needs a live kernel resource
  * behind it. None is retained, so rooted walks get EACCES and every other walk ENOENT.
  */
-export function rejectMagicSymlink(allowMagicLinks: boolean): never {
-  if (!allowMagicLinks) {
+export function rejectMagicSymlink(
+  policy: Pick<ResolvePolicy, "allowMagicLinks" | "absoluteSymlinks">,
+): never {
+  if (policy.absoluteSymlinks === "reject-all") {
+    throw new VfsErrnoError(Errno.ELOOP, "Symlinks are refused by root policy");
+  }
+  if (!policy.allowMagicLinks) {
     throw new VfsErrnoError(Errno.EACCES, "Magic links are forbidden in rooted walks");
   }
   throw new VfsErrnoError(Errno.ENOENT, "Magic link has no live kernel resource");

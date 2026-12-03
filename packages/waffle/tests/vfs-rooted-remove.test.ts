@@ -193,6 +193,14 @@ describe.each(drivers)("a root with symlinks: reject (%s)", (_name, makeDriver) 
     return { vfs, strict: await vfs.openRoot("/proj", { symlinks: "reject" }) };
   }
 
+  test("a rename from a strict root resolves its source under the strict policy", async () => {
+    const { vfs, strict } = await seed();
+    const loose = await vfs.openRoot("/proj");
+    expect(await errnoOf(loose.renameFrom(strict, "dir-link/f.txt", "moved"))).toBe(Errno.ELOOP);
+    await loose.renameFrom(strict, "sub/f.txt", "moved");
+    expect(await readText(loose, "moved")).toBe("f");
+  });
+
   test("refuses open, stat, readdir and rename through a link at any position", async () => {
     const { strict } = await seed();
     // A final link, an absolute final link, a link as the first component, and one in the middle.
@@ -316,6 +324,51 @@ describe.each(drivers)("recursive unlink review fixes (%s)", (_name, makeDriver)
     const hangCap = new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 5000));
     const settled = await Promise.race([next, hangCap]);
     expect(settled).toEqual({ value: { kind: "gap", reason: "replaced" }, done: false });
+  });
+});
+
+describe.each(drivers)("recursive unlink round 2 fixes (%s)", (_name, makeDriver) => {
+  async function userRoot(vfs: VfsEngine): Promise<VfsRootedFilesystem> {
+    const top = await vfs.openRoot("/");
+    await top.mkdir("/proj");
+    await top.chmod("/proj", 0o777);
+    const user: CallerContext = { pid: 2, uid: 1000, gid: 1000, umask: 0o022 };
+    return vfs.openRoot("/proj", {}, user);
+  }
+
+  test("a missing parent returns false, like a missing target", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const proj = await vfs.openRoot("/");
+    await writeText(proj, "file", "");
+    expect(await proj.unlink("missing/entry", { recursive: true })).toBe(false);
+    expect(await proj.unlink("missing/deeper/entry", { recursive: true })).toBe(false);
+    expect(await errnoOf(proj.unlink("file/entry", { recursive: true }))).toBe(Errno.ENOTDIR);
+  });
+
+  test("an empty directory the caller cannot read is removed, as rmdir would", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const proj = await userRoot(vfs);
+    await proj.mkdir("tree/locked", { recursive: true });
+    await proj.mkdir("tree/open");
+    await proj.chmod("tree/locked", 0o300);
+    await proj.mkdir("alone");
+    await proj.chmod("alone", 0o300);
+
+    expect(await proj.unlink("alone", { recursive: true })).toBe(true);
+    expect(await proj.unlink("tree", { recursive: true })).toBe(true);
+    expect(await names(proj, ".")).toEqual([]);
+  });
+
+  test("a nonempty directory the caller cannot read still fails with EACCES", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const proj = await userRoot(vfs);
+    await proj.mkdir("locked");
+    await writeText(proj, "locked/f", "");
+    await proj.chmod("locked", 0o300);
+
+    expect(await errnoOf(proj.unlink("locked", { recursive: true }))).toBe(Errno.EACCES);
+    await proj.chmod("locked", 0o700);
+    expect(await names(proj, "locked")).toEqual(["f"]);
   });
 });
 

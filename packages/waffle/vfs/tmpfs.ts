@@ -277,9 +277,10 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
-  readDirectoryHead(inode: InodeId, limit: number): readonly DirectoryEntry[] {
-    const head = this.requireDirectory(inode).sortedEntries.slice(0, limit);
-    return head.map((item) => ({ name: item.name, ino: item.inode.ino, kind: item.inode.kind }));
+  // The last entries, so removing them does not shift the rest of the sorted array.
+  peekDirectory(inode: InodeId, limit: number): readonly DirectoryEntry[] {
+    const tail = this.requireDirectory(inode).sortedEntries.slice(-limit);
+    return tail.map((item) => ({ name: item.name, ino: item.inode.ino, kind: item.inode.kind }));
   }
 
   closeDirectoryCursor(cursor: DirectoryCursor): void {

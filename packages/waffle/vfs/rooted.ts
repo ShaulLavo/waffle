@@ -294,12 +294,16 @@ export function createRootedHandle(
     host.resolveRootedParent(mount.id, rootInode, encodeBytePath(path), absoluteSymlinks, caller);
 
   // A no-follow remove walks its parent path under the refuse-all policy, so no link anywhere in
-  // the path is followed. It may fail after removing some entries, so roots revalidate either way.
+  // the path is followed. A missing parent means nothing is there, as for a missing target. The
+  // walk may fail after removing some entries, so roots revalidate either way.
   const removeTree = (path: BytePath): Promise<boolean> =>
     host.runSerializedMutation(async () => {
       await assertLive();
       const raw = encodeBytePath(path);
-      const parent = await host.resolveRootedParent(mount.id, rootInode, raw, "reject-all", caller);
+      const parent = await host
+        .resolveRootedParent(mount.id, rootInode, raw, "reject-all", caller)
+        .catch(missingAsUndefined);
+      if (!parent) return false;
       try {
         return await applyRemoveTree(host, mount, parent, caller);
       } finally {
@@ -493,7 +497,7 @@ export function createRootedHandle(
             srcReg.mountId,
             srcReg.rootInode,
             encodeBytePath(path),
-            absoluteSymlinks,
+            srcReg.absoluteSymlinks,
             caller,
           );
         await applyRename(host, mount, resolveSrcParent, resolveParent, from, to, options, caller);
@@ -1116,6 +1120,11 @@ async function applyRemoveTree(
   return true;
 }
 
+function missingAsUndefined(error: unknown): undefined {
+  if (isVfsErrnoError(error) && error.errno === Errno.ENOENT) return undefined;
+  throw error;
+}
+
 /** Refuse before removing anything when a mount covers the directory or one below it. */
 async function assertNoMountWithin(mount: RootedMountView, dir: InodeId): Promise<void> {
   for (const covered of mount.coveredBackingDirs.keys()) {
@@ -1166,26 +1175,25 @@ async function removeTreeChildren(
   dir: InodeRecord,
   caller: CallerContext,
 ): Promise<void> {
-  if (mount.coveredBackingDirs.has(dir.ino)) {
-    throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
-  }
-  checkInodeAccess(caller, dir, ACCESS_READ, mount.flags);
-  // Every listed entry is removed or the walk throws, so each page starts from the top again.
+  // Every listed entry is removed or the walk throws, so each batch reads the directory again.
+  // Listing an unreadable directory is refused only when it has entries: like `rm -rf`, an empty
+  // one is left for `rmdir`, which needs no read permission.
   for (;;) {
-    const entries = await readTreeHead(mount, dir, caller);
+    const entries = await readTreeBatch(mount, dir, caller);
     if (entries.length === 0) return;
+    checkInodeAccess(caller, dir, ACCESS_READ, mount.flags);
     await removeTreePage(host, mount, dir, entries, caller);
   }
 }
 
-/** The first page of a directory, read live where the driver can, so listing needs no space. */
-async function readTreeHead(
+/** Some entries of a directory, read live where the driver can, so listing needs no space. */
+async function readTreeBatch(
   mount: RootedMountView,
   dir: InodeRecord,
   caller: CallerContext,
 ): Promise<readonly DirectoryEntry[]> {
-  if (mount.driver.readDirectoryHead) {
-    return mount.driver.readDirectoryHead(dir.ino, MAX_DIR_PAGE_ENTRIES);
+  if (mount.driver.peekDirectory) {
+    return mount.driver.peekDirectory(dir.ino, MAX_DIR_PAGE_ENTRIES);
   }
   const page = await mount.driver.readDirectory(caller, dir.ino, {}, MAX_DIR_PAGE_ENTRIES);
   if (page.nextCursor) mount.driver.closeDirectoryCursor?.(page.nextCursor);

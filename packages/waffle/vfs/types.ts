@@ -421,11 +421,11 @@ export interface FilesystemDriver {
   ): Promise<DirectoryPage>;
   closeDirectoryCursor?(cursor: DirectoryCursor): void;
   /**
-   * The first `limit` entries of a directory, in name order, read live: no cursor, no snapshot and
-   * no budget charge. Only for a caller that holds the namespace mutation lock and removes what it
+   * Up to `limit` entries of a directory, in no set order, read live: no cursor, no snapshot and no
+   * budget charge. Only for a caller that holds the namespace mutation lock and removes what it
    * reads (recursive unlink), so a full volume can still free space.
    */
-  readDirectoryHead?(inode: InodeId, limit: number): readonly DirectoryEntry[];
+  peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
   sync(throughMutation: bigint): Promise<SyncResult>;
 
