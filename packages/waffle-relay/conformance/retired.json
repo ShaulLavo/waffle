@@ -340,14 +340,16 @@
         "g5.guest.https-webtransport"
       ],
       "summary": "A real bun-wasm guest in headless Chromium, through startRun({ network: { relay } }): the unmodified pg client over TLS, and HTTP and HTTPS over guest node:net and node:tls sockets, on each forced carrier. It stays in bun-wasm under Waffle's kernel-scope rule.",
-      "command": "cd <bun-wasm checkout> && bun web/tests/relay-conformance/run.ts --endpoint <relay URL> --token-secret-file <file> --policy <relay config JSON> --results <file.jsonl>",
+      "command": "cd <bun-wasm checkout> && bun web/tests/relay-matrix/run.ts --wasm <bun-browser.wasm> --pg-modules <dir with pg 8.16.3 node_modules> --output <dir> -- <relay server command>",
       "inputs": {
-        "endpoint": "The relay under test, started by this suite's launcher (either server) with the policy below",
-        "tokenSecret": "The relay's token secret, as a file; the driver mints its own v1 tokens",
-        "policy": "The relay config file the server runs with: destinations for the lab's PostgreSQL, HTTP and HTTPS targets, the driver page's origin, and the limits"
+        "--wasm": "The bun-browser.wasm guest build",
+        "--pg-modules": "A node_modules directory with pg 8.16.3",
+        "--output": "Where the driver writes its results",
+        "--": "The relay server command, either server; the driver writes its serve --config JSON and mints tokens with @waffle-os/relay/token"
       },
-      "results": "One CONFORMANCE_RESULTS line per row in this suite's format",
-      "requiredFor": ["S3", "S7"]
+      "results": "Written under --output",
+      "requiredFor": ["S3", "S7"],
+      "source": "ShaulLavo/bun-wasm#1121"
     }
   ]
 }

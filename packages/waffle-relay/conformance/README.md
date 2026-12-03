@@ -16,11 +16,11 @@ Every row asserts its outcome (bytes and digest at target EOF, close code and lo
 
 ## External group: bun-wasm guests
 
-The guest rows (`g5.guest.*`: PostgreSQL over TLS, HTTP and HTTPS over guest sockets, on each forced carrier) run a real bun-wasm guest, so they live in [ShaulLavo/bun-wasm](https://github.com/ShaulLavo/bun-wasm), not here. They are required for S3 acceptance and the cutover. Start the server under test with this suite's launcher, then run:
+The guest rows (`g5.guest.*`: PostgreSQL over TLS, HTTP and HTTPS over guest sockets, on each forced carrier) run a real bun-wasm guest, so they live in [ShaulLavo/bun-wasm](https://github.com/ShaulLavo/bun-wasm), not here. They are required for S3 acceptance and the cutover. The driver is ShaulLavo/bun-wasm#1121:
 
 ```sh
-cd <bun-wasm checkout> && bun web/tests/relay-conformance/run.ts \
-  --endpoint <relay URL> --token-secret-file <file> --policy <relay config JSON> --results <file.jsonl>
+cd <bun-wasm checkout> && bun web/tests/relay-matrix/run.ts --wasm <bun-browser.wasm> \
+  --pg-modules <dir with pg 8.16.3 node_modules> --output <dir> -- <relay server command>
 ```
 
-The driver takes the relay endpoint, the token secret (it mints its own tokens) and the relay config the server runs with (destinations for the PostgreSQL, HTTP and HTTPS targets, the page origin and the limits). It writes one results line per row in this suite's format. `retired.json` records the group under `external`.
+It takes the guest build, the `pg` modules and an output directory, and runs the server under test from the command after `--` (either server). It writes that server's `serve --config` JSON itself and mints tokens with `@waffle-os/relay/token`. `retired.json` records the group under `external`.

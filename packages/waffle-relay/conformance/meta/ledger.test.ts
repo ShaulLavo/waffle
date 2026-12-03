@@ -120,11 +120,12 @@ test("external groups name an owner, a command, their inputs and the gates they 
   for (const group of ledger.external) {
     expect(group.owner, group.group).toMatch(/^[\w-]+\/[\w-]+$/);
     expect(group.owner, `${group.group} runs outside Waffle`).not.toBe("ShaulLavo/waffle");
-    expect(group.command, group.group).toContain("--results");
-    for (const input of [group.inputs.endpoint, group.inputs.tokenSecret, group.inputs.policy])
-      expect(input.length, group.group).toBeGreaterThan(0);
-    for (const flag of ["--endpoint", "--token-secret-file", "--policy"])
-      expect(group.command, `${group.group} command takes ${flag}`).toContain(flag);
+    // The driver runs the server under test from the command after `--`.
+    expect(Object.keys(group.inputs), group.group).toContain("--");
+    for (const [flag, input] of Object.entries(group.inputs)) {
+      expect(input.length, `${group.group} ${flag}`).toBeGreaterThan(0);
+      expect(group.command.split(" "), `${group.group} command takes ${flag}`).toContain(flag);
+    }
     expect(group.requiredFor.length, group.group).toBeGreaterThan(0);
     for (const slice of group.requiredFor) expect(order(slice), slice).toBeGreaterThanOrEqual(0);
     expect(group.rows.length, group.group).toBeGreaterThan(0);
