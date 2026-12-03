@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
 import { fillPayload } from "./payload.ts";
-import { onAbort, refuseLate } from "./ownership.ts";
+import { refuseLate } from "./ownership.ts";
 import { onTeardown } from "./rows.ts";
 
 export interface WtStatus {
@@ -90,8 +90,6 @@ export interface WtPage {
 
 let browser: Browser | undefined;
 const pages = new Set<WtPage>();
-// An aborted run exits without afterAll; the shared browser goes with it.
-onAbort(closeBrowser);
 
 async function sharedBrowser(): Promise<Browser> {
   // Bun's test runner kills processes left by a failed row, the browser included.

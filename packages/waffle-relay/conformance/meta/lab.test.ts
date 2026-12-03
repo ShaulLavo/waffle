@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
@@ -104,7 +105,7 @@ test("a failure after setup removes everything this run created, by ID", () => {
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns=stub: no logs" }),
+      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns::stub: no logs" }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
@@ -125,7 +126,7 @@ test("a listing failure before any change touches no Docker resource and removes
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_FAIL: "network ls=stub: listing failed" }),
+      env: run.env({ STUB_FAIL: "network ls::stub: listing failed" }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
@@ -144,7 +145,10 @@ test("a listing failure in teardown is added after the original error, and scrat
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns=stub: no logs;ps -aq=stub: ps failed" }),
+      env: run.env({
+        STUB_FAIL:
+          "logs relay-meta-lab-dns::stub: no logs;ps -aq --filter label=relay-conformance.run=::stub: ps failed",
+      }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
@@ -158,6 +162,45 @@ test("a listing failure in teardown is added after the original error, and scrat
     expect(run.removals()).toEqual([
       `network rm id-network-${names.network}`,
       `image rm ${run.tag()}`,
+    ]);
+    expect(run.leftovers()).toEqual([]);
+  } finally {
+    run.cleanup();
+  }
+});
+
+test("resources of an ended run on this host are swept by exact owner label; others stay", () => {
+  const run = scratch();
+  // A run killed outright left the lab's fixed names behind; its process is gone.
+  const dead = `${hostname()}:${spawnSync("true").pid}`;
+  const living = `${hostname()}:${process.pid}`;
+  try {
+    const result = spawnSync("bun", [runner], {
+      env: run.env({
+        STUB_OWNED: [
+          `container:${names.dns}@${dead}`,
+          `network:${names.network}@${dead}`,
+          `image:${prefix}runtime:old@${dead}`,
+          `image:${prefix}runtime:alive@${living}`,
+          `image:${prefix}runtime:elsewhere@another-host:1`,
+        ].join(","),
+        // Stop right after the sweep and preflight, before this run creates anything.
+        STUB_FAIL: "build -q::stub: no build",
+      }),
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`removing resources of ended run ${dead}`);
+    // The preflight then found the fixed names free.
+    expect(result.stderr).not.toContain("Nothing was changed");
+    expect(run.removals()).toEqual([
+      `rm -f owned-container-${names.dns}`,
+      `network rm owned-network-${names.network}`,
+      `image rm owned-image-${prefix}runtime:old`,
+    ]);
+    expect(run.state().map((entry) => entry.name)).toEqual([
+      `${prefix}runtime:alive`,
+      `${prefix}runtime:elsewhere`,
     ]);
     expect(run.leftovers()).toEqual([]);
   } finally {

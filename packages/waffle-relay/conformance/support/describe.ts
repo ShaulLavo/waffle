@@ -1,10 +1,11 @@
-// Formatting a thrown value never throws: `throw Object.create(null)` has no toString, and String()
-// on it raises a TypeError that would interrupt whatever was reporting it.
+// Formatting a thrown value never throws. `throw Object.create(null)` has no toString, a revoked
+// proxy throws on `instanceof`, and an Error's message can be a throwing getter; any of these must
+// not interrupt whatever is reporting it.
 
 /** A message for any thrown value: the Error's message, String(value), or a plain fallback. */
 export function describe(value: unknown): string {
   try {
-    if (value instanceof Error) return value.message;
+    if (value instanceof Error) return String(value.message);
     return String(value);
   } catch {
     try {
@@ -15,8 +16,14 @@ export function describe(value: unknown): string {
   }
 }
 
-/** Any thrown value, falsy and unprintable ones included, as an Error that keeps it as its cause. */
+/** Any thrown value as an Error with a readable message, keeping the value as its cause. */
 export function asError(value: unknown): Error {
-  if (value instanceof Error) return value;
-  return new Error(`rejected with ${typeof value} ${describe(value)}`, { cause: value });
+  try {
+    if (value instanceof Error && typeof value.message === "string") return value;
+  } catch {}
+  let kind = "value";
+  try {
+    kind = typeof value;
+  } catch {}
+  return new Error(`rejected with ${kind} ${describe(value)}`, { cause: value });
 }

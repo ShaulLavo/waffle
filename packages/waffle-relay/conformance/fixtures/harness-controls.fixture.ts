@@ -1,5 +1,8 @@
-// Control rows for meta/harness.test.ts, run in a child `bun test`. Each one breaks a harness rule
-// and must fail; none of them may leave a server, process or scratch directory behind.
+// Control rows for meta/harness.test.ts, run in a child `bun test` under conformance/run.ts. Each
+// one breaks a harness rule. A row failure fails the row; an anomaly (a hang, a failing or stalled
+// cleanup, anything created or registered after its row ended) writes FATAL and exits 1 at once,
+// and the wrapper removes whatever the process left.
+import { AsyncResource } from "node:async_hooks";
 import { writeFileSync } from "node:fs";
 import { launch } from "../launcher.ts";
 import { onTeardown, row } from "../support/rows.ts";
@@ -7,6 +10,7 @@ import { sink, target } from "../support/targets.ts";
 
 const HOST = "relay.conformance.test";
 const control = process.env.CONFORMANCE_CONTROL;
+const marker = (text: string) => writeFileSync(process.env.CONTROL_MARKER!, text);
 
 if (control === "leaked-server")
   row("control.leaked-server", "launches a server and never stops it", async (context) => {
@@ -19,12 +23,12 @@ if (control === "leaked-server")
 if (control === "hung")
   row(
     "control.hung",
-    "hangs past its cap with a server running",
+    "hangs past its cap with a server and its scratch",
     async (context) => {
       const destination = await target(sink);
       const server = await launch({ destinations: [destination.destination(HOST)] });
       context.carrier("websocket");
-      context.evidence("pid", server.pid);
+      marker(String(server.pid));
       await new Promise(() => {});
     },
     3000,
@@ -39,51 +43,52 @@ if (control === "falsy-throw")
     throw false;
   });
 
-if (control === "falsy-teardown")
-  row("control.falsy-teardown", "its cleanup rejects with undefined", async (context) => {
-    context.carrier("websocket");
-    onTeardown(() => Promise.reject(undefined));
-  });
+/** Thrown values that are hard to format: no toString, a throwing one, a revoked proxy. */
+const awkward: Record<string, () => unknown> = {
+  falsy: () => undefined,
+  "null-prototype": () => Object.create(null),
+  "throwing-tostring": () => ({
+    toString() {
+      throw new Error("no toString");
+    },
+  }),
+  "revoked-proxy": () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  },
+  "throwing-message": () =>
+    Object.defineProperty(new Error("hidden"), "message", {
+      get() {
+        throw new Error("no message");
+      },
+    }),
+};
 
-if (control === "sync-throw-teardown")
-  row("control.sync-throw-teardown", "a cleanup throws synchronously", async (context) => {
+if (control === "cleanup-throws")
+  row("control.cleanup-throws", "a cleanup throws an awkward value", async (context) => {
     context.carrier("websocket");
-    onTeardown(() => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
+    const value = awkward[process.env.CONTROL_VALUE!]!();
     onTeardown(() => {
-      // oxlint-disable-next-line no-throw-literal -- the control throws a falsy non-Error on purpose
-      throw false;
+      throw value;
     });
   });
 
-if (control === "unprintable-throw")
-  row(
-    "control.unprintable-throw",
-    "a cleanup throws a value String() cannot convert",
-    async (context) => {
-      context.carrier("websocket");
-      onTeardown(() => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
-      onTeardown(() => {
-        throw Object.create(null);
-      });
-    },
-  );
-
 if (control === "late-resume") {
-  // The first row hits its 500 ms cap; its body would resume at 1500 ms, during the next row, and
-  // register cleanup and start a server. The run ends at the cap instead.
+  // The first row hits its 500 ms cap; its body would resume at 1500 ms and start a server.
   row(
     "control.late-first",
     "resumes after its deadline",
     async (context) => {
       context.carrier("websocket");
       await Bun.sleep(1500);
-      onTeardown(async () => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
       await launch({ destinations: [] });
     },
     500,
   );
-  row("control.late-next", "runs after the previous row", async (context) => {
+  row("control.late-next", "must never start", async (context) => {
     context.carrier("websocket");
+    marker("started");
   });
 }
 
@@ -98,14 +103,13 @@ if (control === "resume-during-teardown")
       onTeardown(() => Bun.sleep(400));
       void (async () => {
         await Bun.sleep(100);
-        onTeardown(() => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
+        onTeardown(() => {});
       })();
     },
   );
 
 if (control === "late-after-result") {
-  // A continuation of the first row creates a target after its result was published, while the
-  // next row runs with a cleanup of its own registered.
+  // A continuation of the first row creates a target after its result, while the next row runs.
   row("control.after-first", "creates a target after its result", async (context) => {
     context.carrier("websocket");
     void (async () => {
@@ -115,8 +119,29 @@ if (control === "late-after-result") {
   });
   row("control.after-next", "runs while the first row's continuation resumes", async (context) => {
     context.carrier("websocket");
-    onTeardown(() => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
     await Bun.sleep(3000);
+  });
+  row("control.after-last", "must never start", async (context) => {
+    context.carrier("websocket");
+    marker("started");
+  });
+}
+
+if (control === "late-in-serialization") {
+  // Evidence whose toJSON, bound to the row, registers cleanup while the result is serialized.
+  row("control.serialize-late", "registers cleanup from its evidence", async (context) => {
+    context.carrier("websocket");
+    const register = AsyncResource.bind(() => onTeardown(() => {}));
+    context.evidence("diagnostic", {
+      toJSON() {
+        register();
+        return "serialized";
+      },
+    });
+  });
+  row("control.serialize-next", "must never start", async (context) => {
+    context.carrier("websocket");
+    marker("started");
   });
 }
 
@@ -127,12 +152,12 @@ if (control === "stalled-cleanup") {
   });
   row("control.stall-next", "must never start", async (context) => {
     context.carrier("websocket");
-    writeFileSync(process.env.CONTROL_MARKER!, "started");
+    marker("started");
   });
 }
 
 if (control === "stalled-timeout") {
-  // Past its 25 ms cap with a cleanup that never settles: the run's bounded teardown still exits.
+  // Past its 25 ms cap with a cleanup that never settles: the process exits at the cap.
   row(
     "control.stall-timeout",
     "hangs with a cleanup that never settles",
@@ -145,6 +170,6 @@ if (control === "stalled-timeout") {
   );
   row("control.stall-timeout-next", "must never start", async (context) => {
     context.carrier("websocket");
-    writeFileSync(process.env.CONTROL_MARKER!, "started");
+    marker("started");
   });
 }

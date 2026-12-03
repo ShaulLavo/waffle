@@ -1,180 +1,150 @@
-// The row harness enforces its own rules: a row that leaves a server running, hangs past its cap
-// or records no carrier fails, and teardown still stops its server and removes its scratch.
+// The row harness enforces its own rules. A row that leaves a server running, throws or records
+// no carrier fails. Every anomaly (a hang, a cleanup that fails or stalls, anything created or
+// registered after its row ended) writes FATAL and the active row's failure, exits 1 and starts no
+// further row; conformance/run.ts then leaves no server, process or scratch behind.
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
+const wrapper = new URL("../run.ts", import.meta.url).pathname;
 const fixture = new URL("../fixtures/harness-controls.fixture.ts", import.meta.url).pathname;
 
+interface Result {
+  readonly row: string;
+  readonly outcome: string;
+  readonly fatal?: string;
+  readonly evidence?: { pid?: number };
+}
+
+/** Runs one control through the wrapper, as the suite runs. */
 function control(name: string, env: Record<string, string> = {}) {
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-meta-"));
+  const results = join(scratch, "results.jsonl");
+  const marker = join(scratch, "marker");
   try {
-    const results = join(scratch, "results.jsonl");
-    const child = spawnSync("bun", ["test", fixture], {
+    const child = spawnSync("bun", [wrapper, "--", "bun", "test", fixture], {
       env: {
         ...process.env,
         CONFORMANCE_CONTROL: name,
         CONFORMANCE_RESULTS: results,
         CONFORMANCE_SCRATCH_ROOT: scratch,
+        CONTROL_MARKER: marker,
         ...env,
       },
       encoding: "utf8",
       timeout: 120_000,
     });
-    const all = readFileSync(results, "utf8")
+    const all: Result[] = readFileSync(results, "utf8")
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    const left = readdirSync(scratch).filter((entry) => entry !== "results.jsonl");
-    return { status: child.status, result: all[0], all, left, output: child.stderr };
+    const read = existsSync(marker) ? readFileSync(marker, "utf8") : undefined;
+    const left = readdirSync(scratch).filter(
+      (entry) => entry !== "results.jsonl" && entry !== "marker",
+    );
+    return { status: child.status, all, marker: read, left, output: child.stderr };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+const outcomes = (all: readonly Result[]) => all.map((entry) => [entry.row, entry.outcome]);
+
+/** A killed orphan is reaped by its new parent shortly after; a zombie counts as gone. */
+function gone(pid: number): boolean {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    let state: string | undefined;
+    try {
+      state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0];
+    } catch {
+      return true;
+    }
+    if (state === "Z") return true;
+    if (Date.now() > deadline) return false;
+    Bun.sleepSync(50);
   }
-};
-
-for (const name of ["leaked-server", "hung"])
-  test(`a row that ${name === "hung" ? "hangs" : "leaves its server running"} fails and is torn down`, () => {
-    const { status, result, left } = control(name);
-    expect(status).not.toBe(0);
-    expect(result.outcome).toBe("fail");
-    expect(typeof result.evidence.pid).toBe("number");
-    expect(alive(result.evidence.pid)).toBe(false);
-    expect(left).toEqual([]);
-  }, 150_000);
-
-test("a row that records no carrier fails", () => {
-  const { status, result } = control("no-carrier");
-  expect(status).not.toBe(0);
-  expect(result.outcome).toBe("fail");
-}, 150_000);
-
-for (const name of ["falsy-throw", "falsy-teardown"])
-  test(`a row whose ${name === "falsy-throw" ? "body throws" : "cleanup rejects with"} a falsy value fails`, () => {
-    const { status, result, output } = control(name);
-    expect(status).not.toBe(0);
-    expect(result.outcome).toBe("fail");
-    expect(output).toContain("rejected with");
-  }, 150_000);
-
-/** A marker file a control's cleanup writes, and its removal. */
-function marker() {
-  const path = join(mkdtempSync(join(scratchRoot(), "relay-conformance-marker-")), "marker");
-  return {
-    path,
-    read: () => (existsSync(path) ? readFileSync(path, "utf8") : undefined),
-    remove: () => rmSync(join(path, ".."), { recursive: true, force: true }),
-  };
 }
 
-const outcomes = (all: { row: string; outcome: string }[]) =>
-  all.map((entry) => [entry.row, entry.outcome]);
-
-test("a cleanup that throws synchronously fails the row, and the rest of teardown still runs", () => {
-  const ran = marker();
-  try {
-    const { status, all, output } = control("sync-throw-teardown", { CONTROL_MARKER: ran.path });
-    expect(status).not.toBe(0);
-    expect(outcomes(all)).toEqual([["control.sync-throw-teardown", "fail"]]);
-    expect(output).toContain("rejected with boolean false");
-    expect(ran.read()).toBe("ran");
-  } finally {
-    ran.remove();
-  }
+test("a row that leaves its server running fails, and teardown stops it", () => {
+  const { status, all, left } = control("leaked-server");
+  expect(status).toBe(1);
+  expect(outcomes(all)).toEqual([["control.leaked-server", "fail"]]);
+  expect(gone(all[0]!.evidence!.pid!)).toBe(true);
+  expect(left).toEqual([]);
 }, 150_000);
 
-test("a cleanup throwing a value String() cannot convert is reported, and teardown continues", () => {
-  const ran = marker();
-  try {
-    const { status, all, output } = control("unprintable-throw", { CONTROL_MARKER: ran.path });
-    expect(status).not.toBe(0);
-    expect(outcomes(all)).toEqual([["control.unprintable-throw", "fail"]]);
-    expect(output).toContain("rejected with object [object Object]");
-    expect(ran.read()).toBe("ran");
-  } finally {
-    ran.remove();
-  }
+test("a fatal while a relay and its scratch exist: the wrapper leaves neither behind", () => {
+  const { status, all, marker, left, output } = control("hung");
+  expect(status).toBe(1);
+  expect(outcomes(all)).toEqual([["control.hung", "fail"]]);
+  expect(output).toContain("FATAL row control.hung hit its 3000 ms hang cap");
+  expect(gone(Number(marker))).toBe(true);
+  // The relay's scratch lived under the wrapper's run root, which is gone.
+  expect(left).toEqual([]);
 }, 150_000);
 
-test("a row that hits its hang cap ends the run: no later row starts, nothing is left", () => {
-  const ran = marker();
-  try {
-    const { status, all, left, output } = control("late-resume", { CONTROL_MARKER: ran.path });
+for (const name of ["no-carrier", "falsy-throw"])
+  test(`a row that ${name === "no-carrier" ? "records no carrier" : "throws false"} fails`, () => {
+    const { status, all, output } = control(name);
     expect(status).toBe(1);
-    expect(outcomes(all)).toEqual([["control.late-first", "fail"]]);
-    expect(output).toContain("FATAL row control.late-first hit its 500 ms hang cap");
-    expect(left).toEqual([]);
-  } finally {
-    ran.remove();
-  }
-}, 150_000);
+    expect(outcomes(all)).toEqual([[`control.${name}`, "fail"]]);
+    if (name === "falsy-throw") expect(output).toContain("rejected with boolean false");
+  }, 150_000);
 
-test("cleanup registered during teardown by a returned body ends the run, and still runs", () => {
-  const ran = marker();
-  try {
-    const { status, all, output } = control("resume-during-teardown", { CONTROL_MARKER: ran.path });
-    expect(status).toBe(1);
-    expect(outcomes(all)).toEqual([["control.resume-during-teardown", "fail"]]);
-    expect(output).toContain(
-      "FATAL row control.resume-during-teardown: cleanup registered after the row ended",
-    );
-    expect(ran.read()).toBe("ran");
-  } finally {
-    ran.remove();
-  }
-}, 150_000);
-
-test("a late arrival after a row's result ends the run; the active row fails and its cleanup runs", () => {
-  const ran = marker();
-  try {
-    const { status, all, left, output } = control("late-after-result", {
-      CONTROL_MARKER: ran.path,
-    });
-    expect(status).toBe(1);
-    // No pass follows the late arrival: the row running when it landed is recorded as failed.
-    expect(outcomes(all)).toEqual([
-      ["control.after-first", "pass"],
-      ["control.after-next", "fail"],
-    ]);
-    expect(all[1].fatal).toBe("row control.after-first: target created after the row ended");
-    expect(ran.read()).toBe("ran");
-    expect(output).not.toContain("Unhandled");
-    expect(left).toEqual([]);
-  } finally {
-    ran.remove();
-  }
-}, 150_000);
-
-for (const [name, first, reason] of [
-  ["stalled-cleanup", "control.stall-first", "a cleanup did not settle within 1000 ms"],
-  ["stalled-timeout", "control.stall-timeout", "hit its 25 ms hang cap"],
+for (const [value, shown] of [
+  ["falsy", "rejected with undefined undefined"],
+  ["null-prototype", "[object Object]"],
+  ["throwing-tostring", "[object Object]"],
+  ["revoked-proxy", "[unprintable value]"],
+  ["throwing-message", "[object Error]"],
 ] as const)
-  test(`${name}: a cleanup that never settles ends the run in bounded time; no next row`, () => {
-    const started = marker();
-    try {
-      const begun = performance.now();
-      const { status, all, output } = control(name, {
-        CONTROL_MARKER: started.path,
-        CONFORMANCE_CLEANUP_MS: "1000",
-      });
-      expect(status).toBe(1);
-      expect(outcomes(all)).toEqual([[first, "fail"]]);
-      expect(output).toContain(`FATAL row ${first}`);
-      expect(output).toContain(reason);
-      // The next row never started, and the watchdog (10 s) bounds the exit.
-      expect(started.read()).toBeUndefined();
-      expect(performance.now() - begun).toBeLessThan(30_000);
-    } finally {
-      started.remove();
-    }
+  test(`a cleanup throwing a ${value} value still gives a FATAL line, a failed row and exit 1`, () => {
+    const { status, all, output } = control("cleanup-throws", { CONTROL_VALUE: value });
+    expect(status).toBe(1);
+    expect(outcomes(all)).toEqual([["control.cleanup-throws", "fail"]]);
+    expect(output).toContain("FATAL row control.cleanup-throws: a cleanup failed: ");
+    expect(all[0]!.fatal).toContain(shown);
+  }, 150_000);
+
+for (const [name, rows, reason] of [
+  ["late-resume", ["control.late-first"], "row control.late-first hit its 500 ms hang cap"],
+  [
+    "resume-during-teardown",
+    ["control.resume-during-teardown"],
+    "row control.resume-during-teardown: cleanup registered after the row ended",
+  ],
+  [
+    "late-after-result",
+    ["control.after-first", "control.after-next"],
+    "row control.after-first: target created after the row ended",
+  ],
+  [
+    "late-in-serialization",
+    ["control.serialize-late"],
+    "row control.serialize-late: cleanup registered after the row ended",
+  ],
+  [
+    "stalled-cleanup",
+    ["control.stall-first"],
+    "row control.stall-first: a cleanup did not settle within 1000 ms",
+  ],
+  [
+    "stalled-timeout",
+    ["control.stall-timeout"],
+    "row control.stall-timeout hit its 25 ms hang cap",
+  ],
+] as const)
+  test(`${name}: FATAL, exit 1, no pass after it, and no later row starts`, () => {
+    const { status, all, marker, left, output } = control(name, { CONFORMANCE_CLEANUP_MS: "1000" });
+    expect(status).toBe(1);
+    expect(output).toContain(`FATAL ${reason}`);
+    // Only the first row may pass, and only before the anomaly; the row it hit fails.
+    const expected = rows.map((row, index) => [row, index < rows.length - 1 ? "pass" : "fail"]);
+    expect(outcomes(all)).toEqual(expected);
+    expect(all.at(-1)!.fatal).toBe(reason);
+    expect(marker).toBeUndefined();
+    expect(left).toEqual([]);
   }, 150_000);

@@ -7,7 +7,7 @@ import { appendFileSync, readFileSync, writeSync } from "node:fs";
 import { stopAll, selectedKind, type RunningServer } from "../launcher.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
 import { asError, describe } from "./describe.ts";
-import { abortCleanups, currentOwner, runOwned, type Owner } from "./ownership.ts";
+import { currentOwner, runOwned, type Owner } from "./ownership.ts";
 import { closeTargets, type Target } from "./targets.ts";
 import { terminateAll } from "./websocket.ts";
 
@@ -47,16 +47,12 @@ export interface RowContext {
   readonly divergence: Divergence | undefined;
 }
 
-/** Each cleanup's cap; one that runs longer ends the run. */
+/** Each cleanup's cap; one that runs longer ends the process. */
 const CLEANUP_MS = Number(process.env.CONFORMANCE_CLEANUP_MS ?? 20_000);
 if (!(CLEANUP_MS > 0)) throw new RangeError("CONFORMANCE_CLEANUP_MS must be a positive number");
-/** Each cleanup's cap while the run is ending. */
-const FATAL_CLEANUP_MS = 2000;
-/** Once the run is ending, the process exits within this, whatever is still pending. */
-const WATCHDOG_MS = 10_000;
 /**
  * Bun's own per-test timeout, set out of reach: if it fired, Bun would start the next row while
- * this one's teardown still ran. The body's cap and each cleanup's cap end the run instead.
+ * this one's teardown still ran. The body's cap and each cleanup's cap end the process instead.
  */
 const BUN_TIMEOUT_MS = 86_400_000;
 const listed = process.env.CONFORMANCE_LIST_IDS;
@@ -66,39 +62,33 @@ interface RowOwner extends Owner {
 }
 
 interface ActiveRow {
+  readonly id: string;
   readonly owner: RowOwner;
-  record(): Record<string, unknown>;
+  /** Set once the row's result line is appended. */
   published: boolean;
 }
 
-/** The row whose body or teardown is running. Rows run one at a time. */
+/** The row whose body, teardown or result is in progress. Rows run one at a time. */
 let active: ActiveRow | undefined;
-/** Cleanup registered after its row ended; the ending run drains it. */
-const lateCleanups: (() => unknown)[] = [];
 
 /**
  * Registers cleanup for something the row created that the harness does not track (pages, client
  * state). It belongs to the row whose body registered it. Registered after that row ended, it is
- * an anomaly: the run ends, and its teardown runs the cleanup.
+ * an anomaly and ends the process.
  */
 export function onTeardown(cleanup: () => unknown): void {
   const owner = currentOwner() as RowOwner | undefined;
   if (!owner) throw new Error("onTeardown outside a row");
-  if (!owner.closed) {
-    owner.cleanups.push(cleanup);
-    return;
-  }
-  // Already ending: the drain may be past the late list, so run it now, bounded.
-  if (ending) return void attempt(cleanup, FATAL_CLEANUP_MS);
-  lateCleanups.push(cleanup);
-  owner.late("cleanup registered after the row ended");
+  if (owner.closed) owner.late("cleanup registered after the row ended");
+  owner.cleanups.push(cleanup);
 }
 
 /**
  * Declares a conformance row. `ms` is the body's hang cap. The row owns its servers, sockets,
  * targets and registered cleanup: anything still running when the body returns fails the row.
  * Teardown runs before the result is published and before the next row starts. Every anomaly (the
- * cap, a cleanup past its own cap, anything created after the row ended) ends the run: see `fatal`.
+ * cap, a cleanup that fails or outlives its cap, anything created after the row ended) ends the
+ * process: see `fatal`.
  */
 export function row(
   id: string,
@@ -137,13 +127,9 @@ async function attempt(fn: () => unknown, ms: number): Promise<Settled> {
   }
 }
 
-/** A promise that never settles: the run is ending and the process exits on its own. */
-const halt = () => new Promise<never>(() => {});
-
 const TIMED_OUT = Symbol("row timed out");
 
 async function run(id: string, body: (context: RowContext) => Promise<void>, ms: number) {
-  if (ending) return halt();
   const evidence: Record<string, unknown> = {};
   const carriers = new Set<Carrier>();
   const started = performance.now();
@@ -153,24 +139,9 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     id,
     closed: false,
     cleanups: [],
-    late: (what) => void fatal(`row ${id}: ${what}`),
+    late: (what) => fatal(`row ${id}: ${what}`),
   };
-  const state: ActiveRow = {
-    owner,
-    published: false,
-    record: () => ({
-      row: id,
-      server: selectedKind(),
-      runtime:
-        process.env.WAFFLE_RELAY_TS_RUNTIME ??
-        (selectedKind() === "typescript" ? "node" : "native"),
-      carriers: Array.from(carriers),
-      divergence: divergence(id)?.summary,
-      ms: Math.round(performance.now() - started),
-      evidence,
-    }),
-  };
-  active = state;
+  active = { id, owner, published: false };
   const context: RowContext = {
     id,
     carrier: (value) => carriers.add(value),
@@ -185,7 +156,7 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   });
   try {
     const outcome = await Promise.race([runOwned(owner, () => body(context)), deadline]);
-    if (outcome === TIMED_OUT) return fatal(`row ${id} hit its ${ms} ms hang cap`);
+    if (outcome === TIMED_OUT) fatal(`row ${id} hit its ${ms} ms hang cap`);
     if (!carriers.size) throw new Error(`row ${id} recorded no carrier`);
   } catch (error) {
     errors.push(asError(error));
@@ -193,112 +164,99 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     clearTimeout(timer);
   }
   owner.closed = true;
-  const torn = await teardown(owner);
-  if (torn.stalled)
-    return fatal(`row ${id}: ${torn.stalled} did not settle within ${CLEANUP_MS} ms`);
-  errors.push(...torn.errors);
-  if (torn.sockets || torn.servers.length)
-    errors.push(new Error(`row ${id} left resources running: ${JSON.stringify(torn)}`));
-  if (ending) return halt();
-  state.published = true;
+  const leaked = await teardown(owner);
+  if (leaked.sockets || leaked.servers.length)
+    errors.push(new Error(`row ${id} left resources running: ${JSON.stringify(leaked)}`));
+  // Serializing evidence may call back into the harness (a toJSON registering cleanup); the row
+  // stays active until its line is appended, so such a call ends the process with this row failed.
+  writeResult({
+    row: id,
+    server: selectedKind(),
+    runtime:
+      process.env.WAFFLE_RELAY_TS_RUNTIME ?? (selectedKind() === "typescript" ? "node" : "native"),
+    carriers: Array.from(carriers),
+    divergence: divergence(id)?.summary,
+    ms: Math.round(performance.now() - started),
+    evidence,
+    outcome: errors.length ? "fail" : "pass",
+  });
+  active.published = true;
   active = undefined;
-  writeResult({ ...state.record(), outcome: errors.length ? "fail" : "pass" });
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, `row ${id}: ${errors.length} failures`);
 }
 
 /**
  * The row's cleanup (newest first, one at a time, each under CLEANUP_MS), then its sockets,
- * servers and targets. Returns the errors, or the first step that stalled.
+ * servers and targets. A step that fails or outlives its cap ends the process. Returns what the
+ * row left running, which fails the row.
  */
 async function teardown(owner: RowOwner) {
-  const errors: Error[] = [];
+  const step = async (what: string, fn: () => unknown) => {
+    const settled = await attempt(fn, CLEANUP_MS);
+    if (settled.stalled) fatal(`row ${owner.id}: ${what} did not settle within ${CLEANUP_MS} ms`);
+    if (settled.error) fatal(`row ${owner.id}: ${what} failed: ${describe(settled.error)}`);
+  };
   // One at a time: later cleanup may use what earlier entries created (client state in a page).
-  for (let cleanup = owner.cleanups.pop(); cleanup; cleanup = owner.cleanups.pop()) {
-    const settled = await attempt(cleanup, CLEANUP_MS);
-    if (settled.stalled) return { errors, stalled: "a cleanup", sockets: 0, servers: [] };
-    if (settled.error) errors.push(settled.error);
-  }
+  for (let cleanup = owner.cleanups.pop(); cleanup; cleanup = owner.cleanups.pop())
+    await step("a cleanup", cleanup);
   const sockets = terminateAll(owner);
   let servers: string[] = [];
-  const stopped = await attempt(async () => {
+  await step("stopping servers", async () => {
     servers = await stopAll(owner);
-  }, CLEANUP_MS);
-  if (stopped.stalled) return { errors, stalled: "stopping servers", sockets, servers };
-  if (stopped.error) errors.push(stopped.error);
-  const closed = await attempt(() => closeTargets(owner), CLEANUP_MS);
-  if (closed.stalled) return { errors, stalled: "closing targets", sockets, servers };
-  if (closed.error) errors.push(closed.error);
-  return { errors, stalled: undefined, sockets, servers };
+  });
+  await step("closing targets", () => closeTargets(owner));
+  return { sockets, servers };
 }
 
-let ending: Promise<never> | undefined;
-
-/** Writes to a file descriptor at once; nothing after this may be lost to a pending stream. */
-function say(fd: number, text: string): void {
-  try {
-    writeSync(fd, text);
-  } catch {}
-}
+let ending = false;
 
 /**
- * The only way a run ends early. Any anomaly (a row past its hang cap, a cleanup past its cap,
- * anything created or registered after its row ended) comes here. It writes the active row's
- * failing result and a FATAL line at once, sets the exit status, arms a watchdog that exits
- * regardless, runs a bounded teardown of everything the run owns (the active row's cleanup and any
- * late cleanup first; errors are only logged) and exits 1. No later row starts or passes. A second
- * call only logs.
+ * The only way a run ends early. Any anomaly (a row past its hang cap, a cleanup that fails or
+ * outlives its cap, anything created or registered after its row ended) comes here. It writes a
+ * FATAL line and the active row's failing result, then exits 1 at once: no teardown, nothing
+ * awaited, nothing after it. Servers, browsers and helpers die with the process group, and the
+ * outer wrapper (conformance/run.ts) removes the run's scratch. See the README's threat model.
  */
-export function fatal(reason: string): Promise<never> {
-  if (ending) {
-    say(2, `FATAL (while ending) ${reason}\n`);
-    return ending;
+export function fatal(reason: string): never {
+  if (!ending) {
+    ending = true;
+    try {
+      writeSync(2, `FATAL ${reason}\n`);
+    } catch {}
+    const row = active && !active.published ? active : undefined;
+    if (row) appendLine(fatalLine(row.id, reason));
   }
-  // The latch, the exit status and the watchdog come first, so nothing below can skip them.
-  ending = halt();
-  process.exitCode = 1;
-  setTimeout(() => process.exit(1), WATCHDOG_MS);
-  const row = active && !active.published ? active : undefined;
-  // Its body may still be running: from here on it creates nothing that is not torn down below.
-  if (active) active.owner.closed = true;
-  if (row) row.published = true;
-  say(2, `FATAL ${reason}\n`);
+  process.exit(1);
+}
+
+/** The failing result of a row ended by `fatal`, with no evidence: nothing here can call back. */
+function fatalLine(id: string, reason: string): string {
   try {
-    writeResult({ ...(row?.record() ?? { row: "run" }), outcome: "fail", fatal: reason });
-  } catch (error) {
-    say(2, `FATAL: could not write the result: ${describe(error)}\n`);
+    return JSON.stringify({ row: id, outcome: "fail", fatal: reason });
+  } catch {
+    return '{"row":"unknown","outcome":"fail","fatal":"unformattable"}';
   }
-  void (async () => {
-    const cleanups = (row?.owner.cleanups.splice(0).reverse() ?? []).concat(lateCleanups.splice(0));
-    for (const cleanup of cleanups.concat(abortCleanups())) {
-      const settled = await attempt(cleanup, FATAL_CLEANUP_MS);
-      if (settled.stalled) say(2, `FATAL teardown: a cleanup did not settle\n`);
-      if (settled.error) say(2, `FATAL teardown: ${settled.error.message}\n`);
-    }
-    // Twice: a late creation can land while the first pass runs; it stays tracked until taken.
-    for (const pass of [1, 2]) {
-      await attempt(() => terminateAll(), FATAL_CLEANUP_MS);
-      const stopped = await attempt(() => stopAll(), FATAL_CLEANUP_MS * 3);
-      if (stopped.error || stopped.stalled)
-        say(2, `FATAL teardown ${pass}: servers did not stop\n`);
-      await attempt(() => closeTargets(), FATAL_CLEANUP_MS);
-    }
-    process.exit(1);
-  })();
-  return ending;
+}
+
+/** Appends one line to the results file, if there is one. Never throws. */
+function appendLine(line: string): void {
+  const file = process.env.CONFORMANCE_RESULTS;
+  if (!file) return;
+  try {
+    appendFileSync(file, line + "\n");
+  } catch {}
 }
 
 /** Appends a result line; evidence that cannot be serialized is replaced by a note, not lost. */
 function writeResult(value: Record<string, unknown>): void {
-  const file = process.env.CONFORMANCE_RESULTS;
-  if (!file) return;
   let line: string;
   try {
     line = JSON.stringify(value);
   } catch (error) {
     line = JSON.stringify({ ...value, evidence: `unserializable: ${describe(error)}` });
   }
-  appendFileSync(file, line + "\n");
+  appendLine(line);
 }
 
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */
