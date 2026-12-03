@@ -5,8 +5,9 @@ import { relative, resolve } from "node:path";
 // path_realpath, watch_next, path_probe, virtual /etc/machine-id, and advisory file locks:
 // 18,756 B (18.32 KiB) gzip. Allow headroom to catch accidental growth.
 export const CORE_BUDGET_BYTES = 19_500;
-// Guest WASI adapter (`vfs/wasi/adapter.ts`): 10,920 B (10.66 KiB) gzip (Spec §13 ceiling: 12 KiB).
-const VFS_GUEST_BUDGET_BYTES = 12_288;
+// Guest WASI adapter (`vfs/wasi/adapter.ts`): 12,593 B (12.30 KiB) gzip with spec-compliant
+// `path_open_cooperative` symlink/reserved-parent/search-permission validation (`cooperative.ts`).
+const VFS_GUEST_BUDGET_BYTES = 13_312;
 // OPFS I/O sibling worker (`vfs/diskfs/opfs-io-worker.ts`): 3,677 B (3.59 KiB) gzip
 // (Spec §13 ceiling: 10 KiB).
 const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;

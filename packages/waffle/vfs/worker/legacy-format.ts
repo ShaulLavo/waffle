@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js";
 import { UnsupportedFormatError } from "./protocol.js";
 
 /** Object stores of the pre-Phase-5 `packages/waffle/fs/` IndexedDB workspace database. */
@@ -48,32 +49,46 @@ export function legacyOpfsDirectoryName(workspace: string): string {
 async function childDirectory(
   parent: ProbeDirectory,
   name: string,
+  signal?: AbortSignal,
 ): Promise<ProbeDirectory | undefined> {
+  if (signal?.aborted) throw abortError(signal);
   try {
-    return await parent.getDirectoryHandle(name, { create: false });
-  } catch {
+    return await raceAbort(parent.getDirectoryHandle(name, { create: false }), signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
     return undefined;
   }
 }
 
-async function hasFile(parent: ProbeDirectory, name: string): Promise<boolean> {
+async function hasFile(
+  parent: ProbeDirectory,
+  name: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) throw abortError(signal);
   try {
-    await parent.getFileHandle(name, { create: false });
+    await raceAbort(parent.getFileHandle(name, { create: false }), signal);
     return true;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     return false;
   }
 }
 
-async function hasDiskfsOpfsVolume(root: ProbeDirectory, workspace: string): Promise<boolean> {
-  const disks = await childDirectory(root, DISKFS_OPFS_ROOT);
-  const volume = disks ? await childDirectory(disks, workspace) : undefined;
-  return volume ? hasFile(volume, DISKFS_OPFS_META) : false;
+async function hasDiskfsOpfsVolume(
+  root: ProbeDirectory,
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const disks = await childDirectory(root, DISKFS_OPFS_ROOT, signal);
+  const volume = disks ? await childDirectory(disks, workspace, signal) : undefined;
+  return volume ? hasFile(volume, DISKFS_OPFS_META, signal) : false;
 }
 
-async function defaultOpfsRoot(): Promise<ProbeDirectory | undefined> {
+async function defaultOpfsRoot(signal?: AbortSignal): Promise<ProbeDirectory | undefined> {
+  if (signal?.aborted) throw abortError(signal);
   if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return undefined;
-  return navigator.storage.getDirectory();
+  return raceAbort(navigator.storage.getDirectory(), signal);
 }
 
 /**
@@ -84,26 +99,76 @@ async function defaultOpfsRoot(): Promise<ProbeDirectory | undefined> {
 export async function rejectLegacyOpfsWorkspace(
   workspace: string,
   root?: ProbeDirectory,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const opfs = root ?? (await defaultOpfsRoot());
-  if (!opfs || (await hasDiskfsOpfsVolume(opfs, workspace))) return;
-  const legacy = await childDirectory(opfs, legacyOpfsDirectoryName(workspace));
-  if (!legacy || !(await childDirectory(legacy, "metadata"))) return;
+  const opfs = root ?? (await defaultOpfsRoot(signal));
+  if (!opfs || (await hasDiskfsOpfsVolume(opfs, workspace, signal))) return;
+  const legacy = await childDirectory(opfs, legacyOpfsDirectoryName(workspace), signal);
+  if (!legacy || !(await childDirectory(legacy, "metadata", signal))) return;
   throw new UnsupportedFormatError(
     `OPFS workspace "${workspace}" uses the legacy Waffle fs format; expected waffle-diskfs-v1`,
   );
 }
 
+export function abortError(
+  signal: AbortSignal,
+  fallback = "Legacy workspace probe cancelled",
+): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new VfsErrnoError(Errno.ECANCELED, fallback);
+}
+
+export function raceAbort<T>(
+  pending: Promise<T>,
+  signal?: AbortSignal,
+  fallback = "Legacy workspace probe cancelled",
+): Promise<T> {
+  if (!signal) return pending;
+  if (signal.aborted) {
+    void pending.catch(() => {});
+    return Promise.reject(abortError(signal, fallback));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal, fallback));
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function openExistingDatabase(
   factory: ProbeDatabaseFactory,
   name: string,
+  signal?: AbortSignal,
 ): Promise<ProbeDatabase | null> {
-  return new Promise((resolve) => {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
     const request = factory.open(name);
+    let settled = false;
+    const finish = (error: Error | undefined, db: ProbeDatabase | null = null) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve(db);
+    };
+    const onAbort = () => finish(abortError(signal!));
     // A database that vanished since listing must not be recreated by this probe.
     request.onupgradeneeded = () => request.transaction?.abort();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => resolve(null);
+    request.onsuccess = () => {
+      if (settled) request.result.close();
+      else finish(undefined, request.result);
+    };
+    request.onerror = () => finish(undefined, null);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -116,12 +181,17 @@ export async function rejectLegacyIndexedDbWorkspace(
   workspace: string,
   diskfsDatabase: string,
   factory: ProbeDatabaseFactory | undefined = globalThis.indexedDB,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) throw abortError(signal);
   if (!factory || typeof factory.databases !== "function") return;
-  const listed = await factory.databases().catch(() => []);
+  const listed = await raceAbort(
+    factory.databases().catch(() => []),
+    signal,
+  );
   const names = new Set(listed.map((entry) => entry.name));
   if (names.has(diskfsDatabase) || !names.has(workspace)) return;
-  const db = await openExistingDatabase(factory, workspace);
+  const db = await openExistingDatabase(factory, workspace, signal);
   if (!db) return;
   try {
     const stores = db.objectStoreNames;

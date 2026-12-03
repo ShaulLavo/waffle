@@ -64,6 +64,7 @@ function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): number {
   assert(typeof subRes !== "number", "resolve sub failed");
   const subDir = fs.create(subRes, "directory", true);
   assert(typeof subDir === "number", "mkdir sub failed");
+  fs.retain(subDir);
   const nestedMissing = fs.resolve(subDir, "item.js", true, false);
   assert(typeof nestedMissing !== "number", "resolve item.js failed");
   const nestedFile = fs.create(nestedMissing, "file", true);
@@ -152,21 +153,21 @@ function testCooperativeSocketsWatchesAndHandles(
   root: number,
   subDir: number,
 ): void {
-  const nullLease = fs.resolveCooperative(root, "/dev/null", true, {
+  const nullLease = fs.resolveCooperative(root, "dev/null", true, {
     expectedAlias: null,
     machineId: true,
   });
-  assert(typeof nullLease !== "number" && nullLease.result.kind === "null", "/dev/null failed");
+  assert(typeof nullLease !== "number" && nullLease.result.kind === "null", "dev/null failed");
   nullLease.release();
 
-  const midLease = fs.resolveCooperative(root, "/etc/machine-id", true, {
+  const midLease = fs.resolveCooperative(root, "etc/machine-id", true, {
     expectedAlias: null,
     machineId: true,
   });
   assert(typeof midLease !== "number" && midLease.result.kind === "machine-id", "machine-id");
   midLease.release();
 
-  const aliasLease = fs.resolveCooperative(root, "/dev/fd/7", true, {
+  const aliasLease = fs.resolveCooperative(root, "dev/fd/7", true, {
     expectedAlias: 7,
     machineId: false,
   });
@@ -174,9 +175,26 @@ function testCooperativeSocketsWatchesAndHandles(
     typeof aliasLease !== "number" &&
       aliasLease.result.kind === "alias" &&
       aliasLease.result.logical === 7,
-    "/dev/fd/7 failed",
+    "dev/fd/7 failed",
   );
   aliasLease.release();
+
+  const stdoutLease = fs.resolveCooperative(root, "dev/stdout", true, {
+    expectedAlias: 1,
+    machineId: false,
+  });
+  assert(
+    typeof stdoutLease !== "number" &&
+      stdoutLease.result.kind === "alias" &&
+      stdoutLease.result.logical === 1,
+    "dev/stdout failed",
+  );
+  stdoutLease.release();
+
+  assert(
+    fs.resolveCooperative(root, "/dev/null", true, { expectedAlias: null, machineId: true }) === 76,
+    "absolute cooperative path must fail ENOTCAPABLE",
+  );
 
   const sock = fs.bindSocket(root, "test.sock", 1);
   assert(!("error" in sock), "bindSocket failed");
@@ -205,6 +223,138 @@ function testCooperativeSocketsWatchesAndHandles(
   fs.release(expRes.node);
 }
 
+function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root: number): void {
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const wasi = new Wasi({
+    fs,
+    args: ["test"],
+    env: {},
+    preopens: { "/": "/" },
+    stdout(bytes) {
+      stdoutChunks.push(dec.decode(bytes));
+    },
+    stderr(bytes) {
+      stderrChunks.push(dec.decode(bytes));
+    },
+    sleep() {},
+  });
+  wasi.bindMemory(memory);
+  const mem = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const p1 = {
+    path_open: wasiCall(wasi, "path_open"),
+    fd_read: wasiCall(wasi, "fd_read"),
+    fd_write: wasiCall(wasi, "fd_write"),
+    fd_close: wasiCall(wasi, "fd_close"),
+  };
+  const openAt = (path: string, rights: bigint) => {
+    const raw = enc.encode(path);
+    mem.set(raw, 1024);
+    assert(p1.path_open(3, 1, 1024, raw.byteLength, 0, rights, 0n, 0, 3072) === 0, `open ${path}`);
+    return dv.getUint32(3072, true);
+  };
+  const readAll = (fd: number) => {
+    dv.setUint32(3100, 4096, true);
+    dv.setUint32(3104, 256, true);
+    assert(p1.fd_read(fd, 3100, 1, 3108) === 0, `fd_read ${fd}`);
+    const n = dv.getUint32(3108, true);
+    return dec.decode(mem.subarray(4096, 4096 + n));
+  };
+  const writeText = (fd: number, text: string) => {
+    const raw = enc.encode(text);
+    mem.set(raw, 4096);
+    dv.setUint32(3100, 4096, true);
+    dv.setUint32(3104, raw.byteLength, true);
+    assert(p1.fd_write(fd, 3100, 1, 3108) === 0, `fd_write ${fd}`);
+  };
+
+  // Reopen an open file via mounted /proc/self/fd/N and /dev/fd/N with independent offsets.
+  const sourceFd = openAt("sub/item.js", 2n);
+  const viaProc = openAt(`proc/self/fd/${sourceFd}`, 2n);
+  const viaDev = openAt(`dev//./fd/${sourceFd}`, 2n);
+  assert(readAll(viaProc) === "export default 42;\n", "proc/self/fd/N read mismatch");
+  assert(readAll(viaDev) === "export default 42;\n", "dev/fd/N read mismatch");
+  assert(readAll(sourceFd) === "export default 42;\n", "source fd offset moved");
+  assert(
+    p1.fd_close(viaProc) === 0 && p1.fd_close(viaDev) === 0 && p1.fd_close(sourceFd) === 0,
+    "close",
+  );
+
+  // Reopen /dev/stdout, /dev/stderr, /dev/stdin over mounted devfs.
+  const outFd = openAt("dev/stdout", 64n);
+  const errFd = openAt("dev/stderr", 64n);
+  const inFd = openAt("dev/stdin", 2n);
+  writeText(outFd, "reopen-out");
+  writeText(errFd, "reopen-err");
+  assert(stdoutChunks.join("") === "reopen-out", "reopened /dev/stdout write mismatch");
+  assert(stderrChunks.join("") === "reopen-err", "reopened /dev/stderr write mismatch");
+  assert(
+    p1.fd_close(outFd) === 0 && p1.fd_close(errFd) === 0 && p1.fd_close(inFd) === 0,
+    "close stdio",
+  );
+
+  // Ordinary /proc/self/* files remain readable through mounted procfs.
+  const statusFd = openAt("proc/self/status", 2n);
+  assert(readAll(statusFd).includes("Pid:"), "proc/self/status read failed");
+  assert(p1.fd_close(statusFd) === 0, "close status");
+
+  // Guarded cooperative resolution across mounted devfs & procfs.
+  const coop = (path: string, expectedAlias: number | null = null, machineId = true) => {
+    const lease = fs.resolveCooperative(root, path, true, { expectedAlias, machineId });
+    if (typeof lease === "number") return lease;
+    try {
+      return lease.result;
+    } finally {
+      lease.release();
+    }
+  };
+  assert(
+    JSON.stringify(coop("dev/stdin", 0)) === JSON.stringify({ kind: "alias", logical: 0 }),
+    "coop dev/stdin",
+  );
+  assert(
+    JSON.stringify(coop("dev/stdout", 1)) === JSON.stringify({ kind: "alias", logical: 1 }),
+    "coop dev/stdout",
+  );
+  assert(
+    JSON.stringify(coop("dev/stderr", 2)) === JSON.stringify({ kind: "alias", logical: 2 }),
+    "coop dev/stderr",
+  );
+  assert(
+    JSON.stringify(coop("dev//./fd/7", 7)) === JSON.stringify({ kind: "alias", logical: 7 }),
+    "coop dev//./fd/7",
+  );
+  assert(
+    JSON.stringify(coop("proc/self/fd/7", 7)) === JSON.stringify({ kind: "alias", logical: 7 }),
+    "coop proc/self/fd/7",
+  );
+  assert(
+    JSON.stringify(coop("dev/fd/4294967295", 0xffffffff)) ===
+      JSON.stringify({ kind: "alias", logical: 0xffffffff }),
+    "coop max fd",
+  );
+  assert(coop("dev/fd/4294967296", null) === 44, "coop overflow fd");
+  assert(coop("dev/stdout", null) === 76, "coop alias without expected");
+  assert(coop("dev/stdout", 2) === 76, "coop alias mismatch");
+  assert(coop("dev/stdout/", 1) === 54, "coop trailing slash");
+  assert(coop("proc/self/fd/7/", 7) === 54, "coop proc trailing slash");
+  assert(coop("sub/../dev/fd/7", null) === 76, "coop traversal null");
+  assert(coop("sub/../dev/fd/7", 7) === 76, "coop traversal expected");
+  assert(coop("missing/../dev/fd/7", null) === 44, "coop missing parent");
+  assert(coop("/dev/stdout", 1) === 76, "coop absolute path");
+
+  const linkSlot = fs.resolve(root, "link-stdout", false, true);
+  assert(typeof linkSlot !== "number", "resolve link-stdout");
+  assert(fs.symlink(linkSlot, "/dev/stdout") === 0, "symlink link-stdout");
+  assert(coop("link-stdout", null) === 76, "coop symlink to alias null");
+  assert(coop("link-stdout", 1) === 76, "coop symlink to alias expected");
+  const unlinkLink = fs.resolve(root, "link-stdout", false, true);
+  assert(typeof unlinkLink !== "number" && fs.removePath(unlinkLink, false) === 0, "unlink link");
+  wasi.descriptors.dispose();
+}
+
 self.onmessage = (event: MessageEvent<WorkerTestMsg>) => {
   const msg = event.data;
   const client = new VfsGuestClient({
@@ -220,6 +370,7 @@ self.onmessage = (event: MessageEvent<WorkerTestMsg>) => {
     testBasicFileOps(fs, root);
     const subDir = testDirsLinksAndProbes(fs, root);
     const { wasiSize, text } = testWasiPreview1AndLinks(fs, root);
+    testMountedDescriptorAliasesAndCooperative(fs, root);
     testCooperativeSocketsWatchesAndHandles(fs, root, subDir);
     fs.release(subDir);
     fs.close();
