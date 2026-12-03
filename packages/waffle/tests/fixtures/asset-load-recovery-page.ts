@@ -52,7 +52,7 @@ const controls = {
     });
     worker.postMessage("start");
   },
-  /** Synchronous so Playwright's waitForFunction polls it; it settles an async predicate once. */
+  /** Synchronous so waitForPageCondition polls it; a Promise result would settle once. */
   progress() {
     return { failures: failures.length, workerErrors };
   },

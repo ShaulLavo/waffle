@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import type { Page } from "playwright";
 import { untilObserved, waitForPageCondition } from "../testing/page-wait.ts";
 
 function fakeClock() {
@@ -58,6 +57,26 @@ test("untilObserved rejects a true sample that settles after the deadline", asyn
   expect(samples).toBe(1);
 });
 
+test("untilObserved's default clock ignores a wall-clock jump mid-wait", async () => {
+  // The host clock is corrected forward by three hours after the first sample. A deadline kept
+  // on wall time would expire this 5 s wait; the default monotonic clock must not.
+  const realNow = Date.now;
+  let jump = 0;
+  Date.now = () => realNow() + jump;
+  let samples = 0;
+  const check = async () => {
+    samples++;
+    if (samples === 1) jump = 3 * 60 * 60 * 1000;
+    return samples === 2;
+  };
+  try {
+    await untilObserved(check, "jumped clock", 5_000);
+  } finally {
+    Date.now = realNow;
+  }
+  expect(samples).toBe(2);
+});
+
 test("untilObserved keeps polling false samples and accepts a timely true one", async () => {
   let samples = 0;
   await untilObserved(async () => ++samples === 3, "third sample", 5_000);
@@ -85,7 +104,7 @@ test("untilObserved passes on a sample's own failure", async () => {
 });
 
 // Type-level controls, checked by `bun run check:tooling`. Never called.
-function rejectedPredicates(page: Pick<Page, "waitForFunction">): void {
+function rejectedPredicates(page: Parameters<typeof waitForPageCondition>[0]): void {
   async function named(): Promise<boolean> {
     return true;
   }

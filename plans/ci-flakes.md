@@ -297,13 +297,11 @@ about 1,012 ms with the request queued.
 Its `waitForPageCondition` takes only a `(arg) => boolean` predicate, so `check:tooling`
 rejects async functions, Promise-returning arrows, `unknown` results and string expressions
 (`tests/page-wait.test.ts` holds `@ts-expect-error` controls for each).
-`tests/wait-for-function-predicates.test.ts` parses every test, testing, tooling and script file
-that contains the name and rejects any identifier, member or computed key spelled
-`waitForFunction` outside `testing/page-wait.ts`.
-
-That repository scan first parsed all 1,452 files. Under a load average of about 33, it ran past
-Bun's 5 s default test timeout (1 of 19 runs of the unit set on head 13585721). It now parses
-only the files that contain the name (5 files, 16 ms against 1,164 ms at load 35) and has a
+`tests/wait-for-function-predicates.test.ts` fails when any other package test, testing, tooling or
+script file contains the text `waitForFunction`. It catches accidental use, the name written
+plainly. Escaped, computed or reflected spellings are deliberate evasion and a non-goal. An
+earlier parser-based version of this guard parsed every file and ran past Bun's 5 s default
+under a load average of about 33 (1 of 19 unit-set runs on head 13585721). The text scan has a
 60 s hang cap.
 
 ## Host-storage browser controls, 2026-12-03
