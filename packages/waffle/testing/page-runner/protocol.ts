@@ -73,7 +73,18 @@ export type Budgets = {
   teardown?: number;
   caseDocument?: number;
 };
-export const storageBudgets = { hello: 20_000, heartbeat: 10_000, case: 60_000, group: 90_000 };
+/**
+ * How long a host tolerates silence from a live document before declaring its heartbeat lost.
+ * The page reporter waits this long for every control reply, so a busy page or host never fails a
+ * run the host itself would still accept.
+ */
+export const heartbeatBudgetMs = 10_000;
+export const storageBudgets = {
+  hello: 20_000,
+  heartbeat: heartbeatBudgetMs,
+  case: 60_000,
+  group: 90_000,
+};
 export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

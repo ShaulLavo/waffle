@@ -5,7 +5,7 @@ import {
   reportQueuedByteLimit,
   type ReportIdentity,
 } from "./report-chunks.js";
-import { formatHostError, record, resultByteLimit } from "./protocol.js";
+import { formatHostError, heartbeatBudgetMs, record, resultByteLimit } from "./protocol.js";
 import { hostReply, type HostReply, type ReportingFailure } from "./report-control.js";
 type ControlFailure = {
   run: string;
@@ -92,6 +92,8 @@ export class OrderedReporter<B extends object> {
     ),
     readonly retryMs = 10_000,
     readonly identity: { token?: string; role?: string } = {},
+    /** The host's heartbeat budget. Each control request may wait this long for its reply. */
+    readonly heartbeatMs = heartbeatBudgetMs,
   ) {}
   send(body: B): Promise<void> {
     return this.sendSnapshot(() => body);
@@ -244,7 +246,6 @@ export class OrderedReporter<B extends object> {
           ...this.identity,
           failure: this.failureCategory,
         }),
-        signal: this.clock.abortTimeout(1500),
       });
     } catch {
       this.cancelDelivery("Collector heartbeat failed");
@@ -252,7 +253,13 @@ export class OrderedReporter<B extends object> {
       this.heartbeatBusy = false;
     }
   }
-  async control(url: string, init: RequestInit): Promise<HostReply> {
+  /**
+   * A busy host or page may answer late, but the host declares the document lost once its heartbeat
+   * budget passes without contact. Waiting exactly that long tolerates every reply the host still
+   * accepts, and a host that is gone or answers malformed still fails without waiting.
+   */
+  async control(url: string, init: Omit<RequestInit, "signal"> = {}): Promise<HostReply> {
+    const signal = this.clock.abortTimeout(this.heartbeatMs);
     if (this.controlCount++ === 0) {
       const idle = Promise.withResolvers<void>();
       this.controlDrain = idle.promise;
@@ -260,8 +267,8 @@ export class OrderedReporter<B extends object> {
     }
     let response: Response | undefined;
     try {
-      response = await this.post(url, init);
-      return await this.hostReply(response);
+      response = await this.post(url, { ...init, signal });
+      return await this.hostReply(response, signal);
     } catch (error) {
       this.observation.controlFailure ??= {
         run: this.run,
@@ -269,7 +276,7 @@ export class OrderedReporter<B extends object> {
         path: url.split("?")[0] ?? url,
         method: init.method ?? "GET",
         error: controlError(error),
-        abort: init.signal?.aborted ? controlError(init.signal.reason) : null,
+        abort: signal.aborted ? controlError(signal.reason) : null,
         ...(response
           ? { phase: "reply", status: response.status }
           : { phase: "transport", status: null }),
@@ -279,11 +286,13 @@ export class OrderedReporter<B extends object> {
       if (--this.controlCount === 0) this.controlSettled?.();
     }
   }
-  async hostReply(response: Response): Promise<HostReply> {
+  async hostReply(response: Response, signal?: AbortSignal): Promise<HostReply> {
     let reply: unknown;
     try {
       reply = await response.json();
-    } catch {
+    } catch (error) {
+      // A body cut off by the control deadline is a lost host, not a malformed reply.
+      if (signal?.aborted) throw error;
       this.cancelDelivery("Invalid collector control reply");
       throw new Error("Invalid collector control reply");
     }
