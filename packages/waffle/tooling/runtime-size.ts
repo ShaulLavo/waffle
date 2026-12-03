@@ -11,24 +11,24 @@ const VFS_GUEST_BUDGET_BYTES = 12_288;
 // (Spec §13 ceiling: 10 KiB).
 const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
 // Dedicated kernel owner (`browser/fs-worker.ts`, full closure with IDB+OPFS+Spec §12 RPC):
-// 117,873 B (115.11 KiB) gzip, down 25.0% from the legacy fs-worker (157,110 B, 153.43 KiB).
+// 117,874 B (115.11 KiB) gzip, down 25.0% from the legacy fs-worker (157,110 B, 153.43 KiB).
 // Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers").
 const KERNEL_WORKER_BUDGET_BYTES = 128_000;
 // Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
 // mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
-// 142,018 B (138.69 KiB) gzip across all emitted chunks.
+// 142,024 B (138.70 KiB) gzip across all emitted chunks.
 const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 155_000;
 // Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
-// 73,749 B (72.02 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 73,781 B (72.05 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_EAGER_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split open scenario (eager + lazy idb-disk):
-// 76,121 B (74.34 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 76,153 B (74.37 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_OPEN_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split export/import scenario (eager + idb-disk + archive):
-// 86,053 B (84.04 KiB) gzip; ~9% headroom to catch accidental growth.
+// 86,085 B (84.07 KiB) gzip; ~9% headroom to catch accidental growth.
 const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 94_000;
 // Standalone `@waffle-os/runtime/workspaces` single-file closure (including lazy IDB + archive):
-// 83,104 B (81.16 KiB) gzip; ~9% headroom to catch accidental growth.
+// 83,137 B (81.19 KiB) gzip; ~9% headroom to catch accidental growth.
 const WORKSPACES_BUDGET_BYTES = 90_112;
 
 export function checkCoreBudget(gzipBytes: number): void {

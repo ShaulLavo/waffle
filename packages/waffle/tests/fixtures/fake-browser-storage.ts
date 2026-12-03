@@ -203,11 +203,18 @@ export class FakeLocks {
   private readonly queues = new Map<string, (() => void)[]>();
   request(
     name: string,
-    options: { readonly ifAvailable?: boolean; readonly signal?: AbortSignal },
+    options: {
+      readonly mode?: "exclusive" | "shared";
+      readonly ifAvailable?: boolean;
+      readonly signal?: AbortSignal;
+    },
     callback: (lock: { readonly name: string } | null) => unknown,
   ): Promise<unknown> {
     this.requested.push(name);
     const waiters = this.queues.get(name);
+    if (options.mode === "shared" && options.ifAvailable) {
+      return Promise.resolve().then(() => callback(waiters ? null : { name }));
+    }
     if (waiters && options.ifAvailable) return Promise.resolve().then(() => callback(null));
     if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     return new Promise((resolve, reject) => {

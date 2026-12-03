@@ -69,8 +69,19 @@ function tryLockWorkspace(id: WorkspaceId): Promise<() => void> {
   });
 }
 
-async function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
-  (await tryLockWorkspace(id))();
+/** Probe whether an exclusive owner holds `id`; shared probes never conflict with each other. */
+function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
+  return new Promise((resolve, reject) => {
+    navigator.locks
+      .request(workspaceLockName(id), { mode: "shared", ifAvailable: true }, (lock) => {
+        if (!lock) {
+          reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
+          return;
+        }
+        resolve();
+      })
+      .catch(reject);
+  });
 }
 
 async function openDriver(

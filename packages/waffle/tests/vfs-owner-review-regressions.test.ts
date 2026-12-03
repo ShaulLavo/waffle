@@ -1928,23 +1928,29 @@ test("R8 P2: an earlier release reply waits for an acknowledging owner's newer r
   coordinator.close();
 });
 
+/** Record the `kind` of every BroadcastChannel message posted for `volumeId`. */
+function recordVolumePosts(volumeId: string): string[] {
+  const kinds: string[] = [];
+  const prototype = BroadcastChannel.prototype;
+  const origPost = prototype.postMessage;
+  prototype.postMessage = function (this: BroadcastChannel, message: unknown) {
+    origPost.call(this, message);
+    const msg = message as { readonly kind: string; readonly volumeId?: string };
+    if (msg.volumeId === volumeId) kinds.push(msg.kind);
+  };
+  cleanup.push(() => {
+    prototype.postMessage = origPost;
+  });
+  return kinds;
+}
+
 test("R8 P2: a retiring kernel stops answering for a workspace once its disk closes", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
   const second = await workspaces.create({ name: "second" });
   const third = await workspaces.create({ name: "third" });
-  const firstMessages: string[] = [];
-  const prototype = BroadcastChannel.prototype;
-  const origPost = prototype.postMessage;
-  prototype.postMessage = function (this: BroadcastChannel, message: unknown) {
-    origPost.call(this, message);
-    const msg = message as { readonly kind: string; readonly volumeId?: string };
-    if (msg.volumeId === first.id) firstMessages.push(msg.kind);
-  };
-  cleanup.push(() => {
-    prototype.postMessage = origPost;
-  });
+  const firstMessages = recordVolumePosts(first.id);
   // Kernel 1 mounts `second` then `first`; retirement closes `first` first while `second` is held.
   const firstOwner = await workspaceFilesystem([
     { at: "/", type: "diskfs", workspace: second.id },
@@ -2041,7 +2047,13 @@ test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claim
     { at: "/", type: "diskfs", workspace: detachedWs.id },
   ]);
   await successor.fs.writeFile("/from-successor.txt", "ok");
+  const detachedMessages = recordVolumePosts(detachedWs.id);
   const successorTakeover = workspaces.requestTakeover(detachedWs.id, { timeoutMs: 2_000 });
+  // Keep kernel 1 inside quiesce until the takeover request is delivered and acknowledged.
+  await until(
+    () => detachedMessages.includes("takeover-ack"),
+    "successor to acknowledge takeover while kernel 1 is still quiescing",
+  );
   blockerHeld.resume();
   await blockerMount.catch(() => {});
   expect(await firstTakeover).toEqual({ status: "busy", reason: "flush-failed" });
@@ -2050,6 +2062,7 @@ test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claim
     status: "released",
     lastCommit: { kind: "durable", volume: `diskfs:${detachedWs.id}` },
   });
+  expect(detachedMessages).toEqual(["takeover-request", "takeover-ack", "takeover-released"]);
 });
 
 /**
@@ -2115,4 +2128,31 @@ test("R9 P2 #2: stale release before a busy probe waits even if successor ACK ar
   });
   expect(result.released).toMatchObject({ commit: 9n });
   coordinator.close();
+});
+
+// Sol Round 10.
+
+test("R10 P2 #1: concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "concurrent-probes" });
+  const { mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const slow = holdClose(mounted, workspace.id, () => Bun.sleep(40));
+  const opens = idb.opened.length;
+  const results = await Promise.all([
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
+  ]);
+  expect(slow.closed()).toBe(true);
+  for (const result of results) {
+    expect(result).toMatchObject({
+      status: "released",
+      lastCommit: { kind: "durable", volume: `diskfs:${workspace.id}` },
+    });
+  }
+  // Every requester used the owner's receipt: none invalidated it or opened IndexedDB.
+  expect(idb.opened.slice(opens)).toEqual([]);
 });

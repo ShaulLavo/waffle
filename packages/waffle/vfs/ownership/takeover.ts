@@ -185,6 +185,12 @@ export class TakeoverCoordinator {
     const deadline = Date.now() + graceMs;
     const declined = (reason: string) =>
       new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
+    const markStale = (ownerIds: readonly string[]): void => {
+      for (const ownerId of ownerIds) {
+        staleOwners.add(ownerId);
+        receiptsByOwner.delete(ownerId);
+      }
+    };
     const latestReceipt = (): CommitReceipt | undefined => {
       let best: CommitReceipt | undefined;
       for (const receipt of receiptsByOwner.values()) best = newest(best, receipt);
@@ -218,10 +224,7 @@ export class TakeoverCoordinator {
         if (await isFree(probeFree)) return await result();
         // An owner only broadcasts takeover-released after freeing its lock: if the volume is
         // still busy afterwards, a successor holds it, so those earlier receipts are stale.
-        for (const ownerId of alreadyReleased) {
-          staleOwners.add(ownerId);
-          receiptsByOwner.delete(ownerId);
-        }
+        markStale(alreadyReleased);
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         await pause(Math.min(retryMs, remaining));
