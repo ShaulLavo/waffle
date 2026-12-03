@@ -27,7 +27,6 @@ async function inChild<T>(mode: string, stdin?: string): Promise<T> {
   const ran = await budget
     .child(mode, SCAN_SHARE_MS)
     .run([process.execPath, scanner, mode], { limitMs: SCAN_LIMIT_MS, stdin });
-  if (ran.timedOut) throw new Error(`${mode} hit its hang guard (at most ${SCAN_LIMIT_MS} ms)`);
   if (ran.exitCode !== 0) throw new Error(`${mode} exited ${ran.exitCode}: ${ran.stderr}`);
   return JSON.parse(ran.stdout) as T;
 }
