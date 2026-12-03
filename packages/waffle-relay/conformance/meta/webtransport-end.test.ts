@@ -151,8 +151,10 @@ test("EOF partway through a frame is not graceful, even after FIN and full credi
   expect(await end("truncated")).toBe("eof:mid-frame");
 });
 
-test("a stream reset before its header write left reports the reset code, not the write", async () => {
-  expect(await pageWith(() => resetOnArrival(3)).open(OPEN)).toEqual({
+test("a limit open reads the reset code when its header write fails, not the write", async () => {
+  expect(
+    await pageWith(() => resetOnArrival(3)).open({ ...OPEN, resetOnWriteFailure: true }),
+  ).toEqual({
     ok: false,
     code: "reset",
     error: "3",
@@ -160,7 +162,23 @@ test("a stream reset before its header write left reports the reset code, not th
 });
 
 test("a failed header write without a reset code stays a write failure", async () => {
-  expect(await pageWith(() => resetOnArrival()).open(OPEN)).toEqual({
+  expect(
+    await pageWith(() => resetOnArrival()).open({ ...OPEN, resetOnWriteFailure: true }),
+  ).toEqual({
+    ok: false,
+    code: "write",
+    error: "Error: NetworkError: The stream was aborted by the remote server",
+  });
+});
+
+test("an early-input open whose writes fail stays a write failure, not the row's reset", async () => {
+  // g2.wt.early-input expects reset 2 after its delayed input. A reset on arrival that fails the
+  // header write must not read as that outcome, since the delayed write never ran.
+  const result = await pageWith(() => resetOnArrival(2)).open({
+    ...OPEN,
+    after: { ms: 10, bytes: [0, 0, 0, 0, 1, 7] },
+  });
+  expect(result).toEqual({
     ok: false,
     code: "write",
     error: "Error: NetworkError: The stream was aborted by the remote server",

@@ -72,6 +72,12 @@ export interface WtPage {
     after?: { ms: number; bytes: number[] };
     /** Sends the open header without its `window` field. */
     omitWindow?: boolean;
+    /**
+     * For a stream the server resets as it arrives (a limit): when the header write fails, report
+     * the readable side's RESET_STREAM code. Off by default, so a failed write elsewhere (the
+     * `after` input of an early-input row) stays a write failure and cannot pass as a reset.
+     */
+    resetOnWriteFailure?: boolean;
   }): Promise<WtOpen>;
   write(id: number, seed: number, length: number): Promise<void>;
   writeText(id: number, text: string): Promise<void>;
@@ -231,7 +237,8 @@ export const pageClient = `(() => {
   }
   // A server that resets a stream as it arrives (a limit) can stop it before the header write left
   // the browser. Chromium then rejects that write with a generic abort and no code; the server's
-  // code is on the readable side's RESET_STREAM, so that is the outcome when it is there.
+  // code is on the readable side's RESET_STREAM. Only opens that ask (resetOnWriteFailure) take
+  // that code as the outcome.
   async function writeFailure(reader, error) {
     const read = await Promise.race([
       reader.read().then(() => null, (e) => (e && typeof e === "object" && "streamErrorCode" in e ? e.streamErrorCode : null)),
@@ -262,7 +269,10 @@ export const pageClient = `(() => {
       else if (o.merged) await writer.write(concat(header, Uint8Array.from(o.merged)));
       else await writer.write(header);
       if (o.after) { await new Promise((r) => setTimeout(r, o.after.ms)); await writer.write(Uint8Array.from(o.after.bytes)); }
-    } catch (e) { return writeFailure(reader, e); }
+    } catch (e) {
+      if (o.resetOnWriteFailure) return writeFailure(reader, e);
+      return { ok: false, code: "write", error: String(e) };
+    }
     let buffer = new Uint8Array();
     const code = (e) => (e && typeof e === "object" && "streamErrorCode" in e ? e.streamErrorCode : null);
     try {
