@@ -68,6 +68,7 @@ async function runClosedWorkerRound(
         catalog!,
         targetId!,
         500,
+        false,
       ),
     [catalogName, id],
   );
@@ -77,11 +78,8 @@ async function runClosedWorkerRound(
   );
   assert(!outcome.listedAfterRemove, "Deleted workspace remained visible in list()");
   if (outcome.status !== "queued") return;
-  assert(outcome.lockHeldImmediately, "Queued removal did not keep exclusive lock held");
-  assert(
-    outcome.concurrentRemoveErrno === Errno.EBUSY,
-    `Expected EBUSY on concurrent remove, got ${outcome.concurrentRemoveErrno}`,
-  );
+  // Firefox can finish the closed-page deletion right after returning `queued`, so only assert
+  // final settlement here; deterministic lock-held/EBUSY checks live in the dangling-IDB case.
   const settled = await deleter.evaluate(
     ([targetId]) =>
       (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.awaitQueuedSettled(targetId!),
@@ -128,6 +126,7 @@ async function verifyDanglingIdbConnectionQueuesAndSettles(
           catalog!,
           targetId!,
           250,
+          true,
         ),
       [catalogName, id],
     );

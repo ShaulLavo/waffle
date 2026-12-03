@@ -364,3 +364,38 @@ test("export and import round-trip a workspace and clean up a failed import draf
   expect(Array.from(idb.databases.keys()).toSorted()).toEqual(databases);
   expect((await api.list()).map((info) => info.name).toSorted()).toEqual(["copy", "source"]);
 });
+
+test("queued failed import cleanup removes the draft catalog row once deletion settles", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  const stalledDeletes = new Map<string, () => void>();
+  idb.onDelete = (name, _request, finish) => {
+    if (name.startsWith("waffle-diskfs-") && !stalledDeletes.has(name)) {
+      stalledDeletes.set(name, finish);
+      return;
+    }
+    finish();
+  };
+
+  const garbage = new Blob([new Uint8Array([1, 2, 3, 4])]).stream();
+  await rejection(api.import(garbage, { name: "stalled-draft" }));
+  expect(stalledDeletes.size).toBe(1);
+  const [disk, finishDelete] = Array.from(stalledDeletes.entries())[0]!;
+  const draftId = disk.slice("waffle-diskfs-".length);
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(true);
+  expect(await api.list()).toEqual([]);
+
+  idb.onDelete = undefined;
+  finishDelete();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (
+      !locks.held(`waffle-diskfs-lock-${draftId}`) &&
+      !idb.databases.get(CATALOG)?.row("workspaces", draftId)
+    ) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
+  expect(idb.databases.has(disk)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", draftId)).toBeUndefined();
+});

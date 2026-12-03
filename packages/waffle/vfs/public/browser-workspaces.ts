@@ -108,15 +108,26 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
 }
 
 /** Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name. */
-function tryLockWorkspace(id: WorkspaceId): Promise<() => void> {
-  return new Promise((resolve, reject) => {
-    navigator.locks
-      .request(workspaceLockName(id), { mode: "exclusive", ifAvailable: true }, (lock) => {
-        if (!lock) return reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
-        return new Promise<void>((release) => resolve(release));
-      })
-      .catch(reject);
-  });
+function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
+  const acquired = Promise.withResolvers<() => Promise<void>>();
+  const released = Promise.withResolvers<void>();
+  const done = navigator.locks.request(
+    workspaceLockName(id),
+    { mode: "exclusive", ifAvailable: true },
+    (lock) => {
+      if (!lock) {
+        acquired.reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
+        return;
+      }
+      acquired.resolve(() => {
+        released.resolve();
+        return done.then(() => undefined);
+      });
+      return released.promise;
+    },
+  );
+  void done.catch(acquired.reject);
+  return acquired.promise;
 }
 
 /** Probe whether an exclusive owner holds `id`; shared probes never conflict with each other. */
@@ -310,12 +321,12 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   const removalBackend: TombstoneRemovalBackend = {
     async openExclusiveExisting(id) {
       const release = await tryLockWorkspace(id);
-      const row = await catalog.get(id).catch((error: unknown) => {
-        release();
+      const row = await catalog.get(id).catch(async (error: unknown) => {
+        await release();
         throw error;
       });
       if (!row) {
-        release();
+        await release();
         throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       }
       let slots = row.slots ?? (["active", "active"] as const);
@@ -333,7 +344,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
             ...(context?.onBlocked ? { onBlocked: context.onBlocked } : {}),
             timeoutMs: context?.timeoutMs ?? deleteTimeoutMs,
           }),
-        closeRetainingAnchor: async () => release(),
+        closeRetainingAnchor: () => release(),
       };
     },
   };

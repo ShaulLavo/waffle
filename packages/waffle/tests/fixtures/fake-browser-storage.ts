@@ -239,8 +239,8 @@ export class FakeLocks {
         options.signal?.removeEventListener("abort", abandon);
         void Promise.resolve()
           .then(() => callback({ name }))
-          .then(resolve, reject)
-          .finally(() => this.release(name));
+          .finally(() => this.release(name))
+          .then(resolve, reject);
       };
       // An aborted waiting request leaves the queue and rejects with the signal's reason.
       const abandon = (): void => {

@@ -11,6 +11,7 @@ export interface DeletePageApi {
     catalogName: string,
     id: string,
     timeoutMs: number,
+    probeConcurrentBusy: boolean,
   ): Promise<{
     readonly status: "deleted" | "queued";
     readonly lockHeldImmediately: boolean;
@@ -96,7 +97,7 @@ const pageApi: DeletePageApi = {
     throw new Error(`Timed out waiting for lock waffle-diskfs-lock-${id} to release`);
   },
 
-  async removeAndInspect(catalogName, id, timeoutMs) {
+  async removeAndInspect(catalogName, id, timeoutMs, probeConcurrentBusy) {
     const api = apiFor(catalogName);
     const result = await api.remove(id, { timeoutMs });
     if (result.status === "queued") queuedSettled.set(id, result.settled);
@@ -104,7 +105,9 @@ const pageApi: DeletePageApi = {
     const listedAfterRemove = (await api.list()).some((entry) => entry.id === id);
     const inspectErrno = await captureErrno(api.inspect(id));
     const concurrentRemoveErrno =
-      result.status === "queued" ? await captureErrno(api.remove(id, { timeoutMs: 50 })) : null;
+      probeConcurrentBusy && result.status === "queued"
+        ? await captureErrno(api.remove(id, { timeoutMs: 50 }))
+        : null;
     if (inspectErrno !== Errno.ENOENT) {
       throw new Error(`Expected ENOENT (${Errno.ENOENT}) from inspect, got ${inspectErrno}`);
     }
