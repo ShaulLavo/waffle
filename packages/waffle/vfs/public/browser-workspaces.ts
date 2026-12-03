@@ -435,8 +435,8 @@ const browserApi = (): WorkspacesApi => (defaultApi ??= createBrowserWorkspacesA
 /** The page's workspaces. Nothing touches IndexedDB, locks or channels until the first call. */
 export const workspaces: WorkspacesApi = {
   create: (options) => browserApi().create(options),
-  list: () => browserApi().list(),
-  inspect: (id) => browserApi().inspect(id),
+  list: (options) => browserApi().list(options),
+  inspect: (id, options) => browserApi().inspect(id, options),
   setMetadata: (id, metadata, options) => browserApi().setMetadata(id, metadata, options),
   open: (id, options) => browserApi().open(id, options),
   requestTakeover: (id, options) => browserApi().requestTakeover(id, options),

@@ -22,6 +22,7 @@ import type {
   WorkspaceInfo,
   WorkspaceListing,
   WorkspaceMetadata,
+  WorkspaceReadOptions,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
@@ -92,8 +93,8 @@ export interface WorkspacesBackendDeps {
 
 /**
  * Create the standalone `@waffle-os/runtime/workspaces` API surface (Spec §12).
- * - `list()` and `inspect(id)` read the catalog and who holds each workspace, and never open disk
- *   handles or take a lease.
+ * - `list()` and `inspect(id)` read the catalog, and who holds each workspace only when asked for
+ *   `liveness`. They never open disk handles or take a lease.
  * - `open(id)` reuses the same engine under the exclusive volume lease and honors `signal`.
  * - `export()` and `import()` dynamically load `../archive/index.js` on demand, release leases
  *   on every failure path, spill paged maps to driver-backed unlinked storage, and clean up
@@ -225,19 +226,20 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       );
     },
 
-    // Lock state is read only once there is a workspace to report on: a lock query can disturb
-    // other pages (Chromium evicts lock holders from the back/forward cache), so an empty catalog
-    // or a missing id never asks.
-    async list(): Promise<readonly WorkspaceListing[]> {
+    // Lock state is read only when the caller asks, and only once there is a workspace to report
+    // on: a lock query can disturb other pages (Chromium evicts lock holders from the
+    // back/forward cache), so a plain read, an empty catalog and a missing id never ask.
+    async list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]> {
       const records = await deps.catalog.listRecords();
-      if (records.length === 0) return [];
+      if (!options?.liveness || records.length === 0) return records;
       const held = await heldElsewhere();
       return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
     },
 
-    async inspect(id: WorkspaceId): Promise<WorkspaceListing> {
+    async inspect(id: WorkspaceId, options?: WorkspaceReadOptions): Promise<WorkspaceListing> {
       const record = await deps.catalog.getRecord(id);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+      if (!options?.liveness) return record;
       return { ...record, openElsewhere: (await heldElsewhere()).has(id) };
     },
 

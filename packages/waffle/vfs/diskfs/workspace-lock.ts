@@ -15,11 +15,19 @@ export function hasWebLocks(): boolean {
 
 /**
  * Every workspace an owner of this origin holds exclusively now. A shared hold is a probe asking
- * whether the workspace is free, never an owner. Requests no lock.
+ * whether the workspace is free, never an owner. Requests no lock. A query the browser denies
+ * fails `EACCES`, any other failure `EIO`.
  */
 export async function heldWorkspaceLocks(): Promise<ReadonlySet<string>> {
   if (!hasWebLocks()) return new Set();
-  const { held = [] } = await navigator.locks.query();
+  let snapshot: LockManagerSnapshot;
+  try {
+    snapshot = await navigator.locks.query();
+  } catch (error) {
+    const denied = error instanceof DOMException && error.name === "SecurityError";
+    throw new VfsErrnoError(denied ? Errno.EACCES : Errno.EIO, `Web Locks query failed: ${error}`);
+  }
+  const { held = [] } = snapshot;
   return new Set(
     held.flatMap((lock) =>
       lock.mode === "exclusive" && lock.name?.startsWith(WORKSPACE_LOCK_PREFIX)

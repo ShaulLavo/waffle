@@ -45,15 +45,15 @@ test("metadata is set and read from the catalog without opening the workspace", 
   const created = await api.create({ name: "app", metadata: { title: "Notes", pinned: true } });
   expect(created).toMatchObject({ metadata: { title: "Notes", pinned: true }, metadataVersion: 1 });
   const before = storageTouches();
-  expect(await api.list()).toEqual([{ ...created, openElsewhere: false }]);
+  expect(await api.list()).toEqual([created]);
   const updated = await api.setMetadata(created.id, { title: "Notes", tags: ["a", "b"] });
   expect(updated).toEqual({
     ...created,
     metadata: { title: "Notes", tags: ["a", "b"] },
     metadataVersion: 2,
   });
-  expect(await api.inspect(created.id)).toEqual({ ...updated, openElsewhere: false });
-  expect(await api.list()).toEqual([{ ...updated, openElsewhere: false }]);
+  expect(await api.inspect(created.id)).toEqual(updated);
+  expect(await api.list()).toEqual([updated]);
   expect(storageTouches()).toEqual(before);
 });
 

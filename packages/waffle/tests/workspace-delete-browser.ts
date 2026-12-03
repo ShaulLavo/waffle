@@ -90,9 +90,11 @@ const pageApi: DeletePageApi = {
   },
 
   async openElsewhere(id) {
-    const listed = (await api.list()).find((entry) => entry.id === id);
+    const liveness = { liveness: true };
+    const listed = (await api.list(liveness)).find((entry) => entry.id === id);
     if (!listed) throw new Error(`Workspace ${id} is not listed`);
-    return { listed: listed.openElsewhere, inspected: (await api.inspect(id)).openElsewhere };
+    const inspected = await api.inspect(id, liveness);
+    return { listed: listed.openElsewhere === true, inspected: inspected.openElsewhere === true };
   },
 
   async mountRemoved(id) {

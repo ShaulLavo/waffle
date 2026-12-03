@@ -18,9 +18,11 @@ afterEach(() => {
   storage.restore();
 });
 
-async function openElsewhere(api: WorkspacesApi, id: string): Promise<boolean> {
-  const listed = (await api.list()).find((entry) => entry.id === id);
-  const inspected = await api.inspect(id);
+const liveness = { liveness: true } as const;
+
+async function openElsewhere(api: WorkspacesApi, id: string): Promise<boolean | undefined> {
+  const listed = (await api.list(liveness)).find((entry) => entry.id === id);
+  const inspected = await api.inspect(id, liveness);
   expect(listed?.openElsewhere).toBe(inspected.openElsewhere);
   return inspected.openElsewhere;
 }
@@ -63,7 +65,7 @@ test("list reports a workspace a runtime has mounted until it is disposed", asyn
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
   await runtime.filesystem.ready();
-  const listed = await landing.list();
+  const listed = await landing.list(liveness);
   expect(Object.fromEntries(listed.map((entry) => [entry.name, entry.openElsewhere]))).toEqual({
     mounted: true,
     idle: false,
@@ -94,17 +96,43 @@ test("a shared probe of an idle workspace never counts as an owner", async () =>
   await session.close();
 });
 
-test("an empty catalog and a missing id never query the lock manager", async () => {
+test("a plain read never touches Web Locks; only a liveness read of a present row queries", async () => {
   const api = createBrowserWorkspacesApi();
-  expect(await api.list()).toEqual([]);
-  const missing = await api.inspect(crypto.randomUUID()).then(
+  const { id } = await api.create({ name: "present" });
+  const requests = storage.locks.requested.length;
+  const listed = await api.list();
+  const inspected = await api.inspect(id);
+  // A catalog read of an idle workspace leaves every other page's locks alone.
+  expect(storage.locks.queries).toBe(0);
+  expect(storage.locks.requested.length).toBe(requests);
+  expect(listed.map((entry) => "openElsewhere" in entry)).toEqual([false]);
+  expect("openElsewhere" in inspected).toBe(false);
+  const missing = await api.inspect(crypto.randomUUID(), liveness).then(
     () => undefined,
     (error: unknown) => error,
   );
   expect(missing).toMatchObject({ errno: Errno.ENOENT });
   expect(storage.locks.queries).toBe(0);
-  const { id } = await api.create({ name: "present" });
-  await api.list();
-  await api.inspect(id);
+  await api.list(liveness);
+  await api.inspect(id, liveness);
   expect(storage.locks.queries).toBe(2);
 });
+
+test("a lock query the browser denies fails EACCES, and any other failure EIO", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "present" });
+  let failure = new DOMException("denied", "SecurityError");
+  storage.locks.query = () => Promise.reject(failure);
+  expect(await rejection(api.list(liveness))).toMatchObject({ errno: Errno.EACCES });
+  expect(await rejection(api.inspect(id, liveness))).toMatchObject({ errno: Errno.EACCES });
+  failure = new DOMException("broken", "UnknownError");
+  expect(await rejection(api.list(liveness))).toMatchObject({ errno: Errno.EIO });
+  expect(await rejection(api.inspect(id, liveness))).toMatchObject({ errno: Errno.EIO });
+});
+
+function rejection(work: Promise<unknown>): Promise<unknown> {
+  return work.then(
+    () => new Error("expected a rejection"),
+    (error: unknown) => error,
+  );
+}

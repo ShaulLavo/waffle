@@ -31,7 +31,7 @@ and removal backend.
 | Method                     | What it does                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
-| `list()`, `inspect(id)`    | Read the catalog and report `openElsewhere`. They open no storage and take no lock.               |
+| `list()`, `inspect(id)`    | Read the catalog only. With `{ liveness: true }` they also report `openElsewhere`.                |
 | `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
@@ -46,14 +46,15 @@ lease free; call `open` to take it. `remove` needs the optional removal backend 
 
 ## Open elsewhere
 
-Each entry `list()` and `inspect()` return carries `openElsewhere`: whether another owner holds the
-workspace's lock right now, such as a runtime in another tab or this page's own runtime. Sessions
-and exports the same workspaces API object holds do not count. Waffle reads this with
-`navigator.locks.query()`, so a landing page can show "open in another tab" without knowing
-Waffle's lock names. Only an exclusive hold counts: a takeover's shared probe is not an owner. An
-empty catalog or a missing id never queries, since a query can evict other pages from Chromium's
-back/forward cache. It is a snapshot for display: the owner may let go a moment later, and
-`open()` with its `EBUSY` decides who owns the workspace.
+`list({ liveness: true })` and `inspect(id, { liveness: true })` add `openElsewhere` to each entry:
+whether another owner holds the workspace's lock right now, such as a runtime in another tab or
+this page's own runtime. Sessions and exports the same workspaces API object holds do not count.
+Only an exclusive hold counts: a takeover's shared probe is not an owner. Waffle reads this with
+`navigator.locks.query()`, and in Chromium a query evicts every page of the origin that holds a
+Web Lock from the back/forward cache. That is why a plain `list()` or `inspect()` never touches
+Web Locks, and an empty catalog or a missing id never queries even when asked. A denied query
+fails with `EACCES`, any other failure with `EIO`. The answer is a snapshot for display: the owner
+may let go a moment later, and `open()` with its `EBUSY` decides who owns the workspace.
 
 ## App metadata
 

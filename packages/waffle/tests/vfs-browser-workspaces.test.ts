@@ -116,8 +116,8 @@ test("create formats an IndexedDB volume and list/inspect read only the catalog"
 
   const opens = diskOpens();
   const lockRequests = locks.requested.length;
-  expect(await api.list()).toEqual([{ ...info, openElsewhere: false }]);
-  expect(await api.inspect(info.id)).toEqual({ ...info, openElsewhere: false });
+  expect(await api.list()).toEqual([info]);
+  expect(await api.inspect(info.id)).toEqual(info);
   expectErrno(await rejection(api.inspect(crypto.randomUUID())), Errno.ENOENT);
   expect(diskOpens()).toBe(opens);
   expect(locks.requested.length).toBe(lockRequests);
@@ -254,7 +254,7 @@ test("remove deletes the volume database and keeps a tombstone anchor", async ()
 
   expect(await api.remove(id)).toEqual({ status: "deleted" });
   expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
-  expect(await api.list()).toEqual([{ ...keep, openElsewhere: false }]);
+  expect(await api.list()).toEqual([keep]);
   expectErrno(await rejection(api.inspect(id)), Errno.ENOENT);
   expectErrno(await rejection(api.open(id)), Errno.ENOENT);
   expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
