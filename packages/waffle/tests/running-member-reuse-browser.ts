@@ -41,6 +41,8 @@ interface BusyRepetition {
   readonly reusedBeforeProof: boolean;
   /** The owner reported the chunk as quarantined right after release. */
   readonly quarantined: boolean;
+  /** The group's memory grew after terminate(), which `commitSpare` exists to rule out. */
+  readonly grewAfterTerminate: boolean;
   /** Owner proved exit (acquired the exit lock), ms after terminate(); absent by the cap. */
   readonly provenMs?: number;
   /** After proof the keeper got the chunk back. */
@@ -59,6 +61,8 @@ interface ParkedRepetition {
 }
 
 const WORDS_PER_PAGE = PAGE_BYTES / 4;
+/** An anchor, the terminated member and a keeper. */
+const MEMBER_SLOTS = 3;
 const now = () => performance.now();
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -142,7 +146,8 @@ async function awaitParked(reply: SharedArrayBuffer): Promise<void> {
 /**
  * One group per repetition: an anchor keeps it alive, the terminated member works on its
  * chunk, and a keeper grows. The group has room for one spare chunk, so a correct owner can
- * serve the keeper without reusing the terminated member's chunk.
+ * serve the keeper without reusing the terminated member's chunk. The busy case commits that
+ * chunk before its worker starts.
  */
 class Repeat {
   private readonly groups: MemoryGroups;
@@ -153,7 +158,7 @@ class Repeat {
 
   constructor(pages: number) {
     // WebKit reserves the declared maximum up front, so keep it small.
-    this.groups = new MemoryGroups({ maximumPages: 1 + 2 * pages, members: 3 });
+    this.groups = new MemoryGroups({ maximumPages: 1 + 2 * pages, members: MEMBER_SLOTS });
     this.anchor = this.groups.admit(1, "running-member", "new");
     const launched = this.anchor.launch();
     launched.request.port.close();
@@ -180,6 +185,21 @@ class Repeat {
         lease.stopped();
       },
     };
+  }
+
+  /**
+   * Leaves `pages` committed and free, so a later grow is served from them without
+   * `memory.grow`: the anchor creates a page-aligned region and detaches it, which returns its
+   * pages at once and takes no lease, so no exit lock. WebKit before 327337@main segfaults when
+   * a shared memory grows while a terminated worker's heap is being destroyed
+   * (https://bugs.webkit.org/show_bug.cgi?id=330591).
+   */
+  commitSpare(pages: number): void {
+    const bytes = pages * PAGE_BYTES;
+    const [created, handle] = this.owner.request(this.anchor, GroupOp.CREATE, bytes, PAGE_BYTES);
+    if (created !== 0) throw new Error(`spare region create failed: ${created}`);
+    const [detached] = this.owner.request(this.anchor, GroupOp.DETACH, handle);
+    if (detached !== 0) throw new Error(`spare region detach failed: ${detached}`);
   }
 
   exiting() {
@@ -229,6 +249,8 @@ async function busyRepetition(
   let worker: Worker | undefined;
   try {
     const page = busy.grow(pages);
+    group.commitSpare(pages);
+    const committed = group.memory.buffer.byteLength;
     const beat = new Int32Array(group.memory.buffer, page * PAGE_BYTES, 1);
     const interrupt = options.polling ? new SharedArrayBuffer(4) : undefined;
     const started = startWorker({
@@ -267,6 +289,7 @@ async function busyRepetition(
       timing,
       reusedBeforeProof: early === page || (provenMs === undefined && late === page),
       quarantined: held.exiting === 1 && held.quarantinedBytes === pages * PAGE_BYTES,
+      grewAfterTerminate: group.memory.buffer.byteLength !== committed,
       provenMs,
       reusedAfterProof: provenMs !== undefined && late === page,
       hitAtMs,
@@ -327,6 +350,12 @@ async function parkedRepetition(
   }
 }
 
+/** Names of every Web Lock held or awaited in this origin. */
+async function lockNames(): Promise<string[]> {
+  const { held = [], pending = [] } = await navigator.locks.query();
+  return held.concat(pending).map((lock) => lock.name!);
+}
+
 const round = (value: number) => Math.round(value * 100) / 100;
 function spread(values: readonly number[]) {
   if (!values.length) return { median: 0, max: 0 };
@@ -344,9 +373,13 @@ const count = <T>(results: readonly T[], test: (result: T) => boolean) =>
  */
 export async function runningMemberReuse(options: RunningMemberOptions) {
   const module = new WebAssembly.Module(runningMemberModule(options.polling));
-  const results: BusyRepetition[] = [];
-  for (let index = 0; index < options.repetitions; index++)
-    results.push(await busyRepetition(module, options, index));
+  const results: (BusyRepetition & { readonly locksLeft: number })[] = [];
+  for (let index = 0; index < options.repetitions; index++) {
+    const before = new Set(await lockNames());
+    const result = await busyRepetition(module, options, index);
+    const left = new Set((await lockNames()).filter((name) => !before.has(name)));
+    results.push({ ...result, locksLeft: left.size });
+  }
   const proven = results.flatMap((result) =>
     result.provenMs === undefined ? [] : [result.provenMs],
   );
@@ -356,6 +389,9 @@ export async function runningMemberReuse(options: RunningMemberOptions) {
     runs: results.length,
     reusedBeforeProof: count(results, (result) => result.reusedBeforeProof),
     notQuarantined: count(results, (result) => !result.quarantined),
+    grewAfterTerminate: count(results, (result) => result.grewAfterTerminate),
+    // The owner may keep one exit lock per member slot; setting up a case must not add more.
+    extraLocks: count(results, (result) => result.locksLeft > MEMBER_SLOTS),
     hits: count(results, (result) => result.hitAtMs !== undefined),
     proven: proven.length,
     reusedAfterProof: count(results, (result) => result.reusedAfterProof),

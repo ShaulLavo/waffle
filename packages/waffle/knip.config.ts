@@ -89,6 +89,9 @@ export default {
         "tests/fixtures/wait-async-{waiter,notifier}.ts",
         // Process start states test (scripts/test-browser.ts). Its runner bundles the page.
         "tests/process-start-browser{,-runner}.ts",
+        // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
+        "tests/fast-exit-browser{,-runner}.ts",
+        "tests/fixtures/fast-exit-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",
@@ -109,6 +112,7 @@ export default {
         "tests/fixtures/gpu/qualification-worker.ts",
         "tests/fixtures/gpu/measurement-{page,worker,runtime,desktop}.ts",
         "tests/installer-symlinks-metadata-types.ts",
+        "tests/fixtures/public-vfs-consumer.ts",
         "tests/fixtures/interrupt-dom-consumer.ts",
         "scripts/browser-supervisor.ts",
         "scripts/threads-fixture-producer.test.ts",

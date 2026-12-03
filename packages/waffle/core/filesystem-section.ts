@@ -7,6 +7,7 @@ import {
   typedArrayLength,
 } from "../proc/intrinsics/core.ts";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
+import { claimBootstrap } from "./control/bootstrap-claim.ts";
 
 // Must match vfs/transport/lane-layout.ts. Core imports only vfs types, never vfs runtime code.
 const LANE_WORD_STATE = 0;
@@ -40,6 +41,9 @@ export class FilesystemSection {
     connection: VfsIdentity,
     private readonly revoked: () => boolean = () => isRevoked(connection),
   ) {
+    // A bootstrap's own identity admits nothing once the broker retired its Worker image.
+    if (!claimBootstrap(connection))
+      throw new FilesystemError(11, "Filesystem image was retired before it started");
     this.cells = new Int32ArrayConstructor(connection.sections);
   }
   enter(): void {

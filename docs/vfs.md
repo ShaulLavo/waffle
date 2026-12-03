@@ -94,12 +94,13 @@ test process, joined by a `MessageChannel`, so Bun and Node unit tests get the s
 filesystems, handles, watches and errno codes as a runtime, with no browser or Worker.
 
 ```ts
+import { Errno } from "@waffle-os/runtime";
 import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
 
 const fs = await createTestFilesystem({ storage: "disk" });
 const project = await fs.root("/");
 await project.mkdir("src");
-await project.mkdir("src").catch((error) => error.errno); // 17 (EEXIST)
+await project.mkdir("src").catch((error) => error.errno === Errno.EEXIST); // true
 await fs.dispose();
 ```
 

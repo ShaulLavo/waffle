@@ -268,3 +268,44 @@ test.each(["confirmed", "failed"])(
     }
   },
 );
+
+/** Runs the driver's page function in this process, standing in for the page's main world. */
+function localPage(answers: unknown[]) {
+  return {
+    async evaluate(pageFunction: (script: string) => unknown, script: string) {
+      const answer = await pageFunction(script);
+      answers.push(answer);
+      return answer;
+    },
+  };
+}
+
+test("script answers cross Playwright as one JSON string with WebDriver value semantics", async () => {
+  const driver = new PlaywrightDriver("chromium", "/unused/script-transport");
+  const answers: unknown[] = [];
+  Reflect.set(driver, "page", localPage(answers));
+  const signal = new AbortController().signal;
+  expect(
+    await driver.script(
+      "return Promise.resolve({kept: 1, dropped: undefined, nan: NaN, list: [undefined, 2]});",
+      signal,
+    ),
+  ).toEqual({ kept: 1, nan: null, list: [null, 2] });
+  expect(await driver.script("const unused = 1;", signal)).toBeUndefined();
+  const large = await driver.script("return Array.from({length:196608},(_,i)=>i%251);", signal);
+  expect(Array.isArray(large) && large.length === 196608 && large[196607] === 196607 % 251).toBe(
+    true,
+  );
+  expect(answers.every((answer) => typeof answer === "string")).toBe(true);
+  expect(driver.uncertain).toBe(false);
+});
+
+test.each([
+  ["oversized", "return 'x'.repeat(4 * 1024 * 1024);", /exceeds 4 MiB/],
+  ["cyclic", "const value = {}; value.self = value; return value;", /cyclic|circular/i],
+])("a %s script answer fails and marks the driver uncertain", async (_, source, message) => {
+  const driver = new PlaywrightDriver("chromium", "/unused/script-transport");
+  Reflect.set(driver, "page", localPage([]));
+  await expect(driver.script(source, new AbortController().signal)).rejects.toThrow(message);
+  expect(driver.uncertain).toBe(true);
+});
