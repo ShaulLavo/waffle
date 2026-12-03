@@ -65,6 +65,8 @@ for (const forced of [false, true])
 import {writeFileSync} from "node:fs";
 import {chromium} from ${JSON.stringify(dependencies)};
 import {closeBrowserResources} from ${JSON.stringify(control)};
+// The launcher runs this suite once per engine; only the Chromium copy owns the probe files.
+if (!process.argv.includes("chromium")) process.exit(0);
 const contexts = new Set(), browsers = new Set();
 const owner = {creation: chromium.launch({headless:true}), stopped:false}; browsers.add(owner);
 let cleaning;

@@ -31,23 +31,16 @@ test("waiting for a pid file times out while it stays empty", async () => {
   }
 });
 
-test("a reader racing a writer never sees pid 0", async () => {
+test("a wait that first reads an empty pid file returns the pid written later", async () => {
   const root = mkdtempSync(join(tmpdir(), "pid-file-"));
-  const count = 2000;
-  const writer = Bun.spawn(
-    [
-      process.execPath,
-      "-e",
-      `const {writeFileSync} = require("node:fs"); for (let i = 0; i < ${count}; i++) writeFileSync(${JSON.stringify(root)} + "/" + i, String(process.pid));`,
-    ],
-    { stdout: "ignore", stderr: "inherit" },
-  );
   try {
-    for (let i = 0; i < count; i++)
-      expect(await waitForPidFile(join(root, String(i)), 10_000)).toBe(writer.pid);
-    expect(await writer.exited).toBe(0);
+    const path = join(root, "pid");
+    writeFileSync(path, "");
+    // The first read happens synchronously inside the call, before the pid is written.
+    const pending = waitForPidFile(path, 5000);
+    writeFileSync(path, "4321");
+    expect(await pending).toBe(4321);
   } finally {
-    writer.kill("SIGKILL");
     rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+});

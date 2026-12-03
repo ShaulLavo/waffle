@@ -17,6 +17,12 @@ const scratch = mkdtempSync(join(tmpdir(), "relay-eof-"));
 const oldPath = process.env.PATH;
 const errors: unknown[] = [];
 let childPid: number | undefined;
+/** The recorded child pid, or undefined while the file is missing or empty. */
+function recordedPid(path: string): number | undefined {
+  // An empty file reads as 0, and signalling pid 0 reaches this fixture's own process group.
+  const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+}
 async function mustReject(promise: Promise<unknown>, label: string) {
   const timeout = Symbol("unsettled");
   const resolved = Symbol("resolved");
@@ -136,6 +142,15 @@ try {
     );
   });
   await control(async () => {
+    const empty = join(scratch, "empty.pid");
+    writeFileSync(empty, "");
+    const requested: number[] = [];
+    const pid = recordedPid(empty);
+    if (pid !== undefined) requested.push(pid);
+    assert.deepEqual(requested, [], "an empty pid file must not request a signal");
+    console.log("PASS empty pid file requests no signal");
+  });
+  await control(async () => {
     const bin = join(scratch, "bin");
     mkdirSync(bin);
     const pidFile = join(scratch, "tar.pid");
@@ -152,9 +167,7 @@ try {
       );
     } finally {
       process.env.PATH = oldPath;
-      // An empty file reads as 0, and signalling pid 0 reaches this fixture's own process group.
-      const recorded = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
-      if (Number.isSafeInteger(recorded) && recorded > 1) childPid = recorded;
+      childPid = recordedPid(pidFile);
     }
     assert.ok(childPid);
     assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
