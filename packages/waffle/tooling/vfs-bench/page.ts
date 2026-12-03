@@ -137,6 +137,10 @@ async function dataSession(guest: Guest, request: BenchRequest): Promise<Workloa
   return samples;
 }
 
+/**
+ * The runner imports this from the served page bundle and calls it in the page.
+ * @browserEntry
+ */
 export async function runVfsBench(request: BenchRequest): Promise<WorkloadSample[]> {
   const guest = new Guest();
   try {
