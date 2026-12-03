@@ -62,7 +62,6 @@ import {
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
   type RemoteValue,
 } from "./protocol.js";
 import { RemoteObjectTable } from "./remote-objects.js";
@@ -309,9 +308,10 @@ export class VfsKernelWorkerHost {
         return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
       case "mountRemove":
         await this.unmountById(req.mountId, req.detach ?? false);
-        return ok(req.id, this.withMounts(undefined));
+        return ok(req.id, this.engine.listMounts());
       case "viewPort":
-        return ok(req.id, undefined, await this.openViewPort(req));
+        await this.openViewPort(req);
+        return ok(req.id);
       default:
         return undefined;
     }
@@ -518,8 +518,9 @@ export class VfsKernelWorkerHost {
     return reconcileOperationOnDriver(volume, driver, operation);
   }
 
-  private withMounts<T>(value: T): MountTableResult<T> {
-    return { value, mounts: this.engine.listMounts() };
+  private withMounts(value: MountInfo): readonly MountInfo[] {
+    // The first row is the mutation's result, followed by the current table.
+    return [value].concat(this.engine.listMounts());
   }
 
   private mountSpec(spec: MountSpec): Promise<MountInfo> {
@@ -590,13 +591,13 @@ export class VfsKernelWorkerHost {
   /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
   private async openViewPort(
     req: Extract<KernelWorkerRequest, { readonly type: "viewPort" }>,
-  ): Promise<HandledRequest["onUndelivered"]> {
+  ): Promise<void> {
     const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces };
     if (req.root === undefined) {
       req.port.postMessage({ ...init, hasFs: false });
       return;
     }
-    let discard: HandledRequest["onUndelivered"];
+    let discard: (() => Promise<void>) | undefined;
     let unsentPort: MessagePort | undefined;
     try {
       const internals = this.ownedRoot(req.root);
@@ -622,7 +623,6 @@ export class VfsKernelWorkerHost {
         await this.viewHost.revokeView(viewId);
       };
       req.port.postMessage({ ...init, hasFs: true, fsPort: clientPort }, [clientPort]);
-      return discard;
     } catch (err) {
       unsentPort?.close();
       await discard?.();

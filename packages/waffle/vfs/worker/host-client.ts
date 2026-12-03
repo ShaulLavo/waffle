@@ -29,10 +29,15 @@ import {
   type KernelWorkerNotification,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
   type RemoteObjectRef,
   type RemoteValue,
 } from "./protocol.js";
+import { joinVolumeRows, type VolumePart } from "./volume-rows.js";
+
+type MountMutation = DistributiveOmit<
+  Extract<KernelWorkerRequest, { type: "mountAdd" | "mountBind" | "mountRemove" }>,
+  "id"
+>;
 
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
@@ -143,17 +148,15 @@ export class VfsWorkerHostClient {
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
     }
-    const ready = client
-      .callPaged<MountInfo[]>({ type: "init", config }, appendPage, transfer)
-      .then(
-        (mounts) => {
-          client.mountTable = mounts;
-        },
-        (err: unknown) => {
-          if (ownsWorker) worker.terminate();
-          throw err;
-        },
-      );
+    const ready = client.callVolumeRows<MountInfo>({ type: "init", config }, transfer).then(
+      (mounts) => {
+        client.mountTable = mounts;
+      },
+      (err: unknown) => {
+        if (ownsWorker) worker.terminate();
+        throw err;
+      },
+    );
     return { client, ready };
   }
 
@@ -424,7 +427,7 @@ export class VfsWorkerHostClient {
   }
 
   sync(): Promise<readonly SyncResult[]> {
-    return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
+    return this.callVolumeRows<SyncResult>({ type: "sync" });
   }
 
   /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
@@ -487,7 +490,10 @@ export class VfsWorkerHostClient {
         ...(root !== undefined ? { root } : {}),
       },
       [channel.port1],
-    ).catch(() => channel.port2.close());
+    ).catch((error: unknown) => {
+      // The worker delivers the grant or refusal on the view channel itself.
+      if (!(error instanceof ReplySendError)) channel.port2.close();
+    });
     return channel.port2;
   }
 
@@ -507,21 +513,21 @@ export class VfsWorkerHostClient {
     }
   }
 
-  private async mountCall(body: DistributiveOmit<KernelWorkerRequest, "id">): Promise<MountInfo> {
-    const result = await this.callPaged<MountTableResult<MountInfo> & { mounts: MountInfo[] }>(
-      body,
-      (table, page) => appendPage(table.mounts, page.mounts),
-    ).catch(async (error: unknown) => {
+  private mountCall(body: Exclude<MountMutation, { type: "mountRemove" }>): Promise<MountInfo>;
+  private mountCall(body: Extract<MountMutation, { type: "mountRemove" }>): Promise<void>;
+  private async mountCall(body: MountMutation): Promise<MountInfo | void> {
+    const mounts = await this.callVolumeRows<MountInfo>(body).catch(async (error: unknown) => {
       if (error instanceof ReplySendError) await this.refreshMountTable();
       throw error;
     });
-    this.mountTable = result.mounts;
-    return result.value;
+    const value = body.type === "mountRemove" ? undefined : mounts.shift();
+    this.mountTable = mounts;
+    return value;
   }
 
   private async refreshMountTable(): Promise<void> {
     try {
-      this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      this.mountTable = await this.callVolumeRows<MountInfo>({ type: "mountList" });
     } catch {
       this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
     }
@@ -628,6 +634,14 @@ export class VfsWorkerHostClient {
       args: wire,
     })) as RemoteValue;
     return this.revive(value);
+  }
+
+  private async callVolumeRows<T extends MountInfo | SyncResult>(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    transfer?: Transferable[],
+  ): Promise<T[]> {
+    const parts = await this.callPaged<VolumePart<T>[]>(body, appendPage, transfer);
+    return joinVolumeRows(parts);
   }
 
   private async callPaged<T>(

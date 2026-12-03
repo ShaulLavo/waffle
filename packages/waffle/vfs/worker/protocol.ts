@@ -1,4 +1,4 @@
-import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
+import type { BytePath, CallerContext, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 
@@ -278,12 +278,6 @@ export type KernelWorkerRequest =
   /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
   | { readonly id: number; readonly type: "cancelLockWaits" }
   | { readonly id: number; readonly type: "dispose" };
-
-/** Results that change the namespace carry the new mount table for `MountManager.list()`. */
-export interface MountTableResult<T> {
-  readonly value: T;
-  readonly mounts: readonly MountInfo[];
-}
 
 export interface HostWatchNotification {
   readonly type: "watch-event";

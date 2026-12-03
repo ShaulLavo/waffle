@@ -1,14 +1,19 @@
-import { installVfsKernelWorker } from "../../vfs/worker/kernel-worker.js";
-import type { MountInfo } from "../../vfs/types.js";
+import { installVfsKernelWorker, VfsKernelWorkerHost } from "../../vfs/worker/kernel-worker.js";
+import { FaultingMemoryDisk } from "../../vfs/diskfs/disk.js";
+import type { MountInfo, SyncResult } from "../../vfs/types.js";
 import type {
   Entry,
   KernelWorkerRequest,
   KernelWorkerResponse,
-  MountTableResult,
 } from "../../vfs/worker/protocol.js";
 
 const scope = self as unknown as Parameters<typeof installVfsKernelWorker>[0];
 const failures = new Map<number, "final" | "all">();
+
+// Run the real diskfs mount and reply path without a browser storage dependency.
+Object.defineProperty(VfsKernelWorkerHost.prototype, "openIndexedDbDisk", {
+  value: async () => ({ disk: new FaultingMemoryDisk(), close: async () => {} }),
+});
 
 const worker = {
   onmessage: null as typeof scope.onmessage,
@@ -21,20 +26,22 @@ const worker = {
     if (reply.ok && replyTextUnits(reply.result) > 128 * 1024) {
       throw new DOMException("Injected reply size limit", "DataCloneError");
     }
-    if (reply.ok && replyMountBytes(reply.result) > 256 * 1024) {
-      throw new DOMException("Injected mount table size limit", "DataCloneError");
+    if (reply.ok && replyArrayBytes(reply.result) > 256 * 1024) {
+      throw new DOMException("Injected reply array size limit", "DataCloneError");
     }
     scope.postMessage(message, transfer);
   },
 };
 
-function replyMountBytes(result: unknown): number {
-  const table = result as MountTableResult<unknown> | undefined;
-  const mounts =
-    Array.isArray(result) && result[0]?.at instanceof Uint8Array
-      ? (result as MountInfo[])
-      : table?.mounts;
-  return mounts?.reduce((sum, mount) => sum + mount.at.byteLength, 0) ?? 0;
+function replyArrayBytes(result: unknown): number {
+  if (!Array.isArray(result)) return 0;
+  return (result as (MountInfo | SyncResult | string)[]).reduce((sum, row) => {
+    if (typeof row === "string") return sum + 2 * row.length;
+    if (typeof row !== "object" || row === null) return sum;
+    const pathBytes = "at" in row ? row.at.byteLength : 0;
+    const volumeBytes = "volume" in row ? 2 * (row.volume?.length ?? 0) : 0;
+    return sum + pathBytes + volumeBytes;
+  }, 0);
 }
 installVfsKernelWorker(worker);
 
@@ -45,13 +52,11 @@ scope.onmessage = (event: MessageEvent<KernelWorkerRequest>) => {
   if (request.type === "rootOpen" && request.path === "/ref-leak")
     failures.set(request.id, "final");
   if (request.type === "mountBind" && request.at === "/fail-ack") failures.set(request.id, "final");
+  if (request.type === "viewPort") failures.set(request.id, "final");
   worker.onmessage?.(event);
 };
 
 function replyTextUnits(result: unknown): number {
-  if (Array.isArray(result) && typeof result[0] === "string") {
-    return (result as string[]).reduce((sum, path) => sum + path.length, 0);
-  }
   const entry = result as Entry | undefined;
   if (entry?.kind !== "dir") return 0;
   let units = 0;

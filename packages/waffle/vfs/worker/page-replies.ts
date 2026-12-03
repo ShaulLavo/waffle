@@ -6,8 +6,8 @@ import {
   type EntryMetadata,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
 } from "./protocol.js";
+import { splitVolumeRows } from "./volume-rows.js";
 
 // Charge two bytes per UTF-16 code unit plus room for each entry's metadata and framing.
 // An individual name, symlink target, or listed path fits by construction (NAME_MAX/PATH_MAX).
@@ -78,28 +78,18 @@ function postReply(
       return;
     }
   }
-  if (request.type === "init" || request.type === "mountList") {
-    postPages(post, reply.id, reply.result as readonly MountInfo[], mountBytes, (page) => page);
-    return;
-  }
   if (
+    request.type === "init" ||
+    request.type === "mountList" ||
     request.type === "mountAdd" ||
     request.type === "mountBind" ||
     request.type === "mountRemove"
   ) {
-    const { value, mounts } = reply.result as MountTableResult<MountInfo | undefined>;
-    postPages(
-      post,
-      reply.id,
-      mounts,
-      mountBytes,
-      (page) => ({ value, mounts: page }),
-      value === undefined ? REPLY_BUDGET : REPLY_BUDGET - mountBytes(value) - ENTRY_OVERHEAD,
-    );
+    postVolumePages(post, reply.id, reply.result as readonly MountInfo[], mountBytes);
     return;
   }
   if (request.type === "sync") {
-    postPages(post, reply.id, reply.result as readonly SyncResult[], syncBytes, (page) => page);
+    postVolumePages(post, reply.id, reply.result as readonly SyncResult[], syncBytes);
     return;
   }
   post(reply, transfer);
@@ -117,20 +107,34 @@ function syncBytes(result: SyncResult): number {
   return "volume" in result ? 2 * result.volume.length : 0;
 }
 
+function postVolumePages<T extends MountInfo | SyncResult>(
+  post: PostReply,
+  id: number,
+  rows: readonly T[],
+  rowBytes: (row: T) => number,
+): void {
+  postPages(
+    post,
+    id,
+    splitVolumeRows(rows),
+    (part) => (typeof part === "string" ? 2 * part.length : rowBytes(part)),
+    (page) => page,
+  );
+}
+
 function postPages<T>(
   post: PostReply,
   id: number,
   entries: Iterable<T>,
   entryBytes: (entry: T) => number,
   result: (page: T[]) => unknown,
-  budget = REPLY_BUDGET,
 ): void {
   let page: T[] = [];
   let bytes = 0;
   for (const entry of entries) {
     const cost = ENTRY_OVERHEAD + entryBytes(entry);
-    if (cost > budget) throw new RangeError("Filesystem reply entry exceeds the page limit");
-    if (bytes + cost > budget) {
+    if (cost > REPLY_BUDGET) throw new RangeError("Filesystem reply entry exceeds the page limit");
+    if (bytes + cost > REPLY_BUDGET) {
       post({ id, ok: true, more: true, result: result(page) });
       page = [];
       bytes = 0;

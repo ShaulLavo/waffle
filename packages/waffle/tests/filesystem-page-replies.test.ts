@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Errno } from "../vfs/errno.js";
+import { connectRuntimeView } from "../vfs/public/view.js";
 
 const fixture = new URL("./fixtures/filesystem-reply-worker.ts", import.meta.url);
 const target = "t".repeat(3_800);
@@ -125,6 +126,73 @@ test("a failed bind acknowledgment refreshes the committed mount table before re
     expect(new TextDecoder().decode(mount.at)).toBe("/fail-ack");
     await fs.mounts.unmount(mount.id);
     await source.close();
+  } finally {
+    await fs.dispose();
+  }
+});
+
+test.each([70_000, 140_000])("mounts and sync preserve a %i-character workspace", async (size) => {
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    // With the volume prefix, the two code units of the emoji land in different fragments.
+    const prefix = "w".repeat(65_528);
+    const workspace = `${prefix}🧇${"z".repeat(size - prefix.length - 2)}`;
+    const mount = await fs.mounts.mount({
+      at: "/wide",
+      type: "diskfs",
+      workspace,
+      createMountPoint: true,
+    });
+    expect(mount.volume).toBe(`diskfs:${workspace}`);
+    expect(fs.mounts.list().find(({ id }) => id === mount.id)).toEqual(mount);
+    await fs.writeFile("/wide/present", "visible");
+    expect(await fs.readText("/wide/present")).toBe("visible");
+    expect(await fs.sync()).toContainEqual(expect.objectContaining({ volume: mount.volume }));
+    await fs.mounts.unmount(mount.id);
+  } finally {
+    await fs.dispose();
+  }
+});
+
+test("startup delivers the mount table with a large workspace", async () => {
+  const workspace = "w".repeat(140_000);
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    worker: fixture,
+    mounts: [
+      { at: "/", type: "tmpfs" },
+      { at: "/wide", type: "diskfs", workspace, createMountPoint: true },
+    ],
+  });
+  try {
+    await fs.ready();
+    expect(fs.mounts.list().find(({ type }) => type === "diskfs")?.volume).toBe(
+      `diskfs:${workspace}`,
+    );
+    await fs.writeFile("/wide/present", "visible");
+    expect(await fs.readText("/wide/present")).toBe("visible");
+  } finally {
+    await fs.dispose();
+  }
+});
+
+test("a failed page acknowledgment leaves a delivered RuntimeView readable", async () => {
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    await fs.writeFile("/present", "visible");
+    const root = await fs.root("/");
+    const view = await connectRuntimeView(
+      fs.createViewPort({ filesystem: { root, writable: false } }),
+    );
+    try {
+      await fs.lookup("/");
+      expect(fs.state.status).toBe("ready");
+      const result = await view.filesystem?.readFile("present");
+      expect(new TextDecoder().decode(result?.bytes)).toBe("visible");
+    } finally {
+      view.disconnect();
+      await root.close();
+    }
   } finally {
     await fs.dispose();
   }
