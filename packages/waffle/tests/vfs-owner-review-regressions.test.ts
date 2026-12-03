@@ -1824,6 +1824,30 @@ function scriptedProbe(
  * Answer the next takeover request with `replies` while the requester's free probe is pending,
  * and optional `afterProbe` messages once `probeFree` has returned.
  */
+/** The newer owner's refusal: its flush failed, so it keeps the volume. */
+const nextOwnerBusy = (requestId: string): CoordinationMessage => ({
+  kind: "takeover-busy",
+  requestId,
+  volumeId: "vol",
+  ownerId: "next",
+  refusal: "flush-failed",
+  reason: "flush failed",
+});
+
+/** A release request over `channel` ends in the newer owner's flush-failed decline. */
+async function expectFlushFailedDecline(
+  channel: ConstructorParameters<typeof TakeoverCoordinator>[0],
+  probeFree: Parameters<TakeoverCoordinator["requestRelease"]>[2],
+): Promise<void> {
+  const coordinator = new TakeoverCoordinator(channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+}
+
 function repliesDuringProbe(
   bus: ReturnType<typeof coordinationBus>,
   replies: (requestId: string) => readonly CoordinationMessage[],
@@ -1849,22 +1873,9 @@ test("R7 P2 #2: an explicit decline wins over another owner's release reply", as
       ownerId: "retired",
       receipt: receiptOnWire(4n),
     },
-    {
-      kind: "takeover-busy",
-      requestId,
-      volumeId: "vol",
-      ownerId: "next",
-      refusal: "flush-failed",
-      reason: "flush failed",
-    },
+    nextOwnerBusy(requestId),
   ]);
-  const coordinator = new TakeoverCoordinator(bus.channel);
-  const declined = await rejection(
-    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
-  );
-  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
-  expect(declined).toMatchObject({ reason: "flush-failed" });
-  coordinator.close();
+  await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
 test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's receipt", async () => {
@@ -1906,22 +1917,9 @@ const retiredBeforeNext = (requestId: string): readonly CoordinationMessage[] =>
 test("R8 P2: an earlier release reply waits for an acknowledging owner's later decline", async () => {
   const bus = coordinationBus();
   const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
-    {
-      kind: "takeover-busy",
-      requestId,
-      volumeId: "vol",
-      ownerId: "next",
-      refusal: "flush-failed",
-      reason: "flush failed",
-    },
+    nextOwnerBusy(requestId),
   ]);
-  const coordinator = new TakeoverCoordinator(bus.channel);
-  const declined = await rejection(
-    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
-  );
-  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
-  expect(declined).toMatchObject({ reason: "flush-failed" });
-  coordinator.close();
+  await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
 test("R8 P2: an earlier release reply waits for an acknowledging owner's newer receipt", async () => {
@@ -2114,23 +2112,8 @@ function staleBeforeBusyProbe(
 
 test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
   const bus = coordinationBus();
-  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
-    {
-      kind: "takeover-busy",
-      requestId,
-      volumeId: "vol",
-      ownerId: "next",
-      refusal: "flush-failed",
-      reason: "flush failed",
-    },
-  ]);
-  const coordinator = new TakeoverCoordinator(bus.channel);
-  const declined = await rejection(
-    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
-  );
-  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
-  expect(declined).toMatchObject({ reason: "flush-failed" });
-  coordinator.close();
+  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [nextOwnerBusy(requestId)]);
+  await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
 test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (newer receipt)", async () => {
