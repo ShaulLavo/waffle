@@ -52,6 +52,7 @@ class FakeRequest<T = unknown> {
   transaction: { abort(): void } | null = null;
   onsuccess: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  onblocked: (() => void) | null = null;
   onupgradeneeded: (() => void) | null = null;
 }
 
@@ -163,6 +164,16 @@ class FakeDatabase {
 export class FakeIndexedDb {
   readonly databases = new Map<string, FakeDatabase>();
   readonly opened: string[] = [];
+  /** Optional test hook to intercept `deleteDatabase` (stall, block, or fail before calling `finish`). */
+  onDelete?: (
+    name: string,
+    request: {
+      error: DOMException | null;
+      readonly onblocked: (() => void) | null;
+      readonly onerror: (() => void) | null;
+    },
+    finish: () => void,
+  ) => void;
   open(name: string): FakeRequest<FakeDatabase> {
     this.opened.push(name);
     const request = new FakeRequest<FakeDatabase>();
@@ -171,10 +182,16 @@ export class FakeIndexedDb {
   }
   deleteDatabase(name: string): FakeRequest {
     const request = new FakeRequest();
-    setTimeout(() => {
+    const finish = (): void => {
       this.databases.delete(name);
       request.onsuccess?.();
-    }, 0);
+    };
+    if (this.onDelete) {
+      const hook = this.onDelete;
+      setTimeout(() => hook(name, request, finish), 0);
+      return request;
+    }
+    setTimeout(finish, 0);
     return request;
   }
   private finishOpen(name: string, request: FakeRequest<FakeDatabase>): void {

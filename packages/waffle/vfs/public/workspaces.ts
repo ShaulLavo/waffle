@@ -21,6 +21,7 @@ import type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
@@ -172,7 +173,10 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   const cleanupDraftVolume = async (draftId: WorkspaceId): Promise<void> => {
     if (deps.removalBackend) {
       try {
-        await removeWorkspaceTombstoned(draftId, deps.removalBackend, { catalog: deps.catalog });
+        const removed = await removeWorkspaceTombstoned(draftId, deps.removalBackend, {
+          catalog: deps.catalog,
+        });
+        if (removed.state === "queued") return;
       } catch {
         // Best-effort durable cleanup if volume was never initialized
       }
@@ -259,14 +263,33 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       }
     },
 
-    async remove(id: WorkspaceId, options?: { readonly signal?: AbortSignal }): Promise<void> {
+    async remove(
+      id: WorkspaceId,
+      options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+    ): Promise<WorkspaceRemovalResult> {
       if (options?.signal?.aborted) {
         throw new VfsErrnoError(Errno.EINTR, "Workspace removal aborted");
+      }
+      if (
+        options?.timeoutMs !== undefined &&
+        (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0)
+      ) {
+        throw new VfsErrnoError(
+          Errno.EINVAL,
+          "Workspace removal timeoutMs must be a non-negative finite number",
+        );
       }
       if (!deps.removalBackend) {
         throw new VfsErrnoError(Errno.ENOTSUP, "Workspace removal backend is not configured");
       }
-      await removeWorkspaceTombstoned(id, deps.removalBackend, { catalog: deps.catalog });
+      const result = await removeWorkspaceTombstoned(id, deps.removalBackend, {
+        catalog: deps.catalog,
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
+      if (result.state === "queued") {
+        return { status: "queued", settled: result.settled! };
+      }
+      return { status: "deleted" };
     },
 
     export(
