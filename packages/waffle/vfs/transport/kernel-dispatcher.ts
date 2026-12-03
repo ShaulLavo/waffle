@@ -74,6 +74,9 @@ import {
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
 
+
+/** Same-lane polls after a reply before the kernel returns to its doorbell wait. */
+const KERNEL_POLL_ITERATIONS = 4000;
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
@@ -559,9 +562,20 @@ export class VfsKernelDispatcher {
     state.frameWaiter = undefined;
     state.active = false;
     if (!this.canAdmit(state)) return;
-    if (Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+    if (this.pollForNextRequest(state.view.ctrl)) {
       queueMicrotask(() => this.onDoorbell(state));
     }
+  }
+
+  /**
+   * After a reply, watch the same lane for a bounded number of polls, so a guest that posts its
+   * next call right away is served without a waitAsync event-loop hop.
+   */
+  private pollForNextRequest(ctrl: Int32Array): boolean {
+    for (let i = 0; i <= KERNEL_POLL_ITERATIONS; i++) {
+      if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) return true;
+    }
+    return false;
   }
 
   private async dispatchOp(
