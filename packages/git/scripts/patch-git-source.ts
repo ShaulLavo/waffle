@@ -63,6 +63,78 @@ const completeAbortRemoval = `          if (entry.type === 'remove') {
             continue
           }`;
 
+/**
+ * Upstream decodes tree and index names with a lossy UTF-8 decoder, so a raw byte becomes
+ * U+FFFD and is written back as `ef bf bd`. These hunks refuse such a name where it is decoded,
+ * which covers every command that reads a tree or the index before it writes anything.
+ * The injected source avoids `${`, so `String.raw` keeps it verbatim.
+ */
+const rawPathHunks = [
+  {
+    pristine: "function parseBuffer(buffer) {\n",
+    patched: String.raw`// Waffle: refuse tree and index names that are not valid UTF-8. A lossy decode
+// would turn each raw byte into U+FFFD and write the file back under another name.
+const strictGitPathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeGitPath(bytes) {
+  try {
+    return strictGitPathDecoder.decode(bytes)
+  } catch (_) {
+    throw invalidGitPathError(showRawGitPath(bytes))
+  }
+}
+
+// Spell each byte that is not part of a valid UTF-8 sequence as \xNN.
+function showRawGitPath(bytes) {
+  let shown = '';
+  let start = 0;
+  while (start < bytes.length) {
+    // The count of leading one bits in the lead byte is the sequence length.
+    const size = Math.max(1, Math.clz32(~(bytes[start] << 24)));
+    try {
+      shown += strictGitPathDecoder.decode(bytes.subarray(start, start + size));
+      start += size;
+    } catch (_) {
+      shown += '\\x' + bytes[start].toString(16).padStart(2, '0');
+      start += 1;
+    }
+  }
+  return shown
+}
+
+function invalidGitPathError(path) {
+  const error = new Error('EILSEQ: ' + path + ': name is not valid UTF-8, so Git cannot store it');
+  error.code = 'EILSEQ';
+  error.data = { path };
+  return error
+}
+
+function parseBuffer(buffer) {
+`,
+  },
+  {
+    pristine: "    const path = buffer.slice(space + 1, nullchar).toString('utf8');",
+    patched: "    const path = decodeGitPath(buffer.slice(space + 1, nullchar));",
+  },
+  {
+    pristine: "      entry.path = reader.toString('utf8', pathlength);",
+    patched: "      entry.path = decodeGitPath(reader.slice(pathlength));",
+  },
+  {
+    pristine: "    const tree = GitTree.from(object);\n    // cache all entries\n",
+    patched: String.raw`    let tree;
+    try {
+      tree = GitTree.from(object);
+    } catch (err) {
+      // Waffle: name a refused tree entry by its path from the repository root.
+      if (err.code !== 'EILSEQ' || filepath === '.') throw err
+      throw invalidGitPathError(filepath + '/' + err.data.path)
+    }
+    // cache all entries
+`,
+  },
+];
+
 const sources = [
   ["index.js", "e4b1c6d807e8d7a8889385061f9d7b06e9f147c4da3f8393f98eb99f470e100e"],
   ["index.cjs", "55f1a87544a75ba5970322ec7e3dcaa6f64b0d0e9f3d1d27f609b9463a63fdb8"],
@@ -85,7 +157,10 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const changes = sources.map(([file, expected]) => {
     const path = resolve(directory, file);
     const source = readFileSync(path, "utf8");
-    const unpatched = source.includes(replacement) ? source.replace(replacement, original) : source;
+    const unpatched = rawPathHunks.reduce(
+      (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
+      source.includes(replacement) ? source.replace(replacement, original) : source,
+    );
     const withoutLabel = unpatched
       .replace(headLabel, mergeLabel)
       .replace(binaryAbort, decodedAbort)
@@ -104,9 +179,12 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
     if (file === "index.js" || file === "index.cjs")
       assert.equal(pristine.split(incompleteMerge).length, 2);
+    for (const { pristine: hunk } of rawPathHunks)
+      assert.equal(pristine.split(hunk).length, file.startsWith("models/") ? 1 : 2);
     const patched =
       (file.endsWith(".js") ? browserBuffer : "") +
-      pristine
+      rawPathHunks
+        .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
         .replace(original, replacement)
         .replace(mergeLabel, headLabel)
         .replace(decodedAbort, binaryAbort)
