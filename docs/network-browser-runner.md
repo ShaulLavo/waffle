@@ -7,11 +7,11 @@ The normal command runs every loopback case for all selected engines before any 
 Install the frozen dependencies, prepare the normal network artifact, and install Playwright's browsers as described in [Development](development.md). Then run:
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp NETWORK_TEST_PORT=0 \
+NETWORK_SCRATCH_ROOT=/work/tmp \
   bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
-`NETWORK_TEST_PORT` defaults to 43827. Zero requests an ephemeral first-phase port. Every relay phase uses an ephemeral port independently of storage test settings. The scratch root's resolved path must fit in 36 UTF-8 bytes. Without an explicit scratch setting, the command uses the system temporary directory.
+Every phase serves its page from a port the kernel assigns at bind time, independently of storage test settings. There is no port setting. The scratch root's resolved path must fit in 36 UTF-8 bytes. Without an explicit scratch setting, the command uses the system temporary directory.
 
 The first phase returns eleven ordered results, including the real Preview 1 listener and service-worker HTTP exchange. Relay phases retain the original target bytes, SSLRequest, denied and refused connections, reset and half-close cases, cancellation, and fixture idle and close checks. The `webkit` and `ios-safari` targets select WebSocket-only configuration before fixture startup. They never attempt WebTransport or replay after a timeout. Chromium and Firefox still require the actual selected WebTransport carrier, the complete fragmented open exchange, and the bad-certificate rejection control.
 

@@ -26,13 +26,6 @@ export type NetworkCommandOptions = {
   signal?: AbortSignal;
   driver?: (target: Exclude<NetworkTarget, "ios-safari">, scratch: string) => Driver;
 };
-export function networkPort(): number | "ephemeral" {
-  const value = Number(process.env.NETWORK_TEST_PORT ?? 43827);
-  if (value === 0) return "ephemeral";
-  if (!Number.isSafeInteger(value) || value < 1024 || value > 65535)
-    throw new Error("NETWORK_TEST_PORT must be 0 or a port from 1024 through 65535");
-  return value;
-}
 export function networkTargets(names: readonly string[]): NetworkTarget[] {
   if (!names.length) throw new Error("No network targets selected");
   return names.map((name) => {
@@ -72,7 +65,6 @@ export async function completeNetworkCommand(
   try {
     const scratchRoot = await networkScratch();
     resultPath ??= join(scratchRoot, `network-command-${crypto.randomUUID()}.json`);
-    const port = networkPort();
     const run = async (target: NetworkTarget, phase: Phase["phase"], stamp: number) => {
       controller.signal.throwIfAborted();
       const adapter = phase === "network" ? networkAdapter(inputs) : relayAdapter(inputs, target);
@@ -87,7 +79,8 @@ export async function completeNetworkCommand(
           resultPath: evidence,
           scratchRoot,
           startedAt: stamp,
-          port: phase === "network" ? port : "ephemeral",
+          // A fixed port can already be any other process's outgoing source port.
+          port: "ephemeral",
           signal: controller.signal,
         },
         options.driver,

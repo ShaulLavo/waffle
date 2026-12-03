@@ -4,12 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as host from "@waffle-os/runtime/testing/page-runner";
 import { FakeDriver } from "./page-runner/fake-driver.js";
-import {
-  completeNetworkCommand,
-  nativeNetworkCommand,
-  networkPort,
-  networkTargets,
-} from "./network-command.js";
+import { completeNetworkCommand, nativeNetworkCommand, networkTargets } from "./network-command.js";
 import { runNetworkRelayBrowser } from "./network-relay-browser-runner.js";
 import { networkBudgets } from "./network-page-contract.js";
 
@@ -54,8 +49,6 @@ for (const failed of [null, 0, 3])
     );
     const previous = process.env.NETWORK_SCRATCH_ROOT;
     process.env.NETWORK_SCRATCH_ROOT = root;
-    const previousPort = process.env.NETWORK_TEST_PORT;
-    process.env.NETWORK_TEST_PORT = "0";
     try {
       const exit = await completeNetworkCommand(["chromium", "firefox", "webkit"], {
         resultPath: path,
@@ -116,8 +109,6 @@ for (const failed of [null, 0, 3])
       output.mockRestore();
       if (previous === undefined) delete process.env.NETWORK_SCRATCH_ROOT;
       else process.env.NETWORK_SCRATCH_ROOT = previous;
-      if (previousPort === undefined) delete process.env.NETWORK_TEST_PORT;
-      else process.env.NETWORK_TEST_PORT = previousPort;
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -126,24 +117,24 @@ test("command logs a failure raised outside a phase", async () => {
   const root = await mkdtemp(join(process.env.NETWORK_SCRATCH_ROOT ?? tmpdir(), "u-"));
   const path = join(root, "command.json");
   const output = spyOn(console, "log").mockImplementation(() => {});
-  const previous = process.env.NETWORK_TEST_PORT;
-  process.env.NETWORK_TEST_PORT = "invalid";
+  const previous = process.env.NETWORK_SCRATCH_ROOT;
+  process.env.NETWORK_SCRATCH_ROOT = join(root, "too-long-for-a-browser-unix-socket");
   try {
     expect(await completeNetworkCommand(["chromium"], { resultPath: path })).toBe(2);
     const saved = JSON.parse(await readFile(path, "utf8"));
     const terminal = JSON.parse(String(output.mock.calls.at(-1)?.[0]));
     expect(terminal.failure).toBe(saved.failure);
-    expect(terminal.failure).toContain("NETWORK_TEST_PORT");
+    expect(terminal.failure).toContain("NETWORK_SCRATCH_ROOT");
     expect(terminal.phases).toEqual([]);
   } finally {
     output.mockRestore();
-    if (previous === undefined) delete process.env.NETWORK_TEST_PORT;
-    else process.env.NETWORK_TEST_PORT = previous;
+    if (previous === undefined) delete process.env.NETWORK_SCRATCH_ROOT;
+    else process.env.NETWORK_SCRATCH_ROOT = previous;
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("network target, port and budget policy cannot widen or silently downgrade", () => {
+test("network target and budget policy cannot widen or silently downgrade", () => {
   expect(networkTargets(["chromium", "firefox", "webkit", "ios-safari"])).toEqual([
     "chromium",
     "firefox",
@@ -160,18 +151,6 @@ test("network target, port and budget policy cannot widen or silently downgrade"
     group: 600_000,
     run: 600_000,
   });
-  const previous = process.env.NETWORK_TEST_PORT;
-  try {
-    delete process.env.NETWORK_TEST_PORT;
-    expect(networkPort()).toBe(43827);
-    process.env.NETWORK_TEST_PORT = "0";
-    expect(networkPort()).toBe("ephemeral");
-    process.env.NETWORK_TEST_PORT = "invalid";
-    expect(() => networkPort()).toThrow();
-  } finally {
-    if (previous === undefined) delete process.env.NETWORK_TEST_PORT;
-    else process.env.NETWORK_TEST_PORT = previous;
-  }
 });
 
 test.skipIf(process.platform === "darwin")(

@@ -208,11 +208,11 @@ Run the real browser check through the repository's process supervisor:
 
 ```sh
 NETWORK_SCRATCH_ROOT=/verified/data/drive/scratch \
-NETWORK_TEST_PORT=43827 NETWORK_BROWSERS=chromium,firefox,webkit \
+NETWORK_BROWSERS=chromium,firefox,webkit \
 WAFFLE_NETWORK_BROWSER=1 bun test tests/network-browser.test.ts
 ```
 
-Reserve that free port and use the host's heavy-job queue. Browser engines must
+Use the host's heavy-job queue. Browser engines must
 already be installed. The test creates a runtime and actual browser workers, exercises their
 sender/ring transports, performs HTTP over cross-worker TCP, and fetches a preview
 through the real service worker. It unregisters its service worker and closes its
