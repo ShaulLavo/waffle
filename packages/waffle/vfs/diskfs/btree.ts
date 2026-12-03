@@ -25,21 +25,23 @@ export interface BTreeEntry {
   readonly value: Uint8Array;
 }
 
+// Decoded nodes are immutable: writers build new nodes, and revision pins borrow these objects
+// from the live tree's cache (`borrowFrom`), so every field and array here stays readonly.
 interface LeafNode {
   readonly kind: "leaf";
   readonly level: 0;
-  readonly entries: BTreeEntry[];
+  readonly entries: readonly BTreeEntry[];
 }
 
 interface InternalChild {
   readonly key: Uint8Array; // separator key (first key of child subtree)
-  ref: PhysicalRef;
+  readonly ref: PhysicalRef;
 }
 
 interface InternalNode {
   readonly kind: "internal";
   readonly level: number;
-  readonly children: InternalChild[];
+  readonly children: readonly InternalChild[];
 }
 
 type BTreeNode = LeafNode | InternalNode;
@@ -245,11 +247,26 @@ export class CowBTree {
   private readonly cache = new Map<bigint, CachedBTreeNode>();
   private readonly maxCachedPages: number;
 
+  private readonly borrowFrom: CowBTree | undefined;
+
+  /**
+   * `borrowFrom` names a live tree whose cached decoded nodes this read-only tree may share when
+   * pbn, incarnation and CRC all match. The owner must not reuse pages in place while it lends.
+   */
   constructor(
     private readonly storage: BTreeStorage,
-    options: { readonly maxCachedPages?: number } = {},
+    options: { readonly maxCachedPages?: number; readonly borrowFrom?: CowBTree } = {},
   ) {
     this.maxCachedPages = Math.max(16, options.maxCachedPages ?? 512);
+    this.borrowFrom = options.borrowFrom;
+  }
+
+  /** The cached node decoded from exactly `ref`, without touching LRU order. */
+  private peekCachedNode(ref: PhysicalRef): BTreeNode | undefined {
+    const cached = this.cache.get(ref.pbn);
+    if (!cached) return undefined;
+    if (cached.incarnation !== ref.incarnation || cached.crc !== ref.crc >>> 0) return undefined;
+    return cached.node;
   }
 
   clearCache(): void {
@@ -893,6 +910,11 @@ export class CowBTree {
         return cached.node;
       }
       this.cache.delete(ref.pbn);
+    }
+    const borrowed = this.borrowFrom?.peekCachedNode(ref);
+    if (borrowed) {
+      this.cacheNode(ref, borrowed);
+      return borrowed;
     }
     const page = await this.storage.readNode(ref);
     const decoded = decodeBTreePage(page, ref);

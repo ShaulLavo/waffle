@@ -1,0 +1,150 @@
+import { describe, expect, test } from "bun:test";
+import {
+  BLOCK_SIZE,
+  Errno,
+  VfsEngine,
+  VfsErrnoError,
+  type CallerContext,
+  type ContentRoot,
+} from "../vfs/index.js";
+import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
+import type { CowBTree } from "../vfs/diskfs/btree.js";
+import type { PhysicalRef } from "../vfs/diskfs/format.js";
+import type { PinnedDiskRevision } from "../vfs/diskfs/revision-pins.js";
+
+const ctx: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+
+/** The driver and tree state these tests observe; none of it is public API. */
+interface DriverInternals {
+  readonly btree: CowBTree;
+  readonly revisions: Map<bigint, PinnedDiskRevision>;
+  readonly roots: { readonly fileBlocks: PhysicalRef };
+}
+
+interface CachedNode {
+  readonly incarnation: bigint;
+  readonly node: object;
+}
+
+function internals(driver: DiskfsDriver): DriverInternals {
+  return driver as unknown as DriverInternals;
+}
+
+function cachedNode(tree: CowBTree, pbn: bigint): CachedNode | undefined {
+  return (tree as unknown as { cache: Map<bigint, CachedNode> }).cache.get(pbn);
+}
+
+function page(fill: number): Uint8Array {
+  return new Uint8Array(BLOCK_SIZE).fill(fill);
+}
+
+async function mount() {
+  const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), { formatIfEmpty: true });
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver });
+  const root = await engine.openRoot("/");
+  return { driver, root };
+}
+
+type Root = Awaited<ReturnType<typeof mount>>["root"];
+
+async function overwrite(root: Root, name: string, bytes: Uint8Array): Promise<void> {
+  const fd = await root.open(name, { access: "write", create: true });
+  await fd.write(bytes);
+  await fd.close();
+}
+
+async function readPinnedPage(driver: DiskfsDriver, revision: ContentRoot): Promise<Uint8Array> {
+  const [bytes] = await driver.readPages(revision, 0n, 1);
+  return bytes!;
+}
+
+/** Captures a pin and reads through it, so its tree borrows the live tree's cached nodes. */
+async function pinAndRead(driver: DiskfsDriver, ino: bigint) {
+  const revision = await driver.captureRevision(ctx, ino);
+  const first = await readPinnedPage(driver, revision);
+  const pinned = internals(driver).revisions.get(revision.revisionToken)!;
+  return { revision, first, pinned };
+}
+
+describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
+  test("a borrowed node is never rewritten in place while pinned, and reuse resumes on release", async () => {
+    const { driver, root } = await mount();
+    const live = internals(driver);
+    await overwrite(root, "f.bin", page(0xa1));
+    // A second write in the same epoch reuses the pending leaf in place: no pin exists yet.
+    const before = live.roots.fileBlocks.pbn;
+    await overwrite(root, "f.bin", page(0xa2));
+    expect(live.roots.fileBlocks.pbn).toBe(before);
+
+    const { ino } = await root.stat("f.bin");
+    const { revision, first, pinned } = await pinAndRead(driver, ino);
+    expect(first).toEqual(page(0xa2));
+    const leafPbn = pinned.fileBlocksRoot.pbn;
+    const borrowed = cachedNode(pinned.btree, leafPbn)!;
+    expect(borrowed.node).toBe(cachedNode(live.btree, leafPbn)!.node);
+    const frozenCopy = structuredClone(borrowed.node);
+
+    await overwrite(root, "f.bin", page(0xb0));
+    // The guard: while a pin lends nodes, the live tree copies on write instead of reusing the page.
+    expect(live.roots.fileBlocks.pbn).not.toBe(leafPbn);
+    expect(cachedNode(pinned.btree, leafPbn)!.node).toBe(borrowed.node);
+    expect(borrowed.node).toEqual(frozenCopy);
+    expect(await readPinnedPage(driver, revision)).toEqual(page(0xa2));
+    expect((await root.readFile("f.bin")).bytes).toEqual(page(0xb0));
+
+    driver.releaseRevision(revision);
+    expect(live.revisions.size).toBe(0);
+    const afterRelease = live.roots.fileBlocks.pbn;
+    await overwrite(root, "f.bin", page(0xc0));
+    expect(live.roots.fileBlocks.pbn).toBe(afterRelease);
+    expect((await root.readFile("f.bin")).bytes).toEqual(page(0xc0));
+  });
+
+  test("in-place reuse stays barred until the last of several pins releases", async () => {
+    const { driver, root } = await mount();
+    const live = internals(driver);
+    await overwrite(root, "f.bin", page(1));
+    const { ino } = await root.stat("f.bin");
+    const a = await pinAndRead(driver, ino);
+    const b = await pinAndRead(driver, ino);
+
+    driver.releaseRevision(a.revision);
+    const withB = live.roots.fileBlocks.pbn;
+    await overwrite(root, "f.bin", page(2));
+    expect(live.roots.fileBlocks.pbn).not.toBe(withB);
+    expect(await readPinnedPage(driver, b.revision)).toEqual(page(1));
+
+    driver.releaseRevision(b.revision);
+    const released = live.roots.fileBlocks.pbn;
+    await overwrite(root, "f.bin", page(3));
+    expect(live.roots.fileBlocks.pbn).toBe(released);
+  });
+
+  test("a released pin cannot be read and leaves no borrow behind", async () => {
+    const { driver, root } = await mount();
+    await overwrite(root, "f.bin", page(7));
+    const { ino } = await root.stat("f.bin");
+    const { revision } = await pinAndRead(driver, ino);
+    driver.releaseRevision(revision);
+    driver.releaseRevision(revision);
+    expect(internals(driver).revisions.size).toBe(0);
+    await expect(driver.readPages(revision, 0n, 1)).rejects.toMatchObject({ errno: Errno.ESTALE });
+  });
+
+  test("teardown drops every pin and its borrowed nodes", async () => {
+    const { driver, root } = await mount();
+    const live = internals(driver);
+    await overwrite(root, "f.bin", page(9));
+    const { ino } = await root.stat("f.bin");
+    const a = await pinAndRead(driver, ino);
+    await pinAndRead(driver, ino);
+    expect(live.revisions.size).toBe(2);
+
+    await driver.release();
+    expect(live.revisions.size).toBe(0);
+    expect(cachedNode(live.btree, a.pinned.fileBlocksRoot.pbn)).toBeUndefined();
+    const read = driver.readPages(a.revision, 0n, 1);
+    await expect(read).rejects.toBeInstanceOf(VfsErrnoError);
+  });
+});
