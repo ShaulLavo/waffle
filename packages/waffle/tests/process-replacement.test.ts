@@ -1896,11 +1896,9 @@ async function hostSpawn(
   f: Awaited<ReturnType<typeof fixture>>,
   body: ReturnType<WorkerProcessClient["ownerRequest"]>,
 ): Promise<number> {
-  const owner: ProcessOwnerHost = Reflect.get(f.broker, "owner");
-  const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(
-    f.broker,
-    "ownerRoots",
-  );
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const owner = owners.host;
+  const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
   const root = roots.get(f.root.pid)!;
   const image = owner.registerHostImage(root.key, f.broker.transportFor(f.pid)!, root.template);
   try {

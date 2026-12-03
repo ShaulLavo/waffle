@@ -64,12 +64,11 @@ import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes.js";
 import type { RuntimeWorkerRequest } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { FileHandle } from "../core/filesystem.js";
-import type { OperationOwner } from "./operations/owner.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
-import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-broker/process-owner.js";
-import { SpawnReceipts } from "./process-broker/spawn-receipts.js";
+import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
+import { OwnerRoots } from "./process-broker/owner-roots.js";
 import type { OwnerSpawnRequest } from "../proc/owner/spawn.js";
 
 export type {
@@ -145,8 +144,6 @@ export class BrowserProcessBroker {
   private pendingLaunches?: Map<number, PendingLaunch>;
   private readonly terminalOutputs: TerminalOutputs;
   private readonly images: ProcessImages;
-  #operations?: OperationOwner;
-  #operationsUnavailable = false;
   private readonly launchStates = new WeakMap<object, RuntimeLaunch>();
   private readonly fences = new Map<number, Promise<void>>();
   private readonly diagnostics: StartupDiagnostics;
@@ -173,20 +170,7 @@ export class BrowserProcessBroker {
   });
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: WorkerProcessBroker;
-  private readonly owner: ProcessOwnerHost;
-  private readonly receipts: SpawnReceipts;
-  /** Adopted roots the process owner serves, by root pid. */
-  private readonly ownerRoots = new Map<
-    number,
-    { readonly key: number; readonly template: FilesystemIdentity }
-  >();
-  private readonly ownerTemplates = new Map<number, FilesystemIdentity>();
-  /** Runtime-root and command-root images, registered once per root. */
-  private readonly ownerRootImages = new Map<
-    number,
-    { readonly key: number; readonly channel?: ProcessOwnerChannel }
-  >();
-  private ownerFailure?: unknown;
+  private readonly owners: OwnerRoots;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
@@ -209,30 +193,15 @@ export class BrowserProcessBroker {
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
-    this.receipts = new SpawnReceipts({
-      filesystem: options.filesystem,
-      template: (root) => this.ownerTemplates.get(root),
-      open: () => !this.suspended && this.ownerFailure === undefined,
-      admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
-      executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
-      remembers: (parentPid) => this.ownerRoots.has(parentPid),
+    this.owners = new OwnerRoots({
+      options,
+      suspended: () => this.suspended,
       registered: (pid) => this.transport.get(pid) !== undefined,
+      executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       discard: (token) => this.descriptors.discard().discard(token),
+      admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
       report: (error) => this.report(error),
-    });
-    const filesystem = options.filesystem;
-    this.owner = new ProcessOwnerHost({
-      ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
-      ...(filesystem.bindSpawnPort
-        ? { bindKernel: (port: MessagePort) => filesystem.bindSpawnPort!(port) }
-        : {}),
-      ...(filesystem.fenceSpawnPort
-        ? { fenceKernel: (tag: number) => filesystem.fenceSpawnPort!(tag) }
-        : {}),
-      allocate: (length) =>
-        options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
-      launch: (payload) => this.receipts.receive(payload),
-      fault: (error, fence) => this.ownerFault(error, fence),
+      suspend: () => this.suspend(),
     });
     const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
@@ -326,8 +295,8 @@ export class BrowserProcessBroker {
       },
       {
         suspended: () => this.suspended,
-        processOwnerImage: (transport, filesystem) => this.ownerImage(transport, filesystem),
-        retireProcessOwnerImage: (key) => this.owner.retireImage(key),
+        processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
+        retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
@@ -656,7 +625,7 @@ export class BrowserProcessBroker {
       this.capturedControllerRevocations.delete(pid);
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
-      this.releaseOwnerRoot(pid);
+      this.owners.release(pid);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);
@@ -686,7 +655,7 @@ export class BrowserProcessBroker {
     options: RuntimeRootOptions,
   ): Promise<void> {
     this.rootDirectories.adopt(transport, options);
-    this.registerOwnerRoot(transport);
+    this.owners.registerRoot(transport);
     if (this.activation) {
       const supervisor = await this.activation;
       if (this.suspended) throw new Error("Process broker is disposed");
@@ -703,10 +672,7 @@ export class BrowserProcessBroker {
     this.commands.register(transport, options, programs, this.options);
     try {
       await this.adoptRuntimeRoot(transport, options);
-      const root = this.ownerRoots.get(transport.pid)!;
-      this.ownerRootImages.set(transport.pid, {
-        key: this.owner.registerHostImage(root.key, transport, root.template),
-      });
+      this.owners.registerCommandImage(transport);
     } catch (error) {
       if (!this.rootDirectories.transportFor(transport.pid)) this.commands.delete(transport.pid);
       throw error;
@@ -725,57 +691,20 @@ export class BrowserProcessBroker {
    * that root's guest itself. Registered once per root; the root's retirement retires it.
    */
   processOwner(pid: number): ProcessOwnerChannel {
-    const existing = this.ownerRootImages.get(pid);
-    if (existing?.channel) return existing.channel;
-    const root = this.ownerRoots.get(pid);
-    const transport = this.rootDirectories.transportFor(pid);
-    if (!root || !transport || existing)
-      throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
-    const image = this.owner.registerImage(root.key, transport, root.template);
-    this.ownerRootImages.set(pid, image);
-    return image.channel;
+    return this.owners.channel(pid, this.rootDirectories.transportFor(pid));
   }
   /**
    * A command root's host spawn, served by the process owner. The caller keeps the source
    * descriptors alive until this settles.
    */
   commandSpawn(root: WorkerProcessTransport, request: OwnerSpawnRequest): Promise<number> {
-    const image = this.ownerRootImages.get(root.pid);
-    if (!image || !this.commands.rootFor(root.pid))
+    if (!this.commands.rootFor(root.pid))
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.owner.spawn(image.key, request);
+    return this.owners.commandSpawn(root.pid, request);
   }
   /** Resolves once a child spawned through the owner is registered or refused on the page. */
   admitted(pid: number): Promise<void> {
-    return this.receipts.admitted(pid);
-  }
-  private registerOwnerRoot(transport: WorkerProcessTransport): void {
-    const template = filesystemIdentity(transport);
-    const key = this.owner.registerRoot(transport, template);
-    this.ownerRoots.set(transport.pid, { key, template });
-    this.ownerTemplates.set(key, template);
-  }
-  private releaseOwnerRoot(pid: number): void {
-    const root = this.ownerRoots.get(pid);
-    if (!root) return;
-    const image = this.ownerRootImages.get(pid);
-    this.ownerRootImages.delete(pid);
-    this.ownerRoots.delete(pid);
-    this.ownerTemplates.delete(root.key);
-    this.receipts.forgetRoot(root.key);
-    try {
-      if (image) this.owner.retireImage(image.key);
-      this.owner.releaseRoot(root.key);
-    } catch (error) {
-      // A faulted or disposed owner no longer holds the root.
-      if (this.owner.failed === undefined && !this.suspended) this.report(error);
-    }
-  }
-  private ownerImage(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
-    const rootPid = workerProcessState(transport).rootPid;
-    const root = this.ownerRoots.get(rootPid);
-    if (!root || this.ownerFailure !== undefined) return undefined;
-    return this.owner.registerImage(root.key, transport, filesystem);
+    return this.owners.receipts.admitted(pid);
   }
   private async admitSpawned(
     transport: WorkerProcessTransport,
@@ -789,41 +718,12 @@ export class BrowserProcessBroker {
       this.watch();
     }
   }
-  /**
-   * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
-   * admission, fence its kernel port, settle every receipt, then tear the process layer down
-   * as a suspension does and report the fault.
-   */
-  private ownerFault(error: unknown, fence: Promise<void>): void {
-    this.ownerFailure = error;
-    void (async () => {
-      try {
-        await fence;
-      } catch (fenceError) {
-        this.report(fenceError);
-      }
-      await this.receipts.fence();
-      this.suspend();
-      this.report(error);
-    })().catch((teardown: unknown) => this.report(teardown));
-  }
   commandPipeHost(
     transport: WorkerProcessTransport,
     postMessage: (message: WorkerProcessMessage) => void,
   ): WorkerPipeHost {
     const registry = this.rootDirectories.registryFor(transport.pid);
-    if (!registry || !this.commands.rootFor(transport.pid))
-      throw new Error("Command root is not admitted");
-    return new WorkerPipeHost({
-      transport,
-      registry,
-      postMessage,
-      allocateShared: (length) =>
-        this.options.reservations.buffer("control", {
-          kind: "fixed-buffer",
-          length: bytes(length),
-        }),
-    });
+    return this.commands.pipeHost(transport, registry, postMessage, this.options);
   }
   stopCommandRoot(root: WorkerProcessTransport): void {
     this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));
@@ -1120,34 +1020,11 @@ export class BrowserProcessBroker {
   workerMemory(): readonly WorkerMemoryObservation[] {
     return this.images.workerMemory();
   }
-  async prepareOperationDiagnostics(): Promise<void> {
-    try {
-      const { OperationOwner } = await import("./operations/owner.js");
-      this.#operations = new OperationOwner(
-        (length) =>
-          this.options.reservations.buffer("control", {
-            kind: "fixed-buffer",
-            length: bytes(length),
-          }),
-        ({ pid, generation, captureId }) => {
-          return this.images.ownsOperation(pid, generation, captureId);
-        },
-      );
-    } catch {
-      this.#operationsUnavailable = true;
-    }
+  prepareOperationDiagnostics(): Promise<void> {
+    return this.images.prepareOperationDiagnostics();
   }
   operationDiagnostics(): OperationDiagnostics {
-    if (!this.options.observeOperations) return { status: "disabled" };
-    try {
-      return (
-        this.#operations?.snapshot() ?? {
-          status: this.#operationsUnavailable ? "unavailable" : "empty",
-        }
-      );
-    } catch {
-      return { status: "unavailable" };
-    }
+    return this.images.operationDiagnostics();
   }
   /** Snapshots for live launches, including adapters still acquiring their worker image. */
   startStates(): readonly ProcessStartState[] {
@@ -1171,7 +1048,7 @@ export class BrowserProcessBroker {
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
   ): ProcessHandle {
-    return this.images.launchWorker(context, options, this.#operations);
+    return this.images.launchWorker(context, options);
   }
   /** The group whose launched member runs as `pid`. Trusted embedder use only. */
   memoryGroupOf(pid: number): MemoryGroupHandle | undefined {
@@ -1483,7 +1360,7 @@ export class BrowserProcessBroker {
   suspend(): void {
     if (this.suspended) return;
     this.suspended = true;
-    this.owner.dispose();
+    this.owners.host.dispose();
     this.preparations.cancel();
     this.workers.dispose();
     if (this.timer !== null) clearTimeout(this.timer);
@@ -1616,7 +1493,7 @@ export class BrowserProcessBroker {
       }
       await Promise.allSettled(this.diagnostics.drains());
       await Promise.all(this.preparations.settlements());
-      await this.receipts.fence();
+      await this.owners.receipts.fence();
       await this.quiesce();
       // A controller stop may release a physical handle, but cannot consume authority
       // before a pending launcher acquires it. Then settle both stops before retirement.

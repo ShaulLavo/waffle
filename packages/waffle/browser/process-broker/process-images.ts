@@ -6,6 +6,7 @@ import { bindGraphicsLaunch } from "../display/launch-retention.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
+  bytes,
   type Headroom,
   type Ticket,
   type ProcessGuestPlan,
@@ -67,6 +68,7 @@ import { type TerminalOutputReader } from "../terminal-output.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js";
 import { preview1Launch } from "../../programs/preview1.js";
 import type { OperationOwner } from "../operations/owner.js";
+import type { OperationDiagnostics } from "../operations/types.js";
 import type { GuestOperationBinding } from "../operations/protocol.js";
 
 import {
@@ -217,11 +219,19 @@ interface ImageHost {
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
   readonly #imageStops = new Map<number, Promise<void>>();
+  #operations?: OperationOwner;
+  #operationsUnavailable = false;
 
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "table" | "filesystem" | "registry" | "reservations" | "memoryGroups" | "notificationWorker"
+      | "table"
+      | "filesystem"
+      | "registry"
+      | "reservations"
+      | "memoryGroups"
+      | "notificationWorker"
+      | "observeOperations"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -508,10 +518,38 @@ export class ProcessImages {
       create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
     };
   }
+  async prepareOperationDiagnostics(): Promise<void> {
+    try {
+      const { OperationOwner } = await import("../operations/owner.js");
+      this.#operations = new OperationOwner(
+        (length) =>
+          this.options.reservations.buffer("control", {
+            kind: "fixed-buffer",
+            length: bytes(length),
+          }),
+        ({ pid, generation, captureId }) => this.ownsOperation(pid, generation, captureId),
+      );
+    } catch {
+      this.#operationsUnavailable = true;
+    }
+  }
+
+  operationDiagnostics(): OperationDiagnostics {
+    if (!this.options.observeOperations) return { status: "disabled" };
+    try {
+      return (
+        this.#operations?.snapshot() ?? {
+          status: this.#operationsUnavailable ? "unavailable" : "empty",
+        }
+      );
+    } catch {
+      return { status: "unavailable" };
+    }
+  }
+
   launchWorker<T extends RuntimeWorkerRequest>(
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
-    diagnostics: OperationOwner | undefined,
   ): ProcessHandle {
     const graphicsOwner = options.graphics;
     let graphicsReleased = false;
@@ -556,7 +594,7 @@ export class ProcessImages {
       return this.launchOwnedWorker(
         context,
         { ...options, network, graphics },
-        options[preview1Launch] === true ? diagnostics : undefined,
+        options[preview1Launch] === true ? this.#operations : undefined,
       );
     } catch (error) {
       if (

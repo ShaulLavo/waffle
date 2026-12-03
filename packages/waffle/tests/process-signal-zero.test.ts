@@ -148,12 +148,10 @@ function guestImageChannel(
   rootPid: number,
   transport: WorkerProcessTransport,
 ): WorkerProcessOwner {
-  const internals = broker as unknown as {
-    owner: ProcessOwnerHost;
-    ownerRoots: Map<number, { key: number; template: VfsIdentity }>;
-  };
-  const root = internals.ownerRoots.get(rootPid)!;
-  return internals.owner.registerImage(root.key, transport, root.template).channel;
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(broker, "owners");
+  const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
+  const root = roots.get(rootPid)!;
+  return owners.host.registerImage(root.key, transport, root.template).channel;
 }
 
 /** A child spawned through the page's process owner and admitted by the page broker. */

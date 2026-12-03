@@ -1,0 +1,155 @@
+import { bytes } from "../../memory/reservations.js";
+import type { OwnerSpawnRequest } from "../../proc/owner/spawn.js";
+import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
+import type { SpawnReceipt } from "../../proc/worker-broker.js";
+import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
+import type { BrowserProcessBrokerOptions } from "./contracts.js";
+import { filesystemIdentity } from "./descriptor-transport.js";
+import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
+import { SpawnReceipts } from "./spawn-receipts.js";
+
+/** What the page broker lends the process owner's page half. */
+export interface OwnerRootsHost {
+  readonly options: BrowserProcessBrokerOptions;
+  suspended(): boolean;
+  /** True once the page registered `pid`. */
+  registered(pid: number): boolean;
+  executableName(parentPid: number, executable: string): string;
+  discard(token: unknown): void;
+  admit(
+    transport: WorkerProcessTransport,
+    request: SpawnRequest,
+    receipt: SpawnReceipt,
+  ): Promise<void>;
+  report(error: unknown): void;
+  /** Tear the process layer down, as a suspension does. */
+  suspend(): void;
+}
+
+/**
+ * The page half of the process owner: the owner Worker's host, the receipt of its launch
+ * payloads, and the adopted roots and root images it serves.
+ */
+export class OwnerRoots {
+  readonly host: ProcessOwnerHost;
+  readonly receipts: SpawnReceipts;
+  /** Adopted roots the process owner serves, by root pid. */
+  private readonly roots = new Map<
+    number,
+    { readonly key: number; readonly template: FilesystemIdentity }
+  >();
+  private readonly templates = new Map<number, FilesystemIdentity>();
+  /** Runtime-root and command-root images, registered once per root. */
+  private readonly images = new Map<
+    number,
+    { readonly key: number; readonly channel?: ProcessOwnerChannel }
+  >();
+  private failure?: unknown;
+
+  constructor(private readonly broker: OwnerRootsHost) {
+    const { options } = broker;
+    this.receipts = new SpawnReceipts({
+      filesystem: options.filesystem,
+      template: (root) => this.templates.get(root),
+      open: () => !broker.suspended() && this.failure === undefined,
+      admit: (transport, request, receipt) => broker.admit(transport, request, receipt),
+      executableName: (parentPid, executable) => broker.executableName(parentPid, executable),
+      remembers: (parentPid) => this.roots.has(parentPid),
+      registered: (pid) => broker.registered(pid),
+      discard: (token) => broker.discard(token),
+      report: (error) => broker.report(error),
+    });
+    const filesystem = options.filesystem;
+    this.host = new ProcessOwnerHost({
+      ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
+      ...(filesystem.bindSpawnPort
+        ? { bindKernel: (port: MessagePort) => filesystem.bindSpawnPort!(port) }
+        : {}),
+      ...(filesystem.fenceSpawnPort
+        ? { fenceKernel: (tag: number) => filesystem.fenceSpawnPort!(tag) }
+        : {}),
+      allocate: (length) =>
+        options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+      launch: (payload) => this.receipts.receive(payload),
+      fault: (error, fence) => this.fault(error, fence),
+    });
+  }
+
+  registerRoot(transport: WorkerProcessTransport): void {
+    const template = filesystemIdentity(transport);
+    const key = this.host.registerRoot(transport, template);
+    this.roots.set(transport.pid, { key, template });
+    this.templates.set(key, template);
+  }
+
+  /** A command root's own image: the page spawns for it with `commandSpawn`. */
+  registerCommandImage(transport: WorkerProcessTransport): void {
+    const root = this.roots.get(transport.pid)!;
+    this.images.set(transport.pid, {
+      key: this.host.registerHostImage(root.key, transport, root.template),
+    });
+  }
+
+  /** The owner channel of an adopted root's image, registered on first use. */
+  channel(pid: number, transport: WorkerProcessTransport | undefined): ProcessOwnerChannel {
+    const existing = this.images.get(pid);
+    if (existing?.channel) return existing.channel;
+    const root = this.roots.get(pid);
+    if (!root || !transport || existing)
+      throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
+    const image = this.host.registerImage(root.key, transport, root.template);
+    this.images.set(pid, image);
+    return image.channel;
+  }
+
+  commandSpawn(pid: number, request: OwnerSpawnRequest): Promise<number> {
+    const image = this.images.get(pid);
+    if (!image)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
+    return this.host.spawn(image.key, request);
+  }
+
+  /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
+  image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
+    const root = this.roots.get(workerProcessState(transport).rootPid);
+    if (!root || this.failure !== undefined) return undefined;
+    return this.host.registerImage(root.key, transport, filesystem);
+  }
+
+  release(pid: number): void {
+    const root = this.roots.get(pid);
+    if (!root) return;
+    const image = this.images.get(pid);
+    this.images.delete(pid);
+    this.roots.delete(pid);
+    this.templates.delete(root.key);
+    this.receipts.forgetRoot(root.key);
+    try {
+      if (image) this.host.retireImage(image.key);
+      this.host.releaseRoot(root.key);
+    } catch (error) {
+      // A faulted or disposed owner no longer holds the root.
+      if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
+    }
+  }
+
+  /**
+   * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
+   * admission, fence its kernel port, settle every receipt, then tear the process layer down
+   * as a suspension does and report the fault.
+   */
+  private fault(error: unknown, fence: Promise<void>): void {
+    this.failure = error;
+    void (async () => {
+      try {
+        await fence;
+      } catch (fenceError) {
+        this.broker.report(fenceError);
+      }
+      await this.receipts.fence();
+      this.broker.suspend();
+      this.broker.report(error);
+    })().catch((teardown: unknown) => this.broker.report(teardown));
+  }
+}

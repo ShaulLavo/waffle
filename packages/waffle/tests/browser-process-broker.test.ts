@@ -122,7 +122,8 @@ async function commitChild(
 
 /** Wait until the page's received set is empty: every receipt registered or settled. */
 async function settledReceipts(broker: BrowserProcessBroker) {
-  const receipts = Reflect.get(broker, "receipts") as { readonly size: number };
+  const owners: { readonly receipts: { readonly size: number } } = Reflect.get(broker, "owners");
+  const receipts = owners.receipts;
   const deadline = performance.now() + 10_000;
   while (receipts.size) {
     if (performance.now() > deadline) throw new Error("spawn receipts did not settle");

@@ -47,7 +47,7 @@ afterEach(async () => {
 });
 /** The process owner's key for an adopted root, which a guest image registers under. */
 function ownerRootKey(broker: BrowserProcessBroker, rootPid: number): number {
-  const roots = (broker as unknown as { ownerRoots: Map<number, { key: number }> }).ownerRoots;
+  const roots: Map<number, { key: number }> = Reflect.get(Reflect.get(broker, "owners"), "roots");
   return roots.get(rootPid)!.key;
 }
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
