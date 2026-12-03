@@ -116,6 +116,8 @@ export default {
         "scripts/c-threads-fixture-producer.test.ts",
         "tests/c-threads-packet-runner.ts",
         "tooling/check-network-rust.ts",
+        // The VFS benchmark runner bundles its page and guest Worker entries by path.
+        "tooling/vfs-bench/{run,page,guest}.ts",
         "tests/{browser-navigation,process-recycling,network,notification,notification-race,notification-fairness,guest-watch}-browser-runner.ts",
         // The fairness runner bundles real watch, traffic and relay-probe Worker entries.
         "tests/fixtures/notification-{watch,traffic,probed,deadline}-worker.ts",

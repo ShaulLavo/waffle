@@ -240,6 +240,7 @@
     "test:browser": "bun scripts/test-browser.ts",
     "check": "tsc -p .",
     "size": "bun tooling/runtime-size.ts",
+    "bench:vfs": "bun tooling/vfs-bench/run.ts",
     "check:nodenext": "tsc -p tsconfig.nodenext.json",
     "check:dom-consumer": "tsc -p tsconfig.dom-consumer.json",
     "lint": "oxlint --deny-warnings --report-unused-disable-directives .",

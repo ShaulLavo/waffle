@@ -1,5 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createSocket, Socket as DatagramSocket } from "node:dgram";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, Server, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { relayAdapter } from "./network-page-suite.js";
@@ -130,6 +132,140 @@ test("relay fixture admits only the bound page origin and still requires its tok
     await fixture.close();
     await page.stop(true);
     await other.stop(true);
+  }
+});
+
+type Release = () => Promise<void>;
+const closeServer = Server.prototype.close;
+const closeSocket = DatagramSocket.prototype.close;
+const bindSocket = DatagramSocket.prototype.bind;
+
+function claimTcp(port: number, claimed: () => void): Release {
+  const claimant = createServer((peer) => peer.destroy());
+  claimant.listen(port, "127.0.0.1", claimed);
+  return () => new Promise((resolve) => closeServer.call(claimant, () => resolve()));
+}
+
+function claimUdp(port: number, claimed: () => void): Release {
+  const claimant = createSocket("udp4");
+  claimant.once("listening", claimed);
+  Reflect.apply(bindSocket, claimant, [port, "127.0.0.1"]);
+  return () => new Promise((resolve) => closeSocket.call(claimant, () => resolve()));
+}
+
+/**
+ * Plays an unlucky concurrent process: a TCP or UDP port that is closed while `watching` is bound
+ * again before the code that closed it continues.
+ */
+function claimReleasedPorts() {
+  const releases: Release[] = [];
+  const servers = spyOn(Server.prototype, "close").mockImplementation(function (
+    this: Server,
+    done,
+  ) {
+    const { port } = this.address() as AddressInfo;
+    return closeServer.call(this, (error) => {
+      releases.push(claimTcp(port, () => done?.(error)));
+    });
+  });
+  const sockets = spyOn(DatagramSocket.prototype, "close").mockImplementation(function (
+    this: DatagramSocket,
+    done,
+  ) {
+    const { port } = this.address();
+    return closeSocket.call(this, () => {
+      releases.push(claimUdp(port, () => done?.()));
+    });
+  });
+  const stopWatching = () => {
+    servers.mockRestore();
+    sockets.mockRestore();
+  };
+  return {
+    stopWatching,
+    async release() {
+      stopWatching();
+      await Promise.all(releases.splice(0).map((release) => release()));
+    },
+  };
+}
+
+/** Runs every cleanup step in order, also after one fails, then reports the failures. */
+async function settleEach(...steps: (() => unknown)[]) {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Race test cleanup failed");
+}
+
+test("the refused target stays refused when every released TCP port is taken", async () => {
+  const { createRelayConnect } = await import("../../waffle-relay/src/tcp-client.js");
+  const { createNodeWebSocket } = await import("../../waffle-relay/src/node-websocket.js");
+  const page = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("page") });
+  const fixture = createRelayBrowserFixture();
+  const claims = claimReleasedPorts();
+  let relay: ReturnType<typeof createRelayConnect> | undefined;
+  try {
+    const config = await fixture.start(page.url.origin, false);
+    claims.stopWatching();
+    relay = createRelayConnect({
+      endpoint: config.endpoint,
+      getToken: () => config.token,
+      carriers: ["websocket"],
+      webSocket: createNodeWebSocket(page.url.origin),
+    });
+    const refused = relay.connect(config.targets.refused, new AbortController().signal);
+    await expect(refused).rejects.toMatchObject({ code: "ECONNREFUSED" });
+  } finally {
+    await settleEach(
+      claims.stopWatching,
+      () => relay?.close(),
+      fixture.close,
+      claims.release,
+      () => page.stop(true),
+    );
+  }
+});
+
+test("the native relay starts when every released UDP port is taken, and frees its socket", async () => {
+  const page = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("page") });
+  const fixture = createRelayBrowserFixture();
+  const claims = claimReleasedPorts();
+  const bind = DatagramSocket.prototype.bind;
+  const open = new Set<DatagramSocket>();
+  const binds = spyOn(DatagramSocket.prototype, "bind").mockImplementation(function (
+    this: DatagramSocket,
+    ...args: unknown[]
+  ) {
+    open.add(this);
+    this.once("close", () => open.delete(this));
+    return Reflect.apply(bind, this, args);
+  });
+  try {
+    const config = await fixture.start(page.url.origin, true);
+    claims.stopWatching();
+    const session = await fetch(new URL("v1/tcp/session", config.endpoint), {
+      method: "POST",
+      headers: { origin: page.url.origin, authorization: `Bearer ${config.token}` },
+    });
+    const { webtransport } = (await session.json()) as { webtransport: { url: string } };
+    expect(Number(new URL(webtransport.url).port)).toBeGreaterThan(0);
+    expect(open.size).toBe(1);
+    await fixture.close();
+    expect(open.size).toBe(0);
+  } finally {
+    await settleEach(
+      claims.stopWatching,
+      () => binds.mockRestore(),
+      fixture.close,
+      claims.release,
+      () => page.stop(true),
+    );
   }
 });
 
