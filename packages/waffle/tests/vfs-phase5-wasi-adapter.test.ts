@@ -124,6 +124,33 @@ test("guest traversal beneath a preopen crosses mounts without escaping the preo
       expect(guest.setMode(run, 0o2755)).toBe(58);
       expect(guest.setMode(run, 0o1777)).toBe(0);
       expect(guest.stat(run).mode).toBe(0o1777);
+      // WASI default creation modes match Waffle's single-principal defaults: 0700 dirs, 0600 files/sockets.
+      const createdDirPath = guest.resolve(run, "default-dir");
+      expect(typeof createdDirPath === "object" && createdDirPath.node === undefined).toBe(true);
+      const createdDir = guest.create(
+        createdDirPath as Exclude<typeof createdDirPath, number>,
+        "directory",
+      );
+      expect(typeof createdDir).toBe("number");
+      expect(guest.stat(createdDir as number).mode).toBe(0o700);
+      const createdFilePath = guest.resolve(run, "default-file");
+      expect(typeof createdFilePath === "object" && createdFilePath.node === undefined).toBe(true);
+      const createdFile = guest.create(
+        createdFilePath as Exclude<typeof createdFilePath, number>,
+        "file",
+        true,
+      );
+      expect(typeof createdFile).toBe("number");
+      expect(guest.stat(createdFile as number).mode).toBe(0o600);
+      const createdSockPath = guest.resolve(run, "default.sock");
+      expect(typeof createdSockPath === "object" && createdSockPath.node === undefined).toBe(true);
+      const createdSock = guest.create(
+        createdSockPath as Exclude<typeof createdSockPath, number>,
+        "socket",
+        true,
+      );
+      expect(typeof createdSock).toBe("number");
+      expect(guest.stat(createdSock as number).mode).toBe(0o600);
     } finally {
       guest.dispose();
     }
