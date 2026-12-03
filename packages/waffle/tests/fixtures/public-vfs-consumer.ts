@@ -19,7 +19,7 @@ import {
 } from "@waffle-os/runtime/workspaces";
 
 /** @compileFixture Branches on errno codes, never on message text. */
-export function isStale(error: unknown): boolean {
+export function isPublishConflict(error: unknown): boolean {
   const codes: readonly ErrnoCode[] = [Errno.ESTALE, WorkspaceErrno.EEXIST];
   if (!(error instanceof VfsErrnoError || error instanceof WorkspaceErrnoError)) return false;
   return codes.includes(error.errno);

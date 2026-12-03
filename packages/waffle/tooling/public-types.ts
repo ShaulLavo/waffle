@@ -204,6 +204,32 @@ function walkType(
   }
 }
 
+/**
+ * The argument nodes written in a `Box<…>` reference, keyed by the type parameter each one fills.
+ * The checker erases a plain alias such as `type Id = string`, so only the node still names it.
+ */
+function writtenArguments(
+  checker: ts.TypeChecker,
+  node: ts.TypeNode | undefined,
+): ReadonlyMap<ts.Symbol, ts.TypeNode> {
+  const written = new Map<ts.Symbol, ts.TypeNode>();
+  if (!node || !ts.isTypeReferenceNode(node)) return written;
+  const at = checker.getSymbolAtLocation(rightmost(node.typeName));
+  if (!at) return written;
+  const generics = (unaliased(checker, at).declarations ?? []).filter(
+    (d) => ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d) || ts.isTypeAliasDeclaration(d),
+  );
+  const parameters = generics.flatMap((generic) =>
+    Array.from(generic.typeParameters ?? [], (parameter, position) => ({ parameter, position })),
+  );
+  for (const { parameter, position } of parameters) {
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    const argument = node.typeArguments?.[position];
+    if (symbol && argument) written.set(symbol, argument);
+  }
+  return written;
+}
+
 /** Walks every declaration reachable from one entry's exports. */
 function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedType[] {
   const { checker } = declarations;
@@ -238,14 +264,44 @@ function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedT
     referSymbol(unaliased(checker, at), label, required);
   };
 
+  /** Follow each type parameter a kept declaration mentions to the argument written for it. */
+  const visitWritten = (
+    declared: ts.Node,
+    written: ReadonlyMap<ts.Symbol, ts.TypeNode>,
+    label: string,
+  ): void => {
+    const name = ts.isTypeReferenceNode(declared) ? declared.typeName : undefined;
+    const parameter = name && checker.getSymbolAtLocation(name);
+    const argument = parameter && written.get(parameter);
+    if (argument) visit(argument, label);
+    ts.forEachChild(declared, (child) => visitWritten(child, written, label));
+  };
+
   /** Visit only the members a projection keeps; its base stays unnamed. */
-  const project = (node: ts.NodeWithTypeArguments, label: string): void => {
-    for (const property of checker.getPropertiesOfType(checker.getTypeFromTypeNode(node))) {
+  const project = (node: ts.TypeNode & ts.NodeWithTypeArguments, label: string): void => {
+    const projected = checker.getTypeFromTypeNode(node);
+    const base = node.typeArguments?.[0];
+    const written = writtenArguments(checker, base);
+    const keep = (declared: ts.Node, member: string): void => {
+      if (!declarations.isPackageFile(declared.getSourceFile())) return;
+      pending.push({ node: declared, label: member });
+      visitWritten(declared, written, member);
+    };
+    const instantiated = (type: ts.Type, member: string): void =>
+      walkType(declarations, type, (symbol) => referSymbol(symbol, member, true));
+
+    for (const property of checker.getPropertiesOfType(projected)) {
       const member = `${label}.${property.name}`;
-      queue(property, member);
-      walkType(declarations, checker.getTypeOfSymbol(property), (symbol) =>
-        referSymbol(symbol, member, true),
-      );
+      for (const declared of property.declarations ?? []) keep(declared, member);
+      instantiated(checker.getTypeOfSymbol(property), member);
+    }
+    const indexes = checker.getIndexInfosOfType(projected);
+    for (const index of indexes) instantiated(index.type, `${label}[]`);
+    // A mapped index signature forgets its declaration, so read the written one off the base.
+    if (indexes.length && base) {
+      for (const index of checker.getIndexInfosOfType(checker.getTypeFromTypeNode(base))) {
+        if (index.declaration) keep(index.declaration, `${label}[]`);
+      }
     }
     for (const key of node.typeArguments?.slice(1) ?? []) visit(key, label);
   };

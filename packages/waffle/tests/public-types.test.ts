@@ -14,7 +14,7 @@ const HANG_CAP_MS = 120_000;
 
 describe("public type closure", () => {
   test(
-    "every filesystem and workspaces type a public signature names is exported",
+    "root VFS, workspaces and testing filesystem signatures name only exported types",
     () => {
       const unnamed = findUnnamedPublicTypes(PACKAGE_ROOT, [
         { source: root, namedFrom: [root], declaredUnder: "vfs" },
@@ -27,7 +27,7 @@ describe("public type closure", () => {
   );
 
   test(
-    "reports unexported types named by parameters, inferred returns and projected fields",
+    "reports unexported types named by parameters, inferred returns and projected members",
     () => {
       const dir = mkdtempSync(join(tmpdir(), "waffle-public-types-"));
       try {
@@ -53,6 +53,22 @@ export interface Box<T> {
 export interface InTuple { readonly value: number }
 export interface InRecord { readonly value: number }
 export interface InOptional { readonly value: number }
+export interface Entries<T> { [key: string]: T }
+export interface Slots<T> { [slot: number]: T; readonly internal: Dropped }
+export interface InStringIndex { readonly value: number }
+export interface InNumberIndex { readonly value: number }
+export type DeclaredIndexId = string;
+export interface DeclaredIndex { [key: string]: DeclaredIndexId }
+export type FieldId = string;
+export type ListId = string;
+export type IndexId = string;
+export type BaseId = string;
+export type UnusedId = string;
+export interface Versioned<T, U> {
+  readonly version: T;
+  readonly list: readonly T[];
+  readonly unused: U;
+}
 export interface InField { readonly value: number }
 export interface InArray { readonly value: number }
 export interface InLiteral { readonly value: number }
@@ -71,7 +87,7 @@ export const make = () => null as unknown as Inferred;
         writeFileSync(
           join(dir, "index.ts"),
           `export { Owner, make } from "./inner.js";
-import type { Base, Box, Boxed, InAlias, InArray, InField, InLiteral, InMethod, InOptional, InRecord, InTuple, Wide } from "./inner.js";
+import type { Base, Box, Boxed, InAlias, InArray, InField, InLiteral, InMethod, InOptional, InRecord, InTuple, Wide, Entries, Slots, InStringIndex, InNumberIndex, DeclaredIndex, FieldId, ListId, IndexId, BaseId, UnusedId, Versioned } from "./inner.js";
 type Through<T> = Pick<Box<T>, "value">;
 export type Field = Pick<Box<InField>, "value">;
 export type List = Pick<Box<InArray>, "list">;
@@ -82,6 +98,13 @@ export type Aliased = Through<InAlias>;
 export type Tupled = Pick<Box<InTuple>, "pair">;
 export type Recorded = Pick<Box<InRecord>, "map">;
 export type Optional = Pick<Box<InOptional>, "later">;
+export type StringIndexed = Pick<Entries<InStringIndex>, string>;
+export type NumberIndexed = Omit<Slots<InNumberIndex>, "internal">;
+export type Declared = Pick<DeclaredIndex, string>;
+export type PlainField = Pick<Versioned<FieldId, UnusedId>, "version">;
+export type PlainList = Pick<Versioned<ListId, UnusedId>, "list">;
+export type PlainIndex = Pick<Entries<IndexId>, string>;
+export interface PlainBase extends Omit<Versioned<BaseId, UnusedId>, "list" | "unused"> {}
 export type View = Omit<Base, "dropped">;
 export interface Narrow extends Pick<Wide, "held"> {}
 `,
@@ -90,6 +113,9 @@ export interface Narrow extends Pick<Wide, "held"> {}
           { source: "index.ts", namedFrom: ["index.ts"] },
         ]);
         expect(unnamed.map((found) => found.type).toSorted()).toEqual([
+          "BaseId",
+          "DeclaredIndexId",
+          "FieldId",
           "Held",
           "Hidden",
           "InAlias",
@@ -98,11 +124,15 @@ export interface Narrow extends Pick<Wide, "held"> {}
           "InHeritage",
           "InLiteral",
           "InMethod",
+          "InNumberIndex",
           "InOptional",
           "InRecord",
+          "InStringIndex",
           "InTuple",
+          "IndexId",
           "Inferred",
           "Kept",
+          "ListId",
           "Through",
         ]);
       } finally {
