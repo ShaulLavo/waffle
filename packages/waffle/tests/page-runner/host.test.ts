@@ -40,7 +40,7 @@ async function control(mode: FakeMode, filtered = true) {
 test("host keeps filtered full inventory distinct and tolerates unowned service survival", async () => {
   const { result } = await control("pass");
   expect(result.exit).toBe(4);
-  expect(result.required).toHaveLength(6);
+  expect(result.required).toHaveLength(7);
   expect(result.selected).toHaveLength(1);
   expect(result.omitted).toHaveLength(result.required.length - result.selected.length);
   expect(result.cleanup.serviceDisposition).toContain("never signalled");

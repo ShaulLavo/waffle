@@ -49,7 +49,7 @@ function passed() {
 test("inventory comes from both factories and preserves all required cases under filtering", () => {
   const inventory = storageInventory();
   expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(3);
-  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(3);
+  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(4);
   expect(() =>
     exactInventory(
       inventory.map((item) => item.id),

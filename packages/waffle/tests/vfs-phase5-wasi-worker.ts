@@ -202,7 +202,7 @@ function testCooperativeSocketsWatchesAndHandles(
   assert(!("error" in conn) && conn.ino === sock.ino, "connectSocket failed");
   assert(fs.unbindSocket(sock, "test.sock", 1, true) === 0, "unbindSocket failed");
 
-  const watchId = fs.watches.open(subDir, true);
+  const watchId = fs.watches.open(subDir, true, 0);
   const seqBefore = Atomics.load(fs.watches.cells, 3);
   fs.writeFile("/sub/watched.txt", enc.encode("watch-me"));
   Atomics.wait(fs.watches.cells, 3, seqBefore, 2000);
