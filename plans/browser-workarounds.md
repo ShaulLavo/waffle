@@ -113,8 +113,10 @@ while the underlying behavior persists.
   [broker stop runner](../packages/waffle/tests/stop-order-browser-runner.ts).
 - **Separate crash observation.** Terminating a polling guest could crash a Linux WebKit page.
   The broker now allows a guest that polls to unwind first. The iOS 26.5 simulator had no page
-  crash in 60 direct polling stops or 120 broker stops. A remaining direct Linux WebKit crash
-  after the exit report has unknown cause. The serial CI page losses have their own evidence.
+  crash in 60 direct polling stops or 120 broker stops. The remaining direct Linux WebKit crash
+  after the exit report is an engine bug, a shared-memory grow during the worker's teardown
+  ([cause](group-futex-retirement.md#gap-1-a-member-running-guest-code-when-terminated)); the
+  product has no workaround for it. The serial CI page losses have their own evidence.
   [Stop-order controls](group-futex-retirement.md#gap-1-a-member-running-guest-code-when-terminated)
   and [CI triage](ci-flakes.md#webkit-drops-in-the-browser-serial-job-2026-11-11-to-2026-11-21).
 - **Cost.** A non-polling guest can consume the one-second unwind cap. Busy exits remained
