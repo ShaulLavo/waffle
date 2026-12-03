@@ -6,12 +6,12 @@ import {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
   type AppliedMutation,
+  type CommitReceipt,
   type EntryVersion,
   type InodeId,
   type InodeRecord,
   type ParentLink,
   type PreparedMutation,
-  type WriteWatermark,
 } from "../types.js";
 import type { BTreeEntry, CowBTree } from "./btree.js";
 import {
@@ -44,7 +44,7 @@ export interface DiskfsMutationHost {
   allocEntrySeq(): bigint;
   nextMutationSeq(): bigint;
   currentMutationSeq(): bigint;
-  readonly writeWatermark: WriteWatermark;
+  readonly writeWatermark: Promise<CommitReceipt>;
   markDirty(): void;
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;

@@ -18,7 +18,6 @@ import {
   type PreparedMutation,
   type ReadlinkResult,
   type VolumeId,
-  type WriteWatermark,
 } from "../types.js";
 import { DiskfsAllocator, type AllocatorSnapshot } from "./allocator.js";
 import { CowBTree, type BTreeStorage } from "./btree.js";
@@ -532,7 +531,10 @@ export class DiskfsDriver implements FilesystemDriver {
    * root barrier off the chain, so mutations keep running while storage flushes. A concrete write
    * waits for its own epoch. A whole-volume sync picks its target when it reaches the chain.
    */
-  async sync(_throughMutation: bigint, writeWatermark?: WriteWatermark): Promise<CommitReceipt> {
+  async sync(
+    _throughMutation: bigint,
+    writeWatermark?: Promise<CommitReceipt>,
+  ): Promise<CommitReceipt> {
     if (writeWatermark && writeWatermark !== this.working.outcome) {
       return this.awaitEpoch(writeWatermark);
     }
@@ -616,7 +618,7 @@ export class DiskfsDriver implements FilesystemDriver {
    * Off the chain. A failed barrier still needs its rollback, which runs on the chain before the
    * caller sees the error; an epoch a pre-barrier failure discarded has already rolled back.
    */
-  private async awaitEpoch(outcome: WriteWatermark): Promise<CommitReceipt> {
+  private async awaitEpoch(outcome: Promise<CommitReceipt>): Promise<CommitReceipt> {
     try {
       return await outcome;
     } catch (err) {
