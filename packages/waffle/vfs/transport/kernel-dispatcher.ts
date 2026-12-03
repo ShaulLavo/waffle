@@ -94,15 +94,17 @@ const DOORBELL_RECHECK_MS = 250;
 /**
  * Same-lane state polls after a reply. A synchronous guest spins before it parks
  * (guest-client.ts), so a call that follows right away is served without a doorbell event-loop
- * hop. A count, not a clock: a few microseconds on desktop.
+ * hop. A count, not a clock: a few microseconds on desktop. The poll stops early once another
+ * lane rings its doorbell, checked every `OTHER_LANE_CHECK_POLLS` polls.
  */
 const NEXT_REQUEST_POLLS = 4000;
+const OTHER_LANE_CHECK_POLLS = 256;
 /**
  * Requests started from those polls, across all lanes, before the kernel yields one event-loop
- * task. Each start is a microtask, so without the yield a busy lane would hold back other lanes'
- * doorbells, host messages and teardown.
+ * task. Each start is a microtask, so without the yield a busy lane would hold back storage
+ * completions, host messages and teardown, none of which show in lane state.
  */
-const FAST_DISPATCH_LIMIT = 64;
+const FAST_DISPATCH_LIMIT = 32;
 
 interface RequestSnapshot {
   readonly incarnation: number;
@@ -575,7 +577,7 @@ export class VfsKernelDispatcher {
     state.frameWaiter = undefined;
     state.active = false;
     if (!this.canAdmit(state) || this.admissionSealed) return;
-    if (!this.pollForNextRequest(state.view.ctrl)) return;
+    if (!this.pollForNextRequest(state)) return;
     if (this.fastDispatches < FAST_DISPATCH_LIMIT) {
       this.fastDispatches++;
       queueMicrotask(() => this.onDoorbell(state));
@@ -584,10 +586,24 @@ export class VfsKernelDispatcher {
     void this.yieldFastDispatch().then(() => this.onDoorbell(state));
   }
 
-  /** Watch the lane a bounded number of times for the guest's next request. */
-  private pollForNextRequest(ctrl: Int32Array): boolean {
+  /**
+   * Watch the lane a bounded number of times for the guest's next request, giving up as soon as
+   * another lane is waiting, so its doorbell is served next instead of after this lane's poll.
+   */
+  private pollForNextRequest(state: AttachedLaneState): boolean {
+    const ctrl = state.view.ctrl;
     for (let i = 0; i < NEXT_REQUEST_POLLS; i++) {
       if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) return true;
+      if (i % OTHER_LANE_CHECK_POLLS === 0 && this.otherLaneRang(state)) return false;
+    }
+    return false;
+  }
+
+  private otherLaneRang(state: AttachedLaneState): boolean {
+    for (const other of this.attached.values()) {
+      if (other === state) continue;
+      const doorbell = Atomics.load(other.view.ctrl, WORD_DOORBELL_STATE);
+      if (doorbell === DoorbellState.SCHEDULED) return true;
     }
     return false;
   }
