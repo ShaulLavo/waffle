@@ -40,7 +40,7 @@ export async function untilObserved(
   check: () => Promise<boolean>,
   label: string,
   capMs = 30_000,
-  now: () => number = Date.now,
+  now: () => number = () => performance.now(),
 ): Promise<void> {
   const deadline = now() + capMs;
   const expired = () => new Error(`${label} not observed within ${capMs} ms`);

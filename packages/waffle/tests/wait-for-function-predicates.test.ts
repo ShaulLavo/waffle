@@ -11,16 +11,27 @@ const packageRoot = join(import.meta.dir, "..");
 const owner = "testing/page-wait.ts";
 const name = "waitForFunction";
 
-/** Lines that spell `waitForFunction` as code: identifiers, members and computed keys. */
+type Keyed = { key: { type: string; start: number; value?: unknown } };
+
+/** Lines that spell `waitForFunction` as code: identifiers, members and property keys. */
 function reservedNameLines(file: string, text: string): number[] {
-  if (!text.includes(name)) return [];
+  // A `\u` escape can spell the name without its literal text; the parser decodes it.
+  if (!text.includes(name) && !text.includes("\\u")) return [];
   const parsed = parseSync(file, text);
   if (parsed.errors.length) throw new Error(`${file}: ${JSON.stringify(parsed.errors)}`);
   const offsets: number[] = [];
+  const stringKey = (node: Keyed) => {
+    if (node.key.type === "Literal" && node.key.value === name) offsets.push(node.key.start);
+  };
   new Visitor({
     Identifier(node) {
       if (node.name === name) offsets.push(node.start);
     },
+    Property: stringKey,
+    MethodDefinition: stringKey,
+    PropertyDefinition: stringKey,
+    TSPropertySignature: stringKey,
+    TSMethodSignature: stringKey,
     MemberExpression(node) {
       if (!node.computed) return;
       const key = node.property;
@@ -49,6 +60,9 @@ test("the guard finds every code spelling of the reserved name", () => {
     "const { waitForFunction: wait } = page;",
     "const fixture = { async waitForFunction(body: () => Promise<boolean>) { await body(); } };",
     "interface Waiter { waitForFunction(): void }",
+    "page.waitFor\\u0046unction(ready);",
+    'const { "waitForFunction": wait } = page;',
+    'const fixture = { "waitForFunction"() {} };',
   ];
   for (const spelling of spellings) expect(reservedNameLines("fixture.ts", spelling)).toEqual([1]);
 });
