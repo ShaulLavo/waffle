@@ -13,6 +13,11 @@ use web_transport_quinn::{
     WebTransportError,
 };
 
+use std::sync::atomic::AtomicUsize;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::UdpSocket as TokioUdp;
+
 use super::*;
 use crate::destination::Target;
 use crate::policy::{DestinationEntry, Limits, Policy};
@@ -25,8 +30,8 @@ struct Running {
     relay: Arc<Relay>,
     url: url::Url,
     hash: Vec<u8>,
-    _endpoint: quinn::Endpoint,
-    _logs: tokio::io::DuplexStream,
+    endpoint: quinn::Endpoint,
+    logs: BufReader<tokio::io::DuplexStream>,
     _echo: tokio::task::JoinHandle<()>,
 }
 
@@ -70,13 +75,46 @@ async fn running(limits: Limits) -> Running {
         url: discovery["url"].as_str().unwrap().parse().unwrap(),
         hash: URL_SAFE_NO_PAD.decode(hash).unwrap(),
         relay,
-        _endpoint: endpoint,
-        _logs: logs,
+        endpoint,
+        logs: BufReader::new(logs),
         _echo: echo,
     }
 }
 
 impl Running {
+    /// The endpoint's UDP address.
+    fn address(&self) -> SocketAddr {
+        let host = self.url.host_str().unwrap().trim_matches(['[', ']']);
+        SocketAddr::new(host.parse().unwrap(), self.url.port().unwrap())
+    }
+
+    /// Reads log lines until one matches, under a hang cap.
+    async fn until_log(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        let read = async {
+            loop {
+                let mut line = String::new();
+                self.logs.read_line(&mut line).await.unwrap();
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if matches(&event) {
+                    return event;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .expect("no matching log line")
+    }
+
+    /// A client whose streams hold at most 32 unread bytes, less than any open reply.
+    fn small_window_client(&self) -> Client {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(32u32.into());
+        ClientBuilder::new()
+            .with_transport_config(transport)
+            .with_server_certificate_hashes(vec![self.hash.clone()])
+            .unwrap()
+    }
+
     fn client(&self) -> Client {
         ClientBuilder::new()
             .with_server_certificate_hashes(vec![self.hash.clone()])
@@ -440,4 +478,345 @@ async fn an_invalid_replacement_is_never_advertised() {
     assert_eq!(state.discovery()["certificateHashes"][0]["value"], pin);
     assert_eq!(listener.material.hash.as_deref(), Some(pin.as_str()));
     listener.endpoint.close(VarInt::from_u32(0), b"");
+}
+
+/// A UDP relay between one client and the endpoint. It delays every datagram by `delay`, forwards
+/// client datagrams only while `budget` lasts, so a test can stall a handshake or cut the client's
+/// direction off, and drops the endpoint's datagrams until `lose_until`.
+struct Proxy {
+    address: SocketAddr,
+    budget: Arc<AtomicUsize>,
+    lose_until: Arc<Mutex<Option<tokio::time::Instant>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn proxy(server: SocketAddr, delay: Duration, budget: usize) -> Proxy {
+    let front = Arc::new(TokioUdp::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(TokioUdp::bind("127.0.0.1:0").await.unwrap());
+    back.connect(server).await.unwrap();
+    let address = front.local_addr().unwrap();
+    let budget = Arc::new(AtomicUsize::new(budget));
+    let lose_until = Arc::new(Mutex::new(None));
+    let task = tokio::spawn({
+        let (budget, lose_until) = (budget.clone(), lose_until.clone());
+        async move {
+            let mut client = None;
+            let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+            loop {
+                tokio::select! {
+                    received = front.recv_from(&mut up) => {
+                        let (read, from) = received.unwrap();
+                        client = Some(from);
+                        if take(&budget) {
+                            later(delay, back.clone(), up[..read].to_vec(), None);
+                        }
+                    }
+                    received = back.recv(&mut down) => {
+                        let read = received.unwrap();
+                        let until = *lose_until.lock().unwrap();
+                        let lost = until.is_some_and(|until| tokio::time::Instant::now() < until);
+                        if let (Some(client), false) = (client, lost) {
+                            later(delay, front.clone(), down[..read].to_vec(), Some(client));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Proxy {
+        address,
+        budget,
+        lose_until,
+        task,
+    }
+}
+
+/// Takes one from `count`; false when it is zero.
+fn take(count: &AtomicUsize) -> bool {
+    count
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
+}
+
+/// Sends `datagram` after `delay`, to `to` or on the connected socket.
+fn later(delay: Duration, socket: Arc<TokioUdp>, datagram: Vec<u8>, to: Option<SocketAddr>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = match to {
+            Some(to) => socket.send_to(&datagram, to).await,
+            None => socket.send(&datagram).await,
+        };
+    });
+}
+
+/// Waits under a hang cap until `condition` holds.
+async fn until(what: &str, condition: impl Fn() -> bool) {
+    let wait = async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// The deadline belongs to each session: one whose stream authenticates while the session waits
+/// for more streams outlives its own deadline and keeps moving bytes.
+#[tokio::test]
+async fn an_authenticated_session_outlives_its_own_deadline() {
+    let running = running(Limits::default()).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    tokio::time::sleep(AUTH_DEADLINE + Duration::from_secs(1)).await;
+    round_trip(&mut send, &mut recv, b"past the deadline").await;
+    assert!(session.close_reason().is_none());
+    assert_eq!(running.relay.webtransport.active_sessions(), 1);
+}
+
+/// A client that stops reading a stream's download direction is gone, even when the target is
+/// silent and no idle timeout applies: the target and both admissions are released at once, and
+/// the same session can open again.
+#[tokio::test]
+async fn a_stopped_download_ends_the_stream_while_the_target_is_silent() {
+    let limits = Limits {
+        max_connections: 1,
+        max_connections_per_subject: 1,
+        idle_timeout_ms: 0,
+        ..Limits::default()
+    };
+    let mut running = running(limits).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (send, mut recv) = running.opened(&session).await;
+    recv.stop(7).unwrap();
+    let close = running.until_log(|event| event["event"] == "close").await;
+    assert_eq!(close["reason"], "carrier-loss", "{close}");
+    assert!(close.get("resetCode").is_none(), "{close}");
+    assert_eq!(send.stopped().await.unwrap(), Some(1));
+    assert_eq!(running.relay.admissions.counts().active, 0);
+    let (mut send, mut recv) = running.opened(&session).await;
+    round_trip(&mut send, &mut recv, b"again").await;
+}
+
+/// The session's close is the library's task, which can outlast any fixed wait when the round trip
+/// is long. The session's lease and slot stay held until it has let go of the connection.
+///
+/// Every datagram is delayed 2 s each way (a round trip near 4 s), so the close task's own deadline
+/// (3 round trips) is about 12 s. The client's direction is cut off before the relay closes the
+/// unauthenticated session, so nothing answers the close and the task runs to its deadline. The
+/// check comes 6 s after the client saw the close capsule, about 8 s after the relay sent it: well
+/// past a 5 s wait, and well before the task's deadline.
+#[tokio::test]
+async fn a_closing_session_holds_its_lease_until_the_close_settles() {
+    let limits = Limits {
+        header_timeout_ms: 60_000,
+        ..Limits::default()
+    };
+    let running = running(limits).await;
+    let delay = Duration::from_secs(2);
+    let proxy = proxy(running.address(), delay, usize::MAX).await;
+    let client = running.client();
+    let mut url = running.url.clone();
+    url.set_port(Some(proxy.address.port())).unwrap();
+    let request =
+        ConnectRequest::new(url).with_header(ORIGIN, HeaderValue::from_static(ORIGIN_ALLOWED));
+    let session = client.connect(request).await.unwrap();
+    proxy.budget.store(0, Ordering::SeqCst);
+    let closed = tokio::time::timeout(Duration::from_secs(60), session.closed()).await;
+    let (code, _) = closed_with(closed.expect("the relay never closed the session"));
+    assert_eq!(code, 3);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let state = &running.relay.webtransport;
+    assert_eq!(
+        state.leases.counts().active,
+        1,
+        "lease released while closing"
+    );
+    assert_eq!(state.active_sessions(), 1, "slot released while closing");
+    let released = async {
+        while state.leases.counts().active > 0 || state.active_sessions() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), released)
+        .await
+        .expect("the closing session never released its lease");
+}
+
+/// Opens a session whose one stream is being refused, with the reply waiting on the client's
+/// window: its task outlasts a short shutdown grace.
+async fn session_with_a_pending_refusal(
+    running: &mut Running,
+    client: &Client,
+) -> (Session, SendStream, RecvStream) {
+    let session = client.connect(running.request()).await.unwrap();
+    let (mut send, recv) = session.open_bi().await.unwrap();
+    send.write_all(&[0, 0]).await.unwrap();
+    running.until_log(|event| event["event"] == "denied").await;
+    (session, send, recv)
+}
+
+/// The hard stop drops session tasks that outlast the grace. Their sessions still close with code
+/// 4 and the capsule reaches the client before the endpoint closes what is left.
+#[tokio::test]
+async fn the_hard_stop_still_closes_sessions_with_4() {
+    let mut running = running(Limits::default()).await;
+    let client = running.small_window_client();
+    let (session, _send, _recv) = session_with_a_pending_refusal(&mut running, &client).await;
+    let grace = Duration::from_millis(100);
+    crate::server::stop(&running.relay, Some(running.endpoint.clone()), grace).await;
+    let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
+    let (code, reason) = closed_with(closed.expect("the session was never closed"));
+    assert_eq!((code, reason.as_str()), (4, "shutdown"));
+}
+
+/// The endpoint waits for sessions' closes before it closes what is left with code 0. Every
+/// datagram is delayed 50 ms each way, so a retransmission waits at least about 125 ms. The hard
+/// stop comes at once, and the endpoint's datagrams are lost for the next 80 ms: the first
+/// transmission of the code-4 close is lost, and only its retransmission can reach the client.
+#[tokio::test]
+async fn the_shutdown_close_is_retransmitted_before_the_endpoint_closes() {
+    let mut running = running(Limits::default()).await;
+    let proxy = proxy(running.address(), Duration::from_millis(50), usize::MAX).await;
+    let client = running.small_window_client();
+    let mut url = running.url.clone();
+    url.set_port(Some(proxy.address.port())).unwrap();
+    let request =
+        ConnectRequest::new(url).with_header(ORIGIN, HeaderValue::from_static(ORIGIN_ALLOWED));
+    let session = client.connect(request).await.unwrap();
+    let (mut send, _recv) = session.open_bi().await.unwrap();
+    send.write_all(&[0, 0]).await.unwrap();
+    running.until_log(|event| event["event"] == "denied").await;
+    let lost_until = tokio::time::Instant::now() + Duration::from_millis(80);
+    *proxy.lose_until.lock().unwrap() = Some(lost_until);
+    crate::server::stop(
+        &running.relay,
+        Some(running.endpoint.clone()),
+        Duration::ZERO,
+    )
+    .await;
+    let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
+    let (code, reason) = closed_with(closed.expect("the session was never closed"));
+    assert_eq!((code, reason.as_str()), (4, "shutdown"));
+}
+
+/// A rotation that keeps failing is retried once a minute, not in a loop.
+#[tokio::test(start_paused = true)]
+async fn a_failing_rotation_is_retried_after_a_pause() {
+    let config = WebTransport {
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        advertised_url: None,
+        certificate: Certificate::RotatingHash,
+        rotation_ms: None,
+    };
+    let mut listener = bind(&config, Limits::default().window_bytes).unwrap();
+    // Due at once and on every check after.
+    listener.rotation = Some(Duration::ZERO);
+    let policy = Policy::new(&[9; 32], Vec::new(), None, Limits::default(), Vec::new()).unwrap();
+    let relay = Arc::new(Relay::for_tests(policy));
+    let (log_output, _logs) = tokio::io::duplex(1 << 20);
+    let (logger, _writer) = Logger::start(log_output);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let generate = {
+        let (attempts, relay) = (attempts.clone(), relay.clone());
+        move |_now| {
+            // A spinning loop reaches 20 at once; stop it there.
+            if attempts.fetch_add(1, Ordering::SeqCst) + 1 >= 20 {
+                relay.shutdown.cancel();
+            }
+            Err("cannot generate".to_string())
+        }
+    };
+    let endpoint = listener.endpoint.clone();
+    let task = tokio::spawn(check_certificate(listener, relay.clone(), logger, generate));
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    relay.shutdown.cancel();
+    task.await.unwrap();
+    endpoint.close(VarInt::from_u32(0), b"");
+    let attempts = attempts.load(Ordering::SeqCst);
+    assert!(
+        (2..=11).contains(&attempts),
+        "{attempts} attempts in ten minutes"
+    );
+}
+
+/// A QUIC handshake that completes but never sends SETTINGS or CONNECT, held open by the client:
+/// the request deadline reclaims its lease while an established stream keeps moving.
+#[tokio::test]
+async fn the_request_deadline_reclaims_a_stalled_request() {
+    let limits = Limits {
+        header_timeout_ms: 300,
+        ..Limits::default()
+    };
+    let running = running(limits).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    let bare = bare_endpoint();
+    let stalled = bare
+        .connect_with(bare_client_config(), running.address(), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let leases = &running.relay.webtransport.leases;
+    until("the stalled request kept its lease", || {
+        leases.counts().active == 1
+    })
+    .await;
+    let closed = tokio::time::timeout(Duration::from_secs(15), stalled.closed()).await;
+    closed.expect("the relay never closed the stalled connection");
+    round_trip(&mut send, &mut recv, b"live").await;
+}
+
+/// A client that sends its first handshake packet and nothing more: the same deadline reclaims the
+/// lease taken before the handshake, while an established stream keeps moving.
+#[tokio::test]
+async fn the_request_deadline_reclaims_a_stalled_handshake() {
+    let limits = Limits {
+        header_timeout_ms: 300,
+        ..Limits::default()
+    };
+    let running = running(limits).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    let proxy = proxy(running.address(), Duration::ZERO, 1).await;
+    let bare = bare_endpoint();
+    let connecting = bare
+        .connect_with(bare_client_config(), proxy.address, "localhost")
+        .unwrap();
+    let leases = &running.relay.webtransport.leases;
+    until("the handshake never took a lease", || {
+        leases.counts().active == 2
+    })
+    .await;
+    until("the stalled handshake kept its lease", || {
+        leases.counts().active == 1
+    })
+    .await;
+    round_trip(&mut send, &mut recv, b"live").await;
+    drop(connecting);
+}
+
+/// A client endpoint for raw QUIC connections.
+fn bare_endpoint() -> quinn::Endpoint {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    quinn::Endpoint::new(
+        web_transport_quinn::crypto::endpoint_config().unwrap(),
+        None,
+        socket,
+        quinn::default_runtime().unwrap(),
+    )
+    .unwrap()
 }

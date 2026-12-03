@@ -5,20 +5,25 @@
 //!   most [`INCOMING_BUFFER_BYTES`] each. The relay takes one lease from its own pool
 //!   ([`MAX_SESSIONS`] plus [`SPARE_LEASES`]) when quinn hands over an attempt, before the
 //!   handshake, and refuses the attempt when the pool is empty. The lease is held until the
-//!   connection and every stream on it are gone.
+//!   connection and every stream on it are gone, including the library's close task, which owns
+//!   the connection until its close settles.
 //! - **Request.** The relay drives each connection's handshake, HTTP/3 SETTINGS and CONNECT request
 //!   itself, within `headerTimeoutMs`. Before accepting it checks the raw `:path` (the decoder's URL
 //!   normalizes it) and exactly one allowed Origin, then readiness and the session cap. A wrong
 //!   route or Origin is answered 403; not ready or at the cap, 503.
 //! - **Sessions.** At most [`MAX_SESSIONS`]. A session must hand a success reply on one stream
-//!   within [`AUTH_DEADLINE`], or it is closed with code 3. Streams opened before that are bounded by
+//!   within [`AUTH_DEADLINE`], or it is closed with code 3; the deadline is disarmed the moment one
+//!   does. Streams opened before that are bounded by
 //!   the transport's stream limits and receive windows. Each bidirectional stream takes a global
 //!   admission on arrival, or is reset and stopped with code 3. Unidirectional streams are stopped
 //!   with code 3 and datagrams are discarded.
 //! - **Certificates.** A replacement is built into a server config before it is installed, and the
 //!   listener and discovery switch together under one lock. quinn applies a new server config to
-//!   new connections only, so live sessions keep working across a rotation.
-//! - **Shutdown.** Each stream resets with code 4, then its session closes with code 4.
+//!   new connections only, so live sessions keep working across a rotation. A rotation that fails
+//!   keeps the current certificate and is retried after [`ROTATION_RETRY`].
+//! - **Shutdown.** Each stream resets with code 4, then its session closes with code 4. A session
+//!   whose task the hard stop drops is still closed with code 4, and the server waits for those
+//!   closes before it closes what is left of the endpoint.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,6 +73,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// The operator is warned this long before an operator certificate expires.
 const EXPIRY_WARNING: Duration = Duration::from_secs(7 * 86_400);
+/// The wait before retrying a rotation that failed.
+const ROTATION_RETRY: Duration = Duration::from_secs(60);
 /// The default rotation period for generated certificates.
 const DEFAULT_ROTATION: Duration = Duration::from_secs(7 * 86_400);
 
@@ -276,7 +283,13 @@ impl Listener {
         log_certificate(logger, "started", &self.material);
         let endpoint = self.endpoint.clone();
         relay.spawn(accept(self.endpoint.clone(), relay.clone(), logger.clone()));
-        relay.spawn(check_certificate(self, relay.clone(), logger.clone()));
+        let generate = certificate::generate;
+        relay.spawn(check_certificate(
+            self,
+            relay.clone(),
+            logger.clone(),
+            generate,
+        ));
         endpoint
     }
 
@@ -400,19 +413,19 @@ enum Ending {
     Gone,
 }
 
-/// Accepts the session's streams until it ends, then closes it once its streams have.
+/// Accepts the session's streams until it ends, then closes it once its streams have, and returns
+/// once the library's close task has let go of the connection.
 async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
+    let session = ClosesOnDrop(session);
     let streams = TaskTracker::new();
     let authenticated = CancellationToken::new();
-    let deadline = tokio::time::sleep(AUTH_DEADLINE);
-    tokio::pin!(deadline);
+    let unauthenticated = expires_unless(&authenticated, AUTH_DEADLINE);
+    tokio::pin!(unauthenticated);
     let ending = loop {
         tokio::select! {
             biased;
             () = relay.shutdown.cancelled() => break Ending::Close(4, b"shutdown"),
-            () = &mut deadline, if !authenticated.is_cancelled() => {
-                break Ending::Close(3, b"authentication-timeout");
-            }
+            () = &mut unauthenticated => break Ending::Close(3, b"authentication-timeout"),
             accepted = session.accept_bi() => {
                 let Ok((send, recv)) = accepted else { break Ending::Gone };
                 spawn_stream(Wt::new(send, recv), relay, logger, &streams, &authenticated);
@@ -438,8 +451,37 @@ async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
     if let Ending::Close(code, reason) = ending {
         session.close(code, reason);
     }
-    // The close task delivers the capsule, then the connection closes; it bounds its own wait.
-    let _ = tokio::time::timeout(DRAIN, session.closed()).await;
+    // The library's close task delivers the capsule, then closes the connection. It bounds its own
+    // wait, and the connection is the session's, so the slot and lease are held until it is done.
+    session.closed().await;
+}
+
+/// Completes after `deadline` unless `done` is cancelled first; once it is, never.
+async fn expires_unless(done: &CancellationToken, deadline: Duration) {
+    tokio::select! {
+        biased;
+        () = done.cancelled() => std::future::pending().await,
+        () = tokio::time::sleep(deadline) => {}
+    }
+}
+
+/// A session that is closed with code 4 if its task is dropped first, as the shutdown hard stop
+/// does: dropping a session without closing it would close the connection with code 0 and no
+/// capsule. Closing an already closed session does nothing.
+struct ClosesOnDrop(Session);
+
+impl std::ops::Deref for ClosesOnDrop {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.0
+    }
+}
+
+impl Drop for ClosesOnDrop {
+    fn drop(&mut self) {
+        self.0.close(4, b"shutdown");
+    }
 }
 
 /// Starts one stream's task with a global admission, or resets it with code 3 when every
@@ -475,7 +517,13 @@ fn spawn_stream(
 /// Checks the wall clock against the certificate every minute, and at a generated certificate's
 /// rotation time. A generated certificate is replaced at its rotation time, after a clock
 /// rollback, or within an hour of expiry. An operator certificate stops being served at expiry.
-async fn check_certificate(mut listener: Listener, relay: Arc<Relay>, logger: Logger) {
+/// A failed rotation leaves the rotation due; the next attempt waits [`ROTATION_RETRY`].
+async fn check_certificate(
+    mut listener: Listener,
+    relay: Arc<Relay>,
+    logger: Logger,
+    generate: impl Fn(SystemTime) -> Result<Material, String>,
+) {
     let mut last = SystemTime::now();
     let mut warned = false;
     loop {
@@ -497,11 +545,17 @@ async fn check_certificate(mut listener: Listener, relay: Arc<Relay>, logger: Lo
         if !backwards && !rotation_due(&listener.material, rotation, now) {
             continue;
         }
-        let replaced = certificate::generate(now)
+        let replaced = generate(now)
             .and_then(|material| listener.replace(&relay.webtransport, material, now, rotation));
-        match replaced {
-            Ok(()) => log_certificate(&logger, "rotated", &listener.material),
-            Err(_) => log_certificate(&logger, "rotation-failed", &listener.material),
+        if replaced.is_ok() {
+            log_certificate(&logger, "rotated", &listener.material);
+            continue;
+        }
+        log_certificate(&logger, "rotation-failed", &listener.material);
+        tokio::select! {
+            biased;
+            () = relay.shutdown.cancelled() => return,
+            () = tokio::time::sleep(ROTATION_RETRY) => {}
         }
     }
 }

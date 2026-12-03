@@ -98,6 +98,13 @@ pub trait Carrier {
     /// none is ready, `Ready(Err)` when the input ends the stream.
     fn poll_input(&mut self, cx: &mut Context<'_>, inbox: &mut Inbox) -> Poll<Result<(), End>>;
 
+    /// `Ready` once the client has given up the relay's output direction while the stream is open,
+    /// whether or not the relay has output to send. A carrier whose input already reports it, as
+    /// WebSocket's does, keeps the default.
+    fn poll_abandoned(&mut self, _cx: &mut Context<'_>) -> Poll<End> {
+        Poll::Pending
+    }
+
     /// Ready to take one reply or frame.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), End>>;
 
@@ -531,6 +538,9 @@ impl<'a, C: Carrier> Pump<'a, C> {
         }
         if poll_timer(&mut self.idle, cx) {
             return Poll::Ready(Step::Idle);
+        }
+        if let Poll::Ready(end) = self.carrier.poll_abandoned(cx) {
+            return Poll::Ready(Step::CarrierFailed(end));
         }
         // Rotate the starting source so a busy direction never starves the other.
         self.turn = (self.turn + 1) % 4;

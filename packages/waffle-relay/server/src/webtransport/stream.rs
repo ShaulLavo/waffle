@@ -12,7 +12,9 @@
 //!   finishes its send direction (the transport FIN) and waits up to [`DRAIN`] for the client's
 //!   transport FIN and its acknowledgement of everything sent. The client's transport FIN before its
 //!   logical FIN, inside a frame, or while relay data is still uncredited is a protocol error. A
-//!   RESET_STREAM or STOP_SENDING from the client is carrier loss. Every other end resets the send
+//!   RESET_STREAM or STOP_SENDING from the client is carrier loss, observed whether or not the
+//!   relay has output to send. A transport drain that expires stops the client's direction with
+//!   code 3 and is logged as `drain-expired`, like the logical drain. Every other end resets the send
 //!   direction and stops the receive direction with one code: 1 target reset, 2 idle, 3 relay limit
 //!   or protocol violation, 4 shutdown.
 //! - **Refusal.** One owner writes the whole length-prefixed refusal reply, finishes the send
@@ -161,8 +163,9 @@ impl Wt {
         self.settled = true;
     }
 
-    /// Ends the stream for `end`. See the module documentation.
-    async fn finish(&mut self, end: End) {
+    /// Ends the stream for `end` and returns how it actually ended: a graceful end can still
+    /// become a drain expiry, a protocol error or carrier loss while the relay waits for the client.
+    async fn finish(&mut self, end: End) -> End {
         let code = match end {
             End::Fin => return self.close().await,
             End::Reset(code, _) => u32::from(code),
@@ -170,35 +173,53 @@ impl Wt {
             End::PeerClosed(_) | End::Lost => 1,
         };
         self.reset(code);
+        end
     }
 
     /// The graceful end: the transport FIN, then the client's transport FIN and its acknowledgement
-    /// of everything sent, within [`DRAIN`].
-    async fn close(&mut self) {
+    /// of everything sent, within [`DRAIN`]. Anything else resets with the end's code.
+    async fn close(&mut self) -> End {
+        let ended = self.closing().await;
+        match ended {
+            End::Fin => self.settled = true,
+            End::Reset(code, _) => self.reset(u32::from(code)),
+            End::Protocol(_) => self.reset(3),
+            End::PeerClosed(_) | End::Lost => self.reset(1),
+        }
+        ended
+    }
+
+    async fn closing(&mut self) -> End {
         if self.send.finish().is_err() {
-            return self.reset(1);
+            return End::Lost;
         }
         let drain = self.drain.clone();
         let stopped = self.send.stopped();
         let settled = Wt::before_drain(&drain, async {
             let input = self.drain_input();
-            let (ended, acknowledged) = tokio::join!(input, stopped);
-            ended && matches!(acknowledged, Ok(None))
+            tokio::join!(input, stopped)
         })
         .await;
         match settled {
-            Some(true) => self.settled = true,
-            _ => self.reset(3),
+            None => stream::DRAIN_EXPIRED,
+            Some((Err(end), _)) => end,
+            Some((Ok(()), Ok(None))) => End::Fin,
+            Some((Ok(()), _)) => End::Lost,
         }
     }
 
-    /// Waits for the client's transport FIN after its logical FIN. Nothing may come before it.
-    async fn drain_input(&mut self) -> bool {
+    /// Waits for the client's transport FIN after its logical FIN. A byte before it is a protocol
+    /// error; a reset is carrier loss.
+    async fn drain_input(&mut self) -> Result<(), End> {
         if self.input_ended {
-            return true;
+            return Ok(());
         }
         let mut one = [0; 1];
-        matches!(self.recv.read(&mut one).await, Ok(None))
+        match self.recv.read(&mut one).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(PROTOCOL),
+            Err(_) => Err(End::Lost),
+        }
     }
 
     /// The refusal: the whole reply, the transport FIN, the client's acknowledgement, then
@@ -270,6 +291,13 @@ impl Carrier for Wt {
             Err(_) => Err(End::Lost),
         };
         Poll::Ready(result)
+    }
+
+    /// A STOP_SENDING on the relay's send direction, or the session's loss. The relay has not
+    /// finished that direction while the stream is open, so any result means the client is gone.
+    fn poll_abandoned(&mut self, cx: &mut Context<'_>) -> Poll<End> {
+        let _ = ready!(self.send.poll_closed(cx));
+        Poll::Ready(End::Lost)
     }
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), End>> {
@@ -418,7 +446,7 @@ pub async fn serve(
             wt.refuse(code).await;
         }
         Outcome::Ended(end) => {
-            wt.finish(end).await;
+            let end = wt.finish(end).await;
             let event = record.event(Some(end.reason()), Wt::reset_code(end));
             logger.emit(Event::Close(event));
         }
@@ -781,6 +809,70 @@ mod tests {
             assert_eq!(reply, framed_reply(&expected));
             assert_eq!(refusing.send.stopped().await.unwrap(), Some(REFUSED));
             refusing.settle().await;
+        }
+
+        /// An echo target: what the relay writes comes back, and its FIN ends the echo.
+        async fn echo_target() -> SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut read, mut write) = socket.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut write).await;
+            });
+            address
+        }
+
+        /// Both logical FINs and all credit, but the client never finishes its QUIC send direction:
+        /// the relay's transport drain expires, stops that direction with code 3, and the close is
+        /// logged as `drain-expired` with reset code 3, not as a graceful `fin`.
+        #[tokio::test]
+        async fn a_close_the_client_never_finishes_is_logged_as_drain_expired() {
+            let pair = testing::pair().await;
+            let relay = relay_to(echo_target().await);
+            let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
+            send.write_all(&header(&relay, Kind::Dial)).await.unwrap();
+            let (server_send, server_recv) = pair.server.accept_bi().await.unwrap();
+            let (drain, fire) = deadline();
+            let wt = Wt::with_drain(server_send, server_recv, drain);
+            let reservation = relay.admissions.reserve().unwrap();
+            let (log_output, logs) = tokio::io::duplex(1 << 16);
+            let task = tokio::spawn({
+                let relay = relay.clone();
+                async move {
+                    let (logger, _writer) = Logger::start(log_output);
+                    serve(wt, &relay, &logger, reservation, 1, || {}).await;
+                }
+            });
+            let mut length = [0; 2];
+            recv.read_exact(&mut length).await.unwrap();
+            let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
+            recv.read_exact(&mut reply).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            // The logical FIN: the target sees EOF and ends, and the relay's FIN frame follows.
+            send.write_all(&protocol::FIN_FRAME).await.unwrap();
+            let mut fin = [0; 1];
+            recv.read_exact(&mut fin).await.unwrap();
+            assert_eq!(fin, protocol::FIN_FRAME);
+            // Then the relay's transport FIN; the test's own direction stays open.
+            assert!(matches!(recv.read(&mut fin).await, Ok(None)));
+            fire.send(true).unwrap();
+            assert_eq!(send.stopped().await.unwrap(), Some(3));
+            task.await.unwrap();
+            let mut lines = BufReader::new(logs).lines();
+            let mut close = None;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if event["event"] == "close" {
+                    close = Some(event);
+                }
+            }
+            let close = close.expect("no close event");
+            assert_eq!(close["reason"], "drain-expired", "{close}");
+            assert_eq!(close["resetCode"], 3, "{close}");
+            assert_eq!(relay.admissions.counts().active, 0);
         }
 
         #[tokio::test]

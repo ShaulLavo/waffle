@@ -213,22 +213,34 @@ where
     relay.revoked.store(true, Ordering::Release);
     drop(listener);
     drop(diagnostics);
+    stop(&relay, quic, SHUTDOWN_GRACE).await;
+    logger.emit(Event::Stopped);
+    Ok(())
+}
+
+/// Starts shutdown, waits `grace` for every task, then stops the rest. A WebTransport session
+/// closes with code 4 even when the hard stop drops its task; the endpoint then waits for those
+/// closes to reach their peers before it closes whatever is left with code 0.
+pub async fn stop(
+    relay: &Relay,
+    quic: Option<web_transport_quinn::quinn::Endpoint>,
+    grace: Duration,
+) {
     relay.shutdown.cancel();
     relay.tasks.close();
-    if tokio::time::timeout(SHUTDOWN_GRACE, relay.tasks.wait())
+    if tokio::time::timeout(grace, relay.tasks.wait())
         .await
         .is_err()
     {
         relay.hard_stop.cancel();
         relay.tasks.wait().await;
     }
-    if let Some(quic) = quic {
-        // Every session has closed or been dropped; this ends attempts still in the handshake.
-        quic.close(0u32.into(), b"shutdown");
-        let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
-    }
-    logger.emit(Event::Stopped);
-    Ok(())
+    let Some(quic) = quic else {
+        return;
+    };
+    let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
+    quic.close(0u32.into(), b"shutdown");
+    let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
 }
 
 /// The application's worst case, from the configured caps and the libraries' configured limits.

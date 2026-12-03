@@ -271,15 +271,17 @@ the configured UDP address before the TCP listener, and a busy port is a startup
 - *Connections.* quinn queues at most 144 connection attempts of up to 64 KiB each. The relay takes
   a lease from its own pool of 72 (64 sessions plus 8) when quinn hands an attempt over, before the
   handshake, and refuses the attempt when the pool is empty. The lease is held until the connection
-  and its streams are gone.
+  and its streams are gone, including a session close still waiting for its peer (at most three
+  round trips).
 - *Request.* The handshake, HTTP/3 SETTINGS and CONNECT request finish within `headerTimeoutMs`.
   The request's raw `:path` must be exactly `/v1/tcp/wt`, byte for byte, and the request must carry
   exactly one Origin header naming an allowed Origin; otherwise it is answered 403. While not ready,
   or with 64 sessions live, it is answered 503.
 - *Sessions.* A session must hand a success reply on one of its streams within 10 seconds, or it is
-  closed with application code 3 and reason `authentication-timeout`, however busy it is. A client
-  may have 64 bidirectional streams open beside the CONNECT stream, and 8 unidirectional ones; quinn
-  returns stream credit in batches, once 9 streams have closed. Each bidirectional stream takes a
+  closed with application code 3 and reason `authentication-timeout`, however busy it is. The first
+  success reply ends that deadline for the session. A client may have 64 bidirectional streams
+  open beside the CONNECT stream, and 8 unidirectional ones; quinn returns stream credit in
+  batches, once 9 streams have closed. Each bidirectional stream takes a
   global admission when it arrives, so WebSocket and WebTransport streams share `maxConnections`. A
   stream that finds every admission taken is reset and stopped with code 3 and logged as `denied`
   with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded.
@@ -289,16 +291,17 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   otherwise the stream is reset with code 3 (`drain-expired`). A refusal is the whole open-error
   reply, the transport FIN, the client's acknowledgement of both, then STOP_SENDING(1). If that has
   not finished within five seconds, both directions are reset and stopped with code 1; the session
-  and its other streams continue. A RESET_STREAM or STOP_SENDING from the client is logged as
-  `carrier-loss` without a `resetCode`.
+  and its other streams continue. A RESET_STREAM or STOP_SENDING from the client ends the stream at
+  once, even while the target is silent, and is logged as `carrier-loss` without a `resetCode`.
 - *Certificates.* A generated certificate (P-256, 13 days, no SANs) is replaced at its rotation time
   (`rotationMs`, default seven days), after the wall clock moves backwards, or within an hour of
   expiry. The listener and discovery switch to the new certificate together. quinn applies it to new
   connections only, so live sessions keep working, while a new session pinned to the old hash fails
-  its handshake. A replacement that cannot be built is never presented or advertised. Operator
-  certificate files must be valid now, match the advertised hostname and match their key. A warning
-  is logged a week before expiry; at expiry the endpoint stops accepting connections, discovery
-  returns null, live sessions continue, and the files must be replaced and the relay restarted.
+  its handshake. A replacement that cannot be built is never presented or advertised; the rotation
+  is retried a minute later. Operator certificate files must be valid now, match the advertised
+  hostname and match their key. A warning is logged a week before expiry; at expiry the endpoint
+  stops accepting connections, discovery returns null, live sessions continue, and the files must
+  be replaced and the relay restarted.
   Each change is a `webtransport-endpoint` log event with `result` (`started`, `rotated`,
   `rotation-failed`, `certificate-soon-expiring` or `certificate-expired`), the certificate's
   `certificateSha256` and `notAfter`, and `manualActionRequired`.
@@ -307,6 +310,8 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   `webtransport: null` outside the certificate's validity or, for a pinned certificate, within an
   hour of its expiry.
 - *Shutdown.* Each WebTransport stream is reset with code 4, then its session is closed with code 4.
+  A session still busy when the five-second grace ends is closed with code 4 too, and the relay
+  waits for those closes to reach their clients before it closes the endpoint.
 
 **Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
 is full, events are dropped and the next line is a `log-dropped` event with the count. The line
