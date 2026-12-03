@@ -169,12 +169,16 @@ impl Running {
 }
 
 async fn read_success(recv: &mut RecvStream) {
+    let reply = read_reply(recv).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+async fn read_reply(recv: &mut RecvStream) -> Value {
     let mut length = [0; 2];
     recv.read_exact(&mut length).await.unwrap();
     let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
     recv.read_exact(&mut reply).await.unwrap();
-    let reply: Value = serde_json::from_slice(&reply).unwrap();
-    assert_eq!(reply["ok"], true, "{reply}");
+    serde_json::from_slice(&reply).unwrap()
 }
 
 /// One DATA frame through the echo target and back.
@@ -671,15 +675,20 @@ async fn an_authenticated_session_closes_after_its_last_stream_stays_closed() {
     .await;
 }
 
-#[tokio::test]
-async fn a_queued_stream_wins_over_session_idle_expiry() {
-    let running = running(Limits::default()).await;
+const BOUNDARY_IDLE: Duration = Duration::from_secs(4);
+
+/// Drive the session through authentication, then keep it unpolled while a stream queues and
+/// the idle deadline passes. The check can reserve admissions before polling the session again.
+async fn check_idle_boundary(
+    limits: Limits,
+    check: impl AsyncFnOnce(&Running, &Session, SendStream, RecvStream),
+) {
+    let running = running(limits).await;
     let pair = crate::webtransport::testing::pair().await;
     let (logger, _writer) = Logger::start(tokio::io::sink());
     let connection: &quinn::Connection = &pair.server;
     let connection = connection.clone();
-    let idle = Duration::from_secs(4);
-    let session = run_session(pair.server, &running.relay, &logger, idle);
+    let session = run_session(pair.server, &running.relay, &logger, BOUNDARY_IDLE);
     tokio::pin!(session);
 
     let authenticate = async {
@@ -698,7 +707,7 @@ async fn a_queued_stream_wins_over_session_idle_expiry() {
     }
     // Arm the idle timer after cleanup, then leave the session future unpolled.
     assert!(futures_util::poll!(session.as_mut()).is_pending());
-    let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
+    let (mut send, recv) = pair.client.open_bi().await.unwrap();
     let frames = connection.stats().frame_rx.stream;
     send.write_all(&running.open_header()).await.unwrap();
     until("quinn did not receive the queued stream", || {
@@ -706,18 +715,78 @@ async fn a_queued_stream_wins_over_session_idle_expiry() {
     })
     .await;
 
-    advance_clock(idle + Duration::from_secs(1)).await;
-    let exchange = async {
+    advance_clock(BOUNDARY_IDLE + Duration::from_secs(1)).await;
+    let check = tokio::time::timeout(
+        Duration::from_secs(20),
+        check(&running, &pair.client, send, recv),
+    );
+    tokio::pin!(check);
+    let result = tokio::select! {
+        biased;
+        result = &mut check => result,
+        () = &mut session => check.await,
+    };
+    result.expect("idle-boundary check did not settle");
+}
+
+#[tokio::test]
+async fn a_queued_stream_wins_over_session_idle_expiry() {
+    check_idle_boundary(Limits::default(), async |_, client, mut send, mut recv| {
         read_success(&mut recv).await;
         round_trip(&mut send, &mut recv, b"queued at expiry").await;
+        assert!(client.close_reason().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_global_limit_refuses_the_queued_stream_then_closes_the_idle_session() {
+    let limits = Limits {
+        max_connections: 1,
+        ..Limits::default()
     };
-    tokio::select! {
-        () = &mut session => panic!("idle expiry closed a session with a queued stream"),
-        result = tokio::time::timeout(Duration::from_secs(15), exchange) => {
-            result.expect("the queued stream did not echo");
-        }
-    }
-    assert!(pair.client.close_reason().is_none());
+    check_idle_boundary(limits, async |running, client, send, mut recv| {
+        let _held = running.relay.admissions.reserve().unwrap();
+        let received = recv.read(&mut [0]).await;
+        assert!(matches!(received, Err(ReadError::Reset(3))), "{received:?}");
+        assert_eq!(send.stopped().await.unwrap(), Some(3));
+        assert_eq!(
+            closed_with(client.closed().await),
+            (2, "session-idle".into())
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_subject_limit_sends_a_refusal_and_renews_the_idle_period() {
+    let limits = Limits {
+        max_connections_per_subject: 1,
+        ..Limits::default()
+    };
+    check_idle_boundary(limits, async |running, client, send, mut recv| {
+        let _held = running
+            .relay
+            .admissions
+            .subject("s", running.relay.monotonic_ms())
+            .unwrap();
+        let reply = read_reply(&mut recv).await;
+        assert_eq!(reply, json!({"v": 1, "ok": false, "code": "limit"}));
+        assert!(matches!(recv.read(&mut [0]).await, Ok(None)));
+        assert_eq!(send.stopped().await.unwrap(), Some(1));
+        until("the refused stream still holds a global admission", || {
+            running.relay.admissions.counts().active == 0
+        })
+        .await;
+        advance_clock(BOUNDARY_IDLE / 2).await;
+        assert!(client.close_reason().is_none());
+        advance_clock(BOUNDARY_IDLE).await;
+        assert_eq!(
+            closed_with(client.closed().await),
+            (2, "session-idle".into())
+        );
+    })
+    .await;
 }
 
 /// A datagram naming another session is discarded like any other. The library reports it as an
