@@ -87,6 +87,12 @@ function rotate(map: Map<number, Watch>, watch: Watch): void {
 /** Process-local watch ids over the opener's filesystem session. Ids are never reused. */
 export class GuestWatchTable implements GuestWatchReadiness {
   #fs: WatchFileSystem;
+  /**
+   * This table's drain group on the session, named by the service when the table opens a watch
+   * with none open (0 otherwise). The service reclaims a group with its last watch. Tables sharing
+   * a session drain only their own watches.
+   */
+  #group = 0;
   #watches!: Map<number, Watch>;
   #byService!: Map<number, Watch>;
   #buffered!: Map<number, Watch>;
@@ -167,11 +173,17 @@ export class GuestWatchTable implements GuestWatchReadiness {
     watch.observed = generation;
   }
 
+  /** The watch may hold records the service has not returned, whatever the counter says. */
+  #unobserve(watch: Watch): void {
+    if (!watch.ended && watch.observed === this.#observedGen) this.#observedCount--;
+    watch.observed = NaN;
+  }
+
   #markEnded(watch: Watch): void {
     if (watch.ended) return;
     this.#closeService(watch);
     watch.ended = true;
-    this.#activeCount--;
+    this.#released();
     if (watch.observed === this.#observedGen) this.#observedCount--;
     watch.errno = 0;
     mapDelete(this.#byService, watch.service);
@@ -184,7 +196,8 @@ export class GuestWatchTable implements GuestWatchReadiness {
   open(handle: FileHandle, recursive: boolean): number {
     if (this.#nextId > LAST_ID) throw new FilesystemError(EAGAIN, "watch ids exhausted");
     const observed = atomicsLoad(this.#fs.cells, 3);
-    const service = this.#fs.open(handle, recursive);
+    const service = this.#fs.open(handle, recursive, this.#group);
+    if (this.#group === 0) this.#group = service;
     const id = this.#nextId++;
     const watch: Watch = { id, service, observed: NaN, queue: [], head: 0, ended: false, errno: 0 };
     mapSet(this.#watches, id, watch);
@@ -243,8 +256,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     }
     const errno = pick.errno;
     pick.errno = 0;
-    if (pick.observed === this.#observedGen) this.#observedCount--;
-    pick.observed = NaN;
+    this.#unobserve(pick);
     this.#drainMore = true;
     mapDelete(this.#errored, pick.id);
     return watchError(pick.id, errno);
@@ -278,7 +290,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     if (!watch.ended) {
       this.#closeService(watch);
       mapDelete(this.#byService, watch.service);
-      this.#activeCount--;
+      this.#released();
       if (watch.observed === this.#observedGen) this.#observedCount--;
     }
     mapDelete(this.#buffered, id);
@@ -290,6 +302,11 @@ export class GuestWatchTable implements GuestWatchReadiness {
       this.#drainMore = false;
     }
     return 0;
+  }
+
+  /** One service watch closed; the service reclaims the group with the last one. */
+  #released(): void {
+    if (--this.#activeCount === 0) this.#group = 0;
   }
 
   #closeService(watch: Watch): void {
@@ -311,14 +328,17 @@ export class GuestWatchTable implements GuestWatchReadiness {
     this.#activeCount = this.#observedCount = 0;
     this.#tableObserved = undefined;
     this.#drainMore = false;
+    this.#group = 0;
   }
 
-  #applyBatch(watch: Watch, batch: WatchBatch, generation: number): boolean {
+  /** `generation` is undefined when the service may still hold records for this watch. */
+  #applyBatch(watch: Watch, batch: WatchBatch, generation: number | undefined): boolean {
     if (batch.kind === "closed") {
       this.#markEnded(watch);
       return true;
     }
-    this.#setObserved(watch, generation);
+    if (generation === undefined) this.#unobserve(watch);
+    else this.#setObserved(watch, generation);
     watch.queue = encodeBatch(batch);
     watch.head = 0;
     if (watch.queue.length) mapSet(this.#buffered, watch.id, watch);
@@ -333,7 +353,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     this.#tableObserved = generation;
     let drained: WatchDrainResult;
     try {
-      drained = this.#fs.drain!();
+      drained = this.#fs.drain!(this.#group);
     } catch (error) {
       if (error instanceof FilesystemError && error.errno === ENOTSUP) {
         this.#tableObserved = undefined;
@@ -345,6 +365,9 @@ export class GuestWatchTable implements GuestWatchReadiness {
       throw error;
     }
     this.#drainMore = drained.more;
+    // A partial drain may have split a watch's records. Each watch in it stays unobserved, so it
+    // reads as ready until its own read reaches the service; that read observes it again.
+    const observed = drained.more ? undefined : generation;
     for (let index = 0; index < drained.entries.length; index++) {
       const entry = drained.entries[index]!;
       const watch = mapGet(this.#byService, entry.id);
@@ -353,7 +376,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
         watch.errno = entry.errno;
         mapSet(this.#errored, watch.id, watch);
       } else {
-        this.#applyBatch(watch, entry.batch, generation);
+        this.#applyBatch(watch, entry.batch, observed);
       }
     }
     return false;
