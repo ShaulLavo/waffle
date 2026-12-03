@@ -1,37 +1,35 @@
 import { encodeBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
 import { traverseMountedChildren, type MountNode } from "../engine-helpers.js";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import { Errno, isVfsErrnoError } from "../errno.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { ROOT_CALLER, type DirectoryEntry, type InodeId, type PathStat } from "../types.js";
 import type { Entry, EntryMetadata } from "./protocol.js";
 
 export async function lookupPath(engine: VfsEngine, path: string): Promise<Entry | undefined> {
   const raw = encodeBytePath(path);
-  let stat: PathStat;
+  let resolved: Awaited<ReturnType<VfsEngine["lookupPath"]>>;
   try {
-    stat = await engine.statPath(raw, { follow: false });
+    resolved = await engine.lookupPath(raw);
   } catch (err) {
     if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
       return undefined;
     }
     throw err;
   }
-  if (stat.kind === "symlink") {
-    return { ...entryTimes(stat), kind: "symlink", target: await readlinkPath(engine, path) };
+  const { inode } = resolved;
+  if (resolved.kind === "symlink") {
+    return {
+      ...entryTimes(inode),
+      kind: "symlink",
+      target: new TextDecoder().decode(resolved.link),
+    };
   }
-  if (stat.kind !== "directory") return leafMetadata(stat);
-  return lookupDirectory(engine, raw);
-}
-
-async function lookupDirectory(engine: VfsEngine, raw: Uint8Array): Promise<Entry> {
-  const root = await engine.openRoot(raw, { binding: "inode" }, ROOT_CALLER);
+  if (resolved.kind === "leaf") return leafMetadata(inode);
+  const { root, mount } = resolved;
   try {
-    const dir = await root.stat(".");
-    const mount = engine.wasiOpsHost().getMount(root.mountId);
-    if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Directory mount released");
     const children = await lookupChildren(root, mount);
-    return { ...entryTimes(dir), kind: "dir", children };
+    return { ...entryTimes(inode), kind: "dir", children };
   } finally {
     await root.close();
   }

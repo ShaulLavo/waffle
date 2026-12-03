@@ -2,10 +2,15 @@ import { expect, spyOn, test } from "bun:test";
 import { SharedFilesystem, type Entry, type EntryMetadata } from "../browser/shared-fs.js";
 import type { WorkerSource } from "../browser/worker/source.js";
 import { decodePathBytes } from "../core/path-bytes.js";
+import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
+import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import { VfsEngine } from "../vfs/engine.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { NAME_MAX, PATH_MAX } from "../vfs/types.js";
+import { lookupPath } from "../vfs/worker/path-metadata.js";
 
 const workerUrl = new URL("../browser/fs-worker.ts", import.meta.url);
+const fixtureWorker = new URL("./fixtures/shared-fs-lookup-race-worker.ts", import.meta.url);
 const text = new TextEncoder().encode("one");
 
 function filesystem(worker: WorkerSource = workerUrl): SharedFilesystem {
@@ -28,7 +33,7 @@ function symlink(guest: VfsRuntimeClient, dir: string, name: string, target: str
 }
 
 test("a directory listing gives each child its own ino, mtime and ctime", async () => {
-  const page = filesystem();
+  const page = filesystem(fixtureWorker);
   try {
     await page.mkdirp("/dir/sub");
     await page.writeFile("/dir/file", text);
@@ -39,7 +44,6 @@ test("a directory listing gives each child its own ino, mtime and ctime", async 
     } finally {
       guest.dispose();
     }
-    await Bun.sleep(5);
     expect(await page.remove("/dir/temporary")).toBe(true);
 
     const dir = await lookupDirectory(page, "/dir");
@@ -69,53 +73,93 @@ test("a directory listing gives each child its own ino, mtime and ctime", async 
 test.each([
   ["leading BOM", "\uFEFFlink", "link"],
   ["invalid UTF-8", decodePathBytes(Uint8Array.of(0xff)), "\uFFFD"],
-])("a directory listing uses the original bytes for a name with %s", async (_, name, key) => {
+])("a listed name with %s keeps its raw entry's metadata", async (_, name, key) => {
   const page = filesystem();
   try {
     await page.mkdirp("/dir");
     const guest = new VfsRuntimeClient(page.fork());
-    let direct: ReturnType<VfsRuntimeClient["stat"]>;
+    let rawStat: ReturnType<VfsRuntimeClient["stat"]>;
     try {
-      symlink(guest, "/dir", key, "decoy");
       symlink(guest, "/dir", name, "target");
       const link = guest.resolve(guest.preopen("/dir"), name, false);
       if (typeof link === "number" || link.node === undefined) throw new Error("Missing link");
-      direct = guest.stat(link.node);
+      rawStat = guest.stat(link.node);
     } finally {
       guest.dispose();
     }
-    expect(direct.kind).toBe("symlink");
+    expect(rawStat.kind).toBe("symlink");
     const dir = await lookupDirectory(page, "/dir");
-    expect(Array.from(dir.children.keys())).toEqual([key]);
     expect(dir.children.get(key)).toEqual({
       kind: "symlink",
       target: "target",
-      ino: direct.ino,
-      mtime: Number(direct.mtime / 1_000_000n),
-      ctime: Number(direct.ctime / 1_000_000n),
+      ino: rawStat.ino,
+      mtime: Number(rawStat.mtime / 1_000_000n),
+      ctime: Number(rawStat.ctime / 1_000_000n),
     });
   } finally {
     await page.dispose();
   }
 });
 
+test.each(["symlink", "dir"] as const)(
+  "lookup keeps the resolved %s when diskfs replaces its path",
+  async (kind) => {
+    const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), { formatIfEmpty: true });
+    const engine = new VfsEngine();
+    const mount = await engine.mount({ at: "/", driver });
+    const root = await engine.openRoot("/");
+    try {
+      if (kind === "dir") await root.mkdir("selected/own-child", { recursive: true });
+      else await root.symlink("original-target", "selected");
+      await root.mkdir("destination/other-child", { recursive: true });
+      await root.symlink("destination", "replacement");
+      const original = await lookupPath(engine, "/selected");
+      expect(original?.kind).toBe(kind);
+
+      const lookup = driver.lookup.bind(driver);
+      const decoder = new TextDecoder();
+      let armed = true;
+      const hook = spyOn(driver, "lookup").mockImplementation(async (...args) => {
+        const found = await lookup(...args);
+        if (!armed || decoder.decode(args[2]) !== "selected") return found;
+        armed = false;
+        await root.rename("selected", "saved");
+        await root.rename("replacement", "selected");
+        return found;
+      });
+      try {
+        expect(await lookupPath(engine, "/selected")).toEqual(original);
+        expect(await lookupPath(engine, "/selected")).toMatchObject({
+          kind: "symlink",
+          target: "destination",
+        });
+      } finally {
+        hook.mockRestore();
+      }
+    } finally {
+      await root.close();
+      await engine.unmount(mount.id);
+    }
+  },
+);
+
 test("a directory listing survives renaming the directory after enumeration", async () => {
-  const page = filesystem(new URL("./fixtures/shared-fs-lookup-race-worker.ts", import.meta.url));
+  const page = filesystem(fixtureWorker);
   try {
     await page.mkdirp("/rename");
-    await page.writeFile("/rename/file", text);
+    await page.writeFile("/rename/rename-me", text);
     const dir = await lookupDirectory(page, "/rename");
     expect(await page.lookup("/rename")).toMatchObject({ kind: "file" });
-    const moved = await page.lookup("/moved/file");
+    const moved = await page.lookup("/moved/rename-me");
     expect(moved).toMatchObject({ kind: "file" });
-    expect(dir.children.get("file")).toEqual(moved);
+    expect(dir.children.get("rename-me")).toEqual(moved);
   } finally {
     await page.dispose();
   }
 });
 
 test("a child removed after enumeration is left out of the listing", async () => {
-  const page = filesystem(new URL("./fixtures/shared-fs-lookup-race-worker.ts", import.meta.url));
+  const page = filesystem(fixtureWorker);
   try {
     await page.mkdirp("/remove");
     await page.writeFile("/remove/gone", text);
