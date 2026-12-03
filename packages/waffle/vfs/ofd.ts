@@ -685,24 +685,26 @@ async function streamWriteToOfd(
     );
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
-  let baseOffset = explicitOffset ?? shared.offset;
+  const baseOffset = useAppend
+    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
+    : (explicitOffset ?? shared.offset);
   let totalAccepted = 0;
   let lastApplied: AppliedMutation | undefined;
   const earlierPrefixes: EarlierWritePrefixes | undefined = shared.syncOnWrite ? [] : undefined;
 
   while (true) {
-    const chunk = await pullFrame();
-    if (!chunk || chunk.byteLength === 0) break;
     const afterWrite = earlierPrefixes ? lastApplied?.writeWatermark : undefined;
-    const append = useAppend && totalAccepted === 0;
+    let chunk;
     let applied;
     try {
+      chunk = await pullFrame();
+      if (!chunk || chunk.byteLength === 0) break;
       applied = await applyWriteFrame(host, shared, caller, {
         kind: "write",
         inode: shared.inode,
         offset: baseOffset + BigInt(totalAccepted),
         bytes: chunk,
-        append,
+        append: false,
         afterWrite,
       });
     } catch (err) {
@@ -710,18 +712,17 @@ async function streamWriteToOfd(
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
-    if (append && applied.newOffset !== undefined) baseOffset = applied.newOffset - BigInt(count);
-    if (applied.inode && count > 0 && !applied.noMutation) {
-      if (earlierPrefixes && afterWrite && afterWrite !== applied.writeWatermark) {
-        // With one barrier in flight, all epochs older than these two have landed.
-        earlierPrefixes[1] = earlierPrefixes[0];
-        earlierPrefixes[0] = {
-          written: totalAccepted,
-          watermark: afterWrite,
-        };
-      }
-      lastApplied = applied;
+    if (
+      earlierPrefixes &&
+      afterWrite &&
+      applied.writeWatermark !== undefined &&
+      afterWrite !== applied.writeWatermark
+    ) {
+      // With one barrier in flight, all epochs older than these two have landed.
+      earlierPrefixes[1] = earlierPrefixes[0];
+      earlierPrefixes[0] = { written: totalAccepted, watermark: afterWrite };
     }
+    if (count > 0 && !applied.noMutation) lastApplied = applied;
     totalAccepted += count;
     if (!earlierPrefixes && explicitOffset === undefined) {
       shared.offset = baseOffset + BigInt(totalAccepted);

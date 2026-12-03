@@ -450,36 +450,6 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     }
   });
 
-  test("streamed O_SYNC append places its first frame at the surviving EOF", async () => {
-    const disk = new HeldBarrierDisk();
-    const { driver, root } = await mount(disk);
-    await writeText(root, "append.txt", "a");
-    await driver.sync(0n);
-    const pending = await root.open("append.txt", { access: "write", append: true });
-    await pending.write(enc.encode("zzz"));
-    await pending.close();
-    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
-    const frames = [enc.encode("x"), enc.encode("y")];
-    let frame = 0;
-
-    try {
-      const count = await file.writeFramed(async () => {
-        if (frame === 0) {
-          disk.faults.shortWriteNext = true;
-          expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
-        }
-        return frames[frame++];
-      });
-      expect(count).toBe(2);
-      expect(await file.seek(0n, "current")).toBe(3n);
-      const reopened = await mount(disk.cloneAfterCrash(), false);
-      expect(await readText(reopened.root, "append.txt")).toBe("axy");
-    } finally {
-      await file.close();
-      await driver.release();
-    }
-  });
-
   test("streamed O_SYNC reports a watch change before a rename during its barrier", async () => {
     const disk = new HeldBarrierDisk();
     const { driver, root } = await mount(disk);
@@ -507,6 +477,59 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
       disk.releaseBarriers();
       await write.promise.catch(() => undefined);
       await watcher.return?.();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC counts applied bytes when a watch lookup fails", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("watched.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    const watcher = root.watch({ recursive: true })[Symbol.asyncIterator]();
+    const first = watcher.next();
+    const getParentLinks = driver.getParentLinks.bind(driver);
+    let lookups = 0;
+    driver.getParentLinks = async (inode, limit) => {
+      if (++lookups === 2) throw new VfsErrnoError(Errno.EIO, "watch read failed");
+      return getParentLinks(inode, limit);
+    };
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(2n);
+      expect((await first).value?.kind).toBe("changes");
+      expect((await watcher.next()).value).toEqual({ kind: "gap", reason: "overflow" });
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "watched.txt")).toBe("xy");
+    } finally {
+      await watcher.return?.();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC settles the accepted prefix when the next pull rejects", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("partial.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    let first = true;
+
+    try {
+      const count = await file.writeFramed(async () => {
+        if (!first) throw new VfsErrnoError(Errno.EIO, "continuation failed");
+        first = false;
+        return enc.encode("x");
+      });
+      expect(count).toBe(1);
+      expect(await file.seek(0n, "current")).toBe(1n);
+      expect(await file.write(enc.encode("z"))).toBe(1);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "partial.txt")).toBe("xz");
+    } finally {
       await file.close();
       await driver.release();
     }

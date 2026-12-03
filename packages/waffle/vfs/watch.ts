@@ -166,7 +166,11 @@ export class VfsWatchManager {
     const targets = this.subscriptionsForDriver(event.driver);
     if (targets.length === 0) return;
 
-    const snapshot = await this.captureProjectionSnapshot(event);
+    // A failed lookup loses a watch event, but the mutation has already applied.
+    const snapshot = await this.captureProjectionSnapshot(event).catch(() => ({
+      parentLinks: undefined,
+      truncated: true,
+    }));
     for (const sub of targets) {
       if (sub.closed) continue;
       // An identity watch needs no aliases, so a truncated fan-out cannot cost it events.
@@ -174,7 +178,9 @@ export class VfsWatchManager {
         this.pushOverflowGap(sub);
         continue;
       }
-      const changes = await this.projectFromSnapshot(sub, event, snapshot);
+      const changes = await this.projectFromSnapshot(sub, event, snapshot).catch(
+        (): "overflow" => "overflow",
+      );
       if (changes === "overflow") {
         this.pushOverflowGap(sub);
         continue;
