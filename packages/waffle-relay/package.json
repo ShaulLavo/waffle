@@ -72,6 +72,7 @@
     "prepack": "bun run build",
     "pack:check": "bun scripts/pack-check.ts",
     "size": "bun scripts/size.ts",
+    "server:build": "bun scripts/build-server.ts",
     "test:worker": "bun scripts/test-worker.ts",
     "test:install": "bun scripts/install-check.ts"
   },
