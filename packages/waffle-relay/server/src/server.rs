@@ -111,6 +111,28 @@ impl Relay {
     }
 }
 
+#[cfg(test)]
+impl Relay {
+    /// A relay for unit tests: `policy`, no listeners, and a resolver that is never asked.
+    pub fn for_tests(policy: Policy) -> Relay {
+        let unused = SocketAddr::from(([127, 0, 0, 1], 9));
+        Relay {
+            admissions: Admissions::new(&policy.limits),
+            leases: Leases::new(policy.limits.max_connections as usize + SPARE_LEASES),
+            policy,
+            resolver: SystemResolver::with(vec![unused], crate::resolver::Retry::DEFAULT),
+            flows: Arc::default(),
+            listen: unused,
+            shutdown: CancellationToken::new(),
+            hard_stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            revoked: AtomicBool::new(false),
+            next_id: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+}
+
 /// Runs the relay until `shutdown` resolves, then closes listeners and waits up to
 /// [`SHUTDOWN_GRACE`] for open connections and streams.
 pub async fn run<S>(config: ServeConfig, logger: &Logger, shutdown: S) -> Result<(), String>

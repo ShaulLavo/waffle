@@ -8,8 +8,10 @@
 //! 3. **Open.** [`Pump`] relays bytes under the credit ledger until graceful close or a reset.
 //!
 //! Every exit path ends in exactly one terminal log event: a `denied` event when the open was
-//! refused with a reply, otherwise one `close` event. The global admission is held until the
-//! carrier has closed, and the connection's lease until its socket is gone.
+//! refused with a reply, otherwise one `close` event. Once the target is dialled, the stream's
+//! global and subject admissions are held until its carrier has closed: the close handshake
+//! settles, or the drain deadline ends it and the socket is dropped. They are released once, by
+//! dropping them after the socket. The connection's lease is held until its socket is gone.
 //!
 //! Bounds: the target is read only with send credit, into one buffer of at most 64 KiB; at most one
 //! outbound frame is in the carrier's write path, and the next is queued only after it flushed;
@@ -32,7 +34,7 @@ use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tokio_tungstenite::WebSocketStream;
@@ -76,6 +78,11 @@ pub const INBOUND_BYTES: usize = 2 * (READ_BUFFER_BYTES + FRAME_HEADER_BYTES + M
 pub const WRITE_BUFFER_BYTES: usize = MAX_MESSAGE_BYTES + 2 * FRAME_HEADER_BYTES + 128;
 
 type Ws = WebSocketStream<TokioIo<Upgraded>>;
+
+/// The byte stream under a carrier: the upgraded connection, or an in-memory pipe in tests.
+trait Io: AsyncRead + AsyncWrite + Unpin {}
+
+impl<S> Io for S where S: AsyncRead + AsyncWrite + Unpin {}
 
 /// The carrier's WebSocket limits. [`INBOUND_BYTES`] bounds what the decoder can hold under them.
 pub fn config() -> WebSocketConfig {
@@ -185,7 +192,7 @@ async fn refuse_upgrade(mut ws: Ws, logger: &Logger, code: TcpErrorCode, id: u64
 /// Sends a refusal reply and closes with `close_code`, waiting at most [`DRAIN`] for the client. A
 /// refused upgrade closes with 1000; a refused open closes with the target-reset code, 4001, the
 /// WebSocket twin of the WebTransport denial's code 1.
-async fn refuse(ws: &mut Ws, code: TcpErrorCode, close_code: CloseCode) {
+async fn refuse<S: Io>(ws: &mut WebSocketStream<S>, code: TcpErrorCode, close_code: CloseCode) {
     let reply = Message::text(protocol::refusal_reply(code));
     let _ = tokio::time::timeout(DRAIN, async {
         if ws.send(reply).await.is_ok() {
@@ -280,7 +287,13 @@ enum Outcome {
 }
 
 /// Runs one admitted stream to its end, then closes the carrier and logs exactly once.
-async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, reservation: StreamAdmission, id: u64) {
+async fn serve<S: Io>(
+    mut ws: WebSocketStream<S>,
+    relay: &Relay,
+    logger: &Logger,
+    reservation: StreamAdmission,
+    id: u64,
+) {
     let mut record = Record {
         id,
         reservation: Some(reservation),
@@ -314,7 +327,12 @@ async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, reservation: StreamAd
     drop(record);
 }
 
-async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record) -> Outcome {
+async fn stream<S: Io>(
+    ws: &mut WebSocketStream<S>,
+    relay: &Relay,
+    logger: &Logger,
+    record: &mut Record,
+) -> Outcome {
     let header = match read_header(ws, relay).await {
         Ok(text) => text,
         Err(end) => return Outcome::Ended(end),
@@ -331,16 +349,20 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
         Err(outcome) => return outcome,
     };
     let (authorized, target) = opened;
+    let (deadline, peer) = (authorized.deadline, authorized.peer);
+    // From here the record holds the admissions, so every exit keeps them until the carrier has
+    // closed, as `serve` drops the record only after the socket.
+    record.authorized = Some(authorized);
     // Input that arrived while the dial finished is still opening-phase input.
     if let Err(end) = no_opening_input(ws) {
         return Outcome::Ended(end);
     }
-    if authorized.remaining().is_none() {
+    if policy::remaining(deadline).is_none() {
         return Outcome::Refused(TcpErrorCode::TargetTimeout);
     }
-    let reply = protocol::open_reply(authorized.peer, relay.policy.limits.window_bytes);
+    let reply = protocol::open_reply(peer, relay.policy.limits.window_bytes);
     match within(
-        || authorized.remaining(),
+        || policy::remaining(deadline),
         hand_reply(ws, Message::text(reply)),
     )
     .await
@@ -358,13 +380,12 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
     record.received = pump.state.received;
     // The target closes now; the admissions are released after the carrier closes.
     drop(pump);
-    record.authorized = Some(authorized);
     Outcome::Ended(end)
 }
 
 /// Waits up to `headerTimeoutMs` for the first message, which must be text of at most 8 KiB. A header
 /// that arrives at or after the deadline is late.
-async fn read_header(ws: &mut Ws, relay: &Relay) -> Result<String, End> {
+async fn read_header<S: Io>(ws: &mut WebSocketStream<S>, relay: &Relay) -> Result<String, End> {
     let timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
     let deadline = tokio::time::Instant::now() + timeout;
     tokio::select! {
@@ -376,7 +397,7 @@ async fn read_header(ws: &mut Ws, relay: &Relay) -> Result<String, End> {
     }
 }
 
-async fn first_text(ws: &mut Ws) -> Result<String, End> {
+async fn first_text<S: Io>(ws: &mut WebSocketStream<S>) -> Result<String, End> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(text))) if text.len() <= MAX_OPEN_BYTES => {
@@ -459,8 +480,8 @@ fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
 /// Admits the open and dials the target within `connectTimeoutMs`, while watching the carrier.
 /// The budget is the one [`Policy::authorize`](crate::policy::Policy::authorize) starts: resolution
 /// ends at its deadline, and [`Authorized::remaining`] bounds the dial.
-async fn open(
-    ws: &mut Ws,
+async fn open<S: Io>(
+    ws: &mut WebSocketStream<S>,
     relay: &Relay,
     header: &OpenHeader,
     record: &mut Record,
@@ -560,7 +581,7 @@ fn unix_seconds() -> i64 {
 }
 
 /// Closes the carrier for `end`, waiting at most [`DRAIN`] for the client's close.
-async fn finish(ws: &mut Ws, end: End) {
+async fn finish<S: Io>(ws: &mut WebSocketStream<S>, end: End) {
     match end {
         End::Fin => close(ws, CloseCode::Normal).await,
         End::Close(code, _) => close(ws, code).await,
@@ -571,7 +592,7 @@ async fn finish(ws: &mut Ws, end: End) {
     }
 }
 
-async fn close(ws: &mut Ws, code: CloseCode) {
+async fn close<S: Io>(ws: &mut WebSocketStream<S>, code: CloseCode) {
     let frame = CloseFrame {
         code,
         reason: "".into(),
@@ -644,8 +665,8 @@ enum Step {
 
 /// The open phase of one stream, driven by one poll function so every wait is cancel-safe and the
 /// stream holds exactly the state the ledger allows.
-struct Pump<'a> {
-    ws: &'a mut Ws,
+struct Pump<'a, S: Io> {
+    ws: &'a mut WebSocketStream<S>,
     target: TcpStream,
     state: FlowState,
     upload: Upload,
@@ -663,14 +684,14 @@ struct Pump<'a> {
     counters: &'a FlowCounters,
 }
 
-impl<'a> Pump<'a> {
+impl<'a, S: Io> Pump<'a, S> {
     fn new(
-        ws: &'a mut Ws,
+        ws: &'a mut WebSocketStream<S>,
         target: TcpStream,
         state: FlowState,
         counters: &'a FlowCounters,
         relay: &Relay,
-    ) -> Pump<'a> {
+    ) -> Pump<'a, S> {
         let idle_ms = relay.policy.limits.idle_timeout_ms;
         let idle_timeout = (idle_ms > 0).then(|| Duration::from_millis(u64::from(idle_ms)));
         Pump {
@@ -1065,6 +1086,153 @@ mod tests {
         assert_eq!(SHUTDOWN.reset_code(), Some(4));
         assert_eq!(PROTOCOL.reset_code(), None);
         assert_eq!(End::Lost.reason(), "carrier-loss");
+    }
+
+    /// A relay whose one destination dials `target`, with one stream per subject.
+    fn relay_to(target: SocketAddr) -> Arc<Relay> {
+        let entry = DestinationEntry {
+            target: Target {
+                host: "db.example".into(),
+                port: 5432,
+            },
+            connect: Some(Target {
+                host: target.ip().to_string(),
+                port: target.port(),
+            }),
+            allow_mail: false,
+        };
+        let limits = Limits {
+            max_connections_per_subject: 1,
+            ..Limits::default()
+        };
+        let policy = Policy::new(&[5; 32], vec![entry], None, limits, Vec::new()).unwrap();
+        Arc::new(Relay::for_tests(policy))
+    }
+
+    fn token(relay: &Relay) -> String {
+        let now = unix_seconds();
+        crate::token::mint(
+            &relay.policy.key,
+            &json!({ "exp": now + 600, "sub": "s" }),
+            now,
+        )
+        .unwrap()
+    }
+
+    /// A masked client frame (RFC 6455 section 5.2) with a zero mask key, so the payload is sent
+    /// as is.
+    fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// Whether the subject's next open would find its global and subject admissions free.
+    async fn admissions_free(relay: &Relay) -> bool {
+        if relay.admissions.counts().active > 0 {
+            return false;
+        }
+        let request = OpenRequest {
+            token: &token(relay),
+            host: "db.example",
+            port: Some(5432),
+            now_seconds: unix_seconds(),
+            now_ms: relay.monotonic_ms(),
+        };
+        let stream = relay.admissions.reserve().unwrap();
+        let authorized = relay
+            .policy
+            .authorize(stream, &relay.admissions, &relay.resolver, &request)
+            .await;
+        authorized.is_ok()
+    }
+
+    /// An admitted, dialled stream whose client sends DATA while the success reply is still being
+    /// written ends with 1008. Returns once the client has read the relay's close, so `serve` is
+    /// waiting for the client's close: the running stream task, the client end of the carrier, the
+    /// relay, and the target's end of the dialled connection.
+    async fn ended_before_its_reply() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::io::DuplexStream,
+        Arc<Relay>,
+        TcpStream,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = relay_to(target.local_addr().unwrap());
+        // An 8-byte pipe: the relay's writes wait for the client to read.
+        let (server, mut client) = tokio::io::duplex(8);
+        let reservation = relay.admissions.reserve().unwrap();
+        let task = tokio::spawn({
+            let relay = relay.clone();
+            async move {
+                let (logger, _writer) = Logger::start(tokio::io::sink());
+                let ws =
+                    WebSocketStream::from_raw_socket(server, Role::Server, Some(config())).await;
+                serve(ws, &relay, &logger, reservation, 1).await;
+            }
+        });
+        let header = json!({
+            "v": 1,
+            "token": token(&relay),
+            "host": "db.example",
+            "port": 5432,
+            "window": protocol::MIN_WINDOW,
+        });
+        let header = client_frame(0x1, header.to_string().as_bytes());
+        client.write_all(&header).await.unwrap();
+        let (dialled, _) = target.accept().await.unwrap();
+        // The first reply byte means the dial finished and the reply write is waiting on the pipe.
+        assert_eq!(client.read_u8().await.unwrap(), 0x81);
+        client.write_all(&client_frame(0x2, &[0, 7])).await.unwrap();
+        // The rest of the reply, then the relay's close: 1008 with no reason.
+        let mut seen = Vec::new();
+        while !seen.ends_with(&[0x88, 0x02, 0x03, 0xf0]) {
+            seen.push(client.read_u8().await.unwrap());
+        }
+        (task, client, relay, dialled)
+    }
+
+    #[tokio::test]
+    async fn a_stream_ended_before_its_reply_keeps_its_admissions_until_its_close_settles() {
+        use tokio::io::AsyncWriteExt;
+        let (task, mut client, relay, _dialled) = ended_before_its_reply().await;
+        assert!(!task.is_finished());
+        assert!(!admissions_free(&relay).await);
+        // The client answers the close.
+        client
+            .write_all(&client_frame(0x8, &1008u16.to_be_bytes()))
+            .await
+            .unwrap();
+        drop(client);
+        task.await.unwrap();
+        assert!(admissions_free(&relay).await);
+    }
+
+    #[tokio::test]
+    async fn a_close_that_never_settles_releases_the_admissions_once_at_the_drain_deadline() {
+        let (task, client, relay, _dialled) = ended_before_its_reply().await;
+        assert!(!task.is_finished());
+        assert!(!admissions_free(&relay).await);
+        // The client never answers. The drain deadline ends the close and the socket is dropped,
+        // which is the teardown; the admissions are released after it, once. The deadline was set
+        // a few real milliseconds before the clock paused, hence the 1 s margin.
+        tokio::time::pause();
+        tokio::time::advance(DRAIN - Duration::from_secs(1)).await;
+        assert!(!task.is_finished());
+        assert!(!admissions_free(&relay).await);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        task.await.unwrap();
+        assert_eq!(relay.admissions.counts().active, 0);
+        assert!(admissions_free(&relay).await);
+        drop(client);
     }
 
     /// A carrier whose reads come from `input` and whose writes stay unflushed until `writable`.
