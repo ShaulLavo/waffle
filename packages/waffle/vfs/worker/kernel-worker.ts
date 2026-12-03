@@ -28,6 +28,8 @@ import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
 import {
+  DEFAULT_GUEST_GID,
+  DEFAULT_GUEST_UID,
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
@@ -62,8 +64,6 @@ import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
-const DEFAULT_GUEST_UID = 1000;
-const DEFAULT_GUEST_GID = 1000;
 const MAX_WRITE_SYMLINK_HOPS = 40;
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,

@@ -24,6 +24,7 @@ describe("VFS Public API TypeScript declaration acceptance (strict + exactOption
   RetirementReceipt,
   RootedFilesystem,
   SealedTree,
+  WorkspaceRemovalResult,
   WorkspacesApi,
 } from ${JSON.stringify(TYPES_PATH)};
 
@@ -152,6 +153,10 @@ async function acceptPublicTypes(
   const session = await workspaces.open(info.id, { writable: true, onBusy: "error" });
   await session.reconcile("op-1");
   await session.close();
+  const removed: WorkspaceRemovalResult = await workspaces.remove(info.id, { timeoutMs: 500 });
+  if (removed.status === "queued") await removed.settled;
+  // @ts-expect-error exactOptionalPropertyTypes forbids explicit undefined for timeoutMs
+  await workspaces.remove(info.id, { timeoutMs: undefined });
 }
 
 void acceptPublicTypes;

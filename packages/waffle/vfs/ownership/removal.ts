@@ -17,6 +17,12 @@ export interface TombstoneRemovalBackend {
   openExclusiveExisting(volumeId: VolumeId): Promise<TombstoneVolumeSession>;
 }
 
+export interface RemoveExtentContext {
+  /** Signal that deleting this extent is blocked or exceeded its bound; removal continues in background. */
+  readonly onBlocked?: () => void;
+  readonly timeoutMs?: number;
+}
+
 interface TombstoneVolumeSession {
   readonly volumeId: VolumeId;
   /** Durable lifecycle states of BOTH meta slots `[slot0, slot1]`. */
@@ -29,7 +35,7 @@ interface TombstoneVolumeSession {
   /** List remaining extent IDs / payload partitions to delete idempotently. */
   listExtentIds(): Promise<readonly number[]>;
   /** Remove one extent/payload partition idempotently while holding exclusive meta authority. */
-  removeExtent(extentId: number): Promise<void>;
+  removeExtent(extentId: number, context?: RemoveExtentContext): Promise<void>;
   /** Close meta handle LAST, retaining the tombstoned UUID anchor so the UUID is never reused. */
   closeRetainingAnchor(): Promise<void>;
 }
@@ -41,37 +47,22 @@ export interface WorkspaceCatalogSink {
 
 export interface RemovalResult {
   readonly volumeId: VolumeId;
-  readonly state: "deleted";
+  readonly state: "deleted" | "queued";
   readonly removedExtents: number;
   readonly resumedFromDeleting: boolean;
+  /** Present when `state === "queued"`; resolves once native deletion finishes and locks release. */
+  readonly settled?: Promise<void>;
 }
 
-/**
- * Execute Spec Section 9.3 two-slot tombstoned workspace removal:
- * 1. Refuse if mounted in current runtime (caller must detach first).
- * 2. Open with create:false and exclusive authority.
- * 3. Require proof that BOTH meta slots are durably DELETED before returning early; a partial
- *    final publication (e.g. slot 0 DELETED, slot 1 DELETING) finishes publishing the missing
- *    DELETED slot before updating the catalog.
- * 4. Publish inline DELETING into BOTH meta slots BEFORE touching any extent.
- * 5. Remove extent files individually and idempotently while holding meta.
- * 6. Publish inline DELETED into BOTH meta slots, update catalog, and close meta LAST.
- */
-export async function removeWorkspaceTombstoned(
+async function finishRemoval(
   volumeId: VolumeId,
-  backend: TombstoneRemovalBackend,
+  session: TombstoneVolumeSession,
   options: {
-    readonly isMountedInRuntime?: (volumeId: VolumeId) => boolean;
     readonly catalog?: WorkspaceCatalogSink;
-  } = {},
+    readonly timeoutMs?: number;
+    readonly onQueued: (removedExtents: number, resumedFromDeleting: boolean) => void;
+  },
 ): Promise<RemovalResult> {
-  if (options.isMountedInRuntime?.(volumeId)) {
-    throw new VfsErrnoError(
-      Errno.EBUSY,
-      `Workspace ${volumeId} is currently mounted; detach before removing`,
-    );
-  }
-  const session = await backend.openExclusiveExisting(volumeId);
   try {
     const [slot0, slot1] = await session.readLifecycleSlots();
     if (slot0 === "deleted" && slot1 === "deleted") {
@@ -88,8 +79,12 @@ export async function removeWorkspaceTombstoned(
     // Step 4: Remove remaining extents individually and idempotently while holding meta.
     const extents = await session.listExtentIds();
     let removedExtents = 0;
+    const context: RemoveExtentContext = {
+      onBlocked: () => options.onQueued(removedExtents, resumedFromDeleting),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    };
     for (const extId of extents) {
-      await session.removeExtent(extId);
+      await session.removeExtent(extId, context);
       removedExtents++;
     }
 
@@ -102,4 +97,66 @@ export async function removeWorkspaceTombstoned(
   } finally {
     await session.closeRetainingAnchor();
   }
+}
+
+/**
+ * Execute Spec Section 9.3 two-slot tombstoned workspace removal:
+ * 1. Refuse if mounted in current runtime (caller must detach first).
+ * 2. Open with create:false and exclusive authority.
+ * 3. Require proof that BOTH meta slots are durably DELETED before returning early; a partial
+ *    final publication (e.g. slot 0 DELETED, slot 1 DELETING) finishes publishing the missing
+ *    DELETED slot before updating the catalog.
+ * 4. Publish inline DELETING into BOTH meta slots BEFORE touching any extent.
+ * 5. Remove extent files individually and idempotently while holding meta. If a browser backend
+ *    signals blocked/timed-out native deletion, return `state: "queued"` with `settled` while
+ *    keeping exclusive authority held until deletion finishes.
+ * 6. Publish inline DELETED into BOTH meta slots, update catalog, and close meta LAST.
+ */
+export async function removeWorkspaceTombstoned(
+  volumeId: VolumeId,
+  backend: TombstoneRemovalBackend,
+  options: {
+    readonly isMountedInRuntime?: (volumeId: VolumeId) => boolean;
+    readonly catalog?: WorkspaceCatalogSink;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<RemovalResult> {
+  if (options.isMountedInRuntime?.(volumeId)) {
+    throw new VfsErrnoError(
+      Errno.EBUSY,
+      `Workspace ${volumeId} is currently mounted; detach before removing`,
+    );
+  }
+  const session = await backend.openExclusiveExisting(volumeId);
+  const outcome = Promise.withResolvers<RemovalResult>();
+  const deferred = Promise.withResolvers<void>();
+  let queued = false;
+  const completion = finishRemoval(volumeId, session, {
+    ...(options.catalog ? { catalog: options.catalog } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    onQueued(removedExtents, resumedFromDeleting) {
+      if (queued) return;
+      queued = true;
+      // Callers observe deferred errors through `settled`; attach a handler so ignored rejections stay silent.
+      void deferred.promise.catch(() => {});
+      outcome.resolve({
+        volumeId,
+        state: "queued",
+        removedExtents,
+        resumedFromDeleting,
+        settled: deferred.promise,
+      });
+    },
+  });
+  void completion.then(
+    (result) => {
+      deferred.resolve();
+      if (!queued) outcome.resolve(result);
+    },
+    (error) => {
+      if (queued) deferred.reject(error);
+      else outcome.reject(error);
+    },
+  );
+  return outcome.promise;
 }

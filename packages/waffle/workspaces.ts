@@ -14,6 +14,7 @@ export type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
 } from "./vfs/public/types.js";
