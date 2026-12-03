@@ -18,6 +18,7 @@ interface Report {
   readonly hits: number;
   readonly reusedBeforeProof?: number;
   readonly notQuarantined?: number;
+  readonly grewAfterTerminate?: number;
   readonly proven?: number;
   readonly reusedAfterProof?: number;
   readonly reusedAtOnce?: number;
@@ -31,6 +32,8 @@ function failures(name: string, report: Report, expected: number, proofRequired:
   if (report.runs !== expected) found.push(`ran ${report.runs} of ${expected}`);
   if (report.reusedBeforeProof) found.push(`${report.reusedBeforeProof} reused before proof`);
   if (report.notQuarantined) found.push(`${report.notQuarantined} not quarantined`);
+  if (report.grewAfterTerminate)
+    found.push(`${report.grewAfterTerminate} grew shared memory after terminate()`);
   if (report.hits) found.push(`${report.hits} terminated-member writes reached a reused chunk`);
   if (proofRequired && proven !== report.runs)
     found.push(`${report.runs - proven} exits never proven`);

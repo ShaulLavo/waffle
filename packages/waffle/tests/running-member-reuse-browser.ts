@@ -41,6 +41,8 @@ interface BusyRepetition {
   readonly reusedBeforeProof: boolean;
   /** The owner reported the chunk as quarantined right after release. */
   readonly quarantined: boolean;
+  /** The group's memory grew after terminate(), which `commitSpare` exists to rule out. */
+  readonly grewAfterTerminate: boolean;
   /** Owner proved exit (acquired the exit lock), ms after terminate(); absent by the cap. */
   readonly provenMs?: number;
   /** After proof the keeper got the chunk back. */
@@ -142,7 +144,8 @@ async function awaitParked(reply: SharedArrayBuffer): Promise<void> {
 /**
  * One group per repetition: an anchor keeps it alive, the terminated member works on its
  * chunk, and a keeper grows. The group has room for one spare chunk, so a correct owner can
- * serve the keeper without reusing the terminated member's chunk.
+ * serve the keeper without reusing the terminated member's chunk. The busy case commits that
+ * chunk before its worker starts.
  */
 class Repeat {
   private readonly groups: MemoryGroups;
@@ -153,7 +156,7 @@ class Repeat {
 
   constructor(pages: number) {
     // WebKit reserves the declared maximum up front, so keep it small.
-    this.groups = new MemoryGroups({ maximumPages: 1 + 2 * pages, members: 3 });
+    this.groups = new MemoryGroups({ maximumPages: 1 + 2 * pages, members: 4 });
     this.anchor = this.groups.admit(1, "running-member", "new");
     const launched = this.anchor.launch();
     launched.request.port.close();
@@ -180,6 +183,18 @@ class Repeat {
         lease.stopped();
       },
     };
+  }
+
+  /**
+   * Leaves `pages` committed and free, so a later grow is served from them without
+   * `memory.grow`. WebKit before 327337@main segfaults when a shared memory grows while a
+   * terminated worker's heap is being destroyed (https://bugs.webkit.org/show_bug.cgi?id=330591).
+   */
+  async commitSpare(pages: number, capMs: number): Promise<void> {
+    const spare = this.admit();
+    spare.grow(pages);
+    spare.close();
+    if ((await this.proven(now(), capMs)) === undefined) throw new Error("spare never freed");
   }
 
   exiting() {
@@ -229,6 +244,8 @@ async function busyRepetition(
   let worker: Worker | undefined;
   try {
     const page = busy.grow(pages);
+    await group.commitSpare(pages, options.proofCapMs);
+    const committed = group.memory.buffer.byteLength;
     const beat = new Int32Array(group.memory.buffer, page * PAGE_BYTES, 1);
     const interrupt = options.polling ? new SharedArrayBuffer(4) : undefined;
     const started = startWorker({
@@ -267,6 +284,7 @@ async function busyRepetition(
       timing,
       reusedBeforeProof: early === page || (provenMs === undefined && late === page),
       quarantined: held.exiting === 1 && held.quarantinedBytes === pages * PAGE_BYTES,
+      grewAfterTerminate: group.memory.buffer.byteLength !== committed,
       provenMs,
       reusedAfterProof: provenMs !== undefined && late === page,
       hitAtMs,
@@ -356,6 +374,7 @@ export async function runningMemberReuse(options: RunningMemberOptions) {
     runs: results.length,
     reusedBeforeProof: count(results, (result) => result.reusedBeforeProof),
     notQuarantined: count(results, (result) => !result.quarantined),
+    grewAfterTerminate: count(results, (result) => result.grewAfterTerminate),
     hits: count(results, (result) => result.hitAtMs !== undefined),
     proven: proven.length,
     reusedAfterProof: count(results, (result) => result.reusedAfterProof),
