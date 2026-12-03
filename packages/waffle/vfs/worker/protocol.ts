@@ -282,10 +282,13 @@ export interface MountTableResult<T> {
 }
 
 /**
- * `init`'s answer. `opfsPortUsed`: a startup mount opened its disk over the page's OPFS port. When
- * false the kernel closed the port, and the page retires its OPFS I/O Worker.
+ * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may
+ * choose over the requested storage; absent without a diskfs root. Unless it is `"opfs"`, the
+ * kernel closed the page's OPFS port, and the page retires its OPFS I/O Worker.
  */
-export type KernelWorkerInitResult = MountTableResult<{ readonly opfsPortUsed: boolean }>;
+export type KernelWorkerInitResult = MountTableResult<{
+  readonly rootBackend?: "opfs" | "indexeddb";
+}>;
 
 export interface HostWatchNotification {
   readonly type: "watch-event";

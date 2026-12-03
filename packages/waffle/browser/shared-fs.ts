@@ -298,7 +298,11 @@ function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
  * through the single kernel owner worker.
  */
 export class SharedFilesystem {
-  readonly vfs: VfsDescriptor;
+  /** The storage the root actually opened on, once `ready()` resolves. */
+  get vfs(): VfsDescriptor {
+    return this.descriptor;
+  }
+  private descriptor: VfsDescriptor;
   readonly host: VfsWorkerHostClient;
   readonly rootIdentity: VfsIdentity;
   readonly machineId: string | undefined;
@@ -359,7 +363,7 @@ export class SharedFilesystem {
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
     this.onStateChange = options.onStateChange;
-    this.vfs = getVfsDescriptor(storage);
+    this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";
     // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
     this.rootIdentity = this.createIdentity();
@@ -402,9 +406,9 @@ export class SharedFilesystem {
     this.opfsIoWorker?.addEventListener("messageerror", ioLost);
     // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
     // failures no longer concern this runtime.
-    const retireUnusedIo = ({ opfsPortUsed }: { readonly opfsPortUsed: boolean }) => {
+    const retireUnusedIo = (rootBackend: "opfs" | "indexeddb" | undefined) => {
       const io = this.opfsIoWorker;
-      if (opfsPortUsed || !io) return;
+      if (rootBackend === "opfs" || !io) return;
       this.opfsIoWorker = undefined;
       io.removeEventListener("error", ioLost);
       io.removeEventListener("messageerror", ioLost);
@@ -420,8 +424,9 @@ export class SharedFilesystem {
     };
     onStartupStage?.("opening");
     this.readyPromise = ready.then(
-      (init) => {
-        retireUnusedIo(init);
+      ({ rootBackend }) => {
+        retireUnusedIo(rootBackend);
+        if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
         this.transitionState(

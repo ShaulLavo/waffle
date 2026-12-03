@@ -352,7 +352,9 @@ export class VfsKernelWorkerHost {
   private initialized = false;
   private initPromise: Promise<void> | undefined;
   /** A startup mount opened its disk over the OPFS port the page gave it. */
-  private opfsPortUsed = false;
+  private rootBackend: "opfs" | "indexeddb" | undefined;
+  /** An OPFS I/O Worker lost before startup finished; `init` fails with it. */
+  private startupLoss: VfsErrnoError | undefined;
   private disposed = false;
 
   constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
@@ -420,7 +422,7 @@ export class VfsKernelWorkerHost {
       this.initPromise = this.init(req.config);
       await this.initPromise;
       const result: KernelWorkerInitResult = {
-        value: { opfsPortUsed: this.opfsPortUsed },
+        value: this.rootBackend ? { rootBackend: this.rootBackend } : {},
         mounts: this.engine.listMounts(),
       };
       return { response: { id: req.id, ok: true, result } };
@@ -776,6 +778,7 @@ export class VfsKernelWorkerHost {
     if (!mounts.some((m) => m.at === "/tmp")) {
       await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
     }
+    if (this.startupLoss) throw this.startupLoss;
     this.initialized = true;
   }
 
@@ -839,6 +842,7 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
+      if (spec.at === "/") this.rootBackend = target.backend;
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -939,16 +943,18 @@ export class VfsKernelWorkerHost {
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
-    this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = new AbortController();
     const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
-    // A lost I/O Worker fails the disk terminally and fences the whole runtime.
+    // A lost I/O Worker fails the disk terminally. A running filesystem is fenced; during startup
+    // the mount, or else `init`, fails with the same `EIO`, as any other mount failure does.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
       lost.abort(error);
       disk?.fail(error);
-      this.reportOwnerLost(error.message);
+      this.retireIoWorker(io.worker);
+      if (this.initialized) this.reportOwnerLost(error.message);
+      else this.startupLoss ??= error;
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);

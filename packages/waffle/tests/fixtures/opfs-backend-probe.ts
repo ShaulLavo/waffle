@@ -65,10 +65,11 @@ class PageWorker {
 }
 Object.defineProperty(globalThis, "Worker", { configurable: true, value: PageWorker });
 
+/** "ok", the failure's errno, or the failure's class when it carries none. */
 const outcome = (pending: Promise<unknown>) =>
   pending.then(
     () => "ok",
-    (error: unknown) => (error as Error).constructor.name,
+    (error: unknown) => (error as { errno?: string }).errno ?? (error as Error).constructor.name,
   );
 
 /** Open `name` as a named OPFS root, write, and fail its I/O Worker before or after readiness. */
@@ -78,13 +79,14 @@ async function probe(name: string, failEarly: boolean) {
   const io = PageWorker.io.at(-1)!;
   const ready = await outcome(fs.ready());
   const stoppedAtReady = io.terminated;
+  const storage = fs.vfs.storage;
   if (ready === "ok") await fs.writeFile("/kept.txt", name);
   io.fail();
   // A Worker still in use reports to the kernel over its own port, which then reports the loss.
   const deadline = Date.now() + (stoppedAtReady ? 0 : 1_000);
   while (!fs.ownershipLost && Date.now() < deadline) await Bun.sleep(5);
   const writeAfter = await outcome(fs.writeFile("/after.txt", "after"));
-  const seen = { ready, stoppedAtReady, ownershipLost: fs.ownershipLost, writeAfter };
+  const seen = { ready, storage, stoppedAtReady, ownershipLost: fs.ownershipLost, writeAfter };
   await fs.dispose().catch(() => {});
   return seen;
 }
