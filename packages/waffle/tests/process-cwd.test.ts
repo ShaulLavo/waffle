@@ -8,12 +8,12 @@ import { ProcessSupervisor } from "../proc/supervisor.js";
 import { checkedProcessCwd, type SpawnRequest } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { createOwnerHarness } from "./owner-harness.js";
 import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -130,25 +130,28 @@ test("shared worker root and spawned child retain their own cwd through broker a
   });
   const descriptors = new DescriptorTable();
   cleanups.push(() => descriptors.dispose());
-  const messages: WorkerProcessMessage[] = [];
+  const broker = new WorkerProcessBroker({ supervisor: async () => f.supervisor, codec });
+  broker.adoptRoot(transport);
+  cleanups.push(() => broker.dispose());
+  const owner = createOwnerHarness({ broker, root: transport });
+  cleanups.push(() => owner.dispose());
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec,
-    postMessage: (m) => messages.push(m),
+    postMessage() {},
+    processOwner: owner.channel(transport),
   });
-  const broker = new WorkerProcessBroker({ supervisor: async () => f.supervisor, codec });
-  broker.adoptRoot(transport);
-  cleanups.push(() => broker.dispose());
   expect(client.cwd(client.pid)).toBe("/root/🧇");
   expect(() => client.cwd(f.pid)).toThrow(/querying process/);
   const spec = request("/worker/child");
-  const pid = client.spawn(client.pid, spec);
+  const pending = client.spawnAsync(client.pid, spec);
+  // The request is snapshotted before the first await.
   spec.cwd = "/mutated";
-  const notice = messages.shift()!;
-  if (notice.operation !== "spawn") throw new Error("expected spawn notice");
+  const pid = await pending;
+  await owner.admitted(pid);
+  const notice = owner.payloads.get(pid)!;
   expect(notice.transport.cwd).toBe("/worker/child");
-  await broker.handle(notice, client.pid);
   await f.supervisor.start(pid);
   const child = new WorkerProcessClient({
     transport: notice.transport,
@@ -182,10 +185,9 @@ test("shared worker root and spawned child retain their own cwd through broker a
   f.supervisor.exit(pid, 0);
   await f.supervisor.waitForExit(client.pid, pid);
   f.supervisor.reap(client.pid, pid);
-  const next = client.spawn(client.pid, request("/replacement"));
-  const replacementNotice = messages.shift()!;
-  if (replacementNotice.operation !== "spawn") throw new Error("expected spawn notice");
-  await broker.handle(replacementNotice, client.pid);
+  const next = await client.spawnAsync(client.pid, request("/replacement"));
+  await owner.admitted(next);
+  const replacementNotice = owner.payloads.get(next)!;
   await f.supervisor.start(next);
   expect(replacementNotice.transport.slot).toBe(notice.transport.slot);
   const replacement = new WorkerProcessClient({

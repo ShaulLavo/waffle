@@ -6,7 +6,7 @@ import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import type { ProcessService } from "../proc/abi.js";
 
 import type { ProcessContext } from "../proc/types.js";
-import type { WorkerProcessMessage } from "../proc/worker-client.js";
+import { createOwnerCommits } from "./owner-harness.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
 
 const isolated = await isolatedProcess();
@@ -237,10 +237,10 @@ for (const at of ["scan", "wait"] as const)
     }
   });
 
-test("a reused process slot rejects stale startup read, mark and claim without affecting its successor", () => {
+test("a reused process slot rejects stale startup read, mark and claim without affecting its successor", async () => {
   const root = createWorkerProcessTransport({ capacity: 2 }),
     descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
+    owner = createOwnerCommits(root);
   const codec = {
     export() {
       throw new Error("unused");
@@ -254,12 +254,13 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     transport: root,
     descriptors,
     codec,
-    postMessage: (message) => notices.push(message),
+    postMessage() {},
+    processOwner: owner.channel(root),
   });
   const childDescriptors = new DescriptorTable();
   try {
-    const pid = parent.spawn(parent.pid, request),
-      oldTransport = notices.find((message) => message.operation === "spawn")!.transport;
+    const pid = await parent.spawnAsync(parent.pid, request),
+      oldTransport = owner.transport(pid);
     const state = workerProcessState(oldTransport),
       child = new WorkerProcessClient({
         transport: oldTransport,
@@ -279,8 +280,8 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     confirmWorkerProcessJob(oldTransport);
     expect(parent.wait(parent.pid, pid)).toEqual({ kind: "exited", code: 127, status: 127 });
     parent.waitJob(parent.pid, state.job);
-    const next = parent.spawn(parent.pid, request),
-      nextTransport = notices.filter((message) => message.operation === "spawn").at(-1)!.transport;
+    const next = await parent.spawnAsync(parent.pid, request),
+      nextTransport = owner.transport(next);
     expect(nextTransport.slot).toBe(oldTransport.slot);
     expect(next).not.toBe(pid);
     expect(parent.startStatus(parent.pid, next)).toBe(-6);
@@ -296,6 +297,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
   } finally {
     childDescriptors.dispose();
     descriptors.dispose();
+    owner.dispose();
   }
 });
 
@@ -425,10 +427,10 @@ for (const winner of ["failed-executor", "guest-exit"] as const)
 
 for (const adapter of ["worker", "supervisor"] as const)
   for (const operation of ["query", "poll"] as const)
-    test(`${adapter} ${operation} reports ECHILD when another observer collects during its outcome read`, () => {
+    test(`${adapter} ${operation} reports ECHILD when another observer collects during its outcome read`, async () => {
       const transport = createWorkerProcessTransport(),
         descriptors = new DescriptorTable(),
-        notices: WorkerProcessMessage[] = [];
+        owner = createOwnerCommits(transport);
       const codec = {
         export() {
           throw new Error("unused");
@@ -442,10 +444,11 @@ for (const adapter of ["worker", "supervisor"] as const)
         transport,
         descriptors,
         codec,
-        postMessage: (message) => notices.push(message),
+        postMessage() {},
+        processOwner: owner.channel(transport),
       });
-      const pid = parent.spawn(parent.pid, request),
-        childTransport = notices.find((message) => message.operation === "spawn")!.transport,
+      const pid = await parent.spawnAsync(parent.pid, request),
+        childTransport = owner.transport(pid),
         state = workerProcessState(childTransport);
       const registry = new ExecutableRegistry(),
         table = new ProcessTable(),
@@ -508,5 +511,6 @@ for (const adapter of ["worker", "supervisor"] as const)
         table.remove(pid);
         supervisor.dispose();
         descriptors.dispose();
+        owner.dispose();
       }
     });

@@ -1,6 +1,6 @@
 import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
-import { wakeDirectory } from "../proc/directory.js";
+import { findDirectoryJob, reserveDirectorySpawn, wakeDirectory } from "../proc/directory.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
 import {
   ProcessOwnerService,
@@ -15,7 +15,6 @@ import type { WorkerProcessOwner, WorkerProcessTransport } from "../proc/worker-
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { initializeCommandExec } from "../proc/command-transfer.js";
-import { findDirectoryJob, reserveDirectorySpawn } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js";
 

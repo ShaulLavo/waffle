@@ -854,9 +854,20 @@ export function confirmDirectoryProcess(handle: DirectoryHandle): void {
   // Cache the typed leader outcome before a consuming wait can recycle its process row.
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
   controlStore(state.confirmed, 0, 1);
-  if (controlCas(state.jobConfirmed, 0, 0, 1) === 0) state.jobPending.add(0, -1);
+  if (controlCas(state.jobConfirmed, 0, 0, 1) === 0) releaseJobPending(state);
   retireOrphans(handle);
   wakeDirectory(handle.directory);
+}
+/**
+ * The last pending decrement lets a waiter collect the job before `add` rechecks the header,
+ * so a collected job here means the confirmation already counted.
+ */
+function releaseJobPending(state: ReturnType<typeof directoryState>): void {
+  try {
+    state.jobPending.add(0, -1);
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
 }
 function find(directory: SharedArrayBuffer, pid: number): DirectoryHandle | undefined {
   for (let slot = 0; slot < directoryCapacity(directory); slot++)
