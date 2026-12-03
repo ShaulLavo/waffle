@@ -2,6 +2,7 @@ import { readyPersistent } from "./fixtures/persistent-ready.js";
 import { workspaceCleanupPostFailure } from "./fixtures/publication-cleanup-failure.js";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 import { installWorkspaceChannelObserver } from "./fixtures/publication-channel-observer.js";
+import { untilObserved } from "./host-poll.js";
 import type {
   CrossTabLifecycle,
   CrossTabBrowser as Browser,
@@ -702,13 +703,17 @@ export function crossTabCommand(
       lockName,
     );
     void released.catch(() => {});
-    await owner.waitForFunction(async (name) => {
-      const locks = await navigator.locks.query();
-      return (
-        locks.held?.some((lock) => lock.name === name && lock.mode === "shared") &&
-        locks.pending?.some((lock) => lock.name === name && lock.mode === "exclusive")
-      );
-    }, lockName);
+    await untilObserved(
+      () =>
+        owner.evaluate(async (name) => {
+          const locks = await navigator.locks.query();
+          return (
+            locks.held?.some((lock) => lock.name === name && lock.mode === "shared") === true &&
+            locks.pending?.some((lock) => lock.name === name && lock.mode === "exclusive") === true
+          );
+        }, lockName),
+      "shared continuity hold with a queued exclusive release request",
+    );
     await holder.close();
     await released;
     log("PASS native continuity release acknowledged after surviving holder page closes");

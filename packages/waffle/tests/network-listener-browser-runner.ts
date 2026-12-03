@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { Browser } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { BrowserRunnerLifecycle, browserBundle } from "../testing/browser-runner-lifecycle.js";
+import { untilObserved } from "./host-poll.js";
 import { networkTargets } from "./network-command.js";
 
 async function takeover(browser: Browser, origin: string) {
@@ -18,10 +19,14 @@ async function takeover(browser: Browser, origin: string) {
     assert.deepEqual(await peer.evaluate(() => window.listenerBrowserControl.observe()), original);
     const takingOver = peer.evaluate(() => window.listenerBrowserControl.takeOver());
     void takingOver.catch(() => {});
-    await owner.waitForFunction(async () => {
-      const locks = await navigator.locks.query();
-      return locks.pending?.some(({ name }) => name === "listener-test");
-    });
+    await untilObserved(
+      () =>
+        owner.evaluate(async () => {
+          const locks = await navigator.locks.query();
+          return locks.pending?.some(({ name }) => name === "listener-test") === true;
+        }),
+      "peer listener-test lock request queued",
+    );
     await owner.close();
     const replacement = await takingOver;
     assert.equal(replacement.owner.kind, "manual");

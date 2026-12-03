@@ -273,18 +273,21 @@ Next step: give each subprocess a generous explicit hang cap instead of the 5 s 
 `packages/waffle/tests/asset-load-recovery-browser-runner.ts:147` failed again in run
 47006731820 (Chromium, "Browser and libc"): after the wait for three worker errors,
 `failures.length` was 0, not 1. Fixed. All four of the runner's waits passed an async
-predicate to Playwright's `waitForFunction`. Playwright 1.64 calls the predicate
-synchronously and stops on any truthy result. A Promise is always truthy, so each wait
-returned at once. The missing-worker 404 error could still be in flight when the runner read
-the failure list. The fixture now exposes a synchronous `progress()` and the waits poll it.
+predicate to Playwright's `waitForFunction`. Playwright 1.64 sees a truthy Promise on the
+first call and settles with whatever that Promise resolves to, so each wait read the page once
+and never polled. The wait for one failure could therefore return before the missing-worker
+404 error arrived. The fixture now exposes a synchronous `progress()` and the waits poll it.
 
 Holding the `/missing-worker.js` 404 for 300 ms failed the old runner 5 of 5 times with the
 same `0 !== 1` and passed the fixed one 5 of 5. On one CPU core shared with a busy loop, the
 unmodified old runner failed 1 of 20 runs and the fixed runner passed 40 of 40.
 
-`tests/wait-for-function-predicates.test.ts` now rejects new async `waitForFunction`
-predicates. Its baseline holds two more no-op waits on `navigator.locks.query()`, which has no
-synchronous form: `network-listener-browser-runner.ts:21` and
-`publication-cross-tab-command.ts:705`. The second also runs under the cross-tab host, whose
-`waitForFunction` does await. Next step: wait for each lock state with an in-page `evaluate`
-that polls `navigator.locks.query()` under a hang cap, and remove the baseline entry.
+The same mistake hid in two lock waits on `navigator.locks.query()`, which has no
+synchronous form: `network-listener-browser-runner.ts` and `closePersistentHolder` in
+`publication-cross-tab-command.ts`. Both now poll from the host with `tests/host-poll.ts`,
+one awaited `evaluate` per poll under a 30 s hang cap. With the lock request started 1 s late
+in Chromium, the old waits returned after 7 and 9 ms with no request queued, and the old
+cross-tab control still passed. The new waits returned after about 1,012 ms with the request
+queued. `tests/wait-for-function-predicates.test.ts` parses every test, testing, tooling and
+script file with `oxc-parser` and rejects any `waitForFunction` call whose first argument is
+an async function, so the mistake cannot return.

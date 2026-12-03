@@ -52,7 +52,7 @@ const controls = {
     });
     worker.postMessage("start");
   },
-  /** Synchronous so Playwright's waitForFunction can poll it; it never awaits a returned Promise. */
+  /** Synchronous so Playwright's waitForFunction polls it; it settles an async predicate once. */
   progress() {
     return { failures: failures.length, workerErrors };
   },
