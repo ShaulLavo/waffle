@@ -8,6 +8,7 @@ import {
 import { resolve } from "node:path";
 import type { Browser, BrowserContext } from "playwright";
 import { BrowserRunnerLifecycle, browserBundle, engines } from "./browser-runner-lifecycle.js";
+import { storageRepeat, storageRunBudget } from "./storage-run-budget.js";
 import {
   formatNavigationServerEvent,
   NavigationDiagnostics,
@@ -109,7 +110,7 @@ async function runBrowser(name: string, failures: string[]): Promise<void> {
         !process.env.STORAGE_TEST_FILTER || label.includes(process.env.STORAGE_TEST_FILTER),
     );
     // STORAGE_TEST_REPEAT reruns the selected cases in one browser to reproduce intermittents.
-    const repeat = Math.max(1, Number(process.env.STORAGE_TEST_REPEAT ?? 1));
+    const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
     for (let round = 0; round < repeat; round++)
       for (const { backend, label } of cases) {
         selected++;
@@ -127,7 +128,9 @@ async function runBrowser(name: string, failures: string[]): Promise<void> {
   }
 }
 async function runBrowsers(names: readonly string[]): Promise<void> {
-  lifecycle = new BrowserRunnerLifecycle();
+  const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
+  const timeout = storageRunBudget(names.length || 1, process.env.STORAGE_TEST_FILTER, repeat);
+  lifecycle = new BrowserRunnerLifecycle(timeout);
   try {
     await lifecycle.init();
     origin = lifecycle.serve(

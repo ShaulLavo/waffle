@@ -4,6 +4,7 @@ export type WorkerRequest =
   | { kind: "list" }
   | { kind: "run"; backend: Backend; label: string; allocationPrefix?: string };
 export type TestList = Record<Backend, string[]>;
+export const storageWorkerTimeoutMs = 180_000;
 
 // Bun strips the types before toString(): the worker has TypeScript source, not handwritten JS.
 export function storageWorker(): void {
@@ -97,6 +98,7 @@ type StorageReply<T> = {
 export function storageCase<T>(
   request: WorkerRequest,
   allocate?: (entry: StorageEntry) => Promise<void>,
+  timeoutMs = 180_000,
 ): Promise<T> {
   function storageReply(
     data: StorageReply<T>,
@@ -134,7 +136,7 @@ export function storageCase<T>(
     const timeout = setTimeout(() => {
       worker.terminate();
       reject(new Error("storage case worker timed out"));
-    }, 180_000);
+    }, timeoutMs);
     const finish = () => {
       clearTimeout(timeout);
       worker.terminate();
