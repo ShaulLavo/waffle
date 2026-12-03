@@ -650,7 +650,9 @@ jobs:
         run: |
           base="$GITHUB_SHA"
           if [[ -n "$PR_HEAD" ]]; then
-            read -r base_tip merge_head < <(git show --no-patch --format=%P HEAD)
+            read -r base_tip merge_head < <(
+              git cat-file commit HEAD | awk '/^$/ { body=1 } !body && $1=="parent" { printf "%s ", $2 } END { print "" }'
+            )
             test "$merge_head" = "$PR_HEAD"
             base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base_tip...${PR_HEAD}?per_page=1" --jq .merge_base_commit.sha)
             [[ "$base" =~ ^[0-9a-f]{40}$ ]]
