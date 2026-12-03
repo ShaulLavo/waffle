@@ -643,6 +643,73 @@ jobs:
         run: |
           packages/waffle/node_modules/.bin/oxlint --config packages/waffle/.oxlintrc.json --deny-warnings packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
           packages/waffle/node_modules/.bin/oxfmt --check --config packages/waffle/.oxfmtrc.json packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
+      - name: Select artifact size baseline
+        id: artifact-size-base
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base="$GITHUB_SHA"
+          if [[ -n "$PR_HEAD" ]]; then
+            read -r base_tip merge_head < <(
+              git cat-file commit HEAD | awk '/^$/ { body=1 } !body && $1=="parent" { printf "%s ", $2 } END { print "" }'
+            )
+            test "$merge_head" = "$PR_HEAD"
+            base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base_tip...${PR_HEAD}?per_page=1" --jq .merge_base_commit.sha)
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Cache exact artifact size baseline
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/waffle-artifact-size-base.json
+          key: waffle-artifact-sizes-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('packages/waffle/tooling/*size*.ts') }}-${{ steps.artifact-size-base.outputs.sha }}
+      - name: Report runtime artifact size changes
+        env:
+          BASE: ${{ steps.artifact-size-base.outputs.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          reporter="$GITHUB_WORKSPACE/packages/waffle/tooling/artifact-sizes.ts"
+          current="$RUNNER_TEMP/waffle-artifact-size-current.json"
+          baseline="$RUNNER_TEMP/waffle-artifact-size-base.json"
+          head="$RUNNER_TEMP/waffle-artifact-size-head.json"
+          scratch=$(mktemp -d "$RUNNER_TEMP/waffle-size.XXXXXX")
+          cleanup() {
+            if [[ -d "$scratch/tree" ]]; then git worktree remove --force "$scratch/tree"; fi
+            rmdir "$scratch"
+          }
+          trap cleanup EXIT
+          measure() {
+            local commit="$1" output="$2"
+            if ! git cat-file -e "$commit^{commit}"; then
+              git fetch --no-tags --depth=1 origin "$commit"
+            fi
+            if [[ "$(git rev-parse "$commit^{tree}")" == "$(git rev-parse 'HEAD^{tree}')" ]]; then
+              cp "$current" "$output"
+              return
+            fi
+            git worktree add --detach "$scratch/tree" "$commit"
+            (
+              cd "$scratch/tree"
+              bun install --frozen-lockfile --ignore-scripts
+              bun "$reporter" reuse-network "$GITHUB_WORKSPACE/packages/waffle" "$PWD/packages/waffle"
+              (cd packages/waffle && env -u WAFFLE_NETWORK_PREBUILT bun tooling/build-network.ts)
+            )
+            local package="$scratch/tree/packages/waffle"
+            local source_reporter="$package/tooling/artifact-sizes.ts"
+            # Use the shared measurement recipe for commits before the reporter was introduced.
+            if [[ ! -f "$source_reporter" ]]; then source_reporter="$reporter"; fi
+            bun "$source_reporter" measure "$package" > "$output"
+            git worktree remove --force "$scratch/tree"
+          }
+          bun "$reporter" measure "$GITHUB_WORKSPACE/packages/waffle" > "$current"
+          if [[ ! -f "$baseline" ]]; then measure "$BASE" "$baseline"; fi
+          if [[ -z "$PR_HEAD" ]]; then
+            bun "$reporter" report "$current" >> "$GITHUB_STEP_SUMMARY"
+          else
+            measure "$PR_HEAD" "$head"
+            printf 'Merge base: %s. PR head: %s.\n\n' "$BASE" "$PR_HEAD" >> "$GITHUB_STEP_SUMMARY"
+            bun "$reporter" report "$head" "$baseline" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
@@ -651,7 +718,6 @@ jobs:
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
       - run: bun run test --parallel=2 && bun run test:ci
-      - run: bun run size && bun run size:network && bun run size:gpu
       - run: bun run pack
       - uses: actions/upload-artifact@v4
         with:

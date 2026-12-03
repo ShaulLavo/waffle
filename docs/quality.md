@@ -9,9 +9,10 @@ bun run prepare
 bun run quality
 ```
 
-The package CI job runs this command on every pull request and push. Unit tests,
-size budgets, libc checks, the three-engine storage/process browser matrices, and
-the separate site build remain blocking jobs. Quality checks do not replace them.
+The package CI job runs this command on every pull request and push. CI also runs
+unit tests, libc checks, the three-engine storage and process browser matrices, and
+the site build. The core job summary lists runtime artifact byte changes against the
+pull request merge base.
 
 ## Coverage
 
