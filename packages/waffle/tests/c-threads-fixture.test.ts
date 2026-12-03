@@ -20,6 +20,7 @@ import {
   verifiedCThreadFixture,
 } from "../scripts/build-c-thread-fixture.ts";
 import { inspectCThreadFixture } from "./c-threads-fixture-inspect.ts";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 
 const scratchRoot =
   process.env.C_THREADS_SCRATCH_ROOT || (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
@@ -62,34 +63,30 @@ test("the inspector rejects truncated Wasm and accepts the shared-memory shape",
   expect(() => inspectCThreadFixture(minimalSharedMemory.slice(0, -1))).toThrow();
 });
 
+// The nested disabled-producer discovery: 45 s.
+const budget = new SubprocessBudget("c-threads-fixture.test.ts", 60_000);
+
 test("disabled compiler tests discover without a scratch root or SDK", async () => {
-  const child = Bun.spawn(
-    [
-      "bun",
-      "test",
-      fileURLToPath(new URL("../scripts/c-threads-fixture-producer.test.ts", import.meta.url)),
-    ],
-    {
-      env: {
-        ...process.env,
-        C_THREADS_FIXTURE_PRODUCER_TESTS: "0",
-        C_THREADS_FIXTURE_TEST_ROOT: "",
-        WASI_SDK_PATH: "/missing-stock-sdk",
+  const nested = await budget
+    .child("disabled discovery", 45_000)
+    .run(
+      [
+        process.execPath,
+        "test",
+        fileURLToPath(new URL("../scripts/c-threads-fixture-producer.test.ts", import.meta.url)),
+      ],
+      {
+        env: {
+          ...process.env,
+          C_THREADS_FIXTURE_PRODUCER_TESTS: "0",
+          C_THREADS_FIXTURE_TEST_ROOT: "",
+          WASI_SDK_PATH: "/missing-stock-sdk",
+        },
+        limitMs: 45_000,
       },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  try {
-    const errors = await new Response(child.stderr).text();
-    await new Response(child.stdout).text();
-    expect(await child.exited, errors).toBe(0);
-    expect(errors).toContain("0 fail");
-  } finally {
-    child.kill();
-    await child.exited;
-  }
-  // Hang cap only: a nested `bun test` starves past 5 s on a loaded host.
+    );
+  expect(nested.exitCode, nested.stderr).toBe(0);
+  expect(nested.stderr).toContain("0 fail");
 }, 60_000);
 
 test("dependency parsing preserves escaped paths and compiler continuations", () => {

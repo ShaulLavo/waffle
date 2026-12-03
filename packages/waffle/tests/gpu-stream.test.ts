@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { spawnSync } from "node:child_process";
 import {
   gpuDescriptorAdapters,
   gpuEventRoutes,
@@ -18,6 +17,7 @@ import selection from "../browser/gpu/stream.json";
 import expected from "./fixtures/gpu/expected.json";
 import enums from "./fixtures/gpu/enums.json";
 import { compileSchema, generate, sha256 } from "../tooling/gpu-stream.ts";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 import {
   encodeGpuCommand,
   encodeGpuCompletion,
@@ -28,6 +28,8 @@ import {
 } from "../tooling/gpu-stream-layout.ts";
 
 const root = resolve(import.meta.dir, "..");
+// Formatter launches and the native compile share one budget: 60 + 120 + 60 s of test shares.
+const budget = new SubprocessBudget("gpu-stream.test.ts", 240_000);
 const yaml = Bun.YAML.parse(readFileSync(join(root, "browser/gpu/upstream/webgpu.yml"), "utf8"));
 
 function selected() {
@@ -73,39 +75,40 @@ describe("pinned C schema and generator", () => {
   });
 
   test("all outputs and source hashes are fresh in the quality entry", async () => {
-    await generate(root, true);
+    const run = budget.child("fresh outputs", 60_000);
+    await run.track(generate(root, true, { signal: run.signal(60_000) }));
     const manifest = await Bun.file(join(root, "package.json")).json();
     expect(manifest.scripts.quality).toContain("check:gpu-stream");
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
-    // Hang cap only: each generation spawns the oxfmt formatter, which a loaded host can
-    // slow past Bun's 5 s default.
-  }, 120_000);
+  }, 75_000);
 
   test("rejects stale TS, C, adapter and independent fixture inputs without rewriting", async () => {
     const path = scratch();
+    const run = budget.child("stale inputs", 120_000);
+    // Eight generations launch the formatter sixteen times under one deadline.
+    const signal = run.signal(120_000);
+    const generated = (check = false) => run.track(generate(path, check, { signal }));
     try {
       copyInputs(path);
-      await generate(path);
+      await generated();
       const ts = join(path, "browser/gpu/generated/tables.ts");
       const header = join(path, "tests/fixtures/gpu/waffle_gpu_stream.h");
       writeFileSync(ts, "stale");
-      await expect(generate(path, true)).rejects.toThrow("Stale GPU output");
+      await expect(generated(true)).rejects.toThrow("Stale GPU output");
       expect(readFileSync(ts, "utf8")).toBe("stale");
-      await generate(path);
+      await generated();
       writeFileSync(header, "stale");
-      await expect(generate(path, true)).rejects.toThrow("waffle_gpu_stream.h");
-      await generate(path);
+      await expect(generated(true)).rejects.toThrow("waffle_gpu_stream.h");
+      await generated();
       writeFileSync(join(path, "tooling/gpu-stream-layout.ts"), "changed adapter input");
-      await expect(generate(path, true)).rejects.toThrow("Stale GPU output");
-      await generate(path);
+      await expect(generated(true)).rejects.toThrow("Stale GPU output");
+      await generated();
       writeFileSync(join(path, "tests/fixtures/gpu/expected.json"), "changed independent fixture");
-      await expect(generate(path, true)).rejects.toThrow("Stale GPU output");
+      await expect(generated(true)).rejects.toThrow("Stale GPU output");
     } finally {
-      rmSync(path, { recursive: true, force: true });
+      await budget.removeScratch(path);
     }
-    // Hang cap only: each generation spawns the oxfmt formatter, which a loaded host can
-    // slow past Bun's 5 s default.
-  }, 120_000);
+  }, 135_000);
 
   test("refuses tampered schema/license before writing outputs", async () => {
     const path = scratch();
@@ -267,8 +270,9 @@ test("rejects unsafe integers, zero tokens/handles, callback pointers and unsupp
   ).toThrow("exact integer");
 });
 
-test("generated C header compiles and independently writes the root vector", () => {
+test("generated C header compiles and independently writes the root vector", async () => {
   const path = scratch();
+  const run = budget.child("root vector", 60_000);
   try {
     const source = join(path, "layout.c");
     const binary = join(path, "layout");
@@ -287,9 +291,9 @@ int main(void) {
   return 0;
 }`,
     );
-    const compiled = spawnSync(
-      "cc",
+    const compiled = await run.run(
       [
+        "cc",
         "-std=c11",
         "-Wall",
         "-Wextra",
@@ -300,18 +304,17 @@ int main(void) {
         "-o",
         binary,
       ],
-      { encoding: "utf8" },
+      { limitMs: 45_000 },
     );
     expect(compiled.stderr).toBe("");
-    expect(compiled.status).toBe(0);
-    const run = spawnSync(binary, [], { encoding: "utf8" });
-    expect(run.status).toBe(0);
-    expect(run.stdout).toBe(expected.vectors[0]!.hex.replaceAll(/\s/g, ""));
+    expect(compiled.exitCode).toBe(0);
+    const ran = await run.run([binary], { limitMs: 10_000 });
+    expect(ran.exitCode).toBe(0);
+    expect(ran.stdout).toBe(expected.vectors[0]!.hex.replaceAll(/\s/g, ""));
   } finally {
-    rmSync(path, { recursive: true, force: true });
+    await budget.removeScratch(path);
   }
-  // Hang cap only: a native C compile on a loaded host can exceed Bun's 5 s default.
-}, 120_000);
+}, 75_000);
 
 for (const vector of expected.completions) {
   test(`independent completion bytes: ${vector.name}`, () => {

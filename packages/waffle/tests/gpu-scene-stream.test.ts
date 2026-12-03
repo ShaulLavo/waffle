@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 import { decodeCall, WireReader } from "../browser/gpu/codec.ts";
 import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand, encodeGpuStruct } from "../tooling/gpu-stream-layout.ts";
@@ -60,8 +60,12 @@ test("upload layouts replace only their pinned C pointer/size pair", async () =>
   expect(() => compileSchema(yaml, badDescriptor)).toThrow("pinned C argument");
 });
 
-test("generated C cursors independently encode sampler f32 and u16 fields", () => {
+// The native compile and its binary: 45 + 10 s inside a 60 s share.
+const budget = new SubprocessBudget("gpu-scene-stream.test.ts", 90_000);
+
+test("generated C cursors independently encode sampler f32 and u16 fields", async () => {
   const scratch = mkdtempSync(join(process.env.GPU_SCRATCH_ROOT ?? tmpdir(), "gpu-scene-c-"));
+  const run = budget.child("sampler cursors", 60_000);
   try {
     const source = join(scratch, "sampler.c");
     const binary = join(scratch, "sampler");
@@ -82,9 +86,9 @@ int main(void) {
   return 0;
 }`,
     );
-    const compiled = spawnSync(
-      "cc",
+    const compiled = await run.run(
       [
+        "cc",
         "-std=c11",
         "-Wall",
         "-Wextra",
@@ -95,19 +99,18 @@ int main(void) {
         "-o",
         binary,
       ],
-      { encoding: "utf8" },
+      { limitMs: 45_000 },
     );
     expect(compiled.stderr).toBe("");
-    expect(compiled.status).toBe(0);
-    const run = spawnSync(binary, [], { encoding: "utf8" });
-    expect(run.status).toBe(0);
+    expect(compiled.exitCode).toBe(0);
+    const ran = await run.run([binary], { limitMs: 10_000 });
+    expect(ran.exitCode).toBe(0);
     const vector = expected.vectors.find(
       (entry) => entry.name === "sampler u16 is two-byte aligned",
     );
     if (!vector) throw new Error("Missing independent sampler vector");
-    expect(run.stdout).toBe(vector.hex.replaceAll(/\s/g, ""));
+    expect(ran.stdout).toBe(vector.hex.replaceAll(/\s/g, ""));
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    await budget.removeScratch(scratch);
   }
-  // Hang cap only: a native C compile on a loaded host can exceed Bun's 5 s default.
-}, 120_000);
+}, 75_000);

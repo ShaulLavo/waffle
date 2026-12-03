@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { generate } from "./gpu-stream.ts";
-import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const repositoryRoot = resolve(packageRoot, "../..");
@@ -81,19 +81,23 @@ function compilerEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-function run(command: string[]): string {
-  const result = Bun.spawnSync(command, {
+async function run(command: string[], signal: AbortSignal | undefined): Promise<string> {
+  const result = await startOwned(command, {
     cwd: packageRoot,
     env: compilerEnvironment(),
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 120_000,
-  });
-  if (result.exitCode !== 0) throw new Error(`${command[0]} failed\n${result.stderr.toString()}`);
-  return result.stdout.toString().trim();
+    output: "pipe",
+    signal,
+    timeoutMs: 120_000,
+  }).result;
+  if (result.exitCode !== 0 || result.stopped)
+    throw new Error(`${command[0]} failed\n${result.stderr}`);
+  return result.stdout.trim();
 }
 
-function compiler(sdkPath: string | undefined): string {
+async function compiler(
+  sdkPath: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<string> {
   if (!sdkPath || !isAbsolute(sdkPath))
     throw new Error("WASI_SDK_PATH must be an absolute path to wasi-sdk 34.0");
   const sdk = realpathSync(sdkPath);
@@ -101,17 +105,26 @@ function compiler(sdkPath: string | undefined): string {
   if (!version.startsWith("34.0\n") || !version.includes("wasi-libc: 2e6fb9d8ee0c"))
     throw new Error("WASI_SDK_PATH must contain wasi-sdk 34.0 with its pinned wasi-libc");
   const clang = join(sdk, "bin/clang");
-  if (!run([clang, "--version"]).startsWith("clang version 23.1.0-wasi-sdk "))
+  if (!(await run([clang, "--version"], signal)).startsWith("clang version 23.1.0-wasi-sdk "))
     throw new Error("Expected the wasi-sdk 34.0 clang 23.1.0 compiler");
   return clang;
 }
 
-function outputDirectory(directory: string): string {
+async function outputDirectory(
+  directory: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
   if (!isAbsolute(directory)) throw new Error("GPU_FIXTURE_DIR must be absolute and outside Git");
   mkdirSync(directory, { recursive: true });
   const output = realpathSync(directory);
-  const detection = Bun.spawnSync(["git", "rev-parse", "--is-inside-work-tree"], { cwd: output });
-  if (detection.exitCode === 0 && detection.stdout.toString().trim() === "true")
+  const detection = await startOwned(["git", "rev-parse", "--is-inside-work-tree"], {
+    cwd: output,
+    output: "pipe",
+    signal,
+    timeoutMs: 30_000,
+  }).result;
+  if (detection.stopped) throw new Error("Git detection stopped before it answered");
+  if (detection.exitCode === 0 && detection.stdout.trim() === "true")
     throw new Error("GPU fixture output must be outside Git");
   return output;
 }
@@ -166,9 +179,10 @@ function inspectImports(wasm: Uint8Array<ArrayBuffer>, name: string): void {
 
 /** One producer compiles all commands; consumers verify without invoking clang. */
 export async function buildGpuFixture(directory: string, signal?: AbortSignal): Promise<string> {
-  const clang = compiler(process.env.WASI_SDK_PATH);
-  await generate(packageRoot, true);
-  const outdir = outputDirectory(directory);
+  // The caller's signal covers the version probe, both formatter launches and every compile.
+  const clang = await compiler(process.env.WASI_SDK_PATH, signal);
+  await generate(packageRoot, true, { signal });
+  const outdir = await outputDirectory(directory, signal);
   const scratch = mkdtempSync(join(outdir, ".gpu-build-"));
   let safeToRemove = true;
   try {
