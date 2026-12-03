@@ -231,7 +231,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
   test("durable diskfs publication, replaceSymlink, stageTree/publishTree/unpublishTree, and stale-root reconcile", async () => {
     const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("main");
+    const ws = await env.catalog.createRecord("main", {});
     const runtime = await createVfsRuntime(
       {
         mounts: [
@@ -869,7 +869,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
   test("Round 2: diskfs seals, TreeStage FD revocation, cross-reopen reconcile, followFinalSymlink, and raw non-UTF-8 byte paths", async () => {
     const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("r2-diskfs");
+    const ws = await env.catalog.createRecord("r2-diskfs", {});
     const workspaces = createWorkspacesApi({
       catalog: env.catalog,
       leaseProvider: env.leaseProvider,
@@ -1017,7 +1017,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
   test("Round 2: scoped RuntimeView confinement & revocation, mixed mount ordering, diskfs mounts.unmount, and tmpfs raw-byte/reconcile semantics", async () => {
     const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("r2-mixed-mount");
+    const ws = await env.catalog.createRecord("r2-mixed-mount", {});
 
     // Verify internal helpers are NOT exported from public/index.ts!
     const publicExports = await import("../vfs/public/index.js");
