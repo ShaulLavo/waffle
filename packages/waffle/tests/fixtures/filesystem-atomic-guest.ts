@@ -1,4 +1,5 @@
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import { LaneState, WORD_STATE } from "../../vfs/transport/lane-layout.js";
 import { atomicHost } from "./wasi-atomic-host";
 
 interface GuestRequest {
@@ -58,22 +59,26 @@ function parkInsideWrite(fs: VfsRuntimeClient, size: number, gate: Int32Array): 
   const opened = host.open("shared");
   if (opened.error) throw new Error(`open failed: ${opened.error}`);
   host.iovecs([new Uint8Array(size).fill(90)]);
-  const wait = Atomics.wait;
-  let waits = 0;
-  Atomics.wait = ((array: Int32Array, index: number, value: number, timeout?: number) => {
-    waits++;
-    if (waits === 2) {
-      Atomics.wait = wait;
+  // The guest hands the kernel each further write frame by moving the lane from FRAME_TO_GUEST
+  // to FRAME_FROM_GUEST; park just before the first such handoff.
+  const compareExchange = Atomics.compareExchange;
+  Atomics.compareExchange = ((array: Int32Array, index: number, expected: number, next: number) => {
+    const handoff =
+      index === WORD_STATE &&
+      expected === LaneState.FRAME_TO_GUEST &&
+      next === LaneState.FRAME_FROM_GUEST;
+    if (handoff) {
+      Atomics.compareExchange = compareExchange;
       self.postMessage({ writing: true });
-      wait(gate, 0, 0);
+      Atomics.wait(gate, 0, 0);
     }
-    return wait(array, index, value, timeout);
-  }) as typeof Atomics.wait;
+    return compareExchange(array, index, expected, next);
+  }) as typeof Atomics.compareExchange;
   try {
     const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
     self.postMessage({ error, written: host.view().getUint32(1024, true), errors: host.errors });
   } finally {
-    Atomics.wait = wait;
+    Atomics.compareExchange = compareExchange;
     host.wasi.descriptors.dispose();
   }
 }
