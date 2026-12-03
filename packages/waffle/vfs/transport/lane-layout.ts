@@ -159,6 +159,8 @@ export const OpenFlagBit = {
   NOCTTY: 1 << 11,
   /** Resolve relative to directory FD with POSIX root-namespace semantics (crosses mounts, `..` to `/`). */
   ROOTED: 1 << 12,
+  /** POSIX `O_SEARCH`: open a directory for traversal/lookup only (checks `ACCESS_EXEC`, not `ACCESS_READ`). */
+  SEARCH: 1 << 13,
 } as const;
 
 export const FcntlFdCmd = {

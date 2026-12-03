@@ -38,7 +38,8 @@ function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
   const wantRead = (flags & OpenFlagBit.READ) !== 0;
   const wantWrite = (flags & OpenFlagBit.WRITE) !== 0;
   let access: OpenOptions["access"] = "read";
-  if (wantRead && wantWrite) access = "readwrite";
+  if ((flags & OpenFlagBit.SEARCH) !== 0) access = "search";
+  else if (wantRead && wantWrite) access = "readwrite";
   else if (wantWrite) access = "write";
   return {
     access,
@@ -53,7 +54,7 @@ function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
   };
 }
 
-function openRightsFor(access: OpenOptions["access"]): bigint {
+export function openRightsFor(access: OpenOptions["access"]): bigint {
   let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
   if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
   if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
@@ -67,7 +68,7 @@ async function handleOpenAt(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
-  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
+  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   if (dirEntry.ofd.resource.kind !== "vfs") {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
   }

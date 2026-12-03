@@ -123,7 +123,7 @@ export const ROOT_CALLER: CallerContext = Object.freeze({
 });
 
 export interface OpenOptions {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access: "read" | "write" | "readwrite" | "search";
   readonly create?: boolean;
   readonly exclusive?: boolean;
   readonly truncate?: boolean;
