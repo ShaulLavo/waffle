@@ -26,18 +26,14 @@ export interface RetiringKernel {
   quiesce(): Promise<void>;
   /** A commit failed: reopen admission and keep every workspace. */
   resume(): void;
-  /**
-   * Close every disk, mounted or detached. Each closes even when one fails, and reports its
-   * workspace once its lock is freed so the retiring kernel stops answering for it.
-   */
-  closeDisks(onReleased: (workspace: string) => void): Promise<unknown[]>;
+  /** Close every disk, mounted or detached. Each closes even when one fails. */
+  closeDisks(): Promise<unknown[]>;
   /** Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. */
   reportLost(message: string): void;
 }
 
 /** The one retirement every concurrent takeover request joins. */
 interface Retirement {
-  readonly workspaces: Set<string>;
   readonly receipts: Promise<Map<string, CommitReceipt>>;
   /** Every joined request has its reply on the channel and the page heard of any loss. */
   readonly settled: Promise<void>;
@@ -86,13 +82,12 @@ export class WorkspaceTakeover {
   }
 
   /**
-   * A closing or retired kernel owns nothing and stays silent to later requests. A retiring one
-   * answers for every workspace it still holds or is committing (including a late mount admitted
-   * before quiescing finished), and stops answering for each workspace as soon as its disk closes.
+   * A closing or retired kernel owns nothing and stays silent to later requests. Otherwise, live
+   * `ownedDisks()` tracks every mounted and detached-but-closing workspace whose lock this kernel
+   * still holds, so a late mount joins at once and any disk that finishes closing drops out at once.
    */
   private owns(workspace: string): boolean {
     if (this.closing) return false;
-    if (this.retirement?.workspaces.has(workspace)) return true;
     return this.kernel.ownedDisks().some((disk) => disk.workspace === workspace);
   }
 
@@ -106,8 +101,7 @@ export class WorkspaceTakeover {
   /** The page stops the Worker on hearing of the loss, so every joined reply goes out first. */
   private retire(workspace: string): Retirement {
     const owned = this.kernel.ownedDisks();
-    const workspaces = new Set(owned.map((disk) => disk.workspace));
-    const closed = this.commitAndClose(owned, workspaces);
+    const closed = this.commitAndClose(owned);
     const answered = () => this.coordinator.answered();
     const settled = closed.then(async () => {
       await answered();
@@ -117,7 +111,7 @@ export class WorkspaceTakeover {
       if (failures.length > 0) throw new AggregateError(failures, "Closing workspaces failed");
       return receipts;
     });
-    return { workspaces, receipts, settled };
+    return { receipts, settled };
   }
 
   /**
@@ -128,14 +122,12 @@ export class WorkspaceTakeover {
    */
   private async commitAndClose(
     owned: readonly MountedDiskHandle[],
-    retiring: Set<string>,
   ): Promise<{ readonly receipts: Map<string, CommitReceipt>; readonly failures: unknown[] }> {
     this.takenOver = true;
     const receipts = new Map<string, CommitReceipt>();
     try {
       await this.kernel.quiesce();
       const mountedMeanwhile = this.kernel.ownedDisks().filter((disk) => !owned.includes(disk));
-      for (const disk of mountedMeanwhile) retiring.add(disk.workspace);
       for (const disk of owned.concat(mountedMeanwhile)) {
         receipts.set(disk.workspace, await lastCommitOf(disk.driver));
       }
@@ -145,8 +137,7 @@ export class WorkspaceTakeover {
       this.kernel.resume();
       throw error;
     }
-    const failures = await this.kernel.closeDisks((workspace) => retiring.delete(workspace));
-    retiring.clear();
+    const failures = await this.kernel.closeDisks();
     return { receipts, failures };
   }
 }

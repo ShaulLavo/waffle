@@ -1795,14 +1795,10 @@ const receiptOnWire = (commit: bigint) => ({
   throughMutation: commit.toString(),
 });
 
-/**
- * Answer the next takeover request with `replies` while the requester's free probe is pending,
- * and optional `afterProbe` messages once `probeFree` has returned.
- */
-function repliesDuringProbe(
+/** Run `onRetry(requestId, probe)` on each probe after the first EBUSY triggers a takeover request. */
+function scriptedProbe(
   bus: ReturnType<typeof coordinationBus>,
-  replies: (requestId: string) => readonly CoordinationMessage[],
-  afterProbe?: (requestId: string) => readonly CoordinationMessage[],
+  onRetry: (requestId: string, probe: number) => Promise<void>,
 ): () => Promise<void> {
   let requestId: string | undefined;
   bus.channel.subscribe((message) => {
@@ -1813,14 +1809,27 @@ function repliesDuringProbe(
     probes += 1;
     if (probes === 1) throw new VfsErrnoError(Errno.EBUSY, "held");
     await until(() => requestId !== undefined, "the takeover request");
-    const id = requestId!;
+    return onRetry(requestId!, probes);
+  };
+}
+
+/**
+ * Answer the next takeover request with `replies` while the requester's free probe is pending,
+ * and optional `afterProbe` messages once `probeFree` has returned.
+ */
+function repliesDuringProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  replies: (requestId: string) => readonly CoordinationMessage[],
+  afterProbe?: (requestId: string) => readonly CoordinationMessage[],
+): () => Promise<void> {
+  return scriptedProbe(bus, async (id) => {
     for (const reply of replies(id)) bus.post(reply);
     await Bun.sleep(20);
     if (!afterProbe) return;
     setTimeout(() => {
       for (const reply of afterProbe(id)) bus.post(reply);
     }, 30);
-  };
+  });
 }
 
 test("R7 P2 #2: an explicit decline wins over another owner's release reply", async () => {
@@ -1925,6 +1934,17 @@ test("R8 P2: a retiring kernel stops answering for a workspace once its disk clo
   const first = await workspaces.create({ name: "first" });
   const second = await workspaces.create({ name: "second" });
   const third = await workspaces.create({ name: "third" });
+  const firstMessages: string[] = [];
+  const prototype = BroadcastChannel.prototype;
+  const origPost = prototype.postMessage;
+  prototype.postMessage = function (this: BroadcastChannel, message: unknown) {
+    origPost.call(this, message);
+    const msg = message as { readonly kind: string; readonly volumeId?: string };
+    if (msg.volumeId === first.id) firstMessages.push(msg.kind);
+  };
+  cleanup.push(() => {
+    prototype.postMessage = origPost;
+  });
   // Kernel 1 mounts `second` then `first`; retirement closes `first` first while `second` is held.
   const firstOwner = await workspaceFilesystem([
     { at: "/", type: "diskfs", workspace: second.id },
@@ -1960,6 +1980,139 @@ test("R8 P2: a retiring kernel stops answering for a workspace once its disk clo
   await Bun.sleep(10);
   secondGate.open();
   expect(await firstTakeover).toMatchObject({ status: "released" });
-  // Kernel 1 must NOT have answered for `first`; kernel 2's decline must win.
+  // Kernel 1 must NOT have answered for `first`; only kernel 2 acknowledged and declined it.
   expect(await nextTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(firstMessages).toEqual(["takeover-request", "takeover-ack", "takeover-busy"]);
+});
+
+// Sol Round 9.
+
+test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claiming ownership", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const detachedWs = await workspaces.create({ name: "detached-quiesce" });
+  const blocker = await workspaces.create({ name: "blocker" });
+  const firstOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: detachedWs.id, createMountPoint: true },
+  ]);
+  // Fail closing `first` on kernel 1 so joining a successor's request would wrongly decline it.
+  const firstIdx = firstOwner.mounted.findIndex((disk) => disk.workspace === first.id);
+  const firstDisk = firstOwner.mounted[firstIdx]!;
+  firstOwner.mounted[firstIdx] = {
+    ...firstDisk,
+    closeDisk: async () => {
+      await firstDisk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "kernel 1 unrelated disk close failed");
+    },
+  };
+  // Hold an admitted mount so kernel 1's retirement stays in quiesce while the detached disk closes.
+  const blockerHeld = holdAttach(firstOwner.fake.kernel);
+  const blockerMount = firstOwner.fs.mounts.mount(diskMount(blocker.id, "/blocker"));
+  await blockerHeld.attaching;
+  // Detach `/b`, hold its extents close behind a gate, and start closing its last reference.
+  const detachedDisk = firstOwner.mounted.find((disk) => disk.workspace === detachedWs.id)!;
+  const extents = Reflect.get(detachedDisk.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const detachedCloseGate = gate();
+  cleanup.push(() => detachedCloseGate.open());
+  let detachedCloseStarted = false;
+  extents.close = async () => {
+    detachedCloseStarted = true;
+    await detachedCloseGate.promise;
+    await closeExtents();
+  };
+  const detached = await firstOwner.fs.root("/b");
+  const mount = firstOwner.fs.mounts
+    .list()
+    .find((info) => new TextDecoder().decode(info.at) === "/b");
+  await firstOwner.fs.mounts.unmount(mount!.id, { detach: true });
+  const closingDetached = detached.close();
+  await until(() => detachedCloseStarted, "detached disk close to start");
+  // Start retiring kernel 1 while `blocker` keeps quiesce open and `detachedWs` is still closing.
+  const firstTakeover = workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  await until(() => responderOf(firstOwner.fake.kernel).takenOver, "kernel 1 retirement to start");
+  // Now let `detachedWs` finish closing and leave `retiringDisks` during quiesce.
+  detachedCloseGate.open();
+  await closingDetached;
+  // A successor acquires `detachedWs` while kernel 1 is still quiescing on `blocker`.
+  const successor = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: detachedWs.id },
+  ]);
+  await successor.fs.writeFile("/from-successor.txt", "ok");
+  const successorTakeover = workspaces.requestTakeover(detachedWs.id, { timeoutMs: 2_000 });
+  blockerHeld.resume();
+  await blockerMount.catch(() => {});
+  expect(await firstTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  // Kernel 1 must not have joined or declined the successor's takeover of `detachedWs`.
+  expect(await successorTakeover).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${detachedWs.id}` },
+  });
+});
+
+/**
+ * Retired owner replies before a still-busy probe proves a successor holds the lock; the successor
+ * then frees the lock and posts its ACK + final reply only after the free probe returns.
+ */
+function staleBeforeBusyProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  afterFreeProbe: (requestId: string) => readonly CoordinationMessage[],
+): () => Promise<void> {
+  return scriptedProbe(bus, async (id, probes) => {
+    if (probes === 2) {
+      bus.post({
+        kind: "takeover-released",
+        requestId: id,
+        volumeId: "vol",
+        ownerId: "retired",
+        receipt: receiptOnWire(4n),
+      });
+      await Bun.sleep(15);
+      throw new VfsErrnoError(Errno.EBUSY, "held by successor");
+    }
+    if (probes === 3) {
+      // Still held by the successor in a fresh probe started AFTER retired already posted release.
+      throw new VfsErrnoError(Errno.EBUSY, "still held by successor");
+    }
+    // Probe 4 finds the volume free BEFORE the successor's ACK arrives on BroadcastChannel.
+    setTimeout(() => {
+      bus.post({ kind: "takeover-ack", requestId: id, volumeId: "vol", ownerId: "next" });
+      for (const reply of afterFreeProbe(id)) bus.post(reply);
+    }, 30);
+  });
+}
+
+test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
+  const bus = coordinationBus();
+  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
+    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (newer receipt)", async () => {
+  const bus = coordinationBus();
+  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      receipt: receiptOnWire(9n),
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
 });

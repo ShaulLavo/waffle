@@ -148,10 +148,11 @@ export class TakeoverCoordinator {
     const retryMs = Math.max(5, options.retryIntervalMs ?? 25);
     const requestId = `tk-${requesterId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    let released: CommitReceipt | undefined;
+    const receiptsByOwner = new Map<string, CommitReceipt>();
     let busyFailure: string | undefined;
     const pendingOwners = new Set<string>();
     const settledOwners = new Set<string>();
+    const staleOwners = new Set<string>();
     let signalReply: (() => void) | undefined;
     const unsub = this.channel.subscribe((msg) => {
       if (msg.kind === "takeover-request") return;
@@ -162,7 +163,12 @@ export class TakeoverCoordinator {
       if (msg.kind === "takeover-ack") return;
       settledOwners.add(msg.ownerId);
       pendingOwners.delete(msg.ownerId);
-      if (msg.kind === "takeover-released") released = newest(released, fromWire(msg.receipt));
+      if (msg.kind === "takeover-released" && !staleOwners.has(msg.ownerId)) {
+        receiptsByOwner.set(
+          msg.ownerId,
+          newest(receiptsByOwner.get(msg.ownerId), fromWire(msg.receipt)),
+        );
+      }
       if (msg.kind === "takeover-busy") busyFailure = msg.reason;
       signalReply?.();
     });
@@ -179,16 +185,22 @@ export class TakeoverCoordinator {
     const deadline = Date.now() + graceMs;
     const declined = (reason: string) =>
       new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
+    const latestReceipt = (): CommitReceipt | undefined => {
+      let best: CommitReceipt | undefined;
+      for (const receipt of receiptsByOwner.values()) best = newest(best, receipt);
+      return best;
+    };
     /** The volume is free: wait for every acknowledging owner to settle, or until the deadline. */
     const result = async () => {
       while (busyFailure === undefined) {
-        if (released !== undefined && pendingOwners.size === 0) break;
+        if (receiptsByOwner.size > 0 && pendingOwners.size === 0) break;
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         await pause(remaining);
       }
       if (busyFailure !== undefined) throw declined(busyFailure);
-      if (pendingOwners.size === 0 && released !== undefined) return { released };
+      const released = pendingOwners.size === 0 ? latestReceipt() : undefined;
+      if (released !== undefined) return { released };
       return {};
     };
 
@@ -202,7 +214,14 @@ export class TakeoverCoordinator {
 
       while (Date.now() < deadline) {
         if (busyFailure !== undefined) throw declined(busyFailure);
+        const alreadyReleased = Array.from(receiptsByOwner.keys());
         if (await isFree(probeFree)) return await result();
+        // An owner only broadcasts takeover-released after freeing its lock: if the volume is
+        // still busy afterwards, a successor holds it, so those earlier receipts are stale.
+        for (const ownerId of alreadyReleased) {
+          staleOwners.add(ownerId);
+          receiptsByOwner.delete(ownerId);
+        }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         await pause(Math.min(retryMs, remaining));
