@@ -351,7 +351,7 @@ export class VfsKernelWorkerHost {
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
-  /** A startup mount opened its disk over the OPFS port the page gave it. */
+  /** Where the diskfs root at `/` is stored, once it mounted. */
   private rootBackend: "opfs" | "indexeddb" | undefined;
   /** An OPFS I/O Worker lost before startup finished; `init` fails with it. */
   private startupLoss: VfsErrnoError | undefined;
