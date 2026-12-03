@@ -66,7 +66,7 @@ surface.dispose(); // revokes any grant, removes listeners, releases the ring
 - `display.dispose()` and `runtime.dispose()` revoke grants after the process fences in
   [concepts](../docs/concepts.md#why-a-kill-takes-two-steps), then remove DOM listeners.
 - The display module loads only on `runtime.display()`. Process activation, filesystem use and
-  the network do not load it. It gets its own gzip budget in `tooling/runtime-size.ts`.
+  the network do not load it. Report its gzip size separately.
 
 ## Guest ABI: `runtime_window`
 
@@ -255,7 +255,7 @@ the first consumer ships.
 | W2. `waffle-window`       | 2–3 days     | Rust crate with decoding and commands; a Rust fixture echoes keys and resizes on `wasm32-wasip1`.                                                                                                                                                                                           |
 | W3. winit fork            | 5–8 days     | `platform_impl/waffle`; winit's own `window` example runs in Chromium, Firefox and WebKit with keyboard, mouse, resize, focus and `ControlFlow::{Poll,Wait,WaitUntil}`.                                                                                                                     |
 | W4. Gesture operations    | 3–5 days     | Pointer lock, fullscreen, keyboard lock, clipboard paste, IME textarea. Manual browser checklist plus Playwright where the engine can simulate the gesture.                                                                                                                                 |
-| W5. Threads and release   | 3–5 days     | With [guest threads](wasi-threads.md): `wake` from another thread, `Window` used from workers. Public docs, size budget, status page.                                                                                                                                                       |
+| W5. Threads and release   | 3–5 days     | With [guest threads](wasi-threads.md): `wake` from another thread, `Window` used from workers. Public docs, size report, status page.                                                                                                                                                       |
 
 W0–W4 total **17–27 engineer-days**, including the #286 comparison. W5 waits for thread support S4. W0–W4 do not depend on threads
 or on the GPU bridge: a test program can read input and report it on stdout.

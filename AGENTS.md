@@ -47,10 +47,8 @@ primitives programs need.
   Do not check in compiled JavaScript, `dist/`, binaries,
   screenshots or test evidence: consumers clone this repository.
 - Preserve pay-for-use loading: do not load the process implementation before the
-  first spawn. Keep bundle-size gates and the core gzip budget in
-  `packages/waffle/tooling/runtime-size.ts`.
-- Size budgets catch accidental growth. When a change needs more, raise the budget in the
-  same PR and note the measured numbers. Do not contort the design to fit.
+  first spawn. Review the runtime artifact size deltas in the CI job summary
+  and explain growth in the PR.
 - Safari, especially on iOS, reserves a growable `SharedArrayBuffer`'s `maxByteLength` and a
   shared Wasm memory's maximum up front. Do not create growable backing ahead of the data it
   will hold, and count its full declared maximum against the iPhone reservation budget, never
