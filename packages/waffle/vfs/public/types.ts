@@ -269,6 +269,14 @@ export interface ArchiveLimits {
   readonly maxStoredBytes: bigint;
 }
 
+export type WorkspaceRemovalResult =
+  | { readonly status: "deleted" }
+  | {
+      readonly status: "queued";
+      /** Resolves once the browser finishes deleting storage and Waffle releases the workspace lock. */
+      readonly settled: Promise<void>;
+    };
+
 export interface WorkspacesApi {
   create(options: { readonly name: string }): Promise<WorkspaceInfo>;
   list(): Promise<readonly WorkspaceInfo[]>;
@@ -288,7 +296,10 @@ export interface WorkspacesApi {
     | { readonly status: "released"; readonly lastCommit: CommitReceipt }
     | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
   >;
-  remove(id: WorkspaceId, options?: { readonly signal?: AbortSignal }): Promise<void>;
+  remove(
+    id: WorkspaceId,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ): Promise<WorkspaceRemovalResult>;
   export(
     id: WorkspaceId,
     options?: { readonly signal?: AbortSignal; readonly limits?: Partial<ArchiveLimits> },

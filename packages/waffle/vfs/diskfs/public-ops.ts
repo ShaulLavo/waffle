@@ -116,10 +116,11 @@ export async function bootstrapDiskfsVolume(
       }
       uuid = new Uint8Array(options.expectedUuid);
     } else {
-      uuid = new Uint8Array(16);
-      crypto.getRandomValues(uuid);
-      uuid[6] = (uuid[6]! & 0x0f) | 0x40;
-      uuid[8] = (uuid[8]! & 0x3f) | 0x80;
+      const generated = new Uint8Array(16);
+      crypto.getRandomValues(generated);
+      generated[6] = (generated[6]! & 0x0f) | 0x40;
+      generated[8] = (generated[8]! & 0x3f) | 0x80;
+      uuid = generated;
     }
     const now = nowNs();
     return {
