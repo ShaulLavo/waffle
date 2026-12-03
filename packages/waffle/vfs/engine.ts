@@ -308,6 +308,14 @@ export class VfsEngine {
       allowMagicLinks: false,
       absoluteSymlinks: rootSymlinkPolicy(options),
     });
+    return this.bindRoot(resolved, options, caller);
+  }
+
+  private async bindRoot(
+    resolved: ExistingTarget,
+    options: RootOptions,
+    caller: CallerContext,
+  ): Promise<VfsRootedFilesystem> {
     if (resolved.inode.kind !== "directory") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
@@ -332,6 +340,25 @@ export class VfsEngine {
     this.registeredRoots.set(handle, registration);
     if (anchors) this.entryBoundRoots.add(registration);
     return handle;
+  }
+
+  /** Resolve a host lookup once, keeping the selected inode for any further reads. */
+  async lookupPath(path: Uint8Array) {
+    const caller = ROOT_CALLER;
+    const target = await this.resolveExisting(
+      path,
+      this.unconfinedPolicy(this.requireRootMount(), caller, false),
+    );
+    const { inode, mount } = target;
+    if (inode.kind === "directory") {
+      const root = await this.bindRoot(target, { binding: "inode" }, caller);
+      return { kind: "directory", inode, mount, root } as const;
+    }
+    if (inode.kind === "symlink") {
+      const link = await this.readResolvedLink(target, caller);
+      return { kind: "symlink", inode, link } as const;
+    }
+    return { kind: "leaf", inode } as const;
   }
 
   /** Resolve and stat across mounts (ordinary guest VFS traversal, crosses mounts). */
@@ -413,7 +440,21 @@ export class VfsEngine {
       encodeBytePath(path),
       this.unconfinedPolicy(root, caller, false, cwd),
     );
-    return (await target.mount.driver.readlink(caller, target.inode.ino)).target;
+    return this.readResolvedLink(target, caller);
+  }
+
+  private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
+    this.retainMountRef(mount.id);
+    try {
+      mount.driver.retainOpen(inode.ino);
+      try {
+        return (await mount.driver.readlink(caller, inode.ino)).target;
+      } finally {
+        mount.driver.releaseOpen(inode.ino);
+      }
+    } finally {
+      await this.releaseMountRef(mount.id);
+    }
   }
 
   /** Resolve a pathname's parent directory across mounts and return a temporary rooted handle on it. */
