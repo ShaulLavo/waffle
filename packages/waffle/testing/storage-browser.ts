@@ -1,5 +1,7 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
+  opfsVolumeDirectory,
+  removeOpfsDirectoryEntry,
   withStorageCleanup,
   type StorageAllocationHooks,
   type StorageEntry,
@@ -17,7 +19,10 @@ interface WorkspaceCase {
   readonly label: string;
   /** Number of independent workspaces the case opens, suffixed `-0`, `-1`, ... */
   readonly workspaces: number;
-  run(open: (index: number) => Promise<SharedFilesystem>): Promise<void>;
+  run(
+    open: (index: number) => Promise<SharedFilesystem>,
+    physicalBytes: (index: number) => Promise<number>,
+  ): Promise<void>;
 }
 
 const textEncoder = new TextEncoder();
@@ -47,6 +52,38 @@ function workspaceStorage(
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
 
+const BLOCK_BYTES = 4096;
+
+function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
+async function physicalBytes(backend: Backend, workspace: string): Promise<number> {
+  if (backend === "indexeddb") {
+    const open = indexedDB.open(`waffle-diskfs-${workspace}`);
+    const db = await idbRequest(open);
+    try {
+      const store = db.transaction("disk", "readonly").objectStore("disk");
+      const blocks = await idbRequest(store.count(IDBKeyRange.bound(["block"], ["block", []])));
+      return blocks * BLOCK_BYTES;
+    } finally {
+      db.close();
+    }
+  }
+  const dir = await opfsVolumeDirectory(workspace);
+  if (!dir) throw new Error(`No OPFS volume for ${workspace}`);
+  let total = 0;
+  for await (const handle of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+    if (handle[1].kind === "file")
+      total += (await (handle[1] as FileSystemFileHandle).getFile()).size;
+  }
+  return total;
+}
+
 async function deleteStorage(entry: StorageEntry): Promise<void> {
   if (entry.kind === "indexeddb") {
     await new Promise<void>((resolve, reject) => {
@@ -56,11 +93,7 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
     });
     return;
   }
-  if (entry.kind !== "opfs-directory") return;
-  const root = await navigator.storage.getDirectory();
-  await root.removeEntry(entry.name, { recursive: true }).catch((error: unknown) => {
-    if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
-  });
+  if (entry.kind === "opfs-directory") await removeOpfsDirectoryEntry(entry.name);
 }
 
 const workspaceCases: readonly WorkspaceCase[] = [
@@ -106,7 +139,87 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await reopened.dispose();
     },
   },
+  {
+    label: "diskfs physical size stays bounded under overwrite and delete churn",
+    workspaces: 1,
+    async run(open, physical) {
+      const live = CHURN_FILES * CHURN_FILE_BYTES;
+      // GC pacing (vfs/diskfs/gc-pacer.ts) collects once growth since the last collection reaches
+      // max(live, 8 MiB). Peak: live data, the previous commit the fallback root still pins (one
+      // round here), that growth goal, the commit that crosses it (one round), and up to 4 MiB of
+      // tree, allocator and root pages: 3 x live + max(live, 8 MiB) + 4 MiB, about 6 x live.
+      const bound = 3 * live + Math.max(live, 8 * MIB) + 4 * MIB;
+      const sizes: number[] = [];
+      for (let session = 0; session < CHURN_SESSIONS; session++) {
+        const filesystem = await open(0);
+        await filesystem.mkdirp("/churn");
+        for (let round = 0; round < CHURN_ROUNDS_PER_SESSION; round++) {
+          const generation = session * CHURN_ROUNDS_PER_SESSION + round;
+          await churnRound(filesystem, generation);
+        }
+        await verifyChurn(filesystem, (session + 1) * CHURN_ROUNDS_PER_SESSION - 1);
+        await filesystem.dispose();
+        sizes.push(await physical(0));
+      }
+      const written = CHURN_SESSIONS * CHURN_ROUNDS_PER_SESSION * live;
+      const peak = Math.max(...sizes);
+      check(
+        peak <= bound,
+        `Physical size grew to ${peak} B (sessions: ${sizes.join(", ")}) for ${live} B live ` +
+          `after ${written} B written; bound ${bound} B`,
+      );
+      const reopened = await open(0);
+      await verifyChurn(reopened, CHURN_SESSIONS * CHURN_ROUNDS_PER_SESSION - 1);
+      await reopened.dispose();
+    },
+  },
 ];
+
+const MIB = 1024 * 1024;
+const CHURN_FILES = 32;
+const CHURN_FILE_BYTES = 128 * 1024;
+const CHURN_SESSIONS = 4;
+const CHURN_ROUNDS_PER_SESSION = 4;
+
+function churnBytes(file: number, generation: number): Uint8Array {
+  const bytes = new Uint8Array(CHURN_FILE_BYTES);
+  const view = new DataView(bytes.buffer);
+  for (let offset = 0; offset < bytes.byteLength; offset += 4)
+    view.setUint32(offset, (generation * 0x9e3779b1 + file * 0x85ebca6b + offset) >>> 0, true);
+  return bytes;
+}
+
+/** Overwrite every file, and delete then recreate a quarter of them under new names. */
+async function churnRound(filesystem: SharedFilesystem, generation: number): Promise<void> {
+  for (let file = 0; file < CHURN_FILES; file++) {
+    const previous = `/churn/f${file}-${generation - 1}`;
+    if (file % 4 === 0) await filesystem.remove(previous);
+    const name = file % 4 === 0 ? `/churn/f${file}-${generation}` : `/churn/f${file}`;
+    await filesystem.writeFile(name, churnBytes(file, generation));
+  }
+  await filesystem.sync();
+}
+
+async function verifyChurn(filesystem: SharedFilesystem, generation: number): Promise<void> {
+  for (let file = 0; file < CHURN_FILES; file++) {
+    const name = file % 4 === 0 ? `/churn/f${file}-${generation}` : `/churn/f${file}`;
+    const bytes = await filesystem.readFile(name);
+    const expected = churnBytes(file, generation);
+    check(
+      bytes !== undefined && bytes.byteLength === expected.byteLength,
+      `${name} is missing or truncated after churn`,
+    );
+    check(
+      bytes.every((byte, index) => byte === expected[index]),
+      `${name} lost its latest content after churn`,
+    );
+  }
+  const listed = await filesystem.listFiles("/churn");
+  check(
+    listed.length === CHURN_FILES,
+    `Expected ${CHURN_FILES} live files, found ${listed.length}`,
+  );
+}
 
 function backendCases(
   backend: Backend,
@@ -141,8 +254,13 @@ function backendCases(
         await filesystem.ready();
         return filesystem;
       };
+      const measure = (index: number) => {
+        const name = names[index];
+        check(name !== undefined, `Case measured unallocated workspace ${index}`);
+        return physicalBytes(backend, name);
+      };
       await withStorageCleanup(
-        () => run(open),
+        () => run(open, measure),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const entry of allocated) await deleteStorage(entry);

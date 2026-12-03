@@ -394,6 +394,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     // Hard growth cap enforces ENOSPC and preserves previously committed state
     const cappedDisk = baseDisk.cloneAfterCrash();
     const cappedDrv = await DiskfsDriver.open(cappedDisk, {
+      autoGc: false,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT / 16), // 128 blocks = 512 KiB
     });
     const capEng = new VfsEngine();
@@ -746,7 +747,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     {
       // Abandoned stage at exact growth cap MUST still reopen cleanly using recovery reserve!
       const capDisk = new FaultingMemoryDisk();
-      const capDrv = await DiskfsDriver.open(capDisk, { formatIfEmpty: true, maxBlocks: 96n });
+      const capDrv = await DiskfsDriver.open(capDisk, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 96n,
+      });
       const stage = await capDrv.openFileStage({ mode: 0o644 });
       // Fill until ENOSPC while leaving an uncommitted tail
       let appendedBlocks = 0;
@@ -772,7 +777,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       // then crash and REOPEN under the exact same maxBlocks cap!
       await capDrv.release();
       const capDisk2 = new FaultingMemoryDisk();
-      const capDrv2 = await DiskfsDriver.open(capDisk2, { formatIfEmpty: true, maxBlocks: 160n });
+      const capDrv2 = await DiskfsDriver.open(capDisk2, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 160n,
+      });
       const abandoned = await capDrv2.openFileStage({ mode: 0o644 });
       await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 16).fill(0x22));
       // Fill until only a few user blocks remain so sync(0n) succeeds right near the user cap
@@ -788,7 +797,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const crashedCapDisk = capDisk2.cloneAfterCrash();
       await capDrv2.release();
       // Reopen MUST succeed under the SAME maxBlocks cap and reclaim the abandoned stage!
-      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, { maxBlocks: 160n });
+      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, {
+        autoGc: false,
+        maxBlocks: 160n,
+      });
       await expectErrno(
         reopenedCap.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
         Errno.ENOENT,
@@ -798,7 +810,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       // Failed append crossing into extent 1 -> rollback -> retry smaller append + sync MUST record extent 1!
       const extDisk = new FaultingMemoryDisk();
       const extCap = BigInt(BLOCKS_PER_EXTENT + 96);
-      const extDrv = await DiskfsDriver.open(extDisk, { formatIfEmpty: true, maxBlocks: extCap });
+      const extDrv = await DiskfsDriver.open(extDisk, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: extCap,
+      });
       const bigStage = await extDrv.openFileStage({ mode: 0o644 });
       // Fill until allocatedBlocks is right before extent 1 (still inside extent 0)
       const boundaryTarget = BigInt(BLOCKS_PER_EXTENT - 24);
@@ -1172,6 +1188,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const tightDisk = new FaultingMemoryDisk();
       const tightDrv = await DiskfsDriver.open(tightDisk, {
         formatIfEmpty: true,
+        autoGc: false,
         maxBlocks: 57n,
       });
       await expectErrno(tightDrv.openFileStage({ mode: 0o644 }), Errno.ENOSPC);
@@ -1180,7 +1197,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       // Round 5 regression: at maxBlocks: 67n, stage append MUST reserve commit metadata so sync(0n) never starves!
       const disk67 = new FaultingMemoryDisk();
-      const drv67 = await DiskfsDriver.open(disk67, { formatIfEmpty: true, maxBlocks: 67n });
+      const drv67 = await DiskfsDriver.open(disk67, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 67n,
+      });
       const st67 = await drv67.openFileStage({ mode: 0o644 });
       await drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x55));
       let hitLimit67 = false;
@@ -1200,7 +1221,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       // Round 5 regression: at maxBlocks: 4170n (> 4096 depth threshold), reserve is constant for volume lifetime so sync() NEVER starves!
       const disk4170 = new FaultingMemoryDisk();
-      const drv4170 = await DiskfsDriver.open(disk4170, { formatIfEmpty: true, maxBlocks: 4170n });
+      const drv4170 = await DiskfsDriver.open(disk4170, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 4170n,
+      });
       let hitLimit4170 = false;
       const fillStage4170 = await drv4170.openFileStage({ mode: 0o644 });
       const chunk16k = new Uint8Array(4 * BLOCK_SIZE).fill(0x77);
