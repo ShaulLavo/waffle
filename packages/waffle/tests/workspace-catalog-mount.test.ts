@@ -285,7 +285,7 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
-test("an OPFS worker failure, early or late, ends only a root whose disk uses that worker", async () => {
+test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = new URL("./fixtures/opfs-backend-probe.ts", import.meta.url).pathname;
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
@@ -297,5 +297,12 @@ test("an OPFS worker failure, early or late, ends only a root whose disk uses th
     indexedDbLate: healthy,
     opfsEarly: { ...lost, ready: "VfsOwnerLostError", stoppedAtReady: true },
     opfsLate: { ...lost, ready: "ok", stoppedAtReady: false },
+    // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
+    opfsMidProbe: {
+      entered: true,
+      lockHeldInProbe: true,
+      ready: "VfsOwnerLostError",
+      lockHeldAfter: false,
+    },
   });
 });
