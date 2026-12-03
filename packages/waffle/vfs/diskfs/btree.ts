@@ -245,11 +245,22 @@ export class CowBTree {
   private readonly cache = new Map<bigint, CachedBTreeNode>();
   private readonly maxCachedPages: number;
 
+  private readonly shared: CowBTree | undefined;
+
   constructor(
     private readonly storage: BTreeStorage,
-    options: { readonly maxCachedPages?: number } = {},
+    options: { readonly maxCachedPages?: number; readonly sharedCache?: CowBTree } = {},
   ) {
     this.maxCachedPages = Math.max(16, options.maxCachedPages ?? 512);
+    this.shared = options.sharedCache;
+  }
+
+  /** A decoded page whose pbn, incarnation and CRC all match `ref`, without touching LRU order. */
+  peekCachedNode(ref: PhysicalRef): BTreeNode | undefined {
+    const cached = this.cache.get(ref.pbn);
+    if (!cached) return undefined;
+    if (cached.incarnation !== ref.incarnation || cached.crc !== ref.crc >>> 0) return undefined;
+    return cached.node;
   }
 
   clearCache(): void {
@@ -893,6 +904,11 @@ export class CowBTree {
         return cached.node;
       }
       this.cache.delete(ref.pbn);
+    }
+    const borrowed = this.shared?.peekCachedNode(ref);
+    if (borrowed) {
+      this.cacheNode(ref, borrowed);
+      return borrowed;
     }
     const page = await this.storage.readNode(ref);
     const decoded = decodeBTreePage(page, ref);

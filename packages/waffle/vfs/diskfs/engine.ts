@@ -577,6 +577,7 @@ export class DiskfsDriver implements FilesystemDriver {
           contentVersion,
           fileBlocksRoot: this.roots.fileBlocks,
           pendingBlocks: this.pendingBlocks,
+          sharedTree: this.btree,
           minAllocatedBlocks: this.allocator.currentAllocatedBlocks,
           minHighWaterMark: this.allocator.currentHighWaterMark,
           readRawBlock: (pbn, pinnedPending) => this.readRawBlock(pbn, pinnedPending),
