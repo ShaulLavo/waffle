@@ -17,8 +17,6 @@ import {
   type MountId,
   type OpenOptions,
   type PathStat,
-  type SharedMemoryBacking,
-  type SharedMemoryPromotionRequest,
   type SyncResult,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
@@ -57,12 +55,6 @@ export interface VfsOpenFile {
       readonly signal?: AbortSignal;
     },
   ): Promise<number>;
-  /** Read from a pinned immutable revision snapshot (used by §11.4 `MAP_PRIVATE` mappings). */
-  readSnapshot(into: Uint8Array, offset: bigint): Promise<number>;
-  /** Atomically promote an eligible `/run` tmpfs regular file to canonical shared memory (§11.4). */
-  promoteToSharedBacking?<T extends SharedMemoryBacking, R>(
-    request: SharedMemoryPromotionRequest<T, R>,
-  ): R;
   /**
    * Multi-frame read holding one OFD cursor lock (for non-pread) and one captured revision
    * across all frames so concurrent reads/writes never interleave offsets or split revisions.
@@ -141,8 +133,6 @@ export interface SharedOfdState {
   append: boolean;
   readonly syncOnWrite: boolean;
   readonly ptyHandle: DevfsPtyHandle | undefined;
-  readonly imageRevision: ContentRoot | undefined;
-  readonly onReleaseImageLease?: () => Promise<void>;
   offset: bigint;
   refs: number;
   inFlightOps: number;
@@ -238,16 +228,8 @@ function closePtyOnce(shared: SharedOfdState): Promise<void> {
 async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return;
   shared.finalReleaseDone = true;
-  try {
-    if (shared.onReleaseImageLease) {
-      await shared.onReleaseImageLease();
-    } else if (shared.imageRevision) {
-      shared.mount.driver.releaseRevision(shared.imageRevision);
-    }
-  } finally {
-    shared.mount.driver.releaseOpen(shared.inode);
-    await host.releaseMountRef(shared.mount.id);
-  }
+  shared.mount.driver.releaseOpen(shared.inode);
+  await host.releaseMountRef(shared.mount.id);
 }
 
 export function createOpenFileHandle(
@@ -320,32 +302,6 @@ export function createOpenFileHandle(
         }),
       );
     },
-    readSnapshot: (into, offset) => {
-      ensureOpen();
-      if (shared.access === "write") {
-        return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
-      }
-      return withInFlight(async () => {
-        const { rev, owned } = await tryCaptureOfdRevision(shared, caller);
-        try {
-          if (rev) return await readFromRevision(shared.mount.driver, rev, into, offset);
-          return await shared.mount.driver.readRange(caller, shared.inode, offset, into);
-        } finally {
-          if (owned && rev) shared.mount.driver.releaseRevision(rev);
-        }
-      });
-    },
-    ...(shared.mount.driver.promoteToSharedBacking
-      ? {
-          promoteToSharedBacking: <T extends SharedMemoryBacking, R>(
-            request: SharedMemoryPromotionRequest<T, R>,
-          ): R => {
-            ensureOpen();
-            assertWritableMount(shared.mount.flags);
-            return shared.mount.driver.promoteToSharedBacking!(shared.inode, request);
-          },
-        }
-      : {}),
     readFramed: (maxBytes, chunkSize, onChunk, opts) => {
       ensureOpen();
       if (shared.access === "write") {
@@ -445,9 +401,7 @@ export function createOpenFileHandle(
     seek: (offset, whence) =>
       withInFlight(() =>
         runOnCursorQueue(shared, async () => {
-          const size = shared.imageRevision
-            ? shared.imageRevision.size
-            : (await shared.mount.driver.getattr(caller, shared.inode)).size;
+          const { size } = await shared.mount.driver.getattr(caller, shared.inode);
           let next = offset;
           if (whence === "current") next = shared.offset + offset;
           else if (whence === "end") next = size + offset;
@@ -547,9 +501,6 @@ async function readFromOfd(
   into: Uint8Array,
   offset: bigint,
 ): Promise<number> {
-  if (shared.imageRevision) {
-    return readFromRevision(shared.mount.driver, shared.imageRevision, into, offset);
-  }
   return shared.mount.driver.readRange(caller, shared.inode, offset, into);
 }
 
@@ -569,7 +520,6 @@ async function tryCaptureOfdRevision(
   shared: SharedOfdState,
   caller: CallerContext,
 ): Promise<{ readonly rev: ContentRoot | undefined; readonly owned: boolean }> {
-  if (shared.imageRevision) return { rev: shared.imageRevision, owned: false };
   try {
     const rev = await shared.mount.driver.captureRevision(caller, shared.inode);
     return { rev, owned: true };

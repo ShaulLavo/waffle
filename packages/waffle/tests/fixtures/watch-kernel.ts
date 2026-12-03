@@ -1,3 +1,4 @@
+import { closeProcess } from "./dispatcher-probes.js";
 import { VfsEngine } from "../../vfs/engine.js";
 import { KernelProcessTable } from "../../vfs/kernel/process-table.js";
 import {
@@ -111,7 +112,7 @@ export async function createWatchKernel() {
     /** Live kernel watch subscriptions (guest, page and rooted watches alike). */
     subscriptions: () => engine.watches.size,
     /** Reap a guest process as the runtime does after its Worker stops. */
-    exit: (pid: number) => dispatcher.closeProcess(pid),
+    exit: (pid: number) => closeProcess(dispatcher, pid),
     async close() {
       for (const worker of workers) worker.terminate();
       await dispatcher.close();

@@ -76,6 +76,9 @@ import {
   checkedSignal,
   checkedKillSignal,
   checkedJobLifetime,
+  inheritedCgroup,
+  checkedCgroup,
+  ownCgroup,
   type JobLifetime,
   checkedProcessCwd,
   snapshotSpawnWorker,
@@ -121,6 +124,8 @@ export interface WorkerProcessTransport {
   resources: unknown[];
   /** Immutable initial request metadata, copied with the existing process transport. */
   readonly cwd: string;
+  /** Resolved process-tree label, kept across exec and inherited by children. */
+  readonly cgroup?: string;
   /** Host adapter context, such as an independently reserved filesystem identity. */
   data?: unknown;
 }
@@ -206,6 +211,7 @@ function reserveRecord(
   jobLifetime: JobLifetime = "independent",
   cwd = "/",
   processKind: ProcessKind = "process",
+  cgroup?: string,
 ): WorkerProcessTransport {
   const reserved: WorkerProcessTransport = {
     ...reserveDirectoryProcess(
@@ -224,6 +230,7 @@ function reserveRecord(
     bindings: [],
     resources: [],
     cwd,
+    ...(cgroup === undefined ? {} : { cgroup }),
   };
   if (!transport.commandTransfer) return reserved;
   const scoped = { ...reserved, commandTransfer: transport.commandTransfer };
@@ -324,6 +331,7 @@ function snapshotSpawnRequest(
   job: number,
   jobLifetime: JobLifetime | undefined,
   cwd: string,
+  cgroup?: string,
 ): SpawnRequest {
   return {
     executable: request.executable,
@@ -335,6 +343,7 @@ function snapshotSpawnRequest(
     ...(jobLifetime === undefined ? {} : { jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(request.worker),
+    ...(cgroup === undefined ? {} : { cgroup }),
   };
 }
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
@@ -347,6 +356,7 @@ export class WorkerProcessClient {
   readonly registerRevocation?: (pid: number, hook: () => void) => () => void;
   private readonly identities: ProcessIdentityAllocator;
   private readonly initialCwd: string;
+  private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
   private nextAccess = 1;
   constructor(readonly options: WorkerProcessClientOptions) {
@@ -358,6 +368,7 @@ export class WorkerProcessClient {
     this.wake = state.wake;
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
+    this.cgroup = checkedCgroup(ownCgroup(options.transport));
     if (options.registerRevocation)
       this.registerRevocation = (pid, hook) => {
         if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
@@ -638,6 +649,7 @@ export class WorkerProcessClient {
     const requestedLifetime = request.jobLifetime;
     const jobLifetime = checkedJobLifetime(selector, requestedLifetime);
     const cwd = checkedProcessCwd(request.cwd);
+    const cgroup = inheritedCgroup(this.cgroup, request, processKind);
     if (parentPid !== this.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
     const sources: Descriptor[] = this.spawnSources(request);
@@ -676,6 +688,7 @@ export class WorkerProcessClient {
         jobLifetime,
         cwd,
         processKind,
+        cgroup,
       );
       child.data = transfer?.data;
       this.exportBindings(child, request, sources, references, codec);
@@ -685,6 +698,7 @@ export class WorkerProcessClient {
         selector,
         requestedLifetime,
         cwd,
+        cgroup,
       );
       this.admit();
       checkImage();
