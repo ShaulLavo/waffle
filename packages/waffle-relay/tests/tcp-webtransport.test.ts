@@ -763,39 +763,59 @@ test("shutting the connector down during readiness closes the session once", asy
   }
 });
 
+// Resolves on the next event-loop turn, after the runtime has reported unhandled rejections.
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 test("shutting the connector down inside the session factory closes that transport once", async () => {
-  for (const action of ["close", "revoke"] as const) {
-    let closes = 0;
-    let closesAtShutdown = -1;
-    let shutdown: Promise<void> | undefined;
-    const run = fixture(
-      () => {
-        if (action === "close") shutdown = run.relay.close();
-        else run.relay.revoke();
-        const live = session(mockStream());
-        return {
-          ...live,
-          close(info) {
-            closes++;
-            live.close(info);
-          },
-        };
-      },
-      undefined,
-      { carriers: ["webtransport"] },
-    );
-    const opening = run.relay.connect(target, new AbortController().signal);
-    await expect(opening).rejects.toBeDefined();
-    shutdown ??= run.relay.close();
-    await shutdown.then(() => {
-      closesAtShutdown = closes;
-    });
-    expect({ action, closesAtShutdown, closes, sockets: run.sockets() }).toEqual({
-      action,
-      closesAtShutdown: 1,
-      closes: 1,
-      sockets: 0,
-    });
+  // Closing a connecting transport rejects its readiness. That rejection must be observed, and
+  // shutdown must wait for the transport to finish closing.
+  const unhandled: unknown[] = [];
+  const track = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", track);
+  try {
+    for (const action of ["close", "revoke"] as const) {
+      let closes = 0;
+      const ready = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      let shutdown: Promise<void> | undefined;
+      const run = fixture(
+        () => {
+          if (action === "close") shutdown = run.relay.close();
+          else run.relay.revoke();
+          return {
+            ready: ready.promise,
+            closed: closed.promise,
+            createBidirectionalStream: () => Promise.reject(new Error("must not allocate")),
+            close() {
+              closes++;
+              ready.reject(new Error("closed while connecting"));
+            },
+          };
+        },
+        undefined,
+        { carriers: ["webtransport"] },
+      );
+      await expect(run.relay.connect(target, new AbortController().signal)).rejects.toBeDefined();
+      shutdown ??= run.relay.close();
+      let settled = false;
+      void shutdown.then(() => {
+        settled = true;
+      });
+      await nextTurn();
+      expect({ action, closes, settled }).toEqual({ action, closes: 1, settled: false });
+      closed.reject(new Error("session closed"));
+      await shutdown;
+      await nextTurn();
+      expect({ action, closes, sockets: run.sockets(), unhandled }).toEqual({
+        action,
+        closes: 1,
+        sockets: 0,
+        unhandled: [],
+      });
+    }
+  } finally {
+    process.off("unhandledRejection", track);
   }
 });
 
@@ -988,7 +1008,7 @@ test("an open connection resets on abort, session end or revoke, and only a sess
   }
 });
 
-test("a session that ends while a stream is allocated fails that setup before the probe deadline", async () => {
+test("a session that ends while a stream is allocated fails that setup at once", async () => {
   const closed = Promise.withResolvers<void>();
   const allocating = Promise.withResolvers<void>();
   const run = fixture(
@@ -1013,11 +1033,41 @@ test("a session that ends while a stream is allocated fails that setup before th
     );
     await Promise.race([allocating.promise, opening]);
     closed.resolve();
-    // Half the 3 s probe deadline: only the session end can settle the connect in time.
-    const deadline = new Promise((resolve) => setTimeout(() => resolve("probe deadline"), 1500));
-    expect(await Promise.race([opening, deadline])).toBe("ENETUNREACH");
+    // The session end settles the connect within this turn; the probe deadline is 3 s away.
+    expect(await Promise.race([opening, nextTurn().then(() => "next turn")])).toBe("ENETUNREACH");
     expect(run.sockets()).toBe(0);
   } finally {
     await run.relay.close();
   }
 });
+
+test("a discovery request that never answers fails setup retryably at the probe deadline", async () => {
+  let requests = 0;
+  let factories = 0;
+  const carrier = new WebTransportCarrier({
+    endpoint: "https://relay.example/",
+    fetch: Object.assign(
+      () => {
+        requests++;
+        return new Promise<Response>(() => {});
+      },
+      { preconnect: () => {} },
+    ),
+    factory: () => {
+      factories++;
+      throw new Error("must not construct");
+    },
+  });
+  try {
+    const opened = carrier.open({
+      token: "page-only-token",
+      target,
+      signal: new AbortController().signal,
+      windowBytes: 262144,
+    }).opened;
+    await expect(opened).rejects.toHaveProperty("retryable", true);
+    expect({ requests, factories }).toEqual({ requests: 1, factories: 0 });
+  } finally {
+    await carrier.close();
+  }
+}, 9000);

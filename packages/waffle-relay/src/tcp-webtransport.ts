@@ -113,7 +113,8 @@ class SharedSession {
       const config = await this.host.discover(signal);
       signal.throwIfAborted();
       const transport = this.adopt(this.host.construct(config.url, config.options));
-      signal.throwIfAborted();
+      // Even when the session already ended, `cancellable` observes readiness so a rejection of a
+      // transport closed during adoption is handled.
       await cancellable(transport.ready, signal);
       signal.throwIfAborted();
       return transport;
