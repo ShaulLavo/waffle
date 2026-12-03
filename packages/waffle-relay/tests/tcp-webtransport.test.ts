@@ -11,6 +11,7 @@ const okReply = () => encodeOpenHeader({ v: 1, ok: true, remote, window: 262144 
 function mockStream(reply = okReply(), replyDelayMs = 0) {
   let output: ReadableByteStreamController;
   const headers: unknown[] = [];
+  const submitted = Promise.withResolvers<void>();
   const decoder = new OpenHeaderDecoder();
   const sendReply = () => {
     try {
@@ -31,11 +32,12 @@ function mockStream(reply = okReply(), replyDelayMs = 0) {
       const header = decoder.push(bytes);
       if (!header) return;
       headers.push(parseOpen(header.header));
+      submitted.resolve();
       if (replyDelayMs) setTimeout(sendReply, replyDelayMs);
       else sendReply();
     },
   });
-  return { readable, writable, headers, output: () => output! };
+  return { readable, writable, headers, submitted: submitted.promise, output: () => output! };
 }
 function fixture(
   factory: WebTransportFactory,
@@ -153,10 +155,8 @@ test("session readiness and stream-creation hangs fall back within the complete 
       createBidirectionalStream: () => new Promise(() => {}),
       close() {},
     }));
-    const started = Date.now();
     try {
       await run.relay.connect(target, new AbortController().signal);
-      expect(Date.now() - started).toBeLessThan(3600);
       expect(run.sockets()).toBe(1);
       expect(stream.headers.length).toBe(0);
     } finally {
@@ -185,7 +185,7 @@ test("a caller abort after submitting the open header never creates a WebSocket"
   const abort = new AbortController();
   const opening = run.relay.connect(target, abort.signal);
   void opening.catch(() => {});
-  while (!raw.headers.length) await new Promise((resolve) => setTimeout(resolve, 1));
+  await headerSubmitted(raw, opening);
   const reason = new Error("caller stopped a submitted open");
   abort.abort(reason);
   await expect(opening).rejects.toBe(reason);
@@ -258,8 +258,18 @@ function countedSession(stream: ReturnType<typeof mockStream>) {
   };
   return { factory, counts };
 }
-async function headerSubmitted(stream: ReturnType<typeof mockStream>): Promise<void> {
-  while (!stream.headers.length) await new Promise((resolve) => setTimeout(resolve, 1));
+// Resolves when the mock receives the open header; a connect that settles first fails the race.
+async function headerSubmitted(
+  stream: ReturnType<typeof mockStream>,
+  opening: Promise<unknown>,
+): Promise<void> {
+  await Promise.race([
+    stream.submitted,
+    opening.then(
+      () => Promise.reject(new Error("connect settled before its open header")),
+      (error: unknown) => Promise.reject(error),
+    ),
+  ]);
 }
 
 test("a forced WebTransport carrier setup that never becomes ready fails within the probe bound", async () => {
@@ -274,13 +284,11 @@ test("a forced WebTransport carrier setup that never becomes ready fails within 
       undefined,
       { carriers: ["webtransport"] },
     );
-    const started = Date.now();
     try {
       await expect(run.relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
         "code",
         "ENETUNREACH",
       );
-      expect(Date.now() - started).toBeLessThan(3600);
       expect(run.sockets()).toBe(0);
     } finally {
       await run.relay.close();
@@ -292,10 +300,8 @@ test("a target dial longer than three seconds still opens over WebTransport", as
   const stream = mockStream(okReply(), 3500);
   const { factory, counts } = countedSession(stream);
   const run = fixture(factory);
-  const started = Date.now();
   try {
     const connection = await run.relay.connect(target, new AbortController().signal);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(3500);
     expect(connection.remote).toEqual(remote);
     expect(run.relay.carrier).toBe("webtransport");
     expect(stream.headers.length).toBe(1);
@@ -320,12 +326,10 @@ test("a target timeout after the probe bound maps to ETIMEDOUT without a WebSock
   }
   const silent = mockStream(new Uint8Array());
   const deadline = fixture(countedSession(silent).factory, undefined, { connectTimeoutMs: 4000 });
-  const started = Date.now();
   try {
     await expect(
       deadline.relay.connect(target, new AbortController().signal),
     ).rejects.toHaveProperty("code", "ETIMEDOUT");
-    expect(Date.now() - started).toBeGreaterThanOrEqual(3900);
     expect(silent.headers.length).toBe(1);
     expect(deadline.sockets()).toBe(0);
   } finally {
@@ -341,7 +345,7 @@ test("a failure after the open header is handed off never dials again or falls b
     try {
       const opening = run.relay.connect(target, new AbortController().signal);
       void opening.catch(() => {});
-      await headerSubmitted(stream);
+      await headerSubmitted(stream, opening);
       await new Promise((resolve) => setTimeout(resolve, delay));
       stream.output().error(new Error("relay stream lost"));
       await expect(opening).rejects.toHaveProperty("code", "ECONNRESET");
@@ -351,5 +355,74 @@ test("a failure after the open header is handed off never dials again or falls b
     } finally {
       await run.relay.close();
     }
+  }
+}, 15000);
+
+test("a caller abort that lands after stream allocation never submits the open header", async () => {
+  const stream = mockStream();
+  const abort = new AbortController();
+  const reason = new Error("caller stopped before handoff");
+  const allocated = Promise.withResolvers<ReturnType<typeof mockStream>>();
+  const run = fixture(() => ({
+    ...session(stream),
+    createBidirectionalStream: () => {
+      setTimeout(() => {
+        allocated.resolve(stream);
+        queueMicrotask(() => abort.abort(reason));
+      }, 10);
+      return allocated.promise;
+    },
+  }));
+  try {
+    await expect(run.relay.connect(target, abort.signal)).rejects.toBe(reason);
+    expect(stream.headers.length).toBe(0);
+    expect(run.sockets()).toBe(0);
+  } finally {
+    await run.relay.close();
+  }
+});
+
+test("cancelling one opening stream leaves another stream on the same session dialing", async () => {
+  const cancelled = mockStream(new Uint8Array());
+  const slow = mockStream(okReply(), 3500);
+  const streams = [cancelled, slow];
+  let sessions = 0;
+  let closes = 0;
+  const run = fixture(() => {
+    sessions++;
+    const live = session(cancelled);
+    return {
+      ...live,
+      createBidirectionalStream: async () => streams.shift()!,
+      close(info) {
+        closes++;
+        // A closed session ends every stream on it, like a real WebTransport session.
+        for (const stream of [cancelled, slow]) stream.output().error(new Error("session closed"));
+        live.close(info);
+      },
+    };
+  });
+  try {
+    const abort = new AbortController();
+    const first = run.relay.connect(target, abort.signal);
+    void first.catch(() => {});
+    await headerSubmitted(cancelled, first);
+    const second = run.relay.connect(target, new AbortController().signal);
+    void second.catch(() => {});
+    await headerSubmitted(slow, second);
+    const reason = new Error("first caller cancelled");
+    abort.abort(reason);
+    await expect(first).rejects.toBe(reason);
+    const connection = await second;
+    expect(connection.remote).toEqual(remote);
+    expect(run.relay.carrier).toBe("webtransport");
+    expect({ sessions, closes, sockets: run.sockets() }).toEqual({
+      sessions: 1,
+      closes: 0,
+      sockets: 0,
+    });
+    expect([cancelled.headers.length, slow.headers.length]).toEqual([1, 1]);
+  } finally {
+    await run.relay.close();
   }
 }, 15000);

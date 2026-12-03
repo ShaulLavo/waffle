@@ -43,6 +43,8 @@ interface Session {
   readonly transport: WebTransportLike;
   readonly ended: AbortController;
   readonly clients: Set<{ closed: Promise<void> }>;
+  /** Connects that hold this session but have no open reply yet. */
+  opening: number;
 }
 interface ConnectOptions {
   readonly token: string;
@@ -82,12 +84,19 @@ export class WebTransportCarrier {
     const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), 3000);
     const signal = AbortSignal.any([options.signal, timeout.signal]);
     let session: Session | undefined;
+    let holding = false;
+    const release = () => {
+      if (holding) session!.opening--;
+      holding = false;
+    };
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
     let admitted = false;
     let replied = false;
     try {
       session = await cancellable(this.getSession(options.token, signal), signal);
+      session.opening++;
+      holding = true;
       const allocation = session.transport.createBidirectionalStream();
       this.ownLateStream(allocation, signal);
       const raw = await cancellable(allocation, signal);
@@ -98,6 +107,9 @@ export class WebTransportCarrier {
         session.transport.closed,
       );
       channel = framed.channel;
+      // An abort can land after the stream resolves and before this continuation runs. Recheck
+      // here: the write below starts before `cancellable` looks at the signal.
+      signal.throwIfAborted();
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
@@ -125,6 +137,7 @@ export class WebTransportCarrier {
       const flow = new TcpFlow(options.windowBytes, reply.window, framed);
       const client = clientFlow(flow, reply.remote, options.signal, session.ended.signal);
       session.clients.add(client);
+      release();
       this.ownCleanup(client.closed, false);
       void client.closed
         .finally(() => {
@@ -136,7 +149,10 @@ export class WebTransportCarrier {
       return client.stream;
     } catch (error) {
       if (framed) this.ownCleanup(framed.reset(3));
-      if (session && !session.clients.size && !replied) this.dropSession(session);
+      release();
+      // A failed open drops the session only when no other connect is using it.
+      if (session && !session.clients.size && !session.opening && !replied)
+        this.dropSession(session);
       finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
@@ -158,7 +174,12 @@ export class WebTransportCarrier {
     const config = await discover(this.options.endpoint, token, this.options.fetch, signal);
     signal.throwIfAborted();
     const transport = (this.options.factory ?? browserFactory)(config.url, config.options);
-    const session: Session = { transport, ended: new AbortController(), clients: new Set() };
+    const session: Session = {
+      transport,
+      ended: new AbortController(),
+      clients: new Set(),
+      opening: 0,
+    };
     this.session = session;
     void transport.closed.then(
       () => this.lost(session),
