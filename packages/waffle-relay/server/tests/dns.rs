@@ -311,13 +311,13 @@ async fn answers_count_only_from_a_successful_reply() {
 #[tokio::test]
 async fn one_deadline_bounds_the_whole_resolution() {
     // Each reply arrives well inside the client's own per-query timeout, but after the open's
-    // budget has run out.
+    // budget has run out, so the open times out rather than failing DNS.
     let slow = || Reply::Slow(Duration::from_secs(3), vec!["8.8.8.8".parse().unwrap()]);
     let fixture = fixture(zone(&[("slow.relay.test", slow(), ips(&[]))])).await;
     let relay = relay_with(&fixture, &["slow.relay.test"], 200);
     assert_eq!(
         open(&relay, "slow.relay.test").await,
-        Err(TcpErrorCode::DnsFailed)
+        Err(TcpErrorCode::TargetTimeout)
     );
     assert_eq!(relay.admissions.counts().active, 0);
 }

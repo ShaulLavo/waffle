@@ -206,11 +206,14 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
 because grant keys are exact names, and caches nothing between opens. The upstream resolver follows
 CNAMEs, and each family uses the addresses of its own record type from a NOERROR reply. "No records"
-(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, a
-timeout, a malformed reply or another response code) fails the open with `dns-failed`, even when
-the other family answered, and so does an empty answer in both families. The whole resolution runs
-under one deadline, the open's `connectTimeoutMs` budget: a lookup that finishes at or after it is
-`dns-failed`, and what remains carries over to the dial.
+(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
+resolver's own timeout, a malformed reply or another response code) fails the open with
+`dns-failed`, even when the other family answered, and so does an empty answer in both families.
+With the system configuration, the resolver honours the `timeout` and `attempts` options in
+`resolv.conf`, where `attempts` counts every query including the first. The whole resolution also
+runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
+or finishing at that moment, ends the open with `target-timeout`, and what remains of the budget
+carries over to the dial.
 Every answer is classified as before, and the target socket receives one numeric address: the first
 IPv4 answer, or the first IPv6 answer when there is no IPv4 answer. An open holds its
 `maxConnections` slot from before its request is read until it closes, so `maxConnections` bounds

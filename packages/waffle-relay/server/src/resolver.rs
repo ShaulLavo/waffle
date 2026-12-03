@@ -3,8 +3,9 @@
 //! - A and AAAA are looked up together with hickory's standard lookup, under one deadline for the
 //!   whole resolution of an open. The upstream recursive resolver follows CNAMEs.
 //! - "No records" (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family
-//!   (a server failure, a refusal, a timeout, a malformed reply, a reply that is not NOERROR, or
-//!   the deadline) fails closed. Both families empty is a DNS denial.
+//!   (a server failure, a refusal, the resolver's own timeout, a malformed reply, or a reply that
+//!   is not NOERROR) fails closed as `dns-failed`. Both families empty is a DNS denial.
+//! - The open's budget running out first is `target-timeout`, not a DNS answer.
 //! - Every returned address is classified. Mixed public and private answers, and IPv4-mapped
 //!   answers, are denied.
 //! - The dialer receives exactly one admitted numeric address, never a name.
@@ -15,6 +16,9 @@
 //!
 //! The native resolver reads the system nameservers (or `tcp.resolver`) and the hosts file. It
 //! applies no search domains, because grant keys are exact names, and keeps no cache across opens.
+//! With the system configuration it honours `resolv.conf`'s `timeout` and `attempts` with their
+//! resolv.conf(5) meaning: `attempts` counts every query sent to the nameservers, including the
+//! first.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -26,6 +30,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::{Resolver, TokioResolver};
 use tokio::time::Instant;
 
@@ -53,7 +58,7 @@ pub trait Resolve: Send + Sync {
 }
 
 /// Selects the one numeric peer for an allowed destination. Name resolution must finish by
-/// `deadline`, the open's budget.
+/// `deadline`, the open's budget; running out of it is `target-timeout`.
 pub async fn resolve_destination<R: Resolve>(
     destination: &Destination,
     resolver: &R,
@@ -74,9 +79,10 @@ pub async fn resolve_destination<R: Resolve>(
             resolver.lookup(name, Family::V6)
         )
     };
-    let Ok((Answer::Complete(v4), Answer::Complete(v6))) =
-        tokio::time::timeout_at(deadline, both).await
-    else {
+    let Ok(answers) = tokio::time::timeout_at(deadline, both).await else {
+        return Err(TcpErrorCode::TargetTimeout);
+    };
+    let (Answer::Complete(v4), Answer::Complete(v6)) = answers else {
         return Err(TcpErrorCode::DnsFailed);
     };
     classify(v4.into_iter().chain(v6).collect()).map(|ip| SocketAddr::new(ip, port))
@@ -105,7 +111,11 @@ impl SystemResolver {
     pub fn new(nameservers: &[SocketAddr]) -> Result<SystemResolver, String> {
         let provider = TokioRuntimeProvider::default();
         let mut builder = if nameservers.is_empty() {
-            Resolver::builder(provider).map_err(|error| format!("system resolver: {error}"))?
+            let (config, options) =
+                read_system_conf().map_err(|error| format!("system resolver: {error}"))?;
+            let mut builder = Resolver::builder_with_config(config, provider);
+            *builder.options_mut() = system_options(options);
+            builder
         } else {
             let servers = nameservers.iter().map(nameserver).collect();
             let mut builder =
@@ -122,6 +132,13 @@ impl SystemResolver {
             .map_err(|error| format!("resolver: {error}"))?;
         Ok(SystemResolver { inner })
     }
+}
+
+/// hickory parses `attempts` from resolv.conf as-is but counts it as retries after the first query,
+/// so `attempts:1` would send two. resolv.conf(5) counts every query, so one fewer retry matches it.
+fn system_options(mut options: ResolverOpts) -> ResolverOpts {
+    options.attempts = options.attempts.saturating_sub(1);
+    options
 }
 
 fn nameserver(address: &SocketAddr) -> NameServerConfig {
@@ -237,6 +254,38 @@ mod tests {
             run(&named("db.example"), &v4_failed).await,
             Err(TcpErrorCode::DnsFailed)
         );
+    }
+
+    /// Never answers.
+    struct Silent;
+
+    impl Resolve for Silent {
+        async fn lookup(&self, _: &str, _: Family) -> Answer {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_running_out_is_a_target_timeout() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(
+            resolve_destination(&named("db.example"), &Silent, deadline).await,
+            Err(TcpErrorCode::TargetTimeout)
+        );
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[test]
+    fn resolv_conf_attempts_count_every_query() {
+        let parse = |text: &str| {
+            let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(text).unwrap();
+            system_options(options)
+        };
+        let one = parse("nameserver 192.0.2.53\noptions timeout:2 attempts:1\n");
+        assert_eq!(one.timeout, std::time::Duration::from_secs(2));
+        assert_eq!(one.attempts, 0);
+        // The resolv.conf(5) default of two queries is one retry.
+        assert_eq!(parse("nameserver 192.0.2.53\n").attempts, 1);
     }
 
     #[tokio::test]
