@@ -867,6 +867,7 @@ function controlledSession(reply = okReply()) {
     };
   };
   const closed = Promise.withResolvers<void>();
+  const closeCalled = Promise.withResolvers<void>();
   const factory: WebTransportFactory = () => ({
     ready: Promise.resolve(),
     closed: closed.promise,
@@ -879,6 +880,7 @@ function controlledSession(reply = okReply()) {
       state.publishedAtClose = state.published;
       errorStreams();
       closed.resolve();
+      closeCalled.resolve();
     },
   });
   return {
@@ -886,6 +888,7 @@ function controlledSession(reply = okReply()) {
     state,
     submitted: submitted.promise,
     allocated: allocated.promise,
+    closeCalled: closeCalled.promise,
     /** The relay side ends every stream, the transport, or both at once. */
     end(scope: "stream" | "transport" | "both") {
       if (scope !== "transport") errorStreams();
@@ -953,7 +956,11 @@ test("an abort or session end before an accepted reply is published rejects the 
           () => "opened",
           (error: unknown) => (error === reason ? "aborted" : (error as { code?: string }).code),
         );
-        if (event === "end") publishedAtEvent = relay.state.publishedAtClose;
+        // The client closes the transport once the stream resets the session end started settle.
+        if (event === "end") {
+          await relay.closeCalled;
+          publishedAtEvent = relay.state.publishedAtClose;
+        }
         outcomes.add(outcome);
         expect({ event, steps, outcome, headers: relay.state.headers }).toEqual({
           event,
@@ -1071,3 +1078,69 @@ test("a discovery request that never answers fails setup retryably at the probe 
     await carrier.close();
   }
 }, 9000);
+
+test("a session closes its transport only after the stream resets it started settle", async () => {
+  // Chromium crashes the renderer when a send stream's abort lands after its WebTransport closed.
+  // A write in flight defers that abort, so the session must not close the transport before it.
+  // `header`: the caller aborts while the open header is in flight. `data`: the relay client
+  // closes while an open connection's DATA frame is in flight.
+  for (const inFlight of ["header", "data"] as const) {
+    const order: string[] = [];
+    const writing = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const decoder = new OpenHeaderDecoder();
+    let output!: ReadableByteStreamController;
+    let opened = false;
+    const run = fixture(
+      () => ({
+        ready: Promise.resolve(),
+        closed: closed.promise,
+        createBidirectionalStream: () =>
+          Promise.resolve({
+            readable: new ReadableStream<Uint8Array>({
+              type: "bytes",
+              start(controller) {
+                if (!("byobRequest" in controller)) throw new Error("Expected byte stream");
+                output = controller;
+              },
+            }),
+            writable: new WritableStream<Uint8Array>({
+              write(bytes) {
+                if (!opened && decoder.push(bytes) && inFlight === "data") {
+                  opened = true;
+                  output.enqueue(Uint8Array.from(okReply()));
+                  return;
+                }
+                writing.resolve();
+                return new Promise((resolve) => setTimeout(resolve, 10));
+              },
+              abort() {
+                order.push("stream abort");
+              },
+            }),
+          }),
+        close() {
+          order.push("transport close");
+          closed.resolve();
+        },
+      }),
+      undefined,
+      { carriers: ["webtransport"] },
+    );
+    const abort = new AbortController();
+    const opening = run.relay.connect(target, abort.signal);
+    void opening.catch(() => {});
+    if (inFlight === "data") {
+      const writer = (await opening).writable.getWriter();
+      void writer.write(new Uint8Array(16)).catch(() => {});
+      await writing.promise;
+      await run.relay.close();
+    } else {
+      await writing.promise;
+      abort.abort(new Error("caller stopped during the header"));
+      await opening.catch(() => {});
+      await run.relay.close();
+    }
+    expect({ inFlight, order }).toEqual({ inFlight, order: ["stream abort", "transport close"] });
+  }
+});

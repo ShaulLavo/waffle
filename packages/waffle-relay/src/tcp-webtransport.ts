@@ -71,6 +71,7 @@ class SharedSession {
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
+  private readonly resets = new Set<Promise<void>>();
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
   constructor(private readonly host: SessionHost) {
@@ -100,6 +101,11 @@ class SharedSession {
         if (closeIfIdle && !this.reservations) this.close();
       },
     };
+  }
+  /** A stream reset that `shut` lets settle before it closes the transport. */
+  holdClose(receipt: Promise<void>): void {
+    this.resets.add(receipt);
+    void receipt.then(ignore, ignore).then(() => this.resets.delete(receipt));
   }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
@@ -136,9 +142,17 @@ class SharedSession {
     if (this.ending.signal.aborted) this.shut(transport);
     return transport;
   }
+  /**
+   * Closes after the stream resets already started settle. Chromium crashes the renderer when a
+   * send stream's abort completes after its WebTransport closed: the abort waits for an in-flight
+   * write, then calls WebTransport::ResetStream on the released connection (seen through 156).
+   */
   private shut(transport: WebTransportLike): void {
-    transport.close({ closeCode: 0, reason: "cleanup" });
-    this.host.ownCleanup(transport.closed.then(ignore, ignore));
+    const closing = deadline(Promise.allSettled(Array.from(this.resets)), DRAIN_MS)
+      .then(ignore, ignore)
+      .then(() => transport.close({ closeCode: 0, reason: "cleanup" }))
+      .then(() => transport.closed);
+    this.host.ownCleanup(closing.then(ignore, ignore));
   }
 }
 
@@ -190,7 +204,14 @@ export class WebTransportCarrier {
       const allocation = transport.createBidirectionalStream();
       this.ownLateStream(allocation, setup);
       const raw = await cancellable(allocation, setup);
-      framed = new StreamTransport(raw, options.windowBytes, browserResetReason, transport.closed);
+      const session = lease.session;
+      framed = new StreamTransport(
+        raw,
+        options.windowBytes,
+        browserResetReason,
+        transport.closed,
+        (receipt) => session.holdClose(receipt),
+      );
       channel = framed.channel;
       setup.throwIfAborted();
       // The session learns of a transport close a microtask late; a stream that already errored
