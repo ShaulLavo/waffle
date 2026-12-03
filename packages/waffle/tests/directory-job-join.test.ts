@@ -31,7 +31,9 @@ interface LoadStep {
 
 function matchesStep(cells: TaggedCells, step: LoadStep | undefined): step is LoadStep {
   if (!step || cells.buffer !== step.marker.buffer) return false;
-  return cells.byteOffset === step.marker.byteOffset && (!step.live || cells.validity !== undefined);
+  return (
+    cells.byteOffset === step.marker.byteOffset && (!step.live || cells.validity !== undefined)
+  );
 }
 
 /** Run a reservation with ordered one-shot pauses. Only the next step is armed, and it fires
