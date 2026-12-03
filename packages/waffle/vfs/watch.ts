@@ -93,6 +93,8 @@ function estimateBatchBytes(batch: WatchBatch): number {
  */
 export class VfsWatchManager {
   private readonly subscriptions = new Map<number, WatchSubscription>();
+  /** The newest durable commit emitted per volume driver. */
+  private readonly durableEmitted = new WeakMap<FilesystemDriver, bigint>();
   private nextId = 1;
 
   /** Number of live subscriptions; every close, abort, expiry and mount retirement lowers it. */
@@ -182,8 +184,15 @@ export class VfsWatchManager {
     }
   }
 
-  /** Emit a durable watermark batch to all watchers on a volume's driver. */
+  /**
+   * Emit a durable watermark batch to all watchers on a volume's driver. Watermarks only move
+   * forward: concurrent syncs can return their receipts out of commit order, and an older one
+   * tells a watcher nothing new.
+   */
   emitDurableForDriver(driver: FilesystemDriver, receipt: CommitReceipt): void {
+    const emitted = this.durableEmitted.get(driver);
+    if (emitted !== undefined && receipt.commit < emitted) return;
+    this.durableEmitted.set(driver, receipt.commit);
     for (const sub of this.subscriptionsForDriver(driver)) {
       if (sub.closed) continue;
       this.pushBatch(sub, { kind: "durable", receipt });

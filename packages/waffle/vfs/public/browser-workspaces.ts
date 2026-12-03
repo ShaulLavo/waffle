@@ -19,7 +19,6 @@ import {
   consentToRelease,
   releaseTimeout,
 } from "../ownership/takeover.js";
-import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
 import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
 import type {
   WorkspaceId,
@@ -29,7 +28,11 @@ import type {
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
-import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
+import {
+  createWorkspacesApi,
+  type VolumeLeaseProvider,
+  type WorkspaceCatalogStore,
+} from "./workspaces.js";
 
 const DEFAULT_DELETE_TIMEOUT_MS = 1_000;
 

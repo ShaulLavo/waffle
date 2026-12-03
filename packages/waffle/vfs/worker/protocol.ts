@@ -22,7 +22,6 @@ export interface KernelWorkerMountConfig {
   readonly maxBytes?: number;
   readonly rootMode?: number;
   readonly createMountPoint?: boolean;
-  readonly allowSharedMapping?: boolean;
   readonly noexec?: boolean;
   readonly nodev?: boolean;
   readonly opfsPort?: MessagePort;

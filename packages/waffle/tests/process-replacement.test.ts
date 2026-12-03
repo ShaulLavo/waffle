@@ -98,6 +98,7 @@ async function fixture(
     shared?: boolean;
     typed?: boolean;
     processKind?: "process" | "thread";
+    cgroup?: string;
     acquired?: (context: ProcessContext) => Promise<void>;
     wrap?: (
       handle: import("../proc/types.js").ProcessHandle,
@@ -254,6 +255,7 @@ async function fixture(
     ...request({ cwd: "/" }),
     job: -1,
     processKind: options.processKind,
+    ...(options.cgroup === undefined ? {} : { cgroup: options.cgroup }),
     ...(options.typed ? { worker: { type: "fixture" } } : {}),
   });
   await flush(root.pid);
@@ -533,8 +535,8 @@ test("an owned child fence failure retains an unattempted blocker without a canc
   }
 });
 
-test("two execs keep PID, parent, waiters, observation and terminal lifetime until final exit", async () => {
-  const f = await fixture();
+test("two execs keep PID, parent, cgroup, waiters, observation and terminal lifetime until final exit", async () => {
+  const f = await fixture({ cgroup: "tree" });
   try {
     const original = f.table.require(f.pid);
     const observer = captureProcessObserver(original.observation);
@@ -553,6 +555,12 @@ test("two execs keep PID, parent, waiters, observation and terminal lifetime unt
       original.processIdentity,
       original.processIdentity,
       original.processIdentity,
+    ]);
+    expect(f.contexts.map((context) => context.cgroup)).toEqual(["tree", "tree", "tree"]);
+    expect(f.workers.map((worker) => worker.request.runtimeProcess!.cgroup)).toEqual([
+      "tree",
+      "tree",
+      "tree",
     ]);
     expect(f.caller.service.cwd(f.pid)).toBe("/third");
     expect(f.contexts[2]!.request.argv).toEqual(["third"]);

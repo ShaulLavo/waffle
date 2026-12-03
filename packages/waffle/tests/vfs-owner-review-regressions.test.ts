@@ -78,7 +78,8 @@ function inRealm(options: SharedFilesystemOptions = {}) {
 }
 
 function laneCount(fake: KernelWorkerFake): number {
-  return (Reflect.get(fake.kernel, "supervisor") as LaneSupervisor).activeLaneCount;
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  return (Reflect.get(supervisor, "lanes") as ReadonlyMap<number, unknown>).size;
 }
 
 async function mountMemoryDisk(engine: VfsEngine, at: string) {
@@ -393,7 +394,7 @@ async function socketFixture() {
   await root.mkdir("scope");
   const scope = await root.stat("scope");
   const mountId = engine.listMounts()[0]!.id;
-  const directory = { kind: "dir_cap", root: { mountId, rootInode: scope.ino } };
+  const directory = { kind: "vfs", file: { mountId, inode: scope.ino } };
   const processTable = {
     getProcess: () => ({ fds: { listEntries: () => [{ ofd: { resource: directory } }] } }),
   };
