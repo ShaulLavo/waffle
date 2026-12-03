@@ -341,15 +341,15 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /**
    * Run the collection the pacer asked for, at the tail of a commit chain turn. Only a clean
-   * working epoch qualifies: the collection's commit then carries no unsynced write, so its
-   * failure can never roll one back. A busy collection waits for the next clean turn; a quiet
+   * working epoch qualifies: the collection's commit then carries no unsynced write or stage
+   * append, so its failure can never roll one back. A busy collection waits for the next clean turn; a quiet
    * one is dropped and the next commit re-arms it.
    */
   private async collectIfDue(): Promise<void> {
     const pacer = this.gcPacer;
     const mode = pacer?.due;
     if (!pacer || !mode) return;
-    if (this.dirty) {
+    if (this.hasUncommittedWork()) {
       pacer.deferQuiet();
       return;
     }
@@ -361,19 +361,25 @@ export class DiskfsDriver implements FilesystemDriver {
     } catch {
       // A failed collection leaves the committed state as it was; the next goal retries.
     } finally {
-      pacer.collectionFinished();
+      pacer.collectionFinished(mode);
     }
+  }
+
+  /** Writes or stage appends a failed commit would roll back (rollback closes dirty stages). */
+  private hasUncommittedWork(): boolean {
+    if (this.dirty) return true;
+    for (const stage of this.activeStages.values()) if (stage.dirtySinceCommit) return true;
+    return false;
   }
 
   private async runPacedCollection(mode: GcMode): Promise<void> {
     await this.reads.drain();
-    if (mode === "quiet") {
-      // Rotate first so the fallback slot stops pinning the garbage of the latest commit: a
-      // quiet collection then frees everything the workspace dropped, even a single delete.
-      this.dirty = true;
-      await this.commitInternal();
-    }
-    // Busy collections stay one commit and leave empty extents to the next quiet collection.
+    // Rotate first so the fallback slot stops pinning the garbage of the latest commit: the
+    // collection then frees everything the workspace dropped, even the last version of a file
+    // a nearly full volume needs room to replace.
+    this.dirty = true;
+    await this.commitInternal();
+    // Busy collections leave empty extents to the quiet collection they owe.
     await runBoundedTracingGc(this.gcHost(), { reclaimEmptyExtents: mode === "quiet" });
   }
 
@@ -445,9 +451,20 @@ export class DiskfsDriver implements FilesystemDriver {
     startPage: bigint,
     pageCount: number,
   ): Promise<readonly Uint8Array[]> {
-    return readPinnedRevisionPages(this.revisions, revision, startPage, pageCount, (ref, pinned) =>
-      this.readDataBlock(ref, pinned),
-    );
+    // A reader may release its revision while this read is in flight; the read epoch still holds
+    // the blocks until it settles.
+    const read = this.reads.enter();
+    try {
+      return await readPinnedRevisionPages(
+        this.revisions,
+        revision,
+        startPage,
+        pageCount,
+        (ref, pinned) => this.readDataBlock(ref, pinned),
+      );
+    } finally {
+      this.reads.exit(read);
+    }
   }
 
   /** Cold 4 KiB block paging: reads ONLY the blocks touched by [offset, offset + into.length). */

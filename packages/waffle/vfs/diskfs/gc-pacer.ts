@@ -11,7 +11,8 @@
  *   storm) never waits behind a collection.
  * - Busy goal, growth >= min(max(8 MiB, live), half the remaining capacity): collect right after
  *   the commit that crossed it. This bounds storage during sustained writes that never go quiet:
- *   live data, the commit the fallback root still pins, the goal, and the commit that crossed it.
+ *   live data, the goal, and the commit that crossed it. A busy collection leaves empty extents
+ *   in place, so it owes a quiet collection once commits stop.
  *
  * The pacer only decides. The volume runs a due collection on its commit chain when the working
  * epoch is clean, so a collection never commits (or rolls back) anyone's unsynced writes.
@@ -73,6 +74,8 @@ export class GcPacer {
   private baseline = 0n;
   private droppedBaseline = 0n;
   private liveBlocks = 0n;
+  /** A quiet collection is owed whatever the growth: a busy one ran, or one was deferred. */
+  private quietOwed = false;
   /** A collection the volume should run at its next clean commit chain turn. */
   due: GcMode | undefined;
 
@@ -105,7 +108,9 @@ export class GcPacer {
 
   /** The working epoch was dirty when a quiet collection came due; the next commit re-arms it. */
   deferQuiet(): void {
-    if (this.due === "quiet") this.due = undefined;
+    if (this.due !== "quiet") return;
+    this.due = undefined;
+    this.quietOwed = true;
   }
 
   collectionStarted(): void {
@@ -115,11 +120,13 @@ export class GcPacer {
   }
 
   /** Measure the next growth from here, whether the collection succeeded or not. */
-  collectionFinished(): void {
+  collectionFinished(mode: GcMode): void {
     this.collecting = false;
     this.liveBlocks = this.host.liveBlocksAtLastGc();
     this.baseline = this.host.usedBlocks();
     this.droppedBaseline = this.host.droppedBlocks();
+    this.quietOwed = mode === "busy";
+    if (this.running && this.quietOwed) this.armIdleTimer();
   }
 
   private evaluate(allowBusy: boolean): void {
@@ -135,7 +142,7 @@ export class GcPacer {
       return;
     }
     // Deleting files makes garbage without growing the volume; let it start a quiet collection.
-    if ((growth > dropped ? growth : dropped) >= goals.quiet) this.armIdleTimer();
+    if (this.quietOwed || (growth > dropped ? growth : dropped) >= goals.quiet) this.armIdleTimer();
   }
 
   private armIdleTimer(): void {

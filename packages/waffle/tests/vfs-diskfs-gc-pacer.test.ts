@@ -4,7 +4,7 @@ import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { DiskfsOpenOptions } from "../vfs/diskfs/engine.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
 import type { BlockAddress } from "../vfs/diskfs/format.js";
-import { gcGrowthGoals, type GcPacerOptions } from "../vfs/diskfs/gc-pacer.js";
+import { gcGrowthGoals, ReadEpochs, type GcPacerOptions } from "../vfs/diskfs/gc-pacer.js";
 
 type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>;
 
@@ -171,14 +171,72 @@ class GatedReadDisk extends FaultingMemoryDisk {
   }
 }
 
-/** Settles with whether `promise` settled before `ms` elapsed; never rejects. */
-function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
-  const settled = promise.then(
-    () => true,
-    () => true,
-  );
-  const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms));
-  return Promise.race([settled, timeout]);
+interface PausedRead {
+  readonly result: Promise<Uint8Array>;
+  /** Runs once the read is held on disk I/O. */
+  readonly paused?: () => void;
+}
+
+/**
+ * Hold a read on disk I/O, supersede every block it needs, collect, reuse the freed space, then
+ * let the read finish: it must still return the bytes it started on.
+ */
+async function expectPausedReadSurvivesCollection(
+  prepare: (driver: DiskfsDriver, ino: bigint) => Promise<() => PausedRead>,
+): Promise<void> {
+  const disk = new GatedReadDisk();
+  const { driver, root } = await mount(disk, false, true, {
+    dataCacheLimit: 0,
+    nodeCacheLimit: 0,
+  });
+  await writeFile(root, "f0.bin", fileBytes(0, 0));
+  await root.sync();
+  const { inode } = (await driver.lookup(CONTEXT, driver.rootInode, ENCODER.encode("f0.bin")))!;
+  const start = await prepare(driver, inode.ino);
+
+  const gate = Promise.withResolvers<void>();
+  disk.gate = gate.promise;
+  const read = start();
+  await eventually(() => disk.pausedReads > 0, "the read to reach the disk");
+  disk.gate = undefined;
+  read.paused?.();
+
+  await writeFile(root, "f0.bin", fileBytes(0, 1));
+  await root.sync();
+  await writeFile(root, "f0.bin", fileBytes(0, 2));
+  await root.sync();
+  const drain = ReadEpochs.prototype.drain;
+  let drains = 0;
+  ReadEpochs.prototype.drain = function (this: ReadEpochs) {
+    drains++;
+    return drain.call(this);
+  };
+  try {
+    const published = disk.publishCount;
+    const gc = driver.collectGarbage();
+    const reuse = gc.then(async () => {
+      await writeFile(root, "f1.bin", fileBytes(1, 3));
+      await writeFile(root, "f2.bin", fileBytes(2, 3));
+      await root.sync();
+    });
+    // Checkpoint: the collection reached the read drain and published nothing past it.
+    await eventually(() => drains > 0, "the collection to wait for in-flight reads");
+    expect(disk.publishCount).toBe(published);
+    gate.resolve();
+    expect(await read.result).toEqual(fileBytes(0, 0));
+    await reuse;
+    expect((await gc).blocksReclaimed).toBeGreaterThan(0n);
+  } finally {
+    ReadEpochs.prototype.drain = drain;
+    gate.resolve();
+  }
+  await driver.release();
+}
+
+function joinPages(pages: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(pages.length * BLOCK_SIZE);
+  pages.forEach((page, index) => out.set(page, index * BLOCK_SIZE));
+  return out;
 }
 
 describe("diskfs GC pacing: safety around writes, reads, capacity and release", () => {
@@ -204,41 +262,95 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
   });
 
   test("a collection waits for a read paused mid-file before freeing its blocks", async () => {
-    const disk = new GatedReadDisk();
-    const { driver, root } = await mount(disk, false, true, {
-      dataCacheLimit: 0,
-      nodeCacheLimit: 0,
+    await expectPausedReadSurvivesCollection(async (driver, ino) => () => {
+      const into = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE);
+      return { result: driver.readRange(CONTEXT, ino, 0n, into).then(() => into) };
     });
-    await writeFile(root, "f0.bin", fileBytes(0, 0));
-    await root.sync();
-    const { inode } = (await driver.lookup(CONTEXT, driver.rootInode, ENCODER.encode("f0.bin")))!;
+  });
 
-    const gate = Promise.withResolvers<void>();
-    disk.gate = gate.promise;
-    const into = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE);
-    const read = driver.readRange(CONTEXT, inode.ino, 0n, into);
-    await eventually(() => disk.pausedReads > 0, "the read to reach the disk");
-    disk.gate = undefined;
+  test("a revision released while its read is in flight keeps its blocks until the read settles", async () => {
+    await expectPausedReadSurvivesCollection(async (driver, ino) => {
+      const revision = await driver.captureRevision(CONTEXT, ino);
+      return () => ({
+        result: driver.readPages(revision, 0n, FILE_BLOCKS).then(joinPages),
+        paused: () => driver.releaseRevision(revision),
+      });
+    });
+  });
 
-    // Supersede every block the read still needs, collect, and reuse the freed space.
-    await writeFile(root, "f0.bin", fileBytes(0, 1));
+  test("a quiet collection never invalidates an acknowledged stage append", async () => {
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk, { idleMs: 50 });
+    for (let generation = 0; generation < 3; generation++) await churn(root, generation);
+    const stage = await driver.openFileStage({ mode: 0o644 });
+    await driver.appendFileStage(stage, fileBytes(5, 5));
     await root.sync();
-    await writeFile(root, "f0.bin", fileBytes(0, 2));
-    await root.sync();
-    const gc = driver.collectGarbage();
-    const reuse = (async () => {
-      await gc;
-      await writeFile(root, "f1.bin", fileBytes(1, 3));
-      await writeFile(root, "f2.bin", fileBytes(2, 3));
+    // A sub-block append stays in memory: a failed collection commit would roll it back.
+    await driver.appendFileStage(stage, new Uint8Array([1, 2, 3]));
+    disk.faults.failDataFlush = true;
+    const published = disk.publishCount;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(disk.publishCount).toBe(published);
+    disk.faults.failDataFlush = false;
+    await driver.appendFileStage(stage, new Uint8Array([4]));
+    await driver.commitFileStage(stage, driver.rootInode, ENCODER.encode("staged.bin"));
+    const expected = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE + 4);
+    expected.set(fileBytes(5, 5));
+    expected.set([1, 2, 3, 4], FILE_BLOCKS * BLOCK_SIZE);
+    expect((await root.readFile("staged.bin")).bytes).toEqual(expected);
+    await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the deferred collection");
+    await expectLive(root, 2);
+    await driver.release();
+  });
+
+  test("a nearly full volume can always replace its largest file", async () => {
+    // Two 600-block versions fit a 1,600-block volume only once the older one is collected.
+    const BIG_BLOCKS = 600;
+    const { driver, root } = await mount(new FaultingMemoryDisk(), { idleMs: 60_000 }, true, {
+      maxBlocks: 1600n,
+    });
+    const bytes = (generation: number) =>
+      new Uint8Array(BIG_BLOCKS * BLOCK_SIZE).fill(generation + 1);
+    for (let generation = 0; generation < 8; generation++) {
+      await writeFile(root, "big.bin", bytes(generation));
       await root.sync();
-    })();
-    // The collection must not finish while the read is paused.
-    expect(await settlesWithin(gc, 300)).toBe(false);
-    gate.resolve();
-    expect(await read).toBe(into.byteLength);
-    expect(into).toEqual(fileBytes(0, 0));
-    await reuse;
-    expect((await gc).blocksReclaimed).toBeGreaterThan(0n);
+    }
+    expect((await root.readFile("big.bin", { maxBytes: BIG_BLOCKS * BLOCK_SIZE })).bytes).toEqual(
+      bytes(7),
+    );
+    await driver.release();
+  });
+
+  test("a busy collection still leaves the quiet cleanup of a delete to run once idle", async () => {
+    // Delete a big file and write a bigger one in one epoch: the commit triggers a busy
+    // collection, which keeps empty extents. The quiet collection it owes must still run.
+    const workload = async (root: Root) => {
+      await churn(root, 0);
+      await writeFile(root, "big.bin", new Uint8Array(2100 * BLOCK_SIZE).fill(0x5c));
+      await root.sync();
+      await root.unlink("big.bin");
+      await writeFile(root, "bigger.bin", new Uint8Array(2600 * BLOCK_SIZE).fill(0x6d));
+      await root.sync();
+    };
+    const referenceDisk = new FaultingMemoryDisk();
+    const reference = await mount(referenceDisk, false);
+    await workload(reference.root);
+    await reference.driver.rotateFallbackSlot();
+    await reference.driver.collectGarbage();
+    const settled = referenceDisk.totalStoredBlocks();
+    await reference.driver.release();
+
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk, { idleMs: 20 });
+    await workload(root);
+    await eventually(
+      () => disk.totalStoredBlocks() <= settled + 64,
+      `stored blocks to settle near ${settled}`,
+    );
+    await expectLive(root, 0);
+    expect((await root.readFile("bigger.bin", { maxBytes: 2600 * BLOCK_SIZE })).bytes).toEqual(
+      new Uint8Array(2600 * BLOCK_SIZE).fill(0x6d),
+    );
     await driver.release();
   });
 
@@ -342,9 +454,10 @@ describe("diskfs GC crash consistency", () => {
     await root.sync();
     await root.unlink("big.bin");
     await root.sync();
-    await driver.rotateFallbackSlot();
 
+    // The paced path: rotate the fallback slot, then collect.
     disk.capturing = true;
+    await driver.rotateFallbackSlot();
     const gc = await driver.collectGarbage({ minTailTruncateBlocks: 16 });
     disk.capturing = false;
     expect(gc.blocksReclaimed).toBeGreaterThan(2100n);
