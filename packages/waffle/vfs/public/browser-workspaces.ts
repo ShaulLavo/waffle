@@ -2,7 +2,9 @@ import { DiskfsDriver } from "../diskfs/engine.js";
 import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
+  catalogFailure,
   isVisibleRow,
+  rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
 import { workspaceLockName } from "../diskfs/workspace-lock.js";
@@ -166,14 +168,14 @@ async function openDriver(
   }
 }
 
-/** `row` after `change`, for a published row; anything else fails ENOENT. */
-function changedRow(
+/** `row`'s workspace after `change`, for a published row; anything else fails ENOENT. */
+function changedInfo(
   id: WorkspaceId,
   row: CatalogRow | undefined,
   change: (info: WorkspaceInfo) => WorkspaceInfo,
-): CatalogRow {
+): WorkspaceInfo {
   if (!isVisibleRow(row)) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-  return { ...row, info: change(row.info) };
+  return change(rowInfo(row));
 }
 
 /** Read, change and write one row in a single transaction; a failed change writes nothing. */
@@ -186,20 +188,19 @@ function updateRow(
     const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readwrite", { durability: "strict" });
     const store = tx.objectStore(WORKSPACE_CATALOG_STORE);
     const read = store.get(id) as IDBRequest<CatalogRow | undefined>;
-    let next: CatalogRow | undefined;
+    let next: WorkspaceInfo | undefined;
     let failure: unknown;
     read.onsuccess = () => {
       try {
-        next = changedRow(id, read.result, change);
-        store.put(next, id);
+        next = changedInfo(id, read.result, change);
+        store.put({ ...read.result!, info: next }, id);
       } catch (error) {
         failure = error;
         tx.abort();
       }
     };
-    tx.oncomplete = () => resolve(next!.info);
-    tx.onabort = () =>
-      reject(failure ?? tx.error ?? new VfsErrnoError(Errno.EIO, "Catalog write aborted"));
+    tx.oncomplete = () => resolve(next!);
+    tx.onabort = () => reject(failure ?? tx.error ?? "Catalog write aborted");
   });
 }
 
@@ -218,13 +219,13 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     mode: IDBTransactionMode,
     body: (store: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
-    const db = await connect();
-    return new Promise((resolve, reject) => {
+    const db = await connect().catch((error: unknown) => Promise.reject(catalogFailure(error)));
+    return new Promise<T>((resolve, reject) => {
       const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
       const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
       tx.oncomplete = () => resolve(request.result);
-      tx.onabort = () => reject(tx.error ?? new VfsErrnoError(Errno.EIO, "Catalog write aborted"));
-    });
+      tx.onabort = () => reject(tx.error ?? "Catalog write aborted");
+    }).catch((error: unknown) => Promise.reject(catalogFailure(error)));
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
@@ -266,18 +267,22 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     createRecord: (workspaceName, metadata) => issue(workspaceName, "active", metadata),
     createDraftRecord: (workspaceName) => issue(workspaceName, "draft", {}),
     async updateRecord(id, change) {
-      return updateRow(await connect(), id, change);
+      try {
+        return await updateRow(await connect(), id, change);
+      } catch (error) {
+        throw catalogFailure(error);
+      }
     },
     async listRecords() {
       const rows = await transact(
         "readonly",
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
-      return rows.filter(isVisibleRow).map((row) => row.info);
+      return rows.filter(isVisibleRow).map(rowInfo);
     },
     async getRecord(id) {
       const row = await get(id);
-      return isVisibleRow(row) ? row.info : undefined;
+      return isVisibleRow(row) ? rowInfo(row) : undefined;
     },
     publishImportedRecord: (info) => put({ info, state: "active" }),
   };

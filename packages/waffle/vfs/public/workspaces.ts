@@ -210,7 +210,8 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       }
       return deps.catalog.createRecord(
         options.name,
-        checkedWorkspaceMetadata(options.metadata ?? {}),
+        // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
+        checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
       );
     },
 
