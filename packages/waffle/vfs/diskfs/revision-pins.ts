@@ -140,3 +140,53 @@ async function readPinnedRevisionPage(
   if (!rawRef) return new Uint8Array(BLOCK_SIZE);
   return new Uint8Array(await readDataBlock(decodeFileBlock(rawRef).ref, pinned.pinnedPending));
 }
+
+/**
+ * Page reads in flight per revision token. A revision released while reads are in flight stays
+ * pinned, so collections trace it and rollback preserves it, until the last of them settles.
+ */
+export class RevisionReadHolds {
+  private readonly inFlight = new Map<bigint, number>();
+  private readonly releasedWhileReading = new Set<bigint>();
+  private readonly drop: (token: bigint) => void;
+
+  /** `drop` unpins a released revision once no read holds it. */
+  constructor(drop: (token: bigint) => void) {
+    this.drop = drop;
+  }
+
+  /** Run one read; a revision already released (even if still pinned) admits no new reads. */
+  async run<T>(token: bigint, read: () => Promise<T>): Promise<T> {
+    if (this.releasedWhileReading.has(token)) {
+      throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
+    }
+    this.inFlight.set(token, (this.inFlight.get(token) ?? 0) + 1);
+    try {
+      return await read();
+    } finally {
+      this.end(token);
+    }
+  }
+
+  /** Release a revision: drop it now, or once the reads holding it finish. */
+  release(token: bigint): void {
+    if (this.releasedWhileReading.has(token)) return;
+    if (!this.inFlight.has(token)) return this.drop(token);
+    this.releasedWhileReading.add(token);
+  }
+
+  private end(token: bigint): void {
+    const remaining = (this.inFlight.get(token) ?? 1) - 1;
+    if (remaining > 0) {
+      this.inFlight.set(token, remaining);
+      return;
+    }
+    this.inFlight.delete(token);
+    if (this.releasedWhileReading.delete(token)) this.drop(token);
+  }
+
+  clear(): void {
+    this.inFlight.clear();
+    this.releasedWhileReading.clear();
+  }
+}
