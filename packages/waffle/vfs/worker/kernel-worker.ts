@@ -975,7 +975,7 @@ export class VfsKernelWorkerHost {
         this.takeoverLockWaits = new AbortController();
         this.dispatcher.sealAdmission(false);
       },
-      closeDisks: () => this.closeForTakeover(),
+      closeDisks: (onReleased) => this.closeForTakeover(onReleased),
       reportLost: (message) => this.reportOwnerLost(message),
     });
   }
@@ -994,17 +994,21 @@ export class VfsKernelWorkerHost {
    * Committed disks close, mounted ones and those a detached reference still holds. The loss
    * is reported even when one fails to close: the runtime already gave its workspaces up.
    */
-  private async closeForTakeover(): Promise<unknown[]> {
+  private async closeForTakeover(onReleased: (workspace: string) => void): Promise<unknown[]> {
     const failures: unknown[] = [];
     const fail = (error: unknown) => failures.push(error);
     // A failed release still closed its disk; closing the transport frees the workspace lock.
-    for (const mounted of this.mountedDisks.splice(0).reverse()) {
+    for (const mounted of this.mountedDisks.slice().reverse()) {
       await mounted.driver.release().catch(fail);
       await mounted.closeDisk().catch(fail);
+      const index = this.mountedDisks.indexOf(mounted);
+      if (index !== -1) this.mountedDisks.splice(index, 1);
+      onReleased(mounted.workspace);
     }
     for (const [mounted, retired] of Array.from(this.retiringDisks)) {
       await mounted.driver.release().catch(fail);
       await retired.catch(fail);
+      onReleased(mounted.workspace);
     }
     return failures;
   }

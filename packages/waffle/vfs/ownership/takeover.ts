@@ -19,6 +19,12 @@ export type CoordinationMessage =
       readonly requesterId: string;
     }
   | {
+      readonly kind: "takeover-ack";
+      readonly requestId: string;
+      readonly volumeId: VolumeId;
+      readonly ownerId: string;
+    }
+  | {
       readonly kind: "takeover-released";
       readonly requestId: string;
       readonly volumeId: VolumeId;
@@ -144,10 +150,18 @@ export class TakeoverCoordinator {
 
     let released: CommitReceipt | undefined;
     let busyFailure: string | undefined;
+    const pendingOwners = new Set<string>();
+    const settledOwners = new Set<string>();
     let signalReply: (() => void) | undefined;
     const unsub = this.channel.subscribe((msg) => {
       if (msg.kind === "takeover-request") return;
       if (msg.requestId !== requestId || msg.volumeId !== volumeId) return;
+      if (msg.kind === "takeover-ack" && !settledOwners.has(msg.ownerId)) {
+        pendingOwners.add(msg.ownerId);
+      }
+      if (msg.kind === "takeover-ack") return;
+      settledOwners.add(msg.ownerId);
+      pendingOwners.delete(msg.ownerId);
       if (msg.kind === "takeover-released") released = newest(released, fromWire(msg.receipt));
       if (msg.kind === "takeover-busy") busyFailure = msg.reason;
       signalReply?.();
@@ -165,14 +179,16 @@ export class TakeoverCoordinator {
     const deadline = Date.now() + graceMs;
     const declined = (reason: string) =>
       new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
-    /** The volume is free: wait for the owner's reply, which may still decline. */
+    /** The volume is free: wait for every acknowledging owner to settle, or until the deadline. */
     const result = async () => {
-      const remaining = deadline - Date.now();
-      if (released === undefined && busyFailure === undefined && remaining > 0) {
+      while (busyFailure === undefined) {
+        if (released !== undefined && pendingOwners.size === 0) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
         await pause(remaining);
       }
       if (busyFailure !== undefined) throw declined(busyFailure);
-      if (released !== undefined) return { released };
+      if (pendingOwners.size === 0 && released !== undefined) return { released };
       return {};
     };
 
@@ -191,6 +207,7 @@ export class TakeoverCoordinator {
         if (remaining <= 0) break;
         await pause(Math.min(retryMs, remaining));
       }
+      if (busyFailure !== undefined) throw declined(busyFailure);
       // Final try right at deadline; timeout NEVER steals ownership!
       try {
         await probeFree();
@@ -218,6 +235,17 @@ export class TakeoverCoordinator {
   private answer(req: Extract<CoordinationMessage, { kind: "takeover-request" }>): void {
     const owner = this.responder;
     if (!owner || !owner.ownsVolume(req.volumeId)) return;
+    // Announce joining synchronously so requesters wait for every answering owner to finish.
+    try {
+      this.channel.postMessage({
+        kind: "takeover-ack",
+        requestId: req.requestId,
+        volumeId: req.volumeId,
+        ownerId: owner.ownerId,
+      });
+    } catch {
+      return;
+    }
     // A channel closed under the reply has no requester left to tell.
     const replied = releaseReply(owner, req)
       .then((reply) => this.channel.postMessage(reply))

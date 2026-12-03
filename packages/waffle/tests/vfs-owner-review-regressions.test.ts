@@ -1425,7 +1425,8 @@ test("R5 P1 #1: every joined takeover receipt is posted before the page hears of
     lastCommit: { volume: `diskfs:${second.id}` },
   });
   expect(fs.ownershipLost).toBe(true);
-  expect(timeline).toEqual([
+  expect(timeline.filter((entry) => entry === "posted takeover-ack")).toHaveLength(2);
+  expect(timeline.filter((entry) => entry !== "posted takeover-ack")).toEqual([
     "posted takeover-request",
     "posted takeover-request",
     "posted takeover-released",
@@ -1433,6 +1434,9 @@ test("R5 P1 #1: every joined takeover receipt is posted before the page hears of
     "worker stopped",
     "owner lost",
   ]);
+  expect(timeline.lastIndexOf("posted takeover-ack")).toBeLessThan(
+    timeline.indexOf("posted takeover-released"),
+  );
 });
 
 test("R5 P1 #2: a requester waits for its receipt while the owner's other disk still closes", async () => {
@@ -1791,10 +1795,14 @@ const receiptOnWire = (commit: bigint) => ({
   throughMutation: commit.toString(),
 });
 
-/** Answer the next takeover request with `replies` while the requester's free probe is pending. */
+/**
+ * Answer the next takeover request with `replies` while the requester's free probe is pending,
+ * and optional `afterProbe` messages once `probeFree` has returned.
+ */
 function repliesDuringProbe(
   bus: ReturnType<typeof coordinationBus>,
   replies: (requestId: string) => readonly CoordinationMessage[],
+  afterProbe?: (requestId: string) => readonly CoordinationMessage[],
 ): () => Promise<void> {
   let requestId: string | undefined;
   bus.channel.subscribe((message) => {
@@ -1805,8 +1813,13 @@ function repliesDuringProbe(
     probes += 1;
     if (probes === 1) throw new VfsErrnoError(Errno.EBUSY, "held");
     await until(() => requestId !== undefined, "the takeover request");
-    for (const reply of replies(requestId!)) bus.post(reply);
+    const id = requestId!;
+    for (const reply of replies(id)) bus.post(reply);
     await Bun.sleep(20);
+    if (!afterProbe) return;
+    setTimeout(() => {
+      for (const reply of afterProbe(id)) bus.post(reply);
+    }, 30);
   };
 }
 
@@ -1850,4 +1863,103 @@ test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's rec
   });
   expect(result.released).toMatchObject({ commit: 9n });
   coordinator.close();
+});
+
+// Sol Round 8.
+
+/** Both owners acknowledge the request, and the retired one releases first. */
+const retiredBeforeNext = (requestId: string): readonly CoordinationMessage[] => [
+  { kind: "takeover-ack", requestId, volumeId: "vol", ownerId: "retired" },
+  { kind: "takeover-ack", requestId, volumeId: "vol", ownerId: "next" },
+  {
+    kind: "takeover-released",
+    requestId,
+    volumeId: "vol",
+    ownerId: "retired",
+    receipt: receiptOnWire(4n),
+  },
+];
+
+test("R8 P2: an earlier release reply waits for an acknowledging owner's later decline", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
+    {
+      kind: "takeover-busy",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      reason: "flush failed",
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R8 P2: an earlier release reply waits for an acknowledging owner's newer receipt", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      receipt: receiptOnWire(9n),
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
+});
+
+test("R8 P2: a retiring kernel stops answering for a workspace once its disk closes", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const third = await workspaces.create({ name: "third" });
+  // Kernel 1 mounts `second` then `first`; retirement closes `first` first while `second` is held.
+  const firstOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: second.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const secondGate = gate();
+  cleanup.push(() => secondGate.open());
+  let secondCloseStarted = false;
+  holdClose(firstOwner.mounted, second.id, () => {
+    secondCloseStarted = true;
+    return secondGate.promise;
+  });
+  const firstTakeover = workspaces.requestTakeover(second.id, { timeoutMs: 2_000 });
+  // Once `second` starts closing, `first` has already closed and freed its workspace lock.
+  await until(() => secondCloseStarted, "kernel 1 to reach second disk close");
+  // Kernel 2 acquires `first` while kernel 1 is still retiring `second`, and fails closing `third`.
+  const nextOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: third.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const thirdIdx = nextOwner.mounted.findIndex((disk) => disk.workspace === third.id);
+  const thirdDisk = nextOwner.mounted[thirdIdx]!;
+  nextOwner.mounted[thirdIdx] = {
+    ...thirdDisk,
+    closeDisk: async () => {
+      await Bun.sleep(80);
+      await thirdDisk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "next owner close failed");
+    },
+  };
+  const nextTakeover = workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  // Let kernel 1 finish retiring BEFORE kernel 2 fails closing `third`.
+  await Bun.sleep(10);
+  secondGate.open();
+  expect(await firstTakeover).toMatchObject({ status: "released" });
+  // Kernel 1 must NOT have answered for `first`; kernel 2's decline must win.
+  expect(await nextTakeover).toEqual({ status: "busy", reason: "flush-failed" });
 });

@@ -26,8 +26,11 @@ export interface RetiringKernel {
   quiesce(): Promise<void>;
   /** A commit failed: reopen admission and keep every workspace. */
   resume(): void;
-  /** Close every disk, mounted or detached. Each closes even when one fails. */
-  closeDisks(): Promise<unknown[]>;
+  /**
+   * Close every disk, mounted or detached. Each closes even when one fails, and reports its
+   * workspace once its lock is freed so the retiring kernel stops answering for it.
+   */
+  closeDisks(onReleased: (workspace: string) => void): Promise<unknown[]>;
   /** Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. */
   reportLost(message: string): void;
 }
@@ -84,10 +87,8 @@ export class WorkspaceTakeover {
 
   /**
    * A closing or retired kernel owns nothing and stays silent to later requests. A retiring one
-   * answers for every workspace it is committing, including a detached disk whose reference
-   * released it meanwhile, and for a disk a mount admitted before quiescing finished. Its reply
-   * may then race a successor's for a workspace it already freed: a requester honors a decline
-   * over any release and keeps the newest receipt.
+   * answers for every workspace it still holds or is committing (including a late mount admitted
+   * before quiescing finished), and stops answering for each workspace as soon as its disk closes.
    */
   private owns(workspace: string): boolean {
     if (this.closing) return false;
@@ -144,7 +145,7 @@ export class WorkspaceTakeover {
       this.kernel.resume();
       throw error;
     }
-    const failures = await this.kernel.closeDisks();
+    const failures = await this.kernel.closeDisks((workspace) => retiring.delete(workspace));
     retiring.clear();
     return { receipts, failures };
   }
