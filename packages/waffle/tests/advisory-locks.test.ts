@@ -1,3 +1,5 @@
+import { closeProcess } from "./fixtures/dispatcher-probes.js";
+import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js";
 import { describe, expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Wasi } from "../core/index.js";
@@ -1156,7 +1158,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
 async function createKernelHarness() {
   const engine = new VfsEngine();
   const processTable = new KernelProcessTable(engine);
-  await engine.mountDefaultEphemeral({});
+  await mountDefaultEphemeral(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const clients: VfsGuestClient[] = [];
@@ -1234,7 +1236,7 @@ test("POSIX record locks survive exec for inherited descriptors, release for CLO
     const probeFd = await probe.open("/lock.dat", { access: "readwrite" });
     const short = { style: "posix", type: "exclusive", start: 0n, length: 20n } as const;
     expect(await errnoOf(probe.fcntlLock(probeFd, short))).toBe(Errno.EAGAIN);
-    await h.dispatcher.closeProcess(220);
+    await closeProcess(h.dispatcher, 220);
     expect(await errnoOf(probe.fcntlLock(probeFd, short))).toBe(0);
   } finally {
     await h.cleanup();

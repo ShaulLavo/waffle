@@ -13,13 +13,7 @@ describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
           mounts: [
             { at: "/", type: "tmpfs", rootMode: 0o755 },
             { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-            {
-              at: "/run",
-              type: "tmpfs",
-              rootMode: 0o755,
-              createMountPoint: true,
-              allowSharedMapping: true,
-            },
+            { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
             { at: "/proc", type: "procfs", createMountPoint: true },
             { at: "/dev", type: "devfs", createMountPoint: true },
           ],

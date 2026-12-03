@@ -1,9 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
-import type { ReadOnlyResourceRoot } from "../rooted.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
-import type { KernelMemfd } from "./shm.js";
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -184,14 +182,7 @@ export function createKernelPipe(): {
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
   | { readonly kind: "pipe"; readonly end: KernelPipeEnd }
-  | { readonly kind: "socket"; readonly socket: KernelSocketResource }
-  | { readonly kind: "memfd"; readonly memfd: KernelMemfd }
-  | {
-      readonly kind: "dir_cap";
-      readonly root: ReadOnlyResourceRoot;
-      readonly preopenName: string;
-      readonly onClose?: () => Promise<void>;
-    };
+  | { readonly kind: "socket"; readonly socket: KernelSocketResource };
 
 let nextCanonicalOfdId = 1n;
 
@@ -297,14 +288,8 @@ export class CanonicalOfd {
       await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
     } else if (this.resource.kind === "pipe") {
       await this.resource.end.close().catch(() => {});
-    } else if (this.resource.kind === "socket") {
-      await this.resource.socket.close().catch(() => {});
-    } else if (this.resource.kind === "memfd") {
-      await this.resource.memfd.close().catch(() => {});
-    } else if (this.resource.onClose) {
-      await this.resource.onClose().catch(() => {});
     } else {
-      await this.resource.root.close().catch(() => {});
+      await this.resource.socket.close().catch(() => {});
     }
   }
 
@@ -317,7 +302,6 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pipe") return this.resource.end.readiness();
     if (this.resource.kind === "socket") return this.resource.socket.readiness();
-    if (this.resource.kind === "memfd") return this.resource.memfd.readiness();
     return PollEvent.POLLIN;
   }
 
@@ -330,7 +314,6 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pipe") return this.resource.end.subscribeReadiness(listener);
     if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
-    if (this.resource.kind === "memfd") return this.resource.memfd.subscribeReadiness(listener);
     return () => {};
   }
 }
@@ -367,8 +350,7 @@ function accessStatusBits(ofd: CanonicalOfd): number {
   if (ofd.resource.kind === "pipe") {
     return ofd.resource.end.role === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
-  if (ofd.resource.kind === "socket" || ofd.resource.kind === "memfd") return STATUS_FLAG_RDWR;
-  if (ofd.resource.kind === "dir_cap") return STATUS_FLAG_RDONLY;
+  if (ofd.resource.kind === "socket") return STATUS_FLAG_RDWR;
   const access = ofd.resource.file.access;
   if (access === "read") return STATUS_FLAG_RDONLY;
   if (access === "write") return STATUS_FLAG_WRONLY;
@@ -666,65 +648,14 @@ export class ProcessFdTable {
     return child;
   }
 
-  /**
-   * Synchronously commit `exec()` descriptor table changes all-or-nothing:
-   * checks post-CLOEXEC capacity and reserves `installResource` BEFORE mutating any slot,
-   * removes `FD_CLOEXEC` entries and any exact prior `removeOfd` match (by OFD identity, never
-   * FD number), installs the optional new resource OFD, and returns detached entries for async drop.
-   */
-  commitExecFds(options?: {
-    readonly removeOfd?: CanonicalOfd;
-    readonly installResource?: {
-      readonly ofd: CanonicalOfd;
-      readonly minFd: number;
-      readonly rights: bigint;
-    };
-  }): { readonly detached: ProcessFdEntry[]; readonly installedFd: number | undefined } {
-    const toDetach: ProcessFdEntry[] = [];
-    const detachingFds = new Set<number>();
-    for (const entry of this.entries.values()) {
-      const isPriorResource = options?.removeOfd !== undefined && entry.ofd === options.removeOfd;
-      if (!entry.cloexec && !isPriorResource) continue;
-      toDetach.push(entry);
-      detachingFds.add(entry.fd);
-    }
-    let installedFd: number | undefined;
-    if (options?.installResource) {
-      const postCount = this.entries.size - toDetach.length + this.reserved.size;
-      if (postCount >= MAX_OPEN_FDS_PER_PROCESS) {
-        throw new VfsErrnoError(
-          Errno.EMFILE,
-          "No descriptor slot available for exec resource root",
-        );
-      }
-      let fd = options.installResource.minFd;
-      while (
-        fd < MAX_OPEN_FDS_PER_PROCESS &&
-        (this.reserved.has(fd) || (this.entries.has(fd) && !detachingFds.has(fd)))
-      ) {
-        fd++;
-      }
-      if (fd >= MAX_OPEN_FDS_PER_PROCESS) {
-        throw new VfsErrnoError(Errno.EMFILE, "No descriptor slot >= minFd for exec resource root");
-      }
-      installedFd = fd;
-    }
-    for (const entry of toDetach) {
-      this.entries.delete(entry.fd);
-    }
-    if (options?.installResource && installedFd !== undefined) {
-      this.entries.set(installedFd, {
-        fd: installedFd,
-        slotId: allocateFdSlotId(),
-        ofd: options.installResource.ofd,
-        cloexec: false,
-        rights: options.installResource.rights,
-      });
-    }
-    return { detached: toDetach, installedFd };
+  /** Synchronously detach every `FD_CLOEXEC` entry for `exec()`; release them with `releaseDetachedEntries`. */
+  detachCloexec(): ProcessFdEntry[] {
+    const detached = Array.from(this.entries.values()).filter((entry) => entry.cloexec);
+    for (const entry of detached) this.entries.delete(entry.fd);
+    return detached;
   }
 
-  /** Release entries detached by `commitExecFds()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
+  /** Release entries detached by `detachCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
   async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
     // Pass 1: cancel waiters for the entire detached batch BEFORE any POSIX lock release can wake them!
     for (const entry of entries) {
@@ -737,12 +668,6 @@ export class ProcessFdTable {
     for (const entry of entries) {
       await entry.ofd.drop();
     }
-  }
-
-  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
-  async applyExecCloexec(): Promise<void> {
-    const { detached } = this.commitExecFds();
-    await this.releaseDetachedEntries(detached);
   }
 
   /** Close a single descriptor, enforcing POSIX close-any record lock release for this pid. */

@@ -3,7 +3,6 @@ import { Errno, VfsErrnoError } from "./errno.js";
 import type {
   AppliedMutation,
   CallerContext,
-  CapturedImageLease,
   ContentRoot,
   DirectoryCursor,
   DirectoryEntry,
@@ -37,18 +36,12 @@ export interface ProcfsProcessSnapshot {
   readonly comm: string;
   readonly cmdline: Uint8Array;
   readonly exePath: Uint8Array;
-  /** Retained executable image lease captured at execve/spawn time (never re-resolved by path). */
-  readonly exeLease?: CapturedImageLease;
   readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[];
 }
 
 export interface ProcfsHooks {
   listPids(): readonly number[];
   getProcess(pid: number): ProcfsProcessSnapshot | undefined;
-  /** Atomically retain and return the live executable lease for `(pid, generation)`. */
-  acquireExeLease?(pid: number, expectedGeneration: bigint): CapturedImageLease | undefined;
-  /** Dynamically reconstruct live display path for `/proc/<pid>/exe` (reflecting rename/unlink). */
-  formatExePath?(pid: number, expectedGeneration: bigint): Promise<Uint8Array> | Uint8Array;
 }
 
 const INO_ROOT = 1n;
@@ -157,18 +150,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode);
     const proc = this.requireLiveProcess(binding.pid, binding.generation);
     if (binding.tag === "exe") {
-      const target = this.hooks.formatExePath
-        ? await this.hooks.formatExePath(proc.pid, proc.generation)
-        : new Uint8Array(proc.exePath);
-      const acquire = this.hooks.acquireExeLease
-        ? () => this.hooks.acquireExeLease!(proc.pid, proc.generation)
-        : undefined;
-      return {
-        target,
-        magicLink: true,
-        ...(proc.exeLease ? { imageLease: proc.exeLease } : {}),
-        ...(acquire ? { acquireImageLease: acquire } : {}),
-      };
+      return { target: new Uint8Array(proc.exePath), magicLink: true };
     }
     if (binding.tag === "fd_entry") {
       const fdEntry = proc.fds.find((entry) => entry.fd === binding.fd);

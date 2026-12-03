@@ -315,6 +315,27 @@ engines once. These controls import none of the files PR 788 changes, and every 
 control passed on both engines. Next step: run the `host-storage` controls alone 20 times on one
 core and record the collector's first failure evidence.
 
+Named control seen since: Chromium `host-retry` (job 144089857577 on main 5185e429). The control
+body and teardown passed, then the host collector failed with `TimeoutError: The operation timed
+out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in the same run. Same
+signature, a different control again; attribution only.
+
+## Relay rejected connect skipped pending on WebKit, 2026-12-03
+
+`packages/waffle/tests/network-relay-browser-runner.ts webkit` failed once on main 286da8ec with
+`Rejected connect skipped pending`. Cause found: a race in the test's guest worker
+(`tests/network-relay-worker.ts`), not a product bug. After `host.connect()` the page records the
+handle as pending and starts the helper's connector one microtask later; the worker then checks
+that a zero-length write returns AGAIN. Nothing held the connector until that check, and only the
+first connect was gated. WebKit uses the WebSocket carrier, so the denial arrives after one
+loopback handshake, and a worker descheduled for those few milliseconds sees ERROR instead. A
+300 ms spin between `connect` and the check fails 6 of 6 runs with the CI message. Unmodified main
+passed 20 of 20 locally, so the race is rare without that widening.
+
+Fixed by the PR that adds this entry: every helper connect waits for its own turn, which the
+worker grants by posting `pending` after each pending check in `open()` and `rejected()`. Turns
+are released on disposal.
+
 ## Reporter page-unresponsive control, 2026-12-03
 
 In the same Chromium run, the separate reporter control `page-unresponsive` failed with

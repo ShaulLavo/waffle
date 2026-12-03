@@ -716,6 +716,14 @@ export class VfsKernelWorkerHost {
     }
     try {
       const internals = this.ownedRoot(req.root);
+      // A tree stage keeps its own engine and resolves its external links itself, so a view
+      // bound to its inner root would bypass both.
+      if (internals.engine !== this.engine) {
+        throw new VfsErrnoError(
+          Errno.EBADF,
+          "Cannot grant a RuntimeView from a staging or foreign RootedFilesystem",
+        );
+      }
       const viewId = `view-${this.nextViewId++}`;
       const { clientPort } = this.viewHost.openScopedViewFromRoot(viewId, internals.inner, {
         readOnly: !req.writable,
@@ -761,9 +769,6 @@ export class VfsKernelWorkerHost {
         gid: DEFAULT_GUEST_GID,
         ...(spec.maxBytes !== undefined ? { maxBytes: spec.maxBytes } : {}),
         ...(spec.rootMode !== undefined ? { rootMode: spec.rootMode } : {}),
-        ...(spec.allowSharedMapping !== undefined
-          ? { allowSharedMapping: spec.allowSharedMapping }
-          : {}),
       });
       return this.engine.mount({
         at: spec.at,
@@ -975,7 +980,7 @@ export class VfsKernelWorkerHost {
         this.takeoverLockWaits = new AbortController();
         this.dispatcher.sealAdmission(false);
       },
-      closeDisks: () => this.closeForTakeover(),
+      closeDisks: () => this.closeDisks(),
       reportLost: (message) => this.reportOwnerLost(message),
     });
   }
@@ -991,10 +996,12 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * Committed disks close, mounted ones and those a detached reference still holds. The loss
-   * is reported even when one fails to close: the runtime already gave its workspaces up.
+   * Committed disks close, mounted ones and those a detached reference still holds: each driver's
+   * release drains its admitted work and closes the disk, then the transport closes. The loss is
+   * reported even when one fails to close: the runtime already gave its workspaces up. Takeover
+   * and disposal share this order.
    */
-  private async closeForTakeover(): Promise<unknown[]> {
+  private async closeDisks(): Promise<unknown[]> {
     const failures: unknown[] = [];
     const fail = (error: unknown) => failures.push(error);
     // A failed release still closed its disk; closing the transport frees the workspace lock.
@@ -1557,12 +1564,7 @@ export class VfsKernelWorkerHost {
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
-    for (const mounted of this.mountedDisks.splice(0).reverse()) {
-      await attempt(() => mounted.closeDisk());
-    }
-    for (const [mounted, retired] of Array.from(this.retiringDisks)) {
-      await attempt(() => mounted.driver.release().then(() => retired));
-    }
+    failures.push(...(await this.closeDisks()));
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();
     }
@@ -1661,13 +1663,7 @@ function defaultMounts(): readonly KernelWorkerMountConfig[] {
   return [
     { at: "/", type: "tmpfs", rootMode: 0o755 },
     { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-    {
-      at: "/run",
-      type: "tmpfs",
-      rootMode: 0o755,
-      createMountPoint: true,
-      allowSharedMapping: true,
-    },
+    { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
     { at: "/proc", type: "procfs", createMountPoint: true },
     { at: "/dev", type: "devfs", createMountPoint: true },
   ];
