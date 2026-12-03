@@ -2,9 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
 import type { CallerContext, ContentRoot } from "../vfs/types.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
-import type { CachedBTreeEntry, CowBTree } from "../vfs/diskfs/btree.js";
-import type { PhysicalRef, ReadonlyBytes } from "../vfs/diskfs/format.js";
+import type { CowBTree } from "../vfs/diskfs/btree.js";
+import type { PhysicalRef } from "../vfs/diskfs/format.js";
 import type { PinnedDiskRevision } from "../vfs/diskfs/revision-pins.js";
+
+/** What the tree's two lending APIs hand out, taken from their signatures. */
+type LentRaw = NonNullable<Awaited<ReturnType<CowBTree["getRaw"]>>>;
+type LentEntry = NonNullable<Parameters<Parameters<CowBTree["visitAllNodes"]>[1]>[1]>[number];
 
 const ctx: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
 
@@ -143,28 +147,40 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
   });
 
   test("the tree lends cached entry bytes only as read-only bytes", async () => {
-    // Type-level: `tsc -p tsconfig.tooling.json` fails if any of these writes typechecks.
-    const rejectsWrites = (raw: ReadonlyBytes, entry: CachedBTreeEntry): number => {
-      // @ts-expect-error cached bytes have no index writes
+    // Type-level: `tsc -p tsconfig.tooling.json` fails if any write or writable alias typechecks.
+    const rejectsAliases = (raw: LentRaw, entry: LentEntry): number => {
+      // @ts-expect-error getRaw bytes have no index writes
       raw[0] = 1;
-      // @ts-expect-error cached bytes have no fill
+      // @ts-expect-error getRaw bytes have no mutators
       raw.fill(0);
-      // @ts-expect-error cached bytes have no set
-      raw.set([1]);
-      // @ts-expect-error a subarray would be a writable alias
-      raw.subarray(0);
-      // @ts-expect-error leaf entries lent by visitAllNodes are read-only too
+      // @ts-expect-error getRaw bytes keep their buffer inside the tree
+      new DataView(raw.buffer).setUint8(0, 1);
+      // @ts-expect-error getRaw bytes have no callbacks that would hand out the backing array
+      raw.forEach((_byte: number, _index: number, array: Uint8Array) => array.fill(0));
+      // @ts-expect-error visitAllNodes entry bytes have no index writes
       entry.value[0] = 1;
+      // @ts-expect-error visitAllNodes entry bytes keep their buffer inside the tree
+      new DataView(entry.value.buffer).setUint8(0, 1);
+      // @ts-expect-error visitAllNodes entry bytes have no callbacks that hand out the backing array
+      entry.key.forEach((_byte: number, _index: number, array: Uint8Array) => array.fill(0));
       return raw[0]! + entry.key.byteLength;
     };
     const { driver, root } = await mount();
     await overwrite(root, "f.bin", page(5));
     const live = internals(driver);
-    let lent = 0;
+    const before: number[][] = [];
     await live.btree.visitAllNodes(live.roots.fileBlocks, (_ref, entries) => {
-      lent += entries?.length ?? 0;
+      for (const entry of entries ?? []) {
+        before.push(Array.from(entry.value.slice()));
+        entry.value.slice().fill(0xff);
+      }
     });
-    expect(lent).toBeGreaterThan(0);
-    expect(typeof rejectsWrites).toBe("function");
+    const after: number[][] = [];
+    await live.btree.visitAllNodes(live.roots.fileBlocks, (_ref, entries) => {
+      for (const entry of entries ?? []) after.push(Array.from(entry.value.slice()));
+    });
+    expect(before.length).toBeGreaterThan(0);
+    expect(after).toEqual(before);
+    expect(typeof rejectsAliases).toBe("function");
   });
 });

@@ -286,7 +286,7 @@ export class CowBTree {
 
   async get(root: PhysicalRef, key: Uint8Array): Promise<Uint8Array | undefined> {
     const raw = await this.getRaw(root, key);
-    return raw ? new Uint8Array(raw) : undefined;
+    return raw?.slice();
   }
 
   /** Read-only point lookup returning the cached entry slice directly without copying. */

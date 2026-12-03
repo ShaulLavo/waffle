@@ -31,13 +31,28 @@ export interface BlockAddress {
 }
 
 /**
- * Bytes a caller may read but not write. The B-tree hands out its cached entry bytes without
- * copying, and revision pins share those cached nodes, so a write would corrupt both.
+ * Bytes a caller may read but not write or alias. The B-tree lends its cached entry bytes without
+ * copying, and revision pins share those cached nodes, so a write would corrupt both. There is no
+ * `buffer`, no mutator and no callback that would hand out the underlying array; `slice` copies.
  */
-export type ReadonlyBytes = Omit<
-  Uint8Array,
-  number | "fill" | "set" | "copyWithin" | "reverse" | "sort" | "subarray"
-> & { readonly [index: number]: number };
+export interface ReadonlyBytes {
+  readonly byteLength: number;
+  readonly [index: number]: number;
+  slice(start?: number, end?: number): Uint8Array;
+}
+
+/** The DataView getters decoders need. The view's buffer and setters stay out of reach. */
+export interface ReadonlyByteView {
+  getUint16(offset: number, littleEndian?: boolean): number;
+  getUint32(offset: number, littleEndian?: boolean): number;
+  getBigUint64(offset: number, littleEndian?: boolean): bigint;
+}
+
+/** Read lent bytes without copying them. Lent bytes are always a Uint8Array underneath. */
+export function readView(bytes: ReadonlyBytes): ReadonlyByteView {
+  const array = bytes as Uint8Array;
+  return new DataView(array.buffer, array.byteOffset, array.byteLength);
+}
 
 export interface PhysicalRef {
   readonly pbn: bigint;
