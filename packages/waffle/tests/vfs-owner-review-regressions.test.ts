@@ -10,7 +10,12 @@ import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { WORKSPACE_TAKEOVER_CHANNEL } from "../vfs/ownership/takeover.js";
+import {
+  TakeoverCoordinator,
+  TakeoverDeclinedError,
+  WORKSPACE_TAKEOVER_CHANNEL,
+  type CoordinationMessage,
+} from "../vfs/ownership/takeover.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { DurableWriteError } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
@@ -601,6 +606,15 @@ async function settlesWithin(promise: Promise<unknown>, ms = 2_000): Promise<boo
   );
   const timeout = Bun.sleep(ms).then(() => false);
   return Promise.race([settled, timeout]);
+}
+
+/** Poll until `ready` holds; a condition that never comes fails the test instead of hanging it. */
+async function until(ready: () => boolean, what: string, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ready()) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(1);
+  }
 }
 
 async function eventually<T>(attempt: () => Promise<T>, tries = 50): Promise<T> {
@@ -1617,6 +1631,8 @@ test("R6 P1 #2: a disposing kernel joins no new request to the retirement under 
   const extents = Reflect.get(mounted[0]!.driver, "disk") as { close(): Promise<void> };
   const closeExtents = extents.close.bind(extents);
   const closing = gate();
+  // Teardown disposes the runtime too: a failed wait must not leave its disk close held.
+  cleanup.push(() => closing.open());
   let closeStarted = false;
   extents.close = async () => {
     closeStarted = true;
@@ -1624,13 +1640,12 @@ test("R6 P1 #2: a disposing kernel joins no new request to the retirement under 
     await closeExtents();
   };
   const joined = workspaces.requestTakeover(workspace.id, { timeoutMs: 2_000 });
-  while (!closeStarted) await Bun.sleep(1);
+  await until(() => closeStarted, "the retirement to close the disk");
   const disposed = fs.dispose();
-  while (!Reflect.get(responderOf(fake.kernel), "closing")) await Bun.sleep(1);
+  await until(() => Reflect.get(responderOf(fake.kernel), "closing"), "disposal to fence takeover");
   const late = workspaces.requestTakeover(workspace.id, { timeoutMs: 300 });
-  while (timeline.filter((entry) => entry === "posted takeover-request").length < 2) {
-    await Bun.sleep(1);
-  }
+  const requests = () => timeline.filter((entry) => entry === "posted takeover-request").length;
+  await until(() => requests() >= 2, "the second takeover request");
   await Bun.sleep(20);
   closing.open();
   await disposed;
@@ -1703,4 +1718,136 @@ test("R6 P2 #3: an owner's busy reply after its volume came free declines the ta
   const result = await workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
   expect(result).toEqual({ status: "busy", reason: "flush-failed" });
   expect(fs.ownershipLost).toBe(true);
+});
+
+// Sol Round 7.
+
+test("R7 P2 #1: a mount that finishes while takeover quiesces answers a request for its workspace", async () => {
+  withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const late = await workspaces.create({ name: "late" });
+  const blocker = await workspaces.create({ name: "blocker" });
+  const { fs, fake } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+  ]);
+  const kernel = fake.kernel;
+  // The late disk's commit fails only while a takeover retires the runtime.
+  const lateHeld = holdAttach(kernel, (driver) => {
+    const sync = driver.sync.bind(driver);
+    driver.sync = (through) =>
+      responderOf(kernel).takenOver
+        ? Promise.reject(new VfsErrnoError(Errno.EIO, "late commit failed"))
+        : sync(through);
+  });
+  const lateMount = fs.mounts.mount(diskMount(late.id, "/late"));
+  await lateHeld.attaching;
+  // A second admitted mount keeps quiescing after the late mount finished.
+  const blockerHeld = holdAttach(kernel);
+  const blockerMount = fs.mounts.mount(diskMount(blocker.id, "/blocker"));
+  await blockerHeld.attaching;
+  const takeover = workspaces.requestTakeover(first.id, { timeoutMs: 1_000 });
+  await until(() => responderOf(kernel).takenOver, "the retirement to begin");
+  lateHeld.resume();
+  await lateMount;
+  const lateTakeover = workspaces.requestTakeover(late.id, { timeoutMs: 500 });
+  const requests = () => timeline.filter((entry) => entry === "posted takeover-request").length;
+  await until(() => requests() >= 2, "the late workspace's takeover request");
+  await Bun.sleep(20);
+  blockerHeld.resume();
+  await blockerMount;
+  // The late workspace joined the retirement, so its requester hears the failed commit.
+  expect(await lateTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(await takeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(responderOf(kernel).takenOver).toBe(false);
+  expect(fs.ownershipLost).toBe(false);
+});
+
+/** An in-memory coordination bus delivering each post to every subscriber on a later task. */
+function coordinationBus() {
+  const listeners = new Set<(message: CoordinationMessage) => void>();
+  const deliver = (message: CoordinationMessage) => {
+    for (const listener of Array.from(listeners)) listener(message);
+  };
+  const post = (message: CoordinationMessage) => setTimeout(deliver, 0, message);
+  return {
+    post,
+    channel: {
+      postMessage: post,
+      subscribe(listener: (message: CoordinationMessage) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      close() {},
+    },
+  };
+}
+
+const receiptOnWire = (commit: bigint) => ({
+  volume: "vol",
+  commit: commit.toString(),
+  throughMutation: commit.toString(),
+});
+
+/** Answer the next takeover request with `replies` while the requester's free probe is pending. */
+function repliesDuringProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  replies: (requestId: string) => readonly CoordinationMessage[],
+): () => Promise<void> {
+  let requestId: string | undefined;
+  bus.channel.subscribe((message) => {
+    if (message.kind === "takeover-request") requestId = message.requestId;
+  });
+  let probes = 0;
+  return async () => {
+    probes += 1;
+    if (probes === 1) throw new VfsErrnoError(Errno.EBUSY, "held");
+    await until(() => requestId !== undefined, "the takeover request");
+    for (const reply of replies(requestId!)) bus.post(reply);
+    await Bun.sleep(20);
+  };
+}
+
+test("R7 P2 #2: an explicit decline wins over another owner's release reply", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "retired",
+      receipt: receiptOnWire(4n),
+    },
+    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's receipt", async () => {
+  const bus = coordinationBus();
+  const released = (requestId: string, ownerId: string, commit: bigint): CoordinationMessage => ({
+    kind: "takeover-released",
+    requestId,
+    volumeId: "vol",
+    ownerId,
+    receipt: receiptOnWire(commit),
+  });
+  const probeFree = repliesDuringProbe(bus, (requestId) => [
+    released(requestId, "next", 9n),
+    released(requestId, "retired", 4n),
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
 });

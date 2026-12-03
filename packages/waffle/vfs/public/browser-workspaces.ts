@@ -8,7 +8,6 @@ import {
   broadcastCoordination,
 } from "../ownership/takeover.js";
 import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
-import type { CommitReceipt } from "../types.js";
 import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
 import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
 
@@ -175,7 +174,7 @@ function createCatalog(name: string): WorkspaceCatalogStore & {
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
-  lastCommit: ReadonlyMap<WorkspaceId, CommitReceipt>,
+  driver: DiskfsDriver,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
@@ -201,7 +200,7 @@ function serveTakeover(
     drainAndRelease: async () => {
       void retireChannel();
       await closeSession();
-      const receipt = lastCommit.get(session.volume);
+      const receipt = driver.releaseReceipt;
       if (!receipt) throw new VfsErrnoError(Errno.EIO, "The workspace's final commit failed");
       return receipt;
     },
@@ -217,17 +216,13 @@ function serveTakeover(
 export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {}): WorkspacesApi {
   const channelName = options.channelName ?? WORKSPACE_TAKEOVER_CHANNEL;
   const catalog = createCatalog(options.catalogName ?? "waffle-workspace-catalog-v1");
-  /** What each workspace's last release left durable, read-only or writable alike. */
-  const lastCommit = new Map<WorkspaceId, CommitReceipt>();
-  const recordRelease = (id: WorkspaceId, driver: DiskfsDriver): void => {
-    const receipt = driver.releaseReceipt;
-    if (receipt) lastCommit.set(id, receipt);
-    else lastCommit.delete(id);
-  };
+  /** The driver under each workspace's exclusive lease, only while the lease is held. */
+  const leased = new Map<WorkspaceId, DiskfsDriver>();
 
   const leaseProvider: VolumeLeaseProvider = {
     async acquire(id, { tryOnly, readOnly }) {
       const driver = await openDriver(id, { create: false, readOnly, wait: !tryOnly });
+      leased.set(id, driver);
       return {
         volumeId: id,
         driver,
@@ -235,7 +230,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
           const receipt = await driver.sync(0n);
           return receipt.kind === "durable" ? receipt.commit : 0n;
         },
-        releaseLease: () => driver.release().finally(() => recordRelease(id, driver)),
+        releaseLease: () => driver.release().finally(() => leased.delete(id)),
       };
     },
   };
@@ -278,8 +273,11 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   });
   return {
     ...api,
-    open: async (id, openOptions) =>
-      serveTakeover(channelName, await api.open(id, openOptions), lastCommit),
+    open: async (id, openOptions) => {
+      const session = await api.open(id, openOptions);
+      // The session holds the workspace's exclusive lease, so the leased driver is its own.
+      return serveTakeover(channelName, session, leased.get(id)!);
+    },
   };
 }
 

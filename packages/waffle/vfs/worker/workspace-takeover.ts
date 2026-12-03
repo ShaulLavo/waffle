@@ -82,11 +82,16 @@ export class WorkspaceTakeover {
     this.channel.close();
   }
 
-  /** A closing or retired kernel owns nothing and stays silent to later requests. */
+  /**
+   * A closing or retired kernel owns nothing and stays silent to later requests. A retiring one
+   * answers for every workspace it is committing, including a detached disk whose reference
+   * released it meanwhile, and for a disk a mount admitted before quiescing finished. Its reply
+   * may then race a successor's for a workspace it already freed: a requester honors a decline
+   * over any release and keeps the newest receipt.
+   */
   private owns(workspace: string): boolean {
     if (this.closing) return false;
-    const retiring = this.retirement?.workspaces;
-    if (retiring) return retiring.has(workspace);
+    if (this.retirement?.workspaces.has(workspace)) return true;
     return this.kernel.ownedDisks().some((disk) => disk.workspace === workspace);
   }
 

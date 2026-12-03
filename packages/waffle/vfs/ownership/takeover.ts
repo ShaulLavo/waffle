@@ -122,8 +122,8 @@ export class TakeoverCoordinator {
    * takeover leaves nothing to release. `released` is the owner's last commit receipt. An owner
    * frees the volume before it replies, and may free it before it finishes retiring, so a
    * requester that asked an owner waits for that reply until the deadline. An owner that replies
-   * busy declines the takeover even after the volume came free. Without a reply by the deadline,
-   * the owner is gone and `released` is absent.
+   * busy declines the takeover even after the volume came free or another owner replied released.
+   * Without a reply by the deadline, the owner is gone and `released` is absent.
    */
   async requestRelease(
     volumeId: VolumeId,
@@ -148,7 +148,7 @@ export class TakeoverCoordinator {
     const unsub = this.channel.subscribe((msg) => {
       if (msg.kind === "takeover-request") return;
       if (msg.requestId !== requestId || msg.volumeId !== volumeId) return;
-      if (msg.kind === "takeover-released") released = fromWire(msg.receipt);
+      if (msg.kind === "takeover-released") released = newest(released, fromWire(msg.receipt));
       if (msg.kind === "takeover-busy") busyFailure = msg.reason;
       signalReply?.();
     });
@@ -171,8 +171,8 @@ export class TakeoverCoordinator {
       if (released === undefined && busyFailure === undefined && remaining > 0) {
         await pause(remaining);
       }
-      if (released !== undefined) return { released };
       if (busyFailure !== undefined) throw declined(busyFailure);
+      if (released !== undefined) return { released };
       return {};
     };
 
@@ -254,6 +254,15 @@ async function releaseReply(
       reason: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/**
+ * A retiring owner may still answer for a volume it freed while the next owner answers too.
+ * Commits only grow across owners, so the later commit is the one a successor finds.
+ */
+function newest(known: CommitReceipt | undefined, reply: CommitReceipt): CommitReceipt {
+  if (known === undefined || reply.commit > known.commit) return reply;
+  return known;
 }
 
 function fromWire(receipt: WireCommitReceipt): CommitReceipt {
