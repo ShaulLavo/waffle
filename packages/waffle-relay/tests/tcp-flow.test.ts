@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { TcpFlow, type FrameTransport, type CleanupBudget } from "../src/tcp-flow.js";
-import { StreamFrameDecoder, encodeStreamFrame } from "../src/tcp-frame-stream.js";
+import { StreamFrameDecoder, StreamTransport, encodeStreamFrame } from "../src/tcp-frame-stream.js";
 import { ByteChannel } from "../src/tcp-byte-channel.js";
 import { createRelayConnect } from "../src/tcp-client.js";
 import { tcpPolicy } from "../src/tcp-policy.js";
@@ -439,4 +439,30 @@ test("reset wins an in-flight FIN and its late completion cannot close twice", a
   expect(finishes).toBe(0);
   await flow.reset(new Error("again"), 4);
   expect(resets).toBe(1);
+});
+
+test("a WebTransport refusal sends the reply and FIN before any STOP_SENDING", async () => {
+  // Firefox before 160 discards the stream's unread input, the reply included, on STOP_SENDING.
+  const order: string[] = [];
+  const transport = new StreamTransport(
+    {
+      readable: new ReadableStream<Uint8Array>({
+        cancel(reason) {
+          order.push(`stop ${(reason as { code: number }).code}`);
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        write() {
+          order.push("reply");
+        },
+        close() {
+          order.push("fin");
+        },
+      }),
+    },
+    16384,
+    (code) => ({ code }),
+  );
+  await transport.handoffHeader({ v: 1, ok: false, code: "destination-denied" }, () => {});
+  expect(order).toEqual(["reply", "fin"]);
 });
