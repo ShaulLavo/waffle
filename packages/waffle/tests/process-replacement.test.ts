@@ -17,7 +17,13 @@ import {
   connectTestVfsPair as connectFilesystemIdentity,
   createTestVfsIdentity as createFilesystemIdentity,
 } from "./vfs-test-fs.js";
-import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
+import {
+  reapVfsIdentity,
+  revokeVfsIdentity as revokeFilesystem,
+  waitForVfsQuiescence,
+} from "../vfs/runtime-bridge.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
+import { claimBootstrap } from "../browser/worker/bootstrap-claim.js";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
 import { beginDirectoryAdmission } from "../proc/directory.js";
@@ -86,8 +92,10 @@ function sealed(
 async function fixture(
   options: {
     stop?: () => void | Promise<void>;
+    /** Whether Worker `index` claims its bootstrap when it is posted; every Worker by default. */
+    claims?: (index: number) => boolean;
     revoke?: (identity: Parameters<typeof revokeFilesystem>[0]) => void;
-    quiesce?: () => void | Promise<void>;
+    quiesce?: (identity: Parameters<typeof revokeFilesystem>[0]) => void | Promise<void>;
     construct?: () => void;
     launch?: (
       context: ProcessContext,
@@ -123,6 +131,7 @@ async function fixture(
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
+      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.bootstrapClaim);
     }
     terminate() {
       this.stops++;
@@ -175,9 +184,10 @@ async function fixture(
       },
       reap: (identity) => {
         reaped.push(identity.owner);
+        reapVfsIdentity(identity);
       },
-      async quiesce() {
-        await options.quiesce?.();
+      async quiesce(identity) {
+        await options.quiesce?.(identity);
       },
     },
     launch(context) {
@@ -739,11 +749,12 @@ for (const cancellation of ["kill", "dispose"] as const)
   });
 
 // The process entered under generation 1, so entry alone does not prove the successor Worker
-// handled its own bootstrap.
-test("a killed exec successor that never reported its start is terminated before its filesystem is released", async () => {
+// handled its own bootstrap; only its claim does.
+test("a killed exec successor that never claimed its bootstrap is terminated before its filesystem is released", async () => {
   const stopsAtRevoke: number[] = [];
   let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
   const f = await fixture({
+    claims: (index) => index === 0,
     revoke(identity) {
       if (successor?.request.filesystem.sab === identity.sab) stopsAtRevoke.push(successor.stops);
     },
@@ -771,7 +782,10 @@ for (const outcome of ["pending", "rejected"] as const)
     const stopping = deferred();
     const failure = new Error("native stop failure");
     let calls = 0;
-    const f = await fixture({ stop: () => (calls++ === 0 ? undefined : stopping.promise) });
+    const f = await fixture({
+      claims: (index) => index === 0,
+      stop: () => (calls++ === 0 ? undefined : stopping.promise),
+    });
     try {
       await f.replace();
       const record = f.table.require(f.pid);
@@ -798,6 +812,64 @@ for (const outcome of ["pending", "rejected"] as const)
       await f.close().catch(() => {});
     }
   });
+
+// A real Worker can run its program body before the page receives its worker-start report.
+// The claim, not a report, decides: this successor claimed and is inside a filesystem section.
+test("a killed exec successor that claimed its bootstrap but has not reported keeps the fenced stop", async () => {
+  let joining = false;
+  let successor: { request: RuntimeWorkerRequest } | undefined;
+  const f = await fixture({
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joining = true;
+      return waitForVfsQuiescence(identity);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const section = new FilesystemSection(successor.request.filesystem);
+    section.enter();
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => joining);
+    await Bun.sleep(20);
+    // The fence joins the running guest's section before terminate(); nothing is reaped.
+    expect(f.workers[1]!.stops).toBe(0);
+    section.exit();
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(f.workers[1]!.stops).toBe(1);
+    expect(f.reaped.length).toBe(reaped);
+  } finally {
+    await f.close();
+  }
+});
+
+// The reap path never joins sections, so the fence completes even for an abandoned one, and
+// the dispose that revokes every process afterwards does not undo the reap.
+test("a retired successor's filesystem identity is reaped without joining its sections", async () => {
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce: (identity) => waitForVfsQuiescence(identity),
+  });
+  try {
+    await f.replace();
+    const identity = f.workers[1]!.request.filesystem;
+    new FilesystemSection(identity).enter();
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(f.workers[1]!.stops).toBe(1);
+    expect(f.reaped.length).toBe(reaped + 1);
+    expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(1);
+    expect(Atomics.load(new Int32Array(identity.revocations.at(-1)!), 0)).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
 
 for (const failure of ["worker-error", "cleanup-error"] as const)
   test(`${failure} before replaced selects 126 and settles native return`, async () => {
@@ -1083,7 +1155,6 @@ test("generation 2 terminal sections are joined by the next handoff and final qu
     held = false;
     await until(() => f.workers.length === 3);
     // The successor handled its own bootstrap before it enters a section.
-    f.workers[2]!.emit({ type: "phase", name: "worker-start", duration: 0 });
     transport = f.workers[2]!.request.runtimeProcess!;
     state = workerProcessState(transport);
     held = enterTerminalSection(state);

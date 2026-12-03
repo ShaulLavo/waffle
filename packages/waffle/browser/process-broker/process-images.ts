@@ -19,6 +19,7 @@ import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
 import { WorkerImage } from "./worker-image.js";
+import { allocateBootstrapClaim } from "../worker/bootstrap-claim.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
   observeStart,
@@ -678,9 +679,11 @@ export class ProcessImages {
       }
     }
     let memory: BigInt64Array<SharedArrayBuffer>;
+    let claim: Int32Array<SharedArrayBuffer>;
     try {
       memory = new BigInt64Array(allocateSharedControl(8));
       Atomics.store(memory, 0, -1n);
+      claim = allocateBootstrapClaim();
     } catch (error) {
       ticket.abort();
       throw error;
@@ -689,7 +692,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, context);
+    const workerImage = new WorkerImage(start, memory, claim, context);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
@@ -775,6 +778,7 @@ export class ProcessImages {
       ...options.request,
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
+      bootstrapClaim: claim.buffer,
       controlGrant: ticket.control,
       filesystem: connection,
       runtimeProcess: transport,

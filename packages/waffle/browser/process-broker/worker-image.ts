@@ -8,6 +8,7 @@ import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operat
 import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
+import { retireBootstrap } from "../worker/bootstrap-claim.js";
 import type { WorkerSource } from "../worker/source.js";
 
 /** Caps the wait for a signalled guest that never polls or reaches a fatal checkpoint. */
@@ -25,10 +26,6 @@ export class WorkerImage {
   #launched?: LaunchedTicket;
   #guestEnded = false;
   #posted = false;
-  /** The process had entered before this bootstrap was posted, as for an exec successor. */
-  #enteredBeforePost = false;
-  /** This Worker reported handling its own bootstrap, so it holds that bootstrap's ports. */
-  #reported = false;
   #retiredUnstarted = false;
   /** The one native terminate() of this Worker, started early or by the stop path. */
   #ended?: Promise<void>;
@@ -37,6 +34,7 @@ export class WorkerImage {
   constructor(
     private readonly start: ProcessStartRecord,
     private readonly memory: BigInt64Array,
+    private readonly claim: Int32Array<SharedArrayBuffer>,
     private readonly context: Pick<ProcessContext, "outcome">,
   ) {}
 
@@ -63,7 +61,6 @@ export class WorkerImage {
     const worker = this.#worker;
     if (!worker) throw new Error("Worker image has no acquired worker");
     worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
-      if (reportsBootstrap(data)) this.#reported = true;
       startMessage(this.start, data, this.memory, this.context.outcome);
       if (guestFinished(data?.type)) this.endGuest();
       events.message(data);
@@ -82,7 +79,6 @@ export class WorkerImage {
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
         ? [request, operations]
         : request;
-      this.#enteredBeforePost = this.guestEntered();
       worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
       this.#posted = true;
       markStart(this.start, "start-posted");
@@ -113,16 +109,17 @@ export class WorkerImage {
   }
 
   /**
-   * Terminates a Worker that was handed its bootstrap but has not reported starting, so it never
-   * handles it, and reports whether this image was retired that way. Firefox never finishes
+   * Terminates a Worker that was handed its bootstrap but has not claimed it, so it never
+   * starts, and reports whether this image was retired that way. Firefox never finishes
    * terminating a Worker that handles a transferred MessagePort whose peer already closed: the
    * port waits forever to entangle. The broker calls this before it releases the peer of any
-   * port the bootstrap carried; a guest that reported its start already holds its ports.
+   * port the bootstrap carried. A Worker that claimed its bootstrap already holds its ports
+   * and may be inside a section, so it keeps the fenced stop.
    */
   retireUnstarted(): boolean {
     if (this.#retiredUnstarted) return true;
     const worker = this.#worker;
-    if (!worker || !this.#posted || this.startedHere()) return false;
+    if (!worker || !this.#posted || !retireBootstrap(this.claim)) return false;
     this.#retiredUnstarted = true;
     // terminate() awaits this same termination and keeps its failure accounting.
     void this.endWorker(worker).catch(() => {});
@@ -156,15 +153,6 @@ export class WorkerImage {
     this.#worker = undefined;
   }
 
-  /**
-   * This Worker handled its own bootstrap: it reported doing so, or the process entered after
-   * the bootstrap was posted (its executing host is this Worker). An exec successor inherits
-   * an entered process before it receives its bootstrap, so that entry does not count.
-   */
-  private startedHere(): boolean {
-    return this.#reported || (!this.#enteredBeforePost && this.guestEntered());
-  }
-
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
   private endWorker(worker: Worker): Promise<void> {
     return (this.#ended ??= new Promise<void>((resolve) => resolve(worker.terminate())));
@@ -196,15 +184,6 @@ export class WorkerImage {
       this.#endGuest = undefined;
     });
   }
-}
-
-/**
- * Bootstrap posts its `worker-start` phase right after it handles the request, before anything
- * else; its exit, error and replacement reports follow it.
- */
-function reportsBootstrap(data: RuntimeWorkerMessage | undefined): boolean {
-  if (data?.type === "phase") return data.name === "worker-start";
-  return data?.type === "replaced" || guestFinished(data?.type);
 }
 
 /** Messages posted once the guest can no longer run. */

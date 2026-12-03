@@ -275,9 +275,8 @@ export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
 /** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
 export function revokeVfsIdentity(identity: VfsIdentity): void {
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
-  if (ownRevocation) {
-    Atomics.store(new Int32Array(ownRevocation), 0, 1);
-  }
+  // A later revoke must never undo a reap: quiescence would then join abandoned sections.
+  if (ownRevocation) Atomics.compareExchange(new Int32Array(ownRevocation), 0, 0, 1);
   const states = new Int32Array(identity.ownerStates);
   if (identity.owner < states.length) {
     Atomics.store(states, identity.owner, 2);

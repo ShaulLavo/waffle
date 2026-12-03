@@ -133,14 +133,22 @@ while the underlying behavior persists.
 
 - **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
   filesystem lane, notification relay registration, network and graphics), it terminates a
-  guest Worker that has not reported handling its own bootstrap, so that Worker never handles
-  it. A Worker reports by posting `worker-start` (or a later replacement, exit or error), or by
-  entering the process after its bootstrap was posted; an exec successor inherits an entered
-  process, so only its report counts. Suspension, signal delivery, child exit and the stop
-  fence all go through this one check, and the stop path awaits that same `terminate()` and
-  keeps its failure accounting. A Worker that started already holds its ports, and its
-  release order is unchanged. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
+  guest Worker that has not claimed its bootstrap, so that Worker never handles it. Each image
+  has one shared [claim word](../packages/waffle/browser/worker/bootstrap-claim.ts): the Worker
+  compare-and-swaps it to claimed as it starts handling its bootstrap, before it reports or
+  enters anything, and the broker swaps it to retired just before that early `terminate()`.
+  Exactly one wins. A claimed Worker already holds its ports and keeps its fenced stop, so a
+  guest that runs before its first report reaches the page is never terminated inside a
+  section. A retired Worker returns at the claim, so terminating it abandons nothing. Its
+  filesystem identity is reaped rather than joined, and a later revoke no longer downgrades
+  that reap. Suspension, signal delivery, child exit and the stop fence all go through this
+  one check, and the stop path awaits that same `terminate()` and keeps its failure
+  accounting. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
   [broker images](../packages/waffle/browser/process-broker/process-images.ts).
+- **Why not terminate first always.** A guest Worker enters terminal sections and holds the
+  terminal gate inside them. The image fence joins those sections, and nothing releases a
+  gate held by a terminated pid, so terminating a running guest could hang the fence or wedge
+  the terminal. Filesystem sections recover through reaping; terminal and pipe sections do not.
 - **Evidence.** Reproduced on Linux with Playwright 1.64.1 and Firefox 157.0. If a Worker handles
   a message carrying a transferred `MessagePort` after the port's peer closed, `terminate()`
   never completes: the Worker stays in Canceling with an unreleased `MessagePort` WorkerRef and

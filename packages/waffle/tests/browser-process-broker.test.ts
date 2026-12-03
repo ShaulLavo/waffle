@@ -47,6 +47,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js";
 import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
+import { claimBootstrap } from "../browser/worker/bootstrap-claim.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 
 function chargedRegistry(
@@ -1437,7 +1438,9 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       constructor() {
         workers.push(this);
       }
-      postMessage() {}
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        claimBootstrap(request.bootstrapClaim);
+      }
       terminate() {
         this.terminations++;
       }
@@ -1685,6 +1688,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         this.request = request;
+        claimBootstrap(request.bootstrapClaim);
       }
       terminate() {}
       emit(data: unknown) {
@@ -1828,6 +1832,7 @@ for (const activation of ["lazy", "eager"] as const)
         terminations = 0;
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           workers.set(workerProcessState(request.runtimeProcess!).pid, this);
+          claimBootstrap(request.bootstrapClaim);
         }
         terminate() {
           this.terminations++;
@@ -2048,8 +2053,9 @@ for (const completion of [
         if (completion === "constructor-failure") throw new Error("worker constructor failed");
         workers.push(this);
       }
-      postMessage() {
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         if (completion === "post-failure") throw new Error("post failed");
+        claimBootstrap(request.bootstrapClaim);
       }
       terminate() {
         events.push("terminate");
@@ -2115,10 +2121,6 @@ for (const completion of [
       const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
       const transport = broker.transportFor(pid)!;
       const record = supervisor.get(pid)!;
-      // The guest reported its start, so it holds its ports; an unstarted Worker is retired
-      // first instead (see the test after this one).
-      if (completion === "kill" || completion === "dispose" || completion === "worker-error")
-        workers[0]!.emit({ type: "phase", name: "worker-start", duration: 0 });
       function contextFailure() {
         markStarted(record.outcome);
         workers[0]!.emit({ type: "net" });
@@ -2208,7 +2210,9 @@ for (const [ending, started] of [
       constructor() {
         workers.push(this);
       }
-      postMessage() {}
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        if (started) claimBootstrap(request.bootstrapClaim);
+      }
       terminate() {
         events.push("terminate");
       }
@@ -2248,10 +2252,6 @@ for (const [ending, started] of [
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
       const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
-      if (started)
-        workers[0]!.onmessage?.({
-          data: { type: "phase", name: "worker-start", duration: 0 },
-        } as MessageEvent);
       if (ending === "suspended") await broker.dispose();
       else {
         await broker.kill(pid, 2);
@@ -3909,6 +3909,7 @@ for (const bounded of [false, true])
         }
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           this.request = request;
+          claimBootstrap(request.bootstrapClaim);
         }
         terminate() {}
         emit(data: unknown) {
