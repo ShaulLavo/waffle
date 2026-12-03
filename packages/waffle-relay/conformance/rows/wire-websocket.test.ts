@@ -496,25 +496,37 @@ row(
     const seed = newSeed();
     const step = 65536;
     let sent = 0;
-    let queued = 0;
-    // Send until the relay holds nearly a full window for the paused target and the client is out
-    // of credit for another step. A relay may write a few bytes past the target's socket buffer and
-    // withhold credit for them until it reaches its coalescing threshold, so the queue need not
-    // reach the exact window.
+    let relay = { queued: 0, credited: 0 };
+    // Send until the client's whole window is outstanding at the relay with less than a quarter
+    // window of it uncredited. Bytes the relay has written to the paused target leave the queue,
+    // and their credit waits for the quarter-window threshold or the peer-FIN flush
+    // (docs/reference.md, credit coalescing). The relay may be part-way into a socket write, so
+    // the queue need not hold the exact window; holding back a quarter window or more would be a
+    // credit-accounting fault and time out here.
+    const threshold = Math.ceil(stream.peerWindow / 4);
+    const outstanding = () =>
+      stream.sendCredit === 0 &&
+      sent - relay.credited === stream.peerWindow &&
+      stream.peerWindow - relay.queued < threshold;
     const deadline = performance.now() + 20_000;
-    while (queued <= stream.peerWindow - step || stream.sendCredit >= step) {
+    while (!outstanding()) {
       if (performance.now() > deadline)
-        throw new Error(`the relay queued ${queued} of ${stream.peerWindow} after ${sent} bytes`);
-      if (stream.sendCredit >= step) {
-        await stream.write(payload(seed, step, sent));
-        sent += step;
+        throw new Error(
+          `the relay queued ${relay.queued} of ${stream.peerWindow}, credited ${relay.credited} of ${sent}`,
+        );
+      const bytes = Math.min(stream.sendCredit, step);
+      if (bytes > 0) {
+        await stream.write(payload(seed, bytes, sent));
+        sent += bytes;
       } else await Bun.sleep(5);
-      queued = (await server.diagnostics()).flows.reduce(
-        (sum, flow) => sum + flow.toTargetBytes,
-        0,
-      );
+      const flows = (await server.diagnostics()).flows;
+      relay = {
+        queued: flows.reduce((sum, flow) => sum + flow.toTargetBytes, 0),
+        credited: flows.reduce((sum, flow) => sum + flow.creditHandedToCarrier, 0),
+      };
     }
-    context.evidence("queuedAtFin", queued);
+    context.evidence("queuedAtFin", relay.queued);
+    context.evidence("uncreditedAtFin", stream.peerWindow - relay.queued);
     context.evidence("sent", sent);
     stream.fin();
     hold.resume();
