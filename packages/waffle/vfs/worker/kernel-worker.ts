@@ -2,8 +2,6 @@ import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
-import { readCatalogRow } from "../diskfs/workspace-catalog.js";
-import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
@@ -51,6 +49,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
+import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
 import {
   UnsupportedFormatError,
   type HostResolvedPath,
@@ -102,40 +101,6 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "dispose",
   "cancelLockWaits",
 ]);
-
-/** `release` made safe to call more than once: only the first call releases. */
-function releaseOnce(release: () => void): () => void {
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    release();
-  };
-}
-
-/** Where a diskfs mount's volume lives, and whether the mount may format it. */
-interface DiskTarget {
-  readonly backend: "opfs" | "indexeddb";
-  readonly create: boolean;
-}
-
-/**
- * A workspace the catalog issued opens its existing volume on the backend its row records, and
- * only while the row is published: `workspaces.create` alone formats one. A removed or unknown
- * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
- */
-async function diskTarget(workspace: string, spec: KernelWorkerMountConfig): Promise<DiskTarget> {
-  const row = await readCatalogRow(workspace, { listFirst: !spec.catalog });
-  if (row?.slots) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} was removed`);
-  if (row?.state === "draft") {
-    throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is still being created`);
-  }
-  if (row) return { backend: row.info.backend, create: false };
-  if (spec.catalog) {
-    throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not in the workspace catalog`);
-  }
-  return { backend: spec.backend ?? "opfs", create: !spec.readOnly };
-}
 
 type HandledRequest = {
   readonly response: KernelWorkerResponse;
@@ -844,9 +809,7 @@ export class VfsKernelWorkerHost {
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
     // tombstones a row, so a removal can never land between the check and the open.
-    const releaseLock = hasWebLocks()
-      ? releaseOnce(await this.acquireDiskLock(workspace, config, openSignal))
-      : undefined;
+    const releaseLock = await lockWorkspaceDisk(workspace, config, openSignal);
     let opened: OpenedDisk | undefined;
     let driver: DiskfsDriver | undefined;
     let openingDriver: Promise<DiskfsDriver> | undefined;
@@ -864,7 +827,14 @@ export class VfsKernelWorkerHost {
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
-          : await this.openOpfsDisk(workspace, target.create, spec, config, openSignal, releaseLock);
+          : await this.openOpfsDisk(
+              workspace,
+              target.create,
+              spec,
+              config,
+              openSignal,
+              releaseLock,
+            );
       const disk = opened.disk;
       openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
       try {
@@ -929,28 +899,6 @@ export class VfsKernelWorkerHost {
       ...(heldLockRelease ? { heldLockRelease } : {}),
     });
     return { disk, close: () => disk.close() };
-  }
-
-  /**
-   * Acquire the exclusive workspace lock. `onBusy: "wait"` waits until disposal; `onBusy: "error"`
-   * with a reload grace waits that long for a reloading page's owner to let go, then fails busy.
-   * Scoped strictly to lock acquisition so post-lock storage errors are never reported as `EBUSY`.
-   */
-  private async acquireDiskLock(
-    workspace: string,
-    config: KernelWorkerInitConfig,
-    cancelled: AbortSignal,
-  ): Promise<() => void> {
-    if (config.onBusy === "wait") return acquireWorkspaceLock(workspace, "wait", cancelled);
-    const grace = config.reloadGraceMs ?? 0;
-    if (grace <= 0) return acquireWorkspaceLock(workspace, "error", cancelled);
-    const expired = AbortSignal.timeout(grace);
-    try {
-      return await acquireWorkspaceLock(workspace, "wait", AbortSignal.any([cancelled, expired]));
-    } catch (error) {
-      if (cancelled.aborted || !expired.aborted) throw error;
-      throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
-    }
   }
 
   /**
