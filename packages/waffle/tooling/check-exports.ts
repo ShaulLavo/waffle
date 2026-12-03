@@ -31,6 +31,7 @@ const testingExports = [
   "./testing/interrupt",
   "./testing/interrupt-browser-runner-control",
   "./testing/storage-runner",
+  "./testing/filesystem",
 ];
 
 const root = resolve(import.meta.dir, "..");

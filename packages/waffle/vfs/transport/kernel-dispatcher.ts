@@ -730,7 +730,7 @@ export class VfsKernelDispatcher {
       fd = this.installVfsFile(state.pid, file, {
         cloexec,
         nonBlock,
-        rights: openRightsFor(access),
+        ...(access === "search" ? { rights: openRightsFor(access) } : {}),
       });
     } catch (err) {
       await file.close().catch(() => {});

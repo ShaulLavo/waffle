@@ -16,6 +16,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { preview1CommandModule } from "./fixtures/preview1-command.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -26,16 +27,10 @@ export async function browserStartupDiagnostic(
   mode: "drain" | "stalled" | "closed" | "dispose" | "normal" = "drain",
   legacy = false,
 ): Promise<void> {
-  const module = new WebAssembly.Module(
-    new Uint8Array([
-      0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-      101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-    ]),
-  );
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities),
     registry = new ExecutableRegistry();
-  registry.register("fixture", { module, adapter: "fixture" });
+  registry.register("fixture", { module: preview1CommandModule, adapter: "fixture" });
   const pipe = new PipeController({ capacity: 64, maxReaders: 2, maxWriters: 2, relay: "manual" });
   const ports: MessagePort[] = [],
     errors: unknown[] = [],
@@ -78,7 +73,7 @@ export async function browserStartupDiagnostic(
       return broker.launchWorker<StartupDiagnosticRequest>(context, {
         worker: workerUrl,
         request: {
-          module,
+          module: preview1CommandModule,
           args: [],
           env: {},
           diagnostic,
