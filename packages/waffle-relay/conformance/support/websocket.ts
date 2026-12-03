@@ -268,6 +268,24 @@ export class WireStream {
     this.localFin = true;
     this.ws.send(Uint8Array.of(1));
   }
+  /**
+   * Resolves once the relay has read every message sent before it. The relay reads carrier frames
+   * in order and answers a ping only after it has handled the messages ahead of it.
+   */
+  async barrier(ms = 10_000): Promise<void> {
+    const token = Buffer.from(crypto.randomUUID());
+    const answered = new Promise<boolean>((resolve) => {
+      const onPong = (data: Buffer) => {
+        if (!token.equals(data)) return;
+        this.ws.off("pong", onPong);
+        resolve(true);
+      };
+      this.ws.on("pong", onPong);
+    });
+    this.ws.ping(token);
+    const pong = await Promise.race([answered, Bun.sleep(ms).then(() => false)]);
+    if (!pong) throw new Error(`no pong within ${ms} ms`);
+  }
   /** Sends a raw binary or text message (protocol violation rows). */
   raw(message: Uint8Array | string): void {
     this.ws.send(message);

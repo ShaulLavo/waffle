@@ -566,9 +566,16 @@ row(
     context.evidence("atFin", { queued: atFin.queued, pending: atFin.pending, sent });
     expect(crossing).toBeGreaterThanOrEqual(threshold);
     expect(crossing).toBeLessThan(threshold + small);
-    // 4. FIN behind the queue, then the target drains it: one sub-threshold flush of everything
-    // withheld, before the close.
+    // 4. FIN behind the queue. The target stays paused until the relay has read the FIN, so the
+    // queue is still there when the FIN lands and no credit moves. Then the target drains it: one
+    // sub-threshold flush of everything withheld, before the close.
     stream.fin();
+    await stream.barrier();
+    const finRead = await settle();
+    context.evidence("finRead", { queued: finRead.queued, pending: finRead.pending });
+    expect(finRead.queued).toBeGreaterThan(0);
+    expect(finRead.pending + finRead.queued).toBeLessThan(threshold);
+    expect(stream.creditFrames.length).toBe(atFin.frames);
     hold.resume();
     await stream.until(
       () => stream.sendCredit === window,

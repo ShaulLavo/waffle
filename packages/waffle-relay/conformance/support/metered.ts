@@ -85,18 +85,13 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   );
   let connection = -1;
   let closed = false;
-  // Accepted sockets inherit the listener's pinned buffer.
-  check(
-    c.setsockopt(listener, SOL_SOCKET, SO_RCVBUF, ptr(new Int32Array([receiveBuffer])), 4),
-    "setsockopt",
-  );
-  const address = new Uint8Array(16);
-  address[0] = AF_INET;
-  address.set([127, 0, 0, 1], 4);
-  check(c.bind(listener, ptr(address), address.length), "bind");
-  check(c.listen(listener, 1), "listen");
-  check(c.getsockname(listener, ptr(address), ptr(new Uint32Array([16]))), "getsockname");
-  const port = (address[2]! << 8) | address[3]!;
+  let port: number;
+  try {
+    port = listen(c, listener, receiveBuffer, check);
+  } catch (error) {
+    c.close(listener);
+    throw error;
+  }
 
   const hash = createHash("sha256");
   const buffer = new Uint8Array(65536);
@@ -180,4 +175,25 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   };
   metered.add(target);
   return target;
+}
+
+/** Pins the listener's receive buffer, binds it to a loopback port and listens. Returns the port. */
+function listen(
+  c: Libc["symbols"],
+  listener: number,
+  receiveBuffer: number,
+  check: (result: number, what: string) => number,
+): number {
+  // Accepted sockets inherit the listener's pinned buffer.
+  check(
+    c.setsockopt(listener, SOL_SOCKET, SO_RCVBUF, ptr(new Int32Array([receiveBuffer])), 4),
+    "setsockopt",
+  );
+  const address = new Uint8Array(16);
+  address[0] = AF_INET;
+  address.set([127, 0, 0, 1], 4);
+  check(c.bind(listener, ptr(address), address.length), "bind");
+  check(c.listen(listener, 1), "listen");
+  check(c.getsockname(listener, ptr(address), ptr(new Uint32Array([16]))), "getsockname");
+  return (address[2]! << 8) | address[3]!;
 }
