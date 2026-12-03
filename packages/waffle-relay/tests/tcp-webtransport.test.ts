@@ -442,8 +442,9 @@ function endStreams(streams: readonly ReturnType<typeof mockStream>[]): void {
 // Hands out `streams` in order. Closing a session ends the streams it handed out, and a stream
 // allocated on a closed session is counted and rejected, as on a real WebTransport session.
 function sessionSweep(streams: ReturnType<typeof mockStream>[]) {
-  const counts = { closes: 0, closedAllocations: 0 };
+  const counts = { sessions: 0, closes: 0, doubleCloses: 0, closedAllocations: 0 };
   const factory: WebTransportFactory = () => {
+    counts.sessions++;
     let closed = false;
     const handed: ReturnType<typeof mockStream>[] = [];
     const live = session(streams[0]!);
@@ -459,6 +460,7 @@ function sessionSweep(streams: ReturnType<typeof mockStream>[]) {
         return stream;
       },
       close(info) {
+        if (closed) counts.doubleCloses++;
         counts.closes++;
         closed = true;
         endStreams(handed);
@@ -472,7 +474,11 @@ function sessionSweep(streams: ReturnType<typeof mockStream>[]) {
 // connect, `cancel` runs. The sweep covers B before, during and after taking A's session.
 async function sweepSecondConnect(
   steps: number,
-  cancel: (a: AbortController, b: AbortController) => void,
+  cancel: (
+    a: AbortController,
+    b: AbortController,
+    relay: ReturnType<typeof createRelayConnect>,
+  ) => void,
 ) {
   const first = mockStream(new Uint8Array());
   const second = mockStream();
@@ -485,7 +491,7 @@ async function sweepSecondConnect(
   const b = run.relay.connect(target, aborts.b.signal);
   void b.catch(() => {});
   for (let step = 0; step < steps; step++) await Promise.resolve();
-  cancel(aborts.a, aborts.b);
+  cancel(aborts.a, aborts.b, run.relay);
   return { run, counts, a, b };
 }
 
@@ -528,7 +534,9 @@ test("cancelling both connects closes their idle session exactly once", async ()
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect({ steps, ...counts, sockets: run.sockets() }).toEqual({
         steps,
+        sessions: 1,
         closes: 1,
+        doubleCloses: 0,
         closedAllocations: 0,
         sockets: 0,
       });
@@ -631,5 +639,76 @@ test("cancelling the connect that started session creation leaves other waiters 
     expect(sessions).toBe(1);
   } finally {
     await carrier.close();
+  }
+});
+
+test("closing or revoking the connector at any step closes each session exactly once", async () => {
+  for (const action of ["close", "revoke"] as const)
+    for (let steps = 0; steps < 80; steps++) {
+      const { run, counts, a, b } = await sweepSecondConnect(steps, (_a, _b, relay) => {
+        if (action === "close") void relay.close();
+        else relay.revoke();
+      });
+      await expect(a).rejects.toBeDefined();
+      await b.then(ignoreOutcome, ignoreOutcome);
+      await run.relay.close();
+      expect({ action, steps, ...counts, sockets: run.sockets() }).toEqual({
+        action,
+        steps,
+        sessions: 1,
+        closes: 1,
+        doubleCloses: 0,
+        closedAllocations: 0,
+        sockets: 0,
+      });
+    }
+}, 60000);
+function ignoreOutcome(): void {}
+
+test("shutting the connector down during readiness closes the session once", async () => {
+  // The sole connect either cancels first or is still waiting when the connector closes.
+  for (const cancelFirst of [true, false]) {
+    const ready = Promise.withResolvers<void>();
+    const constructed = Promise.withResolvers<void>();
+    let closes = 0;
+    const run = fixture(
+      () => {
+        constructed.resolve();
+        const live = session(mockStream());
+        return {
+          ...live,
+          ready: ready.promise,
+          close(info) {
+            closes++;
+            live.close(info);
+          },
+        };
+      },
+      undefined,
+      { carriers: ["webtransport"] },
+    );
+    const abort = new AbortController();
+    const opening = run.relay.connect(target, abort.signal);
+    void opening.catch(() => {});
+    const reason = new Error("sole caller cancelled");
+    // Wait until the transport exists, so the close has something to close.
+    await Promise.race([
+      constructed.promise,
+      opening.then(
+        () => Promise.reject(new Error("connect settled before its transport existed")),
+        (error: unknown) => Promise.reject(error),
+      ),
+    ]);
+    if (cancelFirst) {
+      abort.abort(reason);
+      await expect(opening).rejects.toBe(reason);
+    }
+    await run.relay.close();
+    await expect(opening).rejects.toBeDefined();
+    expect({ cancelFirst, closes, sockets: run.sockets() }).toEqual({
+      cancelFirst,
+      closes: 1,
+      sockets: 0,
+    });
   }
 });

@@ -39,13 +39,6 @@ export interface WebTransportAttempt {
   readonly opened: Promise<TcpStream>;
   readonly closed: Promise<void>;
 }
-interface Session {
-  readonly transport: WebTransportLike;
-  readonly ended: AbortController;
-  readonly clients: Set<{ closed: Promise<void> }>;
-  /** Connects that hold this session but have no open reply yet. */
-  opening: number;
-}
 interface ConnectOptions {
   readonly token: string;
   readonly target: TcpTarget;
@@ -55,10 +48,99 @@ interface ConnectOptions {
 
 const PROBE_MS = 3000;
 
+interface SessionHost {
+  readonly revocation: AbortSignal;
+  discover(signal: AbortSignal): ReturnType<typeof discover>;
+  construct: WebTransportFactory;
+  retired(session: SharedSession): void;
+  ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
+}
+interface Lease {
+  readonly session: SharedSession;
+  /** Returns the reservation once. A failed open passes true: the session closes if idle. */
+  release(closeIfIdle: boolean): void;
+}
+
+/**
+ * Owns one WebTransport session shared by many connects. `state` only moves forward, through
+ * `close()` and the end of creation. Reservations are taken synchronously when a connect
+ * selects the session and are held until that connect fails or its connection closes.
+ */
+class SharedSession {
+  private state: "creating" | "ready" | "closing" | "closed" = "creating";
+  private reservations = 0;
+  private transport: WebTransportLike | undefined;
+  private readonly ending = new AbortController();
+  /** The ready transport; rejects if creation fails or the session closes first. */
+  readonly created: Promise<WebTransportLike>;
+  constructor(private readonly host: SessionHost) {
+    // Creation is shared, so no single caller's abort may end it. Each caller's wait is bounded
+    // by that caller's own signal.
+    this.created = this.create(
+      AbortSignal.any([host.revocation, AbortSignal.timeout(PROBE_MS), this.ending.signal]),
+    );
+    host.ownCleanup(this.created.then(ignore, ignore), false);
+  }
+  get usable(): boolean {
+    return this.state === "creating" || this.state === "ready";
+  }
+  /** Aborts when the session starts closing, for whatever reason. */
+  get ended(): AbortSignal {
+    return this.ending.signal;
+  }
+  reserve(): Lease {
+    this.reservations++;
+    let held = true;
+    return {
+      session: this,
+      release: (closeIfIdle) => {
+        if (!held) return;
+        held = false;
+        this.reservations--;
+        if (closeIfIdle && !this.reservations) this.close();
+      },
+    };
+  }
+  /** The only close path. Later calls find the session already closing and do nothing. */
+  close(): void {
+    if (!this.usable) return;
+    this.state = "closing";
+    this.ending.abort(new RelayConnectError("ECONNRESET"));
+    this.host.retired(this);
+    const transport = this.transport;
+    if (!transport) {
+      this.state = "closed";
+      return;
+    }
+    transport.close({ closeCode: 0, reason: "cleanup" });
+    const settled = () => {
+      this.state = "closed";
+    };
+    this.host.ownCleanup(transport.closed.then(settled, settled));
+  }
+  private async create(signal: AbortSignal): Promise<WebTransportLike> {
+    try {
+      const config = await this.host.discover(signal);
+      signal.throwIfAborted();
+      const transport = this.host.construct(config.url, config.options);
+      this.transport = transport;
+      void transport.closed.then(
+        () => this.close(),
+        () => this.close(),
+      );
+      await cancellable(transport.ready, signal);
+      signal.throwIfAborted();
+      this.state = "ready";
+      return transport;
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+}
+
 export class WebTransportCarrier {
-  private session: Session | undefined;
-  private pending: Promise<Session> | undefined;
-  private revoked = false;
+  private current: SharedSession | undefined;
   private readonly revocation = new AbortController();
   private readonly receipts = new Set<Promise<void>>();
   constructor(
@@ -74,44 +156,37 @@ export class WebTransportCarrier {
     return { opened, closed: completion.promise };
   }
   revoke(): void {
-    this.revoked = true;
     this.revocation.abort(new RelayConnectError("EACCES"));
-    if (this.session) this.dropSession(this.session);
+    this.current?.close();
   }
   async close(): Promise<void> {
     this.revoke();
-    await this.pending?.catch(() => {});
-    await Promise.all(Array.from(this.receipts));
+    // Closing a session can register its cleanup while earlier receipts settle.
+    let pending = Array.from(this.receipts);
+    while (pending.length) {
+      await Promise.all(pending);
+      pending = Array.from(this.receipts);
+    }
   }
   private async connect(options: ConnectOptions, finish: () => void): Promise<TcpStream> {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), PROBE_MS);
     const signal = AbortSignal.any([options.signal, timeout.signal]);
-    let session: Session | undefined;
-    // The session is reserved when it is selected, so another connect's cleanup cannot close it
-    // in the gap before this one resumes.
-    const reservation = this.reserveSession(options.token);
-    let holding = false;
-    const release = (closeIfIdle: boolean) => {
-      if (holding) this.returnReservation(session!, closeIfIdle);
-      holding = false;
-    };
+    let lease: Lease | undefined;
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
     let admitted = false;
     let replied = false;
     try {
-      session = await cancellable(reservation, signal);
-      holding = true;
-      const allocation = session.transport.createBidirectionalStream();
+      lease = this.acquire(options.token);
+      const transport = await cancellable(lease.session.created, signal);
+      // The wait can settle just before an abort or a session close; never allocate after either.
+      signal.throwIfAborted();
+      lease.session.ended.throwIfAborted();
+      const allocation = transport.createBidirectionalStream();
       this.ownLateStream(allocation, signal);
       const raw = await cancellable(allocation, signal);
-      framed = new StreamTransport(
-        raw,
-        options.windowBytes,
-        browserResetReason,
-        session.transport.closed,
-      );
+      framed = new StreamTransport(raw, options.windowBytes, browserResetReason, transport.closed);
       channel = framed.channel;
       // An abort can land after the stream resolves and before this continuation runs. Recheck
       // here: the write below starts before `cancellable` looks at the signal.
@@ -141,13 +216,13 @@ export class WebTransportCarrier {
         throw connectError(reply.code);
       }
       const flow = new TcpFlow(options.windowBytes, reply.window, framed);
-      const client = clientFlow(flow, reply.remote, options.signal, session.ended.signal);
-      session.clients.add(client);
-      release(false);
+      const client = clientFlow(flow, reply.remote, options.signal, lease.session.ended);
+      // An open connection keeps its reservation; closing it leaves an idle session cached.
+      const held = lease;
       this.ownCleanup(client.closed, false);
       void client.closed
         .finally(() => {
-          session?.clients.delete(client);
+          held.release(false);
           finish();
         })
         .catch(() => {});
@@ -156,13 +231,7 @@ export class WebTransportCarrier {
     } catch (error) {
       if (framed) this.ownCleanup(framed.reset(3));
       // A final relay reply leaves a healthy session; any other failure closes it once idle.
-      release(!replied);
-      // An abort can beat a reservation that still lands later; return that one the same way.
-      if (!session)
-        void reservation.then(
-          (late) => this.returnReservation(late, true),
-          () => {},
-        );
+      lease?.release(!replied);
       finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
@@ -171,71 +240,22 @@ export class WebTransportCarrier {
       clearTimeout(timer);
     }
   }
-  /** Selects a session and reserves it in the same step: synchronously for a live cached
-   * session, or in the shared creation's own resolution reaction. */
-  private reserveSession(token: string): Promise<Session> {
-    if (this.revoked) return Promise.reject(new RelayConnectError("EACCES"));
-    const cached = this.session;
-    if (!this.pending && cached && !cached.ended.signal.aborted) {
-      cached.opening++;
-      return Promise.resolve(cached);
-    }
-    // Creation is shared, so no single caller's abort may end it. It has its own probe deadline,
-    // and each caller's wait is bounded by that caller's signal.
-    this.pending ??= this.createSession(
-      token,
-      AbortSignal.any([this.revocation.signal, AbortSignal.timeout(PROBE_MS)]),
-    ).finally(() => {
-      this.pending = undefined;
-    });
-    return this.pending.then(reserve);
+  /** Selects the shared session, creating one if none is usable, and reserves it at once. */
+  private acquire(token: string): Lease {
+    if (this.revocation.signal.aborted) throw new RelayConnectError("EACCES");
+    if (!this.current?.usable) this.current = new SharedSession(this.host(token));
+    return this.current.reserve();
   }
-  private async createSession(token: string, signal: AbortSignal): Promise<Session> {
-    const config = await discover(this.options.endpoint, token, this.options.fetch, signal);
-    signal.throwIfAborted();
-    const transport = (this.options.factory ?? browserFactory)(config.url, config.options);
-    const session: Session = {
-      transport,
-      ended: new AbortController(),
-      clients: new Set(),
-      opening: 0,
+  private host(token: string): SessionHost {
+    return {
+      revocation: this.revocation.signal,
+      discover: (signal) => discover(this.options.endpoint, token, this.options.fetch, signal),
+      construct: this.options.factory ?? browserFactory,
+      retired: (session) => {
+        if (this.current === session) this.current = undefined;
+      },
+      ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),
     };
-    this.session = session;
-    void transport.closed.then(
-      () => this.lost(session),
-      () => this.lost(session),
-    );
-    try {
-      await cancellable(transport.ready, signal);
-      signal.throwIfAborted();
-      if (this.revoked) throw new RelayConnectError("EACCES");
-      return session;
-    } catch (error) {
-      this.dropSession(session);
-      throw error;
-    }
-  }
-  /** The one place a reservation is returned. A failed open closes the session when that left it
-   * with no reserved or open connects; an ended session is never closed twice. */
-  private returnReservation(session: Session, closeIfIdle: boolean): void {
-    session.opening--;
-    if (!closeIfIdle || session.opening || session.clients.size) return;
-    if (session.ended.signal.aborted) return;
-    this.dropSession(session);
-  }
-  private lost(session: Session): void {
-    session.ended.abort(new RelayConnectError("ECONNRESET"));
-    if (this.session === session) this.session = undefined;
-  }
-  private dropSession(session: Session): void {
-    this.lost(session);
-    session.transport.close({ closeCode: 0, reason: "cleanup" });
-    this.ownCleanup(
-      session.transport.closed.then(
-        () => {},
-        () => {},
-      ),
-    );
   }
   private ownCleanup(receipt: Promise<void>, terminal = true): void {
     const bounded = terminal ? deadline(receipt, DRAIN_MS) : receipt;
@@ -354,7 +374,4 @@ function browserFactory(
     serverCertificateHashes: options.serverCertificateHashes?.slice(),
   });
 }
-function reserve(session: Session): Session {
-  session.opening++;
-  return session;
-}
+function ignore(): void {}
