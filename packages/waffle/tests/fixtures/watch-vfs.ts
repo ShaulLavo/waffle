@@ -126,6 +126,21 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
 
 export type GuestWatches = ReturnType<typeof guestWatches>;
 
+/** A recursive watch over 50 new files with ~800-byte names: about 85 KB of records, more than one reply. */
+export function longQueue(h: GuestWatches) {
+  const deep = ["w", "x", "y", "z"].map((letter) => letter.repeat(200)).join("/");
+  h.fs.mkdirp(`/dir/${deep}`);
+  const id = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
+  const files = Array.from({ length: 50 }, (_, index) => `${deep}/f${index}`);
+  for (const file of files) h.write(`/dir/${file}`, 5);
+  // A new file reports its name appearing, then its content changing.
+  const expected = files.flatMap((name) => [
+    { type: RENAME, name },
+    { type: CHANGE, name },
+  ]);
+  return { id, expected };
+}
+
 /** Readiness neither calls the service nor writes guest memory or the commit counter. */
 export function expectReady(h: GuestWatches, value: number): void {
   const calls = { ...h.calls };

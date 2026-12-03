@@ -35,16 +35,21 @@ interface GuestWatchSub {
   endReported: boolean;
 }
 
-type SerializedGuestWatchBatch =
+/** One watch's batch: a WATCH_READ reply, and the body of a WATCH_DRAIN entry. */
+export type SerializedGuestWatchBatch =
   | { readonly kind: "events"; readonly events: readonly GuestWatchEvent[] }
   | { readonly kind: "overflow"; readonly events: readonly [] }
   | { readonly kind: "closed"; readonly events: readonly [] };
 
 /**
- * One watch's batch in a reply. WATCH_READ and WATCH_DRAIN both reply with a JSON array of
- * entries, so an event that fits one reply alone fits either, and both discard the same events.
+ * One watch's batch in a WATCH_DRAIN reply, a JSON array of entries. Kind "read" carries no
+ * events: the watch's next event fits only a WATCH_READ reply of its own, so the caller reads that
+ * watch by id. A drain never discards an event that WATCH_READ can deliver.
  */
-export type SerializedGuestWatchEntry = { readonly id: number } & SerializedGuestWatchBatch;
+export type SerializedGuestWatchEntry = { readonly id: number } & (
+  | SerializedGuestWatchBatch
+  | { readonly kind: "read"; readonly events: readonly [] }
+);
 
 interface SerializedGuestWatchDrain {
   /** Ready watches remain that did not fit this reply. */
@@ -52,11 +57,22 @@ interface SerializedGuestWatchDrain {
   readonly entries: readonly SerializedGuestWatchEntry[];
 }
 
-interface TakenWatchEntry {
-  readonly entry: SerializedGuestWatchEntry;
-  /** Encoded bytes of the entry. */
+interface TakenWatchBatch {
+  readonly batch: SerializedGuestWatchBatch;
+  /** Encoded bytes of the batch inside its frame, the frame included. */
   readonly bytes: number;
 }
+
+/** The next event fits only a WATCH_READ reply of its own. */
+const NEEDS_READ = "read";
+
+const jsonBytes = (value: unknown) => utf8Encoder.encode(JSON.stringify(value)).byteLength;
+/** WATCH_READ replies with one bare batch: `{"kind":"events","events":[…]}`. */
+const READ_REPLY_FRAME_BYTES = jsonBytes({ kind: "events", events: [] });
+/** The `[` and `]` around a WATCH_DRAIN reply's entries. */
+const DRAIN_REPLY_FRAME_BYTES = 2;
+/** "overflow" is the longest batch kind: two bytes more than "events" or "closed". */
+const LONGEST_KIND_EXTRA_BYTES = 2;
 
 interface ExportedFdToken {
   readonly ofd: CanonicalOfd;
@@ -67,7 +83,7 @@ interface ExportedFdToken {
 export class WasiExtRegistry {
   private readonly watches = new Map<number, GuestWatchSub>();
   /** Ready watches per opener lane, keyed by its control words; a released lane's set goes with it. */
-  private readyByLane = new WeakMap<Int32Array, Set<GuestWatchSub>>();
+  private readonly readyByLane = new WeakMap<Int32Array, Set<GuestWatchSub>>();
   private readonly exports = new Map<bigint, ExportedFdToken>();
   private nextWatchId = 1;
   private nextTransferId = 1n;
@@ -114,19 +130,24 @@ export class WasiExtRegistry {
   }
 
   /** Take the queued events that fit one reply; a remainder re-arms the watch cell. */
-  readWatch(pid: number, watchId: number): SerializedGuestWatchEntry {
+  readWatch(pid: number, watchId: number): SerializedGuestWatchBatch {
     const sub = this.watches.get(watchId);
     if (!sub || sub.pid !== pid) {
       throw new VfsErrnoError(Errno.EBADF, `Unknown watch id ${watchId}`);
     }
-    // A reply holding only this entry always has room for an event that is not discarded.
-    const { entry } = takeWatchEntry(sub, LANE_PAYLOAD_BYTES - WATCH_REPLY_FRAME_BYTES)!;
+    // A bare batch is the smallest reply: whatever it cannot carry overflows, so this always takes.
+    const { batch } = takeWatchBatch(
+      sub,
+      READ_REPLY_FRAME_BYTES,
+      LANE_PAYLOAD_BYTES,
+      LANE_PAYLOAD_BYTES,
+    ) as TakenWatchBatch;
     if (watchPending(sub)) {
       wakeWatchWaiters(sub.ctrl);
-      return entry;
+      return batch;
     }
     sub.ready.delete(sub);
-    return entry;
+    return batch;
   }
 
   /**
@@ -138,13 +159,21 @@ export class WasiExtRegistry {
     const entries: SerializedGuestWatchEntry[] = [];
     const ready = this.readyByLane.get(laneCtrl);
     if (!ready) return { more: false, entries };
-    let left = LANE_PAYLOAD_BYTES - WATCH_REPLY_FRAME_BYTES;
+    const alone = LANE_PAYLOAD_BYTES - DRAIN_REPLY_FRAME_BYTES;
+    let left = alone;
     for (const sub of ready) {
       const separator = entries.length > 0 ? 1 : 0;
-      const taken = takeWatchEntry(sub, left - separator);
+      const frame = jsonBytes({ id: sub.id, kind: "events", events: [] });
+      const taken = takeWatchBatch(sub, frame, left - separator, alone);
       if (!taken) return { more: true, entries };
+      if (taken === NEEDS_READ) {
+        // The watch stays ready until the caller's WATCH_READ takes the event.
+        left -= frame + separator;
+        entries.push({ id: sub.id, kind: NEEDS_READ, events: [] });
+        continue;
+      }
       left -= taken.bytes + separator;
-      entries.push(taken.entry);
+      entries.push({ id: sub.id, ...taken.batch });
       ready.delete(sub);
       if (!watchPending(sub)) continue;
       // The reply is full; requeue the remainder behind the other ready watches.
@@ -243,12 +272,7 @@ export class WasiExtRegistry {
 
   async closeAll(): Promise<void> {
     this.closed = true;
-    for (const sub of this.watches.values()) {
-      sub.closed = true;
-      sub.controller.abort();
-    }
-    this.watches.clear();
-    this.readyByLane = new WeakMap();
+    for (const sub of Array.from(this.watches.values())) this.forgetWatch(sub);
     const tokens = Array.from(this.exports.values());
     this.exports.clear();
     for (const token of tokens) {
@@ -334,65 +358,63 @@ function markOverflow(sub: GuestWatchSub): true {
   return true;
 }
 
-const jsonBytes = (value: unknown) => utf8Encoder.encode(JSON.stringify(value)).byteLength;
-/** The `[` and `]` around a reply's entries. */
-const WATCH_REPLY_FRAME_BYTES = 2;
-/** "overflow" is the longest batch kind: two bytes more than "events" or "closed". */
-const LONGEST_KIND_EXTRA_BYTES = 2;
-
 /**
- * Take what fits `budget` encoded bytes as one entry. Returns undefined, consuming nothing, when
- * it does not fit. An event that a reply holding only it cannot carry is discarded as an overflow,
- * decided from the event's exact encoded size.
+ * Take what fits `budget` bytes, `frame` included. Returns undefined, consuming nothing, when it
+ * does not fit, and NEEDS_READ when the next event exceeds `alone`, the room it has as the first
+ * entry of this kind of reply. An event that even a bare WATCH_READ batch cannot carry is
+ * discarded as an overflow, decided from its exact encoded size.
  */
-function takeWatchEntry(sub: GuestWatchSub, budget: number): TakenWatchEntry | undefined {
-  const frame = jsonBytes({ id: sub.id, kind: "events", events: [] });
+function takeWatchBatch(
+  sub: GuestWatchSub,
+  frame: number,
+  budget: number,
+  alone: number,
+): TakenWatchBatch | typeof NEEDS_READ | undefined {
   if (frame + LONGEST_KIND_EXTRA_BYTES > budget) return undefined;
   if (sub.overflowed) return overflowWatch(sub, frame);
-  if (sub.queue.length > 0) return takeWatchEvents(sub, frame, budget);
-  if (!sub.closed) return { entry: { id: sub.id, kind: "events", events: [] }, bytes: frame };
+  if (sub.queue.length > 0) return takeWatchEvents(sub, frame, budget, alone);
+  if (!sub.closed) return { batch: { kind: "events", events: [] }, bytes: frame };
   sub.endReported = true;
-  return { entry: { id: sub.id, kind: "closed", events: [] }, bytes: frame };
+  return { batch: { kind: "closed", events: [] }, bytes: frame };
 }
 
-function overflowWatch(sub: GuestWatchSub, frame: number): TakenWatchEntry {
+function overflowWatch(sub: GuestWatchSub, frame: number): TakenWatchBatch {
   sub.overflowed = false;
   sub.queue.length = 0;
-  return {
-    entry: { id: sub.id, kind: "overflow", events: [] },
-    bytes: frame + LONGEST_KIND_EXTRA_BYTES,
-  };
+  return { batch: { kind: "overflow", events: [] }, bytes: frame + LONGEST_KIND_EXTRA_BYTES };
 }
 
 function takeWatchEvents(
   sub: GuestWatchSub,
   frame: number,
   budget: number,
-): TakenWatchEntry | undefined {
+  alone: number,
+): TakenWatchBatch | typeof NEEDS_READ | undefined {
   const queue = sub.queue;
   let used = frame;
   let count = 0;
   for (; count < queue.length; count++) {
     const size = jsonBytes(queue[count]) + (count > 0 ? 1 : 0);
-    if (count === 0 && frame + size > LANE_PAYLOAD_BYTES - WATCH_REPLY_FRAME_BYTES) {
+    if (count === 0 && READ_REPLY_FRAME_BYTES + size > LANE_PAYLOAD_BYTES) {
       return overflowWatch(sub, frame);
     }
+    if (count === 0 && frame + size > alone) return NEEDS_READ;
     if (used + size > budget) break;
     used += size;
   }
   if (count === 0) return undefined;
-  return { entry: { id: sub.id, kind: "events", events: queue.splice(0, count) }, bytes: used };
+  return { batch: { kind: "events", events: queue.splice(0, count) }, bytes: used };
 }
 
-/** Reply with `entries` as a JSON array; callers keep it within the lane payload. */
-function finishEntries(
+/** Reply with `value` as JSON and `res`; callers keep it within the lane payload. */
+function finishJson(
   host: Phase2DispatchHost,
-  entries: readonly SerializedGuestWatchEntry[],
-  more: boolean,
+  value: unknown,
+  res: (length: number) => bigint,
 ): void {
-  const encoded = utf8Encoder.encode(JSON.stringify(entries));
+  const encoded = utf8Encoder.encode(JSON.stringify(value));
   host.getPayloadView().set(encoded, 0);
-  host.finishOk(more ? 1n : 0n, encoded.byteLength);
+  host.finishOk(res(encoded.byteLength), encoded.byteLength);
 }
 
 /** Dispatch Phase 5 extended WASI opcodes (watches, cross-process FD transfer, socket nodes). */
@@ -416,12 +438,12 @@ export async function dispatchWasiExtOp(
       return true;
     }
     case VfsOpcode.WATCH_READ: {
-      finishEntries(host, [ext.readWatch(pid, Number(req.arg0))], false);
+      finishJson(host, ext.readWatch(pid, Number(req.arg0)), (length) => BigInt(length));
       return true;
     }
     case VfsOpcode.WATCH_DRAIN: {
       const drained = ext.drainWatches(laneCtrl);
-      finishEntries(host, drained.entries, drained.more);
+      finishJson(host, drained.entries, () => (drained.more ? 1n : 0n));
       return true;
     }
     case VfsOpcode.WATCH_CLOSE: {

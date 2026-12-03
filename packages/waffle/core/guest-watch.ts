@@ -126,12 +126,9 @@ export class GuestWatchTable implements GuestWatchReadiness {
   }
 
   #allObserved(generation: number): boolean {
-    const drain = this.#useDrain();
-    // The service still holds ready records the last drain had no room for.
-    if (drain && this.#drainMore) return false;
     return (
       (this.#observedCount === this.#activeCount && this.#observedGen === generation) ||
-      (drain && this.#tableObserved === generation)
+      (this.#useDrain() && !this.#drainMore && this.#tableObserved === generation)
     );
   }
 
@@ -355,8 +352,8 @@ export class GuestWatchTable implements GuestWatchReadiness {
       throw error;
     }
     this.#drainMore = drained.more;
-    // A partial drain may have split a watch's records; until the drain completes, a scoped read
-    // of any watch in it asks the service instead of trusting the counter.
+    // A partial drain may have split a watch's records. Each watch in it stays unobserved, so it
+    // reads as ready until its own read reaches the service; that read observes it again.
     const observed = drained.more ? undefined : generation;
     for (let index = 0; index < drained.entries.length; index++) {
       const entry = drained.entries[index]!;

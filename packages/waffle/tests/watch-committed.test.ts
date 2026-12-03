@@ -19,6 +19,7 @@ import {
   RENAME,
   expectReady,
   guestWatches,
+  longQueue,
   settleWatches,
 } from "./fixtures/watch-vfs.js";
 import { TestVfs } from "./vfs-test-fs.js";
@@ -1071,21 +1072,6 @@ test("a drain larger than one reply continues until every ready watch is deliver
   for (const id of ids) expect(h.guest.close(id)).toBe(0);
 });
 
-/** A recursive watch over 50 new files with ~800-byte names: about 85 KB of records, more than one reply. */
-function longQueue(h: ReturnType<typeof harness>) {
-  const deep = ["w", "x", "y", "z"].map((letter) => letter.repeat(200)).join("/");
-  h.fs.mkdirp(`/dir/${deep}`);
-  const id = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
-  const files = Array.from({ length: 50 }, (_, index) => `${deep}/f${index}`);
-  for (const file of files) h.write(`/dir/${file}`, 5);
-  // A new file reports its name appearing, then its content changing.
-  const expected = files.flatMap((name) => [
-    { type: RENAME, name },
-    { type: CHANGE, name },
-  ]);
-  return { id, expected };
-}
-
 test("one watch whose queue exceeds a drain reply keeps its exact order across pages", () => {
   const h = harness();
   const other = h.guest.open(h.descriptor("/dir/sub")).id;
@@ -1126,9 +1112,9 @@ test("a watch split across drain replies stays ready and readable until its reco
   const rest = h.guest.drain(id);
   expect(rest).toMatchObject({ errno: 0, ended: false });
   expect(page.records.concat(rest.records)).toEqual(expected);
-  // Readiness may stay set until a drain confirms the service has nothing left.
-  expect(h.guest.next().errno).toBe(6);
+  // Scoped reads that reach EAGAIN leave nothing pending, without another drain.
   expectReady(h, 0);
+  expect(h.wasi.filesystemWatches?.pending()).toBe(false);
   expect(h.guest.close(id)).toBe(0);
 });
 
@@ -1168,7 +1154,7 @@ function controlFile(h: ReturnType<typeof harness>, deepest: number, escaped: nu
   return name;
 }
 
-test("read and drain both deliver an event that exactly fills a reply and discard one byte more", () => {
+test("an event that exactly fills a WATCH_READ reply arrives by read and drain; one byte more overflows", () => {
   const h = harness();
   const w = h.real;
   for (const [path, extra] of [
@@ -1178,17 +1164,13 @@ test("read and drain both deliver an event that exactly fills a reply and discar
     h.fs.mkdirp(path);
     const root = retained(h.fs, path);
     const deepest = controlTree(h, root);
-    let read = w.open(root, true);
-    let drained = w.open(root, true);
-    // Equal digit counts give both watches the same reply framing.
-    while (String(read).length !== String(drained).length) {
-      w.close(read);
-      read = drained;
-      drained = w.open(root, true);
-    }
-    // The only reply either path can carry it in: [{"id":N,"kind":"events","events":[EVENT]}],
-    // EVENT being {"type":"rename","id":"1","name":"…"}.
-    const frame = JSON.stringify([{ id: drained, kind: "events", events: [] }]).length;
+    const read = w.open(root, true);
+    const drained = w.open(root, true);
+    const other = w.open(retained(h.fs, "/dir"), false);
+    h.write("/dir/a", 6);
+    // WATCH_READ's reply is the bare batch {"kind":"events","events":[EVENT]}, EVENT being
+    // {"type":"rename","id":"1","name":"…"}: the same capacity as before drains existed.
+    const frame = JSON.stringify({ kind: "events", events: [] }).length;
     const eventFrame = JSON.stringify({ type: "rename", id: "1", name: "" }).length;
     const name = controlFile(h, deepest, 65_536 - frame - eventFrame + extra);
     settleWatches(w);
@@ -1199,8 +1181,15 @@ test("read and drain both deliver an event that exactly fills a reply and discar
     expect(w.read(read)).toMatchObject(expected);
     const result = w.drain!();
     expect(result.more).toBe(false);
-    expect(result.entries).toEqual([{ id: drained, batch: expect.objectContaining(expected) }]);
-    w.close(read);
-    w.close(drained);
+    expect(result.entries).toEqual([
+      {
+        id: other,
+        batch: { kind: "events", events: [expect.objectContaining({ type: "change", name: "a" })] },
+      },
+      { id: drained, batch: expect.objectContaining(expected) },
+    ]);
+    // Delivered or discarded, nothing is left behind for a later drain.
+    expect(w.drain!()).toEqual({ more: false, entries: [] });
+    for (const id of [read, drained, other]) w.close(id);
   }
 });
