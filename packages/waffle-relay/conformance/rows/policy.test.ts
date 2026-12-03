@@ -288,6 +288,71 @@ row(
 );
 
 row(
+  "g3.issuer-token-limit",
+  "issuer: a token that just fits the open header is issued and opens; a larger one is refused",
+  async (context) => {
+    const destination = await target(echo);
+    // Equal-length names, so every granted destination frames the token the same way.
+    const names = Array.from(
+      { length: 120 },
+      (_, index) => `n${String(index).padStart(3, "0")}-${"x".repeat(58)}.conformance.test`,
+    );
+    const scope = names.map((host) => ({ host, port: 9000 }));
+    const server = await launch({
+      destinations: names.map((name) => destination.destination(name)),
+      issuer: { ttlSeconds: 60, destinations: scope },
+    });
+    context.carrier("websocket");
+    const limit = 8192;
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    // The open header a client sends with this token, at the widest window.
+    const header = (token: string, host: string) =>
+      Buffer.byteLength(JSON.stringify({ v: 1, token, host, port: 9000, window: 262144 }));
+    const size = (sub: string, dst: typeof scope) =>
+      header(mint(server.secret, { exp, sub, dst }), dst[0]!.host);
+    // The widest scope that fits with a one-character subject, then the longest subject that fits.
+    let count = 1;
+    while (count < scope.length && size("s", scope.slice(0, count + 1)) <= limit) count++;
+    const dst = scope.slice(0, count);
+    let sub = "s";
+    while (sub.length <= 128 && size(`${sub}s`, dst) <= limit) sub += "s";
+    context.evidence("boundary", { count, sub: sub.length, header: size(sub, dst) });
+    expect(count).toBeLessThan(scope.length);
+    expect(sub.length).toBeLessThanOrEqual(128);
+    const issue = async (body: { sub: string; dst: typeof scope }) => {
+      const response = await fetch(new URL("v1/tcp/token", server.endpoint), {
+        method: "POST",
+        headers: {
+          origin: server.origin,
+          authorization: `Bearer ${server.issuerCredential!}`,
+        },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, string> };
+    };
+    const fits = await issue({ sub, dst });
+    expect(fits.status).toBe(200);
+    expect(header(fits.body.token!, dst[0]!.host)).toBeLessThanOrEqual(limit);
+    const opened = await open(server, dst.at(-1)!, { token: fits.body.token! });
+    expect(opened.ok).toBe(true);
+    if (opened.ok) {
+      opened.stream.fin();
+      expect((await opened.stream.close()).code).toBe(1000);
+    }
+    const refused = {
+      longerSubject: await issue({ sub: `${sub}s`, dst }),
+      widerScope: await issue({ sub: "s", dst: scope.slice(0, count + 1) }),
+    };
+    expect(refused).toEqual({
+      longerSubject: { status: 401, body: { code: "limit" } },
+      widerScope: { status: 401, body: { code: "limit" } },
+    });
+    await expectClean(server, [destination]);
+    await server.stop();
+  },
+);
+
+row(
   "g3.discovery-and-health",
   "health, readiness and WebSocket-only discovery",
   async (context) => {

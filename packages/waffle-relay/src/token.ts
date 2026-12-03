@@ -59,13 +59,16 @@ export async function mintRelayToken(
   );
   return `v1.${payload}.${base64url(new Uint8Array(signature))}`;
 }
+/** The verifier's limit on a token's length, in UTF-16 code units. */
+export const MAX_TOKEN_LENGTH = 8192;
+
 export async function verifyRelayToken(
   key: CryptoKey,
   token: string,
   now = Math.floor(Date.now() / 1000),
 ): Promise<RelayTokenClaims> {
   try {
-    if (token.length > 8192) throw new TcpFailure("relay-auth");
+    if (token.length > MAX_TOKEN_LENGTH) throw new TcpFailure("relay-auth");
     const parts = token.split(".");
     const payload = parts[1],
       signature = parts[2];

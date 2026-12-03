@@ -16,7 +16,7 @@ use crate::destination::{Target, canonical_destination, canonical_origin};
 use crate::error::TcpErrorCode;
 use crate::js;
 use crate::policy::Policy;
-use crate::protocol::SESSION_PATH;
+use crate::protocol::{MAX_WINDOW, SESSION_PATH};
 use crate::token;
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,10 +101,25 @@ async fn route(
     let now = unix_seconds();
     let claims = json!({ "exp": now + i64::from(issuer.ttl_seconds), "sub": sub, "dst": dst });
     let minted = token::mint(&policy.key, &claims, now).map_err(|_| TcpErrorCode::RelayAuth)?;
+    if !usable(&minted, &dst, policy.limits.max_open_bytes as usize) {
+        return Err(TcpErrorCode::Limit.into());
+    }
     if revoked() {
         return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
     }
     Ok(json(StatusCode::OK, &json!({ "token": minted })))
+}
+
+/// A token the relay would accept: within the verifier's length limit, and inside an open header
+/// of at most `max_open` bytes for every granted destination at the widest window.
+fn usable(token: &str, dst: &[Target], max_open: usize) -> bool {
+    js::length(token) <= token::MAX_TOKEN_LENGTH
+        && dst.iter().all(|target| open_header(token, target).len() <= max_open)
+}
+
+fn open_header(token: &str, target: &Target) -> String {
+    json!({ "v": 1, "token": token, "host": target.host, "port": target.port, "window": MAX_WINDOW })
+        .to_string()
 }
 
 fn preflight() -> Response<Full<Bytes>> {
@@ -208,6 +223,25 @@ mod tests {
         assert_eq!(check_credential(&credential, &credential), Ok(()));
         assert!(check_credential(&"d".repeat(32), &credential).is_err());
         assert!(check_credential(&"c".repeat(4097), &credential).is_err());
+    }
+
+    #[test]
+    fn a_minted_token_must_fit_the_verifier_and_the_open_header() {
+        let target = |host: &str| Target {
+            host: host.into(),
+            port: 5432,
+        };
+        let token = |length: usize| format!("v1.{}", "a".repeat(length - 3));
+        // The header around the token, the host and the port is exactly this long.
+        let frame = open_header(&token(10), &target("db.example")).len() - 10;
+        let fits = token(8192 - frame);
+        assert!(usable(&fits, &[target("db.example")], 8192));
+        assert!(crate::protocol::parse_open(&open_header(&fits, &target("db.example")), 8192).is_ok());
+        assert!(!usable(&fits, &[target("db.example"), target("db2.example")], 8192));
+        assert!(!usable(&token(8193 - frame), &[target("db.example")], 8192));
+        // The verifier's own limit applies with no destination to frame it.
+        assert!(usable(&token(8192), &[], 8192));
+        assert!(!usable(&token(8193), &[], 8192));
     }
 
     #[test]
