@@ -58,9 +58,14 @@ Each catalog row carries `metadata`, a JSON object the app defines, and `metadat
 starts at 1 and grows with every write. A landing page reads both from `list()` without mounting
 any disk. `create({ name, metadata })` sets the first value and `setMetadata(id, data)` replaces it.
 The last write wins; pass `{ ifVersion }` to write only over the version you read, which otherwise
-fails `ESTALE`. Waffle stores a copy of plain JSON values only: `undefined`, functions, non-finite
-numbers and class instances fail `EINVAL`, and more than `MAX_WORKSPACE_METADATA_BYTES` (4 KiB) of
-UTF-8 JSON fails `EFBIG`. Removing the workspace removes its metadata too.
+fails `ESTALE`. Waffle stores a copy of values JSON carries exactly, read once from plain objects'
+and arrays' own data properties. `undefined`, functions, non-finite numbers, `-0`, sparse arrays,
+getters, symbol keys and class instances fail `EINVAL`. More than `MAX_WORKSPACE_METADATA_BYTES`
+(4 KiB) of UTF-8 JSON, or nesting deeper than 64 levels, fails `EFBIG`. A write fails `ENOSPC`
+when storage is full and `EIO` on other storage failures. Removing the workspace removes its
+metadata too. A workspace created before metadata existed reads as `{}` at version 1. Archives
+carry the disk, not the catalog row: `import` starts the new workspace at `{}`, so keep any app
+data you need separately.
 
 ```ts
 const info = await workspaces.create({ name: "notes", metadata: { title: "Notes" } });
@@ -75,7 +80,10 @@ take, and reads the catalog row while holding it. It mounts the existing volume 
 row records and never formats one: only `create` and `import` format storage. A removed id, an id
 the catalog never issued, and an id still being created fail with `ENOENT`, so a stale route
 cannot bring a deleted workspace back empty. A named root (`filesystem.name`) outside the catalog
-is formatted on first use, unless its name is a removed catalog id.
+is formatted on first use, unless its name is a removed catalog id. A catalog that cannot be read
+fails the mount with `EIO`, or `EACCES` where the browser denies storage, never `ENOENT`. A named
+root whose name is a catalog id opens on the row's backend, and the page stops its OPFS I/O Worker
+when that backend is IndexedDB.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

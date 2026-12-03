@@ -1,49 +1,113 @@
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { WorkspaceMetadata } from "./types.js";
+import type { JsonValue, WorkspaceMetadata } from "./types.js";
 
 /** The most UTF-8 bytes a workspace's metadata may take as JSON. */
 export const MAX_WORKSPACE_METADATA_BYTES = 4096;
+/** The deepest nesting of objects and arrays a workspace's metadata may hold. */
+const MAX_DEPTH = 64;
 
 const invalid = (message: string): VfsErrnoError => new VfsErrnoError(Errno.EINVAL, message);
 const tooLarge = (): VfsErrnoError =>
   new VfsErrnoError(
     Errno.EFBIG,
-    `Workspace metadata exceeds ${MAX_WORKSPACE_METADATA_BYTES} bytes of JSON`,
+    `Workspace metadata exceeds ${MAX_WORKSPACE_METADATA_BYTES} bytes of JSON or ${MAX_DEPTH} levels`,
   );
 
-function isPlainObject(value: object): boolean {
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+const encoder = new TextEncoder();
+
+/** The JSON bytes left before the limit; every value charges what it adds to the JSON text. */
+class Budget {
+  private left = MAX_WORKSPACE_METADATA_BYTES;
+
+  charge(bytes: number): void {
+    this.left -= bytes;
+    if (this.left < 0) throw tooLarge();
+  }
+
+  /** A JSON string's UTF-8 bytes. Each UTF-16 unit takes at least one, so a longer one fails first. */
+  chargeString(text: string): void {
+    if (text.length > this.left) throw tooLarge();
+    this.charge(encoder.encode(JSON.stringify(text)).byteLength);
+  }
 }
 
-/** The values nested in one JSON value. Anything JSON cannot carry exactly fails `EINVAL`. */
-function jsonChildren(value: unknown): readonly unknown[] {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return [];
-  if (typeof value === "number") {
-    if (Number.isFinite(value)) return [];
-    throw invalid("Workspace metadata numbers must be finite");
+/** The value of `owner`'s own enumerable data property `key`; anything else fails `EINVAL`. */
+function dataProperty(owner: object, key: PropertyKey): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+  if (!descriptor) throw invalid("Workspace metadata arrays must not have holes");
+  if (!("value" in descriptor) || !descriptor.enumerable) {
+    throw invalid("Workspace metadata may hold only plain enumerable data properties");
   }
-  if (typeof value !== "object") throw invalid(`Workspace metadata cannot hold a ${typeof value}`);
-  if (Array.isArray(value)) return Array.from(value, (item: unknown) => item);
-  if (!isPlainObject(value)) throw invalid("Workspace metadata objects must be plain objects");
-  return Object.values(value);
+  return descriptor.value as unknown;
+}
+
+function copyArray(value: readonly unknown[], depth: number, budget: Budget): JsonValue[] {
+  if (Object.getPrototypeOf(value) !== Array.prototype) {
+    throw invalid("Workspace metadata arrays must be plain arrays");
+  }
+  const { length } = value;
+  // Brackets and commas, charged before anything walks a huge array.
+  budget.charge(2 + Math.max(0, length - 1));
+  if (Reflect.ownKeys(value).length !== length + 1) {
+    throw invalid("Workspace metadata arrays must hold only their elements");
+  }
+  return Array.from({ length }, (_, index) => copyValue(dataProperty(value, index), depth, budget));
+}
+
+function copyObject(value: object, depth: number, budget: Budget): WorkspaceMetadata {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw invalid("Workspace metadata objects must be plain objects");
+  }
+  const keys = Reflect.ownKeys(value);
+  budget.charge(2 + Math.max(0, keys.length - 1));
+  const copy: Record<string, JsonValue> = {};
+  for (const key of keys) {
+    if (typeof key !== "string") throw invalid("Workspace metadata keys must be strings");
+    budget.chargeString(key);
+    budget.charge(1);
+    copy[key] = copyValue(dataProperty(value, key), depth, budget);
+  }
+  return copy;
+}
+
+function copyNumber(value: number, budget: Budget): number {
+  if (!Number.isFinite(value) || Object.is(value, -0)) {
+    throw invalid("Workspace metadata numbers must be finite and not -0");
+  }
+  budget.charge(String(value).length);
+  return value;
 }
 
 /**
- * A detached copy of `metadata` once it is checked to be a plain JSON object within the size
- * bound. Every JSON value takes at least one byte, so the walk stops after the byte bound's
- * worth of values, which also ends a cyclic one.
+ * A detached copy of one JSON value, read once from its own data properties. A value JSON cannot
+ * carry exactly fails `EINVAL`; one past the byte or depth bound fails `EFBIG` as soon as the walk
+ * reaches the bound, before anything serializes it.
  */
+function copyValue(value: unknown, depth: number, budget: Budget): JsonValue {
+  if (value === null) {
+    budget.charge(4);
+    return null;
+  }
+  if (typeof value === "boolean") {
+    budget.charge(value ? 4 : 5);
+    return value;
+  }
+  if (typeof value === "number") return copyNumber(value, budget);
+  if (typeof value === "string") {
+    budget.chargeString(value);
+    return value;
+  }
+  if (typeof value !== "object") throw invalid(`Workspace metadata cannot hold a ${typeof value}`);
+  if (depth >= MAX_DEPTH) throw tooLarge();
+  if (Array.isArray(value)) return copyArray(value, depth + 1, budget);
+  return copyObject(value, depth + 1, budget);
+}
+
+/** A detached copy of `metadata` once it is checked to be a plain JSON object within the bounds. */
 export function checkedWorkspaceMetadata(metadata: unknown): WorkspaceMetadata {
   if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
     throw invalid("Workspace metadata must be a JSON object");
   }
-  const pending: unknown[] = [metadata];
-  for (let visited = 0; pending.length > 0; visited++) {
-    if (visited >= MAX_WORKSPACE_METADATA_BYTES) throw tooLarge();
-    for (const child of jsonChildren(pending.pop())) pending.push(child);
-  }
-  const text = JSON.stringify(metadata);
-  if (new TextEncoder().encode(text).byteLength > MAX_WORKSPACE_METADATA_BYTES) throw tooLarge();
-  return JSON.parse(text) as WorkspaceMetadata;
+  return copyObject(metadata, 1, new Budget());
 }
