@@ -1,11 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { BLOCK_SIZE, Errno, VfsEngine } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { DiskfsOpenOptions } from "../vfs/diskfs/engine.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
 import type { BlockAddress } from "../vfs/diskfs/format.js";
 import { gcGrowthGoals, ReadEpochs, type GcPacerOptions } from "../vfs/diskfs/gc-pacer.js";
-import { DiskfsGcSchedule, type DiskfsGcScheduleHost } from "../vfs/diskfs/gc-schedule.js";
+import type { DiskfsGcSchedule, DiskfsGcScheduleHost } from "../vfs/diskfs/gc-schedule.js";
+
+// Above every `eventually` cap: a stuck checkpoint fails inside its test, so the test's own
+// cleanup runs before the next test starts.
+setDefaultTimeout(30_000);
 
 type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>;
 
@@ -600,8 +604,37 @@ function dueCollection(driver: DiskfsDriver): string | undefined {
   return internals.gcSchedule.pacer.due;
 }
 
-function barrierInFlight(schedule: DiskfsGcSchedule): boolean {
-  return (schedule as unknown as { host: DiskfsGcScheduleHost }).host.barrierInFlight();
+/** Record, at each ENOSPC retry of this volume, whether a root barrier was in flight. */
+function recordRetries(driver: DiskfsDriver): boolean[] {
+  const schedule = (driver as unknown as { gcSchedule: DiskfsGcSchedule }).gcSchedule;
+  const host = (schedule as unknown as { host: DiskfsGcScheduleHost }).host;
+  const collectBeforeRetry = schedule.collectBeforeRetry.bind(schedule);
+  const retries: boolean[] = [];
+  schedule.collectBeforeRetry = (error) => {
+    retries.push(host.barrierInFlight());
+    return collectBeforeRetry(error);
+  };
+  return retries;
+}
+
+/**
+ * Hold root publications while a test checks what happens behind the barrier. `cleanup` opens
+ * the gate, settles the work left in flight and releases the volume, whether the test passed.
+ */
+function holdBarrier(disk: GatedBarrierDisk, driver: DiskfsDriver) {
+  const gate = Promise.withResolvers<void>();
+  const open = () => {
+    disk.gate = undefined;
+    gate.resolve();
+  };
+  const inFlight: Promise<unknown>[] = [];
+  disk.gate = gate.promise;
+  const cleanup = async () => {
+    open();
+    await Promise.allSettled(inFlight);
+    await driver.release().catch(() => undefined);
+  };
+  return { open, inFlight, cleanup };
 }
 
 describe("diskfs GC pacing with commit barriers in flight", () => {
@@ -611,75 +644,70 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
     // collection comes due only once the epoch is clean and the barrier is held.
     const { driver, root } = await mount(disk, { idleMs: 1_000 });
     for (let generation = 0; generation < 3; generation++) await churn(root, generation);
-    const gate = Promise.withResolvers<void>();
+    const { open, inFlight, cleanup } = holdBarrier(disk, driver);
     try {
-      disk.gate = gate.promise;
       await writeFile(root, "marker.bin", fill(4, 1));
       const synced = root.sync();
+      inFlight.push(synced);
       await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
       // Checkpoint: due with a clean working epoch, held back only by the barrier.
       await eventually(() => dueCollection(driver) === "quiet", "the quiet collection to come due");
       expect(driver.freeBlockCount).toBe(0n);
-      disk.gate = undefined;
-      gate.resolve();
+      open();
       await synced;
       // No sync or mutation follows: only the landing itself can start the collection.
       await eventually(
         () => driver.freeBlockCount >= LIVE_BLOCKS,
         "the collection the landing starts",
       );
+      await expectLive(root, 2);
+      expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
     } finally {
-      disk.gate = undefined;
-      gate.resolve();
+      await cleanup();
     }
-    await expectLive(root, 2);
-    expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
-    await driver.release();
   });
 
   test("a due collection never holds the commit chain on a root barrier, and runs once it lands", async () => {
     const disk = new GatedBarrierDisk();
     const { driver, root } = await mount(disk, { idleMs: 50 });
     for (let generation = 0; generation < 3; generation++) await churn(root, generation);
-    // Freeze a commit and hold its barrier past the idle period: the quiet collection comes due.
-    const gate = Promise.withResolvers<void>();
-    disk.gate = gate.promise;
-    await writeFile(root, "marker.bin", fill(4, 1));
-    const synced = root.sync();
-    await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // Mutations still run: nothing waits on the chain for the held barrier.
-    await root.mkdir("still-writable");
-    expect(driver.freeBlockCount).toBe(0n);
-    disk.gate = undefined;
-    gate.resolve();
-    await synced;
-    await root.sync();
-    await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the collection after landing");
-    await expectLive(root, 2);
-    expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
-    await driver.release();
+    const { open, inFlight, cleanup } = holdBarrier(disk, driver);
+    try {
+      // Freeze a commit and hold its barrier past the idle period: the quiet collection comes due.
+      await writeFile(root, "marker.bin", fill(4, 1));
+      const synced = root.sync();
+      inFlight.push(synced);
+      await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Mutations still run: nothing waits on the chain for the held barrier.
+      await root.mkdir("still-writable");
+      expect(driver.freeBlockCount).toBe(0n);
+      open();
+      await synced;
+      await root.sync();
+      await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the collection after landing");
+      await expectLive(root, 2);
+      expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
+    } finally {
+      await cleanup();
+    }
   });
 
   test("an ENOSPC retry waits for a barrier in flight instead of failing", async () => {
     const disk = new GatedBarrierDisk();
     const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, { maxBlocks: 1600n });
     await fillMixedSizeVolume(root);
-    const retriesBehindBarrier: boolean[] = [];
-    const collectBeforeRetry = DiskfsGcSchedule.prototype.collectBeforeRetry;
-    DiskfsGcSchedule.prototype.collectBeforeRetry = function (error: unknown) {
-      retriesBehindBarrier.push(barrierInFlight(this));
-      return collectBeforeRetry.call(this, error);
-    };
-    const gate = Promise.withResolvers<void>();
+    const retriesBehindBarrier = recordRetries(driver);
+    const { open, inFlight, cleanup } = holdBarrier(disk, driver);
     try {
       // A clean working epoch with the previous commit's barrier still in flight.
-      disk.gate = gate.promise;
       await writeFile(root, "marker.bin", fill(4, 2));
       const synced = root.sync();
+      inFlight.push(synced);
       await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
       let settled = false;
       const write = overwriteInPlace(root, "big.bin", fill(650, 0x7e));
+      inFlight.push(write);
       const markSettled = () => {
         settled = true;
       };
@@ -689,21 +717,17 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
       expect(retriesBehindBarrier).toEqual([true]);
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(settled).toBe(false);
-      disk.gate = undefined;
-      gate.resolve();
+      open();
       await synced;
       await write;
+      await root.sync();
+      expect((await root.readFile("big.bin", { maxBytes: 650 * BLOCK_SIZE })).bytes).toEqual(
+        fill(650, 0x7e),
+      );
+      expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 2));
     } finally {
-      DiskfsGcSchedule.prototype.collectBeforeRetry = collectBeforeRetry;
-      disk.gate = undefined;
-      gate.resolve();
+      await cleanup();
     }
-    await root.sync();
-    expect((await root.readFile("big.bin", { maxBytes: 650 * BLOCK_SIZE })).bytes).toEqual(
-      fill(650, 0x7e),
-    );
-    expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 2));
-    await driver.release();
   });
 });
 
