@@ -22,7 +22,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -226,10 +226,21 @@ pub fn budget(policy: &Policy) -> Budget {
     }
 }
 
+/// Connections the kernel queues before they are accepted, clamped by `net.core.somaxconn`. The
+/// Rust standard library's 128 overflows in an open burst, and every dropped SYN costs its client a
+/// one-second retransmit; Node listens with 511.
+const LISTEN_BACKLOG: u32 = 1024;
+
 async fn bind(address: SocketAddr) -> Result<TcpListener, String> {
-    TcpListener::bind(address)
-        .await
-        .map_err(|error| format!("cannot listen on {address}: {}", error.kind()))
+    let failed = |error: std::io::Error| format!("cannot listen on {address}: {}", error.kind());
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(failed)?;
+    socket.set_reuseaddr(true).map_err(failed)?;
+    socket.bind(address).map_err(failed)?;
+    socket.listen(LISTEN_BACKLOG).map_err(failed)
 }
 
 /// Accepts on an optional listener; a missing listener never yields.
@@ -411,6 +422,23 @@ mod tests {
                 + budget.dns_lookups * budget.dns_bytes
                 + budget.log_events * budget.log_event_bytes
         );
+    }
+
+    /// An open burst larger than the standard library's backlog of 128 connects without anyone
+    /// accepting. Nothing drains the queue, so a connect whose SYN was dropped never completes.
+    #[tokio::test]
+    async fn the_listener_queues_an_open_burst() {
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connects = (0..300)
+            .map(|_| tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(address)));
+        let results = futures_util::future::join_all(connects).await;
+        let connected = results
+            .iter()
+            .filter(|result| matches!(result, Ok(Ok(_))))
+            .count();
+        assert_eq!(connected, 300);
+        drop(listener);
     }
 
     #[tokio::test]
