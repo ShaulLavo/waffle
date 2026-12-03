@@ -3,7 +3,7 @@ import type { RetainedDirRef, VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
 import { ROOT_CALLER, type BytePath, type CallerContext } from "../types.js";
-import { CanonicalOfd, ProcessFdTable } from "./ofd.js";
+import { ProcessFdTable } from "./ofd.js";
 import { KernelPtyManager } from "./pty.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
@@ -20,7 +20,6 @@ export interface KernelProcessState {
   comm: string;
   cmdline: Uint8Array;
   exePath: Uint8Array;
-  resourceOfd: CanonicalOfd | undefined;
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
   cttyPtyId: number | undefined;
@@ -119,7 +118,6 @@ export class KernelProcessTable {
       comm: options.comm ?? "waffle-proc",
       cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
       exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
-      resourceOfd: undefined,
       caller,
       cwdRef: undefined,
       cttyPtyId: options.cttyPtyId,
@@ -351,7 +349,6 @@ export class KernelProcessTable {
         comm: parent.comm,
         cmdline: new Uint8Array(parent.cmdline),
         exePath: new Uint8Array(parent.exePath),
-        resourceOfd: parent.resourceOfd,
         caller: childCaller,
         cwdRef: childCwd,
         cttyPtyId: parent.cttyPtyId,
@@ -369,9 +366,8 @@ export class KernelProcessTable {
   }
 
   /**
-   * K7 `exec()`: atomically reserve optional resource FD against the post-CLOEXEC table,
-   * detach `FD_CLOEXEC` and prior resource preopen (by OFD identity), install the new resource FD,
-   * bump `procfs` generation, and swap image binding/lease synchronously BEFORE any `await`.
+   * K7 `exec()`: detach every `FD_CLOEXEC` descriptor, bump the `procfs` generation and swap
+   * process metadata synchronously BEFORE any `await`, then release the detached descriptors.
    */
   async execProcess(
     pid: number,
@@ -379,39 +375,23 @@ export class KernelProcessTable {
       readonly comm: string;
       readonly cmdline: readonly string[];
       readonly exePath: BytePath;
-      readonly resourceOfd?: CanonicalOfd;
-      readonly resourceMinFd?: number;
-      readonly resourceRights?: bigint;
     },
-  ): Promise<number | undefined> {
+  ): Promise<void> {
     const proc = this.requireProcess(pid);
     // Validate & encode all incoming metadata BEFORE mutating FDs or process state!
     const nextCmdline = encodeCmdline(next.cmdline);
     const nextExePath = encodeBytePath(next.exePath);
-    const { detached, installedFd } = proc.fds.commitExecFds({
-      ...(proc.resourceOfd ? { removeOfd: proc.resourceOfd } : {}),
-      ...(next.resourceOfd
-        ? {
-            installResource: {
-              ofd: next.resourceOfd,
-              minFd: next.resourceMinFd ?? 3,
-              rights: next.resourceRights ?? 0n,
-            },
-          }
-        : {}),
-    });
+    const detached = proc.fds.detachCloexec();
     proc.generation = this.nextGeneration++;
     proc.comm = next.comm;
     proc.cmdline = nextCmdline;
     proc.exePath = nextExePath;
-    proc.resourceOfd = next.resourceOfd;
     await proc.fds.releaseDetachedEntries(detached);
-    return installedFd;
   }
 
   /**
-   * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs, clear
-   * image/resource state, and release session controlling-terminal ownership when the last
+   * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs,
+   * and release session controlling-terminal ownership when the last
    * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
   async exitProcess(pid: number): Promise<void> {
@@ -430,7 +410,6 @@ export class KernelProcessTable {
     proc.threadCancels.clear();
     const cwdRef = proc.cwdRef;
     proc.cwdRef = undefined;
-    proc.resourceOfd = undefined;
     if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
     for (const entry of detachedFds) {
       await entry.ofd.drop();

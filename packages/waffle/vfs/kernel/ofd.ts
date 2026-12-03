@@ -648,65 +648,14 @@ export class ProcessFdTable {
     return child;
   }
 
-  /**
-   * Synchronously commit `exec()` descriptor table changes all-or-nothing:
-   * checks post-CLOEXEC capacity and reserves `installResource` BEFORE mutating any slot,
-   * removes `FD_CLOEXEC` entries and any exact prior `removeOfd` match (by OFD identity, never
-   * FD number), installs the optional new resource OFD, and returns detached entries for async drop.
-   */
-  commitExecFds(options?: {
-    readonly removeOfd?: CanonicalOfd;
-    readonly installResource?: {
-      readonly ofd: CanonicalOfd;
-      readonly minFd: number;
-      readonly rights: bigint;
-    };
-  }): { readonly detached: ProcessFdEntry[]; readonly installedFd: number | undefined } {
-    const toDetach: ProcessFdEntry[] = [];
-    const detachingFds = new Set<number>();
-    for (const entry of this.entries.values()) {
-      const isPriorResource = options?.removeOfd !== undefined && entry.ofd === options.removeOfd;
-      if (!entry.cloexec && !isPriorResource) continue;
-      toDetach.push(entry);
-      detachingFds.add(entry.fd);
-    }
-    let installedFd: number | undefined;
-    if (options?.installResource) {
-      const postCount = this.entries.size - toDetach.length + this.reserved.size;
-      if (postCount >= MAX_OPEN_FDS_PER_PROCESS) {
-        throw new VfsErrnoError(
-          Errno.EMFILE,
-          "No descriptor slot available for exec resource root",
-        );
-      }
-      let fd = options.installResource.minFd;
-      while (
-        fd < MAX_OPEN_FDS_PER_PROCESS &&
-        (this.reserved.has(fd) || (this.entries.has(fd) && !detachingFds.has(fd)))
-      ) {
-        fd++;
-      }
-      if (fd >= MAX_OPEN_FDS_PER_PROCESS) {
-        throw new VfsErrnoError(Errno.EMFILE, "No descriptor slot >= minFd for exec resource root");
-      }
-      installedFd = fd;
-    }
-    for (const entry of toDetach) {
-      this.entries.delete(entry.fd);
-    }
-    if (options?.installResource && installedFd !== undefined) {
-      this.entries.set(installedFd, {
-        fd: installedFd,
-        slotId: allocateFdSlotId(),
-        ofd: options.installResource.ofd,
-        cloexec: false,
-        rights: options.installResource.rights,
-      });
-    }
-    return { detached: toDetach, installedFd };
+  /** Synchronously detach every `FD_CLOEXEC` entry for `exec()`; release them with `releaseDetachedEntries`. */
+  detachCloexec(): ProcessFdEntry[] {
+    const detached = Array.from(this.entries.values()).filter((entry) => entry.cloexec);
+    for (const entry of detached) this.entries.delete(entry.fd);
+    return detached;
   }
 
-  /** Release entries detached by `commitExecFds()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
+  /** Release entries detached by `detachCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
   async releaseDetachedEntries(entries: readonly ProcessFdEntry[]): Promise<void> {
     // Pass 1: cancel waiters for the entire detached batch BEFORE any POSIX lock release can wake them!
     for (const entry of entries) {
