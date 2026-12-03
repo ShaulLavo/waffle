@@ -38,7 +38,7 @@ export interface CloseResult {
   readonly at: number;
 }
 
-const sockets = new Tracked<WebSocket>("socket", (ws) => ws.terminate());
+const sockets = new Tracked<WebSocket>("socket");
 
 export function wsUrl(server: RunningServer): string {
   return server.endpoint.replace(/^http/, "ws") + "v1/tcp";

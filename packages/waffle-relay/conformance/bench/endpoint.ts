@@ -19,6 +19,7 @@
 import { createServer, type Socket } from "node:net";
 import type { HasherMessage } from "./hasher.ts";
 import { BLOCK, FRAME, benchBlock, benchFrame, processCpu } from "./stream.ts";
+import { describe } from "../support/describe.ts";
 
 const [role, mode, ...rest] = process.argv.slice(2);
 const now = () => performance.timeOrigin + performance.now();
@@ -287,7 +288,7 @@ if (role === "target" && mode === "sink") sink(Number(rest[0] ?? 0));
 else if (role === "target" && mode === "push") push(Number(rest[0]), Number(rest[1]));
 else if (role === "client")
   client().catch((error) => {
-    emit({ event: "error", error: String(error) });
+    emit({ event: "error", error: describe(error) });
     process.exit(1);
   });
 else throw new TypeError(`unknown endpoint ${role} ${mode}`);

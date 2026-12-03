@@ -1,16 +1,16 @@
 // Which row owns a resource. A row's body runs inside its owner scope, so every server, target,
 // socket, child process and cleanup it creates is recorded against that row, wherever in the
 // helpers it is created. Teardown takes only its own row's resources. Code of a row that keeps
-// running after the row ended creates nothing that outlives it: creators refuse before allocating
-// (`refuseLate`), anything allocated anyway is destroyed at once, the arrival is reported to the
-// row that made it (support/rows.ts decides what that costs), and the creating call throws.
+// running after the row ended is an anomaly: creators refuse before allocating (`refuseLate`),
+// anything allocated anyway stays tracked for the run's teardown, the arrival is reported to the
+// row's owner (support/rows.ts ends the run) and the creating call throws.
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export interface Owner {
   readonly id: string;
   /** Set when the row's teardown starts. */
   closed: boolean;
-  /** Called for each resource created after `closed`. */
+  /** Called for each resource created after `closed`. Ends the run. */
   late(what: string): void;
 }
 
@@ -49,11 +49,9 @@ export function abortCleanups(): (() => unknown)[] {
 export class Tracked<T> {
   readonly #entries = new Map<T, Owner | undefined>();
   readonly #kind: string;
-  readonly #destroy: (value: T) => unknown;
 
-  constructor(kind: string, destroy: (value: T) => unknown) {
+  constructor(kind: string) {
     this.#kind = kind;
-    this.#destroy = destroy;
   }
 
   add(value: T): void {
@@ -62,10 +60,9 @@ export class Tracked<T> {
       this.#entries.set(value, owner);
       return;
     }
+    // Kept, so the run's teardown destroys it.
+    this.#entries.set(value, owner);
     owner.late(`${this.#kind} created after the row ended`);
-    void Promise.resolve()
-      .then(() => this.#destroy(value))
-      .catch(() => {});
     throw new Error(`row ${owner.id}: ${this.#kind} created after the row ended`);
   }
 

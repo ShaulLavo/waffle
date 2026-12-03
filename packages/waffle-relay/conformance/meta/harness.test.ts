@@ -93,43 +93,88 @@ test("a cleanup that throws synchronously fails the row, and the rest of teardow
   }
 }, 150_000);
 
-test("a row that hits its hang cap ends the run: no later row passes, nothing is left", () => {
+test("a cleanup throwing a value String() cannot convert is reported, and teardown continues", () => {
   const ran = marker();
   try {
-    const { status, all, left, output } = control("late-resume", { CONTROL_MARKER: ran.path });
+    const { status, all, output } = control("unprintable-throw", { CONTROL_MARKER: ran.path });
     expect(status).not.toBe(0);
-    expect(outcomes(all)).toEqual([["control.late-first", "fail"]]);
-    expect(output).toContain("conformance run aborted: row control.late-first hit its 500 ms");
-    expect(left).toEqual([]);
-  } finally {
-    ran.remove();
-  }
-}, 150_000);
-
-test("cleanup registered during teardown by a returned body fails its row", () => {
-  const ran = marker();
-  try {
-    const { status, all, output } = control("resume-during-teardown", { CONTROL_MARKER: ran.path });
-    expect(status).not.toBe(0);
-    expect(outcomes(all)).toEqual([["control.resume-during-teardown", "fail"]]);
-    expect(output).toContain("cleanup registered after the row ended");
-    // The late cleanup still ran.
+    expect(outcomes(all)).toEqual([["control.unprintable-throw", "fail"]]);
+    expect(output).toContain("rejected with object [object Object]");
     expect(ran.read()).toBe("ran");
   } finally {
     ran.remove();
   }
 }, 150_000);
 
-test("a creation after a row's result was published ends the run without unhandled errors", () => {
-  const { status, all, left, output } = control("resume-after-publish");
-  expect(status).not.toBe(0);
-  // The first row's pass is followed by its failure, and the next row never passes.
-  expect(outcomes(all)).toEqual([
-    ["control.after-first", "pass"],
-    ["control.after-first", "fail"],
-  ]);
-  expect(all[1].late).toBe("socket created after the row ended");
-  expect(output).toContain("conformance run aborted: row control.after-first");
-  expect(output).not.toContain("Unhandled");
-  expect(left).toEqual([]);
+test("a row that hits its hang cap ends the run: no later row starts, nothing is left", () => {
+  const ran = marker();
+  try {
+    const { status, all, left, output } = control("late-resume", { CONTROL_MARKER: ran.path });
+    expect(status).toBe(1);
+    expect(outcomes(all)).toEqual([["control.late-first", "fail"]]);
+    expect(output).toContain("FATAL row control.late-first hit its 500 ms hang cap");
+    expect(left).toEqual([]);
+  } finally {
+    ran.remove();
+  }
 }, 150_000);
+
+test("cleanup registered during teardown by a returned body ends the run, and still runs", () => {
+  const ran = marker();
+  try {
+    const { status, all, output } = control("resume-during-teardown", { CONTROL_MARKER: ran.path });
+    expect(status).toBe(1);
+    expect(outcomes(all)).toEqual([["control.resume-during-teardown", "fail"]]);
+    expect(output).toContain(
+      "FATAL row control.resume-during-teardown: cleanup registered after the row ended",
+    );
+    expect(ran.read()).toBe("ran");
+  } finally {
+    ran.remove();
+  }
+}, 150_000);
+
+test("a late arrival after a row's result ends the run; the active row fails and its cleanup runs", () => {
+  const ran = marker();
+  try {
+    const { status, all, left, output } = control("late-after-result", {
+      CONTROL_MARKER: ran.path,
+    });
+    expect(status).toBe(1);
+    // No pass follows the late arrival: the row running when it landed is recorded as failed.
+    expect(outcomes(all)).toEqual([
+      ["control.after-first", "pass"],
+      ["control.after-next", "fail"],
+    ]);
+    expect(all[1].fatal).toBe("row control.after-first: target created after the row ended");
+    expect(ran.read()).toBe("ran");
+    expect(output).not.toContain("Unhandled");
+    expect(left).toEqual([]);
+  } finally {
+    ran.remove();
+  }
+}, 150_000);
+
+for (const [name, first, reason] of [
+  ["stalled-cleanup", "control.stall-first", "a cleanup did not settle within 1000 ms"],
+  ["stalled-timeout", "control.stall-timeout", "hit its 25 ms hang cap"],
+] as const)
+  test(`${name}: a cleanup that never settles ends the run in bounded time; no next row`, () => {
+    const started = marker();
+    try {
+      const begun = performance.now();
+      const { status, all, output } = control(name, {
+        CONTROL_MARKER: started.path,
+        CONFORMANCE_CLEANUP_MS: "1000",
+      });
+      expect(status).toBe(1);
+      expect(outcomes(all)).toEqual([[first, "fail"]]);
+      expect(output).toContain(`FATAL row ${first}`);
+      expect(output).toContain(reason);
+      // The next row never started, and the watchdog (10 s) bounds the exit.
+      expect(started.read()).toBeUndefined();
+      expect(performance.now() - begun).toBeLessThan(30_000);
+    } finally {
+      started.remove();
+    }
+  }, 150_000);

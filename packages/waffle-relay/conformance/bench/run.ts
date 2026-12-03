@@ -27,6 +27,7 @@ import { newSeed } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import { endpointLoads, type Cpu, type Load } from "./load.ts";
 import { benchDigest, FRAME, processCpu } from "./stream.ts";
+import { describe } from "../support/describe.ts";
 
 const HOST = "bench.conformance.test";
 const ENDPOINT = new URL("./endpoint.ts", import.meta.url).pathname;
@@ -324,7 +325,7 @@ try {
     else throw new TypeError(`unknown scenario ${scenario}`);
   }
 } catch (error) {
-  result.rejected = error instanceof Error ? error.message : String(error);
+  result.rejected = describe(error);
   result.rows = [];
 } finally {
   for (const child of children) child.kill("SIGKILL");

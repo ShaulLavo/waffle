@@ -14,6 +14,7 @@
 // `--bench <script>` replaces run.ts (the meta test uses a stub).
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { describe } from "../support/describe.ts";
 
 interface Row {
   readonly scenario: string;
@@ -174,8 +175,6 @@ try {
     );
   process.exit(rows.every((row) => row.pass) ? 0 : 1);
 } catch (error) {
-  process.stderr.write(
-    `session rejected: ${error instanceof Error ? error.message : String(error)}\n`,
-  );
+  process.stderr.write(`session rejected: ${describe(error)}\n`);
   process.exit(1);
 }

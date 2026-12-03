@@ -100,7 +100,7 @@ export function scratchRoot(): string {
   return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 }
 
-const running = new Tracked<RunningServer>("server", (server) => server.stop("SIGKILL"));
+const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export async function launch(spec: ServerSpec): Promise<RunningServer> {

@@ -20,6 +20,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Table } from "./dns.ts";
 import { scratchRoot } from "../launcher.ts";
+import { asError, describe } from "../support/describe.ts";
 
 const IMAGE =
   "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
@@ -120,7 +121,7 @@ function teardown(): { left: string[]; errors: Error[] } {
     try {
       return fn();
     } catch (error) {
-      errors.push(error instanceof Error ? error : new Error(String(error)));
+      errors.push(asError(error));
       return [];
     }
   };
@@ -300,9 +301,7 @@ try {
 // The run's own failure is reported first; teardown problems are added to it, never in its place.
 const { left, errors } = cleanup();
 if (failure !== undefined) {
-  process.stderr.write(
-    `lab failed: ${failure instanceof Error ? failure.message : String(failure)}\n`,
-  );
+  process.stderr.write(`lab failed: ${describe(failure)}\n`);
   exitCode = 1;
 }
 for (const error of errors) process.stderr.write(`lab teardown also failed: ${error.message}\n`);

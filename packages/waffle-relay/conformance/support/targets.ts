@@ -49,8 +49,8 @@ export interface Target {
   close(): Promise<void>;
 }
 
-const targets = new Tracked<Target>("target", (entry) => entry.close());
-const children = new Tracked<ChildProcess>("child process", (child) => child.kill("SIGKILL"));
+const targets = new Tracked<Target>("target");
+const children = new Tracked<ChildProcess>("child process");
 
 export async function target(handler: Handler): Promise<Target> {
   refuseLate("target");
