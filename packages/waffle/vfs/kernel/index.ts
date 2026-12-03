@@ -21,5 +21,4 @@ export {
 export { KernelProcessTable } from "./process-table.js";
 export { KernelPtyEndpoint, TermiosLFlag, type TermiosState } from "./pty.js";
 export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
-export { KernelMemfd, MappingFlags, MappingProt, MemfdSeal, mapProcessDescriptor } from "./shm.js";
 export { SCM_MAX_FD, SocketShutdownHow, UnixSocketEndpoint } from "./unix-socket.js";

@@ -55,6 +55,9 @@ import {
   Signal,
   checkedKillSignal,
   checkedJobLifetime,
+  inheritedCgroup,
+  checkedCgroup,
+  ownCgroup,
   checkedProcessCwd,
   snapshotSpawnWorker,
   checkedProcessKind,
@@ -600,6 +603,7 @@ export class ProcessSupervisor {
         processKind: "process",
         processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
         job: job.id,
+        cgroup: undefined,
         image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
         interrupt,
         requestedSignal,
@@ -688,6 +692,10 @@ export class ProcessSupervisor {
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
+    // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
+    const cgroup = parent
+      ? inheritedCgroup(parent.cgroup, spec, processKind)
+      : checkedCgroup(ownCgroup(spec));
     const pid = reservation.pid ?? this.table.identities.pid();
     const processIdentity = this.spawnIdentity(pid, processKind, parent, capturedIdentity);
     this.table.checkPid(pid, admitted ? reservation.outcome : undefined);
@@ -714,6 +722,7 @@ export class ProcessSupervisor {
           processKind,
           processIdentity,
           job,
+          cgroup,
           image: createProcessImage(1, request.cwd, descriptors, request, revocations),
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
@@ -950,6 +959,7 @@ export class ProcessSupervisor {
       parentPid: record.parentPid,
       processIdentity: snapshotLogicalProcessIdentity(record.processIdentity),
       job: record.job,
+      cgroup: record.cgroup,
       request:
         executable.argv === undefined
           ? image.request!

@@ -1,4 +1,4 @@
-import { BLOCK_SIZE } from "../types.js";
+import { BLOCK_SIZE, type CommitReceipt } from "../types.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
@@ -83,31 +83,70 @@ export function encodeDiskfsCommitRoot(input: DiskfsCommitRootInput): DiskfsComm
 }
 
 /**
- * Write pending blocks and publish the root. Small IndexedDB epochs publish blocks and root in one
- * transaction; every other epoch writes blocks first, then crosses the root barrier. A failure
- * after the barrier is entered calls `onBarrierFault` before rethrowing, because the disk may have
- * observed the new root and the volume must be reopened for recovery.
+ * The half of a root publication that runs before the barrier: writes the epoch's blocks unless
+ * the barrier carries them. Small IndexedDB epochs publish blocks and root in one transaction, so
+ * they are returned for the barrier; every other epoch is written here and returns nothing. A
+ * failure here leaves the previous root intact.
  */
-export async function publishDiskfsCommitRoot(
+export async function writeDiskfsCommitData(
+  disk: ExtentDisk,
+  pendingItems: readonly ExtentWriteBatchItem[],
+  writeItems: (items: readonly ExtentWriteBatchItem[]) => Promise<void>,
+): Promise<readonly ExtentWriteBatchItem[]> {
+  if (disk.backend === "indexeddb" && pendingItems.length <= INDEXEDDB_ATOMIC_PUBLISH_LIMIT) {
+    return pendingItems;
+  }
+  await writeItems(pendingItems);
+  return [];
+}
+
+/**
+ * The root barrier. Once called, the disk may observe the new root, so any failure must fault the
+ * volume until it is reopened and recovered.
+ */
+export function publishDiskfsCommitRootBarrier(
   disk: ExtentDisk,
   commitSequence: bigint,
   root: DiskfsCommitRoot,
-  pendingItems: readonly ExtentWriteBatchItem[],
-  writeItems: (items: readonly ExtentWriteBatchItem[]) => Promise<void>,
-  onBarrierFault: () => void,
+  carried: readonly ExtentWriteBatchItem[],
 ): Promise<void> {
-  let enteredBarrier = false;
-  try {
-    if (disk.backend === "indexeddb" && pendingItems.length <= INDEXEDDB_ATOMIC_PUBLISH_LIMIT) {
-      enteredBarrier = true;
-      await disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes, pendingItems);
-      return;
-    }
-    await writeItems(pendingItems);
-    enteredBarrier = true;
-    await disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes);
-  } catch (err) {
-    if (enteredBarrier) onBarrierFault();
-    throw err;
+  if (carried.length > 0) {
+    return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes, carried);
   }
+  return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes);
+}
+
+/**
+ * One working epoch: the mutations applied between two freezes. Its outcome settles once, with the
+ * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
+ */
+export interface Epoch {
+  readonly outcome: Promise<CommitReceipt>;
+  readonly resolve: (receipt: CommitReceipt) => void;
+  readonly reject: (error: unknown) => void;
+  /** Resolves when the epoch stops being the working epoch: frozen or discarded. */
+  readonly retired: Promise<void>;
+  readonly retire: () => void;
+}
+
+export function openEpoch(): Epoch {
+  let resolve!: (receipt: CommitReceipt) => void;
+  let reject!: (error: unknown) => void;
+  let retire!: () => void;
+  const outcome = new Promise<CommitReceipt>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const retired = new Promise<void>((res) => {
+    retire = res;
+  });
+  // A rolled-back epoch nobody synced is not an unhandled failure.
+  outcome.catch(() => undefined);
+  return { outcome, resolve, reject, retired, retire };
+}
+
+/** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
+export interface CommitBarrier {
+  readonly epoch: Epoch;
+  readonly receipt: CommitReceipt;
 }
