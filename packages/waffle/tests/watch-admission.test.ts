@@ -23,12 +23,12 @@ test("4094 unrelated identities never refuse repeated small file watches", () =>
   for (let index = 0; index < 4094; index++) fs.writeFile(`/unrelated/${index}`, empty);
   const target = retained(fs, "/target");
   for (let attempt = 0; attempt < 3; attempt++) {
-    const id = w.open(target, false);
+    const id = w.open(target, false, 1);
     expect(w.read(id)).toEqual({ kind: "events", events: [] });
     w.close(id);
   }
   expect(fs.remove("/unrelated/0")).toBe(true);
-  const id = w.open(target, false);
+  const id = w.open(target, false, 1);
   expect(w.read(id)).toEqual({ kind: "events", events: [] });
   w.close(id);
 }, 30000);
@@ -40,8 +40,8 @@ test("16385 names for one file admit its watch; a directory watch overflows past
   for (let index = 1; index < 16385; index++)
     expect(fs.link(fs.resolveAbsolute("/target"), fs.resolveAbsolute(`/alias${index}`))).toBe(0);
   const target = retained(fs, "/target");
-  const file = w.open(target, false);
-  const directory = w.open(fs.preopen("/"), false);
+  const file = w.open(target, false, 1);
+  const directory = w.open(fs.preopen("/"), false, 1);
   expect(fs.write(target, [new Uint8Array([1])], 0)).toBe(1);
   settleWatches(w);
   expect(w.read(file).events).toEqual([expect.objectContaining({ type: "change", name: null })]);
@@ -49,7 +49,7 @@ test("16385 names for one file admit its watch; a directory watch overflows past
   w.close(file);
   w.close(directory);
   expect(fs.remove("/alias1")).toBe(true);
-  const again = w.open(target, false);
+  const again = w.open(target, false, 1);
   expect(fs.write(target, [new Uint8Array([2])], 0)).toBe(1);
   settleWatches(w);
   expect(w.read(again).events).toEqual([expect.objectContaining({ type: "change", name: null })]);
@@ -94,9 +94,9 @@ test("queue overflow affects only its slow watch while others receive every reco
   const w = fs.watches;
   for (let index = 0; index < 129; index++) fs.writeFile(`/file${index}`, empty);
   const root = fs.preopen("/");
-  const slow = w.open(root, false);
-  const fast = w.open(root, false);
-  const boundary = w.open(root, false);
+  const slow = w.open(root, false, 1);
+  const fast = w.open(root, false, 1);
+  const boundary = w.open(root, false, 1);
   for (let index = 0; index < 129; index++) {
     fs.writeFile(`/file${index}`, new Uint8Array([1]));
     settleWatches(w);
@@ -153,13 +153,13 @@ test("an unlinked node refuses new watches but an existing identity watch still 
   const w = fs.watches;
   fs.writeFile("/target", new Uint8Array(1));
   const handle = retained(fs, "/target");
-  const target = w.open(handle, false);
+  const target = w.open(handle, false, 1);
   expect(fs.remove("/target")).toBe(true);
   settleWatches(w);
   expect(w.read(target).events).toContainEqual(
     expect.objectContaining({ type: "rename", name: null }),
   );
-  expect(() => w.open(handle, false)).toThrow(expect.objectContaining({ errno: 44 }));
+  expect(() => w.open(handle, false, 1)).toThrow(expect.objectContaining({ errno: 44 }));
   expect(fs.resize(handle, 4, true)).toBe(0);
   settleWatches(w);
   expect(w.read(target).events).toContainEqual(

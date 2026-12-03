@@ -17,6 +17,16 @@ interface GuestWatchEvent {
   readonly name: string | null;
 }
 
+/**
+ * The watches one consumer opened on one lane. Several watch tables can share a lane (two WASI
+ * instances over one client), and a drain must return only its caller's watches.
+ */
+interface DrainGroup {
+  readonly id: number;
+  readonly ready: Set<GuestWatchSub>;
+  open: number;
+}
+
 interface GuestWatchSub {
   readonly id: number;
   readonly pid: number;
@@ -25,10 +35,11 @@ interface GuestWatchSub {
   /** The opener lane's control words; its watch cell wakes for this watch. */
   readonly ctrl: Int32Array;
   /**
-   * The opener lane's watches with queued events, an overflow or an unreported end, in the order
-   * they became ready. WATCH_DRAIN serves this set.
+   * The watches of the opener's drain group with queued events, an overflow or an unreported
+   * end, in the order they became ready. WATCH_DRAIN serves this set.
    */
   readonly ready: Set<GuestWatchSub>;
+  readonly group: DrainGroup;
   closed: boolean;
   overflowed: boolean;
   /** A kernel-side end has been returned to the guest at least once. */
@@ -82,8 +93,8 @@ interface ExportedFdToken {
 /** Per-dispatcher registry for guest SAB watches and cross-process FD transfers (Phase 5). */
 export class WasiExtRegistry {
   private readonly watches = new Map<number, GuestWatchSub>();
-  /** Ready watches per opener lane, keyed by its control words; a released lane's set goes with it. */
-  private readonly readyByLane = new WeakMap<Int32Array, Set<GuestWatchSub>>();
+  /** Drain groups per opener lane, keyed by its control words; a released lane's groups go with it. */
+  private readonly groupsByLane = new WeakMap<Int32Array, Map<number, DrainGroup>>();
   private readonly exports = new Map<bigint, ExportedFdToken>();
   private nextWatchId = 1;
   private nextTransferId = 1n;
@@ -100,6 +111,7 @@ export class WasiExtRegistry {
     fd: number,
     recursive: boolean,
     laneCtrl: Int32Array,
+    drainGroup: number,
   ): Promise<number> {
     const proc = host.processTable.requireProcess(pid);
     const node = watchedNode(proc.fds.require(fd, FD_RIGHT_READ).ofd);
@@ -113,13 +125,16 @@ export class WasiExtRegistry {
       throw new VfsErrnoError(Errno.ECANCELED, "Watch owner exited during registration");
     }
     const id = this.nextWatchId++;
+    const group = this.groupOf(laneCtrl, drainGroup);
+    group.open++;
     const sub: GuestWatchSub = {
       id,
       pid,
       controller,
       queue: [],
       ctrl: laneCtrl,
-      ready: this.readySetOf(laneCtrl),
+      ready: group.ready,
+      group,
       closed: false,
       overflowed: false,
       endReported: false,
@@ -151,13 +166,14 @@ export class WasiExtRegistry {
   }
 
   /**
-   * Take the entries of the lane's ready watches that fit one reply, oldest ready first. Costs
-   * O(ready watches); idle watches are never visited. `more` reports ready watches left for the
-   * next drain, so the guest fetches them without waiting for another commit.
+   * Take the entries of the drain group's ready watches that fit one reply, oldest ready first.
+   * Costs O(ready watches); idle watches and other groups' watches are never visited. `more`
+   * reports ready watches left for the next drain, so the guest fetches them without waiting for
+   * another commit.
    */
-  drainWatches(laneCtrl: Int32Array): SerializedGuestWatchDrain {
+  drainWatches(laneCtrl: Int32Array, drainGroup: number): SerializedGuestWatchDrain {
     const entries: SerializedGuestWatchEntry[] = [];
-    const ready = this.readyByLane.get(laneCtrl);
+    const ready = this.groupsByLane.get(laneCtrl)?.get(drainGroup)?.ready;
     if (!ready) return { more: false, entries };
     const alone = LANE_PAYLOAD_BYTES - DRAIN_REPLY_FRAME_BYTES;
     let left = alone;
@@ -195,12 +211,17 @@ export class WasiExtRegistry {
     }
   }
 
-  private readySetOf(ctrl: Int32Array): Set<GuestWatchSub> {
-    const existing = this.readyByLane.get(ctrl);
+  private groupOf(ctrl: Int32Array, id: number): DrainGroup {
+    let groups = this.groupsByLane.get(ctrl);
+    if (!groups) {
+      groups = new Map();
+      this.groupsByLane.set(ctrl, groups);
+    }
+    const existing = groups.get(id);
     if (existing) return existing;
-    const ready = new Set<GuestWatchSub>();
-    this.readyByLane.set(ctrl, ready);
-    return ready;
+    const group: DrainGroup = { id, ready: new Set(), open: 0 };
+    groups.set(id, group);
+    return group;
   }
 
   private forgetWatch(sub: GuestWatchSub): void {
@@ -208,6 +229,8 @@ export class WasiExtRegistry {
     sub.controller.abort();
     this.watches.delete(sub.id);
     sub.ready.delete(sub);
+    if (--sub.group.open > 0) return;
+    this.groupsByLane.get(sub.ctrl)?.delete(sub.group.id);
   }
 
   exportFd(host: Phase2DispatchHost, pid: number, fd: number): bigint {
@@ -433,6 +456,7 @@ export async function dispatchWasiExtOp(
         Number(req.arg0),
         (req.flags & 1) !== 0,
         laneCtrl,
+        Number(req.arg1),
       );
       host.finishOk(BigInt(watchId), 0);
       return true;
@@ -442,7 +466,7 @@ export async function dispatchWasiExtOp(
       return true;
     }
     case VfsOpcode.WATCH_DRAIN: {
-      const drained = ext.drainWatches(laneCtrl);
+      const drained = ext.drainWatches(laneCtrl, Number(req.arg0));
       finishJson(host, drained.entries, () => (drained.more ? 1n : 0n));
       return true;
     }

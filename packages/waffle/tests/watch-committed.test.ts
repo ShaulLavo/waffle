@@ -236,8 +236,8 @@ test("recursive watches follow hard links and renamed subtrees; a file watch fol
   fs.retain(old);
   const tree = fs.lookupHandle("/tree")!;
   fs.retain(tree);
-  const watch = w.open(tree, true);
-  const target = w.open(old, false);
+  const watch = w.open(tree, true, 1);
+  const target = w.open(old, false, 1);
   expect(fs.link(fs.resolveAbsolute("/tree/sub/a"), fs.resolveAbsolute("/tree/sub/b"))).toBe(0);
   settleWatches(w);
   w.read(watch);
@@ -274,7 +274,7 @@ test("recursive watches follow hard links and renamed subtrees; a file watch fol
 test("overflow is explicit and never fails the committed mutations", () => {
   const fs = track(new TestVfs());
   const w = fs.watches;
-  const watch = w.open(fs.preopen("/"), false);
+  const watch = w.open(fs.preopen("/"), false, 1);
   for (let index = 0; index < 200; index++) fs.writeFile(`/f${index}`, new Uint8Array([index]));
   settleWatches(w);
   expect(w.read(watch).kind).toBe("overflow");
@@ -343,7 +343,7 @@ test("guest subscriptions receive page and peer append, truncate, metadata and o
   const handle = retained(guest, "/one");
   const peerHandle = retained(peer, "/one");
   const w = guest.watches;
-  const watch = w.open(guest.preopen("/"), false);
+  const watch = w.open(guest.preopen("/"), false, 1);
   await fs.writeFile("/one", new Uint8Array([1]));
   expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
   expect(guest.append(handle, [new Uint8Array([2])])).toMatchObject({ written: 1 });
@@ -446,7 +446,7 @@ test("writes from two lanes reach a watch in commit order", async () => {
   await fs.writeFile("/planned", new Uint8Array(1));
   const guest = guestOf(fs);
   const w = guest.watches;
-  const watch = w.open(guest.preopen("/"), false);
+  const watch = w.open(guest.preopen("/"), false, 1);
   guest.write(retained(guest, "/direct"), [new Uint8Array([1])], 0);
   await fs.writeFile("/planned", new Uint8Array([2]));
   const events = readUntil(w, watch, named("planned"));
@@ -474,7 +474,7 @@ test("raw path bytes and deep paths near PATH_MAX are delivered losslessly", () 
   const segment = decodePathBytes(new Uint8Array(200).fill(0x80));
   const parts = Array.from({ length: 19 }, (_, index) => `${segment}${index}`);
   fs.mkdirp(`/${parts.join("/")}`);
-  const watch = w.open(fs.preopen("/"), true);
+  const watch = w.open(fs.preopen("/"), true, 1);
   const leaf = `${parts.join("/")}/${segment}`;
   expect(encodePathBytes(leaf).byteLength).toBeGreaterThan(3900);
   fs.writeFile(`/${leaf}`, new Uint8Array([1]));
@@ -689,6 +689,21 @@ test("each guest watch keeps its own observed counter across interleaved reads",
   expect(h.wasi.filesystemWatches?.pending()).toBe(true);
   expect(h.guest.drain(second).records).toEqual([{ type: CHANGE, name: "a" }]);
   expect(h.wasi.filesystemWatches?.pending()).toBe(false);
+});
+
+test("watch_next drains only its own table's watches when tables share a session", () => {
+  const h = harness();
+  const peer = h.process();
+  h.guest.open(h.descriptor("/dir/sub"));
+  const theirs = peer.guest.open(peer.descriptor("/dir")).id;
+  h.write("/dir/a", 2);
+  expect(h.guest.next().errno).toBe(6);
+  expect(peer.guest.next()).toMatchObject({
+    errno: 0,
+    id: theirs,
+    records: [{ type: CHANGE, name: "a" }],
+  });
+  expect(peer.guest.next().errno).toBe(6);
 });
 
 test("a commit between service activation and watch_open's return reaches the first read", () => {
@@ -1164,9 +1179,9 @@ test("an event that exactly fills a WATCH_READ reply arrives by read and drain; 
     h.fs.mkdirp(path);
     const root = retained(h.fs, path);
     const deepest = controlTree(h, root);
-    const read = w.open(root, true);
-    const drained = w.open(root, true);
-    const other = w.open(retained(h.fs, "/dir"), false);
+    const read = w.open(root, true, 1);
+    const drained = w.open(root, true, 1);
+    const other = w.open(retained(h.fs, "/dir"), false, 1);
     h.write("/dir/a", 6);
     // WATCH_READ's reply is the bare batch {"kind":"events","events":[EVENT]}, EVENT being
     // {"type":"rename","id":"1","name":"…"}: the same capacity as before drains existed.
@@ -1179,7 +1194,7 @@ test("an event that exactly fills a WATCH_READ reply arrives by read and drain; 
         ? { kind: "events", events: [expect.objectContaining({ type: "rename", name })] }
         : { kind: "overflow", events: [] };
     expect(w.read(read)).toMatchObject(expected);
-    const result = w.drain!();
+    const result = w.drain!(1);
     expect(result.more).toBe(false);
     expect(result.entries).toEqual([
       {
@@ -1189,7 +1204,7 @@ test("an event that exactly fills a WATCH_READ reply arrives by read and drain; 
       { id: drained, batch: expect.objectContaining(expected) },
     ]);
     // Delivered or discarded, nothing is left behind for a later drain.
-    expect(w.drain!()).toEqual({ more: false, entries: [] });
+    expect(w.drain!(1)).toEqual({ more: false, entries: [] });
     for (const id of [read, drained, other]) w.close(id);
   }
 });

@@ -84,9 +84,16 @@ function rotate(map: Map<number, Watch>, watch: Watch): void {
   mapSet(map, watch.id, watch);
 }
 
+/**
+ * Drain group ids for tables in this realm. Tables sharing a session (two WASI instances over one
+ * filesystem client) drain only their own watches.
+ */
+let nextDrainGroup = 1;
+
 /** Process-local watch ids over the opener's filesystem session. Ids are never reused. */
 export class GuestWatchTable implements GuestWatchReadiness {
   #fs: WatchFileSystem;
+  readonly #group = nextDrainGroup++;
   #watches!: Map<number, Watch>;
   #byService!: Map<number, Watch>;
   #buffered!: Map<number, Watch>;
@@ -190,7 +197,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
   open(handle: FileHandle, recursive: boolean): number {
     if (this.#nextId > LAST_ID) throw new FilesystemError(EAGAIN, "watch ids exhausted");
     const observed = atomicsLoad(this.#fs.cells, 3);
-    const service = this.#fs.open(handle, recursive);
+    const service = this.#fs.open(handle, recursive, this.#group);
     const id = this.#nextId++;
     const watch: Watch = { id, service, observed: NaN, queue: [], head: 0, ended: false, errno: 0 };
     mapSet(this.#watches, id, watch);
@@ -340,7 +347,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     this.#tableObserved = generation;
     let drained: WatchDrainResult;
     try {
-      drained = this.#fs.drain!();
+      drained = this.#fs.drain!(this.#group);
     } catch (error) {
       if (error instanceof FilesystemError && error.errno === ENOTSUP) {
         this.#tableObserved = undefined;

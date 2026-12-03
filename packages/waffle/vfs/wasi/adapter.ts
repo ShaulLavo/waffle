@@ -1509,23 +1509,23 @@ export class VfsWasiFileSystem implements FileSystem {
           atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST
         );
       },
-      open: (handle, recursive) => {
+      open: (handle, recursive, group) => {
         const fd = this.requireOpenFd(handle);
         if (fd === null) throw new FilesystemError(8, "Invalid watch directory handle");
         const reply = this.client.invokeSync(
           VfsOpcode.WATCH_OPEN,
           recursive ? 1 : 0,
           BigInt(fd),
-          0n,
+          BigInt(group),
           0n,
         );
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
         return Number(reply.res);
       },
       read,
-      // One kernel call returns only the watches this lane has ready, however many are open.
-      drain: (): WatchDrainResult => {
-        const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, 0n, 0n, 0n);
+      // One kernel call returns only the group's ready watches, however many are open.
+      drain: (group): WatchDrainResult => {
+        const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, BigInt(group), 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
         const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
         return {
