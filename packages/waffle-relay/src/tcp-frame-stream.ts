@@ -81,6 +81,7 @@ export class StreamTransport implements FrameTransport {
     receiveWindow: number,
     resetReason: (code: ResetCode) => unknown,
     private sessionClosed?: Promise<unknown>,
+    private onAbort?: (handoff: Promise<void>) => void,
   ) {
     this.channel = new ByteChannel(stream, resetReason, receiveWindow);
     void this.inputEnded.promise.catch(() => {});
@@ -106,30 +107,30 @@ export class StreamTransport implements FrameTransport {
   async handoffHeader(reply: OpenReply, handoff: () => void): Promise<void> {
     this.opened = true;
     handoff();
-    await this.channel.writer.write(encodeOpenHeader(reply));
-    if (!reply.ok) await this.channel.writer.close();
+    await this.channel.write(encodeOpenHeader(reply));
+    if (!reply.ok) await this.channel.close();
   }
   async write(frame: TcpFrame, handoff: () => void): Promise<void> {
     const bytes = encodeStreamFrame(frame);
     handoff();
-    await this.channel.writer.write(bytes);
+    await this.channel.write(bytes);
   }
   finish(): Promise<void> {
-    this.closing ??= Promise.all([this.channel.writer.close(), this.inputEnded.promise]).then(
-      () => {
-        this.finished = true;
-        this.channel.release();
-      },
-    );
+    this.closing ??= Promise.all([this.channel.close(), this.inputEnded.promise]).then(() => {
+      this.finished = true;
+      this.channel.release();
+    });
     return this.closing;
   }
   reset(code: ResetCode, _budget?: import("./tcp-flow.js").CleanupBudget): Promise<void> {
     if (this.finished) return Promise.resolve();
-    this.resetReceipt ??= this.cancel(code);
+    if (this.resetReceipt) return this.resetReceipt;
+    const resetting = this.channel.reset(code);
+    if (this.channel.abortHandedOff) this.onAbort?.(this.channel.abortHandedOff);
+    this.resetReceipt = this.cancel(resetting);
     return this.resetReceipt;
   }
-  private async cancel(code: ResetCode): Promise<void> {
-    const resetting = this.channel.reset(code);
+  private async cancel(resetting: Promise<void>): Promise<void> {
     if (this.sessionClosed) await Promise.race([resetting, this.sessionClosed.catch(() => {})]);
     else await resetting;
     this.channel.release();

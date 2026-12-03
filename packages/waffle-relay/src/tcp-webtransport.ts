@@ -31,7 +31,14 @@ export type WebTransportFactory = (
   },
 ) => WebTransportLike;
 export class WebTransportAttemptError extends Error {
-  constructor(readonly retryable: boolean) {
+  /**
+   * `cooldown` is false when only this attempt was blocked, by the connector's own retired
+   * transport, so later connects still try WebTransport.
+   */
+  constructor(
+    readonly retryable: boolean,
+    readonly cooldown = true,
+  ) {
     super("WebTransport unavailable");
   }
 }
@@ -53,6 +60,10 @@ interface SessionHost {
   discover(signal: AbortSignal): ReturnType<typeof discover>;
   construct: WebTransportFactory;
   retired(session: SharedSession): void;
+  /** The retired transport still waiting for its stream aborts, if any. */
+  closing(): Promise<void> | undefined;
+  /** Records the one retired transport whose close waits on `handedOff`. */
+  closeAfter(handedOff: Promise<void>): void;
   ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
 }
 interface Lease {
@@ -71,6 +82,8 @@ class SharedSession {
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
+  private readonly aborts = new Set<Promise<void>>();
+  private waitingForRetired = false;
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
   constructor(private readonly host: SessionHost) {
@@ -83,6 +96,10 @@ class SharedSession {
   }
   get usable(): boolean {
     return !this.ending.signal.aborted;
+  }
+  /** True when creation ended while it waited for the connector's retired transport. */
+  get blockedByRetired(): boolean {
+    return this.waitingForRetired;
   }
   /** Aborts when the session starts closing, for whatever reason. */
   get ended(): AbortSignal {
@@ -101,6 +118,11 @@ class SharedSession {
       },
     };
   }
+  /** A stream abort that `shut` lets reach its sink before it closes the transport. */
+  holdClose(handoff: Promise<void>): void {
+    this.aborts.add(handoff);
+    void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
+  }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
     if (this.ending.signal.aborted) return;
@@ -111,6 +133,15 @@ class SharedSession {
   private async create(signal: AbortSignal): Promise<WebTransportLike> {
     try {
       const config = await this.host.discover(signal);
+      signal.throwIfAborted();
+      // A connector keeps at most one retired transport open: a stream write that never settles
+      // holds that transport, and this session waits for it within its probe deadline.
+      const closing = this.host.closing();
+      if (closing) {
+        this.waitingForRetired = true;
+        await cancellable(closing, signal);
+        this.waitingForRetired = false;
+      }
       signal.throwIfAborted();
       const transport = this.adopt(this.host.construct(config.url, config.options));
       // Even when the session already ended, `cancellable` observes readiness so a rejection of a
@@ -136,14 +167,31 @@ class SharedSession {
     if (this.ending.signal.aborted) this.shut(transport);
     return transport;
   }
+  /**
+   * Closes the transport only once every stream abort already started has reached its sink.
+   * Chromium needs that order: an abort with a write in flight waits for that write, and if the
+   * WebTransport closed meanwhile, the late abort calls WebTransport::ResetStream on the released
+   * connection, which Chromium does not handle (seen through 156). No timer bypasses that wait. An abort that never
+   * reaches its sink leaves this transport open, and the next session waits for it before it
+   * creates its own, so a connector never holds more than one. Callers waiting on cleanup are
+   * bounded separately by `ownCleanup`'s deadline and see the debt. A failed `close()` stays
+   * visible as unsettled cleanup; the transport's `closed` rejection is terminal.
+   */
   private shut(transport: WebTransportLike): void {
-    transport.close({ closeCode: 0, reason: "cleanup" });
-    this.host.ownCleanup(transport.closed.then(ignore, ignore));
+    const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore);
+    this.host.closeAfter(handedOff);
+    this.host.ownCleanup(
+      handedOff.then(() => {
+        transport.close({ closeCode: 0, reason: "cleanup" });
+        return transport.closed.then(ignore, ignore);
+      }),
+    );
   }
 }
 
 export class WebTransportCarrier {
   private current: SharedSession | undefined;
+  private closing: Promise<void> | undefined;
   private readonly revocation = new AbortController();
   private readonly receipts = new Set<Promise<void>>();
   constructor(
@@ -178,6 +226,7 @@ export class WebTransportCarrier {
     let lease: Lease | undefined;
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
+    let resetOnEnd: (() => void) | undefined;
     let admitted = false;
     let replied = false;
     try {
@@ -190,19 +239,31 @@ export class WebTransportCarrier {
       const allocation = transport.createBidirectionalStream();
       this.ownLateStream(allocation, setup);
       const raw = await cancellable(allocation, setup);
-      framed = new StreamTransport(raw, options.windowBytes, browserResetReason, transport.closed);
+      const session = lease.session;
+      framed = new StreamTransport(
+        raw,
+        options.windowBytes,
+        browserResetReason,
+        transport.closed,
+        (handoff) => session.holdClose(handoff),
+      );
+      // An opening stream resets in the same turn its session ends, as an open connection's flow
+      // does, so the session sees its abort before it closes the transport.
+      const opening = framed;
+      resetOnEnd = () => void opening.reset(3).catch(ignore);
+      session.ended.addEventListener("abort", resetOnEnd, { once: true });
       channel = framed.channel;
       setup.throwIfAborted();
       // The session learns of a transport close a microtask late; a stream that already errored
       // never received the header, so the attempt is still retryable.
-      if (channel.writer.desiredSize === null) throw new RelayConnectError("ECONNRESET");
+      if (channel.writeFailed) throw new RelayConnectError("ECONNRESET");
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
       clearTimeout(timer);
       admitted = true;
       await cancellable(
-        channel.writer.write(
+        channel.write(
           encodeOpenHeader({
             v: 1,
             token: options.token,
@@ -244,9 +305,12 @@ export class WebTransportCarrier {
       finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
-      throw new WebTransportAttemptError(!admitted);
+      // Waiting for this connector's own retired transport is local congestion, not a sign that
+      // WebTransport is unavailable: only this attempt falls back.
+      throw new WebTransportAttemptError(!admitted, !lease?.session.blockedByRetired);
     } finally {
       clearTimeout(timer);
+      if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
     }
   }
   /** Selects the shared session, creating one if none is usable, and reserves it at once. */
@@ -262,6 +326,13 @@ export class WebTransportCarrier {
       construct: this.options.factory ?? browserFactory,
       retired: (session) => {
         if (this.current === session) this.current = undefined;
+      },
+      closing: () => this.closing,
+      closeAfter: (handedOff) => {
+        this.closing = handedOff;
+        void handedOff.then(() => {
+          if (this.closing === handedOff) this.closing = undefined;
+        });
       },
       ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),
     };
