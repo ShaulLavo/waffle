@@ -173,8 +173,10 @@ impl Policy {
     /// so no open reaches DNS without holding one. A denial, or dropping the future, releases it;
     /// an admitted open carries it in [`Authorized`].
     ///
-    /// The open's budget, `connectTimeoutMs`, starts here. Resolution must finish within it, and
-    /// [`Authorized::deadline`] carries what remains to the dial.
+    /// The open's budget, `connectTimeoutMs`, starts here. Resolution must finish within it: a
+    /// lookup that completes at or after the deadline is `dns-failed`, even when its answers were
+    /// ready before the timer was polled. [`Authorized::remaining`] carries what is left to the
+    /// dial.
     pub async fn authorize<R: Resolve>(
         &self,
         stream: StreamAdmission,
@@ -216,6 +218,9 @@ impl Policy {
         let peer = resolve_destination(entry, resolver, deadline)
             .await
             .map_err(deny)?;
+        if remaining(deadline).is_none() {
+            return Err(deny(TcpErrorCode::DnsFailed));
+        }
         Ok(Authorized {
             subject,
             destination: requested,
@@ -290,10 +295,25 @@ pub struct Authorized {
     pub subject: String,
     pub destination: Target,
     pub peer: SocketAddr,
-    /// The end of the open's `connectTimeoutMs` budget; the dial must finish by then.
+    /// The end of the open's `connectTimeoutMs` budget. Read it through [`Authorized::remaining`].
     pub deadline: Instant,
     pub stream: StreamAdmission,
     pub admission: SubjectAdmission,
+}
+
+impl Authorized {
+    /// The time left in the open's budget, or `None` once it has run out. The dial checks this
+    /// before it starts and again when it completes, because a timer and a ready result can be
+    /// polled in either order.
+    pub fn remaining(&self) -> Option<Duration> {
+        remaining(self.deadline)
+    }
+}
+
+/// The one deadline check: the budget has run out at the deadline itself, not only after it.
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -385,6 +405,51 @@ mod tests {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             std::future::pending().await
         }
+    }
+
+    /// A resolver whose answers become ready only when the test opens the gate.
+    struct Gated(tokio::sync::watch::Receiver<bool>);
+
+    impl Resolve for Gated {
+        async fn lookup(&self, _: &str, family: Family) -> Answer {
+            let mut gate = self.0.clone();
+            let _ = gate.wait_for(|open| *open).await;
+            Public.lookup("", family).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_ready_at_the_deadline_do_not_grant_the_open() {
+        let limits = Limits {
+            connect_timeout_ms: 1000,
+            ..Limits::default()
+        };
+        let entries = vec![entry("db.example", 5432)];
+        let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
+        let admissions = Admissions::new(&policy.limits);
+        let (open_gate, gate) = tokio::sync::watch::channel(false);
+        let resolver = Gated(gate);
+        let token = token(json!({ "exp": 200, "sub": "s" }));
+        let request = OpenRequest {
+            token: &token,
+            host: "db.example",
+            port: Some(5432),
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        let stream = admissions.reserve().unwrap();
+        let mut pending = Box::pin(policy.authorize(stream, &admissions, &resolver, &request));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("the gated lookup cannot finish"),
+            () = tokio::task::yield_now() => {}
+        }
+        // The budget runs out exactly, and the answers become ready before the next poll.
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        open_gate.send(true).unwrap();
+        let denied = pending.await.unwrap_err();
+        assert_eq!(denied.code, TcpErrorCode::DnsFailed);
+        assert_eq!(admissions.counts().active, 0);
     }
 
     #[tokio::test]

@@ -321,3 +321,19 @@ async fn one_deadline_bounds_the_whole_resolution() {
     );
     assert_eq!(relay.admissions.counts().active, 0);
 }
+
+#[tokio::test]
+async fn each_family_reads_only_its_own_record_type() {
+    // The A reply also carries an AAAA record for a loopback address; it is not an A answer.
+    let fixture = fixture(zone(&[(
+        "crossed.relay.test",
+        ips(&["8.8.8.8", "::1"]),
+        ips(&[]),
+    )]))
+    .await;
+    let relay = relay(&fixture, &["crossed.relay.test"]);
+    assert_eq!(
+        open(&relay, "crossed.relay.test").await,
+        Ok("8.8.8.8:5432".into())
+    );
+}

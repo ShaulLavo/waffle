@@ -32,6 +32,7 @@ url = "2.5"
 [dev-dependencies]
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 codegen-units = 1

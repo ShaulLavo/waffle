@@ -209,7 +209,8 @@ CNAMEs, and each family uses the addresses of its own record type from a NOERROR
 (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, a
 timeout, a malformed reply or another response code) fails the open with `dns-failed`, even when
 the other family answered, and so does an empty answer in both families. The whole resolution runs
-under one deadline, the open's `connectTimeoutMs` budget, which then carries over to the dial.
+under one deadline, the open's `connectTimeoutMs` budget: a lookup that finishes at or after it is
+`dns-failed`, and what remains carries over to the dial.
 Every answer is classified as before, and the target socket receives one numeric address: the first
 IPv4 answer, or the first IPv6 answer when there is no IPv4 answer. An open holds its
 `maxConnections` slot from before its request is read until it closes, so `maxConnections` bounds
