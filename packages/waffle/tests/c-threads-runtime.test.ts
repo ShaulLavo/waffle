@@ -75,5 +75,6 @@ test("the C acceptance gate retains exact private control debts", () => {
 });
 
 test("the C acceptance gate rejects an extra allocation in each worker grant", () => {
-  expect(cThreadControlDebt(controlDebtSnapshot(92), 2).passed).toBe(false);
+  const oversizedBytes = threadGuestControlBytes + Int32Array.BYTES_PER_ELEMENT;
+  expect(cThreadControlDebt(controlDebtSnapshot(oversizedBytes), 2).passed).toBe(false);
 });
