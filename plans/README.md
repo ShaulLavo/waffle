@@ -22,3 +22,5 @@ Approved, preserved for later (owner, 2026-11-04): [Vite 8 in the playground](vi
 Approved, scheduled later (owner, 2026-11-16): [A live shell on the landing page](site-live-shell.md).
 
 Approved, scheduled later: [Right-size shared-memory defaults](reservation-defaults-later.md), moved from `docs/` after the VFS kernel cutover.
+
+Approved, scheduled later: [Recover a pipe slot whose reclaimer was stopped](pipe-reclaim-stop.md), found in the review of PR #806.
