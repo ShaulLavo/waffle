@@ -20,7 +20,6 @@ import {
   type PathStat,
   type PreparedMutation,
   type SyncResult,
-  type WriteWatermark,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
 
@@ -808,7 +807,7 @@ async function writeDeviceFramed(
 
 interface DurableWritePrefix {
   readonly written: number;
-  readonly watermark: WriteWatermark;
+  readonly watermark: Promise<CommitReceipt>;
 }
 
 type EarlierWritePrefixes = [newest?: DurableWritePrefix, older?: DurableWritePrefix];

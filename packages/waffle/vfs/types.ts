@@ -345,7 +345,7 @@ export type PreparedMutation =
       readonly bytes: Uint8Array;
       readonly append: boolean;
       /** A streamed synchronous write may only continue if this prefix survives. */
-      readonly afterWrite?: WriteWatermark;
+      readonly afterWrite?: Promise<CommitReceipt>;
     }
   | {
       readonly kind: "truncate";
@@ -377,12 +377,10 @@ export type PreparedMutation =
       readonly expectTargetIno?: InodeId | null;
     };
 
-/** In-process identity of the diskfs commit that must cover a concrete write. */
-export type WriteWatermark = Promise<CommitReceipt>;
-
 export interface AppliedMutation {
   readonly mutationSeq: bigint;
-  readonly writeWatermark?: WriteWatermark;
+  /** In-process outcome of the diskfs epoch that received this write. */
+  readonly writeWatermark?: Promise<CommitReceipt>;
   readonly inode?: InodeRecord;
   readonly entryVersion?: NamespaceVersion;
   readonly bytesWritten?: number;
@@ -437,7 +435,7 @@ export interface FilesystemDriver {
    */
   peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
-  sync(throughMutation: bigint, writeWatermark?: WriteWatermark): Promise<SyncResult>;
+  sync(throughMutation: bigint, writeWatermark?: Promise<CommitReceipt>): Promise<SyncResult>;
 
   /** Pin an immutable content snapshot for openRevision / executable leases. */
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>;
