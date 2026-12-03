@@ -4,7 +4,7 @@ import type { PipeEndpointHandle } from "../../proc/pipes.js";
  * buffer (`stop`: its byte offset and index, and whether to stop before or after the load) so
  * the supervisor can move bytes while the scan is in progress. Gate words: 0 is set by the
  * test (1 scan, 2 resume), 1 by this worker (1 stopped, 2 done), 2 holds the scan's nbytes. */
-export interface ScanStop {
+interface ScanStop {
   byteOffset: number;
   index: number;
   after: boolean;
