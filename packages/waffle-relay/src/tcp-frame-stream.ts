@@ -81,7 +81,7 @@ export class StreamTransport implements FrameTransport {
     receiveWindow: number,
     resetReason: (code: ResetCode) => unknown,
     private sessionClosed?: Promise<unknown>,
-    private onReset?: (receipt: Promise<void>) => void,
+    private onAbort?: (handoff: Promise<void>) => void,
   ) {
     this.channel = new ByteChannel(stream, resetReason, receiveWindow);
     void this.inputEnded.promise.catch(() => {});
@@ -127,12 +127,12 @@ export class StreamTransport implements FrameTransport {
   reset(code: ResetCode, _budget?: import("./tcp-flow.js").CleanupBudget): Promise<void> {
     if (this.finished) return Promise.resolve();
     if (this.resetReceipt) return this.resetReceipt;
-    this.resetReceipt = this.cancel(code);
-    this.onReset?.(this.resetReceipt);
+    const resetting = this.channel.reset(code);
+    if (this.channel.aborted) this.onAbort?.(this.channel.aborted);
+    this.resetReceipt = this.cancel(resetting);
     return this.resetReceipt;
   }
-  private async cancel(code: ResetCode): Promise<void> {
-    const resetting = this.channel.reset(code);
+  private async cancel(resetting: Promise<void>): Promise<void> {
     if (this.sessionClosed) await Promise.race([resetting, this.sessionClosed.catch(() => {})]);
     else await resetting;
     this.channel.release();

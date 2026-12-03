@@ -1079,68 +1079,127 @@ test("a discovery request that never answers fails setup retryably at the probe 
   }
 }, 9000);
 
-test("a session closes its transport only after the stream resets it started settle", async () => {
+// A transport whose stream writes stay in flight until the test releases them, as a browser write
+// is in flight until its promise reaction runs. Sink aborts and transport closes are recorded.
+function handoffTransport(options: {
+  reply: boolean;
+  stallAbort?: boolean;
+  close?: "settles" | "hangs" | "throws";
+}) {
+  const order: string[] = [];
+  const writing = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const decoder = new OpenHeaderDecoder();
+  let output!: ReadableByteStreamController;
+  let opened = false;
+  let release = () => {};
+  const factory: WebTransportFactory = () => ({
+    ready: Promise.resolve(),
+    closed: closed.promise,
+    createBidirectionalStream: () =>
+      Promise.resolve({
+        readable: new ReadableStream<Uint8Array>({
+          type: "bytes",
+          start(controller) {
+            if (!("byobRequest" in controller)) throw new Error("Expected byte stream");
+            output = controller;
+          },
+        }),
+        writable: new WritableStream<Uint8Array>({
+          write(bytes) {
+            if (!opened && decoder.push(bytes) && options.reply) {
+              opened = true;
+              output.enqueue(Uint8Array.from(okReply()));
+              return;
+            }
+            const written = Promise.withResolvers<void>();
+            release = written.resolve;
+            writing.resolve();
+            return written.promise;
+          },
+          abort() {
+            order.push("stream abort");
+            if (options.stallAbort) return new Promise<void>(() => {});
+          },
+        }),
+      }),
+    close() {
+      order.push("transport close");
+      if (options.close === "throws") throw new Error("close failed");
+      if ((options.close ?? "settles") === "settles") closed.resolve();
+    },
+  });
+  return { factory, order, writing: writing.promise, release: () => release() };
+}
+
+test("a session closes its transport only after the stream aborts it started reach the sink", async () => {
   // Chromium crashes the renderer when a send stream's abort lands after its WebTransport closed.
   // A write in flight defers that abort, so the session must not close the transport before it.
-  // `header`: the caller aborts while the open header is in flight. `data`: the relay client
-  // closes while an open connection's DATA frame is in flight.
-  for (const inFlight of ["header", "data"] as const) {
-    const order: string[] = [];
-    const writing = Promise.withResolvers<void>();
-    const closed = Promise.withResolvers<void>();
-    const decoder = new OpenHeaderDecoder();
-    let output!: ReadableByteStreamController;
-    let opened = false;
-    const run = fixture(
-      () => ({
-        ready: Promise.resolve(),
-        closed: closed.promise,
-        createBidirectionalStream: () =>
-          Promise.resolve({
-            readable: new ReadableStream<Uint8Array>({
-              type: "bytes",
-              start(controller) {
-                if (!("byobRequest" in controller)) throw new Error("Expected byte stream");
-                output = controller;
-              },
-            }),
-            writable: new WritableStream<Uint8Array>({
-              write(bytes) {
-                if (!opened && decoder.push(bytes) && inFlight === "data") {
-                  opened = true;
-                  output.enqueue(Uint8Array.from(okReply()));
-                  return;
-                }
-                writing.resolve();
-                return new Promise((resolve) => setTimeout(resolve, 10));
-              },
-              abort() {
-                order.push("stream abort");
-              },
-            }),
-          }),
-        close() {
-          order.push("transport close");
-          closed.resolve();
-        },
-      }),
-      undefined,
-      { carriers: ["webtransport"] },
-    );
+  const cases = ["caller abort", "revoke", "close"].map((event) => ({ event, inFlight: "header" }));
+  const orders: Record<string, string[]> = {};
+  for (const { event, inFlight } of cases.concat([{ event: "close", inFlight: "data" }])) {
+    const relay = handoffTransport({ reply: inFlight === "data" });
+    const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
     const abort = new AbortController();
     const opening = run.relay.connect(target, abort.signal);
     void opening.catch(() => {});
-    if (inFlight === "data") {
-      const writer = (await opening).writable.getWriter();
-      void writer.write(new Uint8Array(16)).catch(() => {});
-      await writing.promise;
-      await run.relay.close();
-    } else {
-      await writing.promise;
-      abort.abort(new Error("caller stopped during the header"));
-      await opening.catch(() => {});
-      await run.relay.close();
-    }
-    expect({ inFlight, order }).toEqual({ inFlight, order: ["stream abort", "transport close"] });
+    if (inFlight === "data")
+      void (await opening).writable
+        .getWriter()
+        .write(new Uint8Array(16))
+        .catch(() => {});
+    await relay.writing;
+    let closing: Promise<void> | undefined;
+    if (event === "caller abort") abort.abort(new Error("caller stopped"));
+    if (event === "revoke") run.relay.revoke();
+    if (event === "close") closing = run.relay.close();
+    // A browser write in flight settles within the microtasks of the current task.
+    await microtasks(20);
+    relay.release();
+    await opening.catch(() => {});
+    await (closing ?? run.relay.close());
+    orders[`${event} during ${inFlight}`] = relay.order;
   }
+  const expected = ["stream abort", "transport close"];
+  expect(orders).toEqual({
+    "caller abort during header": expected,
+    "revoke during header": expected,
+    "close during header": expected,
+    "close during data": expected,
+  });
+});
+
+test("a stream abort that never settles still lets the session close its transport", async () => {
+  // The wait for abort hand-off ends with the current task: it never spends the cleanup deadline.
+  const settles = handoffTransport({ reply: true, stallAbort: true });
+  const run = fixture(settles.factory, undefined, { carriers: ["webtransport"] });
+  void (await run.relay.connect(target, new AbortController().signal)).writable
+    .getWriter()
+    .write(new Uint8Array(16))
+    .catch(() => {});
+  await settles.writing;
+  const closing = run.relay.close();
+  settles.release();
+  await expect(closing).resolves.toBeUndefined();
+  expect(settles.order).toEqual(["stream abort", "transport close"]);
+
+  const hangs = handoffTransport({ reply: true, stallAbort: true, close: "hangs" });
+  const stuck = fixture(hangs.factory, undefined, { carriers: ["webtransport"] });
+  void (await stuck.relay.connect(target, new AbortController().signal)).writable
+    .getWriter()
+    .write(new Uint8Array(16))
+    .catch(() => {});
+  await hangs.writing;
+  const unsettled = stuck.relay.close();
+  hangs.release();
+  await expect(unsettled).rejects.toThrow();
+  expect(hangs.order).toEqual(["stream abort", "transport close"]);
+}, 15000);
+
+test("a transport close that throws leaves the relay close rejected", async () => {
+  const relay = handoffTransport({ reply: true, close: "throws" });
+  const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+  await run.relay.connect(target, new AbortController().signal);
+  await expect(run.relay.close()).rejects.toThrow();
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
 });

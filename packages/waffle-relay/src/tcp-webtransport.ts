@@ -71,7 +71,7 @@ class SharedSession {
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
-  private readonly resets = new Set<Promise<void>>();
+  private readonly aborts = new Set<Promise<void>>();
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
   constructor(private readonly host: SessionHost) {
@@ -102,10 +102,10 @@ class SharedSession {
       },
     };
   }
-  /** A stream reset that `shut` lets settle before it closes the transport. */
-  holdClose(receipt: Promise<void>): void {
-    this.resets.add(receipt);
-    void receipt.then(ignore, ignore).then(() => this.resets.delete(receipt));
+  /** A stream abort that `shut` lets reach its sink before it closes the transport. */
+  holdClose(handoff: Promise<void>): void {
+    this.aborts.add(handoff);
+    void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
   }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
@@ -143,16 +143,21 @@ class SharedSession {
     return transport;
   }
   /**
-   * Closes after the stream resets already started settle. Chromium crashes the renderer when a
-   * send stream's abort completes after its WebTransport closed: the abort waits for an in-flight
-   * write, then calls WebTransport::ResetStream on the released connection (seen through 156).
+   * Closes once the stream aborts already started reach their sinks. Chromium crashes the renderer
+   * when a send stream's abort lands after its WebTransport closed: an abort with a write in flight
+   * waits for that write, then calls WebTransport::ResetStream on the released connection (seen
+   * through 156). Chromium hands every abort off within the microtasks after it starts, so the wait
+   * ends with the current task at the latest and never spends the cleanup deadline. A failed
+   * `close()` stays visible as unsettled cleanup; the transport's own `closed` rejection is terminal.
    */
   private shut(transport: WebTransportLike): void {
-    const closing = deadline(Promise.allSettled(Array.from(this.resets)), DRAIN_MS)
-      .then(ignore, ignore)
-      .then(() => transport.close({ closeCode: 0, reason: "cleanup" }))
-      .then(() => transport.closed);
-    this.host.ownCleanup(closing.then(ignore, ignore));
+    const handedOff = Promise.race([Promise.allSettled(Array.from(this.aborts)), nextTask()]);
+    this.host.ownCleanup(
+      handedOff.then(() => {
+        transport.close({ closeCode: 0, reason: "cleanup" });
+        return transport.closed.then(ignore, ignore);
+      }),
+    );
   }
 }
 
@@ -192,6 +197,7 @@ export class WebTransportCarrier {
     let lease: Lease | undefined;
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
+    let resetOnEnd: (() => void) | undefined;
     let admitted = false;
     let replied = false;
     try {
@@ -210,8 +216,13 @@ export class WebTransportCarrier {
         options.windowBytes,
         browserResetReason,
         transport.closed,
-        (receipt) => session.holdClose(receipt),
+        (handoff) => session.holdClose(handoff),
       );
+      // An opening stream resets in the same turn its session ends, as an open connection's flow
+      // does, so the session sees its abort before it closes the transport.
+      const opening = framed;
+      resetOnEnd = () => void opening.reset(3).catch(ignore);
+      session.ended.addEventListener("abort", resetOnEnd, { once: true });
       channel = framed.channel;
       setup.throwIfAborted();
       // The session learns of a transport close a microtask late; a stream that already errored
@@ -268,6 +279,7 @@ export class WebTransportCarrier {
       throw new WebTransportAttemptError(!admitted);
     } finally {
       clearTimeout(timer);
+      if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
     }
   }
   /** Selects the shared session, creating one if none is usable, and reserves it at once. */
@@ -405,3 +417,6 @@ function browserFactory(
   });
 }
 function ignore(): void {}
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}

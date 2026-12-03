@@ -11,6 +11,7 @@ export class ByteChannel {
   readonly writer: WritableStreamDefaultWriter<Uint8Array>;
   private rest: Uint8Array | undefined;
   private cancellation: Promise<void> | undefined;
+  private abortHandoff: Promise<void> | undefined;
   constructor(
     stream: ByteStream,
     private resetReason: (code: ResetCode) => unknown,
@@ -52,11 +53,18 @@ export class ByteChannel {
       return result.header;
     }
   }
+  /**
+   * The writer abort `reset` started. It settles once the stream has handed the abort to its sink,
+   * which a browser stream does within the microtasks after a write in flight settles.
+   */
+  get aborted(): Promise<void> | undefined {
+    return this.abortHandoff;
+  }
   reset(code: ResetCode): Promise<void> {
-    this.cancellation ??= Promise.allSettled([
-      this.reader.cancel(this.resetReason(code)),
-      this.writer.abort(this.resetReason(code)),
-    ]).then(async () => {
+    if (this.cancellation) return this.cancellation;
+    const cancelling = this.reader.cancel(this.resetReason(code));
+    this.abortHandoff = this.writer.abort(this.resetReason(code));
+    this.cancellation = Promise.allSettled([cancelling, this.abortHandoff]).then(async () => {
       await Promise.allSettled([this.reader.closed, this.writer.closed]);
     });
     return this.cancellation;
