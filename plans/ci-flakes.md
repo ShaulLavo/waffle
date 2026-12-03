@@ -267,3 +267,26 @@ prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
 `WAFFLE_LIBC_FIXTURES` is unset. Both ran inside 41 network test files run together under the
 heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
 Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
+
+## Relay WebTransport browser rows, 2026-12-03
+
+Seen in `packages/waffle-relay` `test:conformance:webtransport` (Chromium, TypeScript server) on
+the PC heavy runner, while #785 was in review.
+
+`g5.wt.negative-not-allowlisted` failed once in 17 full browser runs. It passed 25 of 25 when run
+alone, and the other negative rows passed 75 of 75. The denial reply and FIN arrived, but the
+writable side ended with `stopped:NetworkError: The stream was aborted by the remote server`
+instead of `stopped:1`, so the row's `{ readable: "fin", writable: "stopped:1" }` check failed.
+In a net log of 11 full runs (no repeat of this row), every STOP_SENDING and RESET_STREAM the
+browser received carried a mapped WebTransport code (1 to 4). So the server sends its code, and
+Chromium sometimes surfaces the stop without it. The same run showed one cause: a server stop that
+beats a write still in flight in the browser rejects the write with this generic error. #785 fixed
+that for `g1.wt.limit`, where the client reads the readable side's RESET_STREAM code after a failed
+header write. Hypothesis for this row: the stop reaches the network service while Chromium still
+counts the header write as in flight, and the writable then errors with the write's generic
+error. Next step: run the browser suite with `--log-net-log` until this row fails, then compare the
+failing stream's STREAM, ACK and STOP_SENDING order with a passing one. Do not loosen the row.
+
+`g1.client.slow-half-close-webtransport` failed once in the same 11-run loop with
+`evaluate: Target crashed`: Chromium's renderer died partway through the row. No cause is known,
+and it has not been seen again.
