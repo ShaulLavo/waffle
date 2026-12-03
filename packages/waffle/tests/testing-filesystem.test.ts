@@ -7,6 +7,7 @@ import {
   type TestFilesystem,
   type TestFilesystemOptions,
 } from "@waffle-os/runtime/testing/filesystem";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -142,7 +143,6 @@ for (const storage of ["memory", "disk"] as const) {
     await listing.next();
     const watch = root.watch()[Symbol.asyncIterator]();
 
-    // Unmount refuses while anything still holds the mount, so this resolving shows nothing does.
     const disposing = fs.dispose();
     expect(fs.dispose()).toBe(disposing);
     await disposing;
@@ -219,6 +219,46 @@ for (const storage of ["memory", "disk"] as const) {
   });
 }
 
+/** Run `create`, recording a weak reference to the kernel host that serves its first request. */
+async function withKernelRef<T>(create: () => Promise<T>): Promise<[T, WeakRef<object>]> {
+  const handleRequest = VfsKernelWorkerHost.prototype.handleRequest;
+  let kernel: WeakRef<object> | undefined;
+  VfsKernelWorkerHost.prototype.handleRequest = function (this: VfsKernelWorkerHost, request) {
+    kernel ??= new WeakRef(this);
+    return handleRequest.call(this, request);
+  };
+  try {
+    const created = await create();
+    return [created, kernel!];
+  } finally {
+    VfsKernelWorkerHost.prototype.handleRequest = handleRequest;
+  }
+}
+
+async function collected(ref: WeakRef<object>): Promise<boolean> {
+  // A hang cap, not a timing: collection usually lands on the first pass.
+  for (let pass = 0; pass < 100 && ref.deref() !== undefined; pass++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    Bun.gc(true);
+  }
+  return ref.deref() === undefined;
+}
+
+for (const storage of ["memory", "disk"] as const) {
+  test(`a disposed ${storage} fixture the caller still holds frees its kernel`, async () => {
+    const [fs, kernel] = await withKernelRef(() => createTestFilesystem({ storage }));
+    const root = await fs.root("/");
+    const file = await root.open("big", { access: "write", create: true });
+    await file.write(new Uint8Array(4 * 1024 * 1024));
+    await fs.dispose();
+
+    expect(await collected(kernel)).toBe(true);
+    // The fixture and its handles stay reachable, and refuse calls as before.
+    expect(await errnoOf(root.stat("."))).toBe(EBADF);
+    expect(await errnoOf(fs.sync())).toBe(EBADF);
+  });
+}
+
 test("Node runs the test filesystem through the prepared package export", () => {
   const script = `
     import assert from "node:assert/strict";
@@ -234,6 +274,7 @@ test("Node runs the test filesystem through the prepared package export", () => 
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
+      timeout: 60_000,
     }),
   ).not.toThrow();
 });

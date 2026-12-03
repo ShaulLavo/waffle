@@ -45,19 +45,29 @@ function rootMount(options: TestFilesystemOptions): KernelWorkerMountConfig {
   return { at: "/", type: "diskfs", backend: "indexeddb", workspace: crypto.randomUUID() };
 }
 
+/**
+ * Serve kernel requests that arrive on `port`. The host lives only in this scope, so once the
+ * port's listener is cleared nothing reaches it, even while the caller still holds the fixture.
+ */
+function serveKernel(port: MessagePort): void {
+  const kernel = new InMemoryDiskKernelHost((event) => port.postMessage(event));
+  port.onmessage = (event: MessageEvent) => {
+    void kernel.handleRequest(event.data as KernelWorkerRequest).then(({ response, transfer }) => {
+      port.postMessage(response, transfer ?? []);
+    });
+  };
+}
+
 /** Create an empty filesystem. Open roots with `root(path, options)`, as on `runtime.filesystem`. */
 export async function createTestFilesystem(
   options: TestFilesystemOptions = {},
 ): Promise<TestFilesystem> {
   const channel = new MessageChannel();
-  const kernelPort = channel.port1;
-  const kernel = new InMemoryDiskKernelHost((event) => kernelPort.postMessage(event));
-  kernelPort.onmessage = (event: MessageEvent) => {
-    void kernel.handleRequest(event.data as KernelWorkerRequest).then(({ response, transfer }) => {
-      kernelPort.postMessage(response, transfer ?? []);
-    });
-  };
+  serveKernel(channel.port1);
+  // Terminating a Worker frees its kernel. Here the caller may keep the fixture after disposal, so
+  // clearing the listener is what lets the kernel and its file data be collected.
   const closePorts = (): void => {
+    channel.port1.onmessage = null;
     channel.port1.close();
     channel.port2.close();
   };
