@@ -244,7 +244,7 @@
     "check:tooling": "tsc -p tsconfig.tooling.json",
     "check:source": "bun test tooling/typescript-source.test.ts && bun tooling/typescript-source.ts && bun ../../tools/waffle-family-metadata.ts",
     "unused": "knip --no-progress",
-    "duplicates": "jscpd --fail-on-new-clones 0",
+    "duplicates": "bun test scripts/quality-duplicates.test.ts && bun scripts/quality-duplicates.ts && jscpd --fail-on-new-clones 0",
     "quality": "bun run check:gpu-stream && bun run check:source && bun run check:exports && bun run lint && bun run lint:structure && bun run format:check && bun run check && bun run check:nodenext && bun run check:dom-consumer && bun run check:tooling && bun run unused && bun run duplicates && bun tooling/quality-probes.ts",
     "build:network": "bun tooling/build-network.ts",
     "size:network": "bun tooling/network-size.ts",
@@ -277,6 +277,14 @@
     "vitest": "5.0.2",
     "wabt": "1.0.39",
     "webdriverio": "9.29.1"
+  },
+  "peerDependencies": {
+    "playwright": "^1.64.1"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
   },
   "waffleHostInterface": 4
 }

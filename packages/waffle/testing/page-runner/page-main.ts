@@ -14,6 +14,8 @@ export type Configuration<R> = {
   run: string;
   token: string;
   group: string;
+  /** The host's heartbeat budget, read by the page reporter for its control deadline. */
+  heartbeatMs: number;
   ledger: StorageEntry[];
   serviceWorker?: ServiceWorkerEntry;
   registrationAttempts?: WorkerAttempt[];

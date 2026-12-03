@@ -331,6 +331,30 @@ test("shutdown while pending closes the writer once after Open and keeps replies
   );
 });
 
+test("a write after SHUT_WR fails with EPIPE and replies keep flowing", async () => {
+  const fixture = scripted();
+  await withPeer(
+    async () => fixture.stream,
+    async (client) => {
+      const handle = await connect(client);
+      await opened(client, handle);
+      expect(await client.call({ op: "shutdown", handle })).toBe(0);
+      for (const late of [bytes("late"), EMPTY]) {
+        expect(await client.call({ op: "write", handle, bytes: late })).toBe(-1);
+        expect(JSON.parse(String(await client.call({ op: "error", handle })))).toMatchObject({
+          code: "EPIPE",
+        });
+        expect(JSON.parse(String(await client.call({ op: "error", handle: 0 })))).toMatchObject({
+          code: "EPIPE",
+        });
+      }
+      fixture.data(bytes("reply after FIN"));
+      expect(await read(client, handle)).toEqual(bytes("reply after FIN"));
+      expect(fixture.writes).toEqual([]);
+    },
+  );
+});
+
 test("target EOF leaves the guest write direction open", async () => {
   const fixture = scripted();
   await withPeer(

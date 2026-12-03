@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isBuiltin } from "node:module";
 import ts from "typescript-api";
 import manifest from "../package.json" with { type: "json" };
 
@@ -83,3 +84,44 @@ for (const [name, conditions] of Object.entries(manifest.exports)) {
 console.log(
   `Runtime export allowlist: ${publicExports.length} public and ${testingExports.length} testing subpaths`,
 );
+
+const declared = new Set(
+  Object.keys(manifest.dependencies).concat(Object.keys(manifest.peerDependencies)),
+);
+const visited = new Set<string>();
+const pending = testingExports.map((name) =>
+  resolve(root, manifest.exports[name as keyof typeof manifest.exports].types),
+);
+function checkImports(file: string): void {
+  const source = readFileSync(file, "utf8");
+  for (const entry of ts.preProcessFile(source, true, true).importedFiles) {
+    const specifier = entry.fileName;
+    if (isBuiltin(specifier)) continue;
+    if (
+      specifier.startsWith(".") ||
+      specifier === manifest.name ||
+      specifier.startsWith(`${manifest.name}/`)
+    ) {
+      const target = ts.resolveModuleName(
+        specifier,
+        file,
+        { moduleResolution: ts.ModuleResolutionKind.Bundler },
+        ts.sys,
+      ).resolvedModule;
+      if (!target) throw new Error(`Cannot resolve ${specifier} from ${file}`);
+      pending.push(target.resolvedFileName);
+      continue;
+    }
+    const parts = specifier.split("/");
+    const dependency = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
+    if (!declared.has(dependency))
+      throw new Error(`${file} imports undeclared dependency ${dependency}`);
+  }
+}
+
+while (pending.length) {
+  const file = pending.pop()!;
+  if (visited.has(file)) continue;
+  visited.add(file);
+  checkImports(file);
+}

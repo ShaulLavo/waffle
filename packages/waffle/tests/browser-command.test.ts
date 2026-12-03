@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runBrowserSuite } from "../scripts/browser-command.ts";
+import { readPidFile, waitForPidFile } from "./pid-file.ts";
 
 const linuxTest = process.platform === "linux" ? test : test.skip;
 const repo = resolve(import.meta.dir, "..");
@@ -23,17 +24,11 @@ function alive(pid: number): boolean {
     return false;
   }
 }
-function kill(pid: number, signal: NodeJS.Signals): void {
+function kill(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
   try {
     process.kill(pid, signal);
   } catch {}
-}
-async function ready(path: string): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (!existsSync(path)) {
-    if (Date.now() >= deadline) throw Error("fixture readiness timeout");
-    await Bun.sleep(10);
-  }
 }
 
 linuxTest(
@@ -65,16 +60,15 @@ setInterval(() => {}, 1000);
         () => false,
         () => true,
       );
-      await ready(join(root, "ready"));
+      await waitForPidFile(join(root, "ready"), 5000);
       controller.abort();
       expect(await outcome).toBe(true);
       expect(existsSync(join(root, "cleaned"))).toBe(true);
-      expect(alive(Number(readFileSync(join(root, "browser"), "utf8")))).toBe(false);
+      expect(alive(await waitForPidFile(join(root, "browser"), 0))).toBe(false);
     } finally {
       controller.abort();
       await execution?.catch(() => {});
-      if (existsSync(join(root, "browser")))
-        kill(Number(readFileSync(join(root, "browser"), "utf8")), "SIGKILL");
+      kill(readPidFile(join(root, "browser")), "SIGKILL");
       rmSync(root, { recursive: true, force: true });
     }
   },
@@ -126,8 +120,8 @@ await supervisor.exited;
     stderr: "inherit",
   });
   try {
-    await ready(join(root, "ready"));
-    if (mode === "killed-owner") kill(Number(readFileSync(join(root, "ready"), "utf8")), "SIGKILL");
+    const owner = await waitForPidFile(join(root, "ready"), 5000);
+    if (mode === "killed-owner") kill(owner, "SIGKILL");
     if (mode === "hung-owner") child.kill("SIGTERM");
     if (mode === "killed-launcher") child.kill("SIGKILL");
     const exit = await Promise.race([
@@ -137,7 +131,7 @@ await supervisor.exited;
       }),
     ]);
     expect(exit === 0).toBe(mode === "normal" || mode === "fast-exit");
-    const browser = Number(readFileSync(join(root, "browser"), "utf8"));
+    const browser = await waitForPidFile(join(root, "browser"), 0);
     const scratch = readFileSync(join(root, "scratch"), "utf8").split("\n");
     const end = Date.now() + 5000;
     while (alive(browser) || scratch.some(existsSync)) {
@@ -150,10 +144,8 @@ await supervisor.exited;
   } finally {
     child.kill("SIGKILL");
     await child.exited;
-    if (existsSync(join(root, "browser")))
-      kill(Number(readFileSync(join(root, "browser"), "utf8")), "SIGKILL");
-    if (existsSync(join(root, "ready")))
-      kill(Number(readFileSync(join(root, "ready"), "utf8")), "SIGKILL");
+    kill(readPidFile(join(root, "browser")), "SIGKILL");
+    kill(readPidFile(join(root, "ready")), "SIGKILL");
     rmSync(root, { recursive: true, force: true });
   }
 }

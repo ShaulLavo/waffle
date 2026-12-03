@@ -21,6 +21,8 @@ class FakeTree {
   unbinds: { path: string; unlink: boolean }[] = [];
   failUnbinds = 0;
   gate: Promise<void> | undefined;
+  /** Runs when a bind reaches `gate`. */
+  onBind: (() => void) | undefined;
   closed = 0;
   /** Scope attaches: abstract names must never cause one. */
   attaches = 0;
@@ -28,6 +30,7 @@ class FakeTree {
     this.attaches++;
     const calls: Record<string, (...args: any[]) => Promise<unknown>> = {
       bindSocketPath: async (_root: number, path: string, lease: number) => {
+        this.onBind?.();
         await this.gate;
         // The kernel's bind answers an occupied name with EADDRINUSE (3), as Linux does.
         if (this.nodes.has(path)) return { error: 3 };
@@ -160,6 +163,7 @@ test("half-close orders bytes before EOF and keeps the reverse direction", async
   expect(await client.call("write", conn, new Uint8Array([1, 2, 3]))).toBe(3);
   expect(await client.call("shutdown", conn)).toBe(OK);
   expect(await client.call("write", conn, new Uint8Array([4]))).toBe(ERROR);
+  expect((await client.error(conn)).code).toBe("EPIPE");
   expect(await server.readAll(accepted, 3)).toEqual(new Uint8Array([1, 2, 3]));
   let eof = await server.call<Uint8Array | number>("read", accepted, 16);
   while (eof === AGAIN) {
@@ -297,10 +301,12 @@ test("a full backlog refuses; runtime pair and listener caps fail with ENOBUFS a
 test("helper disposal during bind rolls the node back by lease and never publishes a handle", async () => {
   const { network, tree, owner } = await runtime();
   const gate = Promise.withResolvers<void>();
+  const binding = Promise.withResolvers<void>();
   tree.gate = gate.promise;
+  tree.onBind = binding.resolve;
   const server = guest(network);
   const pending = server.call("listenPath", "/late");
-  await Bun.sleep(20);
+  await binding.promise;
   server.helper.dispose();
   gate.resolve();
   expect(await pending).toBe(ERROR);

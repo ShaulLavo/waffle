@@ -484,6 +484,68 @@ async function pausedTarget(token: string): Promise<void> {
   await client.close();
   await relay.close();
 }
+function creditLedger(ws: WebSocket) {
+  const ledger = { credit: 0, fin: false, data: 0 };
+  ws.on("message", (data: Buffer, binary: boolean) => {
+    assert.ok(binary, "no text after open");
+    if (data[0] === 2) ledger.credit += data.readUInt32BE(1);
+    else if (data[0] === 1) ledger.fin = true;
+    else ledger.data += data.length - 1;
+  });
+  return ledger;
+}
+// Protocol v1 peer-FIN credit flush, with the relay as receiver: after the guest's FIN the
+// relay credits consumed bytes below the quarter-window threshold.
+async function peerFinCreditFlush(token: string): Promise<void> {
+  let accepted: Socket | undefined;
+  let pauseNext = false;
+  let targetBytes = 0;
+  const sink = createServer({ allowHalfOpen: true }, (socket) => {
+    accepted = socket;
+    if (pauseNext) socket.pause();
+    socket.on("data", (chunk) => {
+      targetBytes += chunk.length;
+    });
+    socket.once("end", () => socket.end());
+  });
+  const { endpoint, relay } = await relayFor(await listen(sink));
+  const small = await openRaw(endpoint, token);
+  const smallLedger = creditLedger(small);
+  const smallClosed = once(small, "close");
+  small.send(Buffer.concat([Uint8Array.of(0), Buffer.alloc(100, 5)]));
+  small.send(Uint8Array.of(1));
+  assert.equal((await smallClosed)[0], 1000);
+  assert.deepEqual(smallLedger, { credit: 100, fin: true, data: 0 });
+  assert.equal(targetBytes, 100);
+
+  pauseNext = true;
+  targetBytes = 0;
+  const large = await openRaw(endpoint, token);
+  const ledger = creditLedger(large);
+  const largeClosed = once(large, "close");
+  const queued = () => relay.tcp!.counters.reduce((sum, value) => sum + value.toTargetBytes, 0);
+  const frame = Buffer.concat([Uint8Array.of(0), Buffer.alloc(65536, 9)]);
+  let sent = 0;
+  while (queued() < 262144) {
+    assert.ok(sent < 64 * 1024 * 1024, "paused TCP target must stop the relay's credit");
+    if (sent - ledger.credit + 65536 > 262144) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      continue;
+    }
+    large.send(frame);
+    sent += 65536;
+  }
+  // FIN arrives while a full window is still queued. Nothing here observes when the relay
+  // processes it, so the partial-queue rule is proved in the shared TcpState test; this row
+  // proves the flush completes once the queue drains.
+  large.send(Uint8Array.of(1));
+  accepted!.resume();
+  await until(() => ledger.credit === sent, 10000);
+  assert.equal((await largeClosed)[0], 1000);
+  assert.equal(targetBytes, sent);
+  assert.equal(ledger.fin, true);
+  await relay.close();
+}
 async function shutdownAndCarrierCases(port: number, token: string): Promise<void> {
   const { relay, endpoint } = await relayFor(port, { idleTimeoutMs: 20 });
   const idle = await openRaw(endpoint, token);
@@ -529,6 +591,7 @@ try {
   await limitsCases(port, token);
   await transfer(port, token);
   await pausedTarget(token);
+  await peerFinCreditFlush(token);
   await carrierLossAndShutdown(endpoint, token);
   await shutdownAndCarrierCases(port, token);
   await until(() => relay.tcp?.active === 0);

@@ -413,3 +413,22 @@ looked. Measured on a cold Nuxt dev boot (bun-wasm #1092, 2026-11-26): an epoch-
 that every tab's clients can read with an `Atomics` load, kept coherent across tabs by the
 multitab protocol, with `ENOTSUP` as the explicit 'don't cache' answer. Consumers: bun-wasm module
 resolution caches, and Waffle's own client path and stat caches in multitab mode.
+
+### Follow-up: W5 IndexedDB samples fail at dispose, 2026-12-03
+
+Status: Approved follow-up. Found during PR 788 review, and it predates that PR. In the VFS
+benchmark's W5 ownership workload on the Chromium host lane, the OPFS samples measure handoffs,
+but every IndexedDB sample fails during `dispose` with `This workspace was opened in another
+tab`. The review's focused control failed all 7 IndexedDB samples with PR 788's host-side
+ownership polling, and all 7 again with the earlier single-sample wait restored in isolation, so
+the wait change is not the cause. Reproduce from `packages/waffle` on a clean, committed tree:
+
+```sh
+bun tooling/vfs-benchmark.ts --output /work/tmp/vfs-w5-evidence --campaign w5-idb-dispose \
+  --browsers chromium --workloads W5 --lanes host
+```
+
+Then compare the `opfs-memory` and `indexeddb` W5 samples in the `VFS_EVIDENCE` lines. Next step:
+find which page still holds the workspace when `runOwnership` disposes `pages[3]` after
+`handoffPages`, or which one `takeoverPages` leaves behind, and record the owner and generation of
+each page at that dispose.

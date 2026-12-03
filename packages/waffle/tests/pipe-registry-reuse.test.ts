@@ -12,8 +12,7 @@ type Controller = InstanceType<Pipes["PipeController"]>;
 type Endpoint = ReturnType<Controller["retain"]>;
 type Handle = production.PipeEndpointHandle;
 
-const { PipeErrno, PipePublicationRegistry, attachPipeEndpoint, pipeLayoutOf, pipeRingOffset } =
-  production;
+const { PipeErrno, PipePublicationRegistry, attachPipeEndpoint, pipeRingOffset } = production;
 
 /** Cell index behind one ring's mapping word: 0 published, 1 consumed. */
 function mappedCell(handle: Handle, cursor: 0 | 1): number {
@@ -23,10 +22,10 @@ function mappedCell(handle: Handle, cursor: 0 | 1): number {
 }
 /** Cell indices every ring of the pipe maps. */
 function mappedCells(handle: Handle): number[] {
-  const layout = pipeLayoutOf(handle);
   const cells: number[] = [];
   for (let ring = 0; ring < handle.maxWriters + handle.maxReaders; ring++) {
-    const mapping = new Int32Array(handle.buffer, 40 + ring * layout.ringBytes + 24, 2);
+    const offset = pipeRingOffset({ ...handle, mode: "write", slot: ring });
+    const mapping = new Int32Array(handle.buffer, offset + 24, 2);
     for (const word of mapping) if (word > 0) cells.push((word - 1) & 0xffff);
   }
   return cells.sort((a, b) => a - b);

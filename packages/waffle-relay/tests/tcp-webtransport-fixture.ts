@@ -155,7 +155,11 @@ try {
   );
   const origin = `http://127.0.0.1:${await listen(pageServer)}`;
   let scheduled = () => {};
-  let wall = Date.now();
+  // The wall clock never runs behind real time, because certificate validation compares it with
+  // openssl's real notBefore. Each planned rotation jumps it almost one rotation period ahead, and
+  // the period is long enough that real time alone never rotates during the fixture.
+  const rotationMs = 120000;
+  let wall = 0;
   const internalModule = new URL("../dist/node-webtransport-internal.js", import.meta.url).href;
   const { createNativeRelay }: typeof import("../src/node-webtransport-internal.js") = await import(
     internalModule
@@ -169,12 +173,12 @@ try {
         tokenSecret: secret,
         destinations: [{ ...target, connect: { host: "127.0.0.1", port: echoPort } }],
         limits: { windowBytes },
-        webtransport: { bind: { host: "127.0.0.1", port: await udpPort() }, rotationMs: 2000 },
+        webtransport: { bind: { host: "127.0.0.1", port: await udpPort() }, rotationMs },
         log: (entry) => logs.push(entry),
       },
     },
     {
-      wallNow: () => wall,
+      wallNow: () => Math.max(wall, Date.now()),
       monotonicNow: () => performance.now(),
       scheduleCheck(callback) {
         scheduled = callback;
@@ -645,7 +649,9 @@ try {
   for (let cycle = 0; cycle < 3; cycle++) {
     const previous = native.lifecycle().status().generation;
     await new Promise((resolve) => setTimeout(resolve, 2100));
-    wall = Date.now();
+    // notBefore is rounded down to the second. The sleep above makes the serving certificate more
+    // than a second old, so this jump rotates it, while the replacement stays fresh.
+    wall = Date.now() + rotationMs - 1000;
     scheduled();
     assert.equal(native.lifecycle().discovery(), null);
     const healthGap = await fetch(`${endpoint}readyz`);

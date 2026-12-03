@@ -170,6 +170,10 @@ test("generic handles support local pipes, partial reads, half-close and per-hos
   expect(host.write(server, encode("response"))).toBe(8);
   expect(decode(host.read(client, 20))).toBe("response");
   expect(host.write(client, encode("late"))).toBe(ERROR);
+  expect(JSON.parse(String(host.error(client))).code).toBe("EPIPE");
+  expect(JSON.parse(String(host.error(0))).code).toBe("EPIPE");
+  expect(host.write(server, encode("still open"))).toBe(10);
+  expect(decode(host.read(client, 20))).toBe("still open");
   expect(JSON.parse(String(host.peerAddr(client))).port).toBe(port);
   expect(JSON.parse(String(host.localAddr(server))).port).toBe(port);
   expect(host.close(client)).toBe(OK);
