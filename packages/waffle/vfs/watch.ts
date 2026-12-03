@@ -76,6 +76,14 @@ export interface MutationWatchEvent {
   };
 }
 
+function wakeWatch(sub: WatchSubscription): void {
+  try {
+    sub.onWake?.();
+  } catch {
+    // The batch is already available to the watcher.
+  }
+}
+
 function estimateBatchBytes(batch: WatchBatch): number {
   if (batch.kind !== "changes") return 32;
   let total = 32;
@@ -167,10 +175,12 @@ export class VfsWatchManager {
     if (targets.length === 0) return;
 
     // A failed lookup loses a watch event, but the mutation has already applied.
-    const snapshot = await this.captureProjectionSnapshot(event).catch(() => ({
-      parentLinks: undefined,
-      truncated: true,
-    }));
+    const snapshot = targets.some((sub) => !sub.inodeTarget)
+      ? await this.captureProjectionSnapshot(event).catch(() => ({
+          parentLinks: undefined,
+          truncated: true,
+        }))
+      : { parentLinks: undefined, truncated: false };
     for (const sub of targets) {
       if (sub.closed) continue;
       // An identity watch needs no aliases, so a truncated fan-out cannot cost it events.
@@ -247,7 +257,7 @@ export class VfsWatchManager {
       const resolve = sub.waiters.shift()!;
       resolve({ value: undefined, done: true });
     }
-    sub.onWake?.();
+    wakeWatch(sub);
   }
 
   private subscriptionsForDriver(driver: FilesystemDriver): WatchSubscription[] {
@@ -283,7 +293,7 @@ export class VfsWatchManager {
     if (sub.waiters.length > 0) {
       const resolve = sub.waiters.shift()!;
       resolve({ value: { kind: "gap", reason: "overflow" }, done: false });
-      sub.onWake?.();
+      wakeWatch(sub);
       return;
     }
     if (!sub.overflowed) {
@@ -293,7 +303,7 @@ export class VfsWatchManager {
       sub.queue.push(gap);
       sub.queuedBytes = estimateBatchBytes(gap);
     }
-    sub.onWake?.();
+    wakeWatch(sub);
   }
 
   private pushBatch(sub: WatchSubscription, batch: WatchBatch): void {
@@ -306,7 +316,7 @@ export class VfsWatchManager {
     if (sub.waiters.length > 0) {
       const resolve = sub.waiters.shift()!;
       resolve({ value: batch, done: false });
-      sub.onWake?.();
+      wakeWatch(sub);
       return;
     }
     if (
@@ -319,7 +329,7 @@ export class VfsWatchManager {
     sub.overflowed = false;
     sub.queue.push(batch);
     sub.queuedBytes += size;
-    sub.onWake?.();
+    wakeWatch(sub);
   }
 
   private async captureProjectionSnapshot(event: MutationWatchEvent): Promise<{
