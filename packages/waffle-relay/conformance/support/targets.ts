@@ -6,6 +6,7 @@ import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createServer, connect, type Server, type Socket } from "node:net";
+import { closeMetered } from "./metered.ts";
 import { fillPayload } from "./payload.ts";
 
 export interface Accepted {
@@ -328,5 +329,5 @@ export async function closeTargets(owner?: Owner): Promise<number> {
   const spawned = children.take(owner);
   await Promise.all(open.map((entry) => entry.close()));
   for (const child of spawned) child.kill("SIGKILL");
-  return open.length + spawned.length;
+  return open.length + spawned.length + (await closeMetered(owner));
 }

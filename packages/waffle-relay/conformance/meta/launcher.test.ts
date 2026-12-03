@@ -19,13 +19,15 @@ async function probe(
   signal = "SIGTERM",
   extra: Record<string, string> = {},
 ): Promise<unknown> {
+  // The probe runs the stub binary, never an image this suite run selected.
+  const { WAFFLE_RELAY_SERVER_IMAGE: _image, ...inherited } = process.env;
   const child = Bun.spawn(
     [process.execPath, join(import.meta.dir, "../fixtures/launcher-probe.ts")],
     {
       stdout: "pipe",
       stderr: "pipe",
       env: {
-        ...process.env,
+        ...inherited,
         WAFFLE_RELAY_CONFORMANCE_SERVER: "native",
         WAFFLE_RELAY_SERVER_BIN: binary,
         CONFORMANCE_SCRATCH_ROOT: scratch,

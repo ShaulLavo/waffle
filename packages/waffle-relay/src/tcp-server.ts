@@ -2,12 +2,35 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { canonicalDestination, canonicalOrigin, destinationKey } from "./tcp-destination.js";
-import { mintRelayToken, tokenKey, verifyRelayToken } from "./token.js";
-import { DRAIN_MS, MAX_DATA_BYTES, TCP_PATH, TcpFailure, record } from "./tcp-protocol.js";
+import { MAX_TOKEN_LENGTH, mintRelayToken, tokenKey, verifyRelayToken } from "./token.js";
+import {
+  DRAIN_MS,
+  MAX_DATA_BYTES,
+  TCP_PATH,
+  TcpFailure,
+  WINDOW_BYTES,
+  record,
+  type TcpTarget,
+} from "./tcp-protocol.js";
 import { TcpAdmissions, tcpPolicy, type TcpServerOptions } from "./tcp-policy.js";
 import { ServerTcpStream } from "./tcp-server-stream.js";
 import type { TcpCarrierFactory } from "./tcp-carrier.js";
 import { LifecycleBudget } from "./webtransport-lifecycle.js";
+
+const encoder = new TextEncoder();
+
+/**
+ * A token the relay would accept: within the verifier's length limit, and inside an open header of
+ * at most `maxOpenBytes` for every granted destination at the widest window.
+ */
+function usableToken(token: string, dst: readonly TcpTarget[], maxOpenBytes: number): boolean {
+  if (token.length > MAX_TOKEN_LENGTH) return false;
+  return dst.every(
+    ({ host, port }) =>
+      encoder.encode(JSON.stringify({ v: 1, token, host, port, window: WINDOW_BYTES })).length <=
+      maxOpenBytes,
+  );
+}
 
 export function createTcpRelay(
   options: TcpServerOptions,
@@ -182,6 +205,7 @@ export function createTcpRelay(
           sub: parsed.sub,
           dst,
         });
+        if (!usableToken(token, dst, policy.limits.maxOpenBytes)) throw new TcpFailure("limit");
         if (revoked) {
           json(response, 503, { code: "unavailable" });
           return true;
