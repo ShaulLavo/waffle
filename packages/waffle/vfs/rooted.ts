@@ -6,6 +6,7 @@ import {
 } from "./bytes.js";
 import { Sha256Hasher } from "./diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { isDirectoryAncestor } from "./parent-chain.js";
 import {
   createRevisionReader,
   readFromRevision,
@@ -1183,26 +1184,10 @@ async function applyRemoveTree(
 /** Refuse before removing anything when a mount covers the directory or one below it. */
 async function assertNoMountWithin(mount: RootedMountView, dir: InodeId): Promise<void> {
   for (const covered of mount.coveredBackingDirs.keys()) {
-    if (await isDirectoryWithin(mount.driver, covered, dir)) {
+    if (await isDirectoryAncestor(mount.driver, dir, covered)) {
       throw new VfsErrnoError(Errno.EBUSY, "Cannot remove a tree that contains a mountpoint");
     }
   }
-}
-
-/** Walk `dir`'s parent chain to its top, however deep, stopping if it ever revisits a directory. */
-async function isDirectoryWithin(
-  driver: FilesystemDriver,
-  dir: InodeId,
-  ancestor: InodeId,
-): Promise<boolean> {
-  const visited = new Set<InodeId>();
-  let cur: InodeId | undefined = dir;
-  while (cur !== undefined && !visited.has(cur)) {
-    if (cur === ancestor) return true;
-    visited.add(cur);
-    cur = (await driver.getDirectoryParent(cur))?.parent;
-  }
-  return false;
 }
 
 /**
