@@ -133,9 +133,13 @@ while the underlying behavior persists.
 
 - **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
   filesystem lane, notification relay registration, network and graphics), it terminates a
-  guest Worker that has not yet posted a message or entered the guest, so that Worker never
-  handles the bootstrap. A Worker that started already holds its ports, and its release order
-  is unchanged. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
+  guest Worker that has not reported handling its own bootstrap, so that Worker never handles
+  it. A Worker reports by posting `worker-start` (or a later replacement, exit or error), or by
+  entering the process after its bootstrap was posted; an exec successor inherits an entered
+  process, so only its report counts. Suspension, signal delivery, child exit and the stop
+  fence all go through this one check, and the stop path awaits that same `terminate()` and
+  keeps its failure accounting. A Worker that started already holds its ports, and its
+  release order is unchanged. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
   [broker images](../packages/waffle/browser/process-broker/process-images.ts).
 - **Evidence.** Reproduced on Linux with Playwright 1.64.1 and Firefox 157.0. If a Worker handles
   a message carrying a transferred `MessagePort` after the port's peer closed, `terminate()`
@@ -150,7 +154,11 @@ while the underlying behavior persists.
   without running its guest, as it would after handling the claimed outcome.
 - **Open gap.** The thread runtime's service Worker receives a filesystem lane through
   [its own owner](../packages/waffle/thread/runtime-owner.ts), and revocation still revokes that
-  lane before `terminal()`. A started Worker whose port is still entangling through a busy page
+  lane before `terminal()`. Bringing it under this rule needs its own stop path: that owner
+  stops its service only after `drain` and `dispose` control replies, which an unstarted
+  service never sends, and it is created asynchronously, so revocation can run before it
+  exists. An unstarted service would need a separate fence, debt and capacity release. A
+  started Worker whose port is still entangling through a busy page
   was not reproduced; closing then would need a message round trip on the port to prove.
 - **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
   Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.

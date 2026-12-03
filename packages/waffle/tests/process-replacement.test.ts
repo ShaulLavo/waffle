@@ -86,6 +86,7 @@ function sealed(
 async function fixture(
   options: {
     stop?: () => void | Promise<void>;
+    revoke?: (identity: Parameters<typeof revokeFilesystem>[0]) => void;
     quiesce?: () => void | Promise<void>;
     construct?: () => void;
     launch?: (
@@ -168,7 +169,10 @@ async function fixture(
         ports.push(pair.client.port, pair.server.port);
         return pair.client;
       },
-      revoke: revokeFilesystem,
+      revoke: (identity) => {
+        options.revoke?.(identity);
+        revokeFilesystem(identity);
+      },
       reap: (identity) => {
         reaped.push(identity.owner);
       },
@@ -734,6 +738,67 @@ for (const cancellation of ["kill", "dispose"] as const)
     }
   });
 
+// The process entered under generation 1, so entry alone does not prove the successor Worker
+// handled its own bootstrap.
+test("a killed exec successor that never reported its start is terminated before its filesystem is released", async () => {
+  const stopsAtRevoke: number[] = [];
+  let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
+  const f = await fixture({
+    revoke(identity) {
+      if (successor?.request.filesystem.sab === identity.sab) stopsAtRevoke.push(successor.stops);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const record = f.table.require(f.pid);
+    const reaped = f.reaped.length;
+    f.supervisor.kill(f.pid, 9);
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(stopsAtRevoke.length).toBeGreaterThan(0);
+    expect(stopsAtRevoke.every((stops) => stops === 1)).toBe(true);
+    // Its filesystem identity is reaped: a terminated Worker never finishes its sections.
+    expect(f.reaped.length).toBe(reaped + 1);
+    expect(f.workers.map((worker) => worker.stops)).toEqual([1, 1]);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const outcome of ["pending", "rejected"] as const)
+  test(`an early-retired successor's ${outcome} termination is joined by its physical stop`, async () => {
+    const stopping = deferred();
+    const failure = new Error("native stop failure");
+    let calls = 0;
+    const f = await fixture({ stop: () => (calls++ === 0 ? undefined : stopping.promise) });
+    try {
+      await f.replace();
+      const record = f.table.require(f.pid);
+      let complete = false;
+      f.supervisor.kill(f.pid, 9);
+      await until(() => record.result !== null && f.workers[1]!.stops === 1);
+      const settled = record.stopping!.complete.then(
+        () => (complete = true),
+        () => (complete = true),
+      );
+      await Bun.sleep(20);
+      expect(complete).toBe(false);
+      if (outcome === "pending") {
+        stopping.resolve();
+        await settled;
+        expect(f.workers[1]!.stops).toBe(1);
+        return;
+      }
+      stopping.reject(failure);
+      await settled;
+      await expect(f.broker.dispose()).rejects.toBeInstanceOf(AggregateError);
+    } finally {
+      stopping.resolve();
+      await f.close().catch(() => {});
+    }
+  });
+
 for (const failure of ["worker-error", "cleanup-error"] as const)
   test(`${failure} before replaced selects 126 and settles native return`, async () => {
     const f = await fixture();
@@ -1017,6 +1082,8 @@ test("generation 2 terminal sections are joined by the next handoff and final qu
     leaveTerminalSection(state, transport.directory);
     held = false;
     await until(() => f.workers.length === 3);
+    // The successor handled its own bootstrap before it enters a section.
+    f.workers[2]!.emit({ type: "phase", name: "worker-start", duration: 0 });
     transport = f.workers[2]!.request.runtimeProcess!;
     state = workerProcessState(transport);
     held = enterTerminalSection(state);

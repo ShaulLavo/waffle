@@ -290,8 +290,14 @@ export class ProcessImages {
     return this.children.get(pid)?.accesses;
   }
 
-  shutdownNotifications(pid: number): void {
-    this.disposeNotifications(this.children.get(pid));
+  /**
+   * The broker releases this image's port peers next: suspension, signal delivery and child exit
+   * revoke its filesystem right after this. See settlePorts.
+   */
+  releasePorts(pid: number): void {
+    const child = this.children.get(pid);
+    if (child) this.settlePorts(child);
+    this.disposeNotifications(child);
   }
 
   acknowledged(pid: number): boolean | undefined {

@@ -2189,12 +2189,19 @@ for (const completion of [
   });
 }
 
-for (const started of [false, true])
-  test(`a killed guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
+// Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.
+for (const [ending, started] of [
+  ["killed", false],
+  ["killed", true],
+  ["suspended", false],
+] as const)
+  test(`a ${ending} guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
     const previousWorker = globalThis.Worker;
     const events: string[] = [];
     const workers: FakeWorker[] = [];
     const channels: MessagePort[] = [];
+    // Only the guest's connected filesystem identity counts; dispose revokes the root's too.
+    const guests = new Set<object>();
     class FakeWorker {
       onmessage: ((event: MessageEvent) => void) | null = null;
       onerror: ((event: ErrorEvent) => void) | null = null;
@@ -2216,18 +2223,19 @@ for (const started of [false, true])
       onError() {},
       filesystem: {
         connect(identity) {
+          guests.add(identity);
           const { client, server } = connectFilesystemIdentity(identity);
           channels.push(client.port, server.port);
           return client;
         },
-        revoke() {
-          events.push("revoke");
+        revoke(identity) {
+          if (guests.has(identity)) events.push("revoke");
         },
-        reap() {
-          events.push("reap");
+        reap(identity) {
+          if (guests.has(identity)) events.push("reap");
         },
-        async quiesce() {
-          events.push("quiesce");
+        async quiesce(identity) {
+          if (guests.has(identity)) events.push("quiesce");
         },
       },
       launch: (context) =>
@@ -2244,8 +2252,11 @@ for (const started of [false, true])
         workers[0]!.onmessage?.({
           data: { type: "phase", name: "worker-start", duration: 0 },
         } as MessageEvent);
-      await broker.kill(pid, 2);
-      await supervisor.waitForExit(root.pid, pid);
+      if (ending === "suspended") await broker.dispose();
+      else {
+        await broker.kill(pid, 2);
+        await supervisor.waitForExit(root.pid, pid);
+      }
       const cap = performance.now() + 5_000;
       while (!events.includes("terminate") && performance.now() < cap)
         await new Promise<void>((resolve) => setTimeout(resolve, 1));
@@ -2256,8 +2267,8 @@ for (const started of [false, true])
       // Started: revoke and the fence come first. Never started: nothing is released before
       // terminate, and its filesystem identity is reaped rather than joined.
       if (started) expect(released).toBeLessThan(terminated);
-      else {
-        expect(terminated).toBe(0);
+      else expect(terminated).toBe(0);
+      if (!started && ending === "killed") {
         expect(events).toContain("reap");
         expect(events).not.toContain("quiesce");
       }
