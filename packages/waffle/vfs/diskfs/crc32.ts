@@ -3,12 +3,14 @@ const CRC_T0 = CRC_TABLES[0]!;
 const CRC_T1 = CRC_TABLES[1]!;
 const CRC_T2 = CRC_TABLES[2]!;
 const CRC_T3 = CRC_TABLES[3]!;
+const CRC_T4 = CRC_TABLES[4]!;
+const CRC_T5 = CRC_TABLES[5]!;
+const CRC_T6 = CRC_TABLES[6]!;
+const CRC_T7 = CRC_TABLES[7]!;
 
-function buildCrcTables(): readonly [Uint32Array, Uint32Array, Uint32Array, Uint32Array] {
-  const t0 = new Uint32Array(256);
-  const t1 = new Uint32Array(256);
-  const t2 = new Uint32Array(256);
-  const t3 = new Uint32Array(256);
+function buildCrcTables(): readonly Uint32Array[] {
+  const tables = Array.from({ length: 8 }, () => new Uint32Array(256));
+  const t0 = tables[0]!;
   for (let i = 0; i < 256; i++) {
     let crc = i;
     for (let bit = 0; bit < 8; bit++) {
@@ -16,29 +18,33 @@ function buildCrcTables(): readonly [Uint32Array, Uint32Array, Uint32Array, Uint
     }
     t0[i] = crc >>> 0;
   }
-  for (let i = 0; i < 256; i++) {
-    const c1 = (t0[t0[i]! & 0xff]! ^ (t0[i]! >>> 8)) >>> 0;
-    const c2 = (t0[c1 & 0xff]! ^ (c1 >>> 8)) >>> 0;
-    const c3 = (t0[c2 & 0xff]! ^ (c2 >>> 8)) >>> 0;
-    t1[i] = c1;
-    t2[i] = c2;
-    t3[i] = c3;
+  for (let k = 1; k < 8; k++) {
+    const prev = tables[k - 1]!;
+    const cur = tables[k]!;
+    for (let i = 0; i < 256; i++) cur[i] = (t0[prev[i]! & 0xff]! ^ (prev[i]! >>> 8)) >>> 0;
   }
-  return [t0, t1, t2, t3];
+  return tables;
 }
 
-/** Standard CRC-32/ISO-HDLC over a byte slice using slice-by-4 lookup (Spec Section 6). */
+/** Standard CRC-32/ISO-HDLC over a byte slice using slice-by-8 lookup (Spec Section 6). */
 export function crc32(bytes: Uint8Array, start = 0, end = bytes.byteLength): number {
   let crc = 0xffffffff;
   let i = start;
-  const end4 = end - 3;
-  while (i < end4) {
-    const b0 = (crc ^ bytes[i]!) & 0xff;
-    const b1 = ((crc >>> 8) ^ bytes[i + 1]!) & 0xff;
-    const b2 = ((crc >>> 16) ^ bytes[i + 2]!) & 0xff;
-    const b3 = ((crc >>> 24) ^ bytes[i + 3]!) & 0xff;
-    crc = (CRC_T3[b0]! ^ CRC_T2[b1]! ^ CRC_T1[b2]! ^ CRC_T0[b3]!) >>> 0;
-    i += 4;
+  const end8 = end - 7;
+  while (i < end8) {
+    const lo =
+      crc ^ (bytes[i]! | (bytes[i + 1]! << 8) | (bytes[i + 2]! << 16) | (bytes[i + 3]! << 24));
+    crc =
+      (CRC_T7[lo & 0xff]! ^
+        CRC_T6[(lo >>> 8) & 0xff]! ^
+        CRC_T5[(lo >>> 16) & 0xff]! ^
+        CRC_T4[lo >>> 24]! ^
+        CRC_T3[bytes[i + 4]!]! ^
+        CRC_T2[bytes[i + 5]!]! ^
+        CRC_T1[bytes[i + 6]!]! ^
+        CRC_T0[bytes[i + 7]!]!) >>>
+      0;
+    i += 8;
   }
   while (i < end) {
     crc = CRC_T0[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8);
