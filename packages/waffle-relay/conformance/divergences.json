@@ -58,6 +58,14 @@
       "enforcedFrom": "S3"
     },
     {
+      "row": "g3.a7-rollover",
+      "server": "typescript",
+      "summary": "S2: a limit denial is logged as a close event",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
+      "native": "one denied event with reason limit, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
       "row": "g6.ws.paused-credit",
       "server": "typescript",
       "summary": "One 64 KiB target read ahead of credit, and no cumulative target-read counter",
