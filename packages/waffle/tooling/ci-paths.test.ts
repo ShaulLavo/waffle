@@ -20,6 +20,7 @@ const jobs = record(workflow.jobs);
 const core = record(jobs.core);
 const browserJob = record(jobs.browser);
 const gate = record(jobs.gate);
+const relayServer = record(jobs["relay-server"]);
 const packageTestsCommand = "bun run test --parallel=2 && bun run test:ci";
 if (!Array.isArray(core.steps)) throw new Error("expected core steps");
 if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
@@ -49,15 +50,15 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core and browser jobs in parallel behind one Complete CI gate on pinned ubuntu-24.04", () => {
-  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate"]);
+test("CI runs core, browser and relay-server jobs in parallel behind one Complete CI gate on pinned ubuntu-24.04", () => {
+  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-server"]);
   expect(core["runs-on"]).toBe("ubuntu-24.04");
   expect(browserJob["runs-on"]).toBe("ubuntu-24.04");
   expect(gate["runs-on"]).toBe("ubuntu-24.04");
   expect(core.needs).toBeUndefined();
   expect(browserJob.needs).toBeUndefined();
   expect(gate.name).toBe("Complete CI gate");
-  expect(gate.needs).toEqual(["core", "browser"]);
+  expect(gate.needs).toEqual(["core", "browser", "relay-server"]);
   expect(gate.if).toBe("always()");
   const readyGuard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
   expect(core.if).toBe(readyGuard);
@@ -66,19 +67,17 @@ test("CI runs core and browser jobs in parallel behind one Complete CI gate on p
   expect(gateSteps[0]?.if).toBe(
     "github.event_name == 'pull_request' && github.event.pull_request.draft",
   );
-  const gateCheck = gateSteps.find((step) => step.name === "Require core and browser gates");
+  const gateCheck = gateSteps.find(
+    (step) => step.name === "Require core, browser and relay-server gates",
+  );
   expect(gateCheck).toBeDefined();
   const gateCommand = ["bash", "-eo", "pipefail", "-c", String(gateCheck?.run)];
-  expect(
-    Bun.spawnSync(gateCommand, { env: { ...process.env, CORE: "success", BROWSER: "success" } })
-      .exitCode,
-  ).toBe(0);
-  for (const field of ["CORE", "BROWSER"])
+  const passing = { CORE: "success", BROWSER: "success", RELAY_SERVER: "success" };
+  expect(Bun.spawnSync(gateCommand, { env: { ...process.env, ...passing } }).exitCode).toBe(0);
+  for (const field of Object.keys(passing))
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(
-        Bun.spawnSync(gateCommand, {
-          env: { ...process.env, CORE: "success", BROWSER: "success", [field]: bad },
-        }).exitCode,
+        Bun.spawnSync(gateCommand, { env: { ...process.env, ...passing, [field]: bad } }).exitCode,
       ).toBe(1);
   expect(coreSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(browserSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
@@ -1034,3 +1033,67 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
 
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
+
+test("relay-server checks and builds the native binary once, only when its inputs change", () => {
+  if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
+  const serverSteps = relayServer.steps.map(record);
+  expect(relayServer["runs-on"]).toBe("ubuntu-24.04");
+  expect(relayServer.if).toBe(
+    "github.event_name != 'pull_request' || !github.event.pull_request.draft",
+  );
+  const serverPaths = serverSteps.find((step) => step.id === "paths");
+  expect(serverPaths?.["continue-on-error"]).toBe(true);
+  const serverFilters = record(YAML.parse(String(record(serverPaths?.with).filters)));
+  const patterns = serverFilters.server;
+  if (!Array.isArray(patterns)) throw new Error("expected relay-server patterns");
+  const matches = (path: string) =>
+    patterns.some((pattern) => new Glob(String(pattern)).match(path));
+  for (const path of [
+    "packages/waffle-relay/server/src/policy.rs",
+    "packages/waffle-relay/server/Cargo.lock",
+    "packages/waffle-relay/server/rust-toolchain.toml",
+    "packages/waffle-relay/scripts/build-server.ts",
+    "packages/waffle-relay/scripts/build-server.test.ts",
+    "packages/waffle-relay/conformance/vectors/tokens.json",
+  ])
+    expect(matches(path), path).toBe(true);
+  for (const path of ["packages/waffle-relay/src/tcp-policy.ts", "packages/waffle/core/wasi.ts"])
+    expect(matches(path), path).toBe(false);
+
+  const selectStep = serverSteps.find((step) => step.id === "select");
+  const runSelect = (env: Record<string, string>) => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-relay-select-"));
+    const out = join(scratch, "output");
+    try {
+      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(selectStep?.run)], {
+        env: { ...process.env, GITHUB_OUTPUT: out, ...env },
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return readFileSync(out, "utf8").trim();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  const pr = { EVENT_NAME: "pull_request", PATHS_OUTCOME: "success" };
+  expect(runSelect({ ...pr, P_SERVER: "false" })).toBe("server=false");
+  expect(runSelect({ ...pr, P_SERVER: "true" })).toBe("server=true");
+  expect(runSelect({ ...pr, PATHS_OUTCOME: "failure", P_SERVER: "" })).toBe("server=true");
+  expect(
+    runSelect({ EVENT_NAME: "workflow_dispatch", PATHS_OUTCOME: "success", P_SERVER: "false" }),
+  ).toBe("server=true");
+
+  const checks = serverSteps.find((step) => step.name === "Format, lint and test the relay server");
+  expect(checks?.["working-directory"]).toBe("packages/waffle-relay/server");
+  expect(String(checks?.run)).toContain("cargo clippy --all-targets --locked -- -D warnings");
+  const producer = serverSteps.find((step) =>
+    String(step.run ?? "").includes(
+      "bun test ./packages/waffle-relay/scripts/build-server.test.ts",
+    ),
+  );
+  expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
+  const builds = serverSteps.filter((step) => String(step.run ?? "").includes("build-server.ts"));
+  expect(builds).toHaveLength(1);
+  expect(String(builds[0]?.run)).toContain("--target x86_64-unknown-linux-musl");
+  const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
+  expect(record(upload?.with).path).toBe("${{ steps.binary.outputs.path }}");
+});
