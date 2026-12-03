@@ -287,21 +287,26 @@ export class OrderedReporter<B extends object> {
     }
   }
   async hostReply(response: Response, signal?: AbortSignal): Promise<HostReply> {
+    if (!response.ok) {
+      // The status line already decides an error reply; never wait on its body.
+      void response.body?.cancel().catch(() => {});
+      throw this.invalidReply();
+    }
     let reply: unknown;
     try {
       reply = await response.json();
     } catch (error) {
       // A body cut off by the control deadline is a lost host, not a malformed reply.
       if (signal?.aborted) throw error;
-      this.cancelDelivery("Invalid collector control reply");
-      throw new Error("Invalid collector control reply");
+      throw this.invalidReply();
     }
-    if (!response.ok || !hostReply(reply)) {
-      this.cancelDelivery("Invalid collector control reply");
-      throw new Error("Invalid collector control reply");
-    }
+    if (!hostReply(reply)) throw this.invalidReply();
     if (reply.kind === "cancelled") this.cancelDelivery("Collector cancelled reporting");
     return reply;
+  }
+  private invalidReply(): Error {
+    this.cancelDelivery("Invalid collector control reply");
+    return new Error("Invalid collector control reply");
   }
   stop(): Promise<void> {
     this.heartbeatEnabled = false;

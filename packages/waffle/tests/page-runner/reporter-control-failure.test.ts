@@ -4,24 +4,66 @@ import { dispatchReports } from "../../testing/page-runner/collector-fetch.js";
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
 
-type Mode = "live" | "slow" | "unbound" | "timeout" | "stalled-body" | "malformed" | "gone";
+type Mode =
+  | "live"
+  | "slow"
+  | "unbound"
+  | "timeout"
+  | "stalled-body"
+  | "error-held"
+  | "malformed"
+  | "gone";
 type Fixture = {
   reporter: OrderedReporter<Body>;
   collector: Collector;
   requests: string[];
-  stopServer(): Promise<void>;
+  /** Resolves when the server receives the given (1-based) heartbeat. */
+  heartbeat(count: number): Promise<void>;
+  /** Resolves when the reporter starts reading a heartbeat reply body. */
+  parsing: Promise<void>;
+  /** Fires the control deadline in place of the reporter's timer (stalled-body only). */
+  expire(): void;
 };
 
 // Longer than the reporter's old fixed 1.5 s control deadline, well inside the host budget.
 const slowReplyMs = 2000;
+// Generous caps for events that must happen promptly; outcomes, not durations, are asserted.
+const hangCapMs = 4000;
 
-function stalledBody(): Response {
+async function within<T>(promise: Promise<T>, label: string, ms = hangCapMs): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not happen within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, cap]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function openBody(
+  streams: ReadableStreamDefaultController<Uint8Array>[],
+  status: number,
+  prefix: string,
+): Response {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode('{"kind":'));
+      streams.push(controller);
+      controller.enqueue(new TextEncoder().encode(prefix));
     },
   });
-  return new Response(stream, { headers: { "Content-Type": "application/json" } });
+  return new Response(stream, { status, headers: { "Content-Type": "application/json" } });
+}
+
+function closeBodies(streams: ReadableStreamDefaultController<Uint8Array>[]): void {
+  for (const stream of streams.splice(0)) {
+    try {
+      stream.close();
+    } catch {
+      // The reporter already cancelled this body.
+    }
+  }
 }
 
 async function control(
@@ -32,7 +74,12 @@ async function control(
   const collector = new Collector("control-run", [], [], { listIds: () => [], check() {} });
   collector.expect({ id: "list", role: "list", caseIds: [] }, "token", "http://fixture/", "root");
   const held = Promise.withResolvers<Response>();
+  const parsing = Promise.withResolvers<void>();
   const requests: string[] = [];
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const arrivals: PromiseWithResolvers<void>[] = [];
+  const arrival = (count: number) => (arrivals[count] ??= Promise.withResolvers<void>());
+  let beats = 0;
   const dispatch = async (request: Request) =>
     (await dispatchReports(request, {
       receive: (body) => collector.receive(body),
@@ -47,31 +94,53 @@ async function control(
       const path = new URL(request.url).pathname;
       requests.push(path);
       if (path !== "/heartbeat") return dispatch(request);
+      arrival(++beats).resolve();
       if (mode === "timeout") return held.promise;
-      if (mode === "stalled-body") return stalledBody();
+      if (mode === "stalled-body") return openBody(streams, 200, '{"kind":');
+      if (mode === "error-held") return openBody(streams, 503, '{"kind":"live"');
       if (mode === "malformed") return new Response("PRIVATE_RESPONSE_CANARY");
       if (mode === "slow") await Bun.sleep(slowReplyMs);
       return dispatch(request);
     },
   });
   const origin = server.url;
-  let stopped: Promise<void> | undefined;
-  const stopServer = () => (stopped ??= server.stop(true));
   const reporter = new OrderedReporter<Body>(
     "control-run",
-    (url, init) => fetch(new URL(url, origin), init),
+    async (url, init) => {
+      const response = await fetch(new URL(url, origin), init);
+      if (url !== "/heartbeat") return response;
+      const parse = response.json.bind(response);
+      response.json = () => {
+        parsing.resolve();
+        return parse();
+      };
+      return response;
+    },
     undefined,
     undefined,
     heartbeatMs,
   );
+  const deadline = new AbortController();
+  if (mode === "stalled-body") reporter.clock.abortTimeout = () => deadline.signal;
+  const expire = () => deadline.abort(new DOMException("signal timed out", "TimeoutError"));
+  let stopped: Promise<void> | undefined;
+  const stopServer = () => (stopped ??= server.stop(true));
   try {
     if (mode !== "unbound") await reporter.send({ kind: "hello", token: "token", group: "list" });
     if (mode === "gone") await stopServer();
-    await use({ reporter, collector, requests, stopServer });
+    await use({
+      reporter,
+      collector,
+      requests,
+      heartbeat: (count) => arrival(count).promise,
+      parsing: parsing.promise,
+      expire,
+    });
   } finally {
     held.resolve(Response.json({ kind: "live", retire: false }));
-    await reporter.stop();
+    closeBodies(streams);
     await stopServer();
+    await within(reporter.stop(), "reporter teardown");
   }
 }
 
@@ -88,6 +157,7 @@ const failures = {
   malformed: { failure: invalidReply, error: invalidReply, phase: "reply", status: 200 },
   timeout: { failure: heartbeatFailed, error: "TimeoutError", phase: "transport", status: null },
   "stalled-body": { failure: heartbeatFailed, error: "TimeoutError", phase: "reply", status: 200 },
+  "error-held": { failure: invalidReply, error: invalidReply, phase: "reply", status: 503 },
   gone: { failure: heartbeatFailed, error: "", phase: "transport", status: null },
 } as const;
 
@@ -95,15 +165,20 @@ for (const [mode, expected] of Object.entries(failures) as [
   keyof typeof failures,
   (typeof failures)[keyof typeof failures],
 ][]) {
-  // Lost hosts wait for the whole budget; a gone host or a bad reply must not wait at all,
-  // so those modes use a budget far beyond the test timeout.
+  // Only a reply held before its headers waits for the real budget. A gone host and an error or
+  // malformed reply fail without waiting, so they use a budget far beyond the hang cap. The
+  // stalled body fails when the test fires its deadline after the reporter starts parsing.
   const deadline = mode === "timeout" || mode === "stalled-body";
-  const heartbeatMs = deadline ? 300 : 60_000;
+  const heartbeatMs = mode === "timeout" ? 300 : 60_000;
   test(`heartbeat control failure retains request evidence for ${mode}`, () =>
-    control(mode, heartbeatMs, async ({ reporter, collector, requests }) => {
+    control(mode, heartbeatMs, async ({ reporter, collector, requests, parsing, expire }) => {
       const failed = aborted(reporter);
       reporter.startHeartbeat(10);
-      await failed;
+      if (mode === "stalled-body") {
+        await within(parsing, "stalled heartbeat body parse");
+        expire();
+      }
+      await within(failed, `${mode} heartbeat failure`);
       await reporter.stop();
       expect(reporter.observation.failure).toBe(expected.failure);
       expect(reporter.observation.controlFailure).toMatchObject({
@@ -138,9 +213,9 @@ for (const [mode, expected] of Object.entries(failures) as [
 test(
   "a heartbeat reply slower than the old fixed deadline keeps the run within the host budget",
   () =>
-    control("slow", 10_000, async ({ reporter, collector, requests }) => {
+    control("slow", 10_000, async ({ reporter, collector, heartbeat }) => {
       reporter.startHeartbeat(10);
-      while (requests.filter((path) => path === "/heartbeat").length < 2) await Bun.sleep(50);
+      await within(heartbeat(2), "second heartbeat after a slow reply", slowReplyMs + hangCapMs);
       await reporter.stop();
       expect(reporter.signal.aborted).toBe(false);
       expect(reporter.observation.failure).toBeNull();
