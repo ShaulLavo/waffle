@@ -59,7 +59,7 @@ Reservation snapshots `argv`, `env`, `cwd`, and inherited file descriptors so th
 
 ## Why kills take two steps
 
-Killing a process first records its terminal outcome and revokes its descriptors. Before calling `Worker.terminate()`, the broker joins the Worker's filesystem and terminal sections and waits for any in-flight pipe slot reservation to finish.
+Killing a process first records its terminal outcome and revokes its descriptors. The broker joins the Worker's filesystem and terminal sections and gives any in-flight pipe slot reservation time to finish before calling `Worker.terminate()`. After native termination returns, the broker quarantines any unfinished reservation owned by that image.
 
 Terminating a Worker mid-lock could strand a shared-memory lock and block other processes. Interrupting slot reclaim could leave a writer waiting for a reader that will never appear. If a Worker dies unexpectedly inside pipe I/O, Waffle can quarantine its slot to protect neighboring readers and writers.
 

@@ -4,15 +4,17 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
+  atomicsStore,
   typedArrayLength,
 } from "../../proc/intrinsics/core.ts";
 import { ProcessErrno, ProcessError } from "./errors.ts";
 
-const UNCLAIMED = 0;
 const CLAIMED = 1;
 const RETIRED = 2;
-// The low bits keep the bootstrap flags while the upper bits count pipe reservations.
-const RESERVATION = 4;
+const RESERVING_PIPE = 4;
+const OWNER_SHIFT = 3;
+const MAX_OWNER = 0xffffffff >>> OWNER_SHIFT;
+let nextOwner = 0;
 
 /**
  * One never-reused 4-byte shared word per Worker image, allocated by the broker, decides by a
@@ -30,9 +32,23 @@ export interface BootstrapClaimed {
   readonly bootstrapClaim?: SharedArrayBuffer;
 }
 
+/** Page side. An image tag distinguishes even two exec generations of the same PID. */
+export function initializeBootstrapClaim(claim: Int32Array<SharedArrayBuffer>): void {
+  if (nextOwner === MAX_OWNER) throw new RangeError("Worker image reservation tags exhausted");
+  atomicsStore(claim, 0, ++nextOwner << OWNER_SHIFT);
+}
+
+export function pipeReservationOwner(claim: Int32Array | undefined): number {
+  return claim ? atomicsLoad(claim, 0) >>> OWNER_SHIFT : 0;
+}
+
 /** Broker side: true when the Worker had not claimed its bootstrap and now never will. */
 export function retireBootstrap(claim: Int32Array<SharedArrayBuffer>): boolean {
-  return (atomicsCompareExchange(claim, 0, UNCLAIMED, RETIRED) & CLAIMED) === 0;
+  for (;;) {
+    const state = atomicsLoad(claim, 0);
+    if (state & CLAIMED) return false;
+    if (atomicsCompareExchange(claim, 0, state, state | RETIRED) === state) return true;
+  }
 }
 
 /**
@@ -45,8 +61,12 @@ export function claimBootstrap(holder: BootstrapClaimed | undefined): boolean {
   const claim = new Int32ArrayConstructor(buffer);
   if (typedArrayLength(claim) !== 1)
     throw new TypeError("bootstrap claim requires one shared 32-bit word");
-  if (atomicsLoad(claim, 0) & CLAIMED) return true;
-  return atomicsCompareExchange(claim, 0, UNCLAIMED, CLAIMED) !== RETIRED;
+  for (;;) {
+    const state = atomicsLoad(claim, 0);
+    if (state & CLAIMED) return true;
+    if (state & RETIRED) return false;
+    if (atomicsCompareExchange(claim, 0, state, state | CLAIMED) === state) return true;
+  }
 }
 
 /** Worker side: claims `holder`'s image, or throws SRCH when the broker retired it. */
@@ -55,42 +75,32 @@ export function requireBootstrapClaim(holder: BootstrapClaimed | undefined): voi
     throw new ProcessError(ProcessErrno.SRCH, "process image was retired before it started");
 }
 
-/** Reserve a synchronous pipe slot operation before it can acquire shared state. */
+/** Slot reservation runs synchronously on one Worker and invokes no guest callbacks. */
 export function enterPipeReservation(claim: Int32Array | undefined): void {
   if (!claim) return;
   for (;;) {
     const state = atomicsLoad(claim, 0);
     if (state & RETIRED) throw new ProcessError(ProcessErrno.SRCH, "process image is stopping");
-    if (atomicsCompareExchange(claim, 0, state, state + RESERVATION) === state) return;
+    if (state & RESERVING_PIPE) throw new Error("pipe slot reservation is already active");
+    if (atomicsCompareExchange(claim, 0, state, state | RESERVING_PIPE) === state) return;
   }
 }
 
 export function leavePipeReservation(claim: Int32Array | undefined): void {
-  if (claim && atomicsAdd(claim, 0, -RESERVATION) === (CLAIMED | RETIRED | RESERVATION))
-    atomicsNotify(claim, 0);
+  if (claim && atomicsAdd(claim, 0, -RESERVING_PIPE) & RETIRED) atomicsNotify(claim, 0);
 }
 
-type WaitForChange = (
+/** Page side. Close admission and return the value to wait on if the Worker is in a reservation. */
+export function closePipeReservationAdmission(
   claim: Int32Array<SharedArrayBuffer>,
-  index: number,
-  observed: number,
-) => { value: string | Promise<string> };
-
-/** Broker side: retire admission without clearing the claim that protects port teardown. */
-export function joinPipeReservations(
-  claim: Int32Array<SharedArrayBuffer>,
-  wait: WaitForChange,
-): void | Promise<void> {
-  if (Atomics.or(claim, 0, RETIRED) >= RESERVATION) return waitForPipeReservations(claim, wait);
+): number | undefined {
+  const state = Atomics.or(claim, 0, RETIRED);
+  if (state & RESERVING_PIPE) return state | RETIRED;
 }
 
-async function waitForPipeReservations(
-  claim: Int32Array<SharedArrayBuffer>,
-  wait: WaitForChange,
-): Promise<void> {
-  for (;;) {
-    const observed = atomicsLoad(claim, 0);
-    if (observed < RESERVATION) return;
-    await wait(claim, 0, observed).value;
-  }
+/** Page side, after native termination has returned. */
+export function abandonPipeReservation(claim: Int32Array<SharedArrayBuffer>): boolean {
+  if (!(Atomics.and(claim, 0, ~RESERVING_PIPE) & RESERVING_PIPE)) return false;
+  atomicsNotify(claim, 0);
+  return true;
 }

@@ -21,6 +21,7 @@ import {
   LOW,
   RECORD_MASK,
   STOP,
+  high,
   low,
   pack,
   recordCounter,
@@ -34,14 +35,16 @@ import { CELL_INDEX, CELL_TAG_SHIFT, type PipePublicationRegistry } from "./regi
 export const HEADER = 48;
 /** Bump with any change to the pipe header or ring layout. Version 1 was the unversioned
  * 40-byte header, which had no layout word. */
-const PIPE_LAYOUT_VERSION = 2;
+const PIPE_LAYOUT_VERSION = 3;
 const LAYOUT_MAGIC = 0x5750_0000; // "WP"
 const LAYOUT_AT = 44;
-const RING_HEADER = 40;
+export const RING_HEADER = 48;
 export const SECTION_MASK = 0xff;
 export const INCARNATION_SHIFT = 8;
 export const LAST_INCARNATION = 0x7fffff;
 export const RECLAIMING = -0x80000000;
+const HOST_RESERVATION = -1;
+const ABANDONED_RESERVATION = -1n;
 // Ring storage is paged, as in Linux's pipe_buffer ring: a ring keeps its full virtual
 // capacity, but holds physical pages only for unread data. See docs/architecture.md.
 const PAGE_LIMIT = 4096;
@@ -534,6 +537,7 @@ export class Ring {
   /** The registry's cell words, for validating loads without a call into the registry. */
   private readonly cellWords?: Int32Array;
   readonly epoch: Int32Array;
+  private readonly reservation: BigInt64Array;
   readonly capacity: number;
   private readonly recordCapacity: number;
   private readonly bytes: PageMap;
@@ -558,6 +562,7 @@ export class Ring {
     this.mapping = new Int32ArrayConstructor(buffer, offset + 24, 2);
     this.demand = new Int32ArrayConstructor(buffer, offset + 32, 1);
     this.epoch = new Int32ArrayConstructor(buffer, offset + 36, 1);
+    this.reservation = new BigInt64ArrayConstructor(buffer, offset + 40, 1);
     this.cellWords = registry?.cellWords;
     this.capacity = space.capacity;
     this.recordCapacity = records(space.capacity);
@@ -629,6 +634,38 @@ export class Ring {
     if (incarnation === LAST_INCARNATION) return false;
     const epoch = incarnation << INCARNATION_SHIFT;
     return atomicsCompareExchange(this.epoch, 0, epoch, epoch + 256) === epoch;
+  }
+  beginReservation(owner: number, pid: number): boolean {
+    const previous = atomicsCompareExchange(
+      this.reservation,
+      0,
+      0n,
+      pack(pid, owner || HOST_RESERVATION),
+    );
+    if (previous === 0n) return true;
+    if (low(previous) === pid) throw new Error("pipe process reservation is in progress");
+    return false;
+  }
+  releaseReservation(): void {
+    atomicsStore(this.reservation, 0, 0n);
+  }
+  get abandoned(): boolean {
+    return atomicsLoad(this.reservation, 0) === ABANDONED_RESERVATION;
+  }
+  /** Called only after the exact reserving image's native stop has returned. */
+  recoverReservation(owner: number, reader: boolean): boolean {
+    if (high(atomicsLoad(this.reservation, 0)) !== owner) return false;
+    if (this.owner >= 0) {
+      this.releaseReservation();
+      return false;
+    }
+    // Keep any committed bytes and mappings. An interrupted reopen may still hold an old pin.
+    this.freezeWriter();
+    if (reader) this.freezeReader();
+    atomicsStore(this.refs, 0, -1);
+    atomicsStore(this.pid, 0, RECLAIMING);
+    atomicsStore(this.reservation, 0, ABANDONED_RESERVATION);
+    return true;
   }
   reopen(pid: number, kind: "published" | "consumed"): void {
     const at = kind === "published" ? 0 : 1;

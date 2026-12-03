@@ -1,6 +1,6 @@
 import type { MemberLease } from "../../group/state.js";
 import type { LaunchedTicket } from "../../memory/reservations.js";
-import { waitAsync } from "../../memory/wait-async.js";
+import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.ts";
 import { readOutcome, startStatus } from "../../proc/outcome.js";
 import { ProcessErrno, ProcessError, type ProcessContext } from "../../proc/types.js";
 import { graphicsLaunchRetention, retainAllocationReceipts } from "../display/launch-retention.js";
@@ -9,10 +9,16 @@ import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operat
 import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
-import { joinPipeReservations, retireBootstrap } from "../../core/control/bootstrap-claim.ts";
+import {
+  abandonPipeReservation,
+  closePipeReservationAdmission,
+  pipeReservationOwner,
+  retireBootstrap,
+} from "../../core/control/bootstrap-claim.ts";
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { WorkerSource } from "../worker/source.js";
 
-/** Caps the wait for a signalled guest that never polls or reaches a fatal checkpoint. */
+/** Caps the grace periods for guest unwind and an in-flight pipe reservation. */
 const STOP_UNWIND_MS = 1000;
 
 interface ImageMessages {
@@ -37,6 +43,7 @@ export class WorkerImage {
     private readonly memory: BigInt64Array,
     private readonly claim: Int32Array<SharedArrayBuffer>,
     private readonly context: Pick<ProcessContext, "outcome">,
+    private readonly pipes: Pick<WorkerPipeBroker, "recoverReservations">,
   ) {}
 
   construct(
@@ -144,13 +151,16 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
-      const reservations = joinPipeReservations(this.claim, waitAsync);
-      if (reservations) await reservations;
+      const active = closePipeReservationAdmission(this.claim);
+      if (active !== undefined)
+        await atomicsWaitAsyncFor(this.claim, 0, active, STOP_UNWIND_MS).value;
       ended = this.endWorker(worker);
     } finally {
       group?.stopRequested();
     }
     await ended;
+    if (abandonPipeReservation(this.claim))
+      this.pipes.recoverReservations(pipeReservationOwner(this.claim));
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;

@@ -26,6 +26,7 @@ import { ProcessError } from "./types.js";
 import {
   enterPipeReservation,
   leavePipeReservation,
+  pipeReservationOwner,
   requireBootstrapClaim,
   type BootstrapClaimed,
 } from "../core/control/bootstrap-claim.ts";
@@ -179,6 +180,7 @@ class PipeState {
   readonly wake: Int32Array;
   readonly registry?: PipePublicationRegistry;
   private readonly bootstrap?: Int32Array;
+  private readonly reservationOwner: number;
   private lastReader = 0;
   constructor(
     handle: Pick<
@@ -197,6 +199,7 @@ class PipeState {
     // A handle a bootstrap carried enters no pipe section once the broker retired its image.
     requireBootstrapClaim(handle);
     if (handle.bootstrapClaim) this.bootstrap = new Int32ArrayConstructor(handle.bootstrapClaim);
+    this.reservationOwner = pipeReservationOwner(this.bootstrap);
     checkPipeLayout(handle.buffer, handle.capacity, handle.maxWriters, handle.maxReaders);
     this.buffer = handle.buffer;
     this.id = handle.id;
@@ -343,7 +346,7 @@ class PipeState {
   }
   private readerPending(ring: Ring): boolean {
     const pid = ring.owner;
-    if (pid === RECLAIMING) return true;
+    if (pid === RECLAIMING) return !ring.abandoned;
     if (pid === 0 || this.registry?.isRevoked(Math.abs(pid))) return false;
     return pid < 0 || ring.references > 0;
   }
@@ -508,7 +511,7 @@ class PipeState {
         incarnation = own;
         break;
       }
-      if (!this.claimFresh(ring, pid, mode)) continue;
+      if (owner !== 0 || !this.claimFresh(ring, pid, mode)) continue;
       selected = slot;
       break;
     }
@@ -536,20 +539,21 @@ class PipeState {
         const reader = ringFind(this.readers, (candidate) => this.readerAlive(candidate));
         if (reader) rings[selected]!.bind(reader.owner, "consumed");
       }
-      if (mode === "read") {
-        if (ringSome(this.readers, (ring) => ring.owner > 0 && ring.owner !== pid))
-          this.switchToRelay();
-        else if (!this.relay)
-          ringForEach(this.writers, (source) => {
-            if (source.owner > 0) source.bind(pid, "consumed");
-          });
-      }
+      if (mode === "read") this.bindReader(pid);
       this.signal();
       return endpoint;
     } catch (error) {
       endpoint.close();
       throw error;
     }
+  }
+  private bindReader(pid: number): void {
+    if (ringSome(this.readers, (ring) => ring.owner > 0 && ring.owner !== pid))
+      this.switchToRelay();
+    if (this.relay) return;
+    ringForEach(this.writers, (source) => {
+      if (source.owner > 0) source.bind(pid, "consumed");
+    });
   }
   private claimOwn(ring: Ring, pid: number): number | undefined {
     const incarnation = ring.enterCurrent();
@@ -569,13 +573,16 @@ class PipeState {
     }
   }
   private claimFresh(ring: Ring, pid: number, mode: PipeMode): boolean {
-    if (atomicsCompareExchange(ring.pid, 0, 0, -pid) !== 0) return false;
+    if (!ring.beginReservation(this.reservationOwner, pid)) return false;
     try {
+      if (atomicsCompareExchange(ring.pid, 0, 0, -pid) !== 0) return false;
       this.occupy(ring, pid, mode);
       return true;
     } catch (error) {
       this.abandon(ring, pid, mode);
       throw error;
+    } finally {
+      ring.releaseReservation();
     }
   }
   private reclaim(ring: Ring, pid: number, mode: PipeMode): number | undefined {
@@ -591,6 +598,20 @@ class PipeState {
       (ring.available !== 0 || recordCounter(ring.load(1)) !== recordCounter(ring.load(0)))
     )
       return undefined;
+    if (!ring.beginReservation(this.reservationOwner, pid)) return undefined;
+    try {
+      return this.reclaimReserved(ring, owner, incarnation, pid, mode);
+    } finally {
+      ring.releaseReservation();
+    }
+  }
+  private reclaimReserved(
+    ring: Ring,
+    owner: number,
+    incarnation: number,
+    pid: number,
+    mode: PipeMode,
+  ): number | undefined {
     if (atomicsCompareExchange(ring.pid, 0, owner, RECLAIMING) !== owner) return undefined;
     if (!ring.advance(incarnation)) {
       atomicsStore(ring.pid, 0, owner);
@@ -660,6 +681,19 @@ class PipeState {
       revokeRings(this.readers, true);
     }
     this.signal();
+  }
+  recoverReservations(owner: number): void {
+    const writers = ringReduce(
+      this.writers,
+      0,
+      (count, ring) => count + Number(ring.recoverReservation(owner, false)),
+    );
+    const readers = ringReduce(
+      this.readers,
+      0,
+      (count, ring) => count + Number(ring.recoverReservation(owner, true)),
+    );
+    if (writers || readers) this.signal();
   }
 }
 
@@ -967,6 +1001,9 @@ export class PipeController {
   revoke(pid: number): void {
     this.state.registry?.revoke(pid);
     this.state.revoke(pid);
+  }
+  recoverReservations(owner: number): void {
+    this.state.recoverReservations(owner);
   }
   /** Bounded supervisor batch. Only an actual empty read posts demand; readiness never
    * reserves bytes. One outstanding delivery keeps a source record's unread tail ahead of
