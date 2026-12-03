@@ -558,27 +558,22 @@ row(
       code: closed.code,
       reason: close && "reason" in close ? close.reason : undefined,
     };
-    if (context.divergence) {
-      // Recorded TypeScript result: 4001 with the generic carrier-loss reason, and an admission
-      // that is sometimes never released. Record which one this run saw.
-      expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
-      await Bun.sleep(500);
-      const leaked = (await server.diagnostics()).activeStreams !== 0;
-      context.evidence("admissionLeaked", leaked);
-      await destination.settled(1);
-      // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript
-      // server's graceful stop exits 1 exactly when it leaked.
-      if (leaked) {
-        await expect(server.stop()).rejects.toThrow(
-          "server stopped with SIGTERM ended with exit 1",
-        );
-        return;
-      }
-    } else {
+    if (!context.divergence) {
       expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
       await expectClean(server, [destination]);
+      await server.stop();
+      return;
     }
-    await server.stop();
+    // Recorded TypeScript result: 4001 with the generic carrier-loss reason, and an admission
+    // that is sometimes never released. Record which one this run saw.
+    expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
+    await Bun.sleep(500);
+    const leaked = (await server.diagnostics()).activeStreams !== 0;
+    context.evidence("admissionLeaked", leaked);
+    await destination.settled(1);
+    // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript server's
+    // graceful stop exits 1 exactly when it leaked. The stop still checks every port.
+    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
   },
   30_000,
 );
@@ -600,9 +595,9 @@ for (const [label, configure] of [
       expect(result.ok ? "open" : result.code).toBe(label);
       await expectClean(server);
       await server.untilLog((logs) => logs.length > 0);
-      await Bun.sleep(200);
-      // Recorded TypeScript result: the denial is logged as one close event with reset code 1.
-      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
+      // The complete log, read once the server stopped and its output drained. Recorded TypeScript
+      // result: one close event with reason carrier-loss and reset code 1.
       await server.stop();
+      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
     },
   );

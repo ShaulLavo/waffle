@@ -1,50 +1,80 @@
-// A bench stand-in for meta/paired.test.ts. BENCH_STUB picks the report: `good` (every scenario
-// and metric), `empty` (no rows), `missing` (no CPU per GiB), `nan` (a non-finite throughput),
-// `saturated` (an endpoint without headroom), `unjudged` (an interval too short to judge) or
-// `rejected`. BENCH_STUB_SERVER and
-// BENCH_STUB_WINDOW make it report another server or window than it was asked for.
+// A bench stand-in for meta/paired.test.ts, with fixed numbers so every verdict is deterministic
+// (the A/A allowance is 0 and the floor 1). BENCH_STUB picks the report: `good` (every scenario,
+// metric and endpoint), `empty` (no rows), `missing` (no CPU per GiB), `nan` (a non-finite
+// throughput), `saturated-fast` and `saturated-slow` (the up1 target's main thread at 0.9 cores,
+// with 600 or 400 MiB/s against good's 500), `unjudged` (a finite busiest summary but one
+// endpoint's interval too short to judge, as a fast server produces), `lost-endpoint` (a scenario
+// reports one of its two endpoints), `no-workload` (no window or size stated) or `rejected`. BENCH_STUB_SERVER and BENCH_STUB_WINDOW make it report another server or window than
+// it was asked for.
+import { serverRole } from "../support/role.ts";
+
 const scenarios = ["up1", "latency"];
+const endpoint = (role: string, mainCores = 0.4, seconds = 1) => ({ role, seconds, mainCores });
 const good = {
   scenarios,
   rows: [
     {
       scenario: "up1",
-      mibPerSecond: 500 + Math.random(),
-      cpuPerGiB: 2 + Math.random() / 100,
-      headroom: { limit: 0.8, busiest: 0.4 },
+      mibPerSecond: 500,
+      cpuPerGiB: 2,
+      endpoints: [endpoint("target 0"), endpoint("client 0")],
+      headroom: { limit: 0.8, busiest: 0.4, unjudged: [] },
     },
     {
       scenario: "latency",
-      latencyMs: { p50: 1 + Math.random() / 100, p99: 2, max: 3 },
-      headroom: { limit: 0.8, busiest: 0.2 },
+      latencyMs: { p50: 1, p99: 2, max: 3 },
+      endpoints: [endpoint("target", 0.2), endpoint("client", 0.2)],
+      headroom: { limit: 0.8, busiest: 0.2, unjudged: [] },
     },
   ],
 };
+const up1 = good.rows[0]!;
 const variants: Record<string, unknown> = {
   good,
   empty: { scenarios, rows: [] },
-  missing: { scenarios, rows: [{ ...good.rows[0], cpuPerGiB: undefined }, good.rows[1]] },
-  nan: { scenarios, rows: [{ ...good.rows[0], mibPerSecond: null }, good.rows[1]] },
-  saturated: {
-    scenarios,
-    rows: [{ ...good.rows[0], headroom: { limit: 0.8, busiest: 0.95 } }, good.rows[1]],
-  },
-  rejected: { scenarios, rows: [], rejected: "stub rejection" },
-  unjudged: {
+  missing: { scenarios, rows: [{ ...up1, cpuPerGiB: undefined }, good.rows[1]] },
+  nan: { scenarios, rows: [{ ...up1, mibPerSecond: null }, good.rows[1]] },
+  "saturated-fast": {
     scenarios,
     rows: [
-      { ...good.rows[0], headroom: { limit: 0.8, busiest: null, unjudged: ["client 0"] } },
+      { ...up1, mibPerSecond: 600, endpoints: [endpoint("target 0", 0.9), endpoint("client 0")] },
       good.rows[1],
     ],
   },
+  "saturated-slow": {
+    scenarios,
+    rows: [
+      { ...up1, mibPerSecond: 400, endpoints: [endpoint("target 0", 0.9), endpoint("client 0")] },
+      good.rows[1],
+    ],
+  },
+  unjudged: {
+    scenarios,
+    rows: [
+      {
+        ...up1,
+        endpoints: [endpoint("target 0"), endpoint("client 0", 0.4, 0.05)],
+        headroom: { limit: 0.8, busiest: 0.4 },
+      },
+      good.rows[1],
+    ],
+  },
+  "lost-endpoint": {
+    scenarios,
+    rows: [{ ...up1, endpoints: [endpoint("target 0")] }, good.rows[1]],
+  },
+  "no-workload": { scenarios, rows: good.rows, window: undefined, gib: undefined },
+  rejected: { scenarios, rows: [], rejected: "stub rejection" },
 };
-// The identity bench/run.ts reports: the selected server unless BENCH_STUB_SERVER overrides it,
-// and the window unless BENCH_STUB_WINDOW overrides it.
-const server =
-  process.env.BENCH_STUB_SERVER ?? process.env.WAFFLE_RELAY_CONFORMANCE_SERVER ?? "typescript";
+// The identity bench/run.ts reports: the selected role, or the one BENCH_STUB_SERVER selects in its
+// place, and the default window unless BENCH_STUB_WINDOW overrides it.
+const role = serverRole({
+  ...process.env,
+  WAFFLE_RELAY_CONFORMANCE_SERVER:
+    process.env.BENCH_STUB_SERVER ?? process.env.WAFFLE_RELAY_CONFORMANCE_SERVER,
+});
 const identity = {
-  server,
-  runtime: server === "typescript" ? (process.env.WAFFLE_RELAY_TS_RUNTIME ?? "node") : "native",
+  ...role,
   window: Number(process.env.BENCH_STUB_WINDOW ?? 262144),
   gib: 1,
 };

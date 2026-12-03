@@ -9,7 +9,9 @@
 //   bun endpoint.ts target sink [<bytes>]           (`last` once <bytes> arrived on a connection)
 //   bun endpoint.ts target push <seed> <bytes>      (pushes after the client's one-byte request)
 //   bun endpoint.ts client up|down <seed> <bytes>   (BENCH_URL, BENCH_ORIGIN, BENCH_TOKEN,
-//   bun endpoint.ts client latency|burst <count>     BENCH_HOST, BENCH_PORT, BENCH_WINDOW)
+//   bun endpoint.ts client latency|burst <count> <seconds>
+//                                                   BENCH_HOST, BENCH_PORT, BENCH_WINDOW)
+//     (rounds of <count> opens, sequential or at once, until <seconds> have passed since go)
 //
 // BENCH_FIN_DELAY_MS holds a sender's FIN back after its last byte: a control proving that FIN
 // and close are outside the measured interval.
@@ -77,9 +79,14 @@ function hasher() {
   };
 }
 
-/** A private copy of a socket chunk, so its buffer can be transferred. */
+/**
+ * A socket chunk's buffer, ready to transfer to the hasher. The runtime hands each chunk its own
+ * ArrayBuffer, which moves without a copy; a chunk sharing a pooled buffer is copied first. The
+ * copy was a quarter of the sink's main-thread time against a fast server.
+ */
 function own(chunk: Buffer): ArrayBuffer {
-  return new Uint8Array(chunk).buffer;
+  const whole = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength;
+  return whole && chunk.buffer instanceof ArrayBuffer ? chunk.buffer : new Uint8Array(chunk).buffer;
 }
 
 function sink(expected: number): void {
@@ -204,10 +211,12 @@ async function upload(carrier: Carrier, seed: number, length: number) {
     if (bytes[0] === 2) sendCredit += new DataView(bytes.buffer).getUint32(1);
     wake();
   });
+  // send() copies the frame out, so one buffer serves every frame.
+  const scratch = new Uint8Array(1 + FRAME);
   for (let sent = 0; sent < length;) {
     const size = Math.min(FRAME, length - sent);
     while (sendCredit < size) await new Promise<void>((resolve) => (wake = resolve));
-    const frame = new Uint8Array(1 + size);
+    const frame = scratch.subarray(0, 1 + size);
     benchFrame(block, sent, frame.subarray(1));
     carrier.ws.send(frame);
     sendCredit -= size;
@@ -252,7 +261,7 @@ async function download(carrier: Carrier, window: number, expected: number) {
   return { closeCode, bytes: received, fin, finAt, digest: await hashing.digest(0) };
 }
 
-async function opens(kind: "latency" | "burst", count: number, window: number) {
+async function opens(kind: "latency" | "burst", count: number, seconds: number, window: number) {
   const once = async () => {
     const carrier = await connect(window);
     carrier.ws.send(Uint8Array.of(1));
@@ -261,17 +270,33 @@ async function opens(kind: "latency" | "burst", count: number, window: number) {
     return carrier.openMs;
   };
   await go;
+  const started = now();
+  let times: number[] = [];
+  let rounds = 0;
+  while (rounds === 0 || now() - started < seconds * 1000) {
+    times = times.concat(await round(kind, count, once));
+    rounds++;
+  }
+  return { times, rounds };
+}
+
+/** One round: `count` opens one after another, or all at once. */
+async function round(
+  kind: "latency" | "burst",
+  count: number,
+  once: () => Promise<number>,
+): Promise<number[]> {
+  if (kind === "burst") return Promise.all(Array.from({ length: count }, once));
   const times: number[] = [];
-  if (kind === "latency") for (let i = 0; i < count; i++) times.push(await once());
-  else times.push(...(await Promise.all(Array.from({ length: count }, once))));
-  return { times };
+  for (let i = 0; i < count; i++) times.push(await once());
+  return times;
 }
 
 async function client(): Promise<void> {
   const window = Number(env("BENCH_WINDOW"));
   if (mode === "latency" || mode === "burst") {
     emit({ event: "ready" });
-    emit({ event: "done", ...(await opens(mode, Number(rest[0]), window)) });
+    emit({ event: "done", ...(await opens(mode, Number(rest[0]), Number(rest[1]), window)) });
     return;
   }
   const carrier = await connect(window);

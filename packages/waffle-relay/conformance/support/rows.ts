@@ -4,7 +4,8 @@
 // TypeScript result instead of skipping.
 import { test } from "bun:test";
 import { appendFileSync, readFileSync, writeSync } from "node:fs";
-import { stopAll, selectedKind, type RunningServer } from "../launcher.ts";
+import { stopAll, type RunningServer } from "../launcher.ts";
+import { serverRole } from "./role.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
 import { asError, describe } from "./describe.ts";
 import { currentOwner, runOwned, type Owner } from "./ownership.ts";
@@ -28,12 +29,10 @@ const divergences: readonly Divergence[] = JSON.parse(
 
 /** The divergence recorded for `id` on the selected server, if any. */
 export function divergence(id: string): Divergence | undefined {
-  const runtime = process.env.WAFFLE_RELAY_TS_RUNTIME ?? "node";
+  const { server, runtime } = serverRole();
   return divergences.find(
     (entry) =>
-      entry.row === id &&
-      entry.server === selectedKind() &&
-      (!entry.runtime || entry.runtime === runtime),
+      entry.row === id && entry.server === server && (!entry.runtime || entry.runtime === runtime),
   );
 }
 
@@ -194,9 +193,7 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   // A result that cannot be serialized or written fails the row: a requested record is evidence.
   const written = writeResult({
     row: id,
-    server: selectedKind(),
-    runtime:
-      process.env.WAFFLE_RELAY_TS_RUNTIME ?? (selectedKind() === "typescript" ? "node" : "native"),
+    ...serverRole(),
     carriers: Array.from(carriers),
     divergence: divergence(id)?.summary,
     ms: Math.round(performance.now() - started),

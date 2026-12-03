@@ -279,10 +279,12 @@ export const pageClient = `(() => {
     return { ok: true, id, remote: reply.remote };
   }
   function wake(s) { for (const w of s.waiters) w(); s.waiters.clear(); }
-  // A transport EOF is a graceful relay close only after both protocol FINs, with every byte
-  // credited both ways (the server's close condition). Anything else is the EOF it is.
-  function endOf(s) {
+  // A transport EOF is a graceful relay close only at a frame boundary, after both protocol FINs,
+  // with every byte credited both ways (the server's close condition). Anything else is the EOF it
+  // is.
+  function endOf(s, midFrame) {
     const missing = [];
+    if (midFrame) missing.push("mid-frame");
     if (!s.peerFin) missing.push("no-peer-fin");
     if (!s.localFin) missing.push("no-local-fin");
     if (s.sendCredit !== s.peerWindow) missing.push("send-credit " + s.sendCredit + "/" + s.peerWindow);
@@ -341,7 +343,7 @@ export const pageClient = `(() => {
       for (;;) {
         wake(s); maybeFinish(s);
         const next = await s.reader.read();
-        if (next.done) { s.end = endOf(s); break; }
+        if (next.done) { s.end = endOf(s, type !== null); break; }
         feed(next.value);
       }
     } catch (e) {

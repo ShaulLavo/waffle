@@ -2,7 +2,7 @@
 // absolute offset stamped every 64 KiB, so a reordered or duplicated frame changes the digest while
 // generating a frame stays a copy.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fillPayload } from "../support/payload.ts";
 
 export const BLOCK = 1 << 20;
@@ -34,11 +34,24 @@ export function benchDigest(seed: number, length: number): string {
   return hash.digest("hex");
 }
 
-/** CPU seconds of the whole process and of its main thread (thread id = pid). */
+/** On-CPU seconds of one thread, from schedstat in nanoseconds (stat counts 10 ms ticks). */
+function threadCpu(pid: number, tid: string | number): number {
+  return Number(readFileSync(`/proc/${pid}/task/${tid}/schedstat`, "utf8").split(" ")[0]) / 1e9;
+}
+
+/**
+ * On-CPU seconds of the main thread (thread id = pid) and of every live thread. A thread that
+ * exits between the listing and its read is skipped; the endpoints' and servers' threads live for
+ * the whole run.
+ */
 export function processCpu(pid: number): { total: number; main: number } {
-  const read = (file: string) => {
-    const fields = readFileSync(file, "utf8").split(") ")[1]!.split(" ");
-    return (Number(fields[11]) + Number(fields[12])) / 100;
-  };
-  return { total: read(`/proc/${pid}/stat`), main: read(`/proc/${pid}/task/${pid}/stat`) };
+  let total = 0;
+  for (const tid of readdirSync(`/proc/${pid}/task`)) {
+    try {
+      total += threadCpu(pid, tid);
+    } catch {
+      // The thread exited after the listing.
+    }
+  }
+  return { total, main: threadCpu(pid, pid) };
 }
