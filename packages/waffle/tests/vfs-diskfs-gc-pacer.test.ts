@@ -233,6 +233,12 @@ async function expectPausedReadSurvivesCollection(
   await driver.release();
 }
 
+async function readWholeFile(driver: DiskfsDriver, ino: bigint): Promise<Uint8Array> {
+  const into = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE);
+  await driver.readRange(CONTEXT, ino, 0n, into);
+  return into;
+}
+
 function joinPages(pages: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(pages.length * BLOCK_SIZE);
   pages.forEach((page, index) => out.set(page, index * BLOCK_SIZE));
@@ -262,10 +268,9 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
   });
 
   test("a collection waits for a read paused mid-file before freeing its blocks", async () => {
-    await expectPausedReadSurvivesCollection(async (driver, ino) => () => {
-      const into = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE);
-      return { result: driver.readRange(CONTEXT, ino, 0n, into).then(() => into) };
-    });
+    await expectPausedReadSurvivesCollection(async (driver, ino) => () => ({
+      result: readWholeFile(driver, ino),
+    }));
   });
 
   test("a revision released while its read is in flight keeps its blocks until the read settles", async () => {
