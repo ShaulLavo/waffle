@@ -826,7 +826,7 @@ async function syncFramedWrite(
   earlierPrefixes: readonly (DurableWritePrefix | undefined)[],
 ): Promise<{ applied: AppliedMutation; written: number; synced: SyncResult }> {
   try {
-    const synced = await driver.sync(applied.writeWatermark ?? applied.mutationSeq);
+    const synced = await driver.sync(applied.mutationSeq, applied.writeWatermark);
     return { applied, written, synced };
   } catch (error) {
     // A prefix from an earlier epoch has already crossed its barrier or rolled back.
@@ -892,7 +892,7 @@ async function writeToOfd(
 
   const written = applied.bytesWritten ?? 0;
   if (!shared.syncOnWrite) return written;
-  const synced = await shared.mount.driver.sync(applied.writeWatermark ?? applied.mutationSeq);
+  const synced = await shared.mount.driver.sync(applied.mutationSeq, applied.writeWatermark);
   if (synced.kind === "durable") await host.emitWatchDurable(shared.mount.driver, synced);
   if (explicitOffset === undefined) {
     shared.offset = applied.newOffset ?? shared.offset + BigInt(written);

@@ -530,10 +530,9 @@ export class DiskfsDriver implements FilesystemDriver {
    * root barrier off the chain, so mutations keep running while storage flushes. A concrete write
    * waits for its own epoch. A whole-volume sync picks its target when it reaches the chain.
    */
-  async sync(throughMutation: bigint | WriteWatermark): Promise<CommitReceipt> {
-    const exact = typeof throughMutation === "bigint" ? undefined : throughMutation;
-    if (exact && exact !== this.working) return this.awaitEpoch(exact);
-    if (!exact) this.assertSyncable();
+  async sync(_throughMutation: bigint, writeWatermark?: WriteWatermark): Promise<CommitReceipt> {
+    if (writeWatermark && writeWatermark !== this.working) return this.awaitEpoch(writeWatermark);
+    if (!writeWatermark) this.assertSyncable();
     if (this.readOnlyDriver) {
       return {
         kind: "durable",
@@ -543,7 +542,7 @@ export class DiskfsDriver implements FilesystemDriver {
       };
     }
     const rollbacksAtCall = this.rollbacks;
-    let target: Epoch | undefined = exact && this.working;
+    let target: Epoch | undefined = writeWatermark && this.working;
     for (;;) {
       const pending = target;
       const turn = this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));

@@ -439,7 +439,7 @@ export interface FilesystemDriver {
    */
   peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
-  sync(throughMutation: bigint | WriteWatermark): Promise<SyncResult>;
+  sync(throughMutation: bigint, writeWatermark?: WriteWatermark): Promise<SyncResult>;
 
   /** Pin an immutable content snapshot for openRevision / executable leases. */
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>;
