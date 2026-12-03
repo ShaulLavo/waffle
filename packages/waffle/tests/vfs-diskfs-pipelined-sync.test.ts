@@ -511,6 +511,35 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     }
   });
 
+  test("streamed O_SYNC counts applied bytes when a namespace listener throws", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, engine, root } = await mount(disk);
+    const file = await root.open("listener.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    let calls = 0;
+    let delivered = 0;
+    const stopThrowing = engine.onNamespaceChange(() => {
+      if (++calls === 2) throw new Error("listener failed");
+    });
+    const stopCounting = engine.onNamespaceChange(() => {
+      delivered++;
+    });
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(2n);
+      expect(delivered).toBe(2);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "listener.txt")).toBe("xy");
+    } finally {
+      stopThrowing();
+      stopCounting();
+      await file.close();
+      await driver.release();
+    }
+  });
+
   test("streamed O_SYNC settles the accepted prefix when the next pull rejects", async () => {
     const disk = new HeldBarrierDisk();
     const { driver, root } = await mount(disk);
@@ -526,6 +555,8 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
       });
       expect(count).toBe(1);
       expect(await file.seek(0n, "current")).toBe(1n);
+      const prefix = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(prefix.root, "partial.txt")).toBe("x");
       expect(await file.write(enc.encode("z"))).toBe(1);
       const reopened = await mount(disk.cloneAfterCrash(), false);
       expect(await readText(reopened.root, "partial.txt")).toBe("xz");
