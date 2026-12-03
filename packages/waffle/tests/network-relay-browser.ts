@@ -98,9 +98,14 @@ async function helperTraffic(
 ): Promise<number> {
   const ring = createRing();
   const network = await runtime.network();
-  const admitted = Promise.withResolvers<void>();
+  // Each connector waits until the worker has seen its handle pending, so a fast refusal or
+  // open cannot land before the guest's pending checks. Turns pair connects with reports in order.
+  const turns: PromiseWithResolvers<void>[] = [];
+  const turn = (index: number) => (turns[index] ??= Promise.withResolvers<void>());
+  let connects = 0;
+  let reports = 0;
+  let released = false;
   let liveSignal: AbortSignal | undefined;
-  let first = true;
   const helper = network.createHelper({
     ring,
     fetch: async () => {
@@ -108,10 +113,8 @@ async function helperTraffic(
     },
     async connect(target, signal) {
       liveSignal = signal;
-      if (first) {
-        first = false;
-        await admitted.promise;
-      }
+      const admitted = turn(connects++);
+      if (!released) await admitted.promise;
       return connect(target, signal);
     },
   });
@@ -122,7 +125,7 @@ async function helperTraffic(
     result.reject(new Error(event.message));
   };
   worker.onmessage = ({ data }: MessageEvent<RelayGuestMessage>) => {
-    if (data.kind === "pending") return admitted.resolve();
+    if (data.kind === "pending") return turn(reports++).resolve();
     if (data.kind === "net") {
       helper.handle(data.request);
       return;
@@ -140,7 +143,8 @@ async function helperTraffic(
     check(liveSignal && !liveSignal.aborted, "Last helper socket was not live before disposal");
     return bytes;
   } finally {
-    admitted.resolve();
+    released = true;
+    for (const admitted of turns) admitted.resolve();
     if (dispose === "runtime") await runtime.dispose();
     else helper.dispose();
     worker.terminate();

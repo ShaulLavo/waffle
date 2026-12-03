@@ -103,6 +103,7 @@ type HandleRecord =
       dirFd: number;
       relPath: string;
       rooted: boolean;
+      readonly forRead?: true;
     };
 
 type CachedStatAt =
@@ -253,21 +254,11 @@ export class VfsWasiFileSystem implements FileSystem {
       return;
     }
     if (rec.kind === "parent") {
-      let fd: number;
-      try {
-        fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
-          access: "read",
-          directory: true,
-          rooted: rec.rooted,
-        });
-      } catch (err) {
-        if (!(err instanceof FilesystemError) || err.errno !== 2) throw err;
-        fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
-          access: "search",
-          directory: true,
-          rooted: rec.rooted,
-        });
-      }
+      const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
+        access: rec.forRead ? "read" : "search",
+        directory: true,
+        rooted: rec.rooted,
+      });
       this.handles.set(handle, {
         kind: "open",
         fd,
@@ -319,7 +310,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (followFinal && res.kind === "stat" && res.stat.kind === "symlink") {
       return this.resolveFinalLink(dirFd, path, rooted);
     }
-    return this.resolvedAt(dirFd, path, followFinal, rooted, res);
+    return this.resolvedAt(dirFd, path, followFinal, rooted, res, directory);
   }
 
   /** The entry a final link chain lands on, or the missing name it would create. */
@@ -340,15 +331,20 @@ export class VfsWasiFileSystem implements FileSystem {
     follow: boolean,
     rooted: boolean,
     res: CachedStatAt,
+    openDir?: FileHandle,
   ): ResolvedPath | number {
     const { parent, leaf, trailingSlash, terminalDot } = splitParentAndLeaf(path);
     if (res.kind === "enoent" && !res.parentExists) return 44;
-    const parentHandle = this.registerTransient({
-      kind: "parent",
-      dirFd,
-      relPath: parent,
-      rooted,
-    });
+    const reuseOpenDir =
+      parent === "" && openDir !== undefined && this.handles.get(openDir)?.kind === "open";
+    const parentHandle = reuseOpenDir
+      ? openDir
+      : this.registerTransient({
+          kind: "parent",
+          dirFd,
+          relPath: parent,
+          rooted,
+        });
     if (res.kind === "enoent") {
       return { parent: parentHandle, name: leaf, node: undefined, trailingSlash, terminalDot };
     }
@@ -811,6 +807,7 @@ export class VfsWasiFileSystem implements FileSystem {
         dirFd: loc.dirFd,
         relPath: loc.relPath,
         rooted: loc.rooted,
+        forRead: true,
       });
     }
     if (kind === "socket") {

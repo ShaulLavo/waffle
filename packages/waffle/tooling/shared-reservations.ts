@@ -14,7 +14,6 @@ const boundaries: Readonly<Record<string, string>> = {
     "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
-  "vfs/kernel/shm.ts": "POSIX shared memory objects bounded by VfsShmManager maxBytes budget.",
   "vfs/transport/supervisor.ts":
     "Fixed 68 KiB non-growable VFS SAB transport lane allocator bounded by maxLanes.",
   "vfs/runtime-bridge.ts":

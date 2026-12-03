@@ -35,7 +35,7 @@ import {
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { dispatchWasiOp } from "../vfs/transport/kernel-ops-wasi.js";
 import type { Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
-import { FcntlFdCmd, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { FcntlFdCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 import { link } from "./fixtures/runtime-fs-guest.js";
@@ -785,5 +785,126 @@ describe("cooperative resolution edge cases", () => {
     if (typeof selfSlot === "number") throw new Error("resolve proc/self");
     expect(fs.symlink(selfSlot, "17")).toBe(0);
     expect(coop(fs, root, "proc/self/fd/7", 7)).toBe(76);
+  });
+
+  test("cooperative O_CREAT pins parent FD before leaf lookup across rename+replacement before retain", () => {
+    const fs = testVfs();
+    fs.mkdirp("/wx-fast");
+    fs.mkdirp("/wx-walk");
+    const root = fs.preopen("/");
+    const fastDir = fs.resolve(root, "wx-fast", false, true);
+    const walkDir = fs.resolve(root, "wx-walk", false, true);
+    const linkSlot = fs.resolve(root, "link-to-walk", false, true);
+    if (
+      typeof fastDir === "number" ||
+      fastDir.node === undefined ||
+      typeof walkDir === "number" ||
+      walkDir.node === undefined ||
+      typeof linkSlot === "number"
+    ) {
+      throw new Error("setup failed");
+    }
+    expect(fs.setMode(fastDir.node, 0o300)).toBe(0);
+    expect(fs.setMode(walkDir.node, 0o300)).toBe(0);
+    expect(fs.symlink(linkSlot, "/wx-walk")).toBe(0);
+
+    const runMidLookupSwap = (coopPath: string, origName: string, movedName: string): void => {
+      const origResolve = fs.resolve.bind(fs);
+      let swapped = false;
+      fs.resolve = (dir, rel, follow, rooted) => {
+        const res = origResolve(dir, rel, follow, rooted);
+        if (!swapped && rel === "created.txt") {
+          swapped = true;
+          const src = origResolve(root, origName, false, true);
+          const dst = origResolve(root, movedName, false, true);
+          if (typeof src === "number" || typeof dst === "number") throw new Error("swap resolve");
+          expect(fs.rename(src, dst)).toBe(0);
+          fs.mkdirp(`/${origName}`);
+        }
+        return res;
+      };
+      try {
+        const lease = fs.resolveCooperative(root, coopPath, true, {
+          expectedAlias: null,
+          machineId: false,
+        });
+        if (typeof lease === "number") throw new Error(`unexpected errno ${lease}`);
+        try {
+          expect(swapped).toBe(true);
+          expect(lease.result.kind).toBe("inode");
+          if (lease.result.kind !== "inode") throw new Error("expected inode");
+          const created = fs.create(lease.result, "file", true);
+          expect(typeof created).toBe("number");
+          if (typeof created === "number") fs.release(created);
+        } finally {
+          lease.release();
+        }
+      } finally {
+        fs.resolve = origResolve;
+      }
+      expect(exists(fs, root, `${movedName}/created.txt`)).toBe(true);
+      expect(exists(fs, root, `${origName}/created.txt`)).toBe(false);
+    };
+
+    runMidLookupSwap("wx-fast/created.txt", "wx-fast", "wx-fast-moved");
+    runMidLookupSwap("link-to-walk/created.txt", "wx-walk", "wx-walk-moved");
+  });
+
+  test("plain OPEN with O_SEARCH denies READDIR_FD on readable dirs and O_SEARCH|O_CREAT never creates files", () => {
+    const fs = testVfs();
+    fs.mkdirp("/readable-dir");
+    fs.writeFile("/readable-dir/child.txt", "ok");
+    const root = fs.preopen("/");
+    const rootFd = kernelFd(fs, root);
+
+    const openReply = fs.client.invokeSync(
+      VfsOpcode.OPEN,
+      OpenFlagBit.SEARCH | OpenFlagBit.DIRECTORY,
+      0n,
+      0n,
+      0n,
+      encodePathBytes("/readable-dir"),
+    );
+    expect(openReply.errno).toBe(0);
+    const searchFd = Number(openReply.res);
+    try {
+      const readdirReply = fs.client.invokeSync(VfsOpcode.READDIR_FD, 0, BigInt(searchFd), 0n, 16n);
+      expect(readdirReply.errno).toBe(Errno.EACCES);
+
+      const childReply = fs.client.invokeSync(
+        VfsOpcode.OPENAT,
+        OpenFlagBit.READ,
+        BigInt(searchFd),
+        0n,
+        0n,
+        encodePathBytes("child.txt"),
+      );
+      expect(childReply.errno).toBe(0);
+      fs.client.closeFdSync(Number(childReply.res));
+    } finally {
+      fs.client.closeFdSync(searchFd);
+    }
+
+    const createOpen = fs.client.invokeSync(
+      VfsOpcode.OPEN,
+      OpenFlagBit.SEARCH | OpenFlagBit.CREATE,
+      BigInt(0o644),
+      0n,
+      0n,
+      encodePathBytes("/readable-dir/ghost-open.txt"),
+    );
+    expect(createOpen.errno).toBe(Errno.ENOTDIR);
+    expect(exists(fs, root, "readable-dir/ghost-open.txt")).toBe(false);
+
+    const createOpenAt = fs.client.invokeSync(
+      VfsOpcode.OPENAT,
+      OpenFlagBit.SEARCH | OpenFlagBit.CREATE,
+      BigInt(rootFd),
+      BigInt(0o644),
+      0n,
+      encodePathBytes("readable-dir/ghost-openat.txt"),
+    );
+    expect(createOpenAt.errno).toBe(Errno.ENOTDIR);
+    expect(exists(fs, root, "readable-dir/ghost-openat.txt")).toBe(false);
   });
 });
