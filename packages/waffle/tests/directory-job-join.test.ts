@@ -19,18 +19,28 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 
-/** Row allocation scans every published job's pending count before it claims a process row.
- * Loading the marker job's count therefore pauses a reservation inside its allocation step. */
-function duringAllocation(marker: TaggedCells, race: () => void, reserve: () => void): void {
+/** Pause a reservation synchronously at the first load of the marker cell. `live` matches
+ * only validity-checked views, which skip the job lookup's help scan. `after` resumes the
+ * race once the load has returned its value instead of before the load runs. */
+function pauseAtLoad(
+  marker: TaggedCells,
+  race: () => void,
+  reserve: () => void,
+  { live = false, after = false } = {},
+): void {
   const load = TaggedCells.prototype.load;
   let armed = true;
   TaggedCells.prototype.load = function (this: TaggedCells, index?: number): number {
-    const hit = this.buffer === marker.buffer && this.byteOffset === marker.byteOffset;
-    if (armed && hit) {
-      armed = false;
-      race();
-    }
-    return load.call(this, index);
+    const hit =
+      armed &&
+      this.buffer === marker.buffer &&
+      this.byteOffset === marker.byteOffset &&
+      (!live || this.validity !== undefined);
+    if (hit) armed = false;
+    if (hit && !after) race();
+    const value = load.call(this, index);
+    if (hit && after) race();
+    return value;
   };
   try {
     reserve();
@@ -38,6 +48,12 @@ function duringAllocation(marker: TaggedCells, race: () => void, reserve: () => 
     TaggedCells.prototype.load = load;
   }
   expect(armed).toBe(false);
+}
+
+/** Row allocation scans every published job's pending count before it claims a process row.
+ * Loading the marker job's count therefore pauses a reservation inside its allocation step. */
+function duringAllocation(marker: TaggedCells, race: () => void, reserve: () => void): void {
+  pauseAtLoad(marker, race, reserve);
 }
 
 function rootClient(
@@ -65,19 +81,35 @@ function thrown(attempt: () => unknown): ProcessError {
   throw new Error("the attempt did not throw");
 }
 
-/** Spawn through the worker entry point into a job that is ineligible before the attempt. */
-function refusedWorkerSpawn(root: WorkerProcessTransport, job: number): ProcessError {
-  expect(directorySlots(root.directory)).toHaveLength(directoryCapacity(root.directory));
+/** Spawn through the worker entry point and require a refusal that publishes nothing. */
+function refusedWorkerSpawn(
+  root: WorkerProcessTransport,
+  job: number,
+  around: (spawn: () => void) => void = (spawn) => spawn(),
+): ProcessError {
   const descriptors = new DescriptorTable();
   const posted: unknown[] = [];
+  let error: ProcessError | undefined;
   try {
     const request = { executable: "next", argv: [], env: {}, cwd: "/", job, fds: [] };
-    const error = thrown(() => rootClient(root, descriptors, posted).spawn(root.pid, request));
+    const client = rootClient(root, descriptors, posted);
+    around(() => {
+      error = thrown(() => client.spawn(root.pid, request));
+    });
     expect(posted).toEqual([]);
-    return error;
+    return error!;
   } finally {
     descriptors.dispose();
   }
+}
+
+function expectFullDirectory(root: WorkerProcessTransport): void {
+  expect(directorySlots(root.directory)).toHaveLength(directoryCapacity(root.directory));
+}
+
+function confirmExit(member: WorkerProcessTransport): void {
+  claimOutcome(workerProcessState(member).signals.outcome, { kind: "exited", code: 0 });
+  confirmDirectoryProcess(member);
 }
 
 test("a spawn that fails allocation never makes its job look occupied to a nonblocking job wait", () => {
@@ -102,7 +134,10 @@ test("a spawn that fails allocation never makes its job look occupied to a nonbl
         const error = thrown(() =>
           reserveDirectoryProcess(leader, 4, leader.pid, 2, root.pid, leaderState.jobSlot),
         );
-        expect(error.errno).toBe(ProcessErrno.AGAIN);
+        // The paused scan proves the attempt reached allocation. The job became terminal
+        // there, so its refusal outranks the full directory.
+        expect(error.errno).toBe(ProcessErrno.CHILD);
+        expect(error.message).toBe("unknown or collected job");
       },
     );
     // A null result is EAGAIN: the wait counted a child that never existed.
@@ -139,8 +174,8 @@ test("a full directory does not mask a completed job's refusal as retryable", ()
   const root = createWorkerProcessTransport({ capacity: 2 });
   const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
   // The job's only member is confirmed but unreaped, so the job is empty and both rows are full.
-  claimOutcome(workerProcessState(leader).signals.outcome, { kind: "exited", code: 0 });
-  confirmDirectoryProcess(leader);
+  confirmExit(leader);
+  expectFullDirectory(root);
   const error = refusedWorkerSpawn(root, 2);
   expect(error.errno).toBe(ProcessErrno.CHILD);
   expect(error.message).toBe("job has completed or been collected");
@@ -156,8 +191,53 @@ test("a full directory does not mask a closing caller-fatal job's refusal as ret
   };
   claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 });
   settleDirectoryJobLifetimes(root.directory);
+  expectFullDirectory(root);
   const error = refusedWorkerSpawn(root, 3);
   expect(error.errno).toBe(ProcessErrno.CHILD);
   expect(error.message).toBe("owned job is closing");
   expect(controlLoad(workerProcessState(leader).jobPending)).toBe(1);
+});
+
+test("a full directory does not mask a job that completes after the first admission check", () => {
+  const root = createWorkerProcessTransport({ capacity: 2 });
+  const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  expectFullDirectory(root);
+  const error = refusedWorkerSpawn(root, 2, (spawn) =>
+    // The admission check has just read pending == 1 when the last member is confirmed.
+    pauseAtLoad(workerProcessState(leader).jobPending, () => confirmExit(leader), spawn, {
+      live: true,
+      after: true,
+    }),
+  );
+  expect(error.errno).toBe(ProcessErrno.CHILD);
+  expect(error.message).toBe("job has completed or been collected");
+  expect(controlLoad(workerProcessState(leader).jobPending)).toBe(0);
+});
+
+test("a known job collected while the spawn allocates is reported as a collected job", () => {
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const bystander = { ...root, ...reserveDirectoryProcess(root, 3, root.pid, 3, root.pid) };
+  expect(directorySlots(root.directory)).toHaveLength(3);
+  const descriptors = new DescriptorTable();
+  let waited: ProcessExit | null | undefined;
+  try {
+    const owner = rootClient(root, descriptors);
+    const error = refusedWorkerSpawn(root, 2, (spawn) =>
+      duringAllocation(
+        workerProcessState(bystander).jobPending,
+        () => {
+          // The wait wins: the job's last member is confirmed and its owner collects the job.
+          confirmExit(leader);
+          waited = owner.waitJob(root.pid, 2);
+        },
+        spawn,
+      ),
+    );
+    expect(waited).toMatchObject({ kind: "exited", code: 0 });
+    expect(error.errno).toBe(ProcessErrno.CHILD);
+    expect(error.message).toBe("unknown or collected job");
+  } finally {
+    descriptors.dispose();
+  }
 });

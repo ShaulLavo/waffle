@@ -592,13 +592,42 @@ function initializeDirectoryJob(
 function refuseCompletedDirectoryJob(count: number): void {
   if (count <= 0) throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
 }
-/** Refuse a closing, completed or collected job before capacity can mask that terminal error. */
+/** A known job's header can be collected, or recycled under its captured tag, while a spawn
+ * reserves its row. Report that as spawn's collected-job error, not a stale process tag. */
+function knownDirectoryJob(check: () => void): void {
+  try {
+    check();
+  } catch (error) {
+    if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
+    throw new ProcessError(ProcessErrno.CHILD, "unknown or collected job", { cause: error });
+  }
+}
+/** Refuse a closing, completed or collected job, so capacity cannot mask that terminal error.
+ * Like every admission check, it first settles caller-fatal job lifetimes, which can close a
+ * job, publish its SIGKILL and wake the directory. It leaves the job's count untouched. */
 function checkDirectoryJobJoinable(
   directory: SharedArrayBuffer,
   existing: ReturnType<typeof directoryJob>,
 ): void {
-  checkDirectoryJobAdmission(directory, existing);
-  refuseCompletedDirectoryJob(controlLoad(existing.pending));
+  knownDirectoryJob(() => {
+    checkDirectoryJobAdmission(directory, existing);
+    refuseCompletedDirectoryJob(controlLoad(existing.pending));
+  });
+}
+/** Capacity is retryable only while the target job can still accept the member. A job that
+ * became terminal after the first check keeps its ECHILD over a full directory. */
+function allocateDirectoryMember(
+  directory: SharedArrayBuffer,
+  pid: number,
+  existing: ReturnType<typeof directoryJob> | undefined,
+): ReturnType<typeof allocate> {
+  try {
+    return allocate(directory, pid);
+  } catch (error) {
+    const full = error instanceof ProcessError && error.errno === ProcessErrno.AGAIN;
+    if (existing && full) checkDirectoryJobJoinable(directory, existing);
+    throw error;
+  }
 }
 /** The count increment linearizes the join for readers of the published job count. It runs
  * after every fallible step, so a refused or failed spawn never makes the job look occupied. */
@@ -606,13 +635,15 @@ function joinDirectoryJob(
   directory: SharedArrayBuffer,
   existing: ReturnType<typeof directoryJob>,
 ): void {
-  // Check here, after row allocation, so a job that closed meanwhile is still refused.
-  checkDirectoryJobAdmission(directory, existing);
-  for (;;) {
-    const count = controlLoad(existing.pending);
-    refuseCompletedDirectoryJob(count);
-    if (controlCas(existing.pending, 0, count, count + 1) === count) return;
-  }
+  knownDirectoryJob(() => {
+    // Check here, after row allocation, so a job that closed meanwhile is still refused.
+    checkDirectoryJobAdmission(directory, existing);
+    for (;;) {
+      const count = controlLoad(existing.pending);
+      refuseCompletedDirectoryJob(count);
+      if (controlCas(existing.pending, 0, count, count + 1) === count) return;
+    }
+  });
 }
 export function reserveDirectoryProcess(
   handle: DirectoryHandle,
@@ -689,7 +720,7 @@ function reserveDirectoryProcessIntent(
       group = existing;
     }
     // Phase-2 rows are invisible to job and process readers until publication below.
-    reserved = allocate(handle.directory, pid);
+    reserved = allocateDirectoryMember(handle.directory, pid, existing);
     const raw = reserved.raw;
     for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(pid, 0));
     atomicsStore(raw, 1, packedControl(pid, parentPid));
