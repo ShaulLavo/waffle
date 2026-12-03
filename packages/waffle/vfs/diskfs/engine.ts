@@ -486,11 +486,13 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private applyMutation(tx: PreparedMutation): Promise<AppliedMutation> {
-    this.assertWritable();
-    const apply = () => this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+    const apply = () => {
+      this.assertWritable();
+      return this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+    };
     const prior = tx.kind === "write" ? tx.afterWrite : undefined;
-    if (prior && prior !== this.working && prior !== this.barrier?.epoch) {
-      return prior.outcome.then(apply);
+    if (prior && prior !== this.working.outcome && prior !== this.barrier?.epoch.outcome) {
+      return prior.then(apply);
     }
     return apply();
   }
@@ -504,7 +506,7 @@ export class DiskfsDriver implements FilesystemDriver {
       allocEntrySeq: () => this.allocIncarnation(),
       nextMutationSeq: () => ++this.mutationSeq,
       currentMutationSeq: () => this.mutationSeq,
-      writeWatermark: this.working,
+      writeWatermark: this.working.outcome,
       markDirty: () => {
         this.dirty = true;
       },
@@ -531,7 +533,9 @@ export class DiskfsDriver implements FilesystemDriver {
    * waits for its own epoch. A whole-volume sync picks its target when it reaches the chain.
    */
   async sync(_throughMutation: bigint, writeWatermark?: WriteWatermark): Promise<CommitReceipt> {
-    if (writeWatermark && writeWatermark !== this.working) return this.awaitEpoch(writeWatermark);
+    if (writeWatermark && writeWatermark !== this.working.outcome) {
+      return this.awaitEpoch(writeWatermark);
+    }
     if (!writeWatermark) this.assertSyncable();
     if (this.readOnlyDriver) {
       return {
@@ -548,7 +552,7 @@ export class DiskfsDriver implements FilesystemDriver {
       const turn = this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
       const step = await this.unlessRetired(turn, pending);
       if (step.kind === "done") return step.receipt;
-      if (step.kind === "join") return this.awaitEpoch(step.epoch);
+      if (step.kind === "join") return this.awaitEpoch(step.epoch.outcome);
       target = step.target;
       // Wake when the barrier ahead settles, or as soon as another turn freezes the target.
       await Promise.race([step.barrier.epoch.outcome.catch(() => undefined), step.target.retired]);
@@ -612,9 +616,9 @@ export class DiskfsDriver implements FilesystemDriver {
    * Off the chain. A failed barrier still needs its rollback, which runs on the chain before the
    * caller sees the error; an epoch a pre-barrier failure discarded has already rolled back.
    */
-  private async awaitEpoch(epoch: WriteWatermark): Promise<CommitReceipt> {
+  private async awaitEpoch(outcome: WriteWatermark): Promise<CommitReceipt> {
     try {
-      return await epoch.outcome;
+      return await outcome;
     } catch (err) {
       if (this.faultRollbackPending) {
         await this.runSerializedCommit(async () => this.rollbackIfFaulted());

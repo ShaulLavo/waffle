@@ -378,9 +378,7 @@ export type PreparedMutation =
     };
 
 /** In-process identity of the diskfs commit that must cover a concrete write. */
-export interface WriteWatermark {
-  readonly outcome: Promise<CommitReceipt>;
-}
+export type WriteWatermark = Promise<CommitReceipt>;
 
 export interface AppliedMutation {
   readonly mutationSeq: bigint;

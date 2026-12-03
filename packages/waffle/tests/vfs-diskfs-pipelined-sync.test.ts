@@ -450,7 +450,69 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     }
   });
 
-  test.each([1, 2])(
+  test("streamed O_SYNC append places its first frame at the surviving EOF", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "append.txt", "a");
+    await driver.sync(0n);
+    const pending = await root.open("append.txt", { access: "write", append: true });
+    await pending.write(enc.encode("zzz"));
+    await pending.close();
+    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+    const frames = [enc.encode("x"), enc.encode("y")];
+    let frame = 0;
+
+    try {
+      const count = await file.writeFramed(async () => {
+        if (frame === 0) {
+          disk.faults.shortWriteNext = true;
+          expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+        }
+        return frames[frame++];
+      });
+      expect(count).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(3n);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "append.txt")).toBe("axy");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC reports a watch change before a rename during its barrier", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("before.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    const watcher = root.watch({ recursive: true })[Symbol.asyncIterator]();
+    const first = watcher.next();
+    disk.holdPublishAt = disk.publishes + 1;
+    const frames = [enc.encode("hello")];
+    const write = track(file.writeFramed(async () => frames.shift()));
+
+    try {
+      await disk.barrierHeld();
+      await root.rename("before.txt", "after.txt");
+      disk.releaseBarriers();
+      expect(await write.promise).toBe(5);
+      const batch = await first;
+      if (batch.done || batch.value.kind !== "changes") throw new Error("Expected a watch change");
+      expect(batch.value.changes.map(({ kind, path }) => [kind, dec.decode(path)])).toEqual([
+        ["modify", "before.txt"],
+      ]);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "before.txt")).toBe("hello");
+    } finally {
+      disk.releaseBarriers();
+      await write.promise.catch(() => undefined);
+      await watcher.return?.();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test.each([1, 2, 3])(
     "streamed O_SYNC counts only the durable prefix after frame %i rolls back",
     async (failFrame) => {
       const disk = new HeldBarrierDisk();
@@ -475,20 +537,35 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
         await driver.sync(0n);
         const apply = driver.apply.bind(driver);
         let frames = 0;
+        let failedBarrier: Promise<ErrnoCode | undefined> | undefined;
         driver.apply = async (caller, operation) => {
           const applied = await apply(caller, operation);
           if (operation.kind !== "write") return applied;
-          if (++frames === failFrame) {
+          frames++;
+          if (failedBarrier) {
+            disk.releaseBarriers();
+            expect(await failedBarrier).toBe(Errno.EIO);
+            return applied;
+          }
+          if (failFrame === 3 && frames === 2) {
+            disk.holdPublishAt = disk.publishes + 1;
+            disk.failPublishAt = disk.holdPublishAt;
+            failedBarrier = errnoOf(driver.sync(0n));
+            await disk.barrierHeld();
+            return applied;
+          }
+          if (frames === failFrame) {
             disk.faults.shortWriteNext = true;
             expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
-          } else if (frames < failFrame) {
-            await driver.sync(0n);
+            return applied;
           }
+          if (frames < failFrame) await driver.sync(0n);
           return applied;
         };
         const prefix = new Uint8Array(LANE_PAYLOAD_BYTES).fill(0x61);
         const tail = new Uint8Array(LANE_PAYLOAD_BYTES).fill(0x62);
-        const write = guest.writev(fd, [prefix, tail]);
+        const chunks = failFrame === 3 ? [prefix, tail, tail] : [prefix, tail];
+        const write = guest.writev(fd, chunks);
         const expected = failFrame === 1 ? 0 : prefix.length;
         if (expected === 0) expect(await errnoOf(write)).toBe(Errno.EIO);
         else expect(await write).toBe(expected);
@@ -497,6 +574,7 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
         const actual = (await reopened.root.readFile("framed.bin")).bytes;
         expect(actual).toEqual(prefix.subarray(0, expected));
       } finally {
+        disk.releaseBarriers();
         guest.close();
         await dispatcher.close();
         await driver.release();

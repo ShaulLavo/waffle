@@ -18,6 +18,7 @@ import {
   type MountId,
   type OpenOptions,
   type PathStat,
+  type PreparedMutation,
   type SyncResult,
   type WriteWatermark,
 } from "./types.js";
@@ -684,9 +685,7 @@ async function streamWriteToOfd(
     );
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
-  const baseOffset = useAppend
-    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
-    : (explicitOffset ?? shared.offset);
+  let baseOffset = explicitOffset ?? shared.offset;
   let totalAccepted = 0;
   let lastApplied: AppliedMutation | undefined;
   const earlierPrefixes: EarlierWritePrefixes | undefined = shared.syncOnWrite ? [] : undefined;
@@ -695,34 +694,32 @@ async function streamWriteToOfd(
     const chunk = await pullFrame();
     if (!chunk || chunk.byteLength === 0) break;
     const afterWrite = earlierPrefixes ? lastApplied?.writeWatermark : undefined;
+    const append = useAppend && totalAccepted === 0;
     let applied;
     try {
-      applied = await host.runSerializedMutation(() =>
-        shared.mount.driver.apply(caller, {
-          kind: "write",
-          inode: shared.inode,
-          offset: baseOffset + BigInt(totalAccepted),
-          bytes: chunk,
-          append: false,
-          afterWrite,
-        }),
-      );
+      applied = await applyWriteFrame(host, shared, caller, {
+        kind: "write",
+        inode: shared.inode,
+        offset: baseOffset + BigInt(totalAccepted),
+        bytes: chunk,
+        append,
+        afterWrite,
+      });
     } catch (err) {
       if (totalAccepted > 0) break;
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
+    if (append && applied.newOffset !== undefined) baseOffset = applied.newOffset - BigInt(count);
     if (applied.inode && count > 0 && !applied.noMutation) {
-      if (earlierPrefixes && lastApplied && afterWrite && afterWrite !== applied.writeWatermark) {
+      if (earlierPrefixes && afterWrite && afterWrite !== applied.writeWatermark) {
         // With one barrier in flight, all epochs older than these two have landed.
         earlierPrefixes[1] = earlierPrefixes[0];
         earlierPrefixes[0] = {
-          applied: lastApplied,
           written: totalAccepted,
           watermark: afterWrite,
         };
       }
-      host.notifyNamespaceChange();
       lastApplied = applied;
     }
     totalAccepted += count;
@@ -735,6 +732,24 @@ async function streamWriteToOfd(
   return finishFramedWrite(host, shared, lastApplied, totalAccepted, earlierPrefixes, {
     baseOffset,
     explicitOffset,
+  });
+}
+
+async function applyWriteFrame(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  operation: Extract<PreparedMutation, { kind: "write" }>,
+): Promise<AppliedMutation> {
+  return host.runSerializedMutation(async () => {
+    const applied = await shared.mount.driver.apply(caller, operation);
+    if (!applied.inode || !applied.bytesWritten || applied.noMutation) return applied;
+    if (shared.syncOnWrite && applied.writeWatermark) {
+      await emitWriteMutation(host, shared, applied);
+      return applied;
+    }
+    host.notifyNamespaceChange();
+    return applied;
   });
 }
 
@@ -787,7 +802,6 @@ async function writeDeviceFramed(
 }
 
 interface DurableWritePrefix {
-  readonly applied: AppliedMutation;
   readonly written: number;
   readonly watermark: WriteWatermark;
 }
@@ -803,18 +817,17 @@ async function finishFramedWrite(
   offset: { readonly baseOffset: bigint; readonly explicitOffset: bigint | undefined },
 ): Promise<number> {
   if (!lastApplied) return totalAccepted;
-  if (!earlierPrefixes) {
+  if (!earlierPrefixes || !lastApplied.writeWatermark) {
     await emitWriteMutation(host, shared, lastApplied);
-    return totalAccepted;
   }
-  const { applied, written, synced } = await syncFramedWrite(
+  if (!earlierPrefixes) return totalAccepted;
+  const { written, synced } = await syncFramedWrite(
     shared.mount.driver,
     lastApplied,
     totalAccepted,
     earlierPrefixes,
   );
   if (offset.explicitOffset === undefined) shared.offset = offset.baseOffset + BigInt(written);
-  await emitWriteMutation(host, shared, applied);
   if (synced.kind === "durable") await host.emitWatchDurable(shared.mount.driver, synced);
   return written;
 }
@@ -824,16 +837,16 @@ async function syncFramedWrite(
   applied: AppliedMutation,
   written: number,
   earlierPrefixes: readonly (DurableWritePrefix | undefined)[],
-): Promise<{ applied: AppliedMutation; written: number; synced: SyncResult }> {
+): Promise<{ written: number; synced: SyncResult }> {
   try {
     const synced = await driver.sync(applied.mutationSeq, applied.writeWatermark);
-    return { applied, written, synced };
+    return { written, synced };
   } catch (error) {
     // A prefix from an earlier epoch has already crossed its barrier or rolled back.
     for (const prefix of earlierPrefixes) {
       if (!prefix) break;
-      const synced = await prefix.watermark.outcome.catch(() => undefined);
-      if (synced) return { applied: prefix.applied, written: prefix.written, synced };
+      const synced = await prefix.watermark.catch(() => undefined);
+      if (synced) return { written: prefix.written, synced };
     }
     throw error;
   }
