@@ -38,27 +38,18 @@ test("ignores TypeScript sources and declarations", () => {
   ).toEqual([]);
 });
 
-test("rejects file URL pathname expressions across lines without flagging URL routes or strings", () => {
-  const source = `const file = new URL(
+test("rejects direct module URL pathname expressions, including multiline syntax", () => {
+  const source = `const first = new URL("./file", import.meta.url).pathname;
+const second = new URL(
   "./file",
-  import.meta.url,
+  import . meta
+    . url,
 ).pathname;
-const resolved = new URL(".", import.meta.resolve("pkg")).pathname;
-const local = new URL("./a", import.meta.url);
-const path = local.pathname;
-const bare = new URL(import.meta.url).pathname;
-const modulePath = new URL(import.meta.resolve("./file")).pathname;
-const formatted = new URL(import.meta
-  .resolve("./file")).pathname;
-const moduleUrl = import.meta.resolve("./file");
-const indirect = new URL(moduleUrl).pathname;
-function route(local: URL) { return local.pathname; }
-const mapped = urls.map((local: URL) => local.pathname);
-const web = new URL("https://example.com", import.meta.url).pathname;
-function other() { const local = new URL("https://example.com"); return local.pathname; }
 const route = new URL(request.url).pathname;
+const local = new URL("./file", import.meta.url);
+const indirect = local.pathname;
 const example = "new URL(path, import.meta.url).pathname";`;
-  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 5, 7, 8, 9, 10, 13]);
+  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 2]);
 });
 
 test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {

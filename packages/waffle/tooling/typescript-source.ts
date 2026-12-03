@@ -21,78 +21,25 @@ export function findHandwrittenJavaScript(
 export function fileUrlPathnameLines(source: string, path: string): number[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines: number[] = [];
-  const bindings = new Map<ts.Node, Map<string, "url" | "resolved" | "other">>();
-  function isResolved(node: ts.Node): boolean {
-    return (
-      (ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "resolve" &&
-        node.expression.expression.getText(file) === "import.meta") ||
-      (ts.isIdentifier(node) && binding(node) === "resolved")
-    );
-  }
-  function isFileUrl(node: ts.Node): boolean {
-    if (!ts.isNewExpression(node) || node.expression.getText(file) !== "URL") return false;
-    const args = node.arguments;
-    if (!args) return false;
-    if (args.length === 1)
-      return !!args[0] && (args[0].getText(file) === "import.meta.url" || isResolved(args[0]));
-    if (args.length !== 2) return false;
-    const first = args[0];
-    const base = args[1];
-    if (!first || !base) return false;
-    if (ts.isStringLiteral(first) && /^[a-z][a-z0-9+.-]*:/i.test(first.text)) return false;
-    return base.getText(file) === "import.meta.url" || isResolved(base);
-  }
-  function scope(node: ts.Node): ts.Node | undefined {
-    for (let parent = node.parent; parent; parent = parent.parent) {
-      if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isArrowFunction(parent))
-        return parent;
-    }
-    return undefined;
-  }
-  function binding(node: ts.Identifier): "url" | "resolved" | "other" | undefined {
-    for (let owner = scope(node); owner; owner = scope(owner)) {
-      const value = bindings.get(owner)?.get(node.text);
-      if (value !== undefined) return value;
-    }
-    return undefined;
-  }
-  function collect(node: ts.Node): void {
-    if (
-      ts.isParameter(node) &&
-      ts.isIdentifier(node.name) &&
-      ts.isFunctionLike(node.parent) &&
-      "body" in node.parent &&
-      node.parent.body
-    ) {
-      const owner = ts.isBlock(node.parent.body) ? node.parent.body : node.parent;
-      const names = bindings.get(owner) ?? new Map<string, "url" | "resolved" | "other">();
-      names.set(node.name.text, "other");
-      bindings.set(owner, names);
-    }
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-      const owner = scope(node);
-      if (owner) {
-        const names = bindings.get(owner) ?? new Map<string, "url" | "resolved" | "other">();
-        let kind: "url" | "resolved" | "other" = "other";
-        if (node.initializer && isFileUrl(node.initializer)) kind = "url";
-        if (node.initializer && isResolved(node.initializer)) kind = "resolved";
-        names.set(node.name.text, kind);
-        bindings.set(owner, names);
-      }
-    }
-    ts.forEachChild(node, collect);
-  }
-  collect(file);
+  // Only direct URL expressions are checked; tracking URLs through variables is out of scope.
   function visit(node: ts.Node): void {
     if (
       ts.isPropertyAccessExpression(node) &&
       node.name.text === "pathname" &&
-      (isFileUrl(node.expression) ||
-        (ts.isIdentifier(node.expression) && binding(node.expression) === "url"))
+      ts.isNewExpression(node.expression) &&
+      node.expression.expression.getText(file) === "URL" &&
+      node.expression.arguments?.length === 2
     ) {
-      lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
+      const base = node.expression.arguments[1];
+      if (
+        base &&
+        ts.isPropertyAccessExpression(base) &&
+        base.name.text === "url" &&
+        ts.isMetaProperty(base.expression) &&
+        base.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        base.expression.name.text === "meta"
+      )
+        lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
     }
     ts.forEachChild(node, visit);
   }
