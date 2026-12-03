@@ -186,21 +186,27 @@ async function run(
     const deadline = performance.now() + 140;
     let sample = set.sample();
     globalThis.postMessage({ stage: { deadline: deadlineHandle } });
-    const calls: DeadlineCall[] = [];
+    // Each native wait must ask only for the time left before the absolute deadline. How late the
+    // OS then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
+    let turns = 0;
     while (performance.now() < deadline) {
       const first = recordedWaits.length;
       const startedAt = performance.now();
       const result = set.wait(sample, deadline);
       const returnedAt = performance.now();
-      calls.push({ startedAt, result, returnedAt, waits: recordedWaits.slice(first) });
+      const call: DeadlineCall = {
+        startedAt,
+        result,
+        returnedAt,
+        waits: recordedWaits.slice(first),
+      };
+      const failure = deadlineFailure(deadline, [call]);
+      if (failure) throw new Error(failure);
       network.poll(0);
       sample = set.sample();
+      turns++;
     }
-    // Each native wait must ask only for the time left before the absolute deadline. How late the
-    // OS then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
-    const failure = deadlineFailure(deadline, calls);
-    if (failure) throw new Error(failure);
-    check(calls.length < 8, "quiet wait repeatedly rescanned");
+    check(turns < 8, "quiet wait repeatedly rescanned");
     globalThis.postMessage({ stage: "deadline-complete" });
     check(Atomics.wait(request.gate, 0, 0, 1500) !== "timed-out", "deadline source missing");
     Atomics.store(request.gate, 0, 0);
@@ -210,7 +216,7 @@ async function run(
       deadlinePayload instanceof Uint8Array && deadlinePayload[0] === 82,
       "deadline source payload missing",
     );
-    return { done: true, reports, turns: calls.length };
+    return { done: true, reports, turns };
   } finally {
     scope.dispose();
     network.dispose();

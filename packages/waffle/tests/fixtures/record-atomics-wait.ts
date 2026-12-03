@@ -31,6 +31,7 @@ function recordedWait(
   timeout?: number,
 ): WaitResult {
   const result: WaitResult = Reflect.apply(wait, Atomics, [array, index, value, timeout]);
+  // An omitted timeout waits forever; record it as such so the deadline check rejects it.
   recordedWaits.push({ timeout: timeout ?? Infinity, returnedAt: clock() });
   return result;
 }

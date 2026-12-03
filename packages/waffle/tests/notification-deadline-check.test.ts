@@ -5,11 +5,12 @@ import { deadlineFailure, type DeadlineCall } from "./fixtures/deadline-wait-che
 // native waits the runtime made, with a 140 ms deadline. Times are in milliseconds.
 const deadline = 140;
 const restarted = "absolute deadline restarted after an early wake";
+const invalid = "deadline wait requested a non-finite or negative timeout";
 
 function call(
   startedAt: number,
   waits: readonly [timeout: number, returnedAt: number][],
-  result: string,
+  result: DeadlineCall["result"],
   returnedAt: number,
 ): DeadlineCall {
   return {
@@ -29,22 +30,42 @@ test("an early wake followed by a wait for the rest of the deadline passes", () 
 });
 
 test("a correct wait the OS wakes 130 ms late passes", () => {
-  const calls = [call(0.2, [[139.7, 230]], "ok", 230.1)];
-  expect(deadlineFailure(deadline, calls)).toBeNull();
+  expect(deadlineFailure(deadline, [call(0.2, [[139.7, 230]], "ok", 230.1)])).toBeNull();
+});
+
+test("a guest first scheduled after the deadline may make no call", () => {
+  // The first loop guard read 141 ms.
+  expect(deadlineFailure(deadline, [])).toBeNull();
 });
 
 test("a guest scheduled only after the deadline may time out without a native wait", () => {
-  // Loop guard read 139 ms; the guest resumed at 141 ms, before its first call.
-  const calls = [call(141, [], "timed-out", 141.1)];
-  expect(deadlineFailure(deadline, calls)).toBeNull();
+  // The loop guard read 139 ms; the guest resumed at 141 ms, before its first call.
+  expect(deadlineFailure(deadline, [call(141, [], "timed-out", 141.1)])).toBeNull();
 });
 
-test("a call with no native wait before the deadline fails", () => {
+test("news published while the guest was paused may return without a native wait", () => {
+  // The loop guard read 89 ms; the timer published during a pause; the guest resumed at 141 ms.
+  expect(deadlineFailure(deadline, [call(141, [], "not-equal", 141.1)])).toBeNull();
+  expect(deadlineFailure(deadline, [call(10, [], "not-equal", 10.1)])).toBeNull();
+});
+
+test("a closed set may return without a native wait", () => {
+  expect(deadlineFailure(deadline, [call(10, [], "closed", 10.1)])).toBeNull();
+});
+
+test("a call that reports a wake or an early timeout without parking fails", () => {
   expect(deadlineFailure(deadline, [call(0.2, [], "timed-out", 0.3)])).toBe(
-    "deadline waits were not observed",
+    'deadline wait returned "timed-out" without parking',
   );
-  expect(deadlineFailure(deadline, [call(0.2, [], "not-equal", 0.3)])).toBe(
-    "deadline waits were not observed",
+  expect(deadlineFailure(deadline, [call(0.2, [], "ok", 0.3)])).toBe(
+    'deadline wait returned "ok" without parking',
+  );
+});
+
+test("a later valid wait does not hide an earlier early timeout without parking", () => {
+  const calls = [call(0.2, [], "timed-out", 0.3), call(0.5, [[139.5, 141]], "timed-out", 141)];
+  expect(deadlineFailure(deadline, calls)).toBe(
+    'deadline wait returned "timed-out" without parking',
   );
 });
 
@@ -78,5 +99,14 @@ test("a fixed window that ignores the absolute deadline fails", () => {
 });
 
 test("a wait with no timeout fails", () => {
-  expect(deadlineFailure(deadline, [call(0.2, [[Infinity, 90.5]], "ok", 90.6)])).toBe(restarted);
+  expect(deadlineFailure(deadline, [call(0.2, [[Infinity, 90.5]], "ok", 90.6)])).toBe(invalid);
+});
+
+test("a NaN timeout that only wakes on late publication fails", () => {
+  // Atomics.wait treats NaN as an infinite timeout; the publication landed at 220 ms.
+  expect(deadlineFailure(deadline, [call(0.5, [[NaN, 220]], "ok", 220.1)])).toBe(invalid);
+});
+
+test("a negative timeout fails", () => {
+  expect(deadlineFailure(deadline, [call(0.5, [[-1, 0.6]], "timed-out", 0.7)])).toBe(invalid);
 });
