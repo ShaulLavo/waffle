@@ -1,5 +1,9 @@
 import { storageInventory } from "./page-runner/storage-host.js";
 import { storageWorkerTimeoutMs } from "./page-runner/storage-worker.js";
+import { browserLaunchTimeoutMs, browserNavigationTimeoutMs } from "./browser-timeouts.js";
+
+const maxTimerMs = 2 ** 31 - 1;
+const supervisorCleanupMs = 60_000;
 
 export function storageRepeat(value: string | undefined): number {
   const repeat = Number(value ?? 1);
@@ -15,8 +19,15 @@ export function storageRunBudget(
   const selected = storageInventory().filter(
     (item) => !filter || item.label.includes(filter),
   ).length;
-  const caseAllowance = storageWorkerTimeoutMs + 30_000;
-  return engineCount * ((selected * repeat + 1) * caseAllowance + 120_000);
+  const caseAllowance =
+    browserLaunchTimeoutMs + browserNavigationTimeoutMs + storageWorkerTimeoutMs + 30_000;
+  const budget =
+    engineCount * ((selected * repeat + 1) * caseAllowance + browserLaunchTimeoutMs + 120_000);
+  if (!Number.isSafeInteger(budget) || budget + supervisorCleanupMs > maxTimerMs)
+    throw new Error(
+      "Storage selection exceeds the maximum supported timer; reduce STORAGE_TEST_REPEAT",
+    );
+  return budget;
 }
 
 export function storageSupervisorBudget(
@@ -24,5 +35,5 @@ export function storageSupervisorBudget(
   filter: string | undefined,
   repeat: number,
 ): number {
-  return storageRunBudget(engineCount, filter, repeat) + 60_000;
+  return storageRunBudget(engineCount, filter, repeat) + supervisorCleanupMs;
 }

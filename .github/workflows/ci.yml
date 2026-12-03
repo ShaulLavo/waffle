@@ -1336,7 +1336,8 @@ jobs:
     name: Browser and libc
     # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Runner-pool cost guard; storage has case/phase hang guards (stage sum 124 min; observed 11–13 min).
+    timeout-minutes: 60
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
