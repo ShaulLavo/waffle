@@ -545,9 +545,10 @@ export class ProcessABI {
         return this.options.service.spawn(this.options.pid, request);
       return this.ownerSpawn(request);
     } catch (error) {
-      if (error instanceof ExecutionUnwind) throw error;
+      // spawnError rethrows an unwind; it reads hostile throws without trapping.
+      const normalized = spawnError(error);
       this.spawnFailure = describeStartError(error);
-      throw spawnError(error);
+      throw normalized;
     }
   }
   /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request. */
