@@ -50,6 +50,8 @@ export const WORD_REPLY_FLAGS = 23;
 export const WORD_REPLY_INCARNATION = 24;
 /** Guest-published frame sequence echoed on every continuation ACK / input frame. */
 export const WORD_GUEST_FRAME_SEQ = 25;
+/** Count of guest threads registered to park on WORD_WAIT_SEQ; terminal replies skip notify at 0. */
+export const WORD_WAIT_PARKED = 26;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;
@@ -279,6 +281,16 @@ export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigin
 export function wakeLaneWaiters(ctrl: Int32Array): void {
   Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
   Atomics.notify(ctrl, WORD_WAIT_SEQ);
+}
+
+/**
+ * Terminal-reply wake: bump the sequence after the reply is published, then notify only if a
+ * guest registered to park. A guest registers before it samples the sequence, so with
+ * sequentially consistent atomics it either sees this bump or is counted here.
+ */
+export function wakeParkedLaneWaiters(ctrl: Int32Array): void {
+  Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
+  if (Atomics.load(ctrl, WORD_WAIT_PARKED) !== 0) Atomics.notify(ctrl, WORD_WAIT_SEQ);
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */
