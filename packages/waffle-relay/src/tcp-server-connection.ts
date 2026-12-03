@@ -228,11 +228,15 @@ export class TcpServerConnection {
   private async cleanup(): Promise<void> {
     clearTimeout(this.timer);
     clearTimeout(this.idle);
-    if (this.target) await deadline(this.target.close(), this.budget?.remaining() ?? DRAIN_MS);
-    // A failed or late refusal reply still ends with the reset and the release below. Only a
-    // reset that does not settle keeps the admission, as unsettled cleanup debt.
-    if (this.refusal)
-      await deadline(this.refusal, this.budget?.remaining() ?? DRAIN_MS).catch(() => {});
+    try {
+      if (this.target) await deadline(this.target.close(), this.budget?.remaining() ?? DRAIN_MS);
+    } catch (error) {
+      // fail() leaves a refusal's reset to cleanup. A target close that misses its budget ends
+      // cleanup here, so start that reset now, as fail() does without a refusal.
+      if (this.refusal) void this.transport.reset(this.resetCode, this.budget).catch(() => {});
+      throw error;
+    }
+    if (this.refusal) await this.awaitRefusal();
     if (this.reason !== "fin") {
       const reset = this.flow
         ? this.flow.reset(new TcpFailure("protocol"), this.resetCode, this.budget)
@@ -247,6 +251,16 @@ export class TcpServerConnection {
     this.releaseSubject?.();
     this.release();
     this.readAhead = 0;
+  }
+  /**
+   * Gives a refusal's reply and FIN the remaining budget. A failed, late or out-of-budget reply
+   * (an expired budget throws from `remaining()`) still falls through to the reset, which must
+   * stay reachable because fail() defers it here.
+   */
+  private async awaitRefusal(): Promise<void> {
+    try {
+      await deadline(this.refusal!, this.budget?.remaining() ?? DRAIN_MS);
+    } catch {}
   }
   private log(event: "open" | "close"): void {
     try {

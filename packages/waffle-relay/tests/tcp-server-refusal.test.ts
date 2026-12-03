@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { createServer } from "node:net";
 import { ServerWebTransportStream } from "../src/tcp-webtransport-server-stream.js";
 import { TcpAdmissions, tcpPolicy } from "../src/tcp-policy.js";
 import { encodeOpenHeader, type OpenRequest } from "../src/tcp-protocol.js";
 import { mintRelayToken } from "../src/token.js";
+import { LifecycleBudget } from "../src/webtransport-lifecycle.js";
 
 // Distinct delays let the test own exactly the server's header and connect deadlines.
 const HEADER_MS = 111_111;
@@ -82,11 +84,15 @@ function refusalStream(header: Uint8Array, hold: "write" | "close") {
   return { stream, events, proceed: () => gate.resolve() };
 }
 
-function connection(stream: ReturnType<typeof refusalStream>["stream"]) {
+type Destinations = Parameters<typeof tcpPolicy>[0]["destinations"];
+function connection(
+  stream: ReturnType<typeof refusalStream>["stream"],
+  destinations: Destinations = [],
+) {
   const policy = tcpPolicy(
     {
       tokenSecret: secret,
-      destinations: [],
+      destinations,
       limits: {
         headerTimeoutMs: HEADER_MS,
         connectTimeoutMs: CONNECT_MS,
@@ -98,16 +104,65 @@ function connection(stream: ReturnType<typeof refusalStream>["stream"]) {
   );
   const admissions = new TcpAdmissions(policy.limits);
   const release = admissions.reserve();
+  const session = Promise.withResolvers<void>();
+  let closeRequests = 0;
   const server = new ServerWebTransportStream(
     stream,
     policy,
     admissions,
     release,
     () => {},
-    () => {},
-    new Promise(() => {}),
+    () => closeRequests++,
+    session.promise,
   );
-  return { server, admissions };
+  return {
+    server,
+    admissions,
+    closeRequests: () => closeRequests,
+    closeSession: () => session.resolve(),
+  };
+}
+async function deniedHeader(): Promise<Uint8Array> {
+  const token = await mintRelayToken(secret, {
+    exp: Math.floor(Date.now() / 1000) + 600,
+    sub: "s",
+  });
+  const request: OpenRequest = { v: 1, token, host: "db.example", port: 5432, window: 65536 };
+  return encodeOpenHeader(request);
+}
+/** A loopback port with no listener, so a dial to it is refused. */
+async function refusedPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+/**
+ * Revokes the refusal whose FIN is held with a real shutdown budget that has expired, either
+ * before the revoke or just after it. Cleanup must still stop the client's direction, and the
+ * stream locks must come back once the session and FIN settle. Returns the recorded events and
+ * how many session closes cleanup requested.
+ */
+async function revokeWithExpiredBudget(
+  timing: "before" | "after",
+  destinations: Destinations,
+): Promise<{ events: string[]; closeRequests: number }> {
+  const { stream, events, proceed } = refusalStream(await deniedHeader(), "close");
+  const { server, closeRequests, closeSession } = connection(stream, destinations);
+  await until(() => events.includes("fin"));
+  let now = 0;
+  const budget = new LifecycleBudget(() => now, 1000);
+  if (timing === "before") now = 2000;
+  server.revoke("shutdown", budget);
+  now = 2000;
+  await expect(server.done).rejects.toThrow("WebTransport lifecycle deadline");
+  expect(events).toContain("stop 4");
+  const requested = closeRequests();
+  closeSession();
+  proceed();
+  await until(() => !stream.readable.locked && !stream.writable.locked);
+  return { events, closeRequests: requested };
 }
 
 test("a header deadline cannot interrupt a refusal whose reply write is in progress", async () => {
@@ -126,12 +181,7 @@ test("a header deadline cannot interrupt a refusal whose reply write is in progr
 
 test("a connect deadline cannot restart a refusal whose FIN is in progress", async () => {
   controlDeadlines();
-  const token = await mintRelayToken(secret, {
-    exp: Math.floor(Date.now() / 1000) + 600,
-    sub: "s",
-  });
-  const request: OpenRequest = { v: 1, token, host: "db.example", port: 5432, window: 65536 };
-  const { stream, events, proceed } = refusalStream(encodeOpenHeader(request), "close");
+  const { stream, events, proceed } = refusalStream(await deniedHeader(), "close");
   const { server, admissions } = connection(stream);
   await until(() => events.includes("fin"));
   expire(CONNECT_MS);
@@ -142,3 +192,28 @@ test("a connect deadline cannot restart a refusal whose FIN is in progress", asy
   // maxConnectionsPerSubject is 1, so this throws "limit" if the refused open kept its slot.
   admissions.subject("s")();
 });
+
+test.each(["before", "after"] as const)(
+  "a destination refusal revoked with its budget expired %s the revoke still stops and closes",
+  async (timing) => {
+    // As on main: the stop goes out and the missed reset deadline requests the session close.
+    expect(await revokeWithExpiredBudget(timing, [])).toEqual({
+      events: ["reply", "fin", "stop 4"],
+      closeRequests: 1,
+    });
+  },
+);
+
+test.each(["before", "after"] as const)(
+  "a refused dial revoked with its budget expired %s the revoke still stops",
+  async (timing) => {
+    // The refused target leaves a socket for cleanup to close first. As on main, that close's
+    // expired budget ends cleanup, so the stop goes out without a session close request.
+    const connect = { host: "127.0.0.1", port: await refusedPort() };
+    const destinations = [{ host: "db.example", port: 5432, connect }];
+    expect(await revokeWithExpiredBudget(timing, destinations)).toEqual({
+      events: ["reply", "fin", "stop 4"],
+      closeRequests: 0,
+    });
+  },
+);
