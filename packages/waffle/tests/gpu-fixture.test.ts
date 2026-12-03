@@ -23,7 +23,7 @@ import {
 import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/expected.json";
-import { retireCommandGroup } from "../scripts/owned-command.ts";
+import { retireCommandGroup, runOwned } from "../scripts/owned-command.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const scratchRoot = process.env.GPU_SCRATCH_ROOT ?? tmpdir();
@@ -34,22 +34,35 @@ let scratch: string;
 let artifactDirectory: string;
 let wasm: Uint8Array<ArrayBuffer>;
 let safeToRemove = true;
-// The 120 s caps below are hang caps only: a native compile or fixture-builder subprocess on a
-// loaded host can exceed Bun's 5 s default for tests and hooks. These tests assert outcomes.
+let building: Promise<unknown> | undefined;
+// Explicit test and hook caps are hang caps only: a native compile or fixture-builder subprocess
+// on a loaded host can exceed Bun's 5 s default. Each cap stays above its subprocesses' own
+// deadlines plus their process-group cleanup, so a guard always retires its compiler first.
 
 beforeAll(async () => {
   scratch = mkdtempSync(join(scratchRoot, "gpu-fixture-"));
   artifactDirectory = fixtureDirectory ?? join(scratch, "artifact");
-  if (!fixtureDirectory && sdk) await buildGpuFixture(artifactDirectory);
+  // One deadline for the formatter and every compile. SIGTERM, the 2 s SIGKILL escalation and
+  // the 5 s group retirement then finish well inside the hook's 180 s cap.
+  if (!fixtureDirectory && sdk)
+    await (building = buildGpuFixture(artifactDirectory, AbortSignal.timeout(150_000)));
   if (compiled) wasm = verifiedGpuFixture(artifactDirectory);
-}, 120_000);
-afterAll(() => {
+}, 180_000);
+afterAll(async () => {
+  // Teardown starts only once the builder has retired its compilers, even if the hook expired.
+  await building?.catch(() => undefined);
   if (safeToRemove) rmSync(scratch, { recursive: true, force: true });
   else console.error(`Compiler retirement unconfirmed; retained scratch: ${scratch}`);
-});
+}, 180_000);
 
-function run(command: string[]): string {
-  const result = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+/** The vector binary is the test's own C program and starts no children of its own. */
+function runVectors(executable: string): string {
+  const result = Bun.spawnSync([executable], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+  });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   return result.stdout.toString();
 }
@@ -111,22 +124,27 @@ function renderCommands(
   return Buffer.concat(records);
 }
 
-test("the actual C encoders match ten independent vectors and the nested render layout", () => {
+test("the actual C encoders match ten independent vectors and the nested render layout", async () => {
   const executable = join(scratch, "vectors");
-  run([
-    "cc",
-    "-std=c11",
-    "-O2",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-DGPU_FIXTURE_VECTORS_ONLY",
-    join(import.meta.dir, "fixtures/gpu/triangle.c"),
-    "-o",
-    executable,
-  ]);
+  // The owned compile retires cc's whole process group: at most 45 s, 2 s escalation and 5 s
+  // retirement, then 20 s for the vectors, inside the test's 120 s cap.
+  await runOwned(
+    [
+      "cc",
+      "-std=c11",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-DGPU_FIXTURE_VECTORS_ONLY",
+      join(import.meta.dir, "fixtures/gpu/triangle.c"),
+      "-o",
+      executable,
+    ],
+    { cwd: scratch, env: process.env, timeoutMs: 45_000 },
+  );
   const vectors = new Map(
-    run([executable])
+    runVectors(executable)
       .trim()
       .split("\n")
       .map((line) => {
@@ -256,6 +274,16 @@ async function retireRecordedCompiler(path: string): Promise<void> {
   }
 }
 
+function groupGone(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    throw error;
+  }
+}
+
 test("an interrupted compiler retires its process group before removing scratch", async () => {
   const directory = join(scratch, "interrupted");
   const fakeSdk = join(scratch, "interrupted-sdk");
@@ -263,28 +291,48 @@ test("an interrupted compiler retires its process group before removing scratch"
   writeFileSync(join(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
   const clang = join(fakeSdk, "bin/clang");
   const pidFile = join(scratch, "interrupt-compiler.pid");
+  const signalFile = join(scratch, "interrupt-compiler.signal");
+  // The fake compiler never exits by itself, so only the builder's SIGTERM can stop it.
   writeFileSync(
     clang,
-    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk interrupt-test"; exit 0; fi\necho "$$" > "$GPU_FIXTURE_INTERRUPT_PID"\necho compiler-ready\nexec sleep 30\n',
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk interrupt-test"; exit 0; fi\ntrap \'echo TERM > "$GPU_FIXTURE_INTERRUPT_SIGNAL"; exit 143\' TERM\necho "$$" > "$GPU_FIXTURE_INTERRUPT_PID"\necho compiler-ready\nwhile :; do sleep 1 & wait $!; done\n',
   );
   chmodSync(clang, 0o755);
   const child = Bun.spawn(
     [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), directory],
     {
-      env: { ...process.env, WASI_SDK_PATH: fakeSdk, GPU_FIXTURE_INTERRUPT_PID: pidFile },
+      env: {
+        ...process.env,
+        WASI_SDK_PATH: fakeSdk,
+        GPU_FIXTURE_INTERRUPT_PID: pidFile,
+        GPU_FIXTURE_INTERRUPT_SIGNAL: signalFile,
+      },
       stdout: "pipe",
       stderr: "pipe",
     },
   );
-  // Kill guard for a wedged builder, kept below the test's own hang cap.
-  const timeout = setTimeout(() => child.kill("SIGKILL"), 60_000);
+  // Fallback kills bound a wedged builder: 90 s to reach the compiler, then 20 s to stop after
+  // SIGTERM. Either firing fails the test, and both plus rescue stay inside its 150 s cap.
+  let fallback: string | undefined;
+  const arm = (label: string, milliseconds: number) =>
+    setTimeout(() => {
+      fallback = label;
+      child.kill("SIGKILL");
+    }, milliseconds);
+  let timeout = arm("readiness", 90_000);
   try {
     const reader = child.stdout.getReader();
     const first = await reader.read();
     expect(new TextDecoder().decode(first.value)).toContain("compiler-ready");
     reader.releaseLock();
+    clearTimeout(timeout);
+    timeout = arm("interruption", 20_000);
     child.kill("SIGTERM");
     expect(await child.exited).not.toBe(0);
+    expect(fallback).toBeUndefined();
+    // The builder forwarded SIGTERM and retired the compiler's group before the rescue below.
+    expect(readFileSync(signalFile, "utf8")).toBe("TERM\n");
+    expect(groupGone(Number(readFileSync(pidFile, "utf8").trim()))).toBe(true);
     expect(readdirSync(directory)).toEqual([]);
   } finally {
     clearTimeout(timeout);
@@ -292,7 +340,7 @@ test("an interrupted compiler retires its process group before removing scratch"
     await child.exited;
     await retireRecordedCompiler(pidFile);
   }
-}, 120_000);
+}, 150_000);
 
 describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
   test("has exactly the real custom imports and the expected WASI command imports", () => {
@@ -390,6 +438,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(readdirSync(copy)).toEqual(before.map(([name]) => name));
     for (const [name, bytes] of before) expect(readFileSync(join(copy, name))).toEqual(bytes);
   }, 120_000);
+  // Hang cap only: rehashing every input twice per input is CPU-bound and starves on a loaded host.
   test("all compiler, schema, golden and generated layout inputs invalidate the cache", () => {
     const sourceRoot = join(scratch, "source");
     const metadata = record(
@@ -421,7 +470,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(paths).toContain("tests/fixtures/gpu/waffle_gpu_stream.h");
     expect(paths).toContain("tooling/gpu-stream.ts");
     expect(paths).toContain("tests/fixtures/gpu/gpu_encode.h");
-  });
+  }, 60_000);
 });
 
 describe.skipIf(!compiled)("compiled C completion handling, not GPU acceptance", () => {

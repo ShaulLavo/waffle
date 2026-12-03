@@ -45,7 +45,9 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
     expect(inspected.hasThreadSpawn).toBe(true);
     expect(inspected.hasThreadStart).toBe(true);
     expect(inspected.fixed32MiBImportCompatible).toBe(true);
-  });
+    // Hang cap only. Each build makes four spawns (compile, -### trace, clang and linker
+    // --version) with their own 120 s timeouts, so two builds stay inside 960 s plus git checks.
+  }, 1_200_000);
 
   test("receipt and compiler inventory verification reject tampering", () => {
     const receipt = join(output, C_THREAD_FIXTURE_RECEIPT);
@@ -58,7 +60,9 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
     }
     verifyCThreadCompiler(output);
     expect(existsSync(join(output, C_THREAD_FIXTURE_WASM))).toBe(true);
-  });
+    // Hang cap only. The toolchain check makes four spawns (-fsyntax-only, -### trace, clang and
+    // linker --version) with their own 120 s timeouts, so it stays inside 480 s.
+  }, 600_000);
 
   test.skipIf(!process.env.C_THREADS_FIXTURE_HOST_CC)(
     "all fixture assertions run on native pthreads",
@@ -82,5 +86,7 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
         expect(ran.stdout.toString()).toBe("c-threads-ok\n");
       }
     },
+    // Hang cap only: the 30 s compile and three 10 s runs stay well inside it.
+    120_000,
   );
 });

@@ -15,10 +15,13 @@ const available =
   (existsSync(join(sdk, "bin/clang")) && existsSync(join(sysroot, "lib/wasm32-wasip1/libc.a")));
 let scratch: string | undefined;
 let module: WebAssembly.Module;
+let compiling: Promise<void> | undefined;
 
-afterAll(() => {
+afterAll(async () => {
+  // Teardown starts only once the compile guard has retired clang's process group.
+  await compiling?.catch(() => undefined);
   if (scratch) rmSync(scratch, { recursive: true, force: true });
-});
+}, 120_000);
 beforeAll(async () => {
   if (!available) return;
   let fixture = cached;
@@ -27,7 +30,9 @@ beforeAll(async () => {
       join(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp", "waffle-n4-libc-"),
     );
     fixture = join(scratch, "socket.wasm");
-    await runOwned(
+    // The compile's 90 s deadline, 2 s SIGKILL escalation and 5 s group retirement fit inside
+    // the hook's 120 s cap.
+    await (compiling = runOwned(
       [
         join(sdk, "bin/clang"),
         "--target=wasm32-wasip1",
@@ -37,8 +42,8 @@ beforeAll(async () => {
         "-o",
         fixture,
       ],
-      { cwd: import.meta.dir, env: process.env },
-    );
+      { cwd: import.meta.dir, env: process.env, timeoutMs: 90_000 },
+    ));
   }
   module = new WebAssembly.Module(await Bun.file(fixture).arrayBuffer());
   // Hang cap only: the wasm32 C compile on a loaded host can exceed Bun's 5 s hook default.
@@ -63,4 +68,6 @@ for (const nonblocking of [false, true])
         await guest.close();
       }
     },
+    // Hang cap only: network and guest worker startup starve on a loaded host.
+    60_000,
   );
