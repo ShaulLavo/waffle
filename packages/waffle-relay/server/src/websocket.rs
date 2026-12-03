@@ -60,12 +60,25 @@ pub const READ_BUFFER_BYTES: usize = 16 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = MAX_DATA_BYTES + 1;
 /// A WebSocket frame header is at most 14 bytes.
 const FRAME_HEADER_BYTES: usize = 14;
+/// What the pinned tungstenite 0.30 decoder can hold for one carrier under [`config`]:
+///
+/// - The frame buffer reserves a whole declared frame on top of up to one read of buffered bytes,
+///   and a frame's payload can keep that buffer alive while the next one is reserved: two buffers
+///   of one read, one frame header and one maximum frame.
+/// - The fragment collector is a `Vec` that doubles. The message limit is checked only after the
+///   next frame is read, and while the collector grows to the power of two above the limit its old
+///   half-size buffer is still live.
+///
+/// `tests/websocket_memory.rs` measures the decoder against this bound.
+pub const INBOUND_BYTES: usize = 2 * (READ_BUFFER_BYTES + FRAME_HEADER_BYTES + MAX_MESSAGE_BYTES)
+    + 3 * MAX_MESSAGE_BYTES.next_power_of_two() / 2;
 /// The library's write buffer: one outbound frame plus one control frame (a pong or the close).
 pub const WRITE_BUFFER_BYTES: usize = MAX_MESSAGE_BYTES + 2 * FRAME_HEADER_BYTES + 128;
 
 type Ws = WebSocketStream<TokioIo<Upgraded>>;
 
-fn config() -> WebSocketConfig {
+/// The carrier's WebSocket limits. [`INBOUND_BYTES`] bounds what the decoder can hold under them.
+pub fn config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(READ_BUFFER_BYTES)
         .write_buffer_size(0)

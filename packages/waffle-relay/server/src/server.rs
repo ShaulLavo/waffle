@@ -194,8 +194,8 @@ where
 
 /// The application's worst case, from the configured caps and the libraries' configured limits.
 ///
-/// - A relay connection (one lease) holds at most its request head, the WebSocket read buffer, one
-///   incoming message, the WebSocket write buffer and one reply.
+/// - A relay connection (one lease) holds at most its request head, the WebSocket decoder's inbound
+///   buffers ([`websocket::INBOUND_BYTES`]), the WebSocket write buffer and one reply.
 /// - An admitted stream adds its upload store (one receive window), one target read and one
 ///   outbound frame.
 /// - Each opening stream runs at most two DNS lookups.
@@ -203,8 +203,7 @@ pub fn budget(policy: &Policy) -> Budget {
     let streams = u64::from(policy.limits.max_connections);
     let leases = streams + (SPARE_LEASES + DIAGNOSTICS_LEASES) as u64;
     let pre_auth_bytes = (MAX_HEAD_BYTES
-        + websocket::READ_BUFFER_BYTES
-        + websocket::MAX_MESSAGE_BYTES
+        + websocket::INBOUND_BYTES
         + websocket::WRITE_BUFFER_BYTES
         + MAX_OPEN_BYTES) as u64;
     let stream_bytes = u64::from(policy.limits.window_bytes) + 2 * (MAX_DATA_BYTES as u64 + 1);

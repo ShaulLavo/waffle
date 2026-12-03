@@ -114,7 +114,9 @@ async fn route(
 /// of at most `max_open` bytes for every granted destination at the widest window.
 fn usable(token: &str, dst: &[Target], max_open: usize) -> bool {
     js::length(token) <= token::MAX_TOKEN_LENGTH
-        && dst.iter().all(|target| open_header(token, target).len() <= max_open)
+        && dst
+            .iter()
+            .all(|target| open_header(token, target).len() <= max_open)
 }
 
 fn open_header(token: &str, target: &Target) -> String {
@@ -236,8 +238,14 @@ mod tests {
         let frame = open_header(&token(10), &target("db.example")).len() - 10;
         let fits = token(8192 - frame);
         assert!(usable(&fits, &[target("db.example")], 8192));
-        assert!(crate::protocol::parse_open(&open_header(&fits, &target("db.example")), 8192).is_ok());
-        assert!(!usable(&fits, &[target("db.example"), target("db2.example")], 8192));
+        assert!(
+            crate::protocol::parse_open(&open_header(&fits, &target("db.example")), 8192).is_ok()
+        );
+        assert!(!usable(
+            &fits,
+            &[target("db.example"), target("db2.example")],
+            8192
+        ));
         assert!(!usable(&token(8193 - frame), &[target("db.example")], 8192));
         // The verifier's own limit applies with no destination to frame it.
         assert!(usable(&token(8192), &[], 8192));
