@@ -51,7 +51,11 @@ import type {
 } from "../vfs/types.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
-import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
+import type {
+  Entry,
+  HostWatchNotification,
+  KernelWorkerMountConfig,
+} from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { ExecRollbackError } from "./exec-rollback.js";
 import type { StagedSuccessor } from "./process-broker/contracts.js";
@@ -127,21 +131,11 @@ export type ResolvedEntry = { readonly path: string } & (
   | { readonly kind: "symlink"; readonly target: string }
 );
 
-interface EntryStat {
-  ino: number;
-  mtime: number;
-  ctime: number;
-}
-
-type LeafEntry = EntryStat &
-  ({ kind: "file" } | { kind: "socket" } | { kind: "symlink"; target: string });
+export type { Entry, EntryMetadata } from "../vfs/worker/protocol.js";
 
 export interface RemoveCondition {
   readonly ifContent: Uint8Array;
 }
-
-export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
-export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
 
 const textEncoder = new TextEncoder();
 /** Rolled-back lanes kept for reuse; more would hold reservations nothing may ask for again. */
@@ -790,54 +784,7 @@ export class SharedFilesystem {
 
   private async lookupOp(path: string): Promise<Entry | undefined> {
     await this.readyPromise;
-    const norm = absolutePath(path);
-    let st: VfsPathStat;
-    try {
-      st = await this.host.stat(norm, false);
-    } catch (err) {
-      if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
-        return undefined;
-      }
-      throw err;
-    }
-    const entry = await this.metadataFromStat(norm, st);
-    if (entry.kind !== "dir") return entry;
-    const entries = await this.host.readdir(norm);
-    const listed = await Promise.all(
-      entries.map((child) =>
-        this.childMetadata(norm === "/" ? `/${child.name}` : `${norm}/${child.name}`),
-      ),
-    );
-    const children = new Map<string, EntryMetadata>();
-    entries.forEach((child, index) => {
-      const metadata = listed[index];
-      if (metadata) children.set(child.name, metadata);
-    });
-    return { ...entry, children };
-  }
-
-  /** A listed child's own metadata, read with lstat; undefined when it vanished after the listing. */
-  private async childMetadata(path: string): Promise<EntryMetadata | undefined> {
-    try {
-      return await this.metadataFromStat(path, await this.host.stat(path, false));
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-      throw err;
-    }
-  }
-
-  private async metadataFromStat(path: string, st: VfsPathStat): Promise<EntryMetadata> {
-    const stat: EntryStat = {
-      ino: Number(st.ino),
-      mtime: Number(st.mtimeNs / 1_000_000n),
-      ctime: Number(st.ctimeNs / 1_000_000n),
-    };
-    if (st.kind === "symlink") {
-      return { ...stat, kind: "symlink", target: await this.host.readlink(path) };
-    }
-    if (st.kind === "directory") return { ...stat, kind: "dir" };
-    if (st.kind === "socket") return { ...stat, kind: "socket" };
-    return { ...stat, kind: "file" };
+    return this.host.lookup(absolutePath(path));
   }
 
   private async resolveOp(path: string): Promise<ResolvedEntry | undefined> {
