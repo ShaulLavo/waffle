@@ -12,8 +12,7 @@ import {
   TakeoverDeclinedError,
   type CoordinationChannel,
 } from "../ownership/takeover.js";
-import type { AcquiredVolumeLease, VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
-import type { CommitReceipt, InodeId } from "../types.js";
+import type { CommitReceipt, FilesystemDriver, InodeId, VolumeId } from "../types.js";
 import { PublicRootedHandle } from "./handles.js";
 import type {
   ArchiveLimits,
@@ -24,6 +23,23 @@ import type {
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
+
+/** Exclusive authority over one workspace's storage, held while it is open. */
+export interface AcquiredVolumeLease {
+  readonly volumeId: VolumeId;
+  readonly driver: FilesystemDriver;
+  /** Durable commit watermark, taken before a writable lease releases. */
+  syncBeforeRelease?(): Promise<bigint>;
+  /** Release the underlying exclusive authority (closes extents first, meta last). */
+  releaseLease(): Promise<void>;
+}
+
+export interface VolumeLeaseProvider {
+  acquire(
+    volumeId: VolumeId,
+    options: { readonly tryOnly: boolean; readonly readOnly: boolean },
+  ): Promise<AcquiredVolumeLease>;
+}
 
 export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
   createRecord(name: string): Promise<WorkspaceInfo>;

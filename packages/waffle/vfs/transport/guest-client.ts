@@ -596,7 +596,7 @@ export class VfsGuestClient {
     return decodeDirectoryEntries(res.payload);
   }
 
-  /** Open a path relative to a capability directory preopen FD (e.g. `waffle:resources`). */
+  /** Open a path relative to a directory descriptor. */
   async openAt(
     dirFd: number,
     relPath: BytePath,

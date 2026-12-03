@@ -78,9 +78,6 @@ function processHoldsDirectory(
   if (!proc) return false;
   for (const entry of proc.fds.listEntries()) {
     const res = entry.ofd.resource;
-    if (res.kind === "dir_cap" && res.root.mountId === mountId && res.root.rootInode === ino) {
-      return true;
-    }
     if (res.kind === "vfs" && res.file.mountId === mountId && res.file.inode === ino) {
       return true;
     }

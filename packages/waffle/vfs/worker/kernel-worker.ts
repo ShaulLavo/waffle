@@ -761,9 +761,6 @@ export class VfsKernelWorkerHost {
         gid: DEFAULT_GUEST_GID,
         ...(spec.maxBytes !== undefined ? { maxBytes: spec.maxBytes } : {}),
         ...(spec.rootMode !== undefined ? { rootMode: spec.rootMode } : {}),
-        ...(spec.allowSharedMapping !== undefined
-          ? { allowSharedMapping: spec.allowSharedMapping }
-          : {}),
       });
       return this.engine.mount({
         at: spec.at,
@@ -1661,13 +1658,7 @@ function defaultMounts(): readonly KernelWorkerMountConfig[] {
   return [
     { at: "/", type: "tmpfs", rootMode: 0o755 },
     { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-    {
-      at: "/run",
-      type: "tmpfs",
-      rootMode: 0o755,
-      createMountPoint: true,
-      allowSharedMapping: true,
-    },
+    { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
     { at: "/proc", type: "procfs", createMountPoint: true },
     { at: "/dev", type: "devfs", createMountPoint: true },
   ];

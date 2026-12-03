@@ -20,20 +20,19 @@ import {
   exportWorkspaceArchive,
   importWorkspaceArchive,
 } from "../vfs/archive/index.js";
+import { connectRuntimeView, createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
 import { TakeoverCoordinator } from "../vfs/ownership/index.js";
-import {
-  connectVfsRuntimeView,
-  createVfsRuntime,
-  createWorkspacesApi,
-  isVfsRuntimeActive,
-} from "../vfs/public/index.js";
+import { createWorkspacesApi } from "../vfs/public/workspaces.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
-import { ROOT_CALLER, type CommitReceipt } from "../vfs/types.js";
+import { ROOT_CALLER, type CommitReceipt, type MountInfo } from "../vfs/types.js";
+import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { makeInMemoryWorkspaceEnv } from "./fixtures/in-memory-workspace-env.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -88,6 +87,42 @@ function streamFromBytes(bytes: Uint8Array, chunkSize = 1024): ReadableStream<Ui
   });
 }
 
+interface KernelRuntime extends AsyncDisposable {
+  readonly runtime: Runtime;
+  /** Mount a diskfs volume on `disk` straight into the kernel, keeping the disk for crash images. */
+  mountDisk(at: string, disk: FaultingMemoryDisk, volumeId: string): Promise<MountInfo>;
+}
+
+/**
+ * A page runtime whose kernel Worker host runs in this realm over in-realm browser storage, so
+ * workspace mounts persist in the fake IndexedDB across runtimes until the storage is restored.
+ */
+/** A production runtime over the in-realm kernel worker; workspace mounts get fake browser storage. */
+async function kernelRuntime(
+  options: Pick<RuntimeOptions, "mounts" | "filesystemBudget"> = {},
+): Promise<KernelRuntime> {
+  const storage = installFakeBrowserStorage();
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel();
+  const runtime = createRuntime({ ...options, workers: { fs: () => fake as unknown as Worker } });
+  const dispose = () => runtime.dispose().finally(() => storage.restore());
+  try {
+    await runtime.filesystem.ready();
+  } catch (err) {
+    await dispose().catch(() => {});
+    throw err;
+  }
+  const engine = Reflect.get(fake.kernel, "engine") as VfsEngine;
+  return {
+    runtime,
+    async mountDisk(at, disk, volumeId) {
+      const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId });
+      return engine.mount({ at, driver, type: "diskfs", createMountPoint: true });
+    },
+    [Symbol.asyncDispose]: dispose,
+  };
+}
+
 function buildArchiveBytes(
   frames: readonly Uint8Array[],
   counts: {
@@ -117,27 +152,10 @@ function buildArchiveBytes(
 }
 
 describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
-  test("createVfsRuntime single-runtime guard, default boot, mid-boot unwind, and forged handle rejection", async () => {
-    expect(isVfsRuntimeActive()).toBe(false);
-
-    // Failed mid-boot (missing mount point without createMountPoint) unwinds and releases guard!
-    await expectErrno(
-      createVfsRuntime({
-        mounts: [
-          { at: "/", type: "tmpfs" },
-          { at: "/missing/sub", type: "tmpfs" },
-        ],
-      }),
-      Errno.ENOENT,
-    );
-    expect(isVfsRuntimeActive()).toBe(false);
-
-    const runtime = await createVfsRuntime();
-    try {
-      expect(isVfsRuntimeActive()).toBe(true);
-      // Second concurrent runtime on the same page MUST fail synchronously before first await!
-      await expectErrno(createVfsRuntime(), Errno.EBUSY);
-
+  test("rooted handles: default layout, forged handle rejection, tmpfs publication and seals, and a read-only view", async () => {
+    await using kernel = await kernelRuntime();
+    const { runtime } = kernel;
+    {
       const mountPaths = runtime.mounts.list().map((m) => dec.decode(m.at));
       expect(mountPaths).toEqual(["/", "/tmp", "/run", "/proc", "/dev"]);
 
@@ -153,8 +171,14 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
       // Forged RootedFilesystem handle MUST be rejected by bind() and linkFrom()!
       const forged = { ...root } as unknown as typeof root;
-      await expectErrno(runtime.mounts.bind(forged, "/run", { readOnly: true }), Errno.EBADF);
-      await expectErrno(root.linkFrom(forged, "a", "b"), Errno.EBADF);
+      const bindForged = Promise.resolve().then(() =>
+        runtime.mounts.bind(forged, "/run", { readOnly: true }),
+      );
+      await expectErrno(bindForged, Errno.EBADF);
+      await expectErrno(
+        Promise.resolve().then(() => root.linkFrom(forged, "a", "b")),
+        Errno.EBADF,
+      );
 
       // tmpfs rejects durability: "durable"!
       const stage = await root.stageFile();
@@ -215,7 +239,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
         terminals: [{ id: "term-1" }],
         surfaces: [{ id: "surf-1" }],
       });
-      const view = await connectVfsRuntimeView(viewPort);
+      const view = await connectRuntimeView(viewPort);
       expect(view.terminals).toEqual([{ id: "term-1" }]);
       expect(view.surfaces).toEqual([{ id: "surf-1" }]);
       expect(dec.decode((await view.filesystem!.readFile("orig.txt")).bytes)).toBe("hello");
@@ -223,26 +247,18 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       view.disconnect();
 
       await root.close();
-    } finally {
-      await runtime.dispose();
     }
-    expect(isVfsRuntimeActive()).toBe(false);
   });
 
   test("durable diskfs publication, replaceSymlink, stageTree/publishTree/unpublishTree, and stale-root reconcile", async () => {
-    const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("main");
-    const runtime = await createVfsRuntime(
-      {
-        mounts: [
-          { at: "/", type: "diskfs", workspace: ws.id },
-          { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-
-    try {
+    await using kernel = await kernelRuntime({
+      mounts: [
+        { at: "/", type: "diskfs", workspace: "main" },
+        { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
+      ],
+    });
+    const { runtime } = kernel;
+    {
       const root = await runtime.filesystem.root("/");
       await root.mkdir("dir", { recursive: true });
       const sub = await runtime.filesystem.root("/dir", { binding: "entry" });
@@ -259,7 +275,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       expect(saved.durability).toBe("durable");
       expect(saved.receipt.effect).toBe("published");
       expect(saved.receipt.operation).toBe("op-save-1");
-      expect(saved.receipt.volume).toBe(ws.id);
+      expect(saved.receipt.volume).toBe(root.volume);
 
       // replaceSymlink CAS against lstat + durable receipt
       const sym1 = await sub.replaceSymlink("active", "v1", {
@@ -311,13 +327,11 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       if (rec.status === "committed") {
         expect(rec.receipt.operation).toBe("op-save-1");
       }
-      const rtRec = await runtime.filesystem.reconcile(ws.id, "op-tree-unpub");
+      const rtRec = await runtime.filesystem.reconcile(root.volume, "op-tree-unpub");
       expect(rtRec.status).toBe("committed");
 
       await sub.close();
       await root.close();
-    } finally {
-      await runtime.dispose();
     }
   });
 
@@ -1016,26 +1030,21 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
   });
 
   test("Round 2: scoped RuntimeView confinement & revocation, mixed mount ordering, diskfs mounts.unmount, and tmpfs raw-byte/reconcile semantics", async () => {
-    const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("r2-mixed-mount");
-
-    // Verify internal helpers are NOT exported from public/index.ts!
-    const publicExports = await import("../vfs/public/index.js");
+    // Internal helpers are NOT exported from the package root!
+    const publicExports = await import("../index.js");
     expect("PublicRootedHandle" in publicExports).toBe(false);
     expect("getOwnedRootedInternals" in publicExports).toBe(false);
 
     // Mixed mount ordering: [/ tmpfs, /mnt tmpfs, /mnt/ws diskfs] MUST install in caller order!
-    const rt = await createVfsRuntime(
-      {
-        mounts: [
-          { at: "/", type: "tmpfs" },
-          { at: "/mnt", type: "tmpfs", createMountPoint: true },
-          { at: "/mnt/ws", type: "diskfs", workspace: ws.id, createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-    try {
+    await using kernel = await kernelRuntime({
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        { at: "/mnt", type: "tmpfs", createMountPoint: true },
+        { at: "/mnt/ws", type: "diskfs", workspace: "r2-mixed-mount", createMountPoint: true },
+      ],
+    });
+    const rt = kernel.runtime;
+    {
       const mountPaths = rt.mounts.list().map((m) => dec.decode(m.at));
       expect(mountPaths).toEqual(["/", "/mnt", "/mnt/ws"]);
 
@@ -1068,11 +1077,16 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       ).toBe("tmpfs-raw");
 
       // Scoped RuntimeView security:
-      // 1. TreeStage.root belongs to a separate staging engine -> createViewPort MUST reject with EBADF!
+      // 1. TreeStage.root lives in the same kernel engine, so a view of it sees staged writes.
       const treeStage = await root.stageTree();
-      expect(() =>
-        rt.createViewPort({ filesystem: { root: treeStage.root, writable: true } }),
-      ).toThrow(VfsErrnoError);
+      const stagedFile = await treeStage.root.open("probe", { access: "write", create: true });
+      await stagedFile.write(enc.encode("staged"));
+      await stagedFile.close();
+      const stagedView = await connectRuntimeView(
+        rt.createViewPort({ filesystem: { root: treeStage.root, writable: false } }),
+      );
+      expect(dec.decode((await stagedView.filesystem!.readFile("probe")).bytes)).toBe("staged");
+      stagedView.disconnect();
       await treeStage.abort();
 
       // 2. Narrow subdir root confines view, survives rename without following replaced path, and revokes on root.close()!
@@ -1094,7 +1108,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
       const narrowRoot = await rt.filesystem.root("/sandbox", { binding: "inode" });
       const port = rt.createViewPort({ filesystem: { root: narrowRoot, writable: true } });
-      const view = await connectVfsRuntimeView(port);
+      const view = await connectRuntimeView(port);
       expect(dec.decode((await view.filesystem!.readFile("hello.txt")).bytes)).toBe("allowed");
       await expectErrno(view.filesystem!.stat("../secret.txt"), Errno.ENOENT);
 
@@ -1108,17 +1122,13 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       await expect(view.filesystem!.readFile("hello.txt")).rejects.toThrow("revoked");
       view.disconnect();
 
-      // mounts.unmount() on diskfs syncs & releases the lease cleanly, and dispose() succeeds!
+      // mounts.unmount() on diskfs syncs and detaches it, and dispose() succeeds!
       const diskMount = rt.mounts.list().find((m) => dec.decode(m.at) === "/mnt/ws")!;
-      expect(env.leased.has(ws.id)).toBe(true);
       await rt.mounts.unmount(diskMount.id);
-      expect(env.leased.has(ws.id)).toBe(false);
+      expect(rt.mounts.list().some((m) => dec.decode(m.at) === "/mnt/ws")).toBe(false);
 
       await root.close();
-    } finally {
-      await rt.dispose();
     }
-    expect(env.leased.size).toBe(0);
   });
 
   test("Round 2: export backpressure & lease release, default diskfs import seals/spill/cleanup, stalled abort, strict JSON/metadata, and wait signal", async () => {
@@ -1467,77 +1477,15 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     await holder.close();
   });
 
-  test("Round 2/3: mixed and symlinked mount teardown releases all leases on dispose and boot failure", async () => {
-    const env = makeInMemoryWorkspaceEnv();
-    for (const id of ["outer", "nested"]) {
-      env.disks.set(id, new FaultingMemoryDisk());
-    }
-
-    // Seed a short symlink `/b -> /long-tmpfs-bridge-path` on `outer` so nested mount path `/b/n` is shorter than its parent!
-    const rtSeed = await createVfsRuntime(
-      { mounts: [{ type: "diskfs", workspace: "outer", at: "/" }] },
-      { leaseProvider: env.leaseProvider },
-    );
-    try {
-      const r = await rtSeed.filesystem.root("/");
-      await r.replaceSymlink("b", "long-tmpfs-bridge-path", {
-        operation: "seed-b",
-        exclusive: true,
-        durability: "durable",
-      });
-      await r.close();
-    } finally {
-      await rtSeed.dispose();
-    }
-
-    // Reverse attachment order unmounts `/b/n` before `/long-tmpfs-bridge-path` before `/`!
-    const rtMixed = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "diskfs", workspace: "outer", at: "/" },
-          { type: "tmpfs", at: "/long-tmpfs-bridge-path", createMountPoint: true },
-          { type: "diskfs", workspace: "nested", at: "/b/n", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-    expect(env.leased.has("outer")).toBe(true);
-    expect(env.leased.has("nested")).toBe(true);
-    await rtMixed.dispose();
-    expect(env.leased.size).toBe(0);
-
-    await expectErrno(
-      createVfsRuntime(
-        {
-          mounts: [
-            { type: "diskfs", workspace: "outer", at: "/" },
-            { type: "tmpfs", at: "/long-tmpfs-bridge-path", createMountPoint: true },
-            { type: "diskfs", workspace: "nested", at: "/b/n", createMountPoint: true },
-            { type: "tmpfs", at: "/no-such-parent/fail" },
-          ],
-        },
-        { leaseProvider: env.leaseProvider },
-      ),
-      Errno.ENOENT,
-    );
-    expect(env.leased.size).toBe(0);
-  });
-
   test("Round 2/3: stacked diskfs reconcile targets exact volume and unmounted volume returns unavailable", async () => {
-    const env = makeInMemoryWorkspaceEnv();
-    for (const id of ["vol-a", "vol-b"]) {
-      env.disks.set(id, new FaultingMemoryDisk());
-    }
-    const rtStack = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "tmpfs", at: "/" },
-          { type: "diskfs", workspace: "vol-a", at: "/ws", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-    try {
+    await using kernel = await kernelRuntime({
+      mounts: [
+        { type: "tmpfs", at: "/" },
+        { type: "diskfs", workspace: "vol-a", at: "/ws", createMountPoint: true },
+      ],
+    });
+    const rtStack = kernel.runtime;
+    {
       const mB = await rtStack.mounts.mount({ type: "diskfs", workspace: "vol-b", at: "/ws" });
       const bRoot = await rtStack.filesystem.root("/ws");
       const stB = await bRoot.stageFile();
@@ -1550,24 +1498,23 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       });
       await bRoot.sync();
       await bRoot.close();
-      const recA = await rtStack.filesystem.reconcile("vol-a", "only-b");
+      const recA = await rtStack.filesystem.reconcile("diskfs:vol-a", "only-b");
       expect(recA.status).toBe("not-committed");
-      const recB = await rtStack.filesystem.reconcile("vol-b", "only-b");
+      const recB = await rtStack.filesystem.reconcile("diskfs:vol-b", "only-b");
       expect(recB.status).toBe("committed");
-      if (recB.status === "committed") expect(recB.receipt.volume).toBe("vol-b");
+      if (recB.status === "committed") expect(recB.receipt.volume).toBe("diskfs:vol-b");
 
       // After final unmount of vol-b, uncached reconcile must return unknown/unavailable (never EIO)!
       await rtStack.mounts.unmount(mB.id);
-      const afterUnmount = await rtStack.filesystem.reconcile("vol-b", "only-b");
+      const afterUnmount = await rtStack.filesystem.reconcile("diskfs:vol-b", "only-b");
       expect(afterUnmount).toEqual({ status: "unknown", reason: "unavailable" });
-    } finally {
-      await rtStack.dispose();
     }
   });
 
   test("Round 2: concurrent tmpfs publications sharing one FileStage allow at most one winner", async () => {
-    const rtTmp = await createVfsRuntime({ mounts: [{ type: "tmpfs", at: "/" }] });
-    try {
+    await using kernel = await kernelRuntime({ mounts: [{ type: "tmpfs", at: "/" }] });
+    const rtTmp = kernel.runtime;
+    {
       const root = await rtTmp.filesystem.root("/");
       const stage = await root.stageFile();
       await stage.write(enc.encode("content"));
@@ -1590,29 +1537,20 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       expect(rejected.length).toBe(1);
       expect((rejected[0]!.reason as VfsErrnoError).errno).toBe(Errno.EINVAL);
       await root.close();
-    } finally {
-      await rtTmp.dispose();
     }
   });
 
   test("Round 2/3: diskfs opId boundary conflicts, exact replay after overwrite without duplicate watch events, and 40-link deep chain receipt", async () => {
-    const env = makeInMemoryWorkspaceEnv();
     const longVolId = "v".repeat(120);
-    for (const id of ["receipt", longVolId]) {
-      env.disks.set(id, new FaultingMemoryDisk());
-    }
+    const receiptDisk = new FaultingMemoryDisk();
+    const longDisk = new FaultingMemoryDisk();
+    const tmpRoot = { mounts: [{ type: "tmpfs", at: "/" }] } as const;
 
-    const rtDisk = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "tmpfs", at: "/" },
-          { type: "diskfs", workspace: "receipt", at: "/data", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
     let aliasOpVersionEntry = "";
-    try {
+    {
+      await using kernel = await kernelRuntime(tmpRoot);
+      const rtDisk = kernel.runtime;
+      await kernel.mountDisk("/data", receiptDisk, "receipt");
       const root = await rtDisk.filesystem.root("/data");
       const initStage = await root.stageFile();
       await initStage.write(enc.encode("seed"));
@@ -1713,21 +1651,13 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       expect(pubReplay.receipt.commit).toBe(pub1.receipt.commit);
       expect(pubReplay.version.entry).toBe(pub1.version.entry);
       await root.close();
-    } finally {
-      await rtDisk.dispose();
     }
 
     // Reopen diskfs volume -> reconcile("update") returns exact symlink-chained entryVersion!
-    const rtDisk2 = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "tmpfs", at: "/" },
-          { type: "diskfs", workspace: "receipt", at: "/data", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-    try {
+    {
+      await using kernel = await kernelRuntime(tmpRoot);
+      const rtDisk2 = kernel.runtime;
+      await kernel.mountDisk("/data", receiptDisk, "receipt");
       const root2 = await rtDisk2.filesystem.root("/data");
       const rec = await root2.reconcile("update");
       expect(rec.status).toBe("committed");
@@ -1748,23 +1678,15 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       });
       expect(pub3.version.entry).toContain(">");
       await root2.close();
-    } finally {
-      await rtDisk2.dispose();
     }
 
     // Deep 40-link symlink chain with 120-char volume ID persists and reconciles without exceeding 4 KiB page limit,
     // AND a visible op retried with durable durability commits to disk and survives reopen!
-    const rtDeep = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "tmpfs", at: "/" },
-          { type: "diskfs", workspace: longVolId, at: "/deep", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
     let deepVersionEntry = "";
-    try {
+    {
+      await using kernel = await kernelRuntime(tmpRoot);
+      const rtDeep = kernel.runtime;
+      await kernel.mountDisk("/deep", longDisk, longVolId);
       const root = await rtDeep.filesystem.root("/deep");
       const st = await root.stageFile();
       await st.write(enc.encode("deep-v1"));
@@ -1810,7 +1732,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       });
       expect(durSym.receipt.kind).toBe("durable");
       // Snapshot raw disk IMMEDIATELY after symlink retry (before any subsequent commit!)
-      const symCrashDriver = await DiskfsDriver.open(env.disks.get(longVolId)!.cloneAfterCrash(), {
+      const symCrashDriver = await DiskfsDriver.open(longDisk.cloneAfterCrash(), {
         readOnly: true,
         volumeId: longVolId,
       });
@@ -1840,28 +1762,20 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       expect(durContent.receipt.kind).toBe("durable");
       expect(durContent.mutation).toBe(visContent.mutation);
       expect(durContent.receipt.throughMutation).toBe(visContent.mutation);
-      const crashDriver = await DiskfsDriver.open(env.disks.get(longVolId)!.cloneAfterCrash(), {
+      const crashDriver = await DiskfsDriver.open(longDisk.cloneAfterCrash(), {
         readOnly: true,
         volumeId: longVolId,
       });
       expect(await crashDriver.reconcile("vis-to-dur-content", new Uint8Array(0))).toBeDefined();
       await crashDriver.release();
       await root.close();
-    } finally {
-      await rtDeep.dispose();
     }
 
-    // Reopen longVolId after simulated crash (dispose clones crash image) and verify ALL three receipts persisted!
-    const rtDeep2 = await createVfsRuntime(
-      {
-        mounts: [
-          { type: "tmpfs", at: "/" },
-          { type: "diskfs", workspace: longVolId, at: "/deep", createMountPoint: true },
-        ],
-      },
-      { leaseProvider: env.leaseProvider },
-    );
-    try {
+    // Reopen longVolId and verify ALL three receipts persisted!
+    {
+      await using kernel = await kernelRuntime(tmpRoot);
+      const rtDeep2 = kernel.runtime;
+      await kernel.mountDisk("/deep", longDisk, longVolId);
       const root2 = await rtDeep2.filesystem.root("/deep");
       const recDeep = await root2.reconcile("deep-content");
       expect(recDeep.status).toBe("committed");
@@ -1875,17 +1789,16 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       const recContent = await root2.reconcile("vis-to-dur-content");
       expect(recContent.status).toBe("committed");
       await root2.close();
-    } finally {
-      await rtDeep2.dispose();
     }
   });
 
   test("Round 2: tmpfs publishTree preserves hardlinks and sparse holes within budget, and WAFDA001 accepts surrogate pairs", async () => {
-    const rtSparse = await createVfsRuntime({
-      mounts: [{ type: "tmpfs", at: "/" }],
-      filesystemBudget: { tmpfsBytes: 64 * 1024 },
-    });
-    try {
+    {
+      await using kernel = await kernelRuntime({
+        mounts: [{ type: "tmpfs", at: "/" }],
+        filesystemBudget: { tmpfsBytes: 64 * 1024 },
+      });
+      const rtSparse = kernel.runtime;
       const root = await rtSparse.filesystem.root("/");
       const tree = await root.stageTree();
       const f = await tree.root.open("a.bin", { access: "write", create: true, exclusive: true });
@@ -1912,8 +1825,6 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       const stSparse = await root.stat("pub/sparse.bin");
       expect(stSparse.size).toBe(128n * 1024n);
       await root.close();
-    } finally {
-      await rtSparse.dispose();
     }
 
     const emptySrc = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });

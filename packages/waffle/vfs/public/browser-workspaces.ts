@@ -7,9 +7,12 @@ import {
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
 } from "../ownership/takeover.js";
-import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
 import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
-import { createWorkspacesApi, type WorkspaceCatalogStore } from "./workspaces.js";
+import {
+  createWorkspacesApi,
+  type VolumeLeaseProvider,
+  type WorkspaceCatalogStore,
+} from "./workspaces.js";
 
 const STORE = "workspaces";
 

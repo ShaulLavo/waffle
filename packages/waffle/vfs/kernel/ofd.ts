@@ -1,9 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
-import type { ReadOnlyResourceRoot } from "../rooted.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
-import type { KernelMemfd } from "./shm.js";
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -184,14 +182,7 @@ export function createKernelPipe(): {
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
   | { readonly kind: "pipe"; readonly end: KernelPipeEnd }
-  | { readonly kind: "socket"; readonly socket: KernelSocketResource }
-  | { readonly kind: "memfd"; readonly memfd: KernelMemfd }
-  | {
-      readonly kind: "dir_cap";
-      readonly root: ReadOnlyResourceRoot;
-      readonly preopenName: string;
-      readonly onClose?: () => Promise<void>;
-    };
+  | { readonly kind: "socket"; readonly socket: KernelSocketResource };
 
 let nextCanonicalOfdId = 1n;
 
@@ -297,14 +288,8 @@ export class CanonicalOfd {
       await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
     } else if (this.resource.kind === "pipe") {
       await this.resource.end.close().catch(() => {});
-    } else if (this.resource.kind === "socket") {
-      await this.resource.socket.close().catch(() => {});
-    } else if (this.resource.kind === "memfd") {
-      await this.resource.memfd.close().catch(() => {});
-    } else if (this.resource.onClose) {
-      await this.resource.onClose().catch(() => {});
     } else {
-      await this.resource.root.close().catch(() => {});
+      await this.resource.socket.close().catch(() => {});
     }
   }
 
@@ -317,7 +302,6 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pipe") return this.resource.end.readiness();
     if (this.resource.kind === "socket") return this.resource.socket.readiness();
-    if (this.resource.kind === "memfd") return this.resource.memfd.readiness();
     return PollEvent.POLLIN;
   }
 
@@ -330,7 +314,6 @@ export class CanonicalOfd {
     }
     if (this.resource.kind === "pipe") return this.resource.end.subscribeReadiness(listener);
     if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
-    if (this.resource.kind === "memfd") return this.resource.memfd.subscribeReadiness(listener);
     return () => {};
   }
 }
@@ -367,8 +350,7 @@ function accessStatusBits(ofd: CanonicalOfd): number {
   if (ofd.resource.kind === "pipe") {
     return ofd.resource.end.role === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
-  if (ofd.resource.kind === "socket" || ofd.resource.kind === "memfd") return STATUS_FLAG_RDWR;
-  if (ofd.resource.kind === "dir_cap") return STATUS_FLAG_RDONLY;
+  if (ofd.resource.kind === "socket") return STATUS_FLAG_RDWR;
   const access = ofd.resource.file.access;
   if (access === "read") return STATUS_FLAG_RDONLY;
   if (access === "write") return STATUS_FLAG_WRONLY;
@@ -737,12 +719,6 @@ export class ProcessFdTable {
     for (const entry of entries) {
       await entry.ofd.drop();
     }
-  }
-
-  /** `exec()` semantics: atomically close every descriptor with `FD_CLOEXEC` set. */
-  async applyExecCloexec(): Promise<void> {
-    const { detached } = this.commitExecFds();
-    await this.releaseDetachedEntries(detached);
   }
 
   /** Close a single descriptor, enforcing POSIX close-any record lock release for this pid. */

@@ -113,8 +113,6 @@ export default {
         "tests/{browser-navigation,process-recycling,network,notification,notification-race,notification-fairness,guest-watch}-browser-runner.ts",
         // The fairness runner bundles real watch, traffic and relay-probe Worker entries.
         "tests/fixtures/notification-{watch,traffic,probed,deadline}-worker.ts",
-        // Phase 4 3-browser OPFS/IndexedDB/SAB/offline VFS qualification runner + bundled worker.
-        "tests/vfs-browser-qualification-{runner,worker}.ts",
         "tests/interrupt-browser.ts",
         "tests/interrupt-admitted-browser-runner.ts",
         "tests/fixtures/{browser-cell-clone,interrupt-browser-worker,preopen-node-host,startup-pool-worker}.ts",

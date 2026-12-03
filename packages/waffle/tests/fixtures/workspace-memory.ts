@@ -1,13 +1,13 @@
 import { FaultingMemoryDisk } from "../../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../../vfs/diskfs/engine.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
-import type { AcquiredVolumeLease, VolumeLeaseProvider } from "../../vfs/ownership/index.js";
 import {
   createWorkspacesApi,
   type WorkspaceCatalogStore,
   type WorkspaceInfo,
   type WorkspacesApi,
 } from "../../workspaces.js";
+import type { AcquiredVolumeLease, VolumeLeaseProvider } from "../../vfs/public/workspaces.js";
 
 /** Counters observed on every diskfs driver the workspace leases hand out. */
 interface DriverProbe {
