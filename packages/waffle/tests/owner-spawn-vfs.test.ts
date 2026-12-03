@@ -61,8 +61,13 @@ function clonedChildren(f: OwnerVfsFixture): number[] {
 }
 
 /** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
-async function collect(): Promise<void> {
-  for (let round = 0; round < 5; round++) {
+/**
+ * Collect until `settled` holds; lane receipts arrive asynchronously, later when other suites
+ * share the heap. Resolves either way; the caller asserts the outcome.
+ */
+async function collect(settled: () => boolean = () => true): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
     Bun.gc(true);
     await Bun.sleep(5);
   }
@@ -212,7 +217,7 @@ test("R2 #6: a child whose parent stops before page receipt takes its lane from 
   const lane = await useOrphan(f, childPid, parent, settled);
   // The child retired: the page released its lane, and the ledger charge returns with it.
   await until(() => !f.pageLanes().includes(lane), "the page's lane release");
-  await collect();
+  await collect(() => f.charges() <= settled);
   expect(f.charges()).toBeLessThanOrEqual(settled);
   expect(f.diagnostics).toEqual([]);
 });

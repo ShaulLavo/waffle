@@ -334,7 +334,7 @@ function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest 
  * Collect until `settled` holds; receipts for unreachable lanes arrive asynchronously, later
  * when other suites share the heap. Resolves either way; the caller asserts the outcome.
  */
-async function collect(settled: () => boolean = () => false): Promise<void> {
+async function collect(settled: () => boolean = () => true): Promise<void> {
   const deadline = performance.now() + 10_000;
   for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
     Bun.gc(true);
