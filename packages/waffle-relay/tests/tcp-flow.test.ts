@@ -441,8 +441,8 @@ test("reset wins an in-flight FIN and its late completion cannot close twice", a
   expect(resets).toBe(1);
 });
 
-test("a WebTransport refusal stops the client's direction before the reply and FIN", async () => {
-  // Chromium drops the STOP_SENDING code when its tab handles the stop after the same stream's FIN.
+test("a WebTransport refusal sends the reply and FIN before any STOP_SENDING", async () => {
+  // Firefox before 160 discards the stream's unread input, the reply included, on STOP_SENDING.
   const order: string[] = [];
   const transport = new StreamTransport(
     {
@@ -464,5 +464,5 @@ test("a WebTransport refusal stops the client's direction before the reply and F
     (code) => ({ code }),
   );
   await transport.handoffHeader({ v: 1, ok: false, code: "destination-denied" }, () => {});
-  expect(order).toEqual(["stop 1", "reply", "fin"]);
+  expect(order).toEqual(["reply", "fin"]);
 });
