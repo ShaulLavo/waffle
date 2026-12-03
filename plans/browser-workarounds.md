@@ -129,6 +129,54 @@ while the underlying behavior persists.
   either its closed parked-wait record or proof that its thread exited. A failed cleanup
   retains the member's debt.
 
+## Terminated Worker stays alive after a received port's peer closes
+
+- **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
+  filesystem lane, notification relay registration, network and graphics), it terminates a
+  guest Worker that has not claimed its bootstrap, so that Worker never handles it. Each image
+  has one shared [claim word](../packages/waffle/core/control/bootstrap-claim.ts). One
+  [builder](../packages/waffle/browser/process-broker/bootstrap-claims.ts) produces every
+  runtime-owned capability record in the bootstrap and puts the word on each: the process
+  transport, the filesystem connection and the identity nested in the transport, the pipe
+  registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
+  serialized outcome. User spawn metadata passes through unchanged. Every decoder of those
+  (process state, the pipe registry, pipe and pty endpoints, inherited bindings, the
+  filesystem client and its sections, and the outcome) compare-and-swaps it to claimed before
+  it yields any authority, so `bootstrap()` and custom workers claim alike, and the broker swaps it to retired just
+  before that early `terminate()`. Exactly one wins. A claimed Worker already holds its ports
+  and keeps its fenced stop, so a guest that runs before its first report reaches the page is
+  never terminated inside a section. A retired Worker can claim nothing, so terminating it
+  abandons nothing. Its filesystem identity is reaped rather than joined, and a later revoke
+  no longer downgrades that reap. Suspension, signal delivery, child exit and the stop fence
+  all go through this one check, and the stop path awaits that same `terminate()` and keeps
+  its failure accounting. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts)
+  and [broker images](../packages/waffle/browser/process-broker/process-images.ts).
+- **Why not terminate first always.** A guest Worker enters terminal sections and holds the
+  terminal gate inside them. The image fence joins those sections, and nothing releases a
+  gate held by a terminated pid, so terminating a running guest could hang the fence or wedge
+  the terminal. Filesystem sections recover through reaping; terminal and pipe sections do not.
+- **Evidence.** Reproduced on Linux with Playwright 1.64.1 and Firefox 157.0. If a Worker handles
+  a message carrying a transferred `MessagePort` after the port's peer closed, `terminate()`
+  never completes: the Worker stays in Canceling with an unreleased `MessagePort` WorkerRef and
+  keeps running idle GC. A standalone control leaked 20 of 20 Workers; terminating before the
+  peer closes, or closing after the Worker reported, leaked none. Through the real broker, a
+  signal sent right after start ended the process before its Worker handled the bootstrap, and
+  revocation closed the peers first. At `3e3c177f` that left 1 to 11 of 60 to 80 terminated
+  guests alive per case; with this rule, none in Chromium, Firefox or WebKit.
+  [Fast-exit runner](../packages/waffle/tests/fast-exit-browser-runner.ts).
+- **Cost.** None for a guest that starts. A process that ends before its Worker reported stops
+  without running its guest, as it would after handling the claimed outcome.
+- **Open gap.** The thread runtime's service Worker receives a filesystem lane through
+  [its own owner](../packages/waffle/thread/runtime-owner.ts), and revocation still revokes that
+  lane before `terminal()`. Bringing it under this rule needs its own stop path: that owner
+  stops its service only after `drain` and `dispose` control replies, which an unstarted
+  service never sends, and it is created asynchronously, so revocation can run before it
+  exists. An unstarted service would need a separate fence, debt and capacity release. A
+  started Worker whose port is still entangling through a busy page
+  was not reproduced; closing then would need a message round trip on the port to prove.
+- **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
+  Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
+
 ## Filesystem backing on demand
 
 - **Site.** The fixed filesystem root includes segment zero at construction. The other

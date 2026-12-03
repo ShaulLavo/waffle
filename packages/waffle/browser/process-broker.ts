@@ -878,7 +878,7 @@ export class BrowserProcessBroker {
   revokeRuntimeProcess(pid: number, directoryId?: string): void {
     this.accesses.revoke(pid, directoryId);
     this.images.disposeAccess(pid);
-    if (directoryId === undefined) this.images.shutdownNotifications(pid);
+    if (directoryId === undefined) this.images.releasePorts(pid);
     // A root directory owns its publication registry. Rejected foreign identities cannot
     // revoke an admitted or still-pending process that happens to use the same numeric PID.
     for (const [rootPid, transport] of this.rootDirectories.entries()) {
@@ -886,7 +886,7 @@ export class BrowserProcessBroker {
         continue;
       for (const state of directoryProcesses(transport.directory))
         if (state.pid === pid) {
-          this.images.shutdownNotifications(pid);
+          this.images.releasePorts(pid);
           this.rootDirectories.registryFor(rootPid)?.revoke(pid);
           return;
         }

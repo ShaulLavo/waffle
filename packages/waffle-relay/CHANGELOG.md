@@ -1,5 +1,15 @@
 # @waffle-os/relay
 
+## 0.0.171
+
+### Patch Changes
+
+- 16c00d3: The Node relay's `tcp.webtransport.bind` accepts port 0 for a loopback bind without `advertisedUrl`. The kernel assigns the port and session discovery advertises the one the endpoint bound, so callers no longer have to pick a UDP port before the relay starts.
+- 2ca374d: The relay's browser client now closes a WebTransport session only after each of its streams' aborts has reached the stream. It used to abort the streams and close the transport in the same turn. A stream with a write in flight defers its abort until that write settles, so the abort could arrive after the transport closed, an order Chromium does not handle (seen through 156). This covers sessions that are still opening a stream too. No timer skips the wait. A connector keeps at most one retired transport waiting this way: a new session waits for it within its probe deadline. If it can't, only that attempt falls back to WebSocket (or fails without it), and later connects try WebTransport again. `close()` and `revoke()` still settle on their usual cleanup deadline and report a transport left open as unsettled cleanup. A transport whose `close()` throws still makes `close()` reject.
+- 8839786: The relay reference now documents the WebTransport open-refusal order the server already uses: the complete open-error reply, a transport FIN, then STOP_SENDING(1), with no logical FIN frame. The stop never goes first, because Firefox before 160 discards a stream's unread input, the reply included, when STOP_SENDING arrives.
+- Updated dependencies [a62ca50]
+  - @waffle-os/runtime@0.0.171
+
 ## 0.0.170
 
 ### Patch Changes
