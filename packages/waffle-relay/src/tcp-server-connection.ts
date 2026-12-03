@@ -24,7 +24,11 @@ import type { ResetCode } from "./tcp-byte-channel.js";
 import type { TcpQueueCounters } from "./tcp-server-stream.js";
 
 export class TcpServerConnection {
+  /** Rejects when cleanup misses its deadline; that is reported as cleanup debt. */
   readonly done: Promise<void>;
+  /** Fulfills once teardown has actually settled and both admission slots are released. */
+  readonly settled: Promise<void>;
+  private readonly retired = Promise.withResolvers<void>();
   private readonly abort = new AbortController();
   private flow: TcpFlow | undefined;
   private refusal: Promise<void> | undefined;
@@ -53,6 +57,7 @@ export class TcpServerConnection {
     this.transport.setFault((error) =>
       this.fail(error instanceof TcpFailure ? 3 : 1, "carrier-loss"),
     );
+    this.settled = this.retired.promise;
     this.done = this.run();
   }
   get counters(): TcpQueueCounters {
@@ -240,13 +245,22 @@ export class TcpServerConnection {
       try {
         await deadline(reset, this.budget?.remaining() ?? DRAIN_MS);
       } catch (error) {
+        // Escalate now, but keep both slots and the endpoint's record until the reset settles.
         this.closeSession();
+        void reset.then(
+          () => this.retire(),
+          () => this.retire(),
+        );
         throw error;
       }
     }
+    this.retire();
+  }
+  private retire(): void {
     this.releaseSubject?.();
     this.release();
     this.readAhead = 0;
+    this.retired.resolve();
   }
   private log(event: "open" | "close"): void {
     try {
