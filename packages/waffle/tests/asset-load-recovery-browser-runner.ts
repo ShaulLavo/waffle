@@ -157,22 +157,28 @@ async function workerRecovery(
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 0);
   const release = Promise.withResolvers<void>();
   missingWorkerHold = { requested: Promise.withResolvers<void>(), release: release.promise };
-  await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
-  await withinHangCap(missingWorkerHold.requested.promise, "missing-worker request");
-  assert.equal((await page.evaluate(() => window.assetRecovery.progress())).failures, 0);
-  // Release the 404 only after the wait has sampled once, so its first sample is always false.
-  const reads = await page.evaluate(() => window.assetRecovery.progressReads());
-  const reportedMissing = waitForPageCondition(
-    page,
-    () => window.assetRecovery.progress().failures === 1,
-  );
-  void reportedMissing.catch(() => {});
-  await untilObserved(
-    async () => (await page.evaluate(() => window.assetRecovery.progressReads())) > reads,
-    "first missing-worker sample",
-  );
-  release.resolve();
-  missingWorkerHold = undefined;
+  let reportedMissing: Promise<void>;
+  try {
+    await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
+    await withinHangCap(missingWorkerHold.requested.promise, "missing-worker request");
+    assert.equal((await page.evaluate(() => window.assetRecovery.progress())).failures, 0);
+    // Hold the 404 until the wait has sampled twice. A wait that settles on its first sample never
+    // takes a second, so it fails here instead of passing on a stale false.
+    const reads = await page.evaluate(() => window.assetRecovery.progressReads());
+    reportedMissing = waitForPageCondition(
+      page,
+      () => window.assetRecovery.progress().failures === 1,
+    );
+    void reportedMissing.catch(() => {});
+    await untilObserved(
+      async () => (await page.evaluate(() => window.assetRecovery.progressReads())) >= reads + 2,
+      "two missing-worker samples while the 404 is held",
+    );
+  } finally {
+    // Release on every path, so a failure while held cannot leave the request pending.
+    release.resolve();
+    missingWorkerHold = undefined;
+  }
   await reportedMissing;
   const reported = await page.evaluate(() => window.assetRecovery.snapshot());
   assert.equal(reported.failures[0]?.resource, "/missing-worker.js");
