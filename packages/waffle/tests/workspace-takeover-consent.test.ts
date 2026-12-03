@@ -454,7 +454,7 @@ test("a takeover while startup waits on a busy workspace cancels startup without
       onReleaseRequest: async () => {
         calls += 1;
         await runtime.filesystem.writeFile("/checkpoint.txt", "never");
-        return "release";
+        return "release" as const;
       },
     },
     workers: { fs: () => kernel as unknown as Worker },
