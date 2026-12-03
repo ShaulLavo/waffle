@@ -70,6 +70,8 @@ import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
+const MAX_WORKSPACE_ID_BYTES = 1024;
+const workspaceIdEncoder = new TextEncoder();
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
@@ -225,12 +227,11 @@ export class VfsKernelWorkerHost {
     const response = this.dispatchRequest(req, port).catch((err: unknown): HandledRequest => ({
       response: formatErrorResponse(req.id, err),
     }));
-    const task = deliver
-      ? response.then(async (handled) => {
-          await deliver(handled);
-          return handled;
-        })
-      : response;
+    const task = response.then(async (handled) => {
+      if (deliver) await deliver(handled);
+      else if (handled.settle) await handled.settle(true);
+      return handled;
+    });
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
@@ -436,15 +437,8 @@ export class VfsKernelWorkerHost {
         );
         return { response: { id: req.id, ok: true, result: res } };
       }
-      case "bindSocketPath": {
-        const created = await this.engine.createSocketNode(encodeBytePath(req.path), ROOT_CALLER);
-        const ino = Number(created.ino);
-        return ok(req.id, ino, () =>
-          this.unbindSocketPath(req.path, ino).catch((error: unknown) => {
-            if (!hasErrno(error, Errno.ENOENT)) throw error;
-          }),
-        );
-      }
+      case "bindSocketPath":
+        return this.bindSocketPath(req.id, req.path);
       case "connectSocketPath": {
         const resolved = await this.engine.resolveSocketNode(encodeBytePath(req.path), ROOT_CALLER);
         return { response: { id: req.id, ok: true, result: Number(resolved.ino) } };
@@ -641,6 +635,9 @@ export class VfsKernelWorkerHost {
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
     for (const spec of mounts) {
+      if (spec.type === "diskfs") diskWorkspaceId(spec);
+    }
+    for (const spec of mounts) {
       await this.mountOne(spec, config);
     }
     if (!mounts.some((m) => m.at === "/tmp")) {
@@ -692,7 +689,7 @@ export class VfsKernelWorkerHost {
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    const workspace = spec.workspace ?? "waffle-workspace";
+    const workspace = diskWorkspaceId(spec);
     const openSignal = this.openCancelSignal();
     const opened =
       (spec.backend ?? "opfs") === "indexeddb"
@@ -990,7 +987,8 @@ export class VfsKernelWorkerHost {
         },
       },
       transfer: [channel.port2],
-      onUndelivered: async () => {
+      settle: async (delivered) => {
+        if (delivered) return;
         channel.port2.close();
         await this.dispatcher.detachLaneSettled(admitted.view.laneId);
       },
@@ -1227,6 +1225,35 @@ export class VfsKernelWorkerHost {
       await parent.parentRoot.unlink(parent.leaf);
     } finally {
       await parent.parentRoot.close();
+    }
+  }
+
+  private async bindSocketPath(id: number, path: string): Promise<HandledRequest> {
+    const { parentRoot, leaf, mountId, trailingSlash } = await this.engine.openParentRootForPath(
+      path,
+      ROOT_CALLER,
+    );
+    try {
+      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
+      const { ino } = await this.engine.createSocketNode(
+        leaf,
+        ROOT_CALLER,
+        { mountId, dirIno: parentRoot.rootInode },
+        true,
+      );
+      return {
+        response: { id, ok: true, result: Number(ino) },
+        settle: async (delivered) => {
+          try {
+            if (!delivered) await unlinkSocketEntry(parentRoot, leaf, ino);
+          } finally {
+            await parentRoot.close();
+          }
+        },
+      };
+    } catch (error) {
+      await parentRoot.close();
+      throw error;
     }
   }
 
@@ -1593,9 +1620,25 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
 function ok(
   id: number,
   result?: unknown,
-  onUndelivered?: HandledRequest["onUndelivered"],
+  onUndelivered?: () => void | Promise<void>,
 ): HandledRequest {
-  return { response: { id, ok: true, result }, ...(onUndelivered ? { onUndelivered } : {}) };
+  const response = { id, ok: true, result } as const;
+  if (!onUndelivered) return { response };
+  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
+}
+
+function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
+  const id = spec.workspace ?? "waffle-workspace";
+  if (
+    id.length > MAX_WORKSPACE_ID_BYTES ||
+    workspaceIdEncoder.encode(id).byteLength > MAX_WORKSPACE_ID_BYTES
+  ) {
+    throw new VfsErrnoError(
+      Errno.ENAMETOOLONG,
+      `Workspace ID exceeds ${MAX_WORKSPACE_ID_BYTES} UTF-8 bytes`,
+    );
+  }
+  return id;
 }
 
 function defaultMounts(): readonly KernelWorkerMountConfig[] {

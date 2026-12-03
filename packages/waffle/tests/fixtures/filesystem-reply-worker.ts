@@ -1,5 +1,6 @@
 import { installVfsKernelWorker, VfsKernelWorkerHost } from "../../vfs/worker/kernel-worker.js";
 import { FaultingMemoryDisk } from "../../vfs/diskfs/disk.js";
+import { VfsEngine } from "../../vfs/engine.js";
 import type { MountInfo, SyncResult } from "../../vfs/types.js";
 import type {
   Entry,
@@ -12,7 +13,12 @@ const failures = new Map<number, "final" | "all">();
 
 // Run the real diskfs mount and reply path without a browser storage dependency.
 Object.defineProperty(VfsKernelWorkerHost.prototype, "openIndexedDbDisk", {
-  value: async () => ({ disk: new FaultingMemoryDisk(), close: async () => {} }),
+  value: async (workspace: string) => {
+    if (workspace === "must-not-open" || new TextEncoder().encode(workspace).length > 1024) {
+      throw new Error("An invalid startup or mount reached disk open");
+    }
+    return { disk: new FaultingMemoryDisk(), close: async () => {} };
+  },
 });
 
 const worker = {
@@ -43,7 +49,22 @@ function replyArrayBytes(result: unknown): number {
     return sum + pathBytes + volumeBytes;
   }, 0);
 }
-installVfsKernelWorker(worker);
+const host = installVfsKernelWorker(worker);
+const createSocketNode = VfsEngine.prototype.createSocketNode;
+VfsEngine.prototype.createSocketNode = async function (...args) {
+  const created = await createSocketNode.apply(this, args);
+  const path = new TextDecoder().decode(args[0]);
+  if (path === "/before/sock" || path === "sock") {
+    const { response } = await host.handleRequest({
+      id: -1,
+      type: "rename",
+      from: "/before",
+      to: "/after",
+    });
+    if (!response.ok) throw new Error(response.message);
+  }
+  return created;
+};
 
 scope.onmessage = (event: MessageEvent<KernelWorkerRequest>) => {
   const request = event.data;
@@ -53,6 +74,9 @@ scope.onmessage = (event: MessageEvent<KernelWorkerRequest>) => {
     failures.set(request.id, "final");
   if (request.type === "mountBind" && request.at === "/fail-ack") failures.set(request.id, "final");
   if (request.type === "viewPort") failures.set(request.id, "final");
+  if (request.type === "bindSocketPath" && request.path === "/before/sock") {
+    failures.set(request.id, "final");
+  }
   worker.onmessage?.(event);
 };
 

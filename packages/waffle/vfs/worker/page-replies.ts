@@ -7,7 +7,6 @@ import {
   type KernelWorkerRequest,
   type KernelWorkerResponse,
 } from "./protocol.js";
-import { splitVolumeRows } from "./volume-rows.js";
 
 // Charge two bytes per UTF-16 code unit plus room for each entry's metadata and framing.
 // An individual name, symlink target, or listed path fits by construction (NAME_MAX/PATH_MAX).
@@ -20,18 +19,18 @@ export type PostReply = (message: KernelWorkerResponse, transfer?: Transferable[
 export interface HandledRequest {
   readonly response: KernelWorkerResponse;
   readonly transfer?: Transferable[];
-  readonly onUndelivered?: () => void | Promise<void>;
+  readonly settle?: (delivered: boolean) => void | Promise<void>;
 }
 
 export async function postPageReply(
   post: PostReply,
   request: KernelWorkerRequest,
-  { response, transfer, onUndelivered }: HandledRequest,
+  { response, transfer, settle }: HandledRequest,
 ): Promise<void> {
   try {
     postReply(post, request, response, transfer);
   } catch {
-    await onUndelivered?.();
+    await settle?.(false);
     // Keep the fallback small and cloneable even when the original send threw a clone error.
     try {
       post({
@@ -44,7 +43,9 @@ export async function postPageReply(
     } catch (cause) {
       throw new Error(SEND_ERROR, { cause });
     }
+    return;
   }
+  if (settle) await settle(true);
 }
 
 function postReply(
@@ -85,11 +86,11 @@ function postReply(
     request.type === "mountBind" ||
     request.type === "mountRemove"
   ) {
-    postVolumePages(post, reply.id, reply.result as readonly MountInfo[], mountBytes);
+    postPages(post, reply.id, reply.result as readonly MountInfo[], mountBytes, (page) => page);
     return;
   }
   if (request.type === "sync") {
-    postVolumePages(post, reply.id, reply.result as readonly SyncResult[], syncBytes);
+    postPages(post, reply.id, reply.result as readonly SyncResult[], syncBytes, (page) => page);
     return;
   }
   post(reply, transfer);
@@ -105,21 +106,6 @@ function mountBytes(mount: MountInfo): number {
 
 function syncBytes(result: SyncResult): number {
   return "volume" in result ? 2 * result.volume.length : 0;
-}
-
-function postVolumePages<T extends MountInfo | SyncResult>(
-  post: PostReply,
-  id: number,
-  rows: readonly T[],
-  rowBytes: (row: T) => number,
-): void {
-  postPages(
-    post,
-    id,
-    splitVolumeRows(rows),
-    (part) => (typeof part === "string" ? 2 * part.length : rowBytes(part)),
-    (page) => page,
-  );
 }
 
 function postPages<T>(

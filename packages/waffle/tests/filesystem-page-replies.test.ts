@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Errno } from "../vfs/errno.js";
 import { connectRuntimeView } from "../vfs/public/view.js";
+import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 
 const fixture = new URL("./fixtures/filesystem-reply-worker.ts", import.meta.url);
 const target = "t".repeat(3_800);
@@ -131,48 +132,95 @@ test("a failed bind acknowledgment refreshes the committed mount table before re
   }
 });
 
-test.each([70_000, 140_000])("mounts and sync preserve a %i-character workspace", async (size) => {
+const workspaceTooLong = {
+  errno: Errno.ENAMETOOLONG,
+  message: "Workspace ID exceeds 1024 UTF-8 bytes",
+};
+
+test.each(
+  ["w".repeat(70_000), "w".repeat(140_000), "é".repeat(513)].map(
+    (workspace) => [workspace.length, workspace] as const,
+  ),
+)("mount rejects an oversized %i-character workspace before opening disk", async (_, workspace) => {
   const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
   try {
-    // With the volume prefix, the two code units of the emoji land in different fragments.
-    const prefix = "w".repeat(65_528);
-    const workspace = `${prefix}🧇${"z".repeat(size - prefix.length - 2)}`;
-    const mount = await fs.mounts.mount({
-      at: "/wide",
-      type: "diskfs",
-      workspace,
-      createMountPoint: true,
-    });
-    expect(mount.volume).toBe(`diskfs:${workspace}`);
-    expect(fs.mounts.list().find(({ id }) => id === mount.id)).toEqual(mount);
-    await fs.writeFile("/wide/present", "visible");
-    expect(await fs.readText("/wide/present")).toBe("visible");
-    expect(await fs.sync()).toContainEqual(expect.objectContaining({ volume: mount.volume }));
-    await fs.mounts.unmount(mount.id);
+    await fs.ready();
+    const mounts = fs.mounts.list();
+    const outcome = await fs.mounts
+      .mount({
+        at: "/wide",
+        type: "diskfs",
+        workspace,
+        createMountPoint: true,
+      })
+      .catch((error: unknown) => error);
+    expect(outcome).toMatchObject(workspaceTooLong);
+    expect(fs.mounts.list()).toEqual(mounts);
+    expect(await fs.lookup("/wide")).toBeUndefined();
   } finally {
     await fs.dispose();
   }
 });
 
-test("startup delivers the mount table with a large workspace", async () => {
-  const workspace = "w".repeat(140_000);
+test("startup validates all workspace IDs before opening any disk", async () => {
   const fs = new SharedFilesystem({
     storage: "memory",
     worker: fixture,
     mounts: [
-      { at: "/", type: "tmpfs" },
-      { at: "/wide", type: "diskfs", workspace, createMountPoint: true },
+      { at: "/", type: "diskfs", workspace: "must-not-open" },
+      { at: "/wide", type: "diskfs", workspace: "w".repeat(140_000), createMountPoint: true },
     ],
   });
   try {
-    await fs.ready();
-    expect(fs.mounts.list().find(({ type }) => type === "diskfs")?.volume).toBe(
-      `diskfs:${workspace}`,
-    );
-    await fs.writeFile("/wide/present", "visible");
-    expect(await fs.readText("/wide/present")).toBe("visible");
+    expect(await fs.ready().catch((error: unknown) => error)).toMatchObject(workspaceTooLong);
+    expect(fs.state.status).toBe("failed");
   } finally {
     await fs.dispose();
+  }
+});
+
+test("filesystem.name accepts a 1024-byte workspace and rejects an extra UTF-8 byte", async () => {
+  const name = "é".repeat(512);
+  const accepted = new SharedFilesystem({ storage: "indexeddb", worker: fixture, name });
+  try {
+    await accepted.ready();
+    expect(accepted.mounts.list()[0]?.volume).toBe(`diskfs:${name}`);
+  } finally {
+    await accepted.dispose();
+  }
+  const rejected = new SharedFilesystem({
+    storage: "indexeddb",
+    worker: fixture,
+    name: `${name}!`,
+  });
+  try {
+    expect(await rejected.ready().catch((error: unknown) => error)).toMatchObject(workspaceTooLong);
+    expect(rejected.state.status).toBe("failed");
+  } finally {
+    await rejected.dispose();
+  }
+});
+
+test("failed socket bind reply removes the socket from its renamed parent", async () => {
+  const worker = new Worker(fixture, { type: "module" });
+  const { client, ready } = VfsWorkerHostClient.create({ mounts: [] }, { worker });
+  try {
+    await ready;
+    await client.mkdir("/before");
+    const error = await client.bindSocketPath("/before/sock").catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ errno: Errno.EIO });
+    expect(await client.lookup("/after")).toMatchObject({ kind: "dir", children: new Map() });
+    expect(await client.lookup("/after/sock")).toBeUndefined();
+    const mount = await client.mounts.mount({
+      at: "/plain",
+      type: "tmpfs",
+      createMountPoint: true,
+    });
+    const ino = await client.bindSocketPath("/plain/live");
+    expect(await client.lookup("/plain/live")).toMatchObject({ kind: "socket", ino });
+    await client.mounts.unmount(mount.id);
+  } finally {
+    await client.dispose().finally(() => worker.terminate());
   }
 });
 
