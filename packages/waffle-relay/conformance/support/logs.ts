@@ -26,15 +26,17 @@ export function denialLogMismatch(
 }
 
 /**
- * A server's complete log for `admitted` streams and one denial: one open per admitted stream,
- * each closed exactly once, and nothing else but the denial as `denialLogMismatch` expects it.
- * Read after the server stopped and its output drained, so a late event cannot slip past.
+ * A server's complete log for `admitted` streams and `denials` refused opens: one open per admitted
+ * stream, each closed exactly once, and nothing else but one entry per denial as
+ * `denialLogMismatch` expects it. Read after the server stopped and its output drained, so a late
+ * event cannot slip past.
  */
 export function admissionLogMismatch(
   logs: readonly LogEvent[],
   admitted: number,
   reason: string,
   divergence: boolean,
+  denials = 1,
 ): string | undefined {
   const opened = logs.flatMap((entry) => (entry.event === "open" ? [entry.id] : []));
   if (opened.length !== admitted || new Set(opened).size !== admitted)
@@ -46,7 +48,11 @@ export function admissionLogMismatch(
   if (closed.length !== admitted || new Set(closed).size !== admitted)
     return `expected each open closed once, closes ${JSON.stringify(closed)} for ${JSON.stringify(opened)}`;
   const rest = logs.filter((entry) => entry.event !== "open" && !closesAdmitted(entry, ids));
-  return denialLogMismatch(rest, reason, divergence);
+  if (rest.length !== denials)
+    return `expected ${denials} denial entries, logged ${JSON.stringify(rest)}`;
+  return rest
+    .map((entry) => denialLogMismatch([entry], reason, divergence))
+    .find((mismatch) => mismatch !== undefined);
 }
 
 const closesAdmitted = (entry: LogEvent, ids: ReadonlySet<number | string>) =>

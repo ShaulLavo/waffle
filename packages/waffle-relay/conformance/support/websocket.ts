@@ -1,5 +1,7 @@
 // An independent protocol v1 client for the WebSocket carrier, written from docs/reference.md
 // ("TCP protocol v1"). It imports no relay code, so it can drive any server.
+import { randomBytes } from "node:crypto";
+import { connect, type Socket } from "node:net";
 import { WebSocket } from "ws";
 import type { RunningServer } from "../launcher.ts";
 import { refuseLate, Tracked, type Owner } from "./ownership.ts";
@@ -18,6 +20,8 @@ export interface OpenOptions {
   readonly credit?: "auto" | "manual";
   /** Called before the header is sent, with the open socket. */
   readonly beforeHeader?: (ws: WebSocket) => void;
+  /** Called right after the (unfragmented) header is sent, before any reply can arrive. */
+  readonly afterHeader?: (ws: WebSocket) => void;
   readonly ms?: number;
 }
 
@@ -97,6 +101,7 @@ export function open(
       });
       if (!options.fragmented) {
         ws.send(header);
+        options.afterHeader?.(ws);
         return;
       }
       ws.send(header.slice(0, 7), { fin: false });
@@ -142,6 +147,8 @@ export class WireStream {
   creditHanded = 0;
   /** Cumulative payload sent. */
   sent = 0;
+  /** Every CREDIT increment the peer sent, in order, with when it arrived. */
+  readonly creditFrames: { readonly bytes: number; readonly at: number }[] = [];
   /** Highest received-but-uncredited count. Never above our advertised window. */
   maxUncredited = 0;
   peerFin = false;
@@ -210,7 +217,9 @@ export class WireStream {
       // Peer-FIN flush: credit every consumed byte at once (S0 clarification).
       this.credit(this.consumed - this.creditHanded);
     } else if (type === 2) {
-      this.sendCredit += data.readUInt32BE(1);
+      const bytes = data.readUInt32BE(1);
+      this.sendCredit += bytes;
+      this.creditFrames.push({ bytes, at: performance.now() });
     }
     this.wake();
   }
@@ -259,6 +268,24 @@ export class WireStream {
     this.localFin = true;
     this.ws.send(Uint8Array.of(1));
   }
+  /**
+   * Resolves once the relay has read every message sent before it. The relay reads carrier frames
+   * in order and answers a ping only after it has handled the messages ahead of it.
+   */
+  async barrier(ms = 10_000): Promise<void> {
+    const token = Buffer.from(crypto.randomUUID());
+    const answered = new Promise<boolean>((resolve) => {
+      const onPong = (data: Buffer) => {
+        if (!token.equals(data)) return;
+        this.ws.off("pong", onPong);
+        resolve(true);
+      };
+      this.ws.on("pong", onPong);
+    });
+    this.ws.ping(token);
+    const pong = await Promise.race([answered, Bun.sleep(ms).then(() => false)]);
+    if (!pong) throw new Error(`no pong within ${ms} ms`);
+  }
   /** Sends a raw binary or text message (protocol violation rows). */
   raw(message: Uint8Array | string): void {
     this.ws.send(message);
@@ -278,5 +305,119 @@ export class WireStream {
 export function terminateAll(owner?: Owner): number {
   const open = sockets.take(owner);
   for (const ws of open) ws.terminate();
-  return open.length;
+  const raw = rawSockets.take(owner);
+  for (const socket of raw) socket.destroy();
+  return open.length + raw.length;
+}
+
+const rawSockets = new Tracked<Socket>("socket");
+
+/** A client frame: FIN set and masked (RFC 6455 section 5.2). Payloads under 64 KiB. */
+function clientFrame(opcode: number, payload: Uint8Array): Buffer {
+  const short = payload.length < 126;
+  const head = Buffer.alloc(short ? 6 : 8);
+  head[0] = 0x80 | opcode;
+  head[1] = 0x80 | (short ? payload.length : 126);
+  if (!short) head.writeUInt16BE(payload.length, 2);
+  const mask = randomBytes(4);
+  mask.copy(head, head.length - 4);
+  const body = Buffer.from(payload);
+  for (let i = 0; i < body.length; i++) body[i]! ^= mask[i % 4]!;
+  return Buffer.concat([head, body]);
+}
+
+/** One complete server frame at the start of `buffer`, if it holds one. Server frames are unmasked. */
+function serverFrame(
+  buffer: Buffer,
+): { opcode: number; payload: Buffer; size: number } | undefined {
+  if (buffer.length < 2) return undefined;
+  const short = buffer[1]! & 0x7f;
+  const offset = short === 126 ? 4 : short === 127 ? 10 : 2;
+  if (buffer.length < offset) return undefined;
+  const length =
+    short === 126
+      ? buffer.readUInt16BE(2)
+      : short === 127
+        ? Number(buffer.readBigUInt64BE(2))
+        : short;
+  if (buffer.length < offset + length) return undefined;
+  const payload = buffer.subarray(offset, offset + length);
+  return { opcode: buffer[0]! & 0x0f, payload, size: offset + length };
+}
+
+export type EarlyOpen =
+  | { readonly reply: Record<string, unknown> }
+  | { readonly close: number | undefined };
+
+/**
+ * Upgrades a raw TCP connection, then writes the JSON header and a binary message of `early` in
+ * one socket write, so the server reads both before it can reply. Resolves with the server's first
+ * message: the open reply, or the close code (undefined when the connection ends without one).
+ */
+export async function openWithEarlyInput(
+  server: RunningServer,
+  destination: { host: string; port: number },
+  early: Uint8Array,
+  ms = 15_000,
+): Promise<EarlyOpen> {
+  refuseLate("socket");
+  const url = new URL(wsUrl(server));
+  const socket = connect({ host: url.hostname, port: Number(url.port) });
+  rawSockets.add(socket);
+  socket.on("error", () => {});
+  let buffered = Buffer.alloc(0);
+  let ended = false;
+  let wake = () => {};
+  socket.on("data", (chunk: Buffer) => {
+    buffered = Buffer.concat([buffered, chunk]);
+    wake();
+  });
+  socket.on("close", () => {
+    ended = true;
+    wake();
+  });
+  const timer = setTimeout(() => socket.destroy(), ms);
+  const more = () => new Promise<void>((resolve) => (wake = resolve));
+  try {
+    socket.write(
+      `GET ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nUpgrade: websocket\r\n` +
+        `Connection: Upgrade\r\nSec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\n` +
+        `Sec-WebSocket-Version: 13\r\nOrigin: ${server.origin}\r\n\r\n`,
+    );
+    while (!ended && !buffered.includes("\r\n\r\n")) await more();
+    const end = buffered.indexOf("\r\n\r\n");
+    if (end < 0 || !buffered.subarray(0, end).toString().startsWith("HTTP/1.1 101"))
+      throw new Error(`upgrade refused: ${buffered.subarray(0, 200).toString()}`);
+    buffered = buffered.subarray(end + 4);
+    const header = JSON.stringify({
+      v: 1,
+      token: mint(server.secret),
+      host: destination.host,
+      port: destination.port,
+      window: 262144,
+    });
+    socket.write(
+      Buffer.concat([clientFrame(1, new TextEncoder().encode(header)), clientFrame(2, early)]),
+    );
+    return await firstMessage();
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+    rawSockets.delete(socket);
+  }
+
+  async function firstMessage(): Promise<EarlyOpen> {
+    for (;;) {
+      const frame = serverFrame(buffered);
+      if (!frame && ended) return { close: undefined };
+      if (!frame) {
+        await more();
+        continue;
+      }
+      buffered = buffered.subarray(frame.size);
+      if (frame.opcode === 1) return { reply: JSON.parse(frame.payload.toString()) };
+      if (frame.opcode === 8)
+        return { close: frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1005 };
+    }
+  }
 }

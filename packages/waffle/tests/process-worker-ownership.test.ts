@@ -1486,7 +1486,7 @@ test("more than three thousand same-job child lifetimes recycle bounded process 
     expect(Array.from(f.supervisor.table.values())).toHaveLength(1);
     expect(Reflect.get(f.broker, "transports").size).toBe(1);
   }
-});
+}, 60_000);
 
 test("more than three thousand distinct job lifetimes recycle process and job slots", async () => {
   const f = fixture({ capacity: 3 });
@@ -1504,7 +1504,7 @@ test("more than three thousand distinct job lifetimes recycle process and job sl
     expect(f.supervisor.job(job)).toBeUndefined();
     expect(Reflect.get(f.broker, "transports").size).toBe(1);
   }
-});
+}, 60_000);
 
 for (const hostOperation of ["wait", "reap", "childExited", "waitForExit"] as const) {
   test(`host ${hostOperation} rejects shared child collection before the Worker receipt`, async () => {

@@ -75,3 +75,11 @@ test("the complete admission log rejects a missing open, a second close and a mi
   ])
     expect(admissionLogMismatch(logs, 2, "limit", false)).toBeString();
 });
+
+test("the complete admission log counts every denial", () => {
+  const twice = admitted(denied("limit")).concat(denied("limit"));
+  expect(admissionLogMismatch(twice, 2, "limit", false, 2)).toBeUndefined();
+  expect(admissionLogMismatch(admitted(denied("limit")), 2, "limit", false, 2)).toBeString();
+  const mixed = admitted(denied("limit")).concat(denied("subject"));
+  expect(admissionLogMismatch(mixed, 2, "limit", false, 2)).toBeString();
+});
