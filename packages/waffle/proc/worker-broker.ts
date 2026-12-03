@@ -3,7 +3,7 @@ import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
-import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
+import { WorkerExecutableAccess, rejectWorkerAccess } from "./owner/access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
@@ -25,8 +25,8 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { requestSignal, type SignalTransport } from "./signals.js";
-import { OwnerLaneView } from "./owner-request.js";
-import { checkSpawnMembership, selectProcessGroup, serveGroupRequest } from "./process-groups.js";
+import { OwnerLaneView } from "./owner/request.js";
+import { checkSpawnMembership, selectProcessGroup, serveGroupRequest } from "./owner/groups.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,

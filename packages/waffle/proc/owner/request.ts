@@ -1,4 +1,4 @@
-import { allocateSharedControl } from "../memory/control.ts";
+import { allocateSharedControl } from "../../memory/control.ts";
 import {
   atomicsCompareExchange,
   atomicsLoad,
@@ -10,8 +10,8 @@ import {
   isSharedArrayBuffer,
   objectFreeze,
   sharedArrayBufferByteLength,
-} from "./intrinsics.ts";
-import { ProcessErrno, ProcessError } from "./types.ts";
+} from "../intrinsics.ts";
+import { ProcessErrno, ProcessError } from "../types.ts";
 
 /**
  * One fixed, non-growable lane per guest image (one per thread): a synchronous request from

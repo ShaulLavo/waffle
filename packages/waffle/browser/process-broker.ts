@@ -30,7 +30,7 @@ import {
 } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
-import { WorkerExecutableAccess } from "../proc/worker-access.js";
+import { WorkerExecutableAccess } from "../proc/owner/access.js";
 import { directoryProcesses } from "../proc/directory.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
@@ -250,10 +250,7 @@ export class BrowserProcessBroker {
     });
     this.admission = new SenderAdmission(this.transport, this.commands, options, {
       suspended: () => this.suspended,
-      keepsDirectory: (directory) =>
-        Array.from(this.rootDirectories.transports()).some(
-          (root) => workerProcessDirectoryId(root) === directory,
-        ),
+      keepsDirectory: (directory) => this.rootDirectories.keepsDirectory(directory),
       accessFor: (pid) => this.images.accessFor(pid) ?? this.accesses,
       revoke: (pid, directory) => this.revokeRuntimeProcess(pid, directory),
       discardCodec: () => this.descriptors.discard(),

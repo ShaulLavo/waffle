@@ -52,7 +52,7 @@ const PROCESS_PARENT = PROCESS_ID + 1;
 const PROCESS_KIND = PROCESS_ID + 2;
 const IMAGE_ADMISSION = PROCESS_ID + 3;
 // POSIX membership: logical pids of the process group and session leaders. Zero until the
-// page owner's reservation turn fixes them; only the owner writes them (proc/process-groups.ts).
+// page owner's reservation turn fixes them; only the owner writes them (proc/owner/groups.ts).
 const PROCESS_PGID = PROCESS_ID + 4;
 const PROCESS_SID = PROCESS_ID + 5;
 const PROCESS_WORDS = PROCESS_ID + 6;

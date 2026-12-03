@@ -1,15 +1,15 @@
-import { controlLoad, controlStore } from "./control.js";
+import { controlLoad, controlStore } from "../control.js";
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
   directoryState,
   isCollectedProcess,
   type DirectoryHandle,
-} from "./directory.js";
-import { readOutcome } from "./outcome.js";
-import { OwnerRequest, OwnerSpawnFlags, type OwnerClaim } from "./owner-request.js";
-import { ProcessErrno, ProcessError, checkedKillSignal } from "./types.js";
-import { arrayAppend, MapConstructor, mapForEach, mapGet, mapSet } from "./intrinsics.ts";
+} from "../directory.js";
+import { readOutcome } from "../outcome.js";
+import { OwnerRequest, OwnerSpawnFlags, type OwnerClaim } from "./request.js";
+import { ProcessErrno, ProcessError, checkedKillSignal } from "../types.js";
+import { arrayAppend, MapConstructor, mapForEach, mapGet, mapSet } from "../intrinsics.ts";
 
 /**
  * POSIX process groups and sessions, owned by the page. Every write to a row's pgid and sid

@@ -32,8 +32,8 @@ import { spawnError, startFailure } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { controlCas, controlLoad, controlStore, controlWait } from "./control.js";
-import { OwnerRequest, OwnerRequestLane, OwnerSpawnFlags } from "./owner-request.js";
-import { serveGroupRequest } from "./process-groups.js";
+import { OwnerRequest, OwnerRequestLane, OwnerSpawnFlags } from "./owner/request.js";
+import { serveGroupRequest } from "./owner/groups.js";
 import {
   createDirectory,
   beginDirectoryAdmission,
@@ -195,7 +195,7 @@ export type WorkerProcessMessage =
       request: WorkerAccessRequest;
     }
   | {
-      /** One synchronous owner turn; see proc/owner-request.ts. */
+      /** One synchronous owner turn; see proc/owner/request.ts. */
       type: "runtime-proc";
       operation: "request";
       transport: WorkerProcessTransport;

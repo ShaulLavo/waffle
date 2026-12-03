@@ -10,7 +10,7 @@ import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { requestSignal } from "../../proc/signals.js";
 import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
-import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/worker-access.js";
+import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/owner/access.js";
 import { rejectOwnerRequest, type WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   confirmWorkerProcessJob,

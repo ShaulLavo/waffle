@@ -3,7 +3,7 @@ import { DescriptorTable } from "../core/descriptors";
 import { controlLoad, controlStore } from "../proc/control";
 import { directorySlots } from "../proc/directory";
 import { readOutcome } from "../proc/outcome";
-import { OwnerRequest, OwnerRequestLane } from "../proc/owner-request";
+import { OwnerRequest, OwnerRequestLane } from "../proc/owner/request";
 import { SIGNAL_PENDING, SignalDisposition, setSignalDisposition } from "../proc/signals";
 import { ProcessErrno, type SpawnRequest } from "../proc/types";
 import { WorkerProcessBroker } from "../proc/worker-broker";

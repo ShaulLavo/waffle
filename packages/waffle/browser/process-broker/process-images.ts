@@ -30,7 +30,7 @@ import {
 import { createNotificationBridge, type NotificationBridge } from "../notification-relay.js";
 import { type RuntimeHostIdentity } from "../process-context.js";
 import { type MemberLease } from "../../group/state.js";
-import { WorkerExecutableAccess } from "../../proc/worker-access.js";
+import { WorkerExecutableAccess } from "../../proc/owner/access.js";
 import {
   directoryAdmissionVersion,
   commitDirectoryAdmission,
