@@ -385,18 +385,35 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     expect(await errnoOf(release)).toBe(Errno.EIO);
   });
 
-  test("a sync for a rolled-back mutation fails even after later mutations", async () => {
+  test("a rollback leaves the durable watermark at the last surviving mutation", async () => {
     const disk = new HeldBarrierDisk();
     const { driver, root } = await mount(disk);
     await writeText(root, "a.txt", "a1");
-    const lost = driver.currentMutationSeq();
+    const kept = (await driver.sync(0n)).throughMutation;
+    await writeText(root, "b.txt", "b1");
     disk.faults.shortWriteNext = true;
     expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
-    await writeText(root, "b.txt", "b1");
-    expect(driver.currentMutationSeq()).toBeGreaterThan(lost);
-    expect(await errnoOf(driver.sync(lost))).toBe(Errno.EIO);
-    const kept = await driver.sync(driver.currentMutationSeq());
-    expect(kept.throughMutation).toBe(driver.currentMutationSeq());
+    expect(driver.currentMutationSeq()).toBe(kept);
+    await driver.rotateFallbackSlot();
+    expect((await driver.sync(BigInt(Number.MAX_SAFE_INTEGER))).throughMutation).toBe(kept);
+  });
+
+  test("release covers a mutation admitted while an earlier freeze was writing", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holdingWrites = true;
+    const first = driver.sync(0n);
+    await disk.writeHeld();
+    const mkdir = root.mkdir("later", { mode: 0o755 });
+    await drainMicrotasks();
+    const release = driver.release();
+    disk.releaseWrites();
+    await first;
+    await mkdir;
+    await release;
+    const reopened = await mount(disk.cloneAfterCrash(), false);
+    expect((await reopened.root.stat("later")).kind).toBe("directory");
   });
 
   test("a waiting sync returns the exact commit that contains its epoch", async () => {

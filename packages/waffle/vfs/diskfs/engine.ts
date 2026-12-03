@@ -155,6 +155,8 @@ interface CommittedSnapshot {
  * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
  */
 interface Epoch {
+  /** Set when the epoch rolls back or its barrier fails; its outcome has rejected. */
+  discarded: boolean;
   readonly outcome: Promise<CommitReceipt>;
   readonly resolve: (receipt: CommitReceipt) => void;
   readonly reject: (error: unknown) => void;
@@ -169,7 +171,7 @@ function openEpoch(): Epoch {
   });
   // A rolled-back epoch nobody synced is not an unhandled failure.
   outcome.catch(() => undefined);
-  return { outcome, resolve, reject };
+  return { discarded: false, outcome, resolve, reject };
 }
 
 /** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
@@ -181,7 +183,7 @@ interface CommitBarrier {
 type SyncStep =
   | { readonly kind: "done"; readonly receipt: CommitReceipt }
   | { readonly kind: "join"; readonly epoch: Epoch }
-  | { readonly kind: "wait"; readonly barrier: CommitBarrier };
+  | { readonly kind: "wait"; readonly barrier: CommitBarrier; readonly target: Epoch };
 
 /**
  * Persistent CoW B+tree diskfs driver (Storage 1A — Spec Sections 6, 7, 15).
@@ -216,12 +218,6 @@ export class DiskfsDriver implements FilesystemDriver {
   /** A barrier failed after mutations ran on top of its prefix; the next chain turn rolls back. */
   private faultRollbackPending = false;
   private working = openEpoch();
-  /**
-   * Mutation sequence ranges `(after, through]` that rolled back. Sequence numbers are never
-   * reused, so a sync for one of them fails instead of matching a later mutation.
-   */
-  private readonly discardedMutations: Array<{ readonly after: bigint; readonly through: bigint }> =
-    [];
   /** Set when release starts: new operations are refused so the final flush covers every ack. */
   private closing = false;
   /** Every PBN allocated in the current uncommitted epoch (protects flushed-to-disk RevisionReader pins on rollback). */
@@ -498,7 +494,7 @@ export class DiskfsDriver implements FilesystemDriver {
    * root barrier off the chain, so mutations keep running while storage flushes. Resolves only
    * once a barrier covering every mutation applied before this call reached the chain has landed.
    */
-  async sync(throughMutation: bigint): Promise<CommitReceipt> {
+  async sync(_throughMutation: bigint): Promise<CommitReceipt> {
     this.assertSyncable();
     if (this.readOnlyDriver) {
       return {
@@ -508,41 +504,39 @@ export class DiskfsDriver implements FilesystemDriver {
         throughMutation: this.mutationSeq,
       };
     }
-    this.assertMutationKept(throughMutation);
-    // Everything acknowledged before this call is in this epoch or an earlier one.
-    const epoch = this.working;
+    // Writes acknowledged before this call are in this epoch or an earlier one.
+    const callEpoch = this.working;
+    let target: Epoch | undefined;
     for (;;) {
-      const step = await this.runSerializedCommit(() => this.syncStep(epoch));
+      const pending = target;
+      const step = await this.runSerializedCommit(() => this.syncStep(callEpoch, pending));
       if (step.kind === "done") return step.receipt;
       if (step.kind === "join") return this.awaitEpoch(step.epoch);
+      target = step.target;
       await step.barrier.epoch.outcome.catch(() => undefined);
     }
   }
 
   /**
-   * One chain turn of `sync()`. A frozen or discarded epoch settles on its own; a dirty working
-   * epoch freezes, after the barrier in flight (only one is in flight, so roots stay in order).
+   * One chain turn of `sync()`. The first turn picks the target after every earlier chain turn
+   * ran: the dirty working epoch, else the epoch in flight. A frozen target settles on its own; a
+   * working one freezes after the barrier in flight (only one is in flight, so roots stay in
+   * order). A sync whose call-time epoch rolled back fails, whatever came after it.
    */
-  private async syncStep(epoch: Epoch): Promise<SyncStep> {
+  private async syncStep(callEpoch: Epoch, pending: Epoch | undefined): Promise<SyncStep> {
     this.rollbackIfFaulted();
-    if (epoch !== this.working) return { kind: "join", epoch };
+    if (callEpoch.discarded) return { kind: "join", epoch: callEpoch };
     this.assertSyncable();
-    const inFlight = this.barrier;
-    if (this.dirty && inFlight) return { kind: "wait", barrier: inFlight };
-    if (this.dirty) return { kind: "join", epoch: (await this.freezeCommit()).epoch };
-    if (inFlight) return { kind: "join", epoch: inFlight.epoch };
-    return { kind: "done", receipt: this.durableReceipt() };
+    const target = pending ?? this.syncTarget();
+    if (!target) return { kind: "done", receipt: this.durableReceipt() };
+    if (target !== this.working) return { kind: "join", epoch: target };
+    if (this.barrier) return { kind: "wait", barrier: this.barrier, target };
+    return { kind: "join", epoch: (await this.freezeCommit()).epoch };
   }
 
-  private assertMutationKept(throughMutation: bigint): void {
-    for (const range of this.discardedMutations) {
-      if (throughMutation > range.after && throughMutation <= range.through) {
-        throw new VfsErrnoError(
-          Errno.EIO,
-          "Commit failed; the writes this sync covers rolled back",
-        );
-      }
-    }
+  private syncTarget(): Epoch | undefined {
+    if (this.dirty) return this.working;
+    return this.barrier?.epoch;
   }
 
   private assertSyncable(): void {
@@ -1014,9 +1008,12 @@ export class DiskfsDriver implements FilesystemDriver {
     this.assertWritable();
   }
 
-  /** Resolves once no root barrier is in flight, whatever its outcome. */
+  /**
+   * Resolves once the barrier in flight settles, whatever its outcome. Callers hold the chain, so
+   * no other barrier can start meanwhile.
+   */
   private async whenBarrierSettled(): Promise<void> {
-    while (this.barrier) await this.barrier.epoch.outcome.catch(() => undefined);
+    if (this.barrier) await this.barrier.epoch.outcome.catch(() => undefined);
   }
 
   /**
@@ -1142,11 +1139,12 @@ export class DiskfsDriver implements FilesystemDriver {
   private rollbackToCommitted(): void {
     this.syncDiskFault();
     const snap = this.committed;
-    this.discardWorkingEpoch(snap.mutationSeq);
+    this.discardWorkingEpoch();
     this.activeSlot = snap.activeSlot;
     this.commitSequence = snap.commitSequence;
     this.nextIno = snap.nextIno;
     this.nextIncarnation = snap.nextIncarnation;
+    this.mutationSeq = snap.mutationSeq;
     this.ownerEpoch = snap.ownerEpoch;
     this.restoreAllocator(snap.allocator);
     if (this.revisions.size === 0) this.epochAllocatedPbns.clear();
@@ -1167,17 +1165,15 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   /**
-   * Every epoch that has not landed is discarded: syncs that need it fail, its sequence numbers
-   * are retired, and a failed frozen epoch's allocations return to rollback ownership.
+   * Every epoch that has not landed is discarded: syncs that need it fail, and a failed frozen
+   * epoch's allocations return to rollback ownership.
    */
-  private discardWorkingEpoch(committedMutationSeq: bigint): void {
+  private discardWorkingEpoch(): void {
+    this.working.discarded = true;
     this.working.reject(
       new VfsErrnoError(Errno.EIO, "Commit failed; the writes this sync covers rolled back"),
     );
     this.working = openEpoch();
-    if (this.mutationSeq > committedMutationSeq) {
-      this.discardedMutations.push({ after: committedMutationSeq, through: this.mutationSeq });
-    }
     for (const pbn of this.frozenAllocatedPbns) this.epochAllocatedPbns.add(pbn);
     this.frozenAllocatedPbns = new Set();
   }
@@ -1504,6 +1500,7 @@ export class DiskfsDriver implements FilesystemDriver {
       this.publicationFaulted = true;
       this.faultRollbackPending = true;
       this.barrier = undefined;
+      barrier.epoch.discarded = true;
       barrier.epoch.reject(err);
       return;
     }
