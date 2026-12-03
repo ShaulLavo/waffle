@@ -85,7 +85,8 @@ pub struct StreamEvent {
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
-    /// The relay close code minus 4000 (WebTransport application code) for 4001 to 4004.
+    /// The code the relay ended the stream with: on WebSocket the close code minus 4000 for 4001
+    /// to 4004; on WebTransport the application code of its reset, 3 for a protocol violation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_code: Option<u16>,
 }
@@ -108,7 +109,25 @@ pub struct Budget {
     /// Log queue capacity in events and the bytes each may hold.
     pub log_events: u64,
     pub log_event_bytes: u64,
+    /// WebTransport connection leases (0 without the carrier) and the bytes each connection may
+    /// hold: its share of quinn's incoming queue, handshake state, the connection receive and send
+    /// windows and the datagram buffers.
+    pub quic_leases: u64,
+    pub quic_lease_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// A WebTransport certificate event: `started`, `rotated`, `rotation-failed`,
+/// `certificate-soon-expiring` or `certificate-expired`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointEvent {
+    pub result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    pub manual_action_required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -119,11 +138,15 @@ pub enum Event {
         listen: Endpoint,
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostics: Option<Endpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        webtransport: Option<Endpoint>,
     },
     Budget(Budget),
     Open(StreamEvent),
     Close(StreamEvent),
     Denied(Denied),
+    #[serde(rename = "webtransport-endpoint")]
+    WebTransport(EndpointEvent),
     /// Shutdown finished; listeners are closed.
     Stopped,
     LogDropped {
@@ -240,6 +263,7 @@ mod tests {
                 port: 4000,
             },
             diagnostics: None,
+            webtransport: None,
         });
         drop(logger);
         task.await.unwrap();
