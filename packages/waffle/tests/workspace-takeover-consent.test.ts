@@ -267,6 +267,7 @@ interface TwoMounts {
   readonly first: string;
   readonly second: string;
   readonly runtime: Runtime;
+  readonly kernel: KernelWorkerFake;
 }
 
 /** A runtime mounting two catalog workspaces, at `/` and `/second`. */
@@ -282,6 +283,7 @@ async function twoMountRuntime(
     api,
     first,
     second,
+    kernel,
     runtime: createRuntime({
       mounts: [
         { at: "/", type: "diskfs", workspace: first },
@@ -561,4 +563,71 @@ test("unmounting a requested workspace during its checkpoint still hands over it
   });
   expect(owner.runtime.filesystem.ownershipLost).toBe(true);
   expect(await readFrom(owner.api, owner.second, "last.txt")).toBe("last");
+});
+
+test("a declined takeover keeps a waiting mount cancellable, so the next takeover releases", async () => {
+  const api = createBrowserWorkspacesApi();
+  const leased = (await api.create({ name: "leased" })).id;
+  const blocker = await api.open(leased);
+  cleanup.push(() => blocker.close());
+  const answers: ("release" | "decline")[] = ["decline", "release"];
+  const owner = await owningRuntime(() => answers.shift()!, 1_000, "wait");
+  // This mount waits on the other session's lease from before either takeover.
+  const waiting = owner.runtime.mounts
+    .mount({ at: "/leased", type: "diskfs", workspace: leased, createMountPoint: true })
+    .then(
+      () => "mounted",
+      (error: unknown) => (error as { errno?: number }).errno ?? "failed",
+    );
+  const lease = `waffle-diskfs-lock-${leased}`;
+  const deadline = Date.now() + 5_000;
+  while (storage.locks.requested.filter((name) => name === lease).length < 2) {
+    if (Date.now() > deadline) throw new Error("the mount never waited on the lease");
+    await Bun.sleep(1);
+  }
+  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
+    status: "busy",
+    reason: "declined",
+  });
+  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toMatchObject({
+    status: "released",
+  });
+  expect(await waiting).toBe(Errno.ECANCELED);
+  expect(storage.locks.held(`waffle-diskfs-lock-${owner.id}`)).toBe(false);
+});
+
+test("a detached disk that closes while attaches settle still hands over its acknowledged commit", async () => {
+  const owner = await twoMountRuntime(async () => "release");
+  const { runtime, kernel } = owner;
+  await runtime.filesystem.writeFile("/second/kept.txt", "kept");
+  // An open root keeps the second disk after a detaching unmount.
+  const root = await runtime.filesystem.root("/second");
+  const mount = runtime.mounts
+    .list()
+    .find((info) => new TextDecoder().decode(info.at) === "/second");
+  await runtime.mounts.unmount(mount!.id, { detach: true });
+  // An unrelated mount is attaching when the takeover holds mounts.
+  const other = (await owner.api.create({ name: "other" })).id;
+  const held = holdAttach(kernel.kernel);
+  const mounting = runtime.mounts.mount({
+    at: "/other",
+    type: "diskfs",
+    workspace: other,
+    createMountPoint: true,
+  });
+  await held.attaching;
+  const takeover = owner.api.requestTakeover(owner.second, { timeoutMs: 10_000 });
+  const deadline = Date.now() + 5_000;
+  while (Reflect.get(kernel.kernel, "mountsHeld") !== true && Date.now() < deadline) {
+    await Bun.sleep(1);
+  }
+  // The detached disk closes, and frees its lease, before the retirement snapshots its disks.
+  await root.close();
+  const lease = `waffle-diskfs-lock-${owner.second}`;
+  while (storage.locks.held(lease) && Date.now() < deadline) await Bun.sleep(1);
+  held.resume();
+  expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
+  await mounting.catch(() => {});
+  expect(runtime.filesystem.ownershipLost).toBe(true);
+  expect(await readFrom(owner.api, owner.second, "kept.txt")).toBe("kept");
 });

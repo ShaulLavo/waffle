@@ -119,11 +119,17 @@ export class WorkspaceTakeover {
     return this.kernel.ownedDisks().some((disk) => disk.workspace === workspace);
   }
 
+  /**
+   * Called as the request is acknowledged, so the disk it was acknowledged for is kept: one that
+   * closes before the retirement commits still reports the final commit its release made.
+   */
   private async release(workspace: string): Promise<CommitReceipt> {
+    const acknowledged = this.kernel.ownedDisks().find((disk) => disk.workspace === workspace);
     this.retirement ??= this.retire(workspace);
     const receipt = (await this.retirement.receipts).get(workspace);
-    if (!receipt) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not open here`);
-    return receipt;
+    if (receipt) return receipt;
+    if (acknowledged) return lastCommitOf(acknowledged.driver);
+    throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not open here`);
   }
 
   /**
@@ -193,6 +199,32 @@ export class WorkspaceTakeover {
     const failures = await this.kernel.closeDisks();
     return { receipts, failures };
   }
+}
+
+/**
+ * Committed disks close, mounted ones (removed from `mounted` as each closes) and those a detached
+ * reference still holds: each driver's release drains its admitted work and closes the disk, then
+ * the transport closes. The loss is reported even when one fails to close: the runtime already
+ * gave its workspaces up. Takeover and disposal share this order.
+ */
+export async function closeDisks(
+  mounted: MountedDiskHandle[],
+  retiring: ReadonlyMap<MountedDiskHandle, Promise<void>>,
+): Promise<unknown[]> {
+  const failures: unknown[] = [];
+  const fail = (error: unknown) => failures.push(error);
+  // A failed release still closed its disk; closing the transport frees the workspace lock.
+  for (const disk of mounted.slice().reverse()) {
+    await disk.driver.release().catch(fail);
+    await disk.closeDisk().catch(fail);
+    const index = mounted.indexOf(disk);
+    if (index !== -1) mounted.splice(index, 1);
+  }
+  for (const [disk, retired] of Array.from(retiring)) {
+    await disk.driver.release().catch(fail);
+    await retired.catch(fail);
+  }
+  return failures;
 }
 
 /** A detached volume may already be released: its release committed what a successor finds. */

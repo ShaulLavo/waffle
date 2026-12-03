@@ -71,6 +71,7 @@ import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import {
   WorkspaceTakeover,
   askPageRelease,
+  closeDisks,
   settleBefore,
   type MountedDiskHandle,
 } from "./workspace-takeover.js";
@@ -837,7 +838,8 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
-    this.refuseWhileHeld();
+    // A takeover holding mounts refuses a new one before it waits on any workspace lock.
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
     // tombstones a row, so a removal can never land between the check and the open.
@@ -890,7 +892,7 @@ export class VfsKernelWorkerHost {
       }
       // A takeover holding mounts refuses one not attached yet, and waits for one attaching now.
       // An open that started before the hold stops short of attaching.
-      this.refuseWhileHeld();
+      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
       const mounted = { workspace, driver, closeDisk: opened.close };
       const attaching = this.attachDiskfs(spec, driver).then((info) => {
         this.mountedDisks.push(mounted);
@@ -913,10 +915,6 @@ export class VfsKernelWorkerHost {
       releaseLock?.();
       throw error;
     }
-  }
-
-  private refuseWhileHeld(): void {
-    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
   }
 
   private openCancelSignal(): AbortSignal {
@@ -1069,10 +1067,11 @@ export class VfsKernelWorkerHost {
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.mountsHeld = false;
-        this.takeoverLockWaits = new AbortController();
+        // Only a quiesce aborts the lock waits; a declined consent leaves waiting mounts on theirs.
+        if (this.takeoverLockWaits.signal.aborted) this.takeoverLockWaits = new AbortController();
         this.dispatcher.sealAdmission(false);
       },
-      closeDisks: () => this.closeDisks(),
+      closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
       reportLost: (message) => this.reportOwnerLost(message),
     });
   }
@@ -1087,29 +1086,6 @@ export class VfsKernelWorkerHost {
     // A startup the takeover cancelled settles before anything commits.
     if (!this.initialized) await this.initPromise?.catch(() => {});
     await this.joinAdmitted();
-  }
-
-  /**
-   * Committed disks close, mounted ones and those a detached reference still holds: each driver's
-   * release drains its admitted work and closes the disk, then the transport closes. The loss is
-   * reported even when one fails to close: the runtime already gave its workspaces up. Takeover
-   * and disposal share this order.
-   */
-  private async closeDisks(): Promise<unknown[]> {
-    const failures: unknown[] = [];
-    const fail = (error: unknown) => failures.push(error);
-    // A failed release still closed its disk; closing the transport frees the workspace lock.
-    for (const mounted of this.mountedDisks.slice().reverse()) {
-      await mounted.driver.release().catch(fail);
-      await mounted.closeDisk().catch(fail);
-      const index = this.mountedDisks.indexOf(mounted);
-      if (index !== -1) this.mountedDisks.splice(index, 1);
-    }
-    for (const [mounted, retired] of Array.from(this.retiringDisks)) {
-      await mounted.driver.release().catch(fail);
-      await retired.catch(fail);
-    }
-    return failures;
   }
 
   private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
@@ -1662,7 +1638,7 @@ export class VfsKernelWorkerHost {
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
-    failures.push(...(await this.closeDisks()));
+    failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)));
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();
     }
