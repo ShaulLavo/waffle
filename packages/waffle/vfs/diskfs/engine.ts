@@ -539,14 +539,7 @@ export class DiskfsDriver implements FilesystemDriver {
       return this.awaitEpoch(writeWatermark);
     }
     if (!writeWatermark) this.assertSyncable();
-    if (this.readOnlyDriver) {
-      return {
-        kind: "durable",
-        volume: this.volumeId,
-        commit: this.commitSequence,
-        throughMutation: this.mutationSeq,
-      };
-    }
+    if (this.readOnlyDriver) return this.durableReceipt();
     const rollbacksAtCall = this.rollbacks;
     let target: Epoch | undefined = writeWatermark && this.working;
     for (;;) {
