@@ -197,6 +197,30 @@ fn closed_with(error: SessionError) -> (u32, String) {
     }
 }
 
+/// How a closed session's close reached the client.
+#[derive(Debug, PartialEq)]
+enum Delivery {
+    /// The CLOSE_WEBTRANSPORT_SESSION capsule: the client's library then closes the QUIC
+    /// connection itself.
+    Capsule,
+    /// The relay's QUIC CONNECTION_CLOSE, with its QUIC code and reason.
+    QuicClose(u64, String),
+}
+
+/// Reads the delivery from the QUIC connection under the session, which the session's own close
+/// reason hides: the client decodes both to the same code and reason.
+fn delivery(session: &Session) -> Delivery {
+    let connection: &quinn::Connection = session;
+    match connection.close_reason() {
+        Some(quinn::ConnectionError::LocallyClosed) => Delivery::Capsule,
+        Some(quinn::ConnectionError::ApplicationClosed(close)) => Delivery::QuicClose(
+            close.error_code.into_inner(),
+            String::from_utf8_lossy(&close.reason).into(),
+        ),
+        other => panic!("the connection is not closed as expected: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_session_needs_the_exact_route() {
     let running = running(Limits::default()).await;
@@ -698,6 +722,7 @@ async fn the_hard_stop_still_closes_sessions_with_4() {
     let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
     let (code, reason) = closed_with(closed.expect("the session was never closed"));
     assert_eq!((code, reason.as_str()), (4, "shutdown"));
+    assert_eq!(delivery(&session), Delivery::Capsule);
 }
 
 /// A session closing at shutdown keeps its slot and lease, and its code 4, even when its close
@@ -735,7 +760,48 @@ async fn a_shutdown_close_that_outlasts_the_drain_keeps_code_4() {
     let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
     let (code, reason) = closed_with(closed.expect("the session was never closed"));
     assert_eq!((code, reason.as_str()), (4, "shutdown"));
+    // The capsule never arrived: the endpoint's fallback carried the code, as an HTTP/3 code.
+    let fallback = web_transport_quinn::proto::error_to_http3(4);
+    assert_eq!(
+        delivery(&session),
+        Delivery::QuicClose(fallback, "shutdown".into())
+    );
     stopping.await.unwrap();
+}
+
+/// The session's own close reaches the client as the capsule, not as the endpoint's fallback, even
+/// when nothing the client sends gets back. Every datagram is delayed 50 ms each way, and from the
+/// hard stop on every client datagram is lost: the relay's close task never hears the client's
+/// answer and ends at its own deadline, but the capsule has arrived.
+///
+/// The capsule itself is not lost here. The library bounds its close at three round trips (300 ms
+/// at this delay), and quinn's first retransmission comes later than that while the round-trip
+/// variance is high, so a lost capsule always ends in a QUIC close with the same code.
+#[tokio::test]
+async fn a_shutdown_close_reaches_the_client_as_the_capsule() {
+    let running = running(Limits::default()).await;
+    let proxy = proxy(running.address(), Duration::from_millis(50), usize::MAX).await;
+    let client = running.client();
+    let mut url = running.url.clone();
+    url.set_port(Some(proxy.address.port())).unwrap();
+    let request =
+        ConnectRequest::new(url).with_header(ORIGIN, HeaderValue::from_static(ORIGIN_ALLOWED));
+    let session = client.connect(request).await.unwrap();
+    until("the session is live", || {
+        running.relay.webtransport.active_sessions() == 1
+    })
+    .await;
+    proxy.budget.store(0, Ordering::SeqCst);
+    crate::server::stop(
+        &running.relay,
+        Some(running.endpoint.clone()),
+        Duration::ZERO,
+    )
+    .await;
+    let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
+    let (code, reason) = closed_with(closed.expect("the session was never closed"));
+    assert_eq!((code, reason.as_str()), (4, "shutdown"));
+    assert_eq!(delivery(&session), Delivery::Capsule);
 }
 
 /// A rotation that keeps failing is retried once a minute, not in a loop.
