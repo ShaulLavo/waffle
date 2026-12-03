@@ -29,8 +29,11 @@ export function createTcpRelay(
   let revoked = false;
   let budget: LifecycleBudget | undefined;
   let closing: Promise<void> | undefined;
-  const closeBudget = () =>
-    (budget ??= webtransport?.closeBudget() ?? new LifecycleBudget(() => performance.now()));
+  let closed = false;
+  const newBudget = () =>
+    webtransport?.closeBudget() ?? new LifecycleBudget(() => performance.now());
+  // Once closed, nothing is left under the old deadline: each later attempt bounds itself.
+  const closeBudget = () => (closed ? newBudget() : (budget ??= newBudget()));
   const revoke = () => {
     revoked = true;
     const remaining = closeBudget();
@@ -195,16 +198,28 @@ export function createTcpRelay(
       if (closing) return closing;
       revoke();
       webtransport?.revoke();
+      const carried = webtransport?.close() ?? Promise.resolve();
       const joined = Promise.all(
         Array.from(streams, (stream) => stream.done).concat(
           Array.from(denials),
-          webtransport?.close() ?? Promise.resolve(),
+          carried,
           new Promise<void>((resolve) => wss.close(() => resolve())),
         ),
       );
       closing = closeBudget()
         .cleanup(joined)
-        .then(() => {});
+        .then(
+          () => {
+            closed = true;
+          },
+          async (error: unknown) => {
+            // The carrier's attempt holds this deadline too. This one ends only when it has.
+            await carried.catch(() => {});
+            closing = undefined;
+            budget = undefined;
+            throw error;
+          },
+        );
       return closing;
     },
   };

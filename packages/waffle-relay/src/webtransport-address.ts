@@ -64,8 +64,7 @@ function parseAdvertised(
     if (bind.port === 0) return { hostname };
     return { url: webTransportUrl(hostname, bind.port), hostname };
   }
-  if (bind.port === 0)
-    throw new TypeError("WebTransport advertisedUrl requires a fixed bind port");
+  if (bind.port === 0) throw new TypeError("WebTransport advertisedUrl requires a fixed bind port");
   if (typeof value !== "string" && !(value instanceof URL))
     throw new TypeError("WebTransport advertisedUrl must be a URL");
   const serialized = typeof value === "string" ? value : value.href;
