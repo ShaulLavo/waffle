@@ -413,8 +413,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       controllerStopGate.resolve();
       // Retention follows the failed cleanup; the source's outcome follows the successor's
       // rollback. Neither orders the other, so wait for both.
-      while (service.memoryGroups()[0]?.retained !== 1 || !readOutcome(source.outcome))
-        await new Promise((resolve) => setTimeout(resolve, 1));
+      await settled(
+        () => service.memoryGroups()[0]?.retained === 1 && !!readOutcome(source.outcome),
+      );
       const exit = readOutcome(source.outcome);
       assert(exit);
       assert.equal(exit.kind, "exited");
@@ -600,4 +601,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     cleanup.createdWorkers = workers.length;
     cleanup.nativeReturns = stopped.size;
   }
+}
+
+/** Poll each millisecond until `check` holds; the control process's own timeout caps it. */
+async function settled(check: () => boolean): Promise<void> {
+  while (!check()) await new Promise((resolve) => setTimeout(resolve, 1));
 }

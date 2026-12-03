@@ -53,7 +53,8 @@ import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
-import { ExecRollbackError, type StagedSuccessor } from "./process-broker/contracts.js";
+import { ExecRollbackError } from "./exec-rollback.js";
+import type { StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {

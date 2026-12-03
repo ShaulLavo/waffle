@@ -5,7 +5,8 @@ import {
 } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { ExecRollbackError, type ProcessFilesystem, type StagedSuccessor } from "./contracts.js";
+import { ExecRollbackError } from "../exec-rollback.js";
+import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
 
 /**
