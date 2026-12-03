@@ -537,6 +537,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const procRoot = await vfs.openRoot("/proc", {}, caller42);
     // Rooted IDE walk refuses magic link /proc/self/exe with EACCES!
     await expectErrno(procRoot.stat("self/exe", { follow: true }), Errno.EACCES);
+    // A root that refuses every symlink refuses a magic link the same way, with ELOOP.
+    const strictProc = await vfs.openRoot("/proc", { symlinks: "reject" }, caller42);
+    await expectErrno(strictProc.stat("42/exe", { follow: true }), Errno.ELOOP);
 
     // Dead process invalidates new lookups
     alive = false;

@@ -22,6 +22,7 @@ import {
   type OpenOptions,
   type PathStat,
   type SyncResult,
+  type UnlinkOptions,
   type VolumeId,
   type WatchBatch,
 } from "../types.js";
@@ -1192,7 +1193,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     return this.runInStageIfActive(() => this.internals.inner.rename(from, to, options));
   }
 
-  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean> {
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean> {
     return this.runInStageIfActive(() => this.internals.inner.unlink(path, options));
   }
 
