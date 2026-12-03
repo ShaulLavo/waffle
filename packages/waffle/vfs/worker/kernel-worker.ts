@@ -5,11 +5,7 @@ import { DiskfsDriver } from "../diskfs/engine.js";
 import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
-import {
-  traverseMountedChildren,
-  validateRenameTrailingSlash,
-  type MountNode,
-} from "../engine-helpers.js";
+import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -38,7 +34,6 @@ import {
   type BytePath,
   type CallerContext,
   type CommitReceipt,
-  type DirectoryEntry,
   type EntryVersion,
   type InodeId,
   type MountInfo,
@@ -56,10 +51,9 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
+import { lookupPath, readlinkPath } from "./path-metadata.js";
 import {
   UnsupportedFormatError,
-  type Entry,
-  type EntryMetadata,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
@@ -542,13 +536,13 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true } };
       }
       case "lookup":
-        return ok(req.id, await this.lookupPath(req.path));
+        return ok(req.id, await lookupPath(this.engine, req.path));
       case "listFiles": {
         const files = await this.listFilesRecursive(req.path);
         return { response: { id: req.id, ok: true, result: files } };
       }
       case "readlink": {
-        const target = await this.readlinkPath(req.path);
+        const target = await readlinkPath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: target } };
       }
       case "resolvePath": {
@@ -1395,47 +1389,14 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async lookupPath(path: string): Promise<Entry | undefined> {
-    const raw = encodeBytePath(path);
-    let stat: PathStat;
-    try {
-      stat = await this.engine.statPath(raw, { follow: false });
-    } catch (err) {
-      if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
-        return undefined;
-      }
-      throw err;
-    }
-    if (stat.kind === "symlink") {
-      return { ...entryTimes(stat), kind: "symlink", target: await this.readlinkPath(path) };
-    }
-    if (stat.kind !== "directory") return leafMetadata(stat);
-    return this.lookupDirectory(raw);
-  }
-
-  private async lookupDirectory(raw: Uint8Array): Promise<Entry> {
-    const root = await this.engine.openRoot(raw, { binding: "inode" }, ROOT_CALLER);
-    try {
-      const dir = await root.stat(".");
-      const mount = this.engine.wasiOpsHost().getMount(root.mountId);
-      if (!mount) throw new VfsErrnoError(Errno.ESTALE, "Directory mount released");
-      const children = await lookupChildren(root, mount);
-      return { ...entryTimes(dir), kind: "dir", children };
-    } finally {
-      await root.close();
-    }
-  }
-
-  private async readdirPath(
-    path: string,
-  ): Promise<readonly { name: string; ino: bigint; kind: string }[]> {
+  private async readdirPath(path: string): Promise<readonly { name: string; kind: string }[]> {
     const root = await this.engine.openRoot(encodeBytePath(path), {}, ROOT_CALLER);
     const dec = new TextDecoder();
-    const out: { name: string; ino: bigint; kind: string }[] = [];
+    const out: { name: string; kind: string }[] = [];
     try {
       for await (const page of root.readdir(".", { pageEntries: 256 })) {
         for (const entry of page) {
-          out.push({ name: dec.decode(entry.name), ino: entry.ino, kind: entry.kind });
+          out.push({ name: dec.decode(entry.name), kind: entry.kind });
         }
       }
       return out;
@@ -1545,18 +1506,8 @@ export class VfsKernelWorkerHost {
     const parent = await canonical(path.slice(0, slash) || "/");
     const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
     if (stat.kind === "symlink")
-      return { path: resolved, kind: "symlink", target: await this.readlinkPath(resolved) };
+      return { path: resolved, kind: "symlink", target: await readlinkPath(this.engine, resolved) };
     return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
-  }
-
-  private async readlinkPath(path: string): Promise<string> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
-    try {
-      const bytes = await parent.parentRoot.readlink(parent.leaf);
-      return new TextDecoder().decode(bytes);
-    } finally {
-      await parent.parentRoot.close();
-    }
   }
 
   private async symlinkPath(target: string, path: string): Promise<void> {
@@ -1753,62 +1704,6 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   out.set(a, 0);
   out.set(b, a.byteLength);
   return out;
-}
-
-function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {
-  return {
-    ino: Number(stat.ino),
-    mtime: Number(stat.mtimeNs / 1_000_000n),
-    ctime: Number(stat.ctimeNs / 1_000_000n),
-  };
-}
-
-function leafMetadata(stat: Pick<PathStat, "kind" | "ino" | "mtimeNs" | "ctimeNs">) {
-  const times = entryTimes(stat);
-  if (stat.kind === "socket") return { ...times, kind: "socket" as const };
-  return { ...times, kind: "file" as const };
-}
-
-async function lookupChildren(root: VfsRootedFilesystem, mount: MountNode) {
-  const decoder = new TextDecoder();
-  const children = new Map<string, EntryMetadata>();
-  for await (const page of root.readdir(".", { pageEntries: 256 })) {
-    for (const entry of page) {
-      const metadata = await listedChildMetadata(mount, root.rootInode, entry, decoder);
-      if (metadata === undefined) continue;
-      // Preserve existing page keys. Only the raw dirent name identifies the child.
-      children.set(decoder.decode(entry.name), metadata);
-    }
-  }
-  return children;
-}
-
-async function listedChildMetadata(
-  mount: MountNode,
-  dir: InodeId,
-  entry: DirectoryEntry,
-  decoder: TextDecoder,
-): Promise<EntryMetadata | undefined> {
-  try {
-    // The directory snapshot holds raw names and inode IDs even after a rename or unlink.
-    const found = await mount.driver.lookup(ROOT_CALLER, dir, entry.name);
-    if (found?.inode.ino !== entry.ino) return undefined;
-    const target = await traverseMountedChildren(
-      mount,
-      found.inode,
-      found.entryVersion,
-      ROOT_CALLER,
-      false,
-    );
-    const { inode } = target;
-    if (inode.kind === "directory") return { ...entryTimes(inode), kind: "dir" };
-    if (inode.kind !== "symlink") return leafMetadata(inode);
-    const link = await target.mount.driver.readlink(ROOT_CALLER, inode.ino);
-    return { ...entryTimes(inode), kind: "symlink", target: decoder.decode(link.target) };
-  } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-    throw err;
-  }
 }
 
 function ok(id: number, result?: unknown): HandledRequest {

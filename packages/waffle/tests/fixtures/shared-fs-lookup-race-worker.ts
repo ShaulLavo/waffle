@@ -1,7 +1,8 @@
 import { TmpfsDriver } from "../../vfs/tmpfs.js";
 import { installVfsKernelWorker } from "../../vfs/worker/kernel-worker.js";
 
-const host = installVfsKernelWorker(self);
+const scope = self as unknown as Parameters<typeof installVfsKernelWorker>[0];
+const host = installVfsKernelWorker(scope);
 const readDirectory = TmpfsDriver.prototype.readDirectory;
 const decoder = new TextDecoder();
 let renamed = false;
