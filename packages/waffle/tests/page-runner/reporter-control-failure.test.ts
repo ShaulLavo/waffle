@@ -161,6 +161,26 @@ const failures = {
   gone: { failure: heartbeatFailed, error: "", phase: "transport", status: null },
 } as const;
 
+// A heartbeat failure names the rejection and how long the request ran, and the abort reason keeps
+// the original rejection as its cause. An invalid reply is its own complete diagnosis.
+function expectFailure(
+  reporter: OrderedReporter<Body>,
+  expected: (typeof failures)[keyof typeof failures],
+): void {
+  const reason: unknown = reporter.signal.reason;
+  if (expected.failure === invalidReply) {
+    expect(reporter.observation.failure).toBe(invalidReply);
+    return;
+  }
+  expect(reporter.observation.failure).toMatch(
+    new RegExp(`^${heartbeatFailed} after \\d+ ms: ${expected.error}`),
+  );
+  expect(reason).toBeInstanceOf(Error);
+  expect((reason as Error).message).toBe(reporter.observation.failure);
+  expect((reason as Error).cause).toBeDefined();
+  expect(String((reason as Error).cause)).toContain(expected.error);
+}
+
 for (const [mode, expected] of Object.entries(failures) as [
   keyof typeof failures,
   (typeof failures)[keyof typeof failures],
@@ -180,7 +200,7 @@ for (const [mode, expected] of Object.entries(failures) as [
       }
       await within(failed, `${mode} heartbeat failure`);
       await within(reporter.stop(), `${mode} reporter stop`);
-      expect(reporter.observation.failure).toBe(expected.failure);
+      expectFailure(reporter, expected);
       expect(reporter.observation.controlFailure).toMatchObject({
         run: "control-run",
         doc: reporter.observation.doc,
@@ -234,6 +254,7 @@ test("a healthy heartbeat and collector cancellation do not fabricate a request 
         run: reporter.run,
         doc: reporter.observation.doc,
         failure: null,
+        detail: null,
       }),
     };
     expect(await reporter.control("/heartbeat", init)).toEqual({ kind: "live", retire: false });
@@ -257,4 +278,27 @@ test("diagnostic formatting cannot replace the original control rejection", asyn
   });
   await expect(reporter.control("/heartbeat", { method: "POST" })).rejects.toBe(rejected);
   expect(reporter.controlsPending).toBe(0);
+});
+
+test("the heartbeat after a failed one tells the host why the page stopped reporting", async () => {
+  const bodies: unknown[] = [];
+  const second = Promise.withResolvers<void>();
+  const post = async (_url: string, init: RequestInit): Promise<Response> => {
+    bodies.push(JSON.parse(String(init.body)));
+    if (bodies.length === 1) throw new DOMException("signal timed out", "TimeoutError");
+    second.resolve();
+    return Response.json({ kind: "cancelled" });
+  };
+  const reporter = new OrderedReporter<Body>("control-run", post, 10_000, {}, 60_000);
+  try {
+    reporter.startHeartbeat(5);
+    await within(second.promise, "heartbeat after the failed one");
+  } finally {
+    await within(reporter.stop(), "detail reporter stop");
+  }
+  expect(reporter.observation.failure).toMatch(
+    /^Collector heartbeat failed after \d+ ms: TimeoutError: signal timed out$/,
+  );
+  expect(bodies[0]).toMatchObject({ failure: null, detail: null });
+  expect(bodies[1]).toMatchObject({ failure: "cancelled", detail: reporter.observation.failure });
 });

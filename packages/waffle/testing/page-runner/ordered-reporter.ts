@@ -6,7 +6,12 @@ import {
   type ReportIdentity,
 } from "./report-chunks.js";
 import { formatHostError, heartbeatBudgetMs, record, resultByteLimit } from "./protocol.js";
-import { hostReply, type HostReply, type ReportingFailure } from "./report-control.js";
+import {
+  hostReply,
+  reportingDetailLimit,
+  type HostReply,
+  type ReportingFailure,
+} from "./report-control.js";
 type ControlFailure = {
   run: string;
   doc: string;
@@ -63,14 +68,14 @@ export class OrderedReporter<B extends object> {
   get signal(): AbortSignal {
     return this.admission.signal;
   }
-  closeAdmission(category: ReportingFailure, detail: string): void {
+  closeAdmission(category: ReportingFailure, detail: string, cause?: unknown): void {
     this.failureCategory ??= category;
     this.observation.failure ??= detail;
-    if (!this.signal.aborted) this.admission.abort(new Error(detail));
+    if (!this.signal.aborted) this.admission.abort(new Error(detail, { cause }));
   }
-  cancelDelivery(detail: string): void {
-    this.closeAdmission("cancelled", detail);
-    if (!this.delivery.signal.aborted) this.delivery.abort(new Error(detail));
+  cancelDelivery(detail: string, cause?: unknown): void {
+    this.closeAdmission("cancelled", detail, cause);
+    if (!this.delivery.signal.aborted) this.delivery.abort(new Error(detail, { cause }));
   }
   private queuedBytes = 0;
   private sequence = 0;
@@ -236,6 +241,7 @@ export class OrderedReporter<B extends object> {
     }, interval);
   }
   private async heartbeat(): Promise<void> {
+    const started = this.clock.now();
     try {
       await this.control("/heartbeat", {
         method: "POST",
@@ -245,10 +251,16 @@ export class OrderedReporter<B extends object> {
           doc: this.observation.doc,
           ...this.identity,
           failure: this.failureCategory,
+          detail: this.observation.failure?.slice(0, reportingDetailLimit) ?? null,
         }),
       });
-    } catch {
-      this.cancelDelivery("Collector heartbeat failed");
+    } catch (error) {
+      // Keep the rejection: a deadline that expired and a host that refused look alike otherwise.
+      const elapsed = Math.round(this.clock.now() - started);
+      this.cancelDelivery(
+        `Collector heartbeat failed after ${elapsed} ms: ${controlError(error)}`,
+        error,
+      );
     } finally {
       this.heartbeatBusy = false;
     }
