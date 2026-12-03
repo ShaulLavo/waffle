@@ -1,3 +1,4 @@
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import {
   commandExecTransfer,
   commandTransferFailed,
@@ -113,6 +114,8 @@ export interface WorkerDescriptorCodec {
 }
 export interface WorkerProcessTransport {
   readonly kind: "directory";
+  /** The Worker image's claim word on a bootstrap's own transport; see bootstrap-claim. */
+  readonly bootstrapClaim?: SharedArrayBuffer;
   readonly generation: number;
   readonly commandTransfer?: SharedArrayBuffer;
   directory: SharedArrayBuffer;
@@ -133,6 +136,7 @@ export interface WorkerProcessTransport {
 export function workerProcessPipeRegistry(
   transport: WorkerProcessTransport,
 ): PipePublicationRegistryHandle {
+  requireBootstrapClaim(transport);
   const data = transport.data;
   if (!data || typeof data !== "object" || !("pipeRegistry" in data))
     throw new TypeError("Worker bootstrap requires the admitted root pipe registry");
@@ -1121,6 +1125,7 @@ export class WorkerProcessClient {
 
 /** Validate every child binding before importing or replacing a descriptor. */
 function validateWorkerBindings(transport: WorkerProcessTransport): void {
+  requireBootstrapClaim(transport);
   const targets = new SetConstructor<number>();
   for (let index = 0; index < transport.bindings.length; index++) {
     const binding = transport.bindings[index]!;

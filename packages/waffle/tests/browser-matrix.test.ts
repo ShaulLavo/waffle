@@ -18,6 +18,7 @@ const runners = [
   "stop-order",
   "wait-async",
   "process-start",
+  "fast-exit",
   "interrupt-symbols",
   "gpu",
 ];
@@ -476,7 +477,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(47);
+  expect(full.commands).toHaveLength(49);
   const deleteRunner = "tests/workspace-delete-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(deleteRunner))).toEqual([
     JSON.stringify([deleteRunner, "chromium", "firefox"]),

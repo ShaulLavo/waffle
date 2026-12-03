@@ -1,4 +1,5 @@
 import { OpenDescription } from "../core/descriptors.js";
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { isInstance } from "./intrinsics.ts";
 import {
   PipeController,
@@ -67,6 +68,10 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       if (isWorkerPtyDescriptorToken(token)) {
         if (token.read.pid !== pid || token.write.pid !== pid)
           throw new TypeError("pty descriptor belongs to another process");
+        // A retired image's token reaches neither the relay owner nor the pipe.
+        requireBootstrapClaim(token);
+        requireBootstrapClaim(token.read);
+        requireBootstrapClaim(token.write);
         options.onPipe?.(token.read);
         options.onPipe?.(token.write);
         const endpoint = attachPtyEndpoint(token, options);
@@ -78,6 +83,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       }
       if (token.endpoint.pid !== pid)
         throw new TypeError("pipe descriptor belongs to another process");
+      requireBootstrapClaim(token.endpoint);
       options.onPipe?.(token.endpoint);
       const endpoint = attachPipeEndpoint(token.endpoint, options);
       return new OpenDescription(endpoint, () => endpoint.close());
@@ -237,6 +243,8 @@ export class WorkerPipeBroker {
   }
   attach(handle: PipeEndpointHandle): PipeController {
     if (this.disposed) throw new Error("worker pipe broker is disposed");
+    // A cached controller must not stand in for a retired image's handle to the same pipe.
+    requireBootstrapClaim(handle);
     const existing = this.controllers.get(handle.id);
     if (existing) return existing;
     // Register before starting: an already-closed delayed announcement can synchronously
