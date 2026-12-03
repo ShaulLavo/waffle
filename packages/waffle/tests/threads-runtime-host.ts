@@ -41,8 +41,8 @@ export function createThreadRuntime(
 }
 
 /**
- * Adopts a runtime root whose client moves pipe descriptors out of `descriptors` and disposes them
- * on stop. Spawn notices queue in `notices` until the caller forwards them to `runtimeMessage`.
+ * Adopts a runtime root whose client lets children inherit pipe descriptors from `descriptors`
+ * (the parent keeps its fd, so later spawns can inherit it again) and disposes them on stop. Spawn notices queue in `notices` until the caller forwards them to `runtimeMessage`.
  */
 export async function adoptPipeRuntimeRoot(runtime: Runtime, descriptors: DescriptorTable) {
   const service = await runtime.processes();
