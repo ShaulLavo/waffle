@@ -11,6 +11,7 @@ import { expectClean, onTeardown, row, type RowContext } from "../support/rows.t
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import {
+  digestAfterFin,
   echo,
   paused,
   push,
@@ -226,6 +227,49 @@ row(
     await clean(page, server, [destination]);
     await server.stop();
   },
+);
+
+row(
+  "g1.wt.drain-expiry",
+  "both FINs with credit withheld: the drain deadline resets the stream as a relay limit",
+  async (context) => {
+    const destination = await target(digestAfterFin);
+    const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
+    context.carrier("webtransport");
+    // Manual credit: the target's digest reply is never credited, so the close cannot complete.
+    const id = await opened(page, { ...stream(server, token), credit: "manual", text: true });
+    await page.writeText(id, "abc");
+    await page.fin(id);
+    await page.until(id, "s.peerFin", 5000);
+    const status = await page.until(id, "s.end", 15_000);
+    context.evidence("end", status.end);
+    const close = await closeLog(server);
+    if (!context.divergence) {
+      expectReset(status.end, 3);
+      expect(close).toMatchObject({
+        reason: "drain-expired",
+        resetCode: 3,
+        carrier: "webtransport",
+      });
+      await clean(page, server, [destination]);
+      await server.stop();
+      return;
+    }
+    // Recorded TypeScript result: the wire reset is code 1 (target reset), while the log names
+    // carrier loss with reset code 3. As on WebSocket the admission may be left unreleased; record
+    // which one this run saw.
+    expectReset(status.end, 1);
+    expect(close).toMatchObject({ reason: "carrier-loss", resetCode: 3, carrier: "webtransport" });
+    await Bun.sleep(500);
+    const leaked = (await server.diagnostics()).activeStreams !== 0;
+    context.evidence("admissionLeaked", leaked);
+    await destination.settled(1);
+    await page.closeSessions();
+    // The leaked admission leaves relay.close() with unsettled cleanup, so the graceful stop exits 1
+    // exactly when it leaked. The stop still checks every port.
+    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
+  },
+  30_000,
 );
 
 row(
@@ -710,6 +754,69 @@ row(
   60_000,
 );
 
+/**
+ * Chromium rejects createBidirectionalStream when the peer's stream limit is used up. Firefox waits
+ * for more stream credit, as the WebTransport spec says, so with the TypeScript server's 63 usable
+ * streams the 64th open never settles while the other 63 stay open.
+ */
+const creditWaits = engine === "firefox";
+
+type Admitted = { id: number; seed: number; size: number };
+
+function admittedStream(open: WtOpen, seed: number, i: number): Admitted[] {
+  if (!open.ok || open.id === undefined) return [];
+  return [{ id: open.id, seed, size: 64 * 1024 + i }];
+}
+
+async function expectIntact(page: WtPage, admitted: readonly Admitted[]) {
+  const ends = await Promise.all(
+    admitted.map(async ({ id, seed, size }) => {
+      await page.write(id, seed, size);
+      await page.fin(id);
+      const status = await page.until(id, "s.end", 30_000);
+      return { received: status.received - size, mismatch: status.mismatch, end: status.end };
+    }),
+  );
+  expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
+}
+
+/**
+ * The TypeScript divergence under Firefox: 63 opens are admitted, the 64th waits for stream credit
+ * without reaching the server, and it opens and completes once the other 63 have ended.
+ */
+async function waitsForCredit(
+  context: RowContext,
+  page: WtPage,
+  destination: Target,
+  pending: readonly Promise<WtOpen>[],
+  seeds: readonly number[],
+) {
+  const settled: (WtOpen | undefined)[] = pending.map(() => undefined);
+  let count = 0;
+  let reached63: () => void = () => {};
+  const sixtyThree = new Promise<void>((resolve) => (reached63 = resolve));
+  pending.forEach((open, i) =>
+    open.then((result) => {
+      settled[i] = result;
+      count += 1;
+      if (count === 63) reached63();
+    }),
+  );
+  await sixtyThree;
+  const waiting = settled.flatMap((open, i) => (open ? [] : [i]));
+  context.evidence("waiting", waiting);
+  expect(waiting).toHaveLength(1);
+  const first = settled.flatMap((open, i) => (open ? admittedStream(open, seeds[i]!, i) : []));
+  expect(first).toHaveLength(63);
+  expect(destination.accepted).toHaveLength(63);
+  await expectIntact(page, first);
+  const last = waiting[0]!;
+  const late = admittedStream(await pending[last]!, seeds[last]!, last);
+  expect(late).toHaveLength(1);
+  expect(destination.accepted).toHaveLength(64);
+  await expectIntact(page, late);
+}
+
 row(
   "g5.wt.concurrency-64",
   "64 admitted streams doing I/O on one WebTransport session",
@@ -722,20 +829,23 @@ row(
     context.carrier("webtransport");
     const seeds = Array.from({ length: 64 }, () => newSeed());
     // Admission barrier: every stream is created and answered before any stream writes data.
-    const opens = await Promise.all(
-      seeds.map((seed) => page.open({ ...stream(server, token), session: "shared", seed })),
+    const pending = seeds.map((seed) =>
+      page.open({ ...stream(server, token), session: "shared", seed }),
     );
+    if (context.divergence && creditWaits) {
+      await waitsForCredit(context, page, destination, pending, seeds);
+      await clean(page, server, [destination], 20_000);
+      await server.stop();
+      return;
+    }
+    const opens = await Promise.all(pending);
     const refused = opens.flatMap((open, i) => (open.ok ? [] : [{ i, code: open.code }]));
     context.evidence("refused", refused);
     context.evidence(
       "errors",
       opens.flatMap((open) => (open.error ? [open.error] : [])),
     );
-    const admitted = opens.flatMap((open, i) =>
-      open.ok && open.id !== undefined
-        ? [{ id: open.id, seed: seeds[i]!, size: 64 * 1024 + i }]
-        : [],
-    );
+    const admitted = opens.flatMap((open, i) => admittedStream(open, seeds[i]!, i));
     if (context.divergence) {
       // Recorded TypeScript result: exactly one stream is never created; the server refuses none.
       expect(refused).toHaveLength(1);
@@ -745,15 +855,7 @@ row(
     }
     expect(destination.accepted).toHaveLength(admitted.length);
     // Every admitted stream then completes its I/O intact.
-    const ends = await Promise.all(
-      admitted.map(async ({ id, seed, size }) => {
-        await page.write(id, seed, size);
-        await page.fin(id);
-        const status = await page.until(id, "s.end", 30_000);
-        return { received: status.received - size, mismatch: status.mismatch, end: status.end };
-      }),
-    );
-    expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
+    await expectIntact(page, admitted);
     await clean(page, server, [destination], 20_000);
     await server.stop();
   },

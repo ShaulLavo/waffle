@@ -291,6 +291,19 @@ impl Listener {
         Ok(())
     }
 
+    /// Installs a generated replacement once it passes [`certificate::check_generated`]. A
+    /// replacement that fails is never presented or advertised.
+    fn replace(
+        &mut self,
+        state: &State,
+        material: Material,
+        now: SystemTime,
+        rotation: Duration,
+    ) -> Result<(), String> {
+        certificate::check_generated(&material, now, rotation)?;
+        self.install(state, material)
+    }
+
     /// Stops accepting new connections and advertises nothing. Live sessions keep running.
     fn withdraw(&self, state: &State) {
         let mut advertised_now = lock(&state.advertised);
@@ -484,10 +497,8 @@ async fn check_certificate(mut listener: Listener, relay: Arc<Relay>, logger: Lo
         if !backwards && !rotation_due(&listener.material, rotation, now) {
             continue;
         }
-        let replaced = certificate::generate(now).and_then(|material| {
-            certificate::check_generated(&material, now, rotation)?;
-            listener.install(&relay.webtransport, material)
-        });
+        let replaced = certificate::generate(now)
+            .and_then(|material| listener.replace(&relay.webtransport, material, now, rotation));
         match replaced {
             Ok(()) => log_certificate(&logger, "rotated", &listener.material),
             Err(_) => log_certificate(&logger, "rotation-failed", &listener.material),

@@ -410,3 +410,34 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
         self.0.signature_verification_algorithms.supported_schemes()
     }
 }
+
+/// A generated replacement that fails its check changes neither the advertised pin nor the
+/// listener's certificate; one that passes replaces both.
+#[tokio::test]
+async fn an_invalid_replacement_is_never_advertised() {
+    let config = WebTransport {
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        advertised_url: None,
+        certificate: Certificate::RotatingHash,
+        rotation_ms: None,
+    };
+    let mut listener = bind(&config, Limits::default().window_bytes).unwrap();
+    let state = State::default();
+    *lock(&state.advertised) = Some(advertised(&listener.url, &listener.material));
+    let before = state.discovery();
+    let first = listener.material.hash.clone();
+    let week = Duration::from_secs(7 * 86_400);
+    let now = SystemTime::now();
+    // Generated a rotation ago, it cannot outlive another rotation.
+    let stale = certificate::generate(now - week).unwrap();
+    assert!(listener.replace(&state, stale, now, week).is_err());
+    assert_eq!(state.discovery(), before);
+    assert_eq!(listener.material.hash, first);
+    let fresh = certificate::generate(now).unwrap();
+    let pin = fresh.hash.clone().unwrap();
+    listener.replace(&state, fresh, now, week).unwrap();
+    assert_eq!(state.discovery()["certificateHashes"][0]["value"], pin);
+    assert_eq!(listener.material.hash.as_deref(), Some(pin.as_str()));
+    listener.endpoint.close(VarInt::from_u32(0), b"");
+}
