@@ -2,7 +2,7 @@
 // package, and adds the two things the conformance contract needs and the CLI lacks: one ready line
 // with the bound ports, and a loopback diagnostics listener. Deleted with the TypeScript server.
 //
-//   node typescript-server.ts <dist dir> <config.json> <diagnostics host> <webtransport port|->
+//   node typescript-server.ts <dist dir> <config.json> <diagnostics host>
 //
 // Runs under Node (the deployed runtime) with native type stripping, so it uses erasable syntax only.
 import { createServer, type Server } from "node:http";
@@ -72,6 +72,22 @@ function snapshot() {
   };
 }
 
+// The config binds WebTransport to port 0, and only discovery names the port the endpoint got.
+async function webtransportUrl(port: number): Promise<URL> {
+  const { mintRelayToken } = await load("token.js");
+  const { TCP_PATH } = await load("tcp-protocol.js");
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const token = await mintRelayToken(config.options.tcp.tokenSecret, { exp });
+  const response = await fetch(`http://${config.listen.host}:${port}${TCP_PATH}/session`, {
+    method: "POST",
+    headers: { origin: config.options.allowedOrigins[0], authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(`WebTransport discovery ${response.status}`);
+  const body = (await response.json()) as { webtransport: { url: string } };
+  return new URL(body.webtransport.url);
+}
+
 try {
   await tcpStartup(relay.tcp);
   await new Promise<void>((resolve, reject) => {
@@ -103,13 +119,15 @@ try {
     typeof diagnosticsBound === "string"
   )
     throw new Error("listener address missing");
-  const bind = webtransport ? config.options.tcp.webtransport.bind : undefined;
+  const advertised = webtransport ? await webtransportUrl(bound.port) : undefined;
   process.stdout.write(
     JSON.stringify({
       event: "ready",
       listen: { host: bound.address, port: bound.port },
       diagnostics: { host: diagnosticsBound.address, port: diagnosticsBound.port },
-      ...(bind ? { webtransport: { host: bind.host, port: bind.port } } : {}),
+      ...(advertised
+        ? { webtransport: { host: advertised.hostname, port: Number(advertised.port) } }
+        : {}),
     }) + "\n",
   );
 } catch (error) {
