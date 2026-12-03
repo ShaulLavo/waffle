@@ -1374,12 +1374,11 @@ export class VfsKernelWorkerHost {
 
   private async readdirPath(path: string): Promise<readonly { name: string; kind: string }[]> {
     const root = await this.engine.openRoot(encodeBytePath(path), {}, ROOT_CALLER);
-    const dec = new TextDecoder();
     const out: { name: string; kind: string }[] = [];
     try {
       for await (const page of root.readdir(".", { pageEntries: 256 })) {
         for (const entry of page) {
-          out.push({ name: dec.decode(entry.name), kind: entry.kind });
+          out.push({ name: decodePathBytes(entry.name), kind: entry.kind });
         }
       }
       return out;
@@ -1482,7 +1481,7 @@ export class VfsKernelWorkerHost {
       throw err;
     }
     const canonical = async (raw: string) =>
-      new TextDecoder().decode(await realpathAt(this.engine, encodeBytePath(raw)));
+      decodePathBytes(await realpathAt(this.engine, encodeBytePath(raw)));
     if (stat.kind === "directory") return { path: await canonical(path), kind: "dir" };
     // A non-directory leaf is a real name: no trailing slash, `.` or `..` survived the walk.
     const slash = path.lastIndexOf("/");

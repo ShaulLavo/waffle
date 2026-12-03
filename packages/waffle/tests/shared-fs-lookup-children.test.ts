@@ -4,6 +4,7 @@ import type { WorkerSource } from "../browser/worker/source.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { NAME_MAX, PATH_MAX } from "../vfs/types.js";
@@ -30,6 +31,14 @@ function symlink(guest: VfsRuntimeClient, dir: string, name: string, target: str
   const link = guest.resolve(guest.preopen(dir), name, false);
   if (typeof link === "number") throw new Error(`Link resolution failed: ${link}`);
   expect(guest.symlink(link, target)).toBe(0);
+}
+
+/** Create a symlink as a guest and return its raw stat. */
+function guestSymlink(guest: VfsRuntimeClient, dir: string, name: string, target: string) {
+  symlink(guest, dir, name, target);
+  const link = guest.resolve(guest.preopen(dir), name, false);
+  if (typeof link === "number" || link.node === undefined) throw new Error("Missing link");
+  return guest.stat(link.node);
 }
 
 test("a directory listing gives each child its own ino, mtime and ctime", async () => {
@@ -70,32 +79,111 @@ test("a directory listing gives each child its own ino, mtime and ctime", async 
   }
 });
 
+const RAW_FF = decodePathBytes(Uint8Array.of(0xff));
+
 test.each([
-  ["leading BOM", "\uFEFFlink", "link"],
-  ["invalid UTF-8", decodePathBytes(Uint8Array.of(0xff)), "\uFFFD"],
-])("a listed name with %s keeps its raw entry's metadata", async (_, name, key) => {
+  ["a leading BOM", "link", "\uFEFFlink"],
+  ["invalid UTF-8", "\uFFFD", RAW_FF],
+])("names that differ only by %s list and look up separately", async (_, plain, other) => {
   const page = filesystem();
   try {
     await page.mkdirp("/dir");
     const guest = new VfsRuntimeClient(page.fork());
-    let rawStat: ReturnType<VfsRuntimeClient["stat"]>;
+    const raw = new Map<string, ReturnType<VfsRuntimeClient["stat"]>>();
     try {
-      symlink(guest, "/dir", name, "target");
-      const link = guest.resolve(guest.preopen("/dir"), name, false);
-      if (typeof link === "number" || link.node === undefined) throw new Error("Missing link");
-      rawStat = guest.stat(link.node);
+      for (const name of [plain, other]) {
+        raw.set(name, guestSymlink(guest, "/dir", name, `${name}-target`));
+      }
     } finally {
       guest.dispose();
     }
-    expect(rawStat.kind).toBe("symlink");
     const dir = await lookupDirectory(page, "/dir");
-    expect(dir.children.get(key)).toEqual({
-      kind: "symlink",
-      target: "target",
-      ino: rawStat.ino,
-      mtime: Number(rawStat.mtime / 1_000_000n),
-      ctime: Number(rawStat.ctime / 1_000_000n),
-    });
+    expect(Array.from(dir.children.keys()).toSorted()).toEqual([plain, other].toSorted());
+    for (const [name, stat] of raw) {
+      const expected: EntryMetadata = {
+        kind: "symlink",
+        target: `${name}-target`,
+        ino: stat.ino,
+        mtime: Number(stat.mtime / 1_000_000n),
+        ctime: Number(stat.ctime / 1_000_000n),
+      };
+      expect(dir.children.get(name)).toEqual(expected);
+      expect<Entry | undefined>(await page.lookup(`/dir/${name}`)).toEqual(expected);
+      expect(await page.stat(`/dir/${name}`, { follow: false })).toMatchObject({
+        kind: "symlink",
+        ino: stat.ino,
+        target: `${name}-target`,
+      });
+      expect(await page.resolvePath(`/dir/${name}`)).toEqual({
+        path: `/dir/${name}`,
+        kind: "symlink",
+        target: `${name}-target`,
+      });
+    }
+    expect(raw.get(plain)!.ino).not.toBe(raw.get(other)!.ino);
+    expect(await page.remove("/dir")).toBe(true);
+    expect(await page.lookup("/dir")).toBeUndefined();
+  } finally {
+    await page.dispose();
+  }
+});
+
+test("names the page writes round-trip through listing, lookup, rename and remove", async () => {
+  const page = filesystem();
+  const names = ["plain", "\uFEFFplain", "\uFFFD", RAW_FF, `${RAW_FF}\uDCFE-mixed`];
+  try {
+    for (const [index, name] of names.entries()) await page.writeFile(`/round/${name}`, `${index}`);
+    expect((await page.listFiles("/round")).toSorted()).toEqual(
+      names.map((name) => `/round/${name}`).toSorted(),
+    );
+    const dir = await lookupDirectory(page, "/round");
+    expect(Array.from(dir.children.keys()).toSorted()).toEqual(names.toSorted());
+    for (const [index, name] of names.entries()) {
+      expect(await page.readText(`/round/${name}`)).toBe(`${index}`);
+      expect(dir.children.get(name)).toEqual(await page.lookup(`/round/${name}`));
+    }
+    await page.move(`/round/${RAW_FF}`, `/moved/${RAW_FF}`);
+    expect(await page.listFiles("/moved")).toEqual([`/moved/${RAW_FF}`]);
+    expect(await page.readText(`/moved/${RAW_FF}`)).toBe("3");
+    expect(await page.readText("/round/\uFFFD")).toBe("2");
+    expect(await page.remove("/round/\uFEFFplain")).toBe(true);
+    expect(await page.readText("/round/plain")).toBe("0");
+    expect(await page.remove("/round")).toBe(true);
+    expect(await page.listFiles("/round")).toEqual([]);
+  } finally {
+    await page.dispose();
+  }
+});
+
+test("ordinary UTF-8 names list unchanged", async () => {
+  const page = filesystem();
+  const names = ["ascii", "café", "日本語", "emoji-😀", "\uFFFDliteral"];
+  try {
+    for (const name of names) await page.writeFile(`/plain/${name}`, name);
+    const dir = await lookupDirectory(page, "/plain");
+    expect(Array.from(dir.children.keys()).toSorted()).toEqual(names.toSorted());
+    expect((await page.listFiles("/plain")).toSorted()).toEqual(
+      names.map((name) => `/plain/${name}`).toSorted(),
+    );
+  } finally {
+    await page.dispose();
+  }
+});
+
+test.each([
+  ["an escape pair that spells é", "\uDCC3\uDCA9"],
+  ["an escape for an ASCII byte", "\uDC41"],
+  ["an unpaired high surrogate", "\uD800"],
+])("a page path with %s is refused before any change", async (_, name) => {
+  const page = filesystem();
+  try {
+    await page.mkdirp("/refused");
+    const failure = await page.writeFile(`/refused/${name}`, "x").then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(isVfsErrnoError(failure) && failure.errno).toBe(Errno.EINVAL);
+    expect(await page.listFiles("/refused")).toEqual([]);
   } finally {
     await page.dispose();
   }

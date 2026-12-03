@@ -4,6 +4,7 @@ import { RingWriter, createRing } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
 import type { NotificationWaitSet } from "../browser/notification-wait.js";
 import type { GuestWatchReadiness } from "../core/guest-watch.js";
+import { guestWatches, longQueue } from "./fixtures/watch-vfs.js";
 
 /** A single-thread stand-in for the armed set: one sequence word plus the filesystem counter. */
 function waitSet(cells: Int32Array, onWait: (count: number, deadline: number) => void = () => {}) {
@@ -65,6 +66,32 @@ test("a pending guest watch ends poll(60000) without waiting", () => {
     expect(waits()).toBe(0);
   } finally {
     host.dispose();
+  }
+});
+
+test("a watch split across drain pages, then read to EAGAIN by id, lets poll wait", () => {
+  const h = guestWatches();
+  const host = new NetHost(createRing(), () => {});
+  try {
+    const { id, expected } = longQueue(h);
+    // Room for a whole drain reply's records, so the first page empties the guest's buffer.
+    h.guest.memory.grow(3);
+    const page = h.guest.next(180_000);
+    expect(page).toMatchObject({ errno: 0, id });
+    expect(page.records.length).toBeLessThan(expected.length);
+    expect(h.guest.ready()).toBe(1);
+    const rest = h.guest.drain(id);
+    expect(page.records.concat(rest.records)).toEqual(expected);
+    // Every watch is idle now: readiness is 0 and a poll blocks until its deadline.
+    expect(h.guest.ready()).toBe(0);
+    const { set, waits } = waitSet(h.real.cells);
+    host.attachNotifications(set, () => h.wasi.filesystemWatches);
+    for (let attempt = 0; attempt < 3; attempt++) expect(host.poll(50)).toBe(0);
+    expect(waits()).toBeGreaterThanOrEqual(3);
+    expect(h.guest.close(id)).toBe(0);
+  } finally {
+    host.dispose();
+    h.fs.close();
   }
 });
 

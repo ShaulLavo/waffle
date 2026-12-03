@@ -140,6 +140,13 @@ export const VfsOpcode = {
   // 64-66 were the retired cross-process fd transfer opcodes.
   BIND_SOCKET_AT: 67,
   CONNECT_SOCKET_AT: 68,
+  /**
+   * Ready watches of drain group `arg0` on the calling lane, as one reply's entries; `res` 1
+   * reports more. WATCH_OPEN with `arg1` 0 starts a group named by the returned watch id; a
+   * nonzero `arg1` joins that group on the same lane, or fails with EINVAL once its last watch
+   * has closed.
+   */
+  WATCH_DRAIN: 69,
 } as const;
 
 export const OpenFlagBit = {

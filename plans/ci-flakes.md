@@ -38,7 +38,7 @@ Exact logs and resource records are retained outside the repository at
 `/work/reports/ci-flakes/terminal-order-20261113/`. Validation passed on the PC through the
 shared heavy runner: 100 forced repetitions, all 165 terminal tests, the full package suite
 with 8,751 passes, 188 skips and no failures, all 90 CI path tests, package preparation,
-repository quality checks and bundle-size gates. The earlier 25 unreproduced repetitions
+repository quality checks and artifact size reporting. The earlier 25 unreproduced repetitions
 remain historical evidence. Independent review and GitHub CI are owned by the parent.
 
 ## Allocation completion before dispatch response

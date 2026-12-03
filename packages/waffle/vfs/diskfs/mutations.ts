@@ -6,6 +6,7 @@ import {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
   type AppliedMutation,
+  type CommitReceipt,
   type EntryVersion,
   type InodeId,
   type InodeRecord,
@@ -43,6 +44,7 @@ export interface DiskfsMutationHost {
   allocEntrySeq(): bigint;
   nextMutationSeq(): bigint;
   currentMutationSeq(): bigint;
+  readonly writeWatermark: Promise<CommitReceipt>;
   markDirty(): void;
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
@@ -619,6 +621,7 @@ async function applyWrite(
   host.markDirty();
   return {
     mutationSeq: seq,
+    writeWatermark: host.writeWatermark,
     inode: host.toRecord(node),
     bytesWritten: len,
     newOffset: endOffset,
