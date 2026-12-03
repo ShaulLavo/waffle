@@ -4,6 +4,7 @@ import { browserRuntimeDiagnostic } from "./child-diagnostic-browser.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
 import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
+import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
 
 async function diagnosticDeadline<T>(
   operation: Promise<T>,
@@ -22,13 +23,6 @@ async function diagnosticDeadline<T>(
     clearTimeout(timer);
   }
 }
-
-const module = new WebAssembly.Module(
-  new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-  ]),
-);
 
 test("generic child error writes the complete diagnostic before closing inherited stderr", async () => {
   const connection = createFilesystemConnection();

@@ -115,6 +115,39 @@ function pipeClientFixture(
   return { root, messages, descriptors, client };
 }
 
+/** A runtime root client whose descriptor codec is never used; spawn notices land in `notices`. */
+function adoptedRootClientFixture(
+  identities: ProcessIdentityAllocator,
+  capacity: number,
+  prepareSpawn?: ConstructorParameters<typeof WorkerProcessClient>[0]["prepareSpawn"],
+) {
+  const root = createWorkerProcessTransport({
+    pid: identities.pid(),
+    job: identities.job(),
+    identity: identities.buffer,
+    capacity,
+  });
+  root.data = { filesystem: createFilesystemIdentity() };
+  const descriptors = new DescriptorTable(),
+    notices: WorkerProcessMessage[] = [];
+  const client = new WorkerProcessClient({
+    transport: root,
+    descriptors,
+    codec: {
+      export() {
+        throw new Error("unused");
+      },
+      import() {
+        throw new Error("unused");
+      },
+      discard() {},
+    },
+    prepareSpawn,
+    postMessage: (message) => notices.push(message),
+  });
+  return { root, descriptors, notices, client };
+}
+
 test("one browser process owner admits multiple roots with shared monotonically allocated identities", async () => {
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
@@ -940,31 +973,12 @@ for (const operation of ["states", "revoke"] as const)
         throw new Error("unused");
       },
     });
-    const root = createWorkerProcessTransport({
-      pid: identities.pid(),
-      job: identities.job(),
-      identity: identities.buffer,
-      capacity: 2,
-    });
-    root.data = { filesystem: createFilesystemIdentity() };
-    const descriptors = new DescriptorTable(),
-      messages: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
+    const {
+      root,
       descriptors,
-      codec: {
-        export() {
-          throw new Error("unused");
-        },
-        import() {
-          throw new Error("unused");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        messages.push(message);
-      },
-    });
+      notices: messages,
+      client,
+    } = adoptedRootClientFixture(identities, 2);
     let load: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
@@ -1034,31 +1048,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
       throw new Error("unused");
     },
   });
-  const root = createWorkerProcessTransport({
-    pid: identities.pid(),
-    job: identities.job(),
-    identity: identities.buffer,
-    capacity: 2,
-  });
-  root.data = { filesystem: createFilesystemIdentity() };
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2);
   let load: ReturnType<typeof spyOn> | undefined;
   try {
     await broker.adoptRuntimeRoot(root, {
@@ -1142,32 +1132,9 @@ test("suspension skips consumed shared outcomes still retained in completed host
       return { terminate() {} };
     },
   });
-  const root = createWorkerProcessTransport({
-    pid: identities.pid(),
-    job: identities.job(),
-    identity: identities.buffer,
-    capacity: 2,
-  });
-  root.data = { filesystem: createFilesystemIdentity() };
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2, () => ({
+    data: { filesystem: createFilesystemIdentity() },
+  }));
   try {
     await broker.adoptRuntimeRoot(root, {
       memory: [],
@@ -1223,31 +1190,7 @@ for (const phase of ["publication", "outcome snapshot"] as const)
         throw new Error("unused");
       },
     });
-    const root = createWorkerProcessTransport({
-      pid: identities.pid(),
-      job: identities.job(),
-      identity: identities.buffer,
-      capacity: 3,
-    });
-    root.data = { filesystem: createFilesystemIdentity() };
-    const descriptors = new DescriptorTable(),
-      notices: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: {
-        export() {
-          throw new Error("unused");
-        },
-        import() {
-          throw new Error("unused");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        notices.push(message);
-      },
-    });
+    const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 3);
     let guard: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });

@@ -5,13 +5,8 @@ import { createTestConnection as createFilesystemConnection } from "./fixtures/v
 import { readOutcome } from "../proc/outcome.js";
 import { PipeController } from "../proc/pipes.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
 
-const module = new WebAssembly.Module(
-  new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-  ]),
-);
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
