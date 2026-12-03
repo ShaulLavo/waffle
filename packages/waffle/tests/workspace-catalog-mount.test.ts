@@ -104,20 +104,49 @@ test("a named root reusing a removed catalog id fails ENOENT instead of formatti
   expect(idb.databases.has(volumeName(id))).toBe(false);
 });
 
-/** Expose `indexedDB.databases()` the way browsers do, listing the fake's stored databases. */
-function listDatabases(idb: FakeIndexedDb): void {
-  const listing = new Proxy(idb, {
+interface IndexedDbOverrides {
+  /** Stands in for `indexedDB.databases()`; undefined leaves the fake's missing method. */
+  readonly databases?: () => Promise<readonly { readonly name: string }[]>;
+  /** Opening the catalog fails with this error. */
+  readonly catalogOpenFails?: DOMException;
+}
+
+/** Install `idb` behind overrides of the factory's listing and catalog open. */
+function overrideIndexedDb(idb: FakeIndexedDb, overrides: IndexedDbOverrides): void {
+  const failedOpen = (error: DOMException) => {
+    const request: { error: DOMException | null; onerror: (() => void) | null } = {
+      error: null,
+      onerror: null,
+    };
+    setTimeout(() => {
+      request.error = error;
+      request.onerror?.();
+    }, 0);
+    return request;
+  };
+  const factory = new Proxy(idb, {
     get(target, key) {
-      if (key === "databases")
-        return async () => Array.from(target.databases.keys(), (name) => ({ name }));
+      if (key === "databases") return overrides.databases;
+      if (key === "open" && overrides.catalogOpenFails) {
+        const error = overrides.catalogOpenFails;
+        return (name: string) =>
+          name === WORKSPACE_CATALOG_NAME ? failedOpen(error) : target.open(name);
+      }
       const value: unknown = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
   Object.defineProperty(globalThis, "indexedDB", {
-    value: listing,
+    value: factory,
     configurable: true,
     writable: true,
+  });
+}
+
+/** Expose `indexedDB.databases()` the way browsers do, listing the fake's stored databases. */
+function listDatabases(idb: FakeIndexedDb): void {
+  overrideIndexedDb(idb, {
+    databases: async () => Array.from(idb.databases.keys(), (name) => ({ name })),
   });
 }
 
@@ -212,4 +241,57 @@ test("a queued remove refuses the mount and stays retryable after its deletion f
   });
   expect(await workspaces.remove(id)).toEqual({ status: "deleted" });
   expect(idb.databases.has(volumeName(id))).toBe(false);
+});
+
+test("a database listing that rejects still mounts a published workspace", async () => {
+  const { idb } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "listed" });
+  overrideIndexedDb(idb, {
+    databases: () => Promise.reject(new DOMException("listing refused", "UnknownError")),
+  });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  expect((await runtime.mounts.mount(diskMount(id))).type).toBe("diskfs");
+  // A named root reusing the id opens the existing volume too, never a fresh one.
+  await runtime.filesystem.writeFile("/mnt/kept.txt", "kept");
+  await runtime.filesystem.drain();
+  const Kernel = kernelWorkerClass();
+  await runtime.dispose();
+  const named = new SharedFilesystem({
+    storage: "indexeddb",
+    name: id,
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => named.dispose());
+  await named.ready();
+  expect(await named.readText("/kept.txt")).toBe("kept");
+});
+
+test("a catalog that cannot be read fails EIO, or EACCES where storage is denied", async () => {
+  const { idb } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "unreadable" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  overrideIndexedDb(idb, { catalogOpenFails: new DOMException("disk error", "UnknownError") });
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.EIO,
+  });
+  overrideIndexedDb(idb, {
+    databases: () => Promise.reject(new DOMException("denied", "SecurityError")),
+    catalogOpenFails: new DOMException("denied", "SecurityError"),
+  });
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.EACCES,
+  });
+});
+
+test("an IndexedDB catalog root retires the page's OPFS worker; an OPFS root keeps it", async () => {
+  const script = new URL("./fixtures/opfs-backend-probe.ts", import.meta.url).pathname;
+  const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    indexedDb: { stoppedAtReady: true, ownershipLost: false, writeAfter: "ok" },
+    opfs: { stoppedAtReady: false, ownershipLost: true, writeAfter: "VfsOwnerLostError" },
+  });
 });
