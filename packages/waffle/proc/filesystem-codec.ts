@@ -37,6 +37,8 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
     token !== null &&
     "kind" in token &&
     token.kind === "filesystem" &&
+    "resource" in token &&
+    (token.resource === "file" || token.resource === "directory") &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0
@@ -168,6 +170,7 @@ function importedResource(
     shareFileResource(resource, identity, token.offset);
     return resource;
   }
+  if (token.resource !== "directory") throw new TypeError("filesystem resource kind is unknown");
   const resource: Resource = { kind: "directory", handle };
   if (isSharedArrayBuffer(token.ofd)) shareDirectoryOfd(resource, identity, token.ofd);
   return resource;

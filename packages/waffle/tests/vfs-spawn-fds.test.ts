@@ -277,6 +277,29 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
   expect(k.table.getProcess(CHILD)).toBeUndefined();
 });
 
+test("a pid retired before any record existed refuses a late create attach and a clone", async () => {
+  const k = await kernel();
+  // The successor's cleanup reaches the kernel before its create-mode attach does.
+  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  const late = lane(46);
+  const attached = await k.call({
+    type: "attachSpawnedLane",
+    ...late,
+    pid: CHILD,
+    mode: "create",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(errno(attached)).toBe(Errno.EEXIST);
+  expect(laneReleased(late.sab)).toBe(true);
+  const fd = await k.open("/retired");
+  const cloned = await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  expect(errno(cloned)).toBe(Errno.EEXIST);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+  expect(Reflect.get(k.host, "supervisor").lanes.size).toBe(0);
+});
+
 test("procfs hides a staged record from listing, lookup and exe until it is published", async () => {
   const k = await kernel();
   const fd = await k.open("/f");
@@ -420,3 +443,52 @@ test("the fence acknowledges only after the port's in-flight descriptor release 
   expect(closed).toBe(true);
   expect((await exiting).response.ok).toBe(true);
 });
+
+/** A pending child that solely holds an OFD whose last close parks until `release`. */
+async function parkedClose(k: Awaited<ReturnType<typeof kernel>>) {
+  const entered = Promise.withResolvers<void>();
+  const closing = Promise.withResolvers<void>();
+  // Released in teardown too, so a failed assertion cannot strand the parked close.
+  cleanup.push(() => closing.resolve());
+  let closed = false;
+  const slow = {
+    mountId: "slow",
+    inode: 1n,
+    ptyHandle: undefined,
+    close: async () => {
+      entered.resolve();
+      await closing.promise;
+      closed = true;
+    },
+  } as unknown as VfsOpenFile;
+  const parent = k.table.requireProcess(PARENT);
+  const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }));
+  const owner = await boundPort(k);
+  await owner.send({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await parent.fds.close(fd);
+  return { owner, entered: entered.promise, release: closing.resolve, closed: () => closed };
+}
+
+for (const first of ["fence", "page exit"] as const)
+  test(`a fence after a ${first} that is still closing joins that release`, async () => {
+    const k = await kernel();
+    const parked = await parkedClose(k);
+    const started =
+      first === "fence"
+        ? k.call({ type: "fenceSpawnPort", spawnPort: parked.owner.tag })
+        : k.call({ type: "exitProcess", pid: CHILD });
+    await parked.entered;
+    // The child is already dead; only its last close is still running.
+    expect(k.table.getProcess(CHILD)).toBeUndefined();
+    let acknowledged = false;
+    const fence = k.call({ type: "fenceSpawnPort", spawnPort: parked.owner.tag }).then((reply) => {
+      acknowledged = true;
+      return reply;
+    });
+    for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(acknowledged).toBe(false);
+    parked.release();
+    expect((await fence).ok).toBe(true);
+    expect(parked.closed()).toBe(true);
+    expect((await started).ok).toBe(true);
+  });

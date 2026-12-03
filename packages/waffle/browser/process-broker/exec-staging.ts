@@ -5,7 +5,7 @@ import {
 } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
+import { ExecRollbackError, type ProcessFilesystem, type StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
 
 /**
@@ -16,6 +16,8 @@ import { filesystemIdentity, type DescriptorTransport } from "./descriptor-trans
  */
 export class ExecStaging {
   private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>();
+  /** Rollbacks that failed during staging, rethrown to the exec's cleanup joins by `discard`. */
+  private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>();
 
   constructor(
     private readonly filesystem: ProcessFilesystem,
@@ -37,8 +39,16 @@ export class ExecStaging {
       if (isFilesystemDescriptorToken(token))
         throw new ProcessError(ProcessErrno.INVAL, "exec descriptors carry no transfer tokens");
       if (isFilesystemKernelFdToken(token)) kept.push(token.kernelFd);
+      else if (claimsFilesystem(token))
+        throw new ProcessError(ProcessErrno.INVAL, "exec filesystem descriptor is malformed");
     }
-    const staged = await this.filesystem.stageSuccessor(filesystemIdentity(source), kept);
+    const staged = await this.filesystem
+      .stageSuccessor(filesystemIdentity(source), kept)
+      .catch((error: unknown) => {
+        if (!(error instanceof ExecRollbackError)) throw error;
+        this.failedRollbacks.set(transport, error.cleanup);
+        throw error.refusal;
+      });
     const tokens: unknown[] = [];
     try {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
@@ -52,7 +62,9 @@ export class ExecStaging {
       }
     } catch (error) {
       this.release(tokens);
-      await staged.rollback();
+      await staged.rollback().catch((cleanup: unknown) => {
+        this.failedRollbacks.set(transport, cleanup);
+      });
       throw error;
     }
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
@@ -65,15 +77,16 @@ export class ExecStaging {
   }
 
   /**
-   * The exec did not commit: drop the successor's kernel record and lane. A command's cleanup
-   * joins the release; any other process reaps it in the background, as a reaped exit does.
+   * The exec did not commit: drop the successor's kernel record and lane. Every caller joins
+   * the release, so no exec outcome or retirement is reported while it is still pending.
    */
-  discard(transport: WorkerProcessTransport, joined: boolean): Promise<void> | undefined {
+  async discard(transport: WorkerProcessTransport): Promise<void> {
     const staged = this.successors.get(transport);
+    const failed = this.failedRollbacks.get(transport);
     this.successors.delete(transport);
-    const rollback = staged?.rollback();
-    if (joined) return rollback;
-    void rollback?.catch(() => {});
+    this.failedRollbacks.delete(transport);
+    if (failed !== undefined) throw failed;
+    await staged?.rollback();
   }
 
   /** Close the successor references already retained; borrowed tokens discard as no-ops. */
@@ -87,4 +100,9 @@ export class ExecStaging {
       }
     }
   }
+}
+
+/** Any description naming the filesystem must be a well-formed kernel fd description. */
+function claimsFilesystem(token: unknown): boolean {
+  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "filesystem";
 }

@@ -28,6 +28,19 @@ import type { RuntimeHostIdentity } from "../process-context.js";
 import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
 
+/**
+ * A staging refusal whose undo failed too. The exec caller gets `refusal`; the exec's cleanup
+ * joins get `cleanup`, so a failed release is reported where any other failed release is.
+ */
+export class ExecRollbackError extends Error {
+  constructor(
+    readonly refusal: unknown,
+    readonly cleanup: unknown,
+  ) {
+    super("Exec staging rollback failed", { cause: cleanup });
+  }
+}
+
 /** An exec successor's filesystem, staged during exec admission before the commit. */
 export interface StagedSuccessor {
   readonly identity: FilesystemIdentity;
@@ -42,7 +55,8 @@ export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   /**
    * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
-   * attach its lane. A rejection has already undone every step.
+   * attach its lane. A rejection has already undone every step, or rejects with
+   * `ExecRollbackError` when that undo failed.
    */
   stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
   connect(

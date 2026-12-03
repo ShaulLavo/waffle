@@ -411,7 +411,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     if (debt) {
       stopGate.resolve();
       controllerStopGate.resolve();
-      while (service.memoryGroups()[0]?.retained !== 1)
+      // Retention follows the failed cleanup; the source's outcome follows the successor's
+      // rollback. Neither orders the other, so wait for both.
+      while (service.memoryGroups()[0]?.retained !== 1 || !readOutcome(source.outcome))
         await new Promise((resolve) => setTimeout(resolve, 1));
       const exit = readOutcome(source.outcome);
       assert(exit);

@@ -143,7 +143,9 @@ export class CommandStdio {
     shareFileResource(resource, connection);
     for (;;) {
       this.check();
-      const claim = claimFileOffset(resource, writing);
+      // Every step holds the filesystem section, reads too: quiescence must not release the
+      // connection or the fd record under a pending read. Revocation wakes a parked one.
+      const claim = claimFileOffset(resource, true);
       if (claim.kind === "failed") throw stdioError(-claim.errno);
       if (claim.kind === "busy") {
         await this.wait([claim.word], [claim.observed]);

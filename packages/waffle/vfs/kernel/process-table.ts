@@ -76,6 +76,13 @@ export class KernelProcessTable {
   readonly sockets = new UnixSocketRegistry();
 
   private readonly processes = new Map<number, KernelProcessState>();
+  /**
+   * Pids retired before any record existed, kept like tombstones: a successor's cleanup can
+   * reach the kernel before its create-mode attach does, and that late attach must refuse.
+   */
+  private readonly retired = new Set<number>();
+  /** Exits still dropping descriptors; a repeated exit or a fence joins the same release. */
+  private readonly exiting = new Map<number, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
   private readonly livePgidCounts = new Map<number, number>();
@@ -144,6 +151,7 @@ export class KernelProcessTable {
     port: number,
   ): number[] {
     const parent = this.requireProcess(parentPid);
+    this.assertNotRetired(childPid);
     this.assertPidAvailable(childPid);
     const table = parent.fds.cloneSelected(childPid, fds);
     const child = this.createProcess(
@@ -171,6 +179,7 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.ESRCH, `No such process ${pid}`);
     }
     if (proc) throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
+    this.assertNotRetired(pid);
     const created = this.createProcess({ pid, ppid, caller });
     created.staged = true;
     return created;
@@ -182,15 +191,21 @@ export class KernelProcessTable {
     if (proc?.alive) proc.staged = false;
   }
 
-  /** Exit every live record still pending under `port`, releasing its descriptors. */
+  /**
+   * Exit every record still pending under `port` and join its release, including an exit that
+   * another request already started, so no caller sees the port clean while an OFD drops.
+   */
   async reapPending(port: number): Promise<void> {
-    for (const proc of Array.from(this.processes.values())) {
-      if (proc.alive && proc.pendingPort === port) await this.exitProcess(proc.pid);
+    const releases: Promise<void>[] = [];
+    for (const proc of this.processes.values()) {
+      if (proc.pendingPort === port) releases.push(this.exitProcess(proc.pid));
     }
+    await Promise.all(releases);
   }
 
   ensureProcess(caller: CallerContext): KernelProcessState {
     const existing = this.processes.get(caller.pid);
+    if (!existing) this.assertNotRetired(caller.pid);
     if (existing) {
       if (!existing.alive) {
         throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has already exited`);
@@ -451,9 +466,19 @@ export class KernelProcessTable {
    * and release session controlling-terminal ownership when the last
    * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
-  async exitProcess(pid: number): Promise<void> {
+  exitProcess(pid: number): Promise<void> {
+    const pending = this.exiting.get(pid);
+    if (pending) return pending;
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return;
+    if (!proc) this.retired.add(pid);
+    if (!proc?.alive) return Promise.resolve();
+    const released = this.release(proc).finally(() => this.exiting.delete(pid));
+    this.exiting.set(pid, released);
+    return released;
+  }
+
+  private async release(proc: KernelProcessState): Promise<void> {
+    const pid = proc.pid;
     proc.alive = false;
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     const detachedFds = proc.fds.detachAllForExit();
@@ -521,6 +546,10 @@ export class KernelProcessTable {
     this.processes.set(proc.pid, proc);
     this.incrementLiveGroupCounts(proc.sid, proc.pgid);
     return proc;
+  }
+
+  private assertNotRetired(pid: number): void {
+    if (this.retired.has(pid)) throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} has retired`);
   }
 
   /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */

@@ -53,7 +53,7 @@ import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
-import type { StagedSuccessor } from "./process-broker/contracts.js";
+import { ExecRollbackError, type StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -143,6 +143,8 @@ export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
 
 const textEncoder = new TextEncoder();
+/** Rolled-back lanes kept for reuse; more would hold reservations nothing may ask for again. */
+const SPARE_LANES = 4;
 const textDecoder = new TextDecoder();
 
 const defaultFilesystemWorker = (): Worker =>
@@ -339,6 +341,8 @@ export class SharedFilesystem {
    * no ledger and lets the bridge allocate.
    */
   private readonly allocateLane: LaneAllocator | undefined;
+  /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
+  private readonly spareLanes: SharedArrayBuffer[] = [];
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
   private sealed = false;
@@ -356,6 +360,7 @@ export class SharedFilesystem {
     const onBusy = ownership?.onBusy ?? options.onBusy;
     this.allocateLane = reservations
       ? () =>
+          this.spareLanes.pop() ??
           reservations.buffer("filesystem-root", {
             kind: "fixed-buffer",
             length: bytes(VFS_LANE_BYTES),
@@ -510,16 +515,23 @@ export class SharedFilesystem {
     const channel = new MessageChannel();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
+    let attaching = false;
     const rollback = async () => {
       revokeVfsIdentity(identity);
-      this.lanes.delete(identity.laneId);
+      // A lane no image connected to is reachable only from here and the kernel's released view.
+      const unclaimed = this.stagedPorts.has(identity.laneId);
       this.dropStagedPort(identity.laneId);
-      await this.released(this.host.exitProcess(identity.pid));
+      if (!attaching) channel.port1.close();
+      // Tracked like a reap, so `drain` joins it; the lane stays ours until the kernel confirms.
+      await this.released(this.track(this.host.exitProcess(identity.pid)));
+      this.lanes.delete(identity.laneId);
+      if (unclaimed) this.spareLane(identity.sab);
     };
     try {
       const kernelFds = keptFds.length
         ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
         : [];
+      attaching = true;
       await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
@@ -533,9 +545,25 @@ export class SharedFilesystem {
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
       return { identity, kernelFds, publish, rollback };
     } catch (error) {
-      await rollback().catch(() => {});
-      throw error;
+      // The exec caller sees the kernel's errno, converted at this boundary.
+      const refusal = isVfsErrnoError(error)
+        ? new FilesystemError(fsErrno(error), error.message)
+        : error;
+      await rollback().catch((cleanup: unknown) => {
+        throw new ExecRollbackError(refusal, cleanup);
+      });
+      throw refusal;
     }
+  }
+
+  /**
+   * Keep a rolled-back lane for the next one, so its reservation is capacity this facade can
+   * use again at once. The ledger still charges it: the buffer stays reachable from here.
+   */
+  private spareLane(sab: SharedArrayBuffer): void {
+    if (!this.allocateLane || this.spareLanes.length >= SPARE_LANES) return;
+    new Uint8Array(sab).fill(0);
+    this.spareLanes.push(sab);
   }
 
   private dropStagedPort(laneId: number): void {

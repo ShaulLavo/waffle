@@ -211,7 +211,7 @@ export class BrowserProcessBroker {
       canExec: (transport) => this.images.canExec(transport),
       stageExec: (...exec) => staging.stage(...exec),
       publishExec: (transport) => staging.publish(transport),
-      discardExec: (transport) => staging.discard(transport, this.commands.contains(transport)),
+      discardExec: (transport) => staging.discard(transport),
     });
     this.rootDirectories = new RootDirectories(
       options,
