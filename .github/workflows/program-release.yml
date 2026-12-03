@@ -126,7 +126,6 @@ jobs:
             ~/.cargo/git
             target
             .build/wasi-libc
-            .build/upstream-cache
             .build/program-locales
             .build/coreutils
             .build/findutils
@@ -135,6 +134,7 @@ jobs:
             .build/ripgrep
             packages/ripgrep/.sources
           key: ${{ runner.os }}-${{ runner.arch }}-program-release-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-*.ts', 'tools/program-locales/**', 'packages/**/*.rs', 'packages/**/Cargo.toml', 'packages/**/Cargo.lock', 'packages/*/scripts/**', 'packages/*/patches/**') }}
+      - uses: ./.github/actions/program-source-archive-fixtures
       - name: Fetch locked Cargo sources for offline notices
         run: |
           cargo fetch --locked

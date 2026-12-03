@@ -970,7 +970,11 @@ export async function ensurePinnedUpstreamPayloads(
   sourceCommit: string,
   sourceDirectory: string,
   existingInputs: readonly UpstreamPayloadInput[] = [],
-  options: { readonly cacheDir?: string; readonly signal?: AbortSignal } = {},
+  options: {
+    readonly cacheDir?: string;
+    readonly signal?: AbortSignal;
+    readonly download?: typeof releaseDownload | false;
+  } = {},
 ): Promise<UpstreamPayloadInput[]> {
   const { fileBytes, hasTrackedCargoToml } = loadPackageReceiptBytes(
     repoRoot,
@@ -1001,8 +1005,14 @@ export async function ensurePinnedUpstreamPayloads(
       });
       continue;
     }
+    assert.ok(
+      options.download !== false,
+      `Missing verified upstream payload ${req.name} (${req.sha256}). Run bun tools/prepare-program-source-archive-tests.ts to populate the cache.`,
+    );
     assert.ok(req.url, `Missing local upstream payload ${req.name} (${req.sha256}) with no URL`);
-    const response = await releaseDownload(req.url, { signal: options.signal });
+    const response = await (options.download ?? releaseDownload)(req.url, {
+      signal: options.signal,
+    });
     assert.ok(response.ok, `Upstream download failed (${response.status}): ${req.url}`);
     const bytes = new Uint8Array(await response.arrayBuffer());
     assert.equal(sha256(bytes), req.sha256, `Upstream SHA-256 mismatch for ${req.name}`);

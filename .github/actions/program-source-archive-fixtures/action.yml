@@ -1,0 +1,14 @@
+name: Program source archive fixtures
+description: Restore and verify the source payloads for the offline archive tests
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: .build/upstream-cache
+        key: program-source-archive-fixtures-v1-${{ hashFiles('packages/coreutils/provenance/*.source.json', 'packages/diffutils/sources.lock.json', 'packages/ripgrep/build-recipe.json') }}
+    - shell: bash
+      run: |
+        bun tools/prepare-program-source-archive-tests.ts
+        ripgrep_sha=$(node -p 'require("./packages/ripgrep/build-recipe.json").archiveSha256')
+        printf 'RIPGREP_ARCHIVE=%s/.build/upstream-cache/%s\n' "$GITHUB_WORKSPACE" "$ripgrep_sha" >> "$GITHUB_ENV"

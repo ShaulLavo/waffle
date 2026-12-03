@@ -49,7 +49,7 @@ function git(root: string, args: string[]): string {
 }
 
 describe("content-addressed corresponding source archive", () => {
-  test("produces bit-for-bit reproducible archives, verifies readback, and demonstrates independent reconstruction", () => {
+  test("produces bit-for-bit reproducible archives, verifies readback, and demonstrates independent reconstruction", async () => {
     const repo = resolve(scratch, "fixture-repo");
     const pkgDir = resolve(repo, "packages/demo");
     mkdirSync(resolve(pkgDir, "patches"), { recursive: true });
@@ -60,8 +60,6 @@ describe("content-addressed corresponding source archive", () => {
     const upstreamTar = createDeterministicTarGz([
       { path: "upstream-1.0/main.txt", bytes: upstreamFile, mode: 0o644 },
     ]);
-    const upstreamPath = resolve(scratch, "upstream-1.0.tar.gz");
-    writeFileSync(upstreamPath, upstreamTar);
     const upstreamSha = sha256(upstreamTar);
 
     const patchText = [
@@ -122,6 +120,18 @@ describe("content-addressed corresponding source archive", () => {
     ]);
     const commit = git(repo, ["rev-parse", "HEAD"]);
     const tree = git(repo, ["rev-parse", "HEAD:packages/demo"]);
+    const cacheDir = resolve(scratch, "demo-cache");
+    const readCache = () =>
+      ensurePinnedUpstreamPayloads(repo, commit, "packages/demo", [], {
+        cacheDir,
+        download: false,
+      });
+    await expect(readCache()).rejects.toThrow(/missing verified upstream payload/i);
+    mkdirSync(cacheDir);
+    const upstreamPath = resolve(cacheDir, upstreamSha);
+    writeFileSync(upstreamPath, "corrupt payload");
+    await expect(readCache()).rejects.toThrow(/missing verified upstream payload/i);
+    writeFileSync(upstreamPath, upstreamTar);
 
     const builtBytes = Buffer.from("BUILT:line-1\npatched-wasi-body\n", "utf8");
     const packed = resolve(scratch, "demo-packed");
@@ -156,14 +166,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
-      upstreamPayloads: [
-        {
-          name: "upstream-1.0.tar.gz",
-          path: upstreamPath,
-          expectedSha256: upstreamSha,
-          sourceUrl: "https://example.invalid/demo/upstream-1.0.tar.gz",
-        },
-      ],
+      upstreamPayloads: await readCache(),
     };
 
     const receiptA = buildCorrespondingSourceArchive({ ...buildOpts, destinationDir: outA });
@@ -567,6 +570,8 @@ describe("content-addressed corresponding source archive", () => {
       repository,
       commit,
       "packages/coreutils",
+      [],
+      { download: false },
     );
     expect(upstreamPayloads.some((item) => item.name === "ncurses-6.6.tar.gz")).toBe(true);
     const outDir = resolve(scratch, "coreutils-source-out");
@@ -751,6 +756,8 @@ describe("content-addressed corresponding source archive", () => {
       repository,
       commit,
       "packages/diffutils",
+      [],
+      { download: false },
     );
     expect(upstreamPayloads).toHaveLength(1);
     const outDir = resolve(scratch, "diffutils-source-out");
@@ -919,6 +926,8 @@ describe("content-addressed corresponding source archive", () => {
       cloneRoot,
       commit,
       "packages/coreutils",
+      [],
+      { download: false },
     );
     const outDir = resolve(scratch, "coreutils-checksums-out");
     const receipt = buildCorrespondingSourceArchive({
@@ -1204,6 +1213,8 @@ describe("content-addressed corresponding source archive", () => {
       cloneRoot,
       commit,
       "packages/ripgrep",
+      [],
+      { download: false },
     );
     expect(upstreamPayloads).toHaveLength(1);
     execFileSync("node", [resolve(rgDir, "scripts/build-rg.ts"), "--prepare-only"], {
@@ -1213,7 +1224,13 @@ describe("content-addressed corresponding source archive", () => {
     });
     execFileSync(
       "cargo",
-      ["fetch", "--locked", "--manifest-path", resolve(rgDir, ".sources/ripgrep/Cargo.toml")],
+      [
+        "fetch",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        resolve(rgDir, ".sources/ripgrep/Cargo.toml"),
+      ],
       { cwd: cloneRoot, stdio: "pipe" },
     );
 
