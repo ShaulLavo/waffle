@@ -156,7 +156,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
       ...(spec.webtransport
         ? {
             webtransport: {
-              bind: { host: "127.0.0.1", port: kind === "native" ? 0 : await freeUdpPort() },
+              bind: { host: "127.0.0.1", port: 0 },
               ...(typeof spec.webtransport === "object"
                 ? { rotationMs: spec.webtransport.rotationMs }
                 : {}),
@@ -405,17 +405,6 @@ async function bindUdp(host: string, port: number): Promise<void> {
       );
       socket.bind(port, host, () => resolve());
     });
-  } finally {
-    await new Promise<void>((resolve) => socket.close(() => resolve()));
-  }
-}
-
-/** The TypeScript WebTransport adapter cannot bind port 0 and report it, so its launcher picks one. */
-async function freeUdpPort(): Promise<number> {
-  const socket = createSocket("udp4");
-  try {
-    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
-    return socket.address().port;
   } finally {
     await new Promise<void>((resolve) => socket.close(() => resolve()));
   }
