@@ -19,10 +19,19 @@ interface WorkspaceCase {
   readonly workspaces: number;
   /** Backends the case applies to; every backend when absent. */
   readonly backends?: readonly Backend[];
-  run(
-    open: (index: number) => Promise<SharedFilesystem>,
-    workspace: (index: number) => string,
-  ): Promise<void>;
+  run(open: OpenWorkspace, workspace: (index: number) => string): Promise<void>;
+}
+
+/**
+ * Open workspace `index`. With `observeSyncHandles`, the filesystem's Workers report every
+ * rejected `createSyncAccessHandle()` on the BroadcastChannel of that name.
+ */
+type OpenWorkspace = (index: number, observeSyncHandles?: string) => Promise<SharedFilesystem>;
+
+/** A sync access handle request the filesystem's OPFS I/O Worker saw rejected. */
+interface SyncHandleRejection {
+  readonly file: string;
+  readonly error: string;
 }
 
 const textEncoder = new TextEncoder();
@@ -66,6 +75,29 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
   await root.removeEntry(entry.name, { recursive: true }).catch((error: unknown) => {
     if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
   });
+}
+
+/**
+ * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()` so each
+ * rejection is posted to `channel` before it reaches the caller. Revoke the returned URLs.
+ */
+function syncHandleObserverURLs(workerURL: string | URL, channel: string): string[] {
+  const target = new URL(workerURL, globalThis.location.href).href;
+  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+const prototype = FileSystemFileHandle.prototype;
+const create = prototype.createSyncAccessHandle;
+prototype.createSyncAccessHandle = async function () {
+  try {
+    return await create.call(this);
+  } catch (error) {
+    channel.postMessage({ file: this.name, error: String(error?.name ?? error) });
+    throw error;
+  }
+};`;
+  const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
+  // Static imports evaluate in order, so the wrapper is in place before the Worker installs.
+  const entry = `import ${JSON.stringify(probeURL)};\nimport ${JSON.stringify(target)};\n`;
+  return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
 }
 
 /**
@@ -144,7 +176,8 @@ const workspaceCases: readonly WorkspaceCase[] = [
   },
   {
     // WebKit releases a closing tab's Web Lock before its storage process has closed every sync
-    // access handle the tab held: `meta` can be free while an extent is still locked.
+    // access handle the tab held: `meta` can be free while an extent is still locked. The extents
+    // stay held until the new owner has been refused one, so the open must retry to succeed.
     label: "a new owner opens while the last owner's extent handles are still closing",
     workspaces: 1,
     backends: ["opfs"],
@@ -153,13 +186,23 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await first.writeFile("/handoff.txt", "kept");
       await first.dispose();
       const release = await holdOpfsExtents(workspace(0));
-      const timer = setTimeout(release, 250);
+      const channel = new BroadcastChannel(`waffle-sync-handles-${crypto.randomUUID()}`);
+      let refused: SyncHandleRejection | undefined;
+      channel.onmessage = (event: MessageEvent<SyncHandleRejection>) => {
+        refused ??= event.data;
+        release();
+      };
+      // Only a hang cap: a new owner that is never refused fails the check below.
+      const cap = setTimeout(release, 30_000);
       try {
-        const second = await open(0);
+        const second = await open(0, channel.name);
+        check(refused, "The new owner opened without being refused a held extent");
+        check(refused.file !== "meta", `The new owner was refused ${refused.file}`);
         check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
         await second.dispose();
       } finally {
-        clearTimeout(timer);
+        clearTimeout(cap);
+        channel.close();
         release();
       }
     },
@@ -193,13 +236,16 @@ function backendCases(
         check(name !== undefined, `Case opened unallocated workspace ${index}`);
         return name;
       };
-      const open = async (index: number) => {
+      const workerURLs: string[] = [];
+      const open: OpenWorkspace = async (index, observeSyncHandles) => {
         const name = workspace(index);
-        const filesystem = new SharedFilesystem({
-          storage: backend,
-          name,
-          worker: filesystemWorkerURL,
-        });
+        let worker = filesystemWorkerURL;
+        if (observeSyncHandles !== undefined) {
+          const urls = syncHandleObserverURLs(filesystemWorkerURL, observeSyncHandles);
+          workerURLs.push(...urls);
+          worker = urls[0]!;
+        }
+        const filesystem = new SharedFilesystem({ storage: backend, name, worker });
         opened.push(filesystem);
         await filesystem.ready();
         return filesystem;
@@ -208,6 +254,7 @@ function backendCases(
         () => run(open, workspace),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
+          for (const url of workerURLs) URL.revokeObjectURL(url);
           for (const entry of allocated) await deleteStorage(entry);
         },
       );
