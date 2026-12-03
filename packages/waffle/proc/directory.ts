@@ -179,8 +179,10 @@ function liveCells(raw: BigInt64Array, id: number, offset: number, count = 1): T
   return new TaggedCells(typedArraySubarray(raw, offset, offset + count), id, validity(raw, id));
 }
 function identity(raw: BigInt64Array): number {
-  const value = atomicsLoad(raw, 0);
-  return (value & 0xffffffffn) === 1n ? Number(value >> 32n) : 0;
+  return identityOf(atomicsLoad(raw, 0));
+}
+function identityOf(control: bigint): number {
+  return (control & 0xffffffffn) === 1n ? Number(control >> 32n) : 0;
 }
 function valid(raw: BigInt64Array, id: number): boolean {
   return atomicsLoad(raw, 0) === packedControl(id, 1);
@@ -210,15 +212,26 @@ function allocate(
   );
 }
 export function directorySlots(directory: SharedArrayBuffer): number[] {
-  const slots: number[] = [];
-  for (let slot = 0; slot < directoryCapacity(directory); slot++)
-    if (identity(row(directory, slot))) arrayAppend(slots, slot);
-  return slots;
+  return liveSlots(directory, false);
 }
 export function directoryJobs(directory: SharedArrayBuffer): number[] {
+  return liveSlots(directory, true);
+}
+/**
+ * Slots whose row holds a live identity. One view over the whole table: spawn sweeps every job
+ * slot twice, and a view per slot costs more than the atomic reads themselves.
+ */
+function liveSlots(directory: SharedArrayBuffer, job: boolean): number[] {
+  const capacity = directoryCapacity(directory);
+  const words = job ? JOB_WORDS : PROCESS_WORDS;
+  const table = new BigInt64ArrayConstructor(
+    directory,
+    HEADER_BYTES + (job ? capacity * PROCESS_WORDS * 8 : 0),
+    capacity * words,
+  );
   const slots: number[] = [];
-  for (let slot = 0; slot < directoryCapacity(directory); slot++)
-    if (identity(row(directory, slot, true))) arrayAppend(slots, slot);
+  for (let slot = 0; slot < capacity; slot++)
+    if (identityOf(atomicsLoad(table, slot * words))) arrayAppend(slots, slot);
   return slots;
 }
 export function directoryJob(directory: SharedArrayBuffer, slot: number, expected?: number) {
