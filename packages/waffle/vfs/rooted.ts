@@ -28,7 +28,6 @@ import {
   DEFAULT_READ_FILE_MAX_BYTES,
   MAX_DIR_PAGE_ENTRIES,
   MAX_READ_FILE_MAX_BYTES,
-  PATH_MAX,
   SYMLOOP_MAX,
   type BytePath,
   type CallerContext,
@@ -358,6 +357,20 @@ export function createRootedHandle(
   const resolveParent = (path: BytePath) =>
     host.resolveRootedParent(mount.id, rootInode, encodeBytePath(path), absoluteSymlinks, caller);
 
+  // A no-follow remove walks its parent path under the refuse-all policy, so no link anywhere in
+  // the path is followed. It may fail after removing some entries, so roots revalidate either way.
+  const removeTree = (path: BytePath): Promise<boolean> =>
+    host.runSerializedMutation(async () => {
+      await assertLive();
+      const raw = encodeBytePath(path);
+      const parent = await host.resolveRootedParent(mount.id, rootInode, raw, "reject-all", caller);
+      try {
+        return await applyRemoveTree(host, mount, parent, caller);
+      } finally {
+        await host.revalidateEntryBoundRoots(mount.driver);
+      }
+    });
+
   const commitMutation = <T>(fn: () => Promise<T>): Promise<T> =>
     host.runSerializedMutation(async () => {
       await assertLive();
@@ -556,7 +569,7 @@ export function createRootedHandle(
         if (options.ifVersion) {
           throw new VfsErrnoError(Errno.EINVAL, "ifVersion cannot be combined with recursive");
         }
-        return commitMutation(() => applyRemoveTree(host, mount, resolveParent, path, caller));
+        return removeTree(path);
       }
       return commitMutation(() =>
         applyUnlink(host, mount, resolveParent, path, options?.ifVersion, caller),
@@ -1154,11 +1167,9 @@ async function applyRmdir(
 async function applyRemoveTree(
   host: RootedHost,
   mount: RootedMountView,
-  resolveParent: (path: BytePath) => Promise<RootedParentAndLeaf>,
-  path: BytePath,
+  { parent, leaf, trailingSlash }: RootedParentAndLeaf,
   caller: CallerContext,
 ): Promise<boolean> {
-  const { parent, leaf, trailingSlash } = await resolveParent(path);
   const existing = await mount.driver.lookup(caller, parent.ino, leaf);
   if (!existing) return false;
   if (trailingSlash && existing.inode.kind !== "directory") {
@@ -1178,14 +1189,17 @@ async function assertNoMountWithin(mount: RootedMountView, dir: InodeId): Promis
   }
 }
 
+/** Walk `dir`'s parent chain to its top, however deep, stopping if it ever revisits a directory. */
 async function isDirectoryWithin(
   driver: FilesystemDriver,
   dir: InodeId,
   ancestor: InodeId,
 ): Promise<boolean> {
+  const visited = new Set<InodeId>();
   let cur: InodeId | undefined = dir;
-  for (let depth = 0; cur !== undefined && depth < PATH_MAX; depth++) {
+  while (cur !== undefined && !visited.has(cur)) {
     if (cur === ancestor) return true;
+    visited.add(cur);
     cur = (await driver.getDirectoryParent(cur))?.parent;
   }
   return false;
@@ -1236,16 +1250,26 @@ async function removeTreeChildren(
     throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
   }
   checkInodeAccess(caller, dir, ACCESS_READ, mount.flags);
-  let cursor: DirectoryCursor | undefined = {};
-  try {
-    while (cursor) {
-      const page = await mount.driver.readDirectory(caller, dir.ino, cursor, MAX_DIR_PAGE_ENTRIES);
-      cursor = page.done ? undefined : page.nextCursor;
-      await removeTreePage(host, mount, dir, page.entries, caller);
-    }
-  } finally {
-    if (cursor) mount.driver.closeDirectoryCursor?.(cursor);
+  // Every listed entry is removed or the walk throws, so each page starts from the top again.
+  for (;;) {
+    const entries = await readTreeHead(mount, dir, caller);
+    if (entries.length === 0) return;
+    await removeTreePage(host, mount, dir, entries, caller);
   }
+}
+
+/** The first page of a directory, read live where the driver can, so listing needs no space. */
+async function readTreeHead(
+  mount: RootedMountView,
+  dir: InodeRecord,
+  caller: CallerContext,
+): Promise<readonly DirectoryEntry[]> {
+  if (mount.driver.readDirectoryHead) {
+    return mount.driver.readDirectoryHead(dir.ino, MAX_DIR_PAGE_ENTRIES);
+  }
+  const page = await mount.driver.readDirectory(caller, dir.ino, {}, MAX_DIR_PAGE_ENTRIES);
+  if (page.nextCursor) mount.driver.closeDirectoryCursor?.(page.nextCursor);
+  return page.entries;
 }
 
 async function removeTreePage(
@@ -1257,7 +1281,8 @@ async function removeTreePage(
 ): Promise<void> {
   for (const entry of entries) {
     const child = await mount.driver.lookup(caller, dir.ino, entry.name);
-    if (child) await removeTreeEntry(host, mount, dir, entry.name, child.inode, caller);
+    if (!child) throw new VfsErrnoError(Errno.ESTALE, "Directory changed during removal");
+    await removeTreeEntry(host, mount, dir, entry.name, child.inode, caller);
   }
 }
 

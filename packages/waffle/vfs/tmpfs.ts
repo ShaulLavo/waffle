@@ -284,6 +284,11 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
+  readDirectoryHead(inode: InodeId, limit: number): readonly DirectoryEntry[] {
+    const head = this.requireDirectory(inode).sortedEntries.slice(0, limit);
+    return head.map((item) => ({ name: item.name, ino: item.inode.ino, kind: item.inode.kind }));
+  }
+
   closeDirectoryCursor(cursor: DirectoryCursor): void {
     this.dirCursors.close(cursor);
   }

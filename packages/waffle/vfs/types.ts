@@ -154,7 +154,7 @@ export interface RootOptions {
    * Linux `RESOLVE_NO_SYMLINKS`. Calls that act on a final link itself (`stat` with
    * `follow: false`, `readlink`, `unlink`, `rename`) still work. Overrides `absoluteSymlinks`.
    */
-  readonly symlinks?: "follow" | "reject";
+  readonly symlinks?: "reject";
 }
 
 /**
@@ -165,9 +165,10 @@ export interface RootOptions {
 export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
 
 /**
- * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`: it never
- * follows a symlink (a link is removed, not its target), returns `false` for a missing entry, and
- * refuses with `EBUSY`, before removing anything, a tree with a mount anywhere inside it.
+ * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`, without
+ * following any symlink: a link in the tree is removed, not its target, and a link earlier in the
+ * path fails with `ELOOP`. It returns `false` for a missing entry and refuses with `EBUSY`, before
+ * removing anything, a tree with a mount anywhere inside it.
  */
 export type UnlinkOptions =
   | { readonly ifVersion?: EntryVersion; readonly recursive?: false }
@@ -452,6 +453,12 @@ export interface FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage>;
   closeDirectoryCursor?(cursor: DirectoryCursor): void;
+  /**
+   * The first `limit` entries of a directory, in name order, read live: no cursor, no snapshot and
+   * no budget charge. Only for a caller that holds the namespace mutation lock and removes what it
+   * reads (recursive unlink), so a full volume can still free space.
+   */
+  readDirectoryHead?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
   sync(throughMutation: bigint): Promise<SyncResult>;
 

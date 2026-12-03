@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createRuntime } from "../index.js";
+import { connectRuntimeView, createRuntime } from "../index.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -7,7 +7,7 @@ import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
 import { PublicRootedHandle } from "../vfs/public/handles.js";
 import type { VfsRootedFilesystem } from "../vfs/rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
-import type { FilesystemDriver, WatchBatch } from "../vfs/types.js";
+import type { CallerContext, FilesystemDriver, WatchBatch } from "../vfs/types.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
 const enc = new TextEncoder();
@@ -255,6 +255,83 @@ describe.each(drivers)("a root with symlinks: reject (%s)", (_name, makeDriver) 
   });
 });
 
+describe.each(drivers)("recursive unlink review fixes (%s)", (_name, makeDriver) => {
+  test("a link anywhere in the parent path is refused, not followed, on a default root", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const top = await vfs.openRoot("/");
+    await top.mkdir("/proj/real/dir", { recursive: true });
+    await writeText(top, "/proj/real/dir/file", "kept");
+    await top.symlink("real", "/proj/alias");
+    await top.symlink("/real", "/proj/abs-alias");
+    const proj = await vfs.openRoot("/proj");
+
+    expect(await errnoOf(proj.unlink("alias/dir", { recursive: true }))).toBe(Errno.ELOOP);
+    expect(await errnoOf(proj.unlink("abs-alias/dir", { recursive: true }))).toBe(Errno.ELOOP);
+    expect(await errnoOf(proj.unlink("alias/dir/file", { recursive: true }))).toBe(Errno.ELOOP);
+
+    expect(await readText(proj, "real/dir/file")).toBe("kept");
+    expect(await proj.unlink("alias", { recursive: true })).toBe(true);
+    expect(await names(proj, ".")).toEqual(["abs-alias", "real"]);
+  });
+
+  test("a mount deeper than any path can reach still refuses before anything is removed", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const top = await vfs.openRoot("/");
+    await top.mkdir("/proj/tree/a-first", { recursive: true });
+    await top.mkdir("/proj/tree/z", { recursive: true });
+    await top.mkdir("/proj/m/mnt", { recursive: true });
+    await vfs.mount({ at: "/proj/m/mnt", driver: tmpfs() });
+    // 4,500 levels, past the 4,096-byte path limit, built through chained inode-bound roots.
+    const chunk = Array.from({ length: 450 }, () => "d").join("/");
+    let bottom = await vfs.openRoot("/proj/tree/z", { binding: "inode" });
+    for (let i = 0; i < 10; i++) {
+      await bottom.mkdir(chunk, { recursive: true });
+      const at = { mountId: bottom.mountId, dirIno: bottom.rootInode };
+      bottom = await vfs.openRoot(chunk, { binding: "inode" }, undefined, at);
+    }
+    const proj = await vfs.openRoot("/proj");
+    await bottom.renameFrom(proj, "m", "m");
+
+    expect(await errnoOf(proj.unlink("tree", { recursive: true }))).toBe(Errno.EBUSY);
+    expect(await names(proj, "tree")).toEqual(["a-first", "z"]);
+  });
+
+  test("a recursive unlink that fails partway still expires roots it removed", async () => {
+    const vfs = await engineWith(await makeDriver());
+    const top = await vfs.openRoot("/");
+    await top.mkdir("/proj");
+    await top.chmod("/proj", 0o777);
+    const user: CallerContext = { pid: 2, uid: 1000, gid: 1000, umask: 0o022 };
+    const proj = await vfs.openRoot("/proj", {}, user);
+    await proj.mkdir("tree/a", { recursive: true });
+    await proj.mkdir("tree/b/c", { recursive: true });
+    await proj.chmod("tree/b", 0o555);
+    const watched = await vfs.openRoot("/proj/tree/a");
+    const watch = watched.watch()[Symbol.asyncIterator]();
+    const next = watch.next();
+
+    expect(await errnoOf(proj.unlink("tree", { recursive: true }))).toBe(Errno.EACCES);
+    expect(await names(proj, "tree")).toEqual(["b"]);
+
+    const hangCap = new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 5000));
+    const settled = await Promise.race([next, hangCap]);
+    expect(settled).toEqual({ value: { kind: "gap", reason: "replaced" }, done: false });
+  });
+});
+
+test("a full tmpfs can still be emptied by a recursive unlink", async () => {
+  const budget = new TmpfsBudget(1024 * 1024);
+  const vfs = await engineWith(new TmpfsDriver({ budget, rootMode: 0o755 }));
+  const full = await vfs.openRoot("/");
+  await full.mkdir("tree/sub", { recursive: true });
+  await writeText(full, "tree/empty", "");
+  await writeText(full, "tree/sub/data", "x".repeat(4096));
+  budget.reserve(budget.available);
+
+  expect(await full.unlink("tree", { recursive: true })).toBe(true);
+  expect(await names(full, ".")).toEqual([]);
+});
+
 test("the options reach the kernel Worker through runtime.filesystem.root", async () => {
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
@@ -273,6 +350,22 @@ test("the options reach the kernel Worker through runtime.filesystem.root", asyn
     expect(await strict.unlink("tree", { recursive: true })).toBe(true);
     expect((await top.stat("outside")).kind).toBe("directory");
     expect(await errnoOf(top.stat("proj/tree"))).toBe(Errno.ENOENT);
+
+    // A writable RuntimeView carries the option; a read-only one still refuses.
+    await top.mkdir("proj/viewed/sub", { recursive: true });
+    const proj = await runtime.filesystem.root("/proj");
+    const writable = await connectRuntimeView(
+      runtime.createViewPort({ filesystem: { root: proj, writable: true } }),
+    );
+    const readOnly = await connectRuntimeView(
+      runtime.createViewPort({ filesystem: { root: proj, writable: false } }),
+    );
+    const refused = readOnly.filesystem!.unlink("viewed", { recursive: true });
+    expect(await errnoOf(refused)).toBe(Errno.EROFS);
+    expect(await writable.filesystem!.unlink("viewed", { recursive: true })).toBe(true);
+    expect(await errnoOf(top.stat("proj/viewed"))).toBe(Errno.ENOENT);
+    writable.disconnect();
+    readOnly.disconnect();
   } finally {
     await runtime.dispose();
   }
