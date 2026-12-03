@@ -81,6 +81,8 @@ export interface OpfsExtentDiskOptions {
   readonly readOnly?: boolean;
   readonly maxHandles?: number;
   readonly handleBudget?: OpfsHandleBudget;
+  /** Cancels the OPFS open handshake and releases reserved handles cleanly. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -159,6 +161,11 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (readOnly && create) {
       throw new VfsErrnoError(Errno.EROFS, "Cannot open read-only OPFS volume with create: true");
     }
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled");
+    }
     const maxHandles = options.maxHandles ?? 16;
     if (!Number.isInteger(maxHandles) || maxHandles < 2) {
       throw new VfsErrnoError(Errno.EINVAL, "OPFS maxHandles must be an integer >= 2");
@@ -185,7 +192,17 @@ export class OpfsExtentDisk implements ExtentDisk {
       extraBudget,
       maxHandles,
     );
+    const onAbort = () => {
+      const reason = options.signal?.reason;
+      disk.fail(
+        reason instanceof Error
+          ? reason
+          : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled"),
+      );
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      if (options.signal?.aborted) onAbort();
       await disk.send({
         id: 0,
         incarnation: options.incarnation,
@@ -200,6 +217,8 @@ export class OpfsExtentDisk implements ExtentDisk {
       extraBudget?.release(maxHandles);
       runtimeBudget.release(maxHandles);
       throw err;
+    } finally {
+      options.signal?.removeEventListener("abort", onAbort);
     }
   }
 
