@@ -105,6 +105,10 @@ export class LaneSupervisor {
     return { view, ownerEpoch: this.ownerEpoch };
   }
 
+  hasLane(laneId: number): boolean {
+    return this.lanes.has(laneId);
+  }
+
   /** Release a lane, fencing its SAB epoch and waking any blocked guest waiter. */
   releaseLane(laneId: number): void {
     const view = this.lanes.get(laneId);

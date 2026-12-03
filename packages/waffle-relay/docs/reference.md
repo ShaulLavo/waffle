@@ -171,7 +171,7 @@ subject count and rate accounting as WebSocket.
 
 Generated certificates use P-256 and last 13 days. Their keys and PEM files leave generation scratch before publication. The default seven-day rotation stops only the WebTransport endpoint and starts a new one on the same configured port. Live WebTransport connections reset with `ECONNRESET` and are never replayed. Existing WebSocket connections remain open. The exact pinned native library cannot replace a running HTTP/3 certificate; the relay never calls its ineffective `updateCert` wrapper.
 
-`rotationMs` is an integer between one second and 12 days. A wall-clock check runs every minute, and discovery checks again before advertising a hash. Clock rollback, the renewal time or the one-hour expiry guard triggers the same fenced operation. The certificate is checked before construction and again before publication. An endpoint owns its admissions before any asynchronous step. Close and rotation share one monotonic 12-second operation budget. This bounds asynchronous work, not a native synchronous call that does not return. Failed cleanup rejects and retains its ownership record.
+`rotationMs` is an integer between one second and 12 days. A wall-clock check runs every minute, and discovery checks again before advertising a hash. Clock rollback, the renewal time or the one-hour expiry guard triggers the same fenced operation. The certificate is checked before construction and again before publication. An endpoint owns its admissions before any asynchronous step. Close and rotation share one monotonic 12-second operation budget. This bounds asynchronous work, not a native synchronous call that does not return. Failed cleanup rejects and retains its ownership record. `close()` may be called at any point of a rotation: it joins the work in flight, then stops every endpoint still owned. A rejected relay `close()` is not final. Calling it again starts a new attempt with a new budget, and it resolves once the retained work has settled. A stream whose own cleanup failed stays counted, so later calls keep rejecting for it.
 
 `onEndpointFailure` receives only `{ code, manualActionRequired }`. Its return value cannot hold lifecycle serialization. Throws, rejected promises and calls to `close()` do not prevent the CLI's independent fatal finalizer. Fatal generated-certificate failures make the CLI exit 1 after cleanup. An operator-provided `{ cert, key }` certificate uses normal browser chain and hostname validation and advertises no hash. Expiry in that mode requires replacing the files and restarting the service; it does not cause an automatic restart loop.
 
@@ -211,13 +211,23 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. The upstream resolver follows
-CNAMEs, and each family uses the addresses of its own record type from a NOERROR reply. "No records"
-(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, a
-timeout, a malformed reply or another response code) fails the open with `dns-failed`, even when
-the other family answered, and so does an empty answer in both families. The whole resolution runs
-under one deadline, the open's `connectTimeoutMs` budget: a lookup that finishes at or after it is
-`dns-failed`, and what remains carries over to the dial.
+because grant keys are exact names, and caches nothing between opens. A reply that holds only a CNAME
+is followed with a query for its target, and each family uses the addresses of its own record type
+from a NOERROR reply. "No records"
+(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
+resolver's own timeout, a malformed reply or another response code) fails the open with
+`dns-failed`, even when the other family answered, and so does an empty answer in both families.
+After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
+one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
+after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. Each question,
+the name and then each CNAME target, is asked on its own: one query to one nameserver gets one
+`timeout`, which also covers the TCP retry after a truncated reply, and a question that runs out of
+it goes to the next nameserver. With the
+system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
+from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
+runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
+or finishing at that moment, ends the open with `target-timeout`, and what remains of the budget
+carries over to the dial.
 Every answer is classified as before, and the target socket receives one numeric address: the first
 IPv4 answer, or the first IPv6 answer when there is no IPv4 answer. An open holds its
 `maxConnections` slot from before its request is read until it closes, so `maxConnections` bounds
@@ -231,17 +241,39 @@ and each connection serves one request.
 
 **Health and diagnostics.** `GET /healthz` and `GET /readyz` behave as above. `GET /diagnostics` on
 the diagnostics listener returns the conformance contract's shape: `ready`, `activeStreams`,
-`activeSessions` (`null` without WebTransport), `activeLeases` and per-flow `flows`. The server
+`activeSessions` (0 until the WebTransport carrier lands), `activeLeases` and per-flow `flows`. The server
 takes accepts from the two listeners in turn, so a relay listener that is always ready cannot starve
 diagnostics. Once shutdown starts, a connection accepted in the same instant is not served.
 
-**Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
-is full, events are dropped and the next line is a `log-dropped` event with the count. A refused
-open is a `denied` event with its `reason`, never a `close`. Shutdown ends with a `stopped` event.
+**WebSocket streams.** `GET /v1/tcp` follows [TCP protocol v1](#tcp-protocol-v1). An upgraded
+stream keeps its connection's lease and takes one global admission until its carrier closes. Each
+stream reads from the target only while the client has granted credit, at most 64 KiB at a time,
+and hands the carrier one frame at a time. Its upload store holds at most the server's receive
+window. The dial and the open reply finish within what is left of the open's `connectTimeoutMs`
+budget. A connection that completes at or after the deadline is closed unused and the open is
+`target-timeout`; a reply not handed by the deadline drops the carrier. An open header that arrives at or after `headerTimeoutMs` closes with 1008.
+Drain-deadline expiry closes with 4003 and the log reason `drain-expired`, and a dial that fails
+with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`. A refused open's reply is followed by
+close 4001; a refused upgrade (origin or limit) closes with 1000 after its reply.
 
-**Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, waits up to five seconds for
-open connections, gives queued log lines up to two seconds to reach stdout, then exits 0. A stdout
-reader that stopped draining does not hold the process.
+**Issuer and discovery.** `POST /v1/tcp/token` and `POST /v1/tcp/session` behave as described in
+[TCP tokens and issuer](#tcp-tokens-and-issuer). Discovery returns `{ v: 1, webtransport: null }`
+until the WebTransport carrier lands.
+
+**Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
+is full, events are dropped and the next line is a `log-dropped` event with the count. The line
+after `ready` is a `budget` event: the count cap and per-unit byte figure of each phase (connection
+leases, admitted streams, DNS lookups and the log queue) and their sum, the application's worst
+case. Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
+after cleanup, with `reason` (`fin`, `target-reset`, `idle-timeout`, `drain-expired`, `shutdown`,
+`protocol`, `header-timeout` or `carrier-loss`) and `resetCode` for 4001 to 4004. A refused open,
+including a refused upgrade, is one `denied` event with its `reason`, never a `close`. Shutdown
+ends with a `stopped` event.
+
+**Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, closes live streams with
+4004, waits up to five seconds for connections and streams, gives queued log lines up to two
+seconds to reach stdout, then exits 0. A stdout reader that stopped draining does not hold the
+process.
 
 **Development token.** `serve --dev` mints its token, scoped to every `--destination`, and checks it
 with the verifier before binding. It also checks that the open header a client sends with it, at the
@@ -249,4 +281,9 @@ largest window, fits the protocol's 8,192 bytes for every destination. A destina
 fails either check (including more than 128 entries) is a startup error. The token is printed to
 stderr after the ready line and lasts one hour.
 
-This build has no `/v1/tcp` route yet, and it refuses a config with `tcp.webtransport`.
+**Image.** `server/Dockerfile` builds the static musl binary from the locked workspace and copies
+it onto a distroless nonroot base; both bases are pinned by digest. The image runs
+`serve --config /etc/waffle-relay/relay.json` as uid 65532, so a mounted secret file must be owned
+by that uid with mode 0600, or the secret comes from `WAFFLE_RELAY_TOKEN_SECRET`.
+
+This build refuses a config with `tcp.webtransport`.

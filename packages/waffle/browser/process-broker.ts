@@ -17,6 +17,7 @@ import { TerminalOutputs } from "./process-broker/terminal-outputs.js";
 import { CommandLaunch } from "./process-broker/command-launch.js";
 import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-dispatch.js";
 import { CommandScopes } from "./process-broker/command-scopes.js";
+import { ExecStaging } from "./process-broker/exec-staging.js";
 import { ProcessImages, type ImageControllerBindings } from "./process-broker/process-images.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
@@ -191,6 +192,7 @@ export class BrowserProcessBroker {
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
+    const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
       codec: (transport) => this.descriptors.forProcess(transport),
@@ -207,12 +209,9 @@ export class BrowserProcessBroker {
       transferCleanup: (transport, cleanup) => this.commands.trackTransfer(transport, cleanup),
       retireRejected: (transport) => this.retireRejectedCommand(transport),
       canExec: (transport) => this.images.canExec(transport),
-      discardExec: (transport) => {
-        const filesystem = filesystemIdentity(transport);
-        this.options.filesystem.revoke(filesystem);
-        if (this.commands.contains(transport)) return this.options.filesystem.quiesce(filesystem);
-        this.options.filesystem.reap(filesystem);
-      },
+      stageExec: (...exec) => staging.stage(...exec),
+      publishExec: (transport) => staging.publish(transport),
+      discardExec: (transport) => staging.discard(transport),
     });
     this.rootDirectories = new RootDirectories(
       options,
@@ -878,7 +877,7 @@ export class BrowserProcessBroker {
   revokeRuntimeProcess(pid: number, directoryId?: string): void {
     this.accesses.revoke(pid, directoryId);
     this.images.disposeAccess(pid);
-    if (directoryId === undefined) this.images.shutdownNotifications(pid);
+    if (directoryId === undefined) this.images.releasePorts(pid);
     // A root directory owns its publication registry. Rejected foreign identities cannot
     // revoke an admitted or still-pending process that happens to use the same numeric PID.
     for (const [rootPid, transport] of this.rootDirectories.entries()) {
@@ -886,7 +885,7 @@ export class BrowserProcessBroker {
         continue;
       for (const state of directoryProcesses(transport.directory))
         if (state.pid === pid) {
-          this.images.shutdownNotifications(pid);
+          this.images.releasePorts(pid);
           this.rootDirectories.registryFor(rootPid)?.revoke(pid);
           return;
         }

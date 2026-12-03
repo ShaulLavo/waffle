@@ -1,3 +1,4 @@
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import {
   commandExecTransfer,
   commandTransferFailed,
@@ -113,6 +114,8 @@ export interface WorkerDescriptorCodec {
 }
 export interface WorkerProcessTransport {
   readonly kind: "directory";
+  /** The Worker image's claim word on a bootstrap's own transport; see bootstrap-claim. */
+  readonly bootstrapClaim?: SharedArrayBuffer;
   readonly generation: number;
   readonly commandTransfer?: SharedArrayBuffer;
   directory: SharedArrayBuffer;
@@ -133,6 +136,7 @@ export interface WorkerProcessTransport {
 export function workerProcessPipeRegistry(
   transport: WorkerProcessTransport,
 ): PipePublicationRegistryHandle {
+  requireBootstrapClaim(transport);
   const data = transport.data;
   if (!data || typeof data !== "object" || !("pipeRegistry" in data))
     throw new TypeError("Worker bootstrap requires the admitted root pipe registry");
@@ -301,6 +305,13 @@ export interface WorkerSpawnTransfer {
   /** Release the fence only after publication or failed-reservation confirmation. */
   release?(): void;
 }
+export interface WorkerExecTransfer {
+  data?: unknown;
+  /** Describes descriptors without new references; the page retains the successor's own. */
+  codec?: WorkerDescriptorCodec;
+  /** Runs after the request is published. */
+  commit?(): void;
+}
 export interface WorkerProcessClientOptions {
   transport: WorkerProcessTransport;
   descriptors: DescriptorTable;
@@ -312,11 +323,8 @@ export interface WorkerProcessClientOptions {
     cleanupFailed?: (error: unknown) => void,
     processKind?: ProcessKind,
   ): WorkerSpawnTransfer;
-  prepareExec?(
-    pid: number,
-    cleanupFailed?: (error: unknown) => void,
-    keptFds?: readonly number[],
-  ): WorkerSpawnTransfer;
+  /** Exec holds nothing of its own: the page stages the successor's descriptors. */
+  prepareExec?(keptFds: readonly number[]): WorkerExecTransfer;
   registerRevocation?(hook: () => void): () => void;
   /** Synchronously freeze shared endpoint cursors after default signal death is selected.
    * A shared pipe publication registry supplies this hook without entering the guest worker.
@@ -409,7 +417,7 @@ export class WorkerProcessClient {
     const sources = this.spawnSources(snapshot);
     const completion = allocateSharedControl(EXEC_COMPLETION_BYTES);
     const references = new MapConstructor<OpenDescription, number>();
-    let transfer: WorkerSpawnTransfer | undefined;
+    let transfer: WorkerExecTransfer | undefined;
     let codec = this.options.codec;
     const staged: WorkerProcessTransport = {
       ...this.options.transport,
@@ -425,12 +433,7 @@ export class WorkerProcessClient {
       arrayAppend(keptFds, snapshot.fds[index]!.parent);
     }
     try {
-      transfer = this.options.prepareExec(
-        pid,
-        (error) =>
-          recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error),
-        keptFds,
-      );
+      transfer = this.options.prepareExec(keptFds);
       codec = transfer.codec ?? codec;
       staged.data = transfer.data;
       this.exportBindings(staged, snapshot, sources, references, codec);
@@ -452,23 +455,13 @@ export class WorkerProcessClient {
         completion,
       });
     } catch (error) {
-      try {
-        if (!published || !handoff)
-          this.rollbackTransfer(codec, staged.resources, transfer, "exec", staged.generation);
-        else recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
-      } finally {
-        transfer?.release?.();
-      }
+      // Descriptions hold no references, so an unpublished request leaves nothing to undo.
+      if (published && handoff)
+        recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
       throw error;
     }
     try {
       transfer?.commit?.();
-    } catch (error) {
-      recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
-      this.report(error);
-    }
-    try {
-      transfer?.release?.();
     } catch (error) {
       recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
       this.report(error);
@@ -746,13 +739,12 @@ export class WorkerProcessClient {
     codec: WorkerDescriptorCodec,
     resources: readonly unknown[],
     transfer: WorkerSpawnTransfer | undefined,
-    kind: "spawn" | "exec",
     target: number,
   ): boolean {
     let cleaned = true;
     const fail = (error: unknown) => {
       cleaned = false;
-      recordCommandTransferFailure(this.options.transport, kind, target, error);
+      recordCommandTransferFailure(this.options.transport, "spawn", target, error);
       this.report(error);
     };
     for (let index = 0; index < resources.length; index++) {
@@ -789,7 +781,7 @@ export class WorkerProcessClient {
           describeStartError(error),
         );
       }
-      cleaned = this.rollbackTransfer(codec, child?.resources ?? [], transfer, "spawn", pid);
+      cleaned = this.rollbackTransfer(codec, child?.resources ?? [], transfer, pid);
       if (child && state && cleaned) {
         captureNativeReturn(child)();
         controlStore(state.confirmed, 0, 1);
@@ -1133,6 +1125,7 @@ export class WorkerProcessClient {
 
 /** Validate every child binding before importing or replacing a descriptor. */
 function validateWorkerBindings(transport: WorkerProcessTransport): void {
+  requireBootstrapClaim(transport);
   const targets = new SetConstructor<number>();
   for (let index = 0; index < transport.bindings.length; index++) {
     const binding = transport.bindings[index]!;

@@ -103,6 +103,7 @@ import {
   isInstance,
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import type { GroupMember } from "../group/member.js";
@@ -529,6 +530,8 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   host: RuntimeWorkerHost,
   operations?: GuestOperationBinding,
 ): Promise<void> {
+  // A Worker the broker already retired is being terminated: it must not report or enter.
+  if (!claimBootstrap(req.runtimeProcess)) return;
   const hooks = captureWorkerHost(host);
   if (!req.controlGrant) throw new TypeError("Worker bootstrap requires a shared control grant");
   const allocateShared = createSharedControlAllocator(req.controlGrant, (buffer) =>
@@ -752,9 +755,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         return;
       }
       const handoff = replacing ? execHandoff : undefined;
-      if (handoff && fs.locks.hasActivePosixLocks?.()) {
-        fs.locks.handoffPosix?.(handoff.successorOwner);
-      }
       if (handoff) {
         disposeProcessDescriptors(wasi, discardedStdio, { kind: "exec", keptFds: handoff.keptFds });
         return;
