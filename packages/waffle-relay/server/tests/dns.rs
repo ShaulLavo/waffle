@@ -189,9 +189,13 @@ async fn open(relay: &Relay, host: &str) -> Result<String, TcpErrorCode> {
         now_seconds: 100,
         now_ms: 0,
     };
+    let stream = relay
+        .admissions
+        .reserve()
+        .map_err(|_| TcpErrorCode::Limit)?;
     relay
         .policy
-        .authorize(&relay.admissions, &relay.resolver, &request)
+        .authorize(stream, &relay.admissions, &relay.resolver, &request)
         .await
         .map(|granted| granted.peer.to_string())
         .map_err(|denied| denied.code)

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
-use crate::admission::{Admissions, SubjectAdmission};
+use crate::admission::{Admissions, StreamAdmission, SubjectAdmission};
 use crate::destination::{Target, canonical_destination};
 use crate::error::TcpErrorCode;
 use crate::resolver::{Resolve, resolve_destination};
@@ -165,8 +165,13 @@ impl Policy {
     /// The effective open policy, in the TypeScript server's order: token, subject admission,
     /// canonical request, token scope, allowlist, then resolution. A denial carries whatever it
     /// had learned, for the denial log.
+    ///
+    /// The caller reserves the global stream slot before reading the open header and hands it in,
+    /// so no open reaches DNS without holding one. A denial, or dropping the future, releases it;
+    /// an admitted open carries it in [`Authorized`].
     pub async fn authorize<R: Resolve>(
         &self,
+        stream: StreamAdmission,
         admissions: &Admissions,
         resolver: &R,
         open: &OpenRequest<'_>,
@@ -205,6 +210,7 @@ impl Policy {
             subject,
             destination: requested,
             peer,
+            stream,
             admission,
         })
     }
@@ -267,12 +273,13 @@ pub struct OpenRequest<'a> {
     pub now_ms: u64,
 }
 
-/// An admitted open. Dropping it releases the subject admission.
+/// An admitted open. Dropping it releases the global slot and the subject admission.
 #[derive(Debug)]
 pub struct Authorized {
     pub subject: String,
     pub destination: Target,
     pub peer: SocketAddr,
+    pub stream: StreamAdmission,
     pub admission: SubjectAdmission,
 }
 
@@ -348,7 +355,84 @@ mod tests {
             now_seconds: 100,
             now_ms: 0,
         };
-        policy.authorize(admissions, &Public, &request).await
+        let stream = admissions
+            .reserve()
+            .map_err(|_| Denied::new(TcpErrorCode::Limit))?;
+        policy
+            .authorize(stream, admissions, &Public, &request)
+            .await
+    }
+
+    /// A resolver that never answers, and records that a lookup reached it.
+    #[derive(Default)]
+    struct Stalled(std::sync::atomic::AtomicBool);
+
+    impl Resolve for Stalled {
+        async fn lookup(&self, _: &str, _: Family) -> Answer {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_holds_the_global_slot_until_it_ends() {
+        let limits = Limits {
+            max_connections: 2,
+            ..Limits::default()
+        };
+        let entries = vec![entry("db.example", 5432)];
+        let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
+        let admissions = Admissions::new(&policy.limits);
+        let subject = |sub: &str| token(json!({ "exp": 200, "sub": sub }));
+
+        // Distinct subjects saturate the global count, and each admitted stream holds its slot.
+        let first = open(&policy, &admissions, &subject("a"), "db.example")
+            .await
+            .unwrap();
+        let second = open(&policy, &admissions, &subject("b"), "db.example")
+            .await
+            .unwrap();
+        assert_eq!(admissions.counts().active, 2);
+        let third = open(&policy, &admissions, &subject("c"), "db.example")
+            .await
+            .unwrap_err();
+        assert_eq!(third.code, TcpErrorCode::Limit);
+        drop((first, second));
+        assert_eq!(admissions.counts().active, 0);
+
+        // A denial releases its slot.
+        let denied = open(&policy, &admissions, "v1.x.y", "db.example")
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, TcpErrorCode::RelayAuth);
+        let unlisted = open(&policy, &admissions, &subject("a"), "other.example")
+            .await
+            .unwrap_err();
+        assert_eq!(unlisted.code, TcpErrorCode::DestinationDenied);
+        assert_eq!(admissions.counts().active, 0);
+
+        // An open waiting in DNS holds its slot; cancelling it releases the slot.
+        let stalled = Stalled::default();
+        let token = subject("a");
+        let request = OpenRequest {
+            token: &token,
+            host: "db.example",
+            port: Some(5432),
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        let stream = admissions.reserve().unwrap();
+        let mut pending = Box::pin(policy.authorize(stream, &admissions, &stalled, &request));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("the stalled lookup cannot finish"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(stalled.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(admissions.counts().active, 1);
+        drop(pending);
+        assert_eq!(admissions.counts().active, 0);
+        assert!(admissions.reserve().is_ok());
     }
 
     #[test]
