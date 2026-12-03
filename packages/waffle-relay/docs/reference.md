@@ -204,16 +204,17 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. Each family uses only records
-of its own type owned by the granted name, or by the end of a CNAME chain that the answers link
-from it; other records in the response are ignored. The relay follows a chain across at most eight
-queries. A timeout, SERVFAIL, REFUSED, a referral, a chain that loops or does not end, or an answer
-that says nothing about the name leaves that family unknown, and the open fails with `dns-failed`
-even when the other family answered. NXDOMAIN and NODATA prove a family empty; an empty answer in
-both families is also `dns-failed`. Every answer is classified as before, and the target socket
-receives one numeric address: the first IPv4 answer, or the first IPv6 answer when there is no IPv4
-answer. An open holds its `maxConnections` slot from before its request is read until it closes, so
-`maxConnections` bounds lookups in flight.
+because grant keys are exact names, and caches nothing between opens. The upstream resolver follows
+CNAMEs, and each family uses the addresses of its own record type from a NOERROR reply. "No records"
+(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, a
+timeout, a malformed reply or another response code) fails the open with `dns-failed`, even when
+the other family answered, and so does an empty answer in both families. The whole resolution runs
+under one deadline, the open's `connectTimeoutMs` budget: a lookup that finishes at or after it is
+`dns-failed`, and what remains carries over to the dial.
+Every answer is classified as before, and the target socket receives one numeric address: the first
+IPv4 answer, or the first IPv6 answer when there is no IPv4 answer. An open holds its
+`maxConnections` slot from before its request is read until it closes, so `maxConnections` bounds
+lookups in flight.
 
 **Connections.** Each accepted connection on the relay listener holds one lease from accept until
 its socket closes. The budget is `maxConnections` plus eight, so health checks and refusals still
@@ -252,8 +253,9 @@ seconds to reach stdout, then exits 0. A stdout reader that stopped draining doe
 process.
 
 **Development token.** `serve --dev` mints its token, scoped to every `--destination`, and checks it
-with the verifier before binding. A destination list that cannot fit one token (more than 128
-entries, or a token longer than 8,192 characters) is a startup error. The token is printed to
+with the verifier before binding. It also checks that the open header a client sends with it, at the
+largest window, fits the protocol's 8,192 bytes for every destination. A destination list that
+fails either check (including more than 128 entries) is a startup error. The token is printed to
 stderr after the ready line and lasts one hour.
 
 **Image.** `server/Dockerfile` builds the static musl binary from the locked workspace and copies

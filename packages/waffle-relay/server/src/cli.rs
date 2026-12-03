@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::config::{self, DEV_TOKEN_SECONDS, Environment, ServeConfig};
 use crate::destination::{Target, canonical_destination};
-use crate::policy::{DestinationEntry, Limits, Policy};
+use crate::policy::{DestinationEntry, Limits, MAX_OPEN_BYTES, MAX_WINDOW_BYTES, Policy};
 use crate::token;
 
 #[derive(Debug, Parser)]
@@ -116,8 +116,9 @@ fn dev_config(args: &ServeArgs) -> Result<ServeConfig, String> {
     })
 }
 
-/// One token scoped to every development destination. The verifier must accept it before the
-/// relay binds, so a ready development relay always has a usable token.
+/// One token scoped to every development destination. The verifier must accept it, and the open
+/// header a client sends with it (at the largest window) must fit the protocol limit for every
+/// destination, before the relay binds. A ready development relay always has a usable token.
 fn dev_token(policy: &Policy) -> Result<String, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,15 +132,35 @@ fn dev_token(policy: &Policy) -> Result<String, String> {
     });
     let unfit = || {
         format!(
-            "the --destination list must fit one development token: at most {} entries and {} \
-             token characters",
+            "the --destination list must fit one development token: at most {} entries, and an \
+             open header of at most {MAX_OPEN_BYTES} bytes for every destination",
             token::MAX_SCOPE,
-            token::MAX_TOKEN_LENGTH
         )
     };
     let minted = token::mint(&policy.key, &claims, now).map_err(|_| unfit())?;
     token::verify(&policy.key, &minted, now).map_err(|_| unfit())?;
+    let widest = scope
+        .iter()
+        .map(|target| open_header_bytes(&minted, target))
+        .max()
+        .unwrap_or_default();
+    if widest > MAX_OPEN_BYTES as usize {
+        return Err(unfit());
+    }
     Ok(minted)
+}
+
+/// The size of the open header a client sends: `{"v":1,"token":…,"host":…,"port":…,"window":…}`,
+/// at the largest window the protocol allows.
+fn open_header_bytes(token: &str, target: &Target) -> usize {
+    let header = json!({
+        "v": 1,
+        "token": token,
+        "host": target.host,
+        "port": target.port,
+        "window": MAX_WINDOW_BYTES,
+    });
+    header.to_string().len()
 }
 
 fn is_dev_loopback(ip: IpAddr) -> bool {
@@ -277,6 +298,74 @@ mod tests {
             .collect();
         let error = parse(&dev_args(&wide)).unwrap_err();
         assert!(error.contains("--destination"), "{error}");
+    }
+
+    /// A name of exactly `length` characters (at least 9), in labels of at most 60.
+    fn name_of_length(tag: usize, length: usize) -> String {
+        let mut name = format!("{tag:03}");
+        while name.len() + 9 < length {
+            let label = (length - name.len() - 9).min(60);
+            name.push('.');
+            name.push_str(&"a".repeat(label));
+        }
+        name.push_str(".example");
+        name
+    }
+
+    /// A development scope whose token the verifier accepts, while the open header for its
+    /// longest destination exceeds the protocol's 8,192 bytes.
+    fn scope_past_the_header_limit() -> Vec<String> {
+        let key = token::TokenKey::new(&[7; 32]).unwrap();
+        let now = unix_now();
+        let hosts = |count: usize, pad: usize| -> Vec<String> {
+            let long = (0..count).map(|tag| name_of_length(tag, 253));
+            long.chain([name_of_length(999, pad)]).collect()
+        };
+        for count in 1..token::MAX_SCOPE {
+            // Skip counts whose widest variant still fits the open header.
+            if header_fits(&key, now, &hosts(count, 250)) == Some(true) {
+                continue;
+            }
+            let found = (10..=250)
+                .map(|pad| hosts(count, pad))
+                .find(|scope| header_fits(&key, now, scope) == Some(false));
+            if let Some(scope) = found {
+                return scope;
+            }
+        }
+        panic!("no scope fits the token but not the open header");
+    }
+
+    /// `None` when the verifier rejects the scope's token; otherwise whether the open header for
+    /// the first (longest) host fits the protocol limit.
+    fn header_fits(key: &token::TokenKey, now: i64, hosts: &[String]) -> Option<bool> {
+        let scope: Vec<_> = hosts
+            .iter()
+            .map(|host| json!({ "host": host, "port": 5432 }))
+            .collect();
+        let claims = json!({ "exp": now + DEV_TOKEN_SECONDS, "sub": DEV_SUBJECT, "dst": scope });
+        let minted = token::mint(key, &claims, now).ok()?;
+        token::verify(key, &minted, now).ok()?;
+        let header = json!({
+            "v": 1,
+            "token": minted,
+            "host": hosts[0],
+            "port": 5432,
+            "window": crate::policy::MAX_WINDOW_BYTES,
+        });
+        Some(header.to_string().len() <= crate::policy::MAX_OPEN_BYTES as usize)
+    }
+
+    #[test]
+    fn dev_scopes_whose_open_header_does_not_fit_fail_before_binding() {
+        let destinations: Vec<String> = scope_past_the_header_limit()
+            .iter()
+            .map(|host| format!("{host},5432,127.0.0.1,5432"))
+            .collect();
+        let Err(error) = parse(&dev_args(&destinations)) else {
+            panic!("the relay accepted a scope whose open header cannot be sent");
+        };
+        assert!(error.contains("open header"), "{error}");
     }
 
     #[test]

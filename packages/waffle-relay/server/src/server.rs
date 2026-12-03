@@ -161,7 +161,9 @@ where
     let diagnostics_leases = Leases::new(DIAGNOSTICS_LEASES);
     tokio::pin!(shutdown);
     loop {
+        // Shutdown wins over a connection that is ready in the same poll.
         tokio::select! {
+            biased;
             () = &mut shutdown => break,
             accepted = listener.accept() => {
                 serve(accepted, &relay.leases, &relay, logger, Route::Relay).await;
