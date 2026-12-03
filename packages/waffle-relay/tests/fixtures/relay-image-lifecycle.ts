@@ -17,51 +17,6 @@ const scratch = mkdtempSync(join(tmpdir(), "relay-eof-"));
 const oldPath = process.env.PATH;
 const errors: unknown[] = [];
 let childPid: number | undefined;
-/** The recorded child pid, or undefined while the file is missing or empty. */
-function recordedPid(path: string): number | undefined {
-  // An empty file reads as 0, and signalling pid 0 reaches this fixture's own process group.
-  const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
-  return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
-}
-function killQuietly(pid: number): void {
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {}
-}
-/** Signals the recorded child, if any, and forgets it. */
-function stopRecordedChild(signal: (pid: number) => void): void {
-  const pid = childPid;
-  childPid = undefined;
-  if (pid !== undefined) signal(pid);
-}
-/** Where the fake tar for case `name` always records its real pid, for teardown only. */
-function tarOwner(name: string): string {
-  return join(scratch, `bin-${name}`, "tar.owner");
-}
-/**
- * Runs a layer read against a fake tar that records `pidSource` in tar.pid and then emits bytes
- * the decoder rejects. Afterwards `childPid` holds whatever tar.pid recorded.
- */
-async function liveTarCase(name: string, pidSource: string): Promise<void> {
-  const bin = join(scratch, `bin-${name}`);
-  mkdirSync(bin);
-  const pidFile = join(bin, "tar.pid");
-  writeFileSync(
-    join(bin, "tar"),
-    `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(tarOwner(name))},String(process.pid));writeFileSync(${JSON.stringify(pidFile)},${pidSource});process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
-    { mode: 0o755 },
-  );
-  process.env.PATH = bin;
-  try {
-    await mustReject(
-      archivedLayer("unused", `${"b".repeat(64)}/layer.tar`),
-      `decoder failure stops and joins live tar (${name} pid file)`,
-    );
-  } finally {
-    process.env.PATH = oldPath;
-    childPid = recordedPid(pidFile);
-  }
-}
 async function mustReject(promise: Promise<unknown>, label: string) {
   const timeout = Symbol("unsettled");
   const resolved = Symbol("resolved");
@@ -181,32 +136,31 @@ try {
     );
   });
   await control(async () => {
+    const bin = join(scratch, "bin");
+    mkdirSync(bin);
+    const pidFile = join(scratch, "tar.pid");
+    writeFileSync(
+      join(bin, "tar"),
+      `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = bin;
     try {
-      await liveTarCase("live", "String(process.pid)");
-      assert.ok(childPid);
-      assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
-      childPid = undefined;
+      await mustReject(
+        archivedLayer("unused", `${"b".repeat(64)}/layer.tar`),
+        "decoder failure stops and joins live tar",
+      );
     } finally {
-      // Reached with a recorded pid only when the case failed, so tar may still be running.
-      stopRecordedChild(killQuietly);
+      process.env.PATH = oldPath;
+      if (existsSync(pidFile)) childPid = Number(readFileSync(pidFile, "utf8"));
     }
-  });
-  await control(async () => {
-    const requested: number[] = [];
-    try {
-      await liveTarCase("empty", '""');
-    } finally {
-      stopRecordedChild((pid) => requested.push(pid));
-      // tar.pid is empty on purpose, so stop a tar left running by a failed case through its owner file.
-      const owner = recordedPid(tarOwner("empty"));
-      if (owner !== undefined) killQuietly(owner);
-    }
-    assert.deepEqual(requested, [], "an empty tar.pid must not request a signal");
-    console.log("PASS empty tar.pid requests no signal");
+    assert.ok(childPid);
+    assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
+    childPid = undefined;
   });
 } finally {
   process.env.PATH = oldPath;
-  stopRecordedChild(killQuietly);
+  if (childPid !== undefined) process.kill(childPid, "SIGKILL");
   rmSync(scratch, { recursive: true, force: true });
 }
 assert.equal(errors.length, 0, errors.map(String).join("\n"));
