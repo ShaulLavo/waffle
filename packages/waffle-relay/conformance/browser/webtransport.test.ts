@@ -558,7 +558,11 @@ row(
       expect(seen.refused.states).toContain("FAILED");
       expect(result.error).not.toContain("not ready in 10 s");
     }
-    await server.stop();
+    const stopping = performance.now();
+    // Recorded TypeScript result: with the unanswered CONNECT outstanding, a graceful stop blocks
+    // in the QUIC library's stopServer and the process then dies by SIGSEGV, so it is killed.
+    await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+    context.evidence("stopMs", Math.round(performance.now() - stopping));
   },
   45_000,
 );

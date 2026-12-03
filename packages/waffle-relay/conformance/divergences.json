@@ -53,7 +53,7 @@
       "row": "g5.wt.negative-origin",
       "server": "typescript",
       "summary": "A refused WebTransport origin gets no answer to its CONNECT",
-      "typescript": "the server never answers the CONNECT: Chromium's net log shows no frame on the request stream and the session stays CONNECTING, so session.ready is still pending when the page gives up at 10 s; an allowed origin on the same server reaches CONNECTED; no stream and no target connection",
+      "typescript": "the server never answers the CONNECT: Chromium's net log shows no frame on the request stream and the session stays CONNECTING, so session.ready is still pending when the page gives up at 10 s; an allowed origin on the same server reaches CONNECTED; no stream and no target connection. With that CONNECT outstanding, SIGTERM does not stop the server cleanly: its main thread blocks in the QUIC library's stopServer for 17-45 s or more and the process then dies by SIGSEGV (every other row's TypeScript server stops cleanly within 5 ms). The row therefore stops this server with SIGKILL and records stopMs; the native server gets the launcher's SIGTERM stop, where a crash fails the row. The SIGKILL goes away when the TypeScript server is deleted at cutover",
       "native": "the server answers the CONNECT with a refusal: the net log shows a response on the request stream and the session goes to FAILED, session.ready rejects within 10 s; no stream and no target connection",
       "enforcedFrom": "S4"
     },
