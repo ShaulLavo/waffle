@@ -155,7 +155,7 @@ test("secondary return leaves process services and the canonical descriptor owne
         spans: [{ address: 64, length: 1 }],
       }),
     ).toEqual({ kind: "ok", value: 1 });
-    const watch = value.client.watches.open(value.client.preopen("/"), false);
+    const watch = value.client.watches.open(value.client.preopen("/"), false, 0);
     value.client.watches.close(watch);
   } finally {
     await value.dispose();

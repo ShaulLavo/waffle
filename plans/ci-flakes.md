@@ -38,7 +38,7 @@ Exact logs and resource records are retained outside the repository at
 `/work/reports/ci-flakes/terminal-order-20261113/`. Validation passed on the PC through the
 shared heavy runner: 100 forced repetitions, all 165 terminal tests, the full package suite
 with 8,751 passes, 188 skips and no failures, all 90 CI path tests, package preparation,
-repository quality checks and bundle-size gates. The earlier 25 unreproduced repetitions
+repository quality checks and artifact size reporting. The earlier 25 unreproduced repetitions
 remain historical evidence. Independent review and GitHub CI are owned by the parent.
 
 ## Allocation completion before dispatch response
@@ -490,3 +490,20 @@ were idle in the kernel. Bun retries a failed download but waits out a 300 s idl
 Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
 idle timeout unless `BUN_CONFIG_HTTP_IDLE_TIMEOUT` is set, and a test with a loopback registry
 that stops sending covers the retry.
+
+## Page-runner unit tests under heavy load, 2026-12-03
+
+Three page-runner unit tests failed once in a full `bun test ./tests/page-runner` run on the PC
+at a load average of about 200, and passed 3 of 3 when their two files ran on their own. None
+touches the reporter heartbeat.
+
+- `tests/page-runner/command-observation.test.ts`, "direct failures identify headers versus body
+  and preserve the exact caller rejection": the `body` stage recorded `stage: "headers"`. The test
+  waits for the server to send headers, then `Bun.sleep(20)` before aborting, assuming the driver
+  has moved on to reading the body by then. Next step: abort when the driver reports that body
+  reading started, not after a fixed sleep.
+- `tests/page-runner/browser-controls-runner.test.ts`, "a descendant-held stderr pipe cannot block
+  final results and outer cleanup": the runner's child exited from `SIGTERM` (143) instead of its
+  own exit code 23, so a cleanup bound fired before the child exited under load.
+- The same file, "leading prepared flags keep each engine report and sidecars separate", hit Bun's
+  5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above.

@@ -452,6 +452,7 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/tests/threads-runtime-browser-runner.ts",
     "packages/waffle/tests/fixtures/threads.rs",
     "packages/waffle/scripts/build-thread-fixture.ts",
+    "packages/waffle/scripts/build-c-thread-fixture.ts",
     "packages/waffle/scripts/threads-fixture-producer.test.ts",
     "packages/waffle/thread/runtime-owner.ts",
     "packages/waffle/memory/reservations.ts",

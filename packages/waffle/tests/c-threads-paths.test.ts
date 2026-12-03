@@ -51,7 +51,7 @@ for (const location of locations) {
         },
       );
     expect(nested.exitCode, nested.stdout.concat(nested.stderr)).toBe(0);
-    expect(nested.stderr).toContain("9 pass");
+    expect(nested.stderr).toContain("10 pass");
     expect(nested.stderr).toContain("3 skip");
     expect(nested.stderr).toContain("0 fail");
   }, 75_000);

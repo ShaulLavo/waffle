@@ -1,5 +1,7 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
+  opfsVolumeDirectory,
+  removeOpfsDirectoryEntry,
   withStorageCleanup,
   type StorageAllocationHooks,
   type StorageEntry,
@@ -17,7 +19,21 @@ interface WorkspaceCase {
   readonly label: string;
   /** Number of independent workspaces the case opens, suffixed `-0`, `-1`, ... */
   readonly workspaces: number;
-  run(open: (index: number) => Promise<SharedFilesystem>): Promise<void>;
+  /** Backends the case applies to; every backend when absent. */
+  readonly backends?: readonly Backend[];
+  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
+}
+
+/**
+ * Open workspace `index`. With `contendExtent`, the filesystem's OPFS I/O Worker holds the first
+ * extent it asks for until its own request for it is refused, and reports that refusal on the
+ * BroadcastChannel of that name.
+ */
+type OpenWorkspace = (index: number, contendExtent?: string) => Promise<SharedFilesystem>;
+
+/** The extent file whose sync access handle the new owner was first refused. */
+interface ExtentRefusal {
+  readonly file: string;
 }
 
 const textEncoder = new TextEncoder();
@@ -47,6 +63,38 @@ function workspaceStorage(
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
 
+const BLOCK_BYTES = 4096;
+
+function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
+async function physicalBytes(backend: Backend, workspace: string): Promise<number> {
+  if (backend === "indexeddb") {
+    const open = indexedDB.open(`waffle-diskfs-${workspace}`);
+    const db = await idbRequest(open);
+    try {
+      const store = db.transaction("disk", "readonly").objectStore("disk");
+      const blocks = await idbRequest(store.count(IDBKeyRange.bound(["block"], ["block", []])));
+      return blocks * BLOCK_BYTES;
+    } finally {
+      db.close();
+    }
+  }
+  const dir = await opfsVolumeDirectory(workspace);
+  if (!dir) throw new Error(`No OPFS volume for ${workspace}`);
+  let total = 0;
+  for await (const handle of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+    if (handle[1].kind === "file")
+      total += (await (handle[1] as FileSystemFileHandle).getFile()).size;
+  }
+  return total;
+}
+
 async function deleteStorage(entry: StorageEntry): Promise<void> {
   if (entry.kind === "indexeddb") {
     await new Promise<void>((resolve, reject) => {
@@ -56,10 +104,50 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
     });
     return;
   }
-  if (entry.kind !== "opfs-directory") return;
-  const root = await navigator.storage.getDirectory();
-  await root.removeEntry(entry.name, { recursive: true }).catch((error: unknown) => {
-    if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
+  if (entry.kind === "opfs-directory") await removeOpfsDirectoryEntry(entry.name);
+}
+
+/**
+ * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
+ * request for an extent file is made while this Worker already holds that file, as the last
+ * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
+ * the native request settles, before its refusal reaches the caller, and the refusal is posted
+ * to `channel`. Revoke the returned URLs.
+ */
+function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
+  const target = new URL(workerURL, globalThis.location.href).href;
+  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+const prototype = FileSystemFileHandle.prototype;
+const create = prototype.createSyncAccessHandle;
+let contended = false;
+prototype.createSyncAccessHandle = async function () {
+  if (contended || this.name === "meta") return create.call(this);
+  contended = true;
+  const held = await create.call(this);
+  let refused = true;
+  try {
+    const handle = await create.call(this);
+    refused = false;
+    return handle;
+  } finally {
+    held.close();
+    if (refused) channel.postMessage({ file: this.name });
+  }
+};`;
+  const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
+  // Static imports evaluate in order, so the wrapper is in place before the Worker installs.
+  const entry = `import ${JSON.stringify(probeURL)};\nimport ${JSON.stringify(target)};\n`;
+  return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
+}
+
+/** The first message on `channel`, or undefined after `ms`. */
+function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    channel.onmessage = (event: MessageEvent<T>) => {
+      clearTimeout(timer);
+      resolve(event.data);
+    };
   });
 }
 
@@ -106,7 +194,111 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await reopened.dispose();
     },
   },
+  {
+    label: "diskfs physical size stays bounded under overwrite and delete churn",
+    workspaces: 1,
+    async run(open, physical) {
+      const live = CHURN_FILES * CHURN_FILE_BYTES;
+      // GC pacing (vfs/diskfs/gc-pacer.ts) collects once growth since the last collection reaches
+      // max(live, 8 MiB). Peak: live data, the previous commit the fallback root still pins (one
+      // round here), that growth goal, the commit that crosses it (one round), and up to 4 MiB of
+      // tree, allocator and root pages: 3 x live + max(live, 8 MiB) + 4 MiB, about 6 x live.
+      const bound = 3 * live + Math.max(live, 8 * MIB) + 4 * MIB;
+      const sizes: number[] = [];
+      for (let session = 0; session < CHURN_SESSIONS; session++) {
+        const filesystem = await open(0);
+        await filesystem.mkdirp("/churn");
+        for (let round = 0; round < CHURN_ROUNDS_PER_SESSION; round++) {
+          const generation = session * CHURN_ROUNDS_PER_SESSION + round;
+          await churnRound(filesystem, generation);
+        }
+        await verifyChurn(filesystem, (session + 1) * CHURN_ROUNDS_PER_SESSION - 1);
+        await filesystem.dispose();
+        sizes.push(await physical(0));
+      }
+      const written = CHURN_SESSIONS * CHURN_ROUNDS_PER_SESSION * live;
+      const peak = Math.max(...sizes);
+      check(
+        peak <= bound,
+        `Physical size grew to ${peak} B (sessions: ${sizes.join(", ")}) for ${live} B live ` +
+          `after ${written} B written; bound ${bound} B`,
+      );
+      const reopened = await open(0);
+      await verifyChurn(reopened, CHURN_SESSIONS * CHURN_ROUNDS_PER_SESSION - 1);
+      await reopened.dispose();
+    },
+  },
+  {
+    // WebKit releases a closing tab's Web Lock before its storage process has closed every sync
+    // access handle the tab held: `meta` can be free while an extent is still locked. The new
+    // owner's first extent request is refused, so its open succeeds only by retrying.
+    label: "a new owner opens while the last owner's extent handles are still closing",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open) {
+      const first = await open(0);
+      await first.writeFile("/handoff.txt", "kept");
+      await first.dispose();
+      const channel = new BroadcastChannel(`waffle-extent-contention-${crypto.randomUUID()}`);
+      try {
+        // The refusal report is only for the check below; the hold never waits on it.
+        const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
+        const second = await open(0, channel.name);
+        check(await refusal, "The new owner opened without being refused a held extent");
+        check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
+        await second.dispose();
+      } finally {
+        channel.close();
+      }
+    },
+  },
 ];
+
+const MIB = 1024 * 1024;
+const CHURN_FILES = 32;
+const CHURN_FILE_BYTES = 128 * 1024;
+const CHURN_SESSIONS = 4;
+const CHURN_ROUNDS_PER_SESSION = 4;
+
+function churnBytes(file: number, generation: number): Uint8Array {
+  const bytes = new Uint8Array(CHURN_FILE_BYTES);
+  const view = new DataView(bytes.buffer);
+  for (let offset = 0; offset < bytes.byteLength; offset += 4)
+    view.setUint32(offset, (generation * 0x9e3779b1 + file * 0x85ebca6b + offset) >>> 0, true);
+  return bytes;
+}
+
+/** Overwrite every file, and delete then recreate a quarter of them under new names. */
+async function churnRound(filesystem: SharedFilesystem, generation: number): Promise<void> {
+  for (let file = 0; file < CHURN_FILES; file++) {
+    const previous = `/churn/f${file}-${generation - 1}`;
+    if (file % 4 === 0) await filesystem.remove(previous);
+    const name = file % 4 === 0 ? `/churn/f${file}-${generation}` : `/churn/f${file}`;
+    await filesystem.writeFile(name, churnBytes(file, generation));
+  }
+  await filesystem.sync();
+}
+
+async function verifyChurn(filesystem: SharedFilesystem, generation: number): Promise<void> {
+  for (let file = 0; file < CHURN_FILES; file++) {
+    const name = file % 4 === 0 ? `/churn/f${file}-${generation}` : `/churn/f${file}`;
+    const bytes = await filesystem.readFile(name);
+    const expected = churnBytes(file, generation);
+    check(
+      bytes !== undefined && bytes.byteLength === expected.byteLength,
+      `${name} is missing or truncated after churn`,
+    );
+    check(
+      bytes.every((byte, index) => byte === expected[index]),
+      `${name} lost its latest content after churn`,
+    );
+  }
+  const listed = await filesystem.listFiles("/churn");
+  check(
+    listed.length === CHURN_FILES,
+    `Expected ${CHURN_FILES} live files, found ${listed.length}`,
+  );
+}
 
 function backendCases(
   backend: Backend,
@@ -116,7 +308,8 @@ function backendCases(
   if (filesystemWorkerURL === undefined) return [];
   const prefix = backend === "indexeddb" ? "bun-wasm-storage-test" : "bun-wasm-opfs-test";
   const name = backend === "indexeddb" ? "IndexedDB" : "OPFS";
-  return workspaceCases.map(({ label, workspaces, run }) => ({
+  const cases = workspaceCases.filter((item) => !item.backends || item.backends.includes(backend));
+  return cases.map(({ label, workspaces, run }) => ({
     label: `${name} ${label}`,
     async run() {
       const base = allocation?.name() ?? `${prefix}-${crypto.randomUUID()}`;
@@ -129,22 +322,31 @@ function backendCases(
         allocated.push(entry);
         names.push(workspace);
       }
-      const open = async (index: number) => {
+      const workspace = (index: number) => {
         const name = names[index];
-        check(name !== undefined, `Case opened unallocated workspace ${index}`);
-        const filesystem = new SharedFilesystem({
-          storage: backend,
-          name,
-          worker: filesystemWorkerURL,
-        });
+        check(name !== undefined, `Case used unallocated workspace ${index}`);
+        return name;
+      };
+      const workerURLs: string[] = [];
+      const open: OpenWorkspace = async (index, contendExtent) => {
+        const name = workspace(index);
+        let worker = filesystemWorkerURL;
+        if (contendExtent !== undefined) {
+          const urls = extentContentionURLs(filesystemWorkerURL, contendExtent);
+          workerURLs.push(...urls);
+          worker = urls[0]!;
+        }
+        const filesystem = new SharedFilesystem({ storage: backend, name, worker });
         opened.push(filesystem);
         await filesystem.ready();
         return filesystem;
       };
+      const measure = (index: number) => physicalBytes(backend, workspace(index));
       await withStorageCleanup(
-        () => run(open),
+        () => run(open, measure),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
+          for (const url of workerURLs) URL.revokeObjectURL(url);
           for (const entry of allocated) await deleteStorage(entry);
         },
       );

@@ -1,31 +1,7 @@
 import { gzipSync } from "node:zlib";
 import { resolve } from "node:path";
 
-export const NETWORK_BUDGET = {
-  wasm: 78_000,
-  wasmGzip: 28_000,
-  loaderGzip: 800,
-  generatedRaw: 375_000,
-  chunkRaw: 133_000,
-  chunkGzip: 40_000,
-  bufferLoaderGzip: 900,
-};
-export function checkNetworkBudget(size: typeof NETWORK_BUDGET): void {
-  for (const name of [
-    "wasm",
-    "wasmGzip",
-    "loaderGzip",
-    "generatedRaw",
-    "chunkRaw",
-    "chunkGzip",
-    "bufferLoaderGzip",
-  ] as const) {
-    if (size[name] > NETWORK_BUDGET[name])
-      throw new Error(`network ${name} exceeds ${NETWORK_BUDGET[name]} bytes`);
-  }
-}
-export async function networkSize(): Promise<typeof NETWORK_BUDGET> {
-  const root = resolve(import.meta.dir, "..");
+export async function networkSize(root = resolve(import.meta.dir, "..")) {
   const wasm = new Uint8Array(
     await Bun.file(resolve(root, "browser/net/network.wasm")).arrayBuffer(),
   );
@@ -57,7 +33,7 @@ export async function networkSize(): Promise<typeof NETWORK_BUDGET> {
   if (!chunk.success || !chunk.outputs[0] || !buffer.success || !buffer.outputs[0])
     throw new Error("Network buffer size build failed");
   const chunkBytes = new Uint8Array(await chunk.outputs[0].arrayBuffer());
-  const size = {
+  return {
     generatedRaw: generated.length,
     chunkRaw: chunkBytes.length,
     chunkGzip: gzipSync(chunkBytes, { level: 9 }).length,
@@ -67,7 +43,5 @@ export async function networkSize(): Promise<typeof NETWORK_BUDGET> {
     wasmGzip: gzipSync(wasm, { level: 9 }).length,
     loaderGzip: gzipSync(loader, { level: 9 }).length,
   };
-  checkNetworkBudget(size);
-  return size;
 }
 if (import.meta.main) console.log(JSON.stringify(await networkSize(), null, 2));

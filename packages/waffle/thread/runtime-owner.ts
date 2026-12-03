@@ -9,7 +9,6 @@ import {
   type Headroom,
 } from "../memory/reservations.js";
 import type { ThreadModuleDeclaration } from "../memory/declarations.js";
-import { WAIT_REGISTRATION_WORDS } from "../interrupt/wait.js";
 import { serializeOutcome } from "../proc/outcome.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../proc/worker-client.js";
 import { ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
@@ -17,7 +16,7 @@ import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridg
 import {
   createThreadLaneOwner,
   ThreadWaitOwner,
-  THREAD_LANE_BYTES,
+  THREAD_GUEST_CONTROL_LAYOUT,
   type ThreadRequest,
 } from "./lane.js";
 import type { GuestEntry } from "./entry.js";
@@ -349,9 +348,9 @@ export class RuntimeThreadOwner {
       const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
         launched.controlAllocated(buffer),
       );
-      const waits = new Int32Array(allocate(WAIT_REGISTRATION_WORDS * 4));
-      const signal = allocate(4);
-      const reply = allocate(THREAD_LANE_BYTES);
+      const waits = new Int32Array(allocate(THREAD_GUEST_CONTROL_LAYOUT.waits));
+      const signal = allocate(THREAD_GUEST_CONTROL_LAYOUT.signal);
+      const reply = allocate(THREAD_GUEST_CONTROL_LAYOUT.reply);
       const route = this.backing.continuation({ thread, sequence: 0 });
       control = route;
       const memory = alias.transfer().memory;

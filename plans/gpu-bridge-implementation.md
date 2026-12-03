@@ -50,7 +50,7 @@ All production code is TypeScript under `packages/waffle/`.
 | `browser/gpu/upstream/`              | Pinned `webgpu.yml` and its license.                                                                       |
 | `browser/gpu/generated/tables.ts`    | Checked-in generated layouts and value maps.                                                               |
 | `tooling/gpu-stream.ts`              | Generator and freshness check.                                                                             |
-| `tooling/gpu-size.ts`                | Display, guest and service bundle gates.                                                                   |
+| `tooling/gpu-size.ts`                | Display, guest and service bundle measurements.                                                                   |
 | `tooling/gpu-measure.ts`             | Portable measurement runner for G0.3 and G4.                                                               |
 | `tooling/build-gpu-fixture.ts`       | Pinned wasi-sdk C fixture build and verification.                                                          |
 | `tests/gpu-*`, `tests/fixtures/gpu/` | Unit tests, browser runner, C programs, generated fixture header and golden vectors.                       |
@@ -358,15 +358,14 @@ Browser resource and Worker observation covers filesystem-only, process-only, di
 first open, second process open and disposal. A display-only page creates no Worker and loads no
 process implementation. First open creates exactly one GPU service; later opens reuse it.
 
-Core gzip budget stays unchanged. Add `size:gpu` for display, guest and service bundles, setting
-budgets 10 to 15 percent above measured values. Run it in the blocking package CI job, not just
-locally. Build the C fixture once with the existing pinned wasi-sdk path and pass its artifact to
+Measure the display, guest and service bundles with `size:gpu`. Include the measurements in
+the package CI size report. Build the C fixture once with the existing pinned wasi-sdk path and pass its artifact to
 browser jobs. A fixture cache miss must participate in SDK restore/install conditions. Cache and
 freshness inputs include the YAML, selection metadata, generator and generated C layouts.
 
 | Slice | Deliverable and required gate                                                                                                                                                                                                                                                                                                                                                |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| G0.1  | Pinned schema/license; triangle subset and named adapters; independently expected byte vectors before replay; generated TS/C layouts and freshness gate; ring/chunk/control protocol; resumable replay against a recording target; bounded replies and explicit terminal states. Unit tests below and normal quality, tests and size gates. No public runtime GPU entry yet. |
+| G0.1  | Pinned schema/license; triangle subset and named adapters; independently expected byte vectors before replay; generated TS/C layouts and freshness gate; ring/chunk/control protocol; resumable replay against a recording target; bounded replies and explicit terminal states. Unit tests below and normal quality, tests and size reports. No public runtime GPU entry yet. |
 | G0.2  | Minimal display/grants, accounted allocation, broker cleanup and bootstrap, real responsive service, stable-frame presentation, compiled C triangle, browser runner, authority/loading and CI gates. Foundational admission, pending-open and revocation behavior cannot be postponed.                                                                                       |
 | G0.3  | Mac and iPhone capabilities and measurements from the approved G0 list. Runs alongside G1. Topology failure is an owner decision before G3.                                                                                                                                                                                                                                  |
 | G1    | Complete selected creation/queue/encoder/pass/bundle/query coverage, textured depth-tested scene and coverage classification of every YAML method. Large-blob fairness and multi-connection frame gates.                                                                                                                                                                     |

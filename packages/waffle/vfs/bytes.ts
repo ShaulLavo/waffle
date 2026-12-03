@@ -1,3 +1,4 @@
+import { encodePathBytes, isCanonicalPath } from "../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import {
   MAX_DIR_PAGE_ENTRIES,
@@ -10,32 +11,23 @@ import {
 } from "./types.js";
 
 const utf8Encoder = new TextEncoder();
+const loneSurrogate = /\p{Surrogate}/u;
 
-/** Reject unpaired UTF-16 surrogates in JS strings (Spec Section 3.1). */
-function assertValidUnicodeString(value: string): void {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
-      if (next < 0xdc00 || next > 0xdfff) {
-        throw new VfsErrnoError(Errno.EINVAL, "Unpaired high surrogate in pathname");
-      }
-      i++;
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      throw new VfsErrnoError(Errno.EINVAL, "Unpaired low surrogate in pathname");
-    }
-  }
-}
-
-/** Encode a BytePath to raw bytes. Copies Uint8Array inputs to prevent caller mutation. */
+/**
+ * Encode a BytePath to raw bytes. Copies Uint8Array inputs to prevent caller mutation.
+ *
+ * Strings use the canonical path codec of `core/path-bytes.ts` (PEP 383 surrogateescape):
+ * valid UTF-8 stays as is, and U+DC80..U+DCFF stand for the single raw bytes 0x80..0xff that
+ * are not valid UTF-8. Any other unpaired surrogate, or escapes that together spell valid
+ * UTF-8, is an alternate spelling and fails with `EINVAL` (Spec Section 3.1).
+ */
 export function encodeBytePath(path: BytePath): Uint8Array {
-  if (typeof path === "string") {
-    assertValidUnicodeString(path);
-    return utf8Encoder.encode(path);
+  if (typeof path !== "string") return new Uint8Array(path);
+  if (!loneSurrogate.test(path)) return utf8Encoder.encode(path);
+  if (!isCanonicalPath(path)) {
+    throw new VfsErrnoError(Errno.EINVAL, "Pathname is not a canonical byte-path string");
   }
-  return new Uint8Array(path);
+  return encodePathBytes(path);
 }
 
 /** Bijective string key for exact raw-byte Map lookups without UTF-8 loss or normalization. */

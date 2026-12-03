@@ -14,7 +14,7 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { LaneState, LANE_TOTAL_BYTES, WORD_STATE } from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
+import type { Entry, KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
 
 type Body = KernelWorkerRequest extends infer R
   ? R extends { readonly id: number }
@@ -78,9 +78,11 @@ function laneReleased(sab: SharedArrayBuffer): boolean {
 }
 
 async function procNames(call: (body: Body) => Promise<KernelWorkerResponse>): Promise<string[]> {
-  const listed = await call({ type: "readdir", path: "/proc" });
+  const listed = await call({ type: "lookup", path: "/proc" });
   if (!listed.ok) throw new Error(listed.message);
-  return (listed.result as { name: string }[]).map((entry) => entry.name);
+  const directory = listed.result as Entry | undefined;
+  if (directory?.kind !== "dir") throw new Error("Expected /proc directory");
+  return Array.from(directory.children.keys());
 }
 
 test("spawnFds clones listed fds in order into a staged record pending under the sender's port", async () => {
