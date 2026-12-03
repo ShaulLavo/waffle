@@ -24,7 +24,10 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
   const bindings = new Map<ts.Node, Map<string, "url" | "resolved" | "other">>();
   function isResolved(node: ts.Node): boolean {
     return (
-      node.getText(file).startsWith("import.meta.resolve(") ||
+      (ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "resolve" &&
+        node.expression.expression.getText(file) === "import.meta") ||
       (ts.isIdentifier(node) && binding(node) === "resolved")
     );
   }
@@ -43,7 +46,8 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
   }
   function scope(node: ts.Node): ts.Node | undefined {
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (ts.isBlock(parent) || ts.isSourceFile(parent)) return parent;
+      if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isArrowFunction(parent))
+        return parent;
     }
     return undefined;
   }
@@ -60,13 +64,12 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
       ts.isIdentifier(node.name) &&
       ts.isFunctionLike(node.parent) &&
       "body" in node.parent &&
-      node.parent.body &&
-      ts.isBlock(node.parent.body)
+      node.parent.body
     ) {
-      const names =
-        bindings.get(node.parent.body) ?? new Map<string, "url" | "resolved" | "other">();
+      const owner = ts.isBlock(node.parent.body) ? node.parent.body : node.parent;
+      const names = bindings.get(owner) ?? new Map<string, "url" | "resolved" | "other">();
       names.set(node.name.text, "other");
-      bindings.set(node.parent.body, names);
+      bindings.set(owner, names);
     }
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
       const owner = scope(node);
