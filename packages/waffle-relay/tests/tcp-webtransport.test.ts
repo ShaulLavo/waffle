@@ -426,3 +426,133 @@ test("cancelling one opening stream leaves another stream on the same session di
     await run.relay.close();
   }
 }, 15000);
+
+test("cancelling a pending open while another connect acquires its session never strands that connect", async () => {
+  // Sweep A's cancellation across every microtask step of B's connect, so it also lands between
+  // B selecting the cached session and B allocating a stream on it. Before B selects, A may close
+  // the idle session and B opens a fresh one; either way B must never allocate on a closed session.
+  for (let steps = 0; steps < 80; steps++) {
+    const first = mockStream(new Uint8Array());
+    const second = mockStream();
+    const streams = [first, second];
+    let closedAllocations = 0;
+    const run = fixture(
+      () => {
+        let closed = false;
+        const handed: ReturnType<typeof mockStream>[] = [];
+        const live = session(first);
+        return {
+          ...live,
+          createBidirectionalStream: async () => {
+            if (closed) {
+              closedAllocations++;
+              throw new Error("session closed");
+            }
+            const stream = streams.shift()!;
+            handed.push(stream);
+            return stream;
+          },
+          close(info) {
+            closed = true;
+            for (const stream of handed)
+              try {
+                stream.output().error(new Error("session closed"));
+              } catch {
+                // Already ended by the client.
+              }
+            live.close(info);
+          },
+        };
+      },
+      undefined,
+      { carriers: ["webtransport"] },
+    );
+    try {
+      const abort = new AbortController();
+      const a = run.relay.connect(target, abort.signal);
+      void a.catch(() => {});
+      await headerSubmitted(first, a);
+      const b = run.relay.connect(target, new AbortController().signal);
+      void b.catch(() => {});
+      for (let step = 0; step < steps; step++) await Promise.resolve();
+      const reason = new Error("first caller cancelled");
+      abort.abort(reason);
+      await expect(a).rejects.toBe(reason);
+      const opened = await b.then(
+        (connection) => connection.remote,
+        (error: unknown) => `step ${steps}: ${String(error)}`,
+      );
+      expect(opened).toEqual(remote);
+      expect(run.relay.carrier).toBe("webtransport");
+      expect({ steps, closedAllocations, sockets: run.sockets() }).toEqual({
+        steps,
+        closedAllocations: 0,
+        sockets: 0,
+      });
+    } finally {
+      await run.relay.close();
+    }
+  }
+}, 30000);
+
+test("every exit path releases its session reservation", async () => {
+  // A leaked reservation would keep an idle session open: the final failed open must close it.
+  const ready = Promise.withResolvers<void>();
+  const denied = () =>
+    mockStream(encodeOpenHeader({ v: 1, ok: false, code: "destination-denied" }));
+  const opened = mockStream();
+  const silent = mockStream(new Uint8Array());
+  const streams = [denied(), opened, denied(), silent];
+  let closes = 0;
+  const run = fixture(
+    () => {
+      const live = session(opened);
+      return {
+        ...live,
+        ready: ready.promise,
+        createBidirectionalStream: async () => streams.shift()!,
+        close(info) {
+          closes++;
+          live.close(info);
+        },
+      };
+    },
+    undefined,
+    { carriers: ["webtransport"] },
+  );
+  try {
+    // A failed reply while a second caller aborts before the shared session is ready.
+    const replied = run.relay.connect(target, new AbortController().signal);
+    const waiting = new AbortController();
+    const abortedWaiter = run.relay.connect(target, waiting.signal);
+    void abortedWaiter.catch(() => {});
+    // Let both connects reach the shared session creation, which waits on `ready`.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const reason = new Error("aborted before the session was ready");
+    waiting.abort(reason);
+    await expect(abortedWaiter).rejects.toBe(reason);
+    ready.resolve();
+    await expect(replied).rejects.toHaveProperty("code", "EACCES");
+    // A successful open whose stream later resets.
+    const connection = await run.relay.connect(target, new AbortController().signal);
+    opened.output().error(new Error("target reset"));
+    await expect(connection.readable.getReader().read()).rejects.toBeDefined();
+    // Another failed reply.
+    await expect(run.relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
+      "code",
+      "EACCES",
+    );
+    expect(closes).toBe(0);
+    // An abort after handoff is the last user, so it closes the idle session.
+    const cancel = new AbortController();
+    const last = run.relay.connect(target, cancel.signal);
+    void last.catch(() => {});
+    await headerSubmitted(silent, last);
+    cancel.abort(new Error("last caller cancelled"));
+    await expect(last).rejects.toThrow("last caller cancelled");
+    expect(closes).toBe(1);
+    expect(run.sockets()).toBe(0);
+  } finally {
+    await run.relay.close();
+  }
+});

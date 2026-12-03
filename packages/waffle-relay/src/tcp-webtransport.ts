@@ -84,6 +84,9 @@ export class WebTransportCarrier {
     const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), 3000);
     const signal = AbortSignal.any([options.signal, timeout.signal]);
     let session: Session | undefined;
+    // The session is reserved when it is selected, so another connect's cleanup cannot close it
+    // in the gap before this one resumes.
+    const reservation = this.reserveSession(options.token, signal);
     let holding = false;
     const release = () => {
       if (holding) session!.opening--;
@@ -94,8 +97,7 @@ export class WebTransportCarrier {
     let admitted = false;
     let replied = false;
     try {
-      session = await cancellable(this.getSession(options.token, signal), signal);
-      session.opening++;
+      session = await cancellable(reservation, signal);
       holding = true;
       const allocation = session.transport.createBidirectionalStream();
       this.ownLateStream(allocation, signal);
@@ -150,6 +152,8 @@ export class WebTransportCarrier {
     } catch (error) {
       if (framed) this.ownCleanup(framed.reset(3));
       release();
+      // An abort can beat a reservation that still lands later; give that one back too.
+      if (!session) void reservation.then(releaseLate, () => {});
       // A failed open drops the session only when no other connect is using it.
       if (session && !session.clients.size && !session.opening && !replied)
         this.dropSession(session);
@@ -161,14 +165,19 @@ export class WebTransportCarrier {
       clearTimeout(timer);
     }
   }
-  private getSession(token: string, signal: AbortSignal): Promise<Session> {
+  /** Selects a session and reserves it in the same step: synchronously for a live cached
+   * session, or in the shared creation's own resolution reaction. */
+  private reserveSession(token: string, signal: AbortSignal): Promise<Session> {
     if (this.revoked) return Promise.reject(new RelayConnectError("EACCES"));
-    if (this.pending) return this.pending;
-    if (this.session && !this.session.ended.signal.aborted) return Promise.resolve(this.session);
+    const cached = this.session;
+    if (!this.pending && cached && !cached.ended.signal.aborted) {
+      cached.opening++;
+      return Promise.resolve(cached);
+    }
     this.pending ??= this.createSession(token, signal).finally(() => {
       this.pending = undefined;
     });
-    return this.pending;
+    return this.pending.then(reserve);
   }
   private async createSession(token: string, signal: AbortSignal): Promise<Session> {
     const config = await discover(this.options.endpoint, token, this.options.fetch, signal);
@@ -325,4 +334,11 @@ function browserFactory(
   return new WebTransport(url, {
     serverCertificateHashes: options.serverCertificateHashes?.slice(),
   });
+}
+function reserve(session: Session): Session {
+  session.opening++;
+  return session;
+}
+function releaseLate(session: Session): void {
+  session.opening--;
 }
