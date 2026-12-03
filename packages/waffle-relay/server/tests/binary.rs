@@ -1,9 +1,10 @@
 //! Spawns the real binary: config errors, the ready line, health, diagnostics, leases, the header
 //! deadline and signal shutdown. Every wait has a hang cap; none asserts a duration.
 
+use std::io::PipeWriter;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -433,45 +434,53 @@ fn missing_config_and_flag_misuse() {
     assert!(stderr.contains("loopback"), "{stderr}");
 }
 
-/// A pipe filled to capacity whose read end is never drained, so a child's first write to it
-/// blocks. Returns both ends; the read end stays open so writes block instead of failing.
-fn stalled_pipe() -> (OwnedFd, OwnedFd) {
-    let mut fds = [0; 2];
-    // SAFETY: pipe2 writes two new descriptors into the array, which are then owned below.
-    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-    // SAFETY: both descriptors were just created and are owned by nothing else.
-    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    let fd = write.as_raw_fd();
-    // SAFETY: fcntl and write act only on the descriptor this function owns.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
-        let byte = *b"x";
-        while libc::write(fd, byte.as_ptr().cast(), 1) == 1 {}
-        // O_NONBLOCK lives on the shared open file description, so clear it for the child.
-        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags), 0);
+/// Fills a pipe through `writer` until a write would block, leaving the descriptor blocking again.
+fn fill(writer: &mut PipeWriter) {
+    let fd = writer.as_raw_fd();
+    // SAFETY: fcntl only changes the status flags of a descriptor this test owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // O_NONBLOCK lives on the open file description the child shares, so it is set only while
+    // filling, when the child writes nothing.
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    for chunk in [4096, 1] {
+        let bytes = vec![b'x'; chunk];
+        while writer.write(&bytes).is_ok() {}
     }
-    (read, write)
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
 }
 
 #[test]
 fn shutdown_completes_while_stdout_is_stalled() {
     let scratch = Scratch::new("stalled-stdout");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut config = base_config(&scratch);
-    config["listen"]["port"] = json!(port);
-    let path = scratch.config(&config);
-    let (_unread, stalled) = stalled_pipe();
+    let path = scratch.config(&base_config(&scratch));
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
     let mut command = relay(&["serve", "--config", &path], &[]);
-    command.stdout(Stdio::from(stalled)).stderr(Stdio::null());
+    command.stdout(writer).stderr(Stdio::null());
     let mut child = Reaped(command.spawn().unwrap());
-    // The ready line cannot be written, so readiness is observed on the socket.
-    until(|| TcpStream::connect(("127.0.0.1", port)).is_ok());
+    drop(command);
+    // Read exactly the ready line, then hand the reader back so it stays open and undrained.
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let _ = sender.send((line, reader));
+    });
+    let (line, _undrained) = receiver
+        .recv_timeout(HANG_CAP)
+        .expect("a ready line before the hang cap");
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ready["event"], "ready", "{ready}");
+    let port = ready["listen"]["port"].as_u64().unwrap() as u16;
     assert_eq!(get(port, "/healthz").0, 200);
+    // The pipe is now full, so the relay's next log line (`stopped`) blocks in its writer.
+    fill(&mut filler);
     // SAFETY: kill only sends a signal to the child this test owns.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(wait_capped(&mut child.0).code(), Some(0));
