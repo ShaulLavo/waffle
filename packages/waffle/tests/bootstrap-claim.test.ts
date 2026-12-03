@@ -19,7 +19,7 @@ import {
   workerProcessState,
   WorkerProcessClient,
 } from "../proc/worker-client.js";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { WorkerPipeBroker, createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { VfsRuntimeClient, createSiblingVfsIdentity } from "../vfs/runtime-bridge.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
@@ -127,4 +127,45 @@ test("the real bootstrap of a retired Worker posts nothing and never runs its gu
   const request = { runtimeProcess: claimed(claim) } as unknown as RuntimeWorkerRequest;
   await failFirstWorkerImport(request, (message) => posted.push(message));
   expect(posted).toEqual([]);
+});
+
+// A retired image's pipe handle must not reach the relay owner's callback, nor be answered by
+// a controller another process already attached for the same pipe.
+test("a retired image's pipe handles reach neither the import callback nor a cached controller", () => {
+  const pipe = new PipeController({ capacity: 8 });
+  const other = new PipeController({ capacity: 8 });
+  const pid = 5;
+  const retired = allocateBootstrapClaim();
+  retireBootstrap(retired);
+  const seen: string[] = [];
+  const codec = createWorkerPipeCodec({ onPipe: (handle) => seen.push(handle.id) });
+  const endpoint = pipe.retain(pid, "read").handle();
+  expect(() =>
+    codec.import({ kind: "pipe", endpoint: { ...endpoint, ...claimed(retired) } }, pid),
+  ).toThrow("retired before it started");
+  const pty = {
+    kind: "pty" as const,
+    role: "slave" as const,
+    read: pipe.retain(pid, "read").handle(),
+    write: other.retain(pid, "write").handle(),
+    geometry: allocatePtyGeometry(80, 24),
+  };
+  expect(() => codec.import({ ...pty, ...claimed(retired) }, pid)).toThrow(
+    "retired before it started",
+  );
+  expect(() => codec.import({ ...pty, read: { ...pty.read, ...claimed(retired) } }, pid)).toThrow(
+    "retired before it started",
+  );
+  expect(seen).toEqual([]);
+  const broker = new WorkerPipeBroker({ relay: "manual" });
+  const cached = broker.attach(pipe.retain(pid, "write").handle());
+  const won = allocateBootstrapClaim();
+  expect(broker.attach({ ...pipe.retain(pid, "write").handle(), ...claimed(won) })).toBe(cached);
+  expect(retireBootstrap(won)).toBe(false);
+  expect(() =>
+    broker.attach({ ...pipe.retain(pid, "write").handle(), ...claimed(retired) }),
+  ).toThrow("retired before it started");
+  broker.dispose();
+  pipe.dispose();
+  other.dispose();
 });

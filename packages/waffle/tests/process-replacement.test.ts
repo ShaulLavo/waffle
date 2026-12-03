@@ -95,6 +95,8 @@ async function fixture(
     stop?: () => void | Promise<void>;
     /** Whether Worker `index` claims its bootstrap when it is posted; every Worker by default. */
     claims?: (index: number) => boolean;
+    /** User spawn metadata an exec caller adds beside the runtime's own entries. */
+    execData?: () => Record<string, unknown>;
     revoke?: (identity: Parameters<typeof revokeFilesystem>[0]) => void;
     quiesce?: (identity: Parameters<typeof revokeFilesystem>[0]) => void | Promise<void>;
     construct?: () => void;
@@ -252,7 +254,11 @@ async function fixture(
       },
       prepareExec() {
         return {
-          data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
+          data: {
+            ...options.execData?.(),
+            filesystem: createFilesystemIdentity(),
+            pipeRegistry: host.registry.handle(),
+          },
           codec: host.codec(undefined, true),
         };
       },
@@ -951,7 +957,14 @@ test("every identity, handle and token a successor's bootstrap carries holds its
     const claim = bootstrap.runtimeProcess!.bootstrapClaim!;
     expect(claim).toBeInstanceOf(SharedArrayBuffer);
     const unclaimed: string[] = [];
+    // User metadata in `data` is not a capability, and the outcome's cells are read only
+    // through the stamped outcome itself.
+    const opaque = (path: string) =>
+      path.startsWith("outcome.") ||
+      (/^runtimeProcess\.data\.[^.]+/.test(path) &&
+        !/^runtimeProcess\.data\.(filesystem|pipeRegistry)(\.|$)/.test(path));
     const visit = (value: unknown, path: string): void => {
+      if (opaque(path)) return;
       if (Array.isArray(value)) {
         for (const [index, item] of value.entries()) visit(item, `${path}[${index}]`);
         return;
@@ -979,6 +992,43 @@ test("every identity, handle and token a successor's bootstrap carries holds its
     expect(token.endpoint.bootstrapClaim).toBe(claim);
     f.caller.fds.close(7);
     reader.close();
+  } finally {
+    await f.close();
+  }
+});
+
+// The broker claims only its own capability records. User spawn metadata beside them reaches
+// the successor as it was given: cycles, shared references and its own fields intact.
+test("an exec successor's user spawn metadata is published unchanged beside its claimed records", async () => {
+  const shared = { label: "shared" };
+  const cyclic: Record<string, unknown> = { shared };
+  cyclic.self = cyclic;
+  const index = new Map([["entry", shared]]);
+  const userClaim = new SharedArrayBuffer(4);
+  const metadata = { cyclic, again: shared, index, bootstrapClaim: userClaim };
+  const f = await fixture({ execData: () => metadata });
+  try {
+    await f.replace();
+    const bootstrap = f.workers[1]!.request;
+    const data = bootstrap.runtimeProcess!.data as typeof metadata & {
+      filesystem: VfsIdentity;
+      pipeRegistry: { bootstrapClaim?: SharedArrayBuffer };
+    };
+    expect(data.cyclic).toBe(cyclic);
+    expect(data.cyclic.self).toBe(cyclic);
+    expect(data.again).toBe(shared);
+    expect(data.index).toBe(index);
+    expect(data.index.get("entry")).toBe(shared);
+    expect(data.bootstrapClaim).toBe(userClaim);
+    expect(Object.keys(shared)).toEqual(["label"]);
+    const claim = bootstrap.runtimeProcess!.bootstrapClaim!;
+    expect(claim).not.toBe(userClaim);
+    expect(data.filesystem.bootstrapClaim).toBe(claim);
+    expect(data.pipeRegistry.bootstrapClaim).toBe(claim);
+    // The real publication structured-clones the request; the cycle and sharing survive it.
+    const cloned = structuredClone(data);
+    expect(cloned.cyclic.self).toBe(cloned.cyclic);
+    expect(cloned.cyclic.shared).toBe(cloned.again);
   } finally {
     await f.close();
   }

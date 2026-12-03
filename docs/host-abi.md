@@ -660,11 +660,11 @@ finish host setup, then commit immediately before the entry call. For Node's WAS
 this means immediately before `wasi.start(instance)`; its internal memory setup has
 already had its only failure condition (a missing memory export) checked.
 
-A broker-launched Worker claims its bootstrap automatically. Every identity, handle and
-token the bootstrap carries over shared memory, however nested, holds one claim word for
-that Worker image: the process transport, the filesystem connection and the filesystem
-identity nested in the transport, the pipe registry handle, inherited pipe and pty tokens,
-the startup stderr endpoint, and the serialized outcome. The first use of any of them
+A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
+record the bootstrap carries holds one claim word for that Worker image: the process
+transport, the filesystem connection and the filesystem identity nested in the transport,
+the pipe registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
+serialized outcome. User spawn metadata is published unchanged. The first use of any of them
 claims it: constructing `WorkerProcessClient`, `attachTerminal`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
 `FilesystemSection`, attaching the pipe registry or a pipe or pty endpoint (including
