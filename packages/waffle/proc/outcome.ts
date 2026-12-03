@@ -1,5 +1,5 @@
 import { allocateSharedControl } from "../memory/control.ts";
-import { claimBootstrap, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
 import { ProcessErrno, ProcessError, type ProcessExit } from "./types.ts";
 import {
@@ -176,8 +176,7 @@ export function serializeOutcome(source: OutcomeWord): OutcomeCellTransfer | Out
 export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
   if (isSharedArrayBuffer(source)) return outcomeWord(source);
   // Entry commits through this word, so a bootstrap's copy claims its Worker image first.
-  if (!claimBootstrap(source))
-    throw new ProcessError(ProcessErrno.SRCH, "process image was retired before it started");
+  requireBootstrapClaim(source);
   if (source.type === "outcome-word") {
     return outcomeWord(
       new BigInt64ArrayConstructor(source.buffer, source.byteOffset, STANDALONE_WORDS),

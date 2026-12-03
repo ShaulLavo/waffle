@@ -14,10 +14,14 @@ import {
   typedArrayLength,
 } from "../intrinsics.ts";
 import { ProcessError } from "../types.js";
+import {
+  requireBootstrapClaim,
+  type BootstrapClaimed,
+} from "../../core/control/bootstrap-claim.ts";
 import { allocatePipeBuffer, defaultPipeWake, notify, PipeErrno, validLimit } from "./control.js";
 import { ALLOCATED, STOP, high, low, pack } from "./cursor-word.js";
 
-export interface PipePublicationRegistryHandle {
+export interface PipePublicationRegistryHandle extends BootstrapClaimed {
   buffer: SharedArrayBuffer;
   processCapacity: number;
   /** Initial allocation hint, not a per-process lifetime limit. */
@@ -83,6 +87,8 @@ export class PipePublicationRegistry {
     } = {},
     attached?: PipePublicationRegistryHandle,
   ) {
+    // A bootstrap's registry handle yields no pipe authority once the broker retired its image.
+    requireBootstrapClaim(attached);
     const processCapacity = attached?.processCapacity ?? options.processCapacity ?? 1024;
     const cellsPerProcess = attached?.cellsPerProcess ?? options.cellsPerProcess ?? 128;
     if (!validLimit(processCapacity) || !validLimit(cellsPerProcess))

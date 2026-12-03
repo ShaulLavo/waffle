@@ -21,6 +21,7 @@ import {
   reapVfsIdentity,
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence,
+  type VfsIdentity,
 } from "../vfs/runtime-bridge.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
@@ -875,15 +876,109 @@ test("a custom-worker exec successor that started through its client keeps the f
     successor.emit({ type: "phase", name: "worker-start", duration: 0 });
     const state = workerProcessState(transport);
     expect(enterTerminalSection(state)).toBe(true);
-    const record = f.table.require(f.pid);
-    f.supervisor.kill(f.pid, 9);
-    await Bun.sleep(20);
-    expect(successor.stops).toBe(0);
-    expect(record.result).toBeNull();
-    leaveTerminalSection(state, transport.directory);
-    await until(() => record.result !== null);
-    await record.stopping?.complete;
-    expect(successor.stops).toBe(1);
+    let held = true;
+    try {
+      const record = f.table.require(f.pid);
+      f.supervisor.kill(f.pid, 9);
+      await Bun.sleep(20);
+      expect(successor.stops).toBe(0);
+      expect(record.result).toBeNull();
+      held = false;
+      leaveTerminalSection(state, transport.directory);
+      await until(() => record.result !== null);
+      await record.stopping?.complete;
+      expect(successor.stops).toBe(1);
+    } finally {
+      if (held) leaveTerminalSection(state, transport.directory);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+// The filesystem identity nested in the bootstrap's transport counts sections on the same word
+// as its connection, so a section entered through it claims the image like any other reader.
+test("a never-reported successor in a section of its transport's nested filesystem identity keeps the fenced stop", async () => {
+  let joining = false;
+  let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joining = true;
+      return waitForVfsQuiescence(identity);
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers[1]!;
+    const nested = (successor.request.runtimeProcess!.data as { filesystem: VfsIdentity })
+      .filesystem;
+    expect(nested.sections).toBe(successor.request.filesystem.sections);
+    const section = new FilesystemSection(nested);
+    section.enter();
+    let held = true;
+    try {
+      const record = f.table.require(f.pid);
+      const reaped = f.reaped.length;
+      f.supervisor.kill(f.pid, 9);
+      await until(() => joining || successor!.stops > 0);
+      await Bun.sleep(20);
+      expect(successor.stops).toBe(0);
+      held = false;
+      section.exit();
+      await until(() => record.result !== null);
+      await record.stopping?.complete;
+      expect(successor.stops).toBe(1);
+      expect(f.reaped.length).toBe(reaped);
+    } finally {
+      if (held) section.exit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+// Each object the bootstrap carries that holds shared memory directly is an identity, handle
+// or token over shared counters, so the broker publishes every one with the image's claim.
+test("every identity, handle and token a successor's bootstrap carries holds its image's claim", async () => {
+  const f = await fixture();
+  try {
+    const [reader, writer] = f.caller.host.createPipe();
+    const fd = f.caller.fds.open(writer, 0n, 0n);
+    await f.flush(f.pid);
+    await f.replace(request({ fds: [{ parent: fd, child: 7 }] }));
+    const bootstrap = f.workers[1]!.request;
+    const claim = bootstrap.runtimeProcess!.bootstrapClaim!;
+    expect(claim).toBeInstanceOf(SharedArrayBuffer);
+    const unclaimed: string[] = [];
+    const visit = (value: unknown, path: string): void => {
+      if (Array.isArray(value)) {
+        for (const [index, item] of value.entries()) visit(item, `${path}[${index}]`);
+        return;
+      }
+      if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype)
+        return;
+      const entries = Object.entries(value);
+      const shared = entries.some(([, field]) => field instanceof SharedArrayBuffer);
+      if (shared && (value as { bootstrapClaim?: unknown }).bootstrapClaim !== claim)
+        unclaimed.push(path);
+      for (const [key, field] of entries) visit(field, `${path}.${key}`);
+    };
+    for (const key of ["filesystem", "runtimeProcess", "outcome", "startupStderr"] as const)
+      visit(bootstrap[key], key);
+    expect(unclaimed).toEqual([]);
+    const data = bootstrap.runtimeProcess!.data as {
+      filesystem: VfsIdentity;
+      pipeRegistry: { bootstrapClaim?: SharedArrayBuffer };
+    };
+    expect(data.filesystem.bootstrapClaim).toBe(claim);
+    expect(data.pipeRegistry.bootstrapClaim).toBe(claim);
+    const token = bootstrap.runtimeProcess!.resources.find(
+      (resource) => (resource as { kind?: string }).kind === "pipe",
+    ) as { endpoint: { bootstrapClaim?: SharedArrayBuffer } };
+    expect(token.endpoint.bootstrapClaim).toBe(claim);
+    f.caller.fds.close(7);
+    reader.close();
   } finally {
     await f.close();
   }

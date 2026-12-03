@@ -19,6 +19,7 @@ import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
 import { WorkerImage } from "./worker-image.js";
+import { stampBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
   observeStart,
@@ -779,12 +780,17 @@ export class ProcessImages {
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
       controlGrant: ticket.control,
-      // Every reader of these three claims the image first; see bootstrap-claim.
-      filesystem: { ...connection, bootstrapClaim: claim.buffer },
-      runtimeProcess: { ...transport, bootstrapClaim: claim.buffer },
-      outcome: { ...serializeOutcome(context.outcome), bootstrapClaim: claim.buffer },
+      // Every reader of these claims the image first; see core/control/bootstrap-claim.
+      ...stampBootstrapClaim(
+        {
+          filesystem: connection,
+          runtimeProcess: transport,
+          outcome: serializeOutcome(context.outcome),
+          startupStderr: child.startupStderr?.handle(),
+        },
+        claim.buffer,
+      ),
       observation: context.observation,
-      startupStderr: child.startupStderr?.handle(),
       notifications: child.notifications?.connection,
       terminalOutput: output.buffer,
       network: options.network?.connection,

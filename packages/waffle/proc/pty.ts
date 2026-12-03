@@ -1,6 +1,7 @@
 import type { Readiness, Stream } from "../core/descriptors.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import { ProcessErrno, ProcessError } from "../core/control/errors.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
@@ -31,7 +32,7 @@ export interface PtySize {
   readonly seq: number;
 }
 
-export interface PtyEndpointHandle {
+export interface PtyEndpointHandle extends BootstrapClaimed {
   readonly role: PtyRole;
   readonly read: PipeEndpointHandle;
   readonly write: PipeEndpointHandle;
@@ -212,6 +213,7 @@ export function attachPtyEndpoint(
   handle: PtyEndpointHandle,
   options?: Pick<PipeOptions, "allocateShared">,
 ): PtyEndpoint {
+  requireBootstrapClaim(handle);
   if (handle.role !== "master" && handle.role !== "slave")
     throw new TypeError("invalid pty endpoint role");
   if (!isValidPtyGeometryBuffer(handle.geometry))

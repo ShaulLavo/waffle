@@ -5,13 +5,22 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { markStarted, outcomeWord, reviveOutcome, serializeOutcome } from "../proc/outcome.js";
 import {
+  PipeController,
+  PipePublicationRegistry,
+  attachPipeController,
+  attachPipeEndpoint,
+  attachPipePublicationRegistry,
+} from "../proc/pipes.js";
+import { allocatePtyGeometry, attachPtyEndpoint } from "../proc/pty.js";
+import {
   createWorkerProcessTransport,
   installWorkerBindings,
   workerProcessPipeRegistry,
   workerProcessState,
   WorkerProcessClient,
 } from "../proc/worker-client.js";
-import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { VfsRuntimeClient, createSiblingVfsIdentity } from "../vfs/runtime-bridge.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
@@ -45,6 +54,19 @@ test("each bootstrap capability claims its image, and refuses once the image is 
   root.data = { pipeRegistry: { buffer: new SharedArrayBuffer(8) } };
   const connection = { ...createTestVfsIdentity(), port: new MessageChannel().port1 };
   const outcome = serializeOutcome(outcomeWord());
+  const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 8 }).handle();
+  const pipes = [new PipeController({ capacity: 8 }), new PipeController({ capacity: 8 })];
+  const pid = 5;
+  // Each attach takes a fresh reference, so every use gets its own retained endpoint.
+  const endpoint = (index = 0, mode: "read" | "write" = "read") =>
+    pipes[index]!.retain(pid, mode).handle();
+  const pty = () => ({
+    role: "slave" as const,
+    read: endpoint(0, "read"),
+    write: endpoint(1, "write"),
+    geometry: allocatePtyGeometry(80, 24),
+  });
+  const codec = createWorkerPipeCodec();
   const uses: [string, (claim: { bootstrapClaim: SharedArrayBuffer }) => unknown][] = [
     ["process state", (claim) => workerProcessState({ ...root, ...claim })],
     [
@@ -65,7 +87,20 @@ test("each bootstrap capability claims its image, and refuses once the image is 
           import: () => undefined,
         } as never),
     ],
+    ["pipe registry attach", (claim) => attachPipePublicationRegistry({ ...registry, ...claim })],
+    ["pipe endpoint", (claim) => attachPipeEndpoint({ ...endpoint(), ...claim })],
+    ["pipe controller", (claim) => attachPipeController({ ...endpoint(), ...claim })],
+    ["pty endpoint", (claim) => attachPtyEndpoint({ ...pty(), ...claim })],
+    [
+      "inherited pipe token",
+      (claim) => codec.import({ kind: "pipe", endpoint: { ...endpoint(), ...claim } }, pid),
+    ],
+    ["inherited pty token", (claim) => codec.import({ kind: "pty", ...pty(), ...claim }, pid)],
     ["filesystem client", (claim) => new VfsRuntimeClient({ ...connection, ...claim })],
+    [
+      "sibling filesystem section",
+      (claim) => new FilesystemSection(createSiblingVfsIdentity({ ...connection, ...claim })),
+    ],
     ["filesystem section", (claim) => new FilesystemSection({ ...connection, ...claim })],
     ["entry commit", (claim) => markStarted(reviveOutcome({ ...outcome, ...claim }))],
   ];
@@ -82,6 +117,7 @@ test("each bootstrap capability claims its image, and refuses once the image is 
     expect(() => use(claimed(retired)), name).toThrow("retired before it started");
   }
   connection.port.close();
+  for (const pipe of pipes) pipe.dispose();
 });
 
 test("the real bootstrap of a retired Worker posts nothing and never runs its guest", async () => {

@@ -1,4 +1,4 @@
-import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import {
   commandExecTransfer,
   commandTransferFailed,
@@ -201,11 +201,6 @@ export type WorkerProcessMessage =
     };
 
 export const workerProcessState = directoryState;
-/** Pipes and inherited bindings are bootstrap authority too; see bootstrap-claim. */
-function requireBootstrapClaim(transport: WorkerProcessTransport): void {
-  if (!claimBootstrap(transport))
-    throw new ProcessError(ProcessErrno.SRCH, "process image was retired before it started");
-}
 function reserveRecord(
   transport: Pick<
     WorkerProcessTransport,

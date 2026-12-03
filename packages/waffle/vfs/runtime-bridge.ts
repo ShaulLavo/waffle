@@ -256,6 +256,8 @@ export function createSiblingVfsIdentity(
     allocator: parent.allocator,
     caller: parent.caller,
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
+    // It shares the parent's section count, so it carries the parent image's claim.
+    ...(parent.bootstrapClaim !== undefined ? { bootstrapClaim: parent.bootstrapClaim } : {}),
   };
 }
 

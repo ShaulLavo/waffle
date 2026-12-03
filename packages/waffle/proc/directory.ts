@@ -1,5 +1,5 @@
 import { allocateSharedControl } from "../memory/control.ts";
-import { claimBootstrap, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
   TaggedCells,
   packedControl,
@@ -216,8 +216,7 @@ function directoryProcessKind(kind: number): ProcessKind {
 }
 export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
   // A bootstrap's own handle yields no process authority once the broker retired its image.
-  if (!claimBootstrap(handle))
-    throw new ProcessError(ProcessErrno.SRCH, "process image was retired before it started");
+  requireBootstrapClaim(handle);
   const raw = row(handle.directory, slot),
     pid = slot === handle.slot ? handle.pid : identity(raw);
   if (!pid || !valid(raw, pid))

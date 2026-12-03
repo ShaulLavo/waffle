@@ -134,10 +134,13 @@ while the underlying behavior persists.
 - **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
   filesystem lane, notification relay registration, network and graphics), it terminates a
   guest Worker that has not claimed its bootstrap, so that Worker never handles it. Each image
-  has one shared [claim word](../packages/waffle/core/control/bootstrap-claim.ts), carried on
-  the bootstrap's process transport, filesystem connection and serialized outcome. Every
-  decoder of those (process state, pipes, inherited bindings, the filesystem client and its
-  sections, and the outcome) compare-and-swaps it to claimed before it yields any authority,
+  has one shared [claim word](../packages/waffle/core/control/bootstrap-claim.ts). One
+  function stamps it on every object in the bootstrap that holds shared memory directly: the
+  process transport, the filesystem connection and the identity nested in the transport, the
+  pipe registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
+  serialized outcome. Every decoder of those (process state, the pipe registry, pipe and pty
+  endpoints, inherited bindings, the filesystem client and its sections, and the outcome)
+  compare-and-swaps it to claimed before it yields any authority,
   so `bootstrap()` and custom workers claim alike, and the broker swaps it to retired just
   before that early `terminate()`. Exactly one wins. A claimed Worker already holds its ports
   and keeps its fenced stop, so a guest that runs before its first report reaches the page is

@@ -23,6 +23,7 @@ import {
 } from "./intrinsics.ts";
 import type { Readiness, Stream } from "../core/descriptors.js";
 import { ProcessError } from "./types.js";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
   PipeErrno,
   defaultPipeWake,
@@ -91,7 +92,7 @@ export interface PipeOptions {
 /** Structured-cloneable capability. Transfer preserves one reference; forProcess/duplicate
  * reserve new references. Slot incarnations fence supported operations after reuse.
  */
-export interface PipeEndpointHandle {
+export interface PipeEndpointHandle extends BootstrapClaimed {
   /** SAB wrappers change identity when cloned; this stable id identifies the underlying pipe. */
   id: string;
   buffer: SharedArrayBuffer;
@@ -176,10 +177,19 @@ class PipeState {
   constructor(
     handle: Pick<
       PipeEndpointHandle,
-      "id" | "buffer" | "capacity" | "maxWriters" | "maxReaders" | "wake" | "registry"
+      | "id"
+      | "buffer"
+      | "capacity"
+      | "maxWriters"
+      | "maxReaders"
+      | "wake"
+      | "registry"
+      | "bootstrapClaim"
     >,
     private readonly allocateShared: (length: number) => SharedArrayBuffer = allocatePipeBuffer,
   ) {
+    // A handle a bootstrap carried enters no pipe section once the broker retired its image.
+    requireBootstrapClaim(handle);
     checkPipeLayout(handle.buffer, handle.capacity, handle.maxWriters, handle.maxReaders);
     this.buffer = handle.buffer;
     this.id = handle.id;
