@@ -1,33 +1,68 @@
 export { createRuntime } from "./runtime.js";
 export { connectRuntimeView } from "./vfs/public/view.js";
+export { Errno, VfsErrnoError, type ErrnoCode } from "./vfs/errno.js";
 export type {
+  Durability,
   DurableReceipt,
+  EntryCondition,
   FileStage,
   MountManager,
   MountSpec,
   OpenFile,
   OperationId,
   OperationReceipt,
+  Publication,
+  PublishOptions,
   ReconcileResult,
+  ReplaceContentOptions,
   RetirementReceipt,
   RevisionReader,
   RootedFilesystem,
   RuntimeView,
   RuntimeViewGrants,
   SealedTree,
+  SurfaceCapability,
+  SurfaceView,
+  SymlinkPublishOptions,
+  TerminalCapability,
+  TerminalView,
+  TreePublishOptions,
   TreeStage,
+  WorkspaceId,
 } from "./vfs/public/types.js";
 export type {
   BytePath,
   CommitReceipt,
+  ContentVersion,
+  DirectoryEntry,
   EntryVersion,
+  FileIdentity,
+  InodeId,
+  InodeStat,
   InodeVersion,
+  LockRequest,
+  MetadataVersion,
+  MountId,
   MountInfo,
+  MountType,
+  NamespaceVersion,
+  NodeKind,
+  OpenOptions,
+  // What `RootedFilesystem.stat` returns; the root `PathStat` is `runtime.filesystem.stat`'s.
+  PathStat as VfsPathStat,
   RootOptions,
   SyncResult,
+  UnlinkOptions,
+  VolatileBarrier,
+  VolumeId,
   WatchBatch,
   WatchChange,
 } from "./vfs/types.js";
+// `runtime.filesystem.watch` batches; `WatchBatch` is `RootedFilesystem.watch`'s.
+export type {
+  WatchBatch as FilesystemWatchBatch,
+  WatchEvent as FilesystemWatchEvent,
+} from "./core/filesystem.js";
 export { probeRuntimeSupport, type RuntimeSupport, type RuntimeSupportOptions } from "./support.js";
 export { RuntimeNetworkLookupError } from "./runtime.js";
 export {

@@ -77,6 +77,22 @@ function withExecutionObservation(expected: string[]) {
   }
   return events.sort();
 }
+/** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
+function withBootstrapClaims(expected: string[]) {
+  const events = expected.slice();
+  for (const purpose of ["group", "guest"])
+    for (const outcome of ["attempt", "success"])
+      events.push(
+        JSON.stringify({
+          realm: "page-owned-javascript",
+          purpose,
+          constructor: "SharedArrayBuffer",
+          descriptor: { initial: 4, maximum: 4, growable: false },
+          outcome,
+        }),
+      );
+  return events.sort();
+}
 /** Nine reply words and four private futex-record words replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
   const oldReply = '"initial":20,"maximum":20,"growable":false';
@@ -200,7 +216,9 @@ for (const [mode, agent] of [
           withPublisherFilesystemWorker(
             withReusableRegistryCells(
               withGroupMemberCells(
-                withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                withBootstrapClaims(
+                  withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                ),
               ),
             ),
           ),

@@ -47,6 +47,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js";
 import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 
 function chargedRegistry(
@@ -1380,7 +1381,9 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       constructor() {
         workers.push(this);
       }
-      postMessage() {}
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        claimBootstrap(request.runtimeProcess);
+      }
       terminate() {
         this.terminations++;
       }
@@ -1628,6 +1631,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         this.request = request;
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {}
       emit(data: unknown) {
@@ -1771,6 +1775,7 @@ for (const activation of ["lazy", "eager"] as const)
         terminations = 0;
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           workers.set(workerProcessState(request.runtimeProcess!).pid, this);
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {
           this.terminations++;
@@ -1991,8 +1996,9 @@ for (const completion of [
         if (completion === "constructor-failure") throw new Error("worker constructor failed");
         workers.push(this);
       }
-      postMessage() {
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         if (completion === "post-failure") throw new Error("post failed");
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {
         events.push("terminate");
@@ -2043,7 +2049,8 @@ for (const completion of [
           cleanup() {
             events.push("cleanup");
           },
-          onMessage(_message, context) {
+          onMessage(message, context) {
+            if ((message as { type?: unknown }).type === "phase") return;
             context.fail(new TypeError("host dispatch failed"));
           },
           request: { module: context.module, args: context.request.argv, env: context.request.env },
@@ -2126,6 +2133,98 @@ for (const completion of [
     }
   });
 }
+
+// Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.
+for (const [ending, started] of [
+  ["killed", false],
+  ["killed", true],
+  ["suspended", false],
+] as const)
+  test(`a ${ending} guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
+    const previousWorker = globalThis.Worker;
+    const events: string[] = [];
+    const workers: FakeWorker[] = [];
+    const channels: MessagePort[] = [];
+    // Only the guest's connected filesystem identity counts; dispose revokes the root's too.
+    const guests = new Set<object>();
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      constructor() {
+        workers.push(this);
+      }
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        if (started) claimBootstrap(request.runtimeProcess);
+      }
+      terminate() {
+        events.push("terminate");
+      }
+    }
+    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const { identities, table, registry } = interruptibleFixtureProcesses();
+    const broker = new BrowserProcessBroker({
+      reservations: testReservations(),
+      identities,
+      table,
+      registry,
+      onError() {},
+      filesystem: {
+        connect(identity) {
+          guests.add(identity);
+          const { client, server } = connectFilesystemIdentity(identity);
+          channels.push(client.port, server.port);
+          return client;
+        },
+        revoke(identity) {
+          if (guests.has(identity)) events.push("revoke");
+        },
+        reap(identity) {
+          if (guests.has(identity)) events.push("reap");
+        },
+        async quiesce(identity) {
+          if (guests.has(identity)) events.push("quiesce");
+        },
+      },
+      launch: (context) =>
+        broker.launchWorker(context, {
+          worker: "http://localhost/fixture-worker.js",
+          request: { module: context.module, args: context.request.argv, env: context.request.env },
+        }),
+    });
+    const { root, messages, descriptors, client } = pipeClientFixture(identities);
+    try {
+      await broker.adoptRuntimeRoot(root, { memory: [] });
+      const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
+      if (ending === "suspended") await broker.dispose();
+      else {
+        await broker.kill(pid, 2);
+        await supervisor.waitForExit(root.pid, pid);
+      }
+      const cap = performance.now() + 5_000;
+      while (!events.includes("terminate") && performance.now() < cap)
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      const terminated = events.indexOf("terminate");
+      const released = events.findIndex((event) => event !== "terminate");
+      expect(terminated).toBeGreaterThanOrEqual(0);
+      expect(released).toBeGreaterThanOrEqual(0);
+      // Started: revoke and the fence come first. Never started: nothing is released before
+      // terminate, and its filesystem identity is reaped rather than joined.
+      if (started) expect(released).toBeLessThan(terminated);
+      else expect(terminated).toBe(0);
+      if (!started && ending === "killed") {
+        expect(events).toContain("reap");
+        expect(events).not.toContain("quiesce");
+      }
+    } finally {
+      try {
+        descriptors.dispose();
+        await broker.dispose();
+      } finally {
+        for (const port of channels) port.close();
+        globalThis.Worker = previousWorker;
+      }
+    }
+  });
 
 for (const controllerStop of [false, true])
   test(`an external asynchronous handle keeps cleanup authority until physical settlement (controller stop=${controllerStop})`, async () => {
@@ -3753,6 +3852,7 @@ for (const bounded of [false, true])
         }
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           this.request = request;
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {}
         emit(data: unknown) {

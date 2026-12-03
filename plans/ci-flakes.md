@@ -320,6 +320,11 @@ body and teardown passed, then the host collector failed with `TimeoutError: The
 out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in the same run. Same
 signature, a different control again; attribution only.
 
+WebKit A/B on 2026-12-03 (PC heavy runner, several WebKit control sets in parallel): the
+`host-storage` controls alone, alternating commits, failed 8 of 15 runs on ff89b4bb and 4 of 15 on
+33d38dc0, mostly `group-timeout` in the `list` group and `Incorrect accepted ledger`. The older
+commit fails at least as often, so PR 801 did not introduce it; the cause is still unknown.
+
 ## Relay rejected connect skipped pending on WebKit, 2026-12-03
 
 `packages/waffle/tests/network-relay-browser-runner.ts webkit` failed once on main 286da8ec with
@@ -408,3 +413,27 @@ on the branch that stops the fixture releasing ports, in the same interleaved pa
 took 8 to 35 s. `NetworkDesktopDriver.navigate` fits the foreign page load, the sentinel service
 worker registration and the suite page load into one 20 s navigation budget. No cause is confirmed.
 Next step: record the time of each of those three steps and see which one stalls.
+
+## WebKit browser teardown did not settle, 2026-12-03
+
+PR 800's CI run 47080528309 (job 144162962324) failed WebKit `canonical-ownership` with `Process
+browser resource closure did not settle during teardown`, for both the persistent context and its
+browser. The Playwright log shows `gracefully close start` for that MiniBrowser and no `process did
+exit` before the run reported, while every other WebKit browser in the run exited about 60 ms after
+its close began. The control only creates and removes one OPFS directory in a plain page; it starts
+no Waffle runtime, so PR 801 (process-tree labels) is not on its path.
+
+Not reproduced locally: 200 + 200 runs of `canonical-ownership` alone on main and ff89b4bb under load,
+300 standalone WebKit persistent-context closes after the same OPFS create and remove (0 stalls,
+close p99 2.3 s, max 2.7 s), and the full WebKit control set on main, 33d38dc0 and ff89b4bb. In
+Playwright 1.64.1 a second `close()` waits on the same graceful close and never escalates to a
+kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: capture the
+MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
+passes its bound.
+
+The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
+on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
+4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
+WebKit to exit; WebKit took 0.754 s. Fixed by the PR that adds this entry: the padding now runs
+after the real close and covers only the remainder, so the total stays 4.25 s unless WebKit itself
+needs longer.
