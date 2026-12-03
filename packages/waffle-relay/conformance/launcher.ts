@@ -1,0 +1,328 @@
+// Launches a relay server for one row and owns its process, scratch files and teardown.
+// WAFFLE_RELAY_CONFORMANCE_SERVER selects the server: `typescript` (default until cutover) or
+// `native` (spawns WAFFLE_RELAY_SERVER_BIN, never builds).
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { createSocket } from "node:dgram";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  Diagnostics,
+  LogEvent,
+  ReadyLine,
+  ServerConfig,
+  Destination,
+  Limits,
+} from "./contract.ts";
+import { typescriptLauncher } from "./launchers/typescript.ts";
+import { nativeLauncher } from "./launchers/native.ts";
+
+export type ServerKind = "typescript" | "native";
+
+export interface SpawnPlan {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface Launcher {
+  readonly kind: ServerKind;
+  /** Turns the contract config into a process. Writes any server-specific files under `scratch`. */
+  plan(config: ServerConfig, scratch: string): SpawnPlan;
+}
+
+export interface ServerSpec {
+  readonly destinations: readonly Destination[];
+  readonly limits?: Limits;
+  readonly origins?: readonly string[];
+  readonly issuer?: {
+    readonly ttlSeconds: number;
+    readonly destinations: readonly { host: string; port: number }[];
+  };
+  /** Enables the WebTransport listener; `rotationMs` shortens certificate rotation for the rotation row. */
+  readonly webtransport?: boolean | { readonly rotationMs: number };
+  /** Overrides the generated secret (vectors and mismatch rows). */
+  readonly tokenSecret?: string;
+}
+
+export const ORIGIN = "http://127.0.0.1:43912";
+const READY_MS = 20_000;
+/** Drain (5 s) plus the WebTransport close budget (12 s) plus margin. */
+const STOP_MS = 25_000;
+
+export interface RunningServer {
+  readonly kind: ServerKind;
+  /** The server process (the bench reads its CPU time). */
+  readonly pid: number;
+  readonly origin: string;
+  readonly secret: string;
+  readonly issuerCredential: string | undefined;
+  /** HTTP root, `http://127.0.0.1:<port>/`. */
+  readonly endpoint: string;
+  readonly ready: ReadyLine;
+  readonly logs: readonly LogEvent[];
+  readonly stdout: () => string;
+  readonly stderr: () => string;
+  diagnostics(): Promise<Diagnostics>;
+  /** Waits until a predicate over the diagnostics holds, or fails with the last snapshot. */
+  until(
+    predicate: (value: Diagnostics) => boolean,
+    ms?: number,
+    label?: string,
+  ): Promise<Diagnostics>;
+  /** Waits until a predicate over the log holds. */
+  untilLog(
+    predicate: (logs: readonly LogEvent[]) => boolean,
+    ms?: number,
+    label?: string,
+  ): Promise<void>;
+  signal(name: NodeJS.Signals): void;
+  /** Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were released. */
+  stop(signal?: NodeJS.Signals): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+}
+
+export function selectedKind(): ServerKind {
+  const value = process.env.WAFFLE_RELAY_CONFORMANCE_SERVER ?? "typescript";
+  if (value !== "typescript" && value !== "native")
+    throw new TypeError("WAFFLE_RELAY_CONFORMANCE_SERVER is typescript or native");
+  return value;
+}
+
+function launcherFor(kind: ServerKind): Launcher {
+  return kind === "native" ? nativeLauncher() : typescriptLauncher();
+}
+
+export function scratchRoot(): string {
+  return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
+}
+
+const running = new Set<RunningServer>();
+
+/** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
+export async function launch(spec: ServerSpec): Promise<RunningServer> {
+  const kind = selectedKind();
+  const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-"));
+  const secret = spec.tokenSecret ?? randomBytes(32).toString("hex");
+  const issuerCredential = spec.issuer ? `issuer-${randomBytes(24).toString("hex")}` : undefined;
+  writeFileSync(join(scratch, "token-secret"), secret, { mode: 0o600 });
+  if (issuerCredential) writeFileSync(join(scratch, "issuer"), issuerCredential, { mode: 0o600 });
+  const origins = spec.origins ?? [ORIGIN];
+  const config: ServerConfig = {
+    listen: { host: "127.0.0.1", port: 0 },
+    allowedOrigins: origins,
+    tcp: {
+      tokenSecretFile: join(scratch, "token-secret"),
+      destinations: spec.destinations,
+      ...(spec.limits ? { limits: spec.limits } : {}),
+      ...(spec.issuer && issuerCredential
+        ? { issuer: { credentialFile: join(scratch, "issuer"), ...spec.issuer } }
+        : {}),
+      ...(spec.webtransport
+        ? {
+            webtransport: {
+              bind: { host: "127.0.0.1", port: kind === "native" ? 0 : await freeUdpPort() },
+              ...(typeof spec.webtransport === "object"
+                ? { rotationMs: spec.webtransport.rotationMs }
+                : {}),
+            },
+          }
+        : {}),
+    },
+    diagnostics: { host: "127.0.0.1", port: 0 },
+  };
+  const plan = launcherFor(kind).plan(config, scratch);
+  const child = spawn(plan.command, plan.args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ...plan.env },
+  });
+  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential);
+}
+
+/** Stops every server a row left running and fails if any was left. */
+export async function stopAll(): Promise<string[]> {
+  const leaked = Array.from(running, (server) => server.endpoint);
+  await Promise.allSettled(Array.from(running, (server) => server.stop("SIGKILL")));
+  running.clear();
+  return leaked;
+}
+
+function attach(
+  kind: ServerKind,
+  child: ChildProcess,
+  scratch: string,
+  origin: string,
+  secret: string,
+  issuerCredential: string | undefined,
+): Promise<RunningServer> {
+  const logs: LogEvent[] = [];
+  let out = "";
+  let err = "";
+  let pending = "";
+  const readyLine = Promise.withResolvers<ReadyLine>();
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.once("exit", (code, signal) => resolve({ code, signal })),
+  );
+  void exited.then((status) =>
+    readyLine.reject(
+      new Error(`server exited before ready (${JSON.stringify(status)}): ${err.trim()}`),
+    ),
+  );
+  child.stdout!.setEncoding("utf8");
+  child.stderr!.setEncoding("utf8");
+  child.stderr!.on("data", (text: string) => {
+    err += text;
+  });
+  child.stdout!.on("data", (text: string) => {
+    out += text;
+    pending += text;
+    for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+      const line = pending.slice(0, end);
+      pending = pending.slice(end + 1);
+      let value: unknown;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!value || typeof value !== "object") continue;
+      const event = (value as { event?: unknown }).event;
+      if (event === "ready") readyLine.resolve(value as ReadyLine);
+      else if (event === "open" || event === "close" || event === "denied")
+        logs.push(value as LogEvent);
+    }
+  });
+  const timer = setTimeout(
+    () => readyLine.reject(new Error("server not ready within 20 s")),
+    READY_MS,
+  );
+  let stopped: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+  const server = {
+    kind,
+    origin,
+    secret,
+    issuerCredential,
+    endpoint: "",
+    pid: child.pid ?? 0,
+    ready: undefined as unknown as ReadyLine,
+    logs,
+    stdout: () => out,
+    stderr: () => err,
+    exited,
+    async diagnostics(): Promise<Diagnostics> {
+      const { host, port } = server.ready.diagnostics;
+      const response = await fetch(`http://${host}:${port}/diagnostics`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error(`diagnostics ${response.status}`);
+      return (await response.json()) as Diagnostics;
+    },
+    async until(
+      predicate: (value: Diagnostics) => boolean,
+      ms = 5000,
+      label = "diagnostics condition",
+    ) {
+      const end = performance.now() + ms;
+      let last: Diagnostics | undefined;
+      for (;;) {
+        last = await server.diagnostics();
+        if (predicate(last)) return last;
+        if (performance.now() > end)
+          throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(last)}`);
+        await Bun.sleep(5);
+      }
+    },
+    async untilLog(
+      predicate: (value: readonly LogEvent[]) => boolean,
+      ms = 5000,
+      label = "log condition",
+    ) {
+      const end = performance.now() + ms;
+      while (!predicate(logs)) {
+        if (performance.now() > end)
+          throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(logs)}`);
+        await Bun.sleep(5);
+      }
+    },
+    signal(name: NodeJS.Signals) {
+      child.kill(name);
+    },
+    stop(signal: NodeJS.Signals = "SIGTERM") {
+      stopped ??= (async () => {
+        clearTimeout(timer);
+        if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+        const status = await Promise.race([exited, Bun.sleep(STOP_MS).then(() => undefined)]);
+        running.delete(server);
+        if (!status) {
+          child.kill("SIGKILL");
+          await exited;
+          rmSync(scratch, { recursive: true, force: true });
+          throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
+        }
+        rmSync(scratch, { recursive: true, force: true });
+        if (server.ready) await portsReleased(server.ready);
+        return status;
+      })();
+      return stopped;
+    },
+  };
+  running.add(server);
+  return readyLine.promise.then(
+    (ready) => {
+      clearTimeout(timer);
+      server.ready = ready;
+      server.endpoint = `http://${ready.listen.host}:${ready.listen.port}/`;
+      return server;
+    },
+    async (error: unknown) => {
+      clearTimeout(timer);
+      await server.stop("SIGKILL").catch(() => {});
+      throw error;
+    },
+  );
+}
+
+/** Proves the server's TCP and UDP ports are free again by binding them. */
+export async function portsReleased(ready: ReadyLine): Promise<void> {
+  await bindTcp(ready.listen.host, ready.listen.port);
+  await bindTcp(ready.diagnostics.host, ready.diagnostics.port);
+  if (ready.webtransport) await bindUdp(ready.webtransport.host, ready.webtransport.port);
+}
+
+async function bindTcp(host: string, port: number): Promise<void> {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", (error) =>
+      reject(new Error(`TCP ${host}:${port} not released: ${error.message}`)),
+    );
+    probe.listen(port, host, () => resolve());
+  });
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+}
+
+async function bindUdp(host: string, port: number): Promise<void> {
+  const socket = createSocket("udp4");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("error", (error) =>
+        reject(new Error(`UDP ${host}:${port} not released: ${error.message}`)),
+      );
+      socket.bind(port, host, () => resolve());
+    });
+  } finally {
+    await new Promise<void>((resolve) => socket.close(() => resolve()));
+  }
+}
+
+/** The TypeScript WebTransport adapter cannot bind port 0 and report it, so its launcher picks one. */
+async function freeUdpPort(): Promise<number> {
+  const socket = createSocket("udp4");
+  try {
+    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
+    return socket.address().port;
+  } finally {
+    await new Promise<void>((resolve) => socket.close(() => resolve()));
+  }
+}

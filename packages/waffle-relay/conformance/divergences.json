@@ -1,0 +1,78 @@
+{
+  "note": "Rows where the TypeScript server is known to differ from the native expectation. Each row still runs and asserts the recorded TypeScript result. The list must be empty at S7.",
+  "divergences": [
+    {
+      "row": "g1.ws.drain-expiry",
+      "server": "typescript",
+      "summary": "S1: drain expiry closes as a target reset, and can leak the admission",
+      "typescript": "WebSocket close 4001, log reason carrier-loss. Intermittently the admission is never released: TcpServerConnection.cleanup awaits the reset with the drain budget already spent, the deadline throws, and release() is skipped",
+      "native": "WebSocket close 4003 (WebTransport code 3), log reason drain-expired, admission released (A3)",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g1.ws.denial-log-destination-denied",
+      "server": "typescript",
+      "summary": "S2: a policy denial is logged as a close event",
+      "typescript": "one close event with resetCode 1",
+      "native": "one denied event naming the reason, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g1.ws.denial-log-target-refused",
+      "server": "typescript",
+      "summary": "S2: a refused dial is logged as a close event",
+      "typescript": "one close event with resetCode 1",
+      "native": "one denied event naming the reason, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g6.ws.paused-credit",
+      "server": "typescript",
+      "summary": "One 64 KiB target read ahead of credit, and no cumulative target-read counter",
+      "typescript": "targetReadBytes is not reported; handed plus buffered bytes exceed released bytes by the window plus one 65536-byte read",
+      "native": "targetReadBytes reported; target reads minus released bytes never exceed the window (no read without credit)",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g6.wt.paused-credit",
+      "server": "typescript",
+      "summary": "One 64 KiB target read ahead of credit, and no cumulative target-read counter (WebTransport)",
+      "typescript": "targetReadBytes is not reported; handed plus buffered bytes exceed released bytes by the window plus one 65536-byte read",
+      "native": "targetReadBytes reported; target reads minus released bytes never exceed the window (no read without credit)",
+      "enforcedFrom": "S4"
+    },
+    {
+      "row": "g1.wt.rotation",
+      "server": "typescript",
+      "summary": "Rotation resets live WebTransport sessions",
+      "typescript": "a stream on a session opened before the certificate swap is reset; new sessions use the new hash, the old pin is refused, WebSocket streams survive",
+      "native": "live sessions survive a swap; new sessions use the new hash and the old pin is refused",
+      "enforcedFrom": "S4"
+    },
+    {
+      "row": "g5.wt.negative-origin",
+      "server": "typescript",
+      "summary": "A refused WebTransport origin leaves the browser session pending",
+      "typescript": "the server answers the CONNECT with 403, but Chromium's session.ready stays pending (observed for 60 s); the row sees no readiness within 10 s, no stream and no target connection",
+      "native": "session.ready rejects within 10 s, no stream and no target connection",
+      "enforcedFrom": "S4"
+    },
+    {
+      "row": "g3.dns.incomplete-lookup",
+      "server": "typescript",
+      "summary": "An incomplete lookup does not fail closed",
+      "typescript": "getaddrinfo returns the A answer when AAAA fails with SERVFAIL, and the open dials it",
+      "native": "denied with dns-failed when either family's lookup is incomplete; nothing is dialled",
+      "enforcedFrom": "S2"
+    },
+    {
+      "row": "g1.b1-ehostunreach",
+      "server": "typescript",
+      "runtime": "bun",
+      "summary": "B1 under Bun only: an unreachable on-link host is reported as refused",
+      "typescript": "under Bun, EHOSTUNREACH from the dial is reported as target-refused (Node reports target-unreachable; parity runs on Node)",
+      "native": "target-unreachable, as on Node",
+      "enforcedFrom": "S3"
+    }
+  ]
+}

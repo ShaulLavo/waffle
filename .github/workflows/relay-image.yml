@@ -12,7 +12,6 @@ on:
       - "packages/waffle-relay/container/**"
       - "packages/waffle-relay/scripts/*relay-image*.ts"
       - "packages/waffle-relay/scripts/prepare-native-container.ts"
-      - "packages/waffle-relay/tests/tcp-native-fixture.ts"
       - "packages/waffle-relay/tests/*container.test.ts"
       - "packages/waffle-relay/tests/relay-image*.test.ts"
       - "packages/waffle-relay/tests/fixtures/relay-image-*.ts"
