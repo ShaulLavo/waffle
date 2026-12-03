@@ -54,6 +54,7 @@ import {
   WORD_RES_LO,
   WORD_STATE,
   WORD_WAIT_SEQ,
+  WORD_WAIT_PARKED,
   createLaneView,
   loadI64,
   storeI64,
@@ -88,6 +89,8 @@ export interface AppendResult {
 const SIGNAL_POLL_MS = 10;
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
+/** Lane-state polls before a synchronous wait registers to park (0 disables the spin). */
+const GUEST_SPIN_ITERATIONS = 0;
 
 type CachedStatEntry =
   | { readonly kind: "stat"; readonly stat: PathStat }
@@ -1053,19 +1056,24 @@ export class VfsGuestClient {
     const ctrl = this.view.ctrl;
     let unwind: { readonly error: unknown } | undefined;
     let cancelled = false;
-    while (true) {
-      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = this.settledLaneState();
-      if (st !== undefined) {
-        if (unwind) throw unwind.error;
-        return st;
+    Atomics.add(ctrl, WORD_WAIT_PARKED, 1);
+    try {
+      while (true) {
+        const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+        const st = this.settledLaneState();
+        if (st !== undefined) {
+          if (unwind) throw unwind.error;
+          return st;
+        }
+        if (!cancelled) {
+          unwind = pollActive(control);
+          cancelled = unwind !== undefined || control.interruptPending?.() === true;
+          if (cancelled) this.requestCancel();
+        }
+        Atomics.wait(ctrl, WORD_WAIT_SEQ, seq, cancelled ? undefined : SIGNAL_POLL_MS);
       }
-      if (!cancelled) {
-        unwind = pollActive(control);
-        cancelled = unwind !== undefined || control.interruptPending?.() === true;
-        if (cancelled) this.requestCancel();
-      }
-      Atomics.wait(ctrl, WORD_WAIT_SEQ, seq, cancelled ? undefined : SIGNAL_POLL_MS);
+    } finally {
+      Atomics.sub(ctrl, WORD_WAIT_PARKED, 1);
     }
   }
 
@@ -1267,27 +1275,42 @@ export class VfsGuestClient {
 
   private waitForNonActiveSync(): number {
     const ctrl = this.view.ctrl;
-    while (true) {
-      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
-      if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
-        return st;
+    const spun = this.spinForSettled();
+    if (spun !== undefined) return spun;
+    Atomics.add(ctrl, WORD_WAIT_PARKED, 1);
+    try {
+      while (true) {
+        const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+        const st = this.settledLaneState();
+        if (st !== undefined) return st;
+        Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
       }
-      if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-      Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
+    } finally {
+      Atomics.sub(ctrl, WORD_WAIT_PARKED, 1);
     }
+  }
+
+  /** Poll the lane state a bounded number of times before registering to park. */
+  private spinForSettled(): number | undefined {
+    for (let i = 0; i < GUEST_SPIN_ITERATIONS; i++) {
+      const st = this.settledLaneState();
+      if (st !== undefined) return st;
+    }
+    return undefined;
   }
 
   private async waitForNonActiveAsync(): Promise<number> {
     const ctrl = this.view.ctrl;
-    while (true) {
-      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
-      if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
-        return st;
+    Atomics.add(ctrl, WORD_WAIT_PARKED, 1);
+    try {
+      while (true) {
+        const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+        const st = this.settledLaneState();
+        if (st !== undefined) return st;
+        await this.waitForSeqChangeAsync(seq);
       }
-      if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-      await this.waitForSeqChangeAsync(seq);
+    } finally {
+      Atomics.sub(ctrl, WORD_WAIT_PARKED, 1);
     }
   }
 

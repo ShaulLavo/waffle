@@ -70,6 +70,7 @@ import {
   loadU64,
   storeI64,
   wakeLaneWaiters,
+  wakeParkedLaneWaiters,
   type LaneView,
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
@@ -1521,7 +1522,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    wakeParkedLaneWaiters(ctrl);
   }
 
   private finishError(
@@ -1542,7 +1543,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, errno === ERRNO_OWNER_LOST ? ERRNO_OWNER_LOST : errno);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    wakeParkedLaneWaiters(ctrl);
   }
 
   private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {
