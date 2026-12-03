@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createServer, type Socket } from "node:net";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { dispatchReports } from "../../testing/page-runner/collector-fetch.js";
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js";
@@ -14,7 +15,8 @@ type Mode =
   | "malformed"
   | "gone"
   | "error-once"
-  | "malformed-once";
+  | "malformed-once"
+  | "reset-once";
 type Fixture = {
   reporter: OrderedReporter<Body>;
   collector: Collector;
@@ -68,6 +70,45 @@ function closeBodies(streams: ReadableStreamDefaultController<Uint8Array>[]): vo
   }
 }
 
+/**
+ * Answers the first heartbeat with 200 headers and part of a body, then resets the connection once
+ * the client holds the response, so the headers are known to have arrived first.
+ */
+async function resettingServer(): Promise<{
+  origin: string;
+  take(): boolean;
+  /** The client received the response headers. */
+  received(): void;
+  close(): void;
+}> {
+  const headers = Promise.withResolvers<void>();
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("data", () => {
+      socket.write(
+        'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"kind":',
+      );
+      void headers.promise.then(() => socket.resetAndDestroy());
+    });
+  });
+  const listening = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => listening.resolve());
+  await listening.promise;
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("No TCP address");
+  let taken = false;
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    take: () => !taken && (taken = true),
+    received: () => headers.resolve(),
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
 async function control(
   mode: Mode,
   heartbeatMs: number,
@@ -108,15 +149,18 @@ async function control(
     },
   });
   const origin = server.url;
+  const reset = mode === "reset-once" ? await resettingServer() : undefined;
   const reporter = new OrderedReporter<Body>(
     "control-run",
     async (url, init) => {
-      const response = await fetch(new URL(url, origin), init);
+      const resetting = url === "/heartbeat" && reset?.take() === true;
+      const response = await fetch(new URL(url, resetting ? reset?.origin : origin), init);
+      if (resetting) reset?.received();
       if (url !== "/heartbeat") return response;
-      const parse = response.json.bind(response);
-      response.json = () => {
+      const read = response.text.bind(response);
+      response.text = () => {
         parsing.resolve();
-        return parse();
+        return read();
       };
       return response;
     },
@@ -143,6 +187,7 @@ async function control(
   } finally {
     held.resolve(Response.json({ kind: "live", retire: false }));
     closeBodies(streams);
+    reset?.close();
     await stopServer();
     await within(reporter.stop(), "reporter teardown");
   }
@@ -326,11 +371,15 @@ test("the heartbeat after a failed one tells the host why the page stopped repor
   expect(bodies[1]).toMatchObject({ failure: "cancelled", detail: reporter.observation.failure });
 });
 
-async function hostReason(mode: "error-once" | "malformed-once"): Promise<string | undefined> {
+async function hostReason(
+  mode: "error-once" | "malformed-once" | "reset-once",
+): Promise<string | undefined> {
   let reason: string | undefined;
+  // The reset heartbeat goes to its own server, so the collector sees the next one first.
+  const next = mode === "reset-once" ? 1 : 2;
   await control(mode, 60_000, async ({ reporter, collector, heartbeat }) => {
     reporter.startHeartbeat(10);
-    await within(heartbeat(2), `${mode} heartbeat after the rejected one`);
+    await within(heartbeat(next), `${mode} heartbeat after the rejected one`);
     await within(reporter.stop(), `${mode} reporter stop`);
     reason = collector.failures.find((failure) => failure.category === "page-reporting")?.detail;
   });
@@ -345,4 +394,15 @@ test("the host records distinct reasons for an error status and a malformed repl
     /^cancelled: Collector heartbeat failed after \d+ ms \(malformed HTTP 200 reply\): /,
   );
   expect(malformed).not.toContain("PRIVATE_RESPONSE_CANARY");
+});
+
+test("a connection reset after 200 headers reaches the host as a transport failure with its cause", async () => {
+  const reason = await hostReason("reset-once");
+  expect(reason).toMatch(
+    /^cancelled: Collector heartbeat failed after \d+ ms \(transport failure\): \S/,
+  );
+  // The read rejection itself, not a parse message, follows the kind.
+  expect(reason).toContain("ECONNRESET");
+  expect(reason).not.toContain("is not JSON");
+  expect(reason).not.toContain("malformed");
 });

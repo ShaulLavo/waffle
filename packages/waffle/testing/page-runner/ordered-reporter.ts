@@ -30,11 +30,12 @@ function controlError(error: unknown): string {
 }
 function controlFailureKind(
   response: Response | undefined,
+  reading: boolean,
   signal: AbortSignal,
   budgetMs: number,
 ): string {
   if (signal.aborted) return `no complete reply within ${budgetMs} ms`;
-  if (!response) return "transport failure";
+  if (!response || reading) return "transport failure";
   if (!response.ok) return `HTTP ${response.status}`;
   return `malformed HTTP ${response.status} reply`;
 }
@@ -284,11 +285,22 @@ export class OrderedReporter<B extends object> {
       this.controlSettled = idle.resolve;
     }
     let response: Response | undefined;
+    let reading = false;
     try {
       response = await this.post(url, { ...init, signal });
-      return await this.hostReply(response, signal);
+      if (!response.ok) {
+        // The status line already decides an error reply; never wait on its body.
+        void response.body?.cancel().catch(() => {});
+        throw new Error(`Collector control reply has HTTP status ${response.status}`);
+      }
+      // Reading the body and parsing it fail differently: a reset or abort mid-body is transport.
+      reading = true;
+      const text = await response.text();
+      reading = false;
+      return this.hostReply(text);
     } catch (error) {
-      this.controlFailed({ url, method: init.method ?? "GET", started, signal, response, error });
+      const method = init.method ?? "GET";
+      this.controlFailed({ url, method, started, signal, response, reading, error });
       throw error;
     } finally {
       if (--this.controlCount === 0) this.controlSettled?.();
@@ -300,6 +312,7 @@ export class OrderedReporter<B extends object> {
     started: number;
     signal: AbortSignal;
     response: Response | undefined;
+    reading: boolean;
     error: unknown;
   }): void {
     const { url, method, signal, response, error } = failure;
@@ -317,24 +330,17 @@ export class OrderedReporter<B extends object> {
         : { phase: "transport", status: null }),
     };
     const label = path === "/heartbeat" ? "Collector heartbeat" : `Collector control ${path}`;
-    const kind = controlFailureKind(response, signal, this.heartbeatMs);
+    const kind = controlFailureKind(response, failure.reading, signal, this.heartbeatMs);
     this.cancelDelivery(
       `${label} failed after ${elapsed} ms (${kind}): ${controlError(error)}`,
       error,
     );
   }
-  private async hostReply(response: Response, signal: AbortSignal): Promise<HostReply> {
-    if (!response.ok) {
-      // The status line already decides an error reply; never wait on its body.
-      void response.body?.cancel().catch(() => {});
-      throw new Error(`Collector control reply has HTTP status ${response.status}`);
-    }
+  private hostReply(text: string): HostReply {
     let reply: unknown;
     try {
-      reply = await response.json();
-    } catch (error) {
-      // A body cut off by the control deadline is a lost host, not a malformed reply.
-      if (signal.aborted) throw error;
+      reply = JSON.parse(text);
+    } catch {
       // The parse error can quote the body, which may be private; the kind names the fault.
       throw new Error("Collector control reply is not JSON");
     }
