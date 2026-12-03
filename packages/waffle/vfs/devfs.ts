@@ -437,10 +437,14 @@ export class DevfsDriver implements FilesystemDriver {
 }
 
 function fillRandomBounded(target: Uint8Array): void {
+  if (target.byteLength === 0) return;
+  const scratch = new Uint8Array(Math.min(MAX_CRYPTO_CHUNK, target.byteLength));
   let offset = 0;
   while (offset < target.byteLength) {
-    const chunk = Math.min(MAX_CRYPTO_CHUNK, target.byteLength - offset);
-    crypto.getRandomValues(target.subarray(offset, offset + chunk));
+    const chunk = Math.min(scratch.byteLength, target.byteLength - offset);
+    const slice = chunk === scratch.byteLength ? scratch : scratch.subarray(0, chunk);
+    crypto.getRandomValues(slice);
+    target.set(slice, offset);
     offset += chunk;
   }
 }

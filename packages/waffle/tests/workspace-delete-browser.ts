@@ -1,0 +1,133 @@
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
+import { createBrowserWorkspacesApi, type WorkspacesApi } from "../workspaces.js";
+
+export interface DeletePageApi {
+  createAndOpenWorker(catalogName: string, name: string): Promise<string>;
+  createAndHoldDanglingIdb(catalogName: string, name: string): Promise<string>;
+  closeDanglingIdb(id: string): Promise<void>;
+  waitForLockFree(id: string, timeoutMs: number): Promise<void>;
+  removeAndInspect(
+    catalogName: string,
+    id: string,
+    timeoutMs: number,
+    probeConcurrentBusy: boolean,
+  ): Promise<{
+    readonly status: "deleted" | "queued";
+    readonly lockHeldImmediately: boolean;
+    readonly listedAfterRemove: boolean;
+    readonly inspectErrno: number;
+    readonly concurrentRemoveErrno: number | null;
+  }>;
+  awaitQueuedSettled(id: string): Promise<{ readonly lockHeldAfterSettled: boolean }>;
+}
+
+const apis = new Map<string, WorkspacesApi>();
+const heldDbs = new Map<string, IDBDatabase>();
+const heldWorkers: SharedFilesystem[] = [];
+const queuedSettled = new Map<string, Promise<void>>();
+
+function apiFor(catalogName: string): WorkspacesApi {
+  let api = apis.get(catalogName);
+  if (!api) {
+    api = createBrowserWorkspacesApi({ catalogName });
+    apis.set(catalogName, api);
+  }
+  return api;
+}
+
+async function isLockHeld(id: string): Promise<boolean> {
+  const held = (await navigator.locks.query()).held ?? [];
+  return held.some((lock) => lock.name === `waffle-diskfs-lock-${id}`);
+}
+
+async function captureErrno(work: Promise<unknown>): Promise<number> {
+  try {
+    await work;
+    return 0;
+  } catch (error) {
+    if (isVfsErrnoError(error)) return error.errno;
+    throw error;
+  }
+}
+
+function openRawIdb(name: string): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error(`Failed to open ${name}`));
+  });
+}
+
+const pageApi: DeletePageApi = {
+  async createAndOpenWorker(catalogName, name) {
+    const info = await apiFor(catalogName).create({ name });
+    const fs = new SharedFilesystem({
+      storage: "indexeddb",
+      name: info.id,
+      worker: "/fs-worker.js",
+    });
+    heldWorkers.push(fs);
+    await fs.ready();
+    await fs.writeFileDurable("/probe.txt", new TextEncoder().encode("held-by-worker"));
+    return info.id;
+  },
+
+  async createAndHoldDanglingIdb(catalogName, name) {
+    const info = await apiFor(catalogName).create({ name });
+    // Hold an IndexedDB connection without holding the Web Lock or closing on versionchange,
+    // reproducing Firefox's post-close gap where locks drop before the IDB connection tears down.
+    const db = await openRawIdb(`waffle-diskfs-${info.id}`);
+    heldDbs.set(info.id, db);
+    return info.id;
+  },
+
+  async closeDanglingIdb(id) {
+    const db = heldDbs.get(id);
+    heldDbs.delete(id);
+    db?.close();
+  },
+
+  async waitForLockFree(id, timeoutMs) {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (!(await isLockHeld(id))) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for lock waffle-diskfs-lock-${id} to release`);
+  },
+
+  async removeAndInspect(catalogName, id, timeoutMs, probeConcurrentBusy) {
+    const api = apiFor(catalogName);
+    const result = await api.remove(id, { timeoutMs });
+    if (result.status === "queued") queuedSettled.set(id, result.settled);
+    const lockHeldImmediately = await isLockHeld(id);
+    const listedAfterRemove = (await api.list()).some((entry) => entry.id === id);
+    const inspectErrno = await captureErrno(api.inspect(id));
+    const concurrentRemoveErrno =
+      probeConcurrentBusy && result.status === "queued"
+        ? await captureErrno(api.remove(id, { timeoutMs: 50 }))
+        : null;
+    if (inspectErrno !== Errno.ENOENT) {
+      throw new Error(`Expected ENOENT (${Errno.ENOENT}) from inspect, got ${inspectErrno}`);
+    }
+    return {
+      status: result.status,
+      lockHeldImmediately,
+      listedAfterRemove,
+      inspectErrno,
+      concurrentRemoveErrno,
+    };
+  },
+
+  async awaitQueuedSettled(id) {
+    const settled = queuedSettled.get(id);
+    queuedSettled.delete(id);
+    if (!settled) throw new Error(`No queued removal recorded for ${id}`);
+    await settled;
+    return { lockHeldAfterSettled: await isLockHeld(id) };
+  },
+};
+
+(globalThis as unknown as { __waffleWorkspaceDelete: DeletePageApi }).__waffleWorkspaceDelete =
+  pageApi;

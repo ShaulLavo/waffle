@@ -14,6 +14,7 @@ const storageRunner = "testing/storage-browser-runner.ts";
 const runners = [
   "tests/process-recycling-browser-runner.ts",
   storageRunner,
+  "tests/workspace-delete-browser-runner.ts",
   "tests/browser-navigation-browser-runner.ts",
   "tests/network-browser-runner.ts",
   "tests/network-listener-browser-runner.ts",
