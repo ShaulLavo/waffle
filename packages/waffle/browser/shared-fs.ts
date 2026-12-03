@@ -569,7 +569,12 @@ export class SharedFilesystem {
     try {
       if (this.disposed || isVfsIdentityRevoked(template))
         throw new FilesystemError(11, "Filesystem is revoked or disposed");
-      identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller, this.allocateLane);
+      identity = createSpawnedVfsIdentity(
+        template,
+        child.pid,
+        child.parentCaller,
+        this.allocateLane,
+      );
     } catch (error) {
       await this.exitSpawned(child.pid);
       throw error;

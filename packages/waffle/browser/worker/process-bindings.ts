@@ -94,9 +94,7 @@ export function processBindingOptions(
 
   // Spawn describes its descriptors like exec: the process owner retains the child's pipe
   // ends, SPAWN_FDS clones its kernel fds and the page attaches its filesystem.
-  const describeSpawn: NonNullable<WorkerProcessClientOptions["describeSpawn"]> = (
-    processKind,
-  ) => {
+  const describeSpawn: NonNullable<WorkerProcessClientOptions["describeSpawn"]> = (processKind) => {
     checkActive();
     const data = executor.spawnData?.();
     checkActive();

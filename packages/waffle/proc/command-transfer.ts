@@ -87,8 +87,11 @@ export function readCommandTransferFailure(buffer: SharedArrayBuffer) {
   const target = atomicsLoad(words, 3);
   const length = atomicsLoad(words, 4);
   const cause = decodeUtf8(new Uint8ArrayConstructor(buffer, HEADER_BYTES, length));
-  const error = new Error(`Exec transfer for process ${pid} image ${target} could not be released`, {
-    cause: new Error(cause),
-  });
+  const error = new Error(
+    `Exec transfer for process ${pid} image ${target} could not be released`,
+    {
+      cause: new Error(cause),
+    },
+  );
   return { kind: "exec" as const, pid, generation, target, error };
 }

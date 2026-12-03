@@ -406,4 +406,3 @@ export interface FilesystemWatchOptions {
   readonly onError?: (error: Error) => void;
   readonly onClose?: () => void;
 }
-

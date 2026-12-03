@@ -75,7 +75,8 @@ export function createFilesystemDescriptorCodec(
     },
     // The clone is reaped with the child's kernel record.
     discard(token: unknown) {
-      if (!isFilesystemKernelFdToken(token)) throw new TypeError("not a filesystem descriptor token");
+      if (!isFilesystemKernelFdToken(token))
+        throw new TypeError("not a filesystem descriptor token");
     },
   };
 }
