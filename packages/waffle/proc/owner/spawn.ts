@@ -102,7 +102,8 @@ export interface OwnerKernel {
 }
 
 export interface OwnerSpawnHost {
-  readonly kernel: OwnerKernel;
+  /** The owner's kernel port; a runtime without a VFS kernel spawns without kernel fds. */
+  readonly kernel?: OwnerKernel;
   /** Posts the payload to the page. A throw is a process-owner fault. */
   launch(payload: OwnerLaunchPayload): void;
   report(error: unknown): void;
@@ -162,8 +163,7 @@ export async function serveSpawn(
   let cloned: number[] | undefined;
   try {
     await host.barrier?.("prepared");
-    if (prepared.kernelFds.length)
-      cloned = await host.kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);
+    if (prepared.kernelFds.length) cloned = await cloneKernelFds(image, prepared, host.kernel);
     await host.barrier?.("cloned");
   } catch (error) {
     await rollback(prepared, cloned !== undefined, host);
@@ -191,6 +191,15 @@ export async function serveSpawn(
   return transport.pid;
 }
 
+function cloneKernelFds(
+  image: OwnerImage,
+  prepared: Prepared,
+  kernel: OwnerKernel | undefined,
+): Promise<number[]> {
+  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
+  return kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);
+}
+
 function failure(error: unknown): number {
   return -spawnError(error).errno;
 }
@@ -205,7 +214,8 @@ async function rollback(prepared: Prepared, cloned: boolean, host: OwnerSpawnHos
     } catch (error) {
       host.report(error);
     }
-    if (cloned) await host.kernel.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
+    if (cloned)
+      await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
   } finally {
     releaseDirectoryStampUnit(prepared.stamp);
   }

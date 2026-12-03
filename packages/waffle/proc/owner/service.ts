@@ -164,10 +164,8 @@ export class ProcessOwnerService {
   }
 
   private spawn(image: OwnerImage, request: unknown): Promise<number> {
-    const kernel = this.kernel;
-    if (!kernel) return Promise.resolve(-ProcessErrno.NOTSUP);
     return serveSpawn(image, request, {
-      kernel,
+      ...(this.kernel ? { kernel: this.kernel } : {}),
       launch: (payload) => this.launch(payload),
       report: (error) => reportError(error),
       ...(this.barrier ? { barrier: this.barrier } : {}),
