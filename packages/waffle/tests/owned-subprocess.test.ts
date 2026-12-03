@@ -140,6 +140,8 @@ test("a group that could not be retired keeps its scratch and fails teardown", a
       Promise.reject(new CommandCleanupError("group 1 did not disappear")),
     ),
   ).rejects.toThrow("did not disappear");
+  // Nothing else starts while an earlier command's processes may still be alive.
+  expect(() => budget.start(["true"], { limitMs: 1000 })).toThrow("not retired");
   await expect(budget.removeScratch(scratch)).rejects.toThrow(`Retained ${scratch}`);
   expect(existsSync(scratch)).toBe(true);
   // The probe's own scratch is empty and owned by no process: remove it directly.
@@ -164,15 +166,27 @@ test.skipIf(!linux)(
     const command = budget.start(["sleep", hung], { limitMs: 500 });
     leader = command.pid;
     try {
+      // The deadline spends the budget when it fires, long before cleanup gives up.
+      await Bun.sleep(800);
+      expect(() => budget.start(["true"], { limitMs: 1000 })).toThrow("budget spent");
       await expect(command.result).rejects.toThrow("outlived SIGKILL");
       expect(Date.now() - started).toBeLessThan(OWNED_CLEANUP_MS + 500);
+      // Waits on the leader's exit end with the result instead of outlasting the reserve.
+      const exited = await Promise.race([
+        command.exited.then(
+          () => "exited",
+          (error: Error) => error.message,
+        ),
+        Bun.sleep(1000).then(() => "still waiting"),
+      ]);
+      expect(exited).toContain("outlived SIGKILL");
       await expect(budget.removeScratch(scratch)).rejects.toThrow(`Retained ${scratch}`);
       expect(existsSync(scratch)).toBe(true);
     } finally {
       process.kill = kill;
       kill(leader, "SIGKILL");
     }
-    await command.exited;
+    for (let polls = 0; polls < 100 && running(hung).length; polls++) await Bun.sleep(20);
     expect(running(hung)).toEqual([]);
     rmSync(scratch, { recursive: true });
   },
@@ -239,7 +253,8 @@ test.skipIf(!linux)(
     const budget = new SubprocessBudget("launch audit", 150_000);
     const command = budget.start([process.execPath, "-e", builder], { limitMs: 120_000 });
     let done = false;
-    void command.exited.finally(() => (done = true));
+    const stop = () => (done = true);
+    void command.exited.then(stop, stop);
     const seen = new Set<string>();
     const escaped = new Set<string>();
     while (!done) {
@@ -257,8 +272,8 @@ test.skipIf(!linux)(
       const result = await command.result;
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
-      // cc's own compiler pass runs long enough to sample; the audit is not vacuous.
-      expect(seen.has("cc1")).toBe(true);
+      // The compiler driver runs long enough to sample, whichever compiler provides `cc`.
+      expect(seen.has("cc")).toBe(true);
       expect(Array.from(escaped)).toEqual([]);
     } finally {
       await budget.removeScratch(scratch);

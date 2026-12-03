@@ -262,10 +262,14 @@ function gone(pid: number): boolean {
   }
 }
 
-/** The compiler's PID, or undefined once the builder's command has settled without one. */
-async function compilerPid(path: string, settled: Promise<unknown>): Promise<number | undefined> {
+/**
+ * The PID the fake compiler records, or undefined once the builder has exited without one. The
+ * budget's `exited` also ends the wait when the builder outlives its cleanup.
+ */
+async function compilerPid(path: string, exited: Promise<number>): Promise<number | undefined> {
   let done = false;
-  void settled.finally(() => (done = true));
+  const stop = () => (done = true);
+  void exited.then(stop, stop);
   while (!done) {
     const text = existsSync(path) ? readFileSync(path, "utf8") : "";
     if (text.endsWith("\n")) return Number(text.trim());
@@ -302,7 +306,8 @@ test("an interrupted compiler retires its process group before removing scratch"
       limitMs: 50_000,
     });
   const pid = await compilerPid(pidFile, child.exited);
-  if (pid === undefined) throw new Error(`builder exited before its compiler started`);
+  if (pid === undefined)
+    throw new Error(`builder exited with ${await child.exited} before its compiler started`);
   process.kill(child.pid, "SIGTERM");
   expect(await child.exited).not.toBe(0);
   // At the builder's own exit, before the owner retires anything it left behind.
@@ -311,6 +316,39 @@ test("an interrupted compiler retires its process group before removing scratch"
   expect(result.timedOut).toBe(false);
   expect(readFileSync(signalFile, "utf8")).toBe("TERM\n");
   expect(readdirSync(directory)).toEqual([]);
+}, 75_000);
+
+test("a nested builder that cannot confirm its linker is gone leaves staging to its owner", async () => {
+  const directory = join(scratch, "unconfirmed");
+  const fakeSdk = join(scratch, "unconfirmed-sdk");
+  mkdirSync(join(fakeSdk, "bin"), { recursive: true });
+  writeFileSync(join(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+  const pidFile = join(scratch, "unconfirmed-linker.pid");
+  // The driver dies on SIGTERM; its linker stand-in stays behind in the builder's group.
+  writeFileSync(
+    join(fakeSdk, "bin/clang"),
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk unconfirmed-test"; exit 0; fi\nsleep 2999 & echo "$!" > "$GPU_FIXTURE_LINKER_PID"\nwait\n',
+  );
+  chmodSync(join(fakeSdk, "bin/clang"), 0o755);
+  // Off Linux a nested owner sees only its compiler leader exit; simulate that platform here.
+  const platform = join(scratch, "unconfirmed-platform.ts");
+  writeFileSync(platform, 'Object.defineProperty(process, "platform", { value: "darwin" });\n');
+  const child = budget
+    .child("unconfirmed builder", 60_000)
+    .start([process.execPath, "--preload", platform, builder, directory], {
+      env: { ...process.env, WASI_SDK_PATH: fakeSdk, GPU_FIXTURE_LINKER_PID: pidFile },
+      limitMs: 50_000,
+    });
+  const linker = await compilerPid(pidFile, child.exited);
+  if (linker === undefined)
+    throw new Error(`builder exited with ${await child.exited} before linking`);
+  process.kill(child.pid, "SIGTERM");
+  expect(await child.exited).not.toBe(0);
+  // The builder's own cleanup ran while its linker was alive, so it kept the staging.
+  expect(readdirSync(directory).filter((name) => name.startsWith(".gpu-build-"))).toHaveLength(1);
+  expect((await child.result).timedOut).toBe(false);
+  // The owner retired the group, so the scratch teardown can now remove the staging.
+  expect(gone(linker)).toBe(true);
 }, 75_000);
 
 describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {

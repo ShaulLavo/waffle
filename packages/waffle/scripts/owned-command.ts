@@ -22,8 +22,21 @@ export const OWNED_CLEANUP_MS = TERM_GRACE_MS + RETIRE_MS + DRAIN_MS + 1000;
  * (`setsid env -i …`), and off Linux any descendant that leaves the group. Teardown cannot see
  * those, so build and test launches must not start them; `owned-subprocess.test.ts` audits that
  * compilers, linkers, the formatter, python3 and nested Bun stay inside.
+ *
+ * Off Linux a nested owner can confirm only its leader's exit, not the rest of the group, so it
+ * must leave scratch to the outermost owner: see `confirmsRetirement`.
  */
 const OWNER_VARIABLE = "WAFFLE_OWNED_COMMAND";
+
+/**
+ * Whether this process's owned commands settle only after everything they started is gone, so
+ * their scratch may be deleted: true for the outermost owner, which retires its own groups, and
+ * on Linux, where the token reaches a nested owner's descendants. Otherwise the outermost owner
+ * removes the scratch once it has retired the whole group.
+ */
+export function confirmsRetirement(): boolean {
+  return !process.env[OWNER_VARIABLE] || process.platform === "linux";
+}
 let owned = 0;
 
 /** Signal a process (`pid`) or its group (`-pid`); false once it no longer exists. */
@@ -120,6 +133,8 @@ export interface OwnedOptions {
   output?: "pipe" | "inherit";
   signal?: AbortSignal;
   timeoutMs: number;
+  /** Called when the deadline fires, before any cleanup can succeed or fail. */
+  onDeadline?: () => void;
   /** Start a command's deadline after its readiness handshake, rather than spawn. */
   timeoutStartsAfter?: Promise<void>;
 }
@@ -202,7 +217,9 @@ async function settle(
     }, TERM_GRACE_MS);
   };
   const expire = () => {
-    if (!stopped && !finished) timedOut = true;
+    if (stopped || finished) return;
+    timedOut = true;
+    options.onDeadline?.();
     stop();
   };
   const armTimeout = () => {

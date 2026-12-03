@@ -1,6 +1,7 @@
 import { rmSync } from "node:fs";
 import {
   CommandCleanupError,
+  confirmsRetirement,
   OWNED_CLEANUP_MS,
   startOwned,
   type OwnedCommand,
@@ -8,7 +9,7 @@ import {
   type OwnedResult,
 } from "../scripts/owned-command.ts";
 
-type BudgetedOptions = Omit<OwnedOptions, "signal" | "timeoutMs"> & {
+type BudgetedOptions = Omit<OwnedOptions, "signal" | "timeoutMs" | "onDeadline"> & {
   /** The command's own deadline, cut short when less of the budget remains. */
   limitMs: number;
 };
@@ -24,8 +25,9 @@ interface BudgetState {
  *
  * - Each command's deadline leaves `OWNED_CLEANUP_MS` for its TERM grace and retirement, so its
  *   whole group is gone before the budget, and so before the Bun cap above it, ends.
- * - The first deadline any command hits spends the file's budget: later commands fail at once
- *   instead of stacking one hang per test.
+ * - The first deadline any command hits spends the file's budget when it fires, whatever its
+ *   cleanup later reports: later commands fail at once instead of stacking one hang per test.
+ * - After a command whose processes could not be confirmed gone, nothing else starts.
  * - Scratch is removed only after every command has settled and none reported a group it could
  *   not retire. Otherwise the removal throws, which fails the hook or test and keeps the files.
  */
@@ -49,21 +51,34 @@ export class SubprocessBudget {
 
   #limit(limitMs: number): number {
     if (this.#state.spent) throw new Error(`${this.label}: budget spent by ${this.#state.spent}`);
+    if (this.#state.unretired)
+      throw new Error(`${this.label}: an earlier command was not retired`, {
+        cause: this.#state.unretired,
+      });
     const available = this.#deadline - Date.now() - OWNED_CLEANUP_MS;
     if (available <= 0) throw new Error(`${this.label}: subprocess budget exhausted`);
     return Math.min(limitMs, available);
   }
 
-  /** Start a command when the caller needs its PID or its raw result, stopped or not. */
+  /**
+   * Start a command when the caller needs its PID or its result, stopped or not. `exited` is the
+   * leader's exit, or the result's failure when the leader outlives its cleanup, so no wait on
+   * it outlasts the cleanup reserve.
+   */
   start(command: readonly string[], options: BudgetedOptions): OwnedCommand {
     const { limitMs, ...rest } = options;
     const timeoutMs = this.#limit(limitMs);
-    const started = startOwned(command, { output: "pipe", ...rest, timeoutMs });
-    const result = started.result.then((settled) => {
-      if (settled.timedOut) this.#state.spent ??= `${command[0]} after ${timeoutMs} ms`;
-      return settled;
+    const started = startOwned(command, {
+      output: "pipe",
+      ...rest,
+      timeoutMs,
+      onDeadline: () => (this.#state.spent ??= `${command[0]} after ${timeoutMs} ms`),
     });
-    return { ...started, result: this.#track(result) };
+    const result = this.#track(started.result);
+    const exited = Promise.race([started.exited, result.then(() => started.exited)]);
+    // Observed here so a caller that awaits only `result` sees no unhandled rejection.
+    exited.catch(() => undefined);
+    return { pid: started.pid, exited, result };
   }
 
   /**
@@ -111,13 +126,17 @@ export class SubprocessBudget {
     return tracked;
   }
 
-  /** Remove scratch only once every tracked command has retired its processes. */
+  /**
+   * Remove scratch only once every tracked command has retired its processes. A nested owner
+   * that cannot confirm that (see `confirmsRetirement`) leaves the scratch in place rather than
+   * delete it under a process its owner has yet to retire.
+   */
   async removeScratch(path: string | undefined): Promise<void> {
     while (this.#state.pending.size) await Promise.all(this.#state.pending);
     if (this.#state.unretired)
       throw new Error(`Retained ${path}: ${this.#state.unretired.message}`, {
         cause: this.#state.unretired,
       });
-    if (path) rmSync(path, { recursive: true, force: true });
+    if (path && confirmsRetirement()) rmSync(path, { recursive: true, force: true });
   }
 }
