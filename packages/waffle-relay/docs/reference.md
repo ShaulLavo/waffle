@@ -291,8 +291,9 @@ before the TCP listener, and a busy port is a startup error. Without
   connects. The setting accepts integers from 1 through 2,147,483,647 and applies even if the
   per-stream `idleTimeoutMs` is 0. A new admitted stream restarts the idle period after its
   cleanup. Once the browser reports the idle close, the client makes a new WebTransport session
-  on the next connect. QUIC still closes a connection after 30 seconds without a response to
-  keep-alives.
+  on the next connect. If the close interrupts stream setup before the client submits its open
+  header, the client tries a fresh session within the original probe deadline. QUIC still closes
+  a connection after 30 seconds without a response to keep-alives.
 - *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
   3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
   up to five seconds for the client's transport FIN and its acknowledgement of everything sent;

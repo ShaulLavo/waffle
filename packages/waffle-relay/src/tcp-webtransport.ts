@@ -32,8 +32,8 @@ export type WebTransportFactory = (
 ) => WebTransportLike;
 export class WebTransportAttemptError extends Error {
   /**
-   * `cooldown` is false when only this attempt was blocked, by the connector's own retired
-   * transport, so later connects still try WebTransport.
+   * `cooldown` is false when the attempt waited on a retired transport or lost a session to
+   * idle expiry. Later connects still try WebTransport.
    */
   constructor(
     readonly retryable: boolean,
@@ -54,6 +54,20 @@ interface ConnectOptions {
 }
 
 const PROBE_MS = 3000;
+const SESSION_IDLE_CODE = 2;
+
+class SessionIdle extends RelayConnectError {}
+
+class IdleSessionAttemptError extends WebTransportAttemptError {
+  constructor() {
+    super(true, false);
+  }
+}
+
+function sessionCloseReason(info: unknown): RelayConnectError | undefined {
+  if (typeof info !== "object" || info === null || !("closeCode" in info)) return;
+  if (info.closeCode === SESSION_IDLE_CODE) return new SessionIdle("ECONNRESET");
+}
 
 interface SessionHost {
   readonly revocation: AbortSignal;
@@ -124,9 +138,9 @@ class SharedSession {
     void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
   }
   /** The only close path. Later calls find the session already ended and do nothing. */
-  close(): void {
+  close(reason?: RelayConnectError): void {
     if (this.ending.signal.aborted) return;
-    this.ending.abort(new RelayConnectError("ECONNRESET"));
+    this.ending.abort(reason ?? new RelayConnectError("ECONNRESET"));
     this.host.retired(this);
     if (this.transport) this.shut(this.transport);
   }
@@ -161,7 +175,7 @@ class SharedSession {
   private adopt(transport: WebTransportLike): WebTransportLike {
     this.transport = transport;
     void transport.closed.then(
-      () => this.close(),
+      (info) => this.close(sessionCloseReason(info)),
       () => this.close(),
     );
     if (this.ending.signal.aborted) this.shut(transport);
@@ -223,6 +237,31 @@ export class WebTransportCarrier {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), PROBE_MS);
     const signal = AbortSignal.any([options.signal, timeout.signal]);
+    const endProbe = () => clearTimeout(timer);
+    try {
+      return await this.connectOnSession(options, signal, endProbe, finish).catch(
+        (error: unknown) => {
+          if (!(error instanceof IdleSessionAttemptError)) throw error;
+          options.signal.throwIfAborted();
+          if (signal.aborted) throw error;
+          // Retry once under the original probe deadline. Acquire still waits for retired cleanup.
+          return this.connectOnSession(options, signal, endProbe, finish);
+        },
+      );
+    } catch (error) {
+      finish();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async connectOnSession(
+    options: ConnectOptions,
+    signal: AbortSignal,
+    endProbe: () => void,
+    finish: () => void,
+  ): Promise<TcpStream> {
     let lease: Lease | undefined;
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
@@ -260,7 +299,7 @@ export class WebTransportCarrier {
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
-      clearTimeout(timer);
+      endProbe();
       admitted = true;
       await cancellable(
         channel.write(
@@ -301,15 +340,15 @@ export class WebTransportCarrier {
     } catch (error) {
       if (framed) this.ownCleanup(framed.reset(3));
       // A final relay reply leaves a healthy session; any other failure closes it once idle.
+      const sessionEnd: unknown = lease?.session.ended.reason;
       lease?.release(!replied);
-      finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
+      if (!admitted && sessionEnd instanceof SessionIdle) throw new IdleSessionAttemptError();
       // Waiting for this connector's own retired transport is local congestion, not a sign that
       // WebTransport is unavailable: only this attempt falls back.
       throw new WebTransportAttemptError(!admitted, !lease?.session.blockedByRetired);
     } finally {
-      clearTimeout(timer);
       if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
     }
   }

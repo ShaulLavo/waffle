@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -436,6 +437,7 @@ fn decide(request: &Request, relay: &Relay) -> Result<SessionSlot, StatusCode> {
 enum Ending {
     /// The relay closes the session with this code once its streams have ended.
     Close(u32, &'static [u8]),
+    Idle,
     /// The session is already gone.
     Gone,
 }
@@ -460,17 +462,20 @@ async fn run_session(
             biased;
             () = relay.shutdown.cancelled() => break Ending::Close(4, b"shutdown"),
             () = &mut unauthenticated => break Ending::Close(3, b"authentication-timeout"),
-            () = &mut idle => {
-                logger.emit(Event::SessionIdle);
-                break Ending::Close(2, b"session-idle");
-            },
+            // A queued bidirectional stream can claim the session at the idle boundary.
             accepted = session.accept_bi() => {
                 let Ok((send, recv)) = accepted else { break Ending::Gone };
                 let started = spawn_stream(Wt::new(send, recv), relay, logger, &streams, &authenticated);
                 if started {
                     idle.set(session_idle(&authenticated, &streams, idle_timeout));
+                    continue;
+                }
+                // A refused stream does not postpone expiry, even if more are queued.
+                if idle.as_mut().now_or_never().is_some() {
+                    break Ending::Idle;
                 }
             }
+            () = &mut idle => break Ending::Idle,
             accepted = session.accept_uni() => {
                 let Ok(mut recv) = accepted else { break Ending::Gone };
                 let _ = recv.stop(3);
@@ -489,8 +494,13 @@ async fn run_session(
         session.close(3, reason);
     }
     streams.wait().await;
-    if let Ending::Close(code, reason) = ending {
-        session.close(code, reason);
+    match ending {
+        Ending::Close(code, reason) => session.close(code, reason),
+        Ending::Idle => {
+            logger.emit(Event::SessionIdle);
+            session.close(2, b"session-idle");
+        }
+        Ending::Gone => {}
     }
     // The library's close task delivers the capsule, then closes the connection. It bounds its own
     // wait, and the connection is the session's, so the slot and lease are held until it is done.

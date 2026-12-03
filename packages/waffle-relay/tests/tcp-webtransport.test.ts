@@ -866,7 +866,7 @@ function controlledSession(reply = okReply()) {
       }),
     };
   };
-  const closed = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<{ closeCode: number; reason: string } | undefined>();
   const closeCalled = Promise.withResolvers<void>();
   const factory: WebTransportFactory = () => ({
     ready: Promise.resolve(),
@@ -890,9 +890,9 @@ function controlledSession(reply = okReply()) {
     allocated: allocated.promise,
     closeCalled: closeCalled.promise,
     /** The relay side ends every stream, the transport, or both at once. */
-    end(scope: "stream" | "transport" | "both") {
+    end(scope: "stream" | "transport" | "both", info?: { closeCode: number; reason: string }) {
       if (scope !== "transport") errorStreams();
-      if (scope !== "stream") closed.resolve();
+      if (scope !== "stream") closed.resolve(info);
     },
   };
 }
@@ -938,7 +938,7 @@ test("an abort or session end before an accepted reply is published rejects the 
   // The event lands at every step after the header is submitted. A connect never fulfils if the
   // event landed before the client published the connection.
   const outcomes = new Set<string | undefined>();
-  for (const event of ["abort", "end"] as const)
+  for (const event of ["abort", "end", "idle"] as const)
     for (let steps = 0; steps < 40; steps++) {
       const relay = controlledSession();
       const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
@@ -951,13 +951,17 @@ test("an abort or session end before an accepted reply is published rejects the 
         await microtasks(steps);
         let publishedAtEvent = relay.state.published;
         if (event === "abort") abort.abort(reason);
-        else relay.end("transport");
+        else
+          relay.end(
+            "transport",
+            event === "idle" ? { closeCode: 2, reason: "session-idle" } : undefined,
+          );
         const outcome = await opening.then(
           () => "opened",
           (error: unknown) => (error === reason ? "aborted" : (error as { code?: string }).code),
         );
         // The client closes the transport once the stream resets the session end started settle.
-        if (event === "end") {
+        if (event !== "abort") {
           await relay.closeCalled;
           publishedAtEvent = relay.state.publishedAtClose;
         }
@@ -1267,6 +1271,51 @@ test("a connector keeps at most one retired transport open while a stream write 
   // The retired transport outlived the cleanup deadline, so the relay reports that debt.
   await expect(run.relay.close()).rejects.toThrow("cleanup");
 }, 20000);
+
+test("an idle close during cached stream allocation retries on a fresh WebTransport session", async () => {
+  const warm = mockStream();
+  const replacement = controlledSession();
+  const allocating = Promise.withResolvers<void>();
+  const allocation = Promise.withResolvers<ReturnType<typeof mockStream>>();
+  const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
+  let transports = 0;
+  let allocations = 0;
+  const run = fixture((url, options) => {
+    transports++;
+    if (transports > 1) return replacement.factory(url, options);
+    return {
+      ready: Promise.resolve(),
+      closed: closed.promise,
+      createBidirectionalStream() {
+        if (++allocations === 1) return Promise.resolve(warm);
+        allocating.resolve();
+        return allocation.promise;
+      },
+      close: () => closed.resolve({ closeCode: 0, reason: "cleanup" }),
+    };
+  });
+  const connect = () => run.relay.connect(target, new AbortController().signal);
+  try {
+    const first = await connect();
+    await first.writable.abort();
+    const raced = connect();
+    await allocating.promise;
+    allocation.reject(new Error("session closed during allocation"));
+    closed.resolve({ closeCode: 2, reason: "session-idle" });
+    await raced;
+    const afterRace = run.relay.carrier;
+    await connect();
+    expect({ afterRace, next: run.relay.carrier, transports, sockets: run.sockets() }).toEqual({
+      afterRace: "webtransport",
+      next: "webtransport",
+      transports: 2,
+      sockets: 0,
+    });
+    expect(replacement.state.headers).toBe(2);
+  } finally {
+    await run.relay.close();
+  }
+});
 
 test("a reconnect blocked by the retired transport leaves WebTransport on for the next connect", async () => {
   // Waiting for the connector's own retired transport is local congestion: only the blocked
