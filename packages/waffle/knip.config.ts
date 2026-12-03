@@ -23,6 +23,8 @@ export default {
     "tests/fixtures/gpu/async-native.ts": ["exports"],
     // tooling/runtime-size.ts measures this aggregation as the core size-budget entry.
     "core/index.ts": ["exports", "types"],
+    // The size-flow fixture exports its requests so the bundler keeps every lazy chunk.
+    "tests/fixtures/size-flows/entry.ts": ["exports"],
     // The CLI runner also exports its entry for aggregate consumers.
     "tests/gpu-async-browser-runner.ts": ["exports"],
   },
@@ -39,6 +41,8 @@ export default {
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-takeover-probe.ts",
+        // tests/runtime-size.test.ts bundles this split-build fixture by path.
+        "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.
         "tests/fixtures/root-return-gc.ts",
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
@@ -111,6 +115,8 @@ export default {
         "scripts/c-threads-fixture-producer.test.ts",
         "tests/c-threads-packet-runner.ts",
         "tooling/check-network-rust.ts",
+        // The VFS benchmark runner bundles its page and guest Worker entries by path.
+        "tooling/vfs-bench/{run,page,guest}.ts",
         "tests/{browser-navigation,process-recycling,network,notification,notification-race,notification-fairness,guest-watch}-browser-runner.ts",
         // The fairness runner bundles real watch, traffic and relay-probe Worker entries.
         "tests/fixtures/notification-{watch,traffic,probed,deadline}-worker.ts",

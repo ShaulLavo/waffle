@@ -6,6 +6,7 @@ import {
 } from "./bytes.js";
 import { Sha256Hasher } from "./diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { isDirectoryAncestor } from "./parent-chain.js";
 import {
   createRevisionReader,
   readFromRevision,
@@ -26,6 +27,7 @@ import {
 } from "./permissions.js";
 import {
   DEFAULT_READ_FILE_MAX_BYTES,
+  MAX_DIR_PAGE_ENTRIES,
   MAX_READ_FILE_MAX_BYTES,
   SYMLOOP_MAX,
   type BytePath,
@@ -42,6 +44,8 @@ import {
   type MountFlags,
   type MountId,
   type OpenOptions,
+  type RootOptions,
+  type RootSymlinkPolicy,
   type RootedCommonOperations,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
@@ -69,6 +73,12 @@ export interface VfsRootedFilesystem extends RootedCommonOperations {
   ): Promise<void>;
 }
 
+/** The walk policy a `RootOptions` asks for. */
+export function rootSymlinkPolicy(options: RootOptions): RootSymlinkPolicy {
+  if (options.symlinks === "reject") return "reject-all";
+  return options.absoluteSymlinks ?? "in-root";
+}
+
 export interface EntryAnchor {
   readonly parent: InodeId;
   readonly name: Uint8Array;
@@ -81,7 +91,8 @@ export interface RootedMountView {
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
   readonly detached: boolean;
-  isCoveredBackingDir(inode: InodeId): boolean;
+  /** Directories of this mount's driver that a mount covers, with how many mounts cover each. */
+  readonly coveredBackingDirs: ReadonlyMap<InodeId, number>;
   hasViewChildMount(inode: InodeId): boolean;
 }
 
@@ -136,7 +147,7 @@ export async function followPublishFinalSymlinks<
 >(
   initial: T,
   caller: CallerContext,
-  absoluteSymlinks: "in-root" | "reject",
+  absoluteSymlinks: RootSymlinkPolicy,
   resolveNext: (cur: T, target: Uint8Array) => Promise<T>,
 ): Promise<T> {
   let cur = initial;
@@ -146,6 +157,9 @@ export async function followPublishFinalSymlinks<
     const found = await cur.driver.lookup(caller, cur.parent.ino, cur.leaf);
     if (!found || found.inode.kind !== "symlink") {
       return { ...cur, linkChainTag: compactLinkChainTag(chain) };
+    }
+    if (absoluteSymlinks === "reject-all") {
+      throw new VfsErrnoError(Errno.ELOOP, "Symlinks are refused by root policy");
     }
     hops++;
     if (hops > SYMLOOP_MAX) {
@@ -179,7 +193,7 @@ export interface RootedRegistration {
   readonly mountId: MountId;
   readonly rootInode: InodeId;
   readonly anchors: readonly EntryAnchor[] | undefined;
-  readonly absoluteSymlinks: "in-root" | "reject";
+  readonly absoluteSymlinks: RootSymlinkPolicy;
   readonly caller: CallerContext;
   readonly isClosed: () => boolean;
   readonly markExpired: () => void;
@@ -198,14 +212,14 @@ export interface RootedHost {
     rootInode: InodeId,
     rawPath: Uint8Array,
     followFinal: boolean,
-    absoluteSymlinks: "in-root" | "reject",
+    absoluteSymlinks: RootSymlinkPolicy,
     caller: CallerContext,
   ): Promise<RootedResolvedTarget>;
   resolveRootedParent(
     mountId: MountId,
     rootInode: InodeId,
     rawPath: Uint8Array,
-    absoluteSymlinks: "in-root" | "reject",
+    absoluteSymlinks: RootSymlinkPolicy,
     caller: CallerContext,
   ): Promise<RootedParentAndLeaf>;
   openRooted(
@@ -213,7 +227,7 @@ export interface RootedHost {
     rootInode: InodeId,
     rawPath: Uint8Array,
     options: OpenOptions,
-    absoluteSymlinks: "in-root" | "reject",
+    absoluteSymlinks: RootSymlinkPolicy,
     caller: CallerContext,
     assertLive: () => Promise<void>,
   ): Promise<VfsOpenFile>;
@@ -222,7 +236,7 @@ export interface RootedHost {
     rootInode: InodeId,
     rawPath: Uint8Array,
     mode: number,
-    absoluteSymlinks: "in-root" | "reject",
+    absoluteSymlinks: RootSymlinkPolicy,
     caller: CallerContext,
     assertLive: () => Promise<void>,
   ): Promise<void>;
@@ -252,7 +266,7 @@ export function createRootedHandle(
   mount: RootedMountView,
   rootInode: InodeId,
   anchors: readonly EntryAnchor[] | undefined,
-  absoluteSymlinks: "in-root" | "reject",
+  absoluteSymlinks: RootSymlinkPolicy,
   caller: CallerContext,
   ownerToken: symbol,
 ): { readonly handle: VfsRootedFilesystem; readonly registration: RootedRegistration } {
@@ -278,6 +292,24 @@ export function createRootedHandle(
 
   const resolveParent = (path: BytePath) =>
     host.resolveRootedParent(mount.id, rootInode, encodeBytePath(path), absoluteSymlinks, caller);
+
+  // A no-follow remove walks its parent path under the refuse-all policy, so no link anywhere in
+  // the path is followed. A missing parent means nothing is there, as for a missing target. The
+  // walk may fail after removing some entries, so roots revalidate either way.
+  const removeTree = (path: BytePath): Promise<boolean> =>
+    host.runSerializedMutation(async () => {
+      await assertLive();
+      const raw = encodeBytePath(path);
+      const parent = await host
+        .resolveRootedParent(mount.id, rootInode, raw, "reject-all", caller)
+        .catch(missingAsUndefined);
+      if (!parent) return false;
+      try {
+        return await applyRemoveTree(host, mount, parent, caller);
+      } finally {
+        await host.revalidateEntryBoundRoots(mount.driver);
+      }
+    });
 
   const commitMutation = <T>(fn: () => Promise<T>): Promise<T> =>
     host.runSerializedMutation(async () => {
@@ -465,7 +497,7 @@ export function createRootedHandle(
             srcReg.mountId,
             srcReg.rootInode,
             encodeBytePath(path),
-            absoluteSymlinks,
+            srcReg.absoluteSymlinks,
             caller,
           );
         await applyRename(host, mount, resolveSrcParent, resolveParent, from, to, options, caller);
@@ -473,6 +505,12 @@ export function createRootedHandle(
     },
     unlink: async (path, options) => {
       assertWritableMount(mount.flags);
+      if (options?.recursive) {
+        if (options.ifVersion) {
+          throw new VfsErrnoError(Errno.EINVAL, "ifVersion cannot be combined with recursive");
+        }
+        return removeTree(path);
+      }
       return commitMutation(() =>
         applyUnlink(host, mount, resolveParent, path, options?.ifVersion, caller),
       );
@@ -905,7 +943,7 @@ async function applyRename(
   if (src.trailingSlash && srcLookup.inode.kind !== "directory") {
     throw new VfsErrnoError(Errno.ENOTDIR, "Rename source trailing slash requires directory");
   }
-  if (mount.isCoveredBackingDir(srcLookup.inode.ino)) {
+  if (mount.coveredBackingDirs.has(srcLookup.inode.ino)) {
     throw new VfsErrnoError(Errno.EBUSY, "Cannot rename active mountpoint");
   }
   checkStickyRemoval(caller, src.parent, srcLookup.inode);
@@ -972,7 +1010,7 @@ function validateRenameDest(
     throw new VfsErrnoError(Errno.ENOTDIR, "Rename destination trailing slash requires dir");
   }
   if (!dstInode) return;
-  if (mount.isCoveredBackingDir(dstInode.ino)) {
+  if (mount.coveredBackingDirs.has(dstInode.ino)) {
     throw new VfsErrnoError(Errno.EBUSY, "Cannot replace active mountpoint");
   }
   checkStickyRemoval(caller, dst.parent, dstInode);
@@ -1043,7 +1081,7 @@ async function applyRmdir(
   const existing = await mount.driver.lookup(caller, parent.ino, leaf);
   if (!existing) throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
   checkStickyRemoval(caller, parent, existing.inode);
-  if (mount.isCoveredBackingDir(existing.inode.ino)) {
+  if (mount.coveredBackingDirs.has(existing.inode.ino)) {
     throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
   }
   const applied = await mount.driver.apply(caller, {
@@ -1063,6 +1101,117 @@ async function applyRmdir(
     parentInode: parent.ino,
     name: leaf,
   });
+}
+
+/** `unlink(path, { recursive: true })`: remove an entry and, for a directory, everything under it. */
+async function applyRemoveTree(
+  host: RootedHost,
+  mount: RootedMountView,
+  { parent, leaf, trailingSlash }: RootedParentAndLeaf,
+  caller: CallerContext,
+): Promise<boolean> {
+  const existing = await mount.driver.lookup(caller, parent.ino, leaf);
+  if (!existing) return false;
+  if (trailingSlash && existing.inode.kind !== "directory") {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+  }
+  if (existing.inode.kind === "directory") await assertNoMountWithin(mount, existing.inode.ino);
+  await removeTreeEntry(host, mount, parent, leaf, existing.inode, caller);
+  return true;
+}
+
+function missingAsUndefined(error: unknown): undefined {
+  if (isVfsErrnoError(error) && error.errno === Errno.ENOENT) return undefined;
+  throw error;
+}
+
+/** Refuse before removing anything when a mount covers the directory or one below it. */
+async function assertNoMountWithin(mount: RootedMountView, dir: InodeId): Promise<void> {
+  for (const covered of mount.coveredBackingDirs.keys()) {
+    if (await isDirectoryAncestor(mount.driver, dir, covered)) {
+      throw new VfsErrnoError(Errno.EBUSY, "Cannot remove a tree that contains a mountpoint");
+    }
+  }
+}
+
+/**
+ * Remove one entry by `(parent inode, name)`, children first for a directory. Children are found
+ * by inode, never by path, so a symlink anywhere in the tree is unlinked and never followed.
+ */
+async function removeTreeEntry(
+  host: RootedHost,
+  mount: RootedMountView,
+  parent: InodeRecord,
+  name: Uint8Array,
+  inode: InodeRecord,
+  caller: CallerContext,
+): Promise<void> {
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
+  checkStickyRemoval(caller, parent, inode);
+  const isDirectory = inode.kind === "directory";
+  if (isDirectory) await removeTreeChildren(host, mount, inode, caller);
+  const applied = await mount.driver.apply(caller, {
+    kind: isDirectory ? "rmdir" : "unlink",
+    parent: parent.ino,
+    name,
+    expectTargetIno: inode.ino,
+  });
+  await host.emitWatchMutation({
+    mountId: mount.id,
+    driver: mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "remove",
+    entryKind: inode.kind,
+    file: inode.fileIdentity,
+    inode: inode.ino,
+    parentInode: parent.ino,
+    name,
+  });
+}
+
+async function removeTreeChildren(
+  host: RootedHost,
+  mount: RootedMountView,
+  dir: InodeRecord,
+  caller: CallerContext,
+): Promise<void> {
+  // Every listed entry is removed or the walk throws, so each batch reads the directory again.
+  // Listing an unreadable directory is refused only when it has entries: like `rm -rf`, an empty
+  // one is left for `rmdir`, which needs no read permission.
+  for (;;) {
+    const entries = await readTreeBatch(mount, dir, caller);
+    if (entries.length === 0) return;
+    checkInodeAccess(caller, dir, ACCESS_READ, mount.flags);
+    await removeTreePage(host, mount, dir, entries, caller);
+  }
+}
+
+/** Some entries of a directory, read live where the driver can, so listing needs no space. */
+async function readTreeBatch(
+  mount: RootedMountView,
+  dir: InodeRecord,
+  caller: CallerContext,
+): Promise<readonly DirectoryEntry[]> {
+  if (mount.driver.peekDirectory) {
+    return mount.driver.peekDirectory(dir.ino, MAX_DIR_PAGE_ENTRIES);
+  }
+  const page = await mount.driver.readDirectory(caller, dir.ino, {}, MAX_DIR_PAGE_ENTRIES);
+  if (page.nextCursor) mount.driver.closeDirectoryCursor?.(page.nextCursor);
+  return page.entries;
+}
+
+async function removeTreePage(
+  host: RootedHost,
+  mount: RootedMountView,
+  dir: InodeRecord,
+  entries: readonly DirectoryEntry[],
+  caller: CallerContext,
+): Promise<void> {
+  for (const entry of entries) {
+    const child = await mount.driver.lookup(caller, dir.ino, entry.name);
+    if (!child) throw new VfsErrnoError(Errno.ESTALE, "Directory changed during removal");
+    await removeTreeEntry(host, mount, dir, entry.name, child.inode, caller);
+  }
 }
 
 export async function verifyAnchorChain(

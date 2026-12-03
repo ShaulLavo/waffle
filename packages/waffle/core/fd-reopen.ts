@@ -353,10 +353,38 @@ class AliasWalk {
     const next = lookupEntry(this.table, this.fs, this.current, part, this.hasMachineId);
     if (typeof next === "number") return next;
     if (next.kind === "missing") return this.missing(next);
-    if (next.kind === "symlink" && next.handle !== undefined) return this.expand(next.handle);
+    if (next.kind === "symlink" && next.handle !== undefined) {
+      const procSelf = this.stepProcSelf(next);
+      if (procSelf !== undefined) return procSelf === 0 ? undefined : procSelf;
+      return this.expand(next.handle);
+    }
     this.parents.push(this.current);
     this.current = next;
     return undefined;
+  }
+  /**
+   * When `/proc` is backed by procfs, `/proc/self` is a symlink to `<pid>`. Keep the logical
+   * `/proc/self` prefix across that non-final hop so `/proc/self/fd/N` reaches the caller's
+   * descriptor table instead of looking up `/proc/<pid>/fd/N` in procfs.
+   */
+  private stepProcSelf(next: PathEntry): number | undefined {
+    if (next.prefix !== "/proc/self" || next.handle === undefined || this.final()) return undefined;
+    if (this.current.handle === undefined || !this.fs.stat(next.handle).procSelf) return undefined;
+    if (this.expansions >= 40) return 32;
+    const target = this.fs.readlink(next.handle);
+    if (!/^\d+$/.test(target)) return undefined;
+    const pidDir = this.fs.resolve(this.current.handle, target, false);
+    if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
+    if (this.fs.stat(pidDir.node).kind !== "directory") return undefined;
+    this.expansions++;
+    this.parents.push(this.current);
+    this.current = {
+      prefix: "/proc/self",
+      handle: pidDir.node,
+      kind: "directory",
+      resolved: pidDir,
+    };
+    return 0;
   }
   private final(): boolean {
     return !this.pending.slice(this.offset).some(Boolean);

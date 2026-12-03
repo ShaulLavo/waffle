@@ -25,7 +25,7 @@ import {
 } from "../types.js";
 import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
-import { dispatchPhase3Op } from "./kernel-ops-p3.js";
+import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
@@ -171,6 +171,7 @@ function callersEqual(a: CallerContext, b: CallerContext): boolean {
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
+  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
   const r = (flags & OpenFlagBit.READ) !== 0;
   const w = (flags & OpenFlagBit.WRITE) !== 0;
   if (r && w) return "readwrite";
@@ -698,11 +699,12 @@ export class VfsKernelDispatcher {
   }
 
   private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
+    const access = decodeOpenAccess(req.flags);
     const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
       this.engine.openPath(
         req.payload,
         {
-          access: decodeOpenAccess(req.flags),
+          access,
           create: (req.flags & OpenFlagBit.CREATE) !== 0,
           exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
           truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
@@ -725,7 +727,11 @@ export class VfsKernelDispatcher {
     const noctty = (req.flags & OpenFlagBit.NOCTTY) !== 0;
     let fd: number;
     try {
-      fd = this.installVfsFile(state.pid, file, { cloexec, nonBlock });
+      fd = this.installVfsFile(state.pid, file, {
+        cloexec,
+        nonBlock,
+        ...(access === "search" ? { rights: openRightsFor(access) } : {}),
+      });
     } catch (err) {
       await file.close().catch(() => {});
       throw err;
@@ -1560,7 +1566,7 @@ export class VfsKernelDispatcher {
   private installVfsFile(
     pid: number,
     file: VfsOpenFile,
-    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean },
+    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean; readonly rights?: bigint },
   ): number {
     if (this.closed || this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
@@ -1571,7 +1577,11 @@ export class VfsKernelDispatcher {
       { kind: "vfs", file },
       { label: `vfs:${file.mountId}:${file.inode}`, nonBlock: Boolean(opts?.nonBlock) },
     );
-    return proc.fds.install(ofd, { minFd: 0, cloexec: Boolean(opts?.cloexec) });
+    return proc.fds.install(ofd, {
+      minFd: 0,
+      cloexec: Boolean(opts?.cloexec),
+      ...(opts?.rights !== undefined ? { rights: opts.rights } : {}),
+    });
   }
 
   private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {

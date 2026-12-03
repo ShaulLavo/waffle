@@ -1,11 +1,63 @@
 import { gzipSync } from "node:zlib";
 import { resolve, relative } from "node:path";
 import { expect, test } from "bun:test";
-import { checkCoreBudget, CORE_BUDGET_BYTES } from "../tooling/runtime-size";
+import {
+  checkCoreBudget,
+  CORE_BUDGET_BYTES,
+  kernelWorkerFlows,
+  splitGraph,
+  type SplitGraph,
+} from "../tooling/runtime-size";
 
 test("core gzip budget rejects every byte beyond its configured limit", () => {
   expect(() => checkCoreBudget(CORE_BUDGET_BYTES)).not.toThrow();
   expect(() => checkCoreBudget(CORE_BUDGET_BYTES + 1)).toThrow("by 1 B");
+});
+
+const FLOW_FIXTURE = resolve(import.meta.dir, "fixtures/size-flows");
+
+/** Each chunk as its sorted source modules, chunks sorted, so assertions name exact unions. */
+function describeChunks(graph: SplitGraph, chunks: ReadonlySet<string>): string[][] {
+  const described = Array.from(chunks, (chunk) => graph.inputs(chunk).toSorted());
+  return described.sort((a, b) => a.join().localeCompare(b.join()));
+}
+
+test("flow rows seed dynamic entries and count each shared chunk once", async () => {
+  const graph = await splitGraph(["entry.ts"], FLOW_FIXTURE);
+  const flow = (imports: readonly string[]) => describeChunks(graph, graph.flowChunks(imports));
+  const eager = ["eager.ts", "entry.ts"];
+  expect(flow([])).toEqual([eager]);
+  // Naming an eager module adds nothing.
+  expect(flow(["eager.ts"])).toEqual([eager]);
+  // The bootstrap entry chunk counts even though its implementation lives in a shared chunk.
+  expect(flow(["disk-bootstrap.ts"])).toEqual([["disk-bootstrap.ts"], ["disk-impl.ts"], eager]);
+  expect(flow(["disk-bootstrap.ts", "other.ts"])).toEqual([
+    ["disk-bootstrap.ts"],
+    ["disk-impl.ts"],
+    eager,
+    ["other.ts"],
+  ]);
+  // Opening a root loads the root request's chunks, never the separate view request's.
+  expect(flow(["root.ts"])).toEqual([eager, ["handle-common.ts"], ["root.ts"]]);
+  expect(flow(["view.ts"])).toEqual([eager, ["handle-common.ts"], ["view.ts"]]);
+  // A module the worker never passes to `import()` cannot seed a flow.
+  expect(() => graph.flowChunks(["disk-impl.ts"])).toThrow("neither eager nor a dynamic entry");
+
+  // Every chunk counts once: the union of all requests is exactly the emitted graph.
+  const all = graph.flowChunks(["disk-bootstrap.ts", "other.ts", "root.ts", "view.ts"]);
+  expect(all.size).toBe(7);
+  expect(graph.gzip(all)).toBe(graph.totalGzip);
+});
+
+test("every kernel-worker flow names an eager module or a real dynamic entry", async () => {
+  const flows = kernelWorkerFlows(await splitGraph(["browser/fs-worker.ts"]), {
+    pageGzip: 0,
+    guestAdapterGzip: 0,
+  });
+  for (const backend of [flows.idb, flows.opfs]) {
+    expect(backend.installUnion).toBe(backend.firstGuest);
+    expect(backend.firstGuest).toBeLessThanOrEqual(flows.totalEmitted);
+  }
 });
 
 test("the full core keeps all exports without loading the process service", async () => {

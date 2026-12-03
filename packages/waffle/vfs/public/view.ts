@@ -66,7 +66,7 @@ function createRemoteViewRootedFilesystem(client: RuntimeViewClient): RootedFile
     publishTree: () => unsupported("publishTree"),
     unpublishTree: () => unsupported("unpublishTree"),
     rename: () => unsupported("rename"),
-    unlink: (path) => client.unlink(path),
+    unlink: (path, options) => client.unlink(path, options),
     rmdir: () => unsupported("rmdir"),
     async *readdir(path, opts) {
       const entries = await client.readdir(path, opts?.pageEntries);

@@ -277,6 +277,12 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
+  // The last entries, so removing them does not shift the rest of the sorted array.
+  peekDirectory(inode: InodeId, limit: number): readonly DirectoryEntry[] {
+    const tail = this.requireDirectory(inode).sortedEntries.slice(-limit);
+    return tail.map((item) => ({ name: item.name, ino: item.inode.ino, kind: item.inode.kind }));
+  }
+
   closeDirectoryCursor(cursor: DirectoryCursor): void {
     this.dirCursors.close(cursor);
   }
