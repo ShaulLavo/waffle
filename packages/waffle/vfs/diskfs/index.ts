@@ -13,7 +13,7 @@ export {
   selectSuperblock,
   unpackPbn,
 } from "./format.js";
-export { FaultingMemoryDisk, type ExtentDisk } from "./disk.js";
+export { FaultingMemoryDisk } from "./disk.js";
 export { CowBTree } from "./btree.js";
 export { IndexedDbExtentDisk } from "./idb-disk.js";
 export {

@@ -346,7 +346,8 @@ Cancellation and process death do not publish a late completion.
 executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, or `processKind` returns `-EINVAL`.
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
+`-EINVAL`.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -883,6 +884,24 @@ jobs are collected through the existing incarnation-tagged consuming claims.
 Queued accepted spawns are included; cleanup never blocks their admission queue.
 Fence or physical-stop failure stays unconfirmed and diagnostic. No timeout,
 guest Drop, second collector, or replacement child outcome completes this barrier.
+
+### Process-tree labels (`cgroup`)
+
+Spawn JSON accepts an optional `cgroup` string of 1 to 256 UTF-16 units; other values
+return `-EINVAL`. The label is fixed when the process is reserved and inherited by
+every descendant, whatever job it selects: joined, background (`-1`) and new foreground
+(`0`) jobs alike, worker-spawned children included. Exec keeps it, and exec JSON that
+names `cgroup` returns `-EINVAL`. Only a process with no label may choose one for a new
+child process. A labelled process may repeat its own label or omit it, and a thread
+(`processKind: "thread"`) always shares its process's label; any other value returns
+`-EPERM` (`-63`), so no descendant can leave the tree. Only an own `cgroup` field counts;
+an inherited property neither sets a label nor rejects exec. There is no call that changes
+a running process's label.
+
+`ProcessLifecycle.cgroup` exposes the label to the embedder. A network helper created
+with that lifecycle as `owner` reports it on its listeners:
+`getListenerSnapshot()` returns `{ kind: "process", pid, job, cgroup }`, with `cgroup`
+absent for an unlabelled owner.
 
 ### Signal-preserving cleanup wait
 
