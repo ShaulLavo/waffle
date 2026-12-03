@@ -4,8 +4,8 @@
  * roots, handles, watches, disposal and errno codes behave as on `runtime.filesystem`. Nothing in
  * the runtime or the kernel Worker imports this module.
  */
+import type { SharedFilesystem } from "../browser/shared-fs.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
-import type { Filesystem } from "../vfs/public/types.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import { VfsKernelWorkerHost, type OpenedDisk } from "../vfs/worker/kernel-worker.js";
 import type { KernelWorkerMountConfig, KernelWorkerRequest } from "../vfs/worker/protocol.js";
@@ -21,7 +21,8 @@ export interface TestFilesystemOptions {
   readonly maxBytes?: number;
 }
 
-export interface TestFilesystem extends Filesystem {
+/** `root`, `sync` and `reconcile` as on `runtime.filesystem`, plus `dispose`. */
+export interface TestFilesystem extends Pick<SharedFilesystem, "root" | "sync" | "reconcile"> {
   /**
    * Dispose the kernel as a runtime does: admitted calls finish, every handle it gave out is
    * released, and later calls on any of them fail with `EBADF`. Calling it again returns the same
