@@ -31,7 +31,7 @@ export function runtime() {
   const owner = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
   });
   owners.push(owner);
@@ -183,10 +183,17 @@ export function files(owner: Runtime) {
       const target = path.startsWith("/") ? path : `${cwd}/${path}`;
       signal.throwIfAborted();
       await owner.filesystem.writeFile(target, new Uint8Array());
+      // The runtime filesystem has no append write, so each write replaces the file with every
+      // byte committed so far. The grant owns `target`, so the visible contents match an append.
+      let committed = new Uint8Array();
       return {
         async write(bytes, abort) {
           abort.throwIfAborted();
-          await owner.filesystem.writeFile(target, bytes, true);
+          const next = new Uint8Array(committed.byteLength + bytes.byteLength);
+          next.set(committed);
+          next.set(bytes, committed.byteLength);
+          await owner.filesystem.writeFile(target, next);
+          committed = next;
           events.push("write");
           abort.throwIfAborted();
         },

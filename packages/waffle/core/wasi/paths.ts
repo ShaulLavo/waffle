@@ -5,6 +5,7 @@ import {
   openInode,
   reopenDescriptor,
   resolveDescriptorPath,
+  retainIntent,
   type DescriptorPath,
 } from "../fd-reopen.js";
 import {
@@ -508,7 +509,7 @@ function openResolvedPath(
   let node = path.node;
   let stat: FileStat | undefined;
   if (node !== undefined) {
-    if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+    if (oflags & O_CREAT && oflags & O_EXCL) return path.trailingSlash ? ENOTDIR : EEXIST;
     stat = state.opts.fs.stat(node);
     if (stat.kind === "symlink") return ELOOP;
     if (stat.kind === "socket") return 60;
@@ -522,9 +523,15 @@ function openResolvedPath(
     // Create exclusively first: success proves this open made the file, and POSIX
     // truncates only a file that already existed. On any failure (a competing creator
     // won, or a service refused the probe), create as before, truncate included.
-    let result = state.opts.fs.create(path, "file", true);
+    let result = state.opts.fs.create(path, "file", true, retainIntent(rightsBase, fdflags, false));
     if (typeof result === "number") oflags &= ~O_TRUNC;
-    else if (!(oflags & O_EXCL)) result = state.opts.fs.create(path, "file", false);
+    else if (!(oflags & O_EXCL))
+      result = state.opts.fs.create(
+        path,
+        "file",
+        false,
+        retainIntent(rightsBase, fdflags, (oflags & O_TRUNC) !== 0),
+      );
     if (typeof result !== "number") return result.error;
     node = result;
     stat = state.opts.fs.stat(node);

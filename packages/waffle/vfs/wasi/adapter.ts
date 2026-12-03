@@ -1,0 +1,1551 @@
+import {
+  FilesystemError,
+  LOCK_NB,
+  F_RDLCK,
+  F_WRLCK,
+  F_UNLCK,
+  PROBE_PATH_LIMIT,
+  permissionsFor,
+  retainCooperativePath,
+  type CooperativePath,
+  type CooperativePathLease,
+  type CooperativeResolveOptions,
+  type DirectoryEntry,
+  type FileHandle,
+  type FileLockConflict,
+  type FileLockSystem,
+  type FilePermissions,
+  type FileStat,
+  type FileSystem,
+  type FileTime,
+  type ProbeKind,
+  type ResolvedPath,
+  type RetainIntent,
+  type SocketBinding,
+  type WatchBatch,
+  type WatchEvent,
+  type WatchFileSystem,
+} from "../../core/filesystem.js";
+import { validateMachineId } from "../../core/devices.js";
+import { normalize } from "../../core/path.js";
+import { atomicsLoad } from "../../proc/intrinsics/core.js";
+import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
+import { Errno } from "../errno.js";
+import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
+import type { VfsGuestClient } from "../transport/guest-client.js";
+import {
+  FcntlLockCmd,
+  LaneState,
+  NAMESPACE_EPOCH_DISABLED,
+  OpenFlagBit,
+  ProbeStatus,
+  RenameFlagBit,
+  ReplyFlagBit,
+  StatFlagBit,
+  VfsOpcode,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+  WORD_WATCH_CELLS_BASE,
+} from "../transport/lane-layout.js";
+import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
+import {
+  canonical,
+  copyChunksPrefix,
+  copySliceIntoChunks,
+  decodeFlockOp,
+  decodeRangeLockType,
+  joinRel,
+  lockErrno,
+  mapErrno,
+  matchCooperativeSpecial,
+  preopenPath,
+  pushDirent,
+  ScopedCache,
+  splitParentAndLeaf,
+  takeDirents,
+  type DirCursor,
+} from "./adapter-helpers.js";
+import {
+  encodeProbePayload,
+  encodeWasiDirents,
+  pathStatToFileStat,
+  posixToWasiErrno,
+  vfsEntriesToWasi,
+  type WasiDirent,
+} from "./errno-map.js";
+
+const MAX_TRANSIENT_HANDLES = 256;
+const MAX_STAT_CACHE = 4096;
+const MAX_CACHED_FILE_BYTES = 64 * 1024;
+const MAX_FILE_CONTENT_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_READDIR_CACHE = 128;
+const MAX_PATH_STR_CACHE = 1024;
+const DOT = new Uint8Array([46]);
+const DOT_DOT = new Uint8Array([46, 46]);
+
+type HandleRecord =
+  | {
+      kind: "open";
+      fd: number;
+      refCount: number;
+      nodeKind: FileStat["kind"];
+      cachedStat?: PathStat;
+      cachedEpoch: number;
+    }
+  | {
+      kind: "transient";
+      dirFd: number;
+      relPath: string;
+      follow: boolean;
+      rooted: boolean;
+      stat: PathStat;
+      epoch: number;
+    }
+  | {
+      kind: "parent";
+      dirFd: number;
+      relPath: string;
+      rooted: boolean;
+    };
+
+type CachedStatAt =
+  | { readonly kind: "stat"; readonly stat: PathStat }
+  | { readonly kind: "enoent"; readonly parentExists: boolean };
+
+export interface VfsWasiFileSystemOptions {
+  readonly machineId?: string;
+}
+
+/**
+ * Synchronous WASI Preview1 + `runtime_fs` v4 `FileSystem` adapter backed by `VfsGuestClient`.
+ * Preserves Phase 0 hot-path wins: `namespaceEpoch` guest-local stat/ENOENT cache, single-RPC
+ * batched `probe`, transient lookup handles (0 FDs opened for `stat`/`unlink`/`rename`), and
+ * genuine kernel OFDs promoted on `retain()`/`create()`.
+ */
+export class VfsWasiFileSystem implements FileSystem {
+  readonly locks: FileLockSystem;
+  readonly watches: WatchFileSystem;
+  readonly machineId: string | undefined;
+  private readonly handles = new Map<FileHandle, HandleRecord>();
+  private readonly preopens = new Map<string, FileHandle>();
+  private readonly transientQueue: FileHandle[] = [];
+  private nextHandle = 1;
+  private statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
+  // Directory-relative caches are scoped by descriptor incarnation, never the numeric kernel
+  // FD: the kernel hands the lowest free number to the next open, so a closed directory's
+  // lookups must not answer for whatever directory reuses its number.
+  private readonly incarnations = new Map<number, number>();
+  private nextIncarnation = 1;
+  private readonly statCache = new ScopedCache<CachedStatAt>(MAX_STAT_CACHE);
+  private readonly probeCache = new ScopedCache<number>(MAX_STAT_CACHE);
+  private readonly readdirCache = new Map<number, VfsDirectoryEntry[]>();
+  private readonly dirCursors = new Map<number, DirCursor>();
+  private readonly realpathCache = new ScopedCache<string>(MAX_PATH_STR_CACHE);
+  private readonly readlinkCache = new ScopedCache<string>(MAX_PATH_STR_CACHE);
+  private readonly fileContentCache = new Map<string, Uint8Array>();
+  private fileContentCacheBytes = 0;
+
+  constructor(
+    readonly client: VfsGuestClient,
+    options: VfsWasiFileSystemOptions = {},
+  ) {
+    this.machineId =
+      options.machineId === undefined ? undefined : validateMachineId(options.machineId);
+    this.locks = this.createLockAdapter();
+    this.watches = this.createWatchAdapter();
+  }
+
+  preopen(path: string): FileHandle {
+    const key = preopenPath(path);
+    const cached = this.preopens.get(key);
+    if (cached !== undefined && this.handles.has(cached)) return cached;
+    const fd = this.adoptFd(
+      this.client.openSync(encodePathBytes(key), { access: "read", directory: true }),
+    );
+    const handle = this.registerOpen(fd, "directory");
+    this.preopens.set(key, handle);
+    return handle;
+  }
+
+  writeFile(path: string, bytes: Uint8Array): void {
+    if (!canonical(path)) throw new FilesystemError(28, "Noncanonical pathname");
+    const fd = this.client.openSync(encodePathBytes(path), {
+      access: "write",
+      create: true,
+      truncate: true,
+      mode: 0o644,
+    });
+    try {
+      if (bytes.byteLength > 0) this.client.writevSync(fd, [bytes], 0n);
+    } finally {
+      this.client.closeFdSync(fd);
+    }
+  }
+
+  exportHandle(handle: FileHandle): bigint {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    const reply = this.client.invokeSync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n);
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return reply.res;
+  }
+
+  importHandle(transferId: bigint, kind: FileStat["kind"] = "file"): FileHandle {
+    const reply = this.client.invokeSync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n);
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return this.registerOpen(this.adoptFd(Number(reply.res)), kind);
+  }
+
+  discardHandle(transferId: bigint): void {
+    this.client.invokeSync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n);
+  }
+
+  async statAsync(handle: FileHandle, client: VfsGuestClient = this.client): Promise<FileStat> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    const st = await client.fstat(fd);
+    return pathStatToFileStat(st);
+  }
+
+  async readAsync(
+    handle: FileHandle,
+    count: number,
+    offset: number,
+    client: VfsGuestClient = this.client,
+  ): Promise<Uint8Array> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    const buf = new Uint8Array(Math.max(0, count));
+    const n = await client.readv(fd, [buf], BigInt(offset));
+    return n === buf.byteLength ? buf : buf.subarray(0, n);
+  }
+
+  async writeAsync(
+    handle: FileHandle,
+    bytes: Uint8Array,
+    offset: number,
+    client: VfsGuestClient = this.client,
+  ): Promise<number> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    return client.writev(fd, [bytes], BigInt(offset));
+  }
+
+  async appendAsync(
+    handle: FileHandle,
+    bytes: Uint8Array,
+    client: VfsGuestClient = this.client,
+  ): Promise<{ readonly written: number; readonly offset: number }> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    return client.appendFd(fd, bytes);
+  }
+
+  close(): void {
+    for (const handle of this.preopens.values()) this.release(handle);
+    this.preopens.clear();
+    this.client.close();
+  }
+
+  /** `intent` is the access the new open description asked for; the kernel OFD always grants it. */
+  retain(handle: FileHandle, intent?: RetainIntent): void {
+    const rec = this.handles.get(handle);
+    if (!rec) throw new FilesystemError(8, "Invalid file handle");
+    if (rec.kind === "open") {
+      rec.refCount++;
+      return;
+    }
+    if (rec.kind === "parent") {
+      const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
+        access: "read",
+        directory: true,
+        rooted: rec.rooted,
+      });
+      this.handles.set(handle, {
+        kind: "open",
+        fd,
+        refCount: 1,
+        nodeKind: "directory",
+        cachedEpoch: NAMESPACE_EPOCH_DISABLED,
+      });
+      return;
+    }
+    const isDir = rec.stat.kind === "directory";
+    const fd = this.openForRetain(rec.dirFd, rec.relPath, isDir, rec.follow, rec.rooted, intent);
+    this.handles.set(handle, {
+      kind: "open",
+      fd,
+      refCount: 1,
+      nodeKind: pathStatToFileStat(rec.stat).kind,
+      cachedStat: rec.stat,
+      cachedEpoch: rec.epoch,
+    });
+  }
+
+  release(handle: FileHandle): void {
+    const rec = this.handles.get(handle);
+    if (!rec) return;
+    if (rec.kind !== "open") {
+      this.handles.delete(handle);
+      return;
+    }
+    rec.refCount--;
+    if (rec.refCount > 0) return;
+    this.handles.delete(handle);
+    this.closeKernelFd(rec.fd);
+  }
+
+  resolve(
+    directory: FileHandle,
+    path: string,
+    followFinal = true,
+    rooted = false,
+  ): ResolvedPath | number {
+    if (path.startsWith("/")) return 63;
+    if (!canonical(path)) return 28;
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) return 8;
+    // lstat first: a final link must report where it lands (ResolvedPath names that entry), and
+    // anything else answers a followed lookup in the same single round trip.
+    const res = this.statAtCached(dirFd, path, false, rooted);
+    if (typeof res === "number") return res;
+    if (followFinal && res.kind === "stat" && res.stat.kind === "symlink") {
+      return this.resolveFinalLink(dirFd, path, rooted);
+    }
+    return this.resolvedAt(dirFd, path, followFinal, rooted, res);
+  }
+
+  /** The entry a final link chain lands on, or the missing name it would create. */
+  private resolveFinalLink(dirFd: number, path: string, rooted: boolean): ResolvedPath | number {
+    // The kernel's one walk decides errors and the 40-link budget for the whole path.
+    const followed = this.statAtCached(dirFd, path, true, rooted);
+    if (typeof followed === "number") return followed;
+    const final = this.followFinalSymlinks(dirFd, path, rooted);
+    if (typeof final === "number") return final;
+    const end = this.statAtCached(dirFd, final, false, rooted);
+    if (typeof end === "number") return end;
+    return this.resolvedAt(dirFd, final, false, rooted, end);
+  }
+
+  private resolvedAt(
+    dirFd: number,
+    path: string,
+    follow: boolean,
+    rooted: boolean,
+    res: CachedStatAt,
+  ): ResolvedPath | number {
+    const { parent, leaf, trailingSlash, terminalDot } = splitParentAndLeaf(path);
+    if (res.kind === "enoent" && !res.parentExists) return 44;
+    const parentHandle = this.registerTransient({
+      kind: "parent",
+      dirFd,
+      relPath: parent,
+      rooted,
+    });
+    if (res.kind === "enoent") {
+      return { parent: parentHandle, name: leaf, node: undefined, trailingSlash, terminalDot };
+    }
+    const nodeHandle = this.registerTransient({
+      kind: "transient",
+      dirFd,
+      relPath: path,
+      follow,
+      rooted,
+      stat: res.stat,
+      epoch: this.client.currentNamespaceEpoch,
+    });
+    return { parent: parentHandle, name: leaf, node: nodeHandle, trailingSlash, terminalDot };
+  }
+
+  resolveCooperative(
+    directory: FileHandle,
+    path: string,
+    followFinal: boolean,
+    options: CooperativeResolveOptions,
+  ): CooperativePathLease | number {
+    let norm = "";
+    if (path.startsWith("/")) norm = normalize(path);
+    else if (this.preopens.get("/") === directory) norm = normalize(`/${path}`);
+    const special = norm ? matchCooperativeSpecial(norm, options) : null;
+    if (special !== null) return retainCooperativePath(this, special);
+    if (followFinal) {
+      const symlinkSpecial = this.resolveCooperativeViaSymlinks(directory, path, options);
+      if (symlinkSpecial !== null) return retainCooperativePath(this, symlinkSpecial);
+    }
+    const resolved = this.resolve(directory, path, followFinal, true);
+    if (typeof resolved === "number") return resolved;
+    return retainCooperativePath(this, { kind: "inode", ...resolved });
+  }
+
+  private resolveCooperativeViaSymlinks(
+    directory: FileHandle,
+    path: string,
+    options: CooperativeResolveOptions,
+  ): CooperativePath | null {
+    const raw = this.resolve(directory, path, false, true);
+    if (typeof raw !== "number" && raw.node !== undefined) {
+      const st = this.stat(raw.node);
+      if (st.kind === "symlink") {
+        const target = this.readlink(raw.node);
+        const { parent } = splitParentAndLeaf(path);
+        const joined = target.startsWith("/") ? target : joinRel(parent, target);
+        const normTarget = normalize(joined.startsWith("/") ? joined : `/${joined}`);
+        const match = matchCooperativeSpecial(normTarget, options);
+        if (match !== null) return match;
+      }
+      return null;
+    }
+    const { parent, leaf } = splitParentAndLeaf(path);
+    if (!parent || !leaf) return null;
+    const realParent = this.realpath(directory, parent, true);
+    if (typeof realParent !== "string") return null;
+    const normResolved = normalize(`${realParent}/${leaf}`);
+    return matchCooperativeSpecial(normResolved, options);
+  }
+
+  realpath(directory: FileHandle, path: string, rooted = false): string | number {
+    if (!canonical(path)) return 28;
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) return 8;
+    const epoch = this.syncCacheEpoch();
+    const scope = this.incarnations.get(dirFd);
+    const cacheKey = `${rooted ? 1 : 0}:${path}`;
+    if (epoch !== NAMESPACE_EPOCH_DISABLED) {
+      const hit = this.realpathCache.get(scope, cacheKey);
+      if (hit !== undefined && this.client.currentNamespaceEpoch === epoch) return hit;
+    }
+    const reply = this.client.invokeSync(
+      VfsOpcode.REALPATH,
+      rooted ? 1 : 0,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(path),
+    );
+    if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
+    const resolved = decodePathBytes(reply.payload);
+    if (epoch !== NAMESPACE_EPOCH_DISABLED && this.client.currentNamespaceEpoch === epoch) {
+      this.realpathCache.set(scope, cacheKey, resolved);
+    }
+    return resolved;
+  }
+
+  probe(directory: FileHandle, paths: readonly string[], kind: ProbeKind, rooted = false): number {
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) throw new FilesystemError(8, "Invalid directory handle");
+    if (paths.length === 0) return -1;
+    if (paths.length > PROBE_PATH_LIMIT) throw new FilesystemError(28, "Too many probe paths");
+    if (!canonical(...paths)) throw new FilesystemError(28, "Noncanonical pathname");
+    const epoch = this.syncCacheEpoch();
+    const wantedStatus = kind === "directory" ? ProbeStatus.DIRECTORY : ProbeStatus.FILE;
+    if (epoch !== NAMESPACE_EPOCH_DISABLED) {
+      const cachedHit = this.tryCachedProbe(dirFd, paths, wantedStatus, rooted);
+      if (cachedHit !== undefined) return cachedHit;
+    }
+    // Flag 4: the kernel reports a missing path naming the virtual /etc/machine-id as a file.
+    const flags =
+      (rooted ? 1 : 0) | (kind === "directory" ? 2 : 0) | (this.machineId !== undefined ? 4 : 0);
+    const reply = this.client.invokeSync(
+      VfsOpcode.PROBE,
+      flags,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodeProbePayload(paths),
+    );
+    if (reply.errno !== 0) return -1;
+    if (
+      (reply.replyFlags & ReplyFlagBit.CACHEABLE) !== 0 &&
+      reply.replyEpoch !== NAMESPACE_EPOCH_DISABLED &&
+      this.client.currentNamespaceEpoch === reply.replyEpoch
+    ) {
+      this.storeProbeStatuses(dirFd, paths, reply.payload, rooted, reply.replyEpoch);
+    }
+    return Number(reply.res);
+  }
+
+  symlink(path: ResolvedPath, target: string): number {
+    if (!canonical(path.name, target)) return 28;
+    const loc = this.resolveTargetLocation(path);
+    if (!loc) return 8;
+    const reply = this.client.invokeSync(
+      VfsOpcode.SYMLINK_AT,
+      loc.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(loc.dirFd),
+      0n,
+      0n,
+      encodeTwoPaths(encodePathBytes(target), encodePathBytes(loc.relPath)),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  readlink(handle: FileHandle): string {
+    const rec = this.handles.get(handle);
+    if (!rec || rec.kind !== "transient") throw new FilesystemError(28, "Not a symlink handle");
+    const epoch = this.syncCacheEpoch();
+    const scope = this.incarnations.get(rec.dirFd);
+    const cacheKey = `${rec.rooted ? 1 : 0}:${rec.relPath}`;
+    if (epoch !== NAMESPACE_EPOCH_DISABLED) {
+      const hit = this.readlinkCache.get(scope, cacheKey);
+      if (hit !== undefined && this.client.currentNamespaceEpoch === epoch) return hit;
+    }
+    const reply = this.client.invokeSync(
+      VfsOpcode.READLINK_AT,
+      rec.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(rec.dirFd),
+      0n,
+      0n,
+      encodePathBytes(rec.relPath),
+    );
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    const target = decodePathBytes(reply.payload);
+    if (epoch !== NAMESPACE_EPOCH_DISABLED && this.client.currentNamespaceEpoch === epoch) {
+      this.readlinkCache.set(scope, cacheKey, target);
+    }
+    return target;
+  }
+
+  stat(handle: FileHandle): FileStat {
+    const rec = this.handles.get(handle);
+    if (!rec) throw new FilesystemError(8, "Invalid file handle");
+    if (rec.kind === "transient") return pathStatToFileStat(this.refreshTransientStat(rec));
+    if (rec.kind === "parent") {
+      const res = this.statAtCached(rec.dirFd, rec.relPath || ".", true, rec.rooted);
+      if (typeof res === "number") throw new FilesystemError(res);
+      if (res.kind === "enoent") throw new FilesystemError(44);
+      return pathStatToFileStat(res.stat);
+    }
+    const epoch = this.client.currentNamespaceEpoch;
+    if (rec.cachedStat && epoch !== NAMESPACE_EPOCH_DISABLED && rec.cachedEpoch === epoch) {
+      return pathStatToFileStat(rec.cachedStat);
+    }
+    const reply = this.client.invokeSync(VfsOpcode.FSTAT, 0, BigInt(rec.fd), 0n, 0n);
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    const fresh = decodePathStat(reply.payload);
+    rec.cachedStat = fresh;
+    rec.cachedEpoch = this.client.currentNamespaceEpoch;
+    return pathStatToFileStat(fresh);
+  }
+
+  /** A transient's stat is valid until the namespace epoch moves (any metadata change). */
+  private refreshTransientStat(rec: Extract<HandleRecord, { kind: "transient" }>): PathStat {
+    const epoch = this.client.currentNamespaceEpoch;
+    if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.epoch === epoch) return rec.stat;
+    const res = this.statAtCached(rec.dirFd, rec.relPath, rec.follow, rec.rooted);
+    if (typeof res === "number") throw new FilesystemError(res);
+    if (res.kind === "enoent") throw new FilesystemError(44);
+    rec.stat = res.stat;
+    rec.epoch = this.client.currentNamespaceEpoch;
+    return res.stat;
+  }
+
+  permissions(handle: FileHandle): FilePermissions | undefined {
+    const st = this.stat(handle);
+    return permissionsFor(st.kind, st.mode ?? 0o644);
+  }
+
+  setMode(handle: FileHandle, mode: number): number {
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) return 28;
+    const rec = this.handles.get(handle);
+    if (!rec) return 8;
+    const unsupported = this.unsupportedMode(handle, mode);
+    if (unsupported !== 0) return unsupported;
+    if (rec.kind === "open") {
+      const reply = this.client.invokeSync(
+        VfsOpcode.FCHMOD,
+        0,
+        BigInt(rec.fd),
+        BigInt(mode & 0o7777),
+        0n,
+      );
+      return posixToWasiErrno(reply.errno);
+    }
+    const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
+    const reply = this.client.invokeSync(
+      VfsOpcode.CHMOD_AT,
+      rec.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(rec.dirFd),
+      BigInt(mode & 0o7777),
+      0n,
+      encodePathBytes(rel),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  private unsupportedMode(handle: FileHandle, mode: number): number {
+    if ((mode & 0o6000) !== 0) return 58;
+    if ((mode & 0o1000) === 0) return 0;
+    try {
+      const supported = this.permissions(handle)?.modeSupported ?? 0o777;
+      return (mode & ~supported) !== 0 ? 58 : 0;
+    } catch (error) {
+      return error instanceof FilesystemError ? error.errno : 29;
+    }
+  }
+
+  read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+    const rec = this.handles.get(handle);
+    if (!rec) return -8;
+    const fd = rec.kind === "open" ? rec.fd : this.requireOpenFd(handle);
+    if (fd === null) return -this.unopenedErrno(handle);
+    if (rec.kind === "open" && rec.nodeKind === "file" && rec.cachedStat) {
+      const epoch = this.syncCacheEpoch();
+      if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.cachedEpoch === epoch) {
+        const fileSize = Number(rec.cachedStat.size);
+        if (offset >= fileSize) return 0;
+        const contentKey = `${rec.cachedStat.dev}:${rec.cachedStat.ino}`;
+        const cached = this.fileContentCache.get(contentKey);
+        if (cached && this.client.currentNamespaceEpoch === epoch) {
+          return copySliceIntoChunks(cached, offset, chunks);
+        }
+        if (offset === 0 && fileSize > 0 && fileSize <= MAX_CACHED_FILE_BYTES) {
+          return this.readAndCacheSmallFile(fd, chunks, fileSize, contentKey, epoch);
+        }
+      }
+    }
+    try {
+      return this.client.readvSync(fd, chunks, BigInt(offset));
+    } catch (err) {
+      return -mapErrno(err);
+    }
+  }
+
+  private readAndCacheSmallFile(
+    fd: number,
+    chunks: readonly Uint8Array[],
+    fileSize: number,
+    contentKey: string,
+    epoch: number,
+  ): number {
+    let totalCap = 0;
+    for (const c of chunks) totalCap += c.byteLength;
+    let n: number;
+    try {
+      n = this.client.readvSync(fd, chunks, 0n);
+    } catch (err) {
+      return -mapErrno(err);
+    }
+    if (n === fileSize && totalCap >= fileSize && this.client.currentNamespaceEpoch === epoch) {
+      this.storeFileContentCache(contentKey, copyChunksPrefix(chunks, n));
+    }
+    return n;
+  }
+
+  private storeFileContentCache(key: string, bytes: Uint8Array): void {
+    const prev = this.fileContentCache.get(key);
+    if (prev) {
+      this.fileContentCacheBytes -= prev.byteLength;
+      this.fileContentCache.delete(key);
+    }
+    while (
+      this.fileContentCacheBytes + bytes.byteLength > MAX_FILE_CONTENT_CACHE_BYTES &&
+      this.fileContentCache.size > 0
+    ) {
+      const oldestKey = this.fileContentCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestVal = this.fileContentCache.get(oldestKey)!;
+      this.fileContentCacheBytes -= oldestVal.byteLength;
+      this.fileContentCache.delete(oldestKey);
+    }
+    this.fileContentCache.set(key, bytes);
+    this.fileContentCacheBytes += bytes.byteLength;
+  }
+
+  write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return -this.unopenedErrno(handle);
+    try {
+      return this.client.writevSync(fd, chunks, BigInt(offset));
+    } catch (err) {
+      return -mapErrno(err);
+    }
+  }
+
+  append(
+    handle: FileHandle,
+    chunks: readonly Uint8Array[],
+  ): { written: number; offset: number } | number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return -this.unopenedErrno(handle);
+    try {
+      return this.client.appendvSync(fd, chunks);
+    } catch (err) {
+      return -mapErrno(err);
+    }
+  }
+
+  tryWrite(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+    return this.write(handle, chunks, offset);
+  }
+
+  tryAppend(
+    handle: FileHandle,
+    chunks: readonly Uint8Array[],
+  ): { written: number; offset: number } | number {
+    return this.append(handle, chunks);
+  }
+
+  resize(handle: FileHandle, size: number, truncate: boolean): number {
+    const rec = this.handles.get(handle);
+    if (!rec) return 8;
+    if (this.unopenedErrno(handle) === 60) return 60;
+    const perms = this.permissions(handle);
+    if (perms && (perms.accessSupported & 2) !== 0 && (perms.access & 2) === 0) return 2;
+    if (!truncate) {
+      const current = this.stat(handle).size;
+      if (size <= current) return 0;
+    }
+    if (rec.kind === "open") {
+      const reply = this.client.invokeSync(
+        VfsOpcode.FTRUNCATE,
+        0,
+        BigInt(rec.fd),
+        BigInt(size),
+        0n,
+      );
+      return posixToWasiErrno(reply.errno);
+    }
+    const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
+    const reply = this.client.invokeSync(
+      VfsOpcode.TRUNCATE_AT,
+      rec.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(rec.dirFd),
+      BigInt(size),
+      0n,
+      encodePathBytes(rel),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  setTimes(handle: FileHandle, atime: FileTime | null, mtime: FileTime | null): number {
+    const maxU64 = 0xffff_ffff_ffff_ffffn;
+    if (
+      (atime !== null && (atime < 0n || atime > maxU64)) ||
+      (mtime !== null && (mtime < 0n || mtime > maxU64))
+    ) {
+      return 28;
+    }
+    const rec = this.handles.get(handle);
+    if (!rec) return 8;
+    if (rec.kind === "open") {
+      const flags = (atime !== null ? 1 : 0) | (mtime !== null ? 2 : 0);
+      const reply = this.client.invokeSync(
+        VfsOpcode.FUTIMENS,
+        flags,
+        BigInt(rec.fd),
+        atime ?? 0n,
+        mtime ?? 0n,
+      );
+      return posixToWasiErrno(reply.errno);
+    }
+    const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
+    const flags =
+      (rec.kind === "transient" && rec.follow ? StatFlagBit.FOLLOW : 0) |
+      (rec.rooted ? StatFlagBit.ROOTED : 0) |
+      (atime !== null ? 1 << 2 : 0) |
+      (mtime !== null ? 1 << 3 : 0);
+    const reply = this.client.invokeSync(
+      VfsOpcode.SET_TIMES_AT,
+      flags,
+      BigInt(rec.dirFd),
+      atime ?? 0n,
+      mtime ?? 0n,
+      encodePathBytes(rel),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  sync(handle: FileHandle): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return 8;
+    const reply = this.client.invokeSync(VfsOpcode.SYNC, 0, BigInt(fd), 0n, 0n);
+    return posixToWasiErrno(reply.errno);
+  }
+
+  readdir(handle: FileHandle): DirectoryEntry[] {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid directory handle");
+    return vfsEntriesToWasi(this.collectAllEntries(fd), decodePathBytes);
+  }
+
+  /** Only as many entries as `byteLength` can hold are fetched. Cookies past `..` name the entry
+   * they follow, so deleting or adding an earlier entry mid-scan neither skips nor repeats one. */
+  readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid directory handle");
+    if (byteLength <= 0) return new Uint8Array(0);
+    const records: WasiDirent[] = [];
+    let room = byteLength;
+    if (cookie < 2n) {
+      const selfIno = BigInt(this.stat(handle).ino);
+      if (cookie < 1n) room -= pushDirent(records, 1n, selfIno, DOT);
+      if (room > 0) room -= pushDirent(records, 2n, this.parentIno(fd, selfIno), DOT_DOT);
+    }
+    if (room > 0) this.appendDirents(fd, cookie, room, records);
+    return encodeWasiDirents(records, byteLength);
+  }
+
+  /** `..` is the real parent; `/` is its own parent. */
+  private parentIno(fd: number, selfIno: bigint): bigint {
+    const res = this.statAtCached(fd, "..", false, true);
+    if (typeof res === "number" || res.kind !== "stat") return selfIno;
+    return res.stat.ino;
+  }
+
+  /** Entries after `cookie`, fetched in pages just large enough to fill `room` bytes. */
+  private appendDirents(fd: number, cookie: bigint, room: number, records: WasiDirent[]): void {
+    const cursor = this.dirCursor(fd);
+    let after = cookie < 3n ? undefined : cursor.names.get(cookie);
+    if (cookie >= 3n && after === undefined) throw new FilesystemError(28, "Unknown dir cookie");
+    for (;;) {
+      // Every record takes at least 25 bytes, so this many entries fill the room.
+      const page = this.readDirPageRaw(fd, after, Math.min(256, Math.ceil(room / 25) + 1));
+      room = takeDirents(cursor, page.entries, room, records);
+      if (room <= 0 || !page.hasMore || page.entries.length === 0) return;
+      after = page.entries[page.entries.length - 1]!.name;
+    }
+  }
+
+  private dirCursor(fd: number): DirCursor {
+    const scope = this.incarnations.get(fd) ?? 0;
+    let cursor = this.dirCursors.get(scope);
+    if (cursor) return cursor;
+    cursor = { names: new Map(), cookies: new Map(), next: 3n };
+    if (scope !== 0) this.dirCursors.set(scope, cursor);
+    return cursor;
+  }
+
+  create(
+    path: ResolvedPath,
+    kind: "file" | "directory" | "socket",
+    exclusive = false,
+    intent?: RetainIntent,
+  ): FileHandle | { error: number } {
+    if (!canonical(path.name)) return { error: 28 };
+    // Like mknod(S_IFSOCK): only an exclusive create names a socket, and an existing entry is EEXIST.
+    if (kind === "socket" && !exclusive) return { error: 28 };
+    const loc = this.resolveTargetLocation(path);
+    if (!loc) return { error: 8 };
+    if (kind === "directory") {
+      const reply = this.client.invokeSync(
+        VfsOpcode.MKDIR_AT,
+        loc.rooted ? StatFlagBit.ROOTED : 0,
+        BigInt(loc.dirFd),
+        BigInt(0o700),
+        0n,
+        encodePathBytes(loc.relPath),
+      );
+      if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+      return this.registerTransient({
+        kind: "parent",
+        dirFd: loc.dirFd,
+        relPath: loc.relPath,
+        rooted: loc.rooted,
+      });
+    }
+    if (kind === "socket") {
+      const reply = this.client.invokeSync(
+        VfsOpcode.BIND_SOCKET_AT,
+        loc.rooted ? StatFlagBit.ROOTED : 0,
+        BigInt(loc.dirFd),
+        0n,
+        0n,
+        encodePathBytes(loc.relPath),
+      );
+      if (reply.errno === Errno.EADDRINUSE) return { error: 20 };
+      if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+      return this.registerTransient({
+        kind: "transient",
+        dirFd: loc.dirFd,
+        relPath: loc.relPath,
+        follow: false,
+        rooted: loc.rooted,
+        stat: {
+          ino: reply.res,
+          dev: 0n,
+          kind: "socket",
+          mode: 0o600,
+          uid: 0,
+          gid: 0,
+          nlink: 1n,
+          size: 0n,
+          blocks: 0n,
+          atimeNs: 0n,
+          mtimeNs: 0n,
+          ctimeNs: 0n,
+          version: { file: "", entry: "", content: "", metadata: "" },
+        },
+        epoch: NAMESPACE_EPOCH_DISABLED,
+      });
+    }
+    // The later retain only counts a reference, so this open carries the caller's access and flags.
+    const access = intent?.access ?? "readwrite";
+    const flags =
+      (access === "write" ? 0 : OpenFlagBit.READ) |
+      (access === "read" ? 0 : OpenFlagBit.WRITE) |
+      OpenFlagBit.CREATE |
+      (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
+      (loc.rooted ? OpenFlagBit.ROOTED : 0) |
+      (intent?.sync ? OpenFlagBit.SYNC : 0) |
+      (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);
+    const reply = this.client.invokeSync(
+      VfsOpcode.OPENAT,
+      flags,
+      BigInt(loc.dirFd),
+      BigInt(0o600),
+      0n,
+      encodePathBytes(loc.relPath),
+    );
+    if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+    // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
+    const handle = this.registerOpen(this.adoptFd(Number(reply.res)), "file", 0);
+    this.transientQueue.push(handle);
+    this.evictTransients();
+    return handle;
+  }
+
+  bindSocket(parent: FileHandle, name: string, _lease: number): SocketBinding | { error: number } {
+    if (!canonical(name)) return { error: 28 };
+    const dirFd = this.requireDirFd(parent);
+    if (dirFd === null) return { error: 8 };
+    const parentIno = this.stat(parent).ino;
+    const reply = this.client.invokeSync(
+      VfsOpcode.BIND_SOCKET_AT,
+      0,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(name),
+    );
+    if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+    const ino = Number(reply.res);
+    const node = this.registerTransient({
+      kind: "transient",
+      dirFd,
+      relPath: name,
+      follow: false,
+      rooted: false,
+      stat: {
+        ino: reply.res,
+        dev: 0n,
+        kind: "socket",
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        nlink: 1n,
+        size: 0n,
+        blocks: 0n,
+        atimeNs: 0n,
+        mtimeNs: 0n,
+        ctimeNs: 0n,
+        version: { file: "", entry: "", content: "", metadata: "" },
+      },
+      epoch: NAMESPACE_EPOCH_DISABLED,
+    });
+    return { node, parent, ino, parentIno };
+  }
+
+  unbindSocket(binding: SocketBinding, name: string, _lease: number, unlink: boolean): number {
+    this.release(binding.node);
+    if (!unlink) return 0;
+    const dirFd = this.requireDirFd(binding.parent);
+    if (dirFd === null) return 8;
+    const current = this.statAtCached(dirFd, name, false, false);
+    if (typeof current === "number") return current;
+    if (current.kind === "enoent") return 0;
+    if (current.stat.kind !== "socket" || Number(current.stat.ino) !== binding.ino) return 0;
+    const reply = this.client.invokeSync(
+      VfsOpcode.UNLINK_AT,
+      0,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(name),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  connectSocket(directory: FileHandle, path: string): { ino: number } | { error: number } {
+    if (!canonical(path)) return { error: 28 };
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) return { error: 8 };
+    const reply = this.client.invokeSync(
+      VfsOpcode.CONNECT_SOCKET_AT,
+      0,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(path),
+    );
+    if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+    return { ino: Number(reply.res) };
+  }
+
+  link(from: ResolvedPath, to: ResolvedPath): number {
+    if (!canonical(from.name, to.name)) return 28;
+    const src = this.resolveTargetLocation(from);
+    const dst = this.resolveTargetLocation(to);
+    if (!src || !dst) return 8;
+    // LINK_AT links the named entry itself; a source resolved with SYMLINK_FOLLOW links the
+    // entry its final symlink chain names instead (linkat AT_SYMLINK_FOLLOW).
+    const node = from.node === undefined ? undefined : this.handles.get(from.node);
+    const srcPath =
+      node?.kind === "transient" && node.follow
+        ? this.followFinalSymlinks(src.dirFd, src.relPath, src.rooted)
+        : src.relPath;
+    if (typeof srcPath === "number") return srcPath;
+    const reply = this.client.invokeSync(
+      VfsOpcode.LINK_AT,
+      src.rooted || dst.rooted ? RenameFlagBit.ROOTED : 0,
+      BigInt(src.dirFd),
+      BigInt(dst.dirFd),
+      0n,
+      encodeTwoPaths(encodePathBytes(srcPath), encodePathBytes(dst.relPath)),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  /** The path a final symlink chain names, relative to `dirFd`, or ELOOP after 40 links. */
+  private followFinalSymlinks(dirFd: number, path: string, rooted: boolean): string | number {
+    let current = path;
+    for (let depth = 0; depth <= 40; depth++) {
+      const lstat = this.statAtCached(dirFd, current, false, rooted);
+      if (typeof lstat === "number") return lstat;
+      if (lstat.kind === "enoent" || lstat.stat.kind !== "symlink") return current;
+      const target = this.readlinkAt(dirFd, current, rooted);
+      if (typeof target === "number") return target;
+      if (target.startsWith("/") && !rooted) return 63;
+      const { parent } = splitParentAndLeaf(current);
+      // A rooted absolute target restarts at the root, whatever directory `dirFd` names.
+      current = target.startsWith("/") ? target : joinRel(parent, target);
+    }
+    return 32;
+  }
+
+  private readlinkAt(dirFd: number, path: string, rooted: boolean): string | number {
+    const reply = this.client.invokeSync(
+      VfsOpcode.READLINK_AT,
+      rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(path),
+    );
+    if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
+    return decodePathBytes(reply.payload);
+  }
+
+  removePath(path: ResolvedPath, directory: boolean): number {
+    if (!canonical(path.name)) return 28;
+    const loc = this.resolveTargetLocation(path);
+    if (!loc) return 8;
+    const reply = this.client.invokeSync(
+      directory ? VfsOpcode.RMDIR_AT : VfsOpcode.UNLINK_AT,
+      loc.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(loc.dirFd),
+      0n,
+      0n,
+      encodePathBytes(loc.relPath),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  rename(from: ResolvedPath, to: ResolvedPath): number {
+    if (!canonical(from.name, to.name)) return 28;
+    const src = this.resolveTargetLocation(from);
+    const dst = this.resolveTargetLocation(to);
+    if (!src || !dst) return 8;
+    const reply = this.client.invokeSync(
+      VfsOpcode.RENAME_AT,
+      src.rooted || dst.rooted ? RenameFlagBit.ROOTED : 0,
+      BigInt(src.dirFd),
+      BigInt(dst.dirFd),
+      0n,
+      encodeTwoPaths(encodePathBytes(src.relPath), encodePathBytes(dst.relPath)),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  private registerOpen(fd: number, nodeKind: FileStat["kind"], refCount = 1): FileHandle {
+    const handle = this.nextHandle++;
+    this.handles.set(handle, {
+      kind: "open",
+      fd,
+      refCount,
+      nodeKind,
+      cachedEpoch: NAMESPACE_EPOCH_DISABLED,
+    });
+    return handle;
+  }
+
+  private registerTransient(rec: Exclude<HandleRecord, { kind: "open" }>): FileHandle {
+    const handle = this.nextHandle++;
+    this.handles.set(handle, rec);
+    this.transientQueue.push(handle);
+    this.evictTransients();
+    return handle;
+  }
+
+  private evictTransients(): void {
+    while (this.transientQueue.length > MAX_TRANSIENT_HANDLES) {
+      const oldest = this.transientQueue.shift()!;
+      const existing = this.handles.get(oldest);
+      if (!existing) continue;
+      if (existing.kind !== "open") {
+        this.handles.delete(oldest);
+      } else if (existing.refCount === 0) {
+        this.handles.delete(oldest);
+        this.closeKernelFd(existing.fd);
+      }
+    }
+  }
+
+  /** Sockets have no bytes (ENXIO, as open(2) reports); any other unopened handle is EBADF. */
+  private unopenedErrno(handle: FileHandle): number {
+    const rec = this.handles.get(handle);
+    return rec?.kind === "transient" && rec.stat.kind === "socket" ? 60 : 8;
+  }
+
+  private requireOpenFd(handle: FileHandle): number | null {
+    const rec = this.handles.get(handle);
+    if (!rec) return null;
+    if (rec.kind === "open") return rec.fd;
+    if (rec.kind === "parent") {
+      this.retain(handle);
+      const promoted = this.handles.get(handle);
+      return promoted?.kind === "open" ? promoted.fd : null;
+    }
+    return null;
+  }
+
+  private requireDirFd(handle: FileHandle): number | null {
+    const rec = this.handles.get(handle);
+    if (!rec) return null;
+    if (rec.kind === "open") return rec.fd;
+    if (rec.kind === "parent") {
+      const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
+        access: "read",
+        directory: true,
+        rooted: rec.rooted,
+      });
+      this.handles.set(handle, {
+        kind: "open",
+        fd,
+        refCount: 0,
+        nodeKind: "directory",
+        cachedEpoch: NAMESPACE_EPOCH_DISABLED,
+      });
+      return fd;
+    }
+    if (rec.stat.kind === "directory") {
+      const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
+        access: "read",
+        directory: true,
+        noFollow: !rec.follow,
+        rooted: rec.rooted,
+      });
+      this.handles.set(handle, {
+        kind: "open",
+        fd,
+        refCount: 0,
+        nodeKind: "directory",
+        cachedStat: rec.stat,
+        cachedEpoch: rec.epoch,
+      });
+      return fd;
+    }
+    return null;
+  }
+
+  private resolveTargetLocation(
+    resolved: ResolvedPath,
+  ): { readonly dirFd: number; readonly relPath: string; readonly rooted: boolean } | null {
+    const suffix = resolved.trailingSlash ? "/" : "";
+    if (resolved.parent !== undefined) {
+      const p = this.handles.get(resolved.parent);
+      if (p?.kind === "parent") {
+        const joined = joinRel(p.relPath, resolved.name);
+        const relPath = suffix && !joined.endsWith("/") ? `${joined}/` : joined;
+        return {
+          dirFd: p.dirFd,
+          relPath,
+          rooted: p.rooted,
+        };
+      }
+      if (p?.kind === "open") {
+        const relPath =
+          suffix && !resolved.name.endsWith("/") ? `${resolved.name}/` : resolved.name;
+        return { dirFd: p.fd, relPath, rooted: false };
+      }
+    }
+    if (resolved.node !== undefined) {
+      const n = this.handles.get(resolved.node);
+      if (n?.kind === "transient") {
+        return { dirFd: n.dirFd, relPath: n.relPath, rooted: n.rooted };
+      }
+    }
+    return null;
+  }
+
+  private openForRetain(
+    dirFd: number,
+    relPath: string,
+    isDir: boolean,
+    follow: boolean,
+    rooted: boolean,
+    intent: RetainIntent | undefined,
+  ): number {
+    if (isDir) {
+      return this.openRelativeFd(dirFd, relPath, {
+        access: "read",
+        directory: true,
+        noFollow: !follow,
+        rooted,
+      });
+    }
+    // Every open description that reopens this inode shares the handle, so take read-write when
+    // the caller may hold it. Otherwise open exactly the access asked for: a write-only file
+    // opens for writing, never read-only.
+    const options = {
+      noFollow: !follow,
+      rooted,
+      sync: intent?.sync === true,
+      nonblock: intent?.nonblock === true,
+    };
+    try {
+      return this.openRelativeFd(dirFd, relPath, { ...options, access: "readwrite" });
+    } catch (err) {
+      if (!(err instanceof FilesystemError) || (err.errno !== 2 && err.errno !== 69)) throw err;
+      return this.openRelativeFd(dirFd, relPath, { ...options, access: intent?.access ?? "read" });
+    }
+  }
+
+  private openRelativeFd(
+    dirFd: number,
+    relPath: string,
+    options: {
+      readonly access: "read" | "write" | "readwrite";
+      readonly directory?: boolean;
+      readonly noFollow?: boolean;
+      readonly rooted?: boolean;
+      readonly sync?: boolean;
+      readonly nonblock?: boolean;
+    },
+  ): number {
+    let flags = 0;
+    if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
+    if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
+    if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+    if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+    if (options.rooted) flags |= OpenFlagBit.ROOTED;
+    if (options.sync) flags |= OpenFlagBit.SYNC;
+    if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
+    const reply = this.client.invokeSync(
+      VfsOpcode.OPENAT,
+      flags,
+      BigInt(dirFd),
+      BigInt(0o600),
+      0n,
+      encodePathBytes(relPath),
+    );
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return this.adoptFd(Number(reply.res));
+  }
+
+  /** A descriptor the kernel just handed out starts a new incarnation. */
+  private adoptFd(fd: number): number {
+    this.incarnations.set(fd, this.nextIncarnation++);
+    return fd;
+  }
+
+  /** Close a kernel descriptor and drop every cache entry its incarnation scoped. */
+  private closeKernelFd(fd: number): void {
+    const scope = this.incarnations.get(fd);
+    this.incarnations.delete(fd);
+    if (scope !== undefined) {
+      this.statCache.drop(scope);
+      this.probeCache.drop(scope);
+      this.realpathCache.drop(scope);
+      this.readlinkCache.drop(scope);
+      this.readdirCache.delete(scope);
+      this.dirCursors.delete(scope);
+    }
+    try {
+      this.client.closeFdSync(fd);
+    } catch {
+      // Best-effort cleanup on close
+    }
+  }
+
+  private clearEpochCaches(epoch: number): void {
+    this.statCache.clear();
+    this.probeCache.clear();
+    this.readdirCache.clear();
+    this.realpathCache.clear();
+    this.readlinkCache.clear();
+    this.fileContentCache.clear();
+    this.fileContentCacheBytes = 0;
+    this.statCacheEpoch = epoch;
+  }
+
+  private syncCacheEpoch(): number {
+    const epoch = this.client.currentNamespaceEpoch;
+    if (epoch !== this.statCacheEpoch) this.clearEpochCaches(epoch);
+    return epoch;
+  }
+
+  private statAtCached(
+    dirFd: number,
+    path: string,
+    follow: boolean,
+    rooted: boolean,
+  ): CachedStatAt | number {
+    const epoch = this.syncCacheEpoch();
+    const scope = this.incarnations.get(dirFd);
+    const key = `${follow ? 1 : 0}:${rooted ? 1 : 0}:${path}`;
+    if (epoch !== NAMESPACE_EPOCH_DISABLED) {
+      const hit = this.statCache.get(scope, key);
+      if (hit && this.client.currentNamespaceEpoch === epoch) return hit;
+    }
+    const flags = (follow ? StatFlagBit.FOLLOW : 0) | (rooted ? StatFlagBit.ROOTED : 0);
+    const reply = this.client.invokeSync(
+      VfsOpcode.STAT_AT,
+      flags,
+      BigInt(dirFd),
+      0n,
+      0n,
+      encodePathBytes(path),
+    );
+    const cacheable =
+      (reply.replyFlags & ReplyFlagBit.CACHEABLE) !== 0 &&
+      reply.replyEpoch !== NAMESPACE_EPOCH_DISABLED &&
+      this.client.currentNamespaceEpoch === reply.replyEpoch;
+    if (reply.errno === Errno.ENOENT) {
+      const entry: CachedStatAt = {
+        kind: "enoent",
+        parentExists: (reply.replyFlags & ReplyFlagBit.PARENT_EXISTS) !== 0,
+      };
+      if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
+      return entry;
+    }
+    if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
+    const stat = decodePathStat(reply.payload);
+    const entry: CachedStatAt = { kind: "stat", stat };
+    if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
+    return entry;
+  }
+
+  private putStatCache(
+    scope: number | undefined,
+    key: string,
+    value: CachedStatAt,
+    epoch: number,
+  ): void {
+    if (epoch !== this.statCacheEpoch) this.clearEpochCaches(epoch);
+    this.statCache.set(scope, key, value);
+  }
+
+  private tryCachedProbe(
+    dirFd: number,
+    paths: readonly string[],
+    wantedStatus: number,
+    rooted: boolean,
+  ): number | undefined {
+    const scope = this.incarnations.get(dirFd);
+    for (let i = 0; i < paths.length; i++) {
+      const status = this.probeCache.get(scope, `${rooted ? 1 : 0}:${paths[i]!}`);
+      if (status === undefined) return undefined;
+      if (status === wantedStatus) return i;
+    }
+    return -1;
+  }
+
+  private storeProbeStatuses(
+    dirFd: number,
+    paths: readonly string[],
+    statuses: Uint8Array,
+    rooted: boolean,
+    epoch: number,
+  ): void {
+    if (epoch !== this.statCacheEpoch) this.clearEpochCaches(epoch);
+    const scope = this.incarnations.get(dirFd);
+    for (let i = 0; i < statuses.byteLength && i < paths.length; i++) {
+      const st = statuses[i]!;
+      if (st !== ProbeStatus.ERROR)
+        this.probeCache.set(scope, `${rooted ? 1 : 0}:${paths[i]!}`, st);
+    }
+  }
+
+  private collectAllEntries(fd: number): VfsDirectoryEntry[] {
+    const epoch = this.syncCacheEpoch();
+    const scope = this.incarnations.get(fd);
+    if (epoch !== NAMESPACE_EPOCH_DISABLED && scope !== undefined) {
+      const hit = this.readdirCache.get(scope);
+      if (hit && this.client.currentNamespaceEpoch === epoch) return hit;
+    }
+    const out: VfsDirectoryEntry[] = [];
+    let afterName: Uint8Array | undefined;
+    for (;;) {
+      const page = this.readDirPageRaw(fd, afterName, 256);
+      for (const entry of page.entries) out.push(entry);
+      if (!page.hasMore || page.entries.length === 0) break;
+      afterName = page.entries[page.entries.length - 1]!.name;
+    }
+    if (
+      scope !== undefined &&
+      epoch !== NAMESPACE_EPOCH_DISABLED &&
+      this.client.currentNamespaceEpoch === epoch
+    ) {
+      if (this.readdirCache.size >= MAX_READDIR_CACHE) this.readdirCache.clear();
+      this.readdirCache.set(scope, out);
+    }
+    return out;
+  }
+
+  private readDirPageRaw(
+    fd: number,
+    afterName: Uint8Array | undefined,
+    limit: number,
+  ): { readonly entries: readonly VfsDirectoryEntry[]; readonly hasMore: boolean } {
+    const payload = afterName ?? new Uint8Array(0);
+    const reply = this.client.invokeSync(
+      VfsOpcode.READDIR_FD,
+      0,
+      BigInt(fd),
+      BigInt(limit),
+      BigInt(payload.byteLength),
+      payload,
+    );
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    const hasMore = (reply.res & (1n << 32n)) !== 0n;
+    return { entries: decodeDirectoryEntries(reply.payload), hasMore };
+  }
+
+  private createLockAdapter(): FileLockSystem {
+    return {
+      flock: (handle, _ofdId, operation, control) => {
+        const fd = this.requireOpenFd(handle);
+        if (fd === null) return 8;
+        const mode = decodeFlockOp(operation);
+        if (!mode) return 28;
+        try {
+          this.client.flockSync(fd, mode, (operation & LOCK_NB) !== 0, control);
+          return 0;
+        } catch (err) {
+          return lockErrno(err);
+        }
+      },
+      setRangeLock: (handle, ofdId, _pid, range, blocking, control) => {
+        const fd = this.requireOpenFd(handle);
+        if (fd === null) return 8;
+        const type = decodeRangeLockType(range.type);
+        if (!type) return 28;
+        try {
+          this.client.fcntlLockSync(fd, {
+            style: ofdId ? "ofd" : "posix",
+            type,
+            start: BigInt(range.start),
+            length: BigInt(range.len),
+            wait: blocking,
+            ...(control ? { control } : {}),
+          });
+          return 0;
+        } catch (err) {
+          return lockErrno(err);
+        }
+      },
+      getRangeLock: (handle, ofdId, range): FileLockConflict | number => {
+        const fd = this.requireOpenFd(handle);
+        if (fd === null) return 8;
+        const type = decodeRangeLockType(range.type);
+        if (!type || type === "unlock") return 28;
+        const cmd = ofdId ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
+        const modeCode = type === "exclusive" ? 2 : 1;
+        const reply = this.client.invokeSync(
+          VfsOpcode.FCNTL_LOCK,
+          cmd | (modeCode << 8),
+          BigInt(fd),
+          BigInt(range.start),
+          BigInt(range.len),
+        );
+        if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
+        if (reply.res === 0n || reply.payload.byteLength < 24) {
+          return { type: F_UNLCK, pid: 0, start: range.start, len: range.len };
+        }
+        const v = new DataView(reply.payload.buffer, reply.payload.byteOffset, 24);
+        return {
+          type: v.getInt32(0, true) === 2 ? F_WRLCK : F_RDLCK,
+          pid: v.getInt32(4, true),
+          start: Number(v.getBigInt64(8, true)),
+          len: Number(v.getBigInt64(16, true)),
+        };
+      },
+      releaseOfd: () => {},
+      // POSIX close semantics: closing any descriptor drops the process's record locks on the
+      // inode, even when a WASI dup keeps the shared kernel descriptor open.
+      releasePosix: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind !== "open") return;
+        try {
+          this.client.fcntlLockSync(rec.fd, { style: "posix", type: "unlock" });
+        } catch {
+          // A closed lane or exited process has already released them in the kernel.
+        }
+      },
+    };
+  }
+
+  private createWatchAdapter(): WatchFileSystem {
+    const cells = new Int32Array(this.client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4);
+    const ctrl = this.client.view.ctrl;
+    const ownerEpoch = this.client.ownerEpoch;
+    const decoder = new TextDecoder();
+    return {
+      cells,
+      // Readiness runs between guest code; captured intrinsics keep a guest that replaced
+      // `Atomics.load` from faking or breaking revocation.
+      get revoked() {
+        return (
+          atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== ownerEpoch ||
+          atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST
+        );
+      },
+      open: (handle, recursive) => {
+        const fd = this.requireOpenFd(handle);
+        if (fd === null) throw new FilesystemError(8, "Invalid watch directory handle");
+        const reply = this.client.invokeSync(
+          VfsOpcode.WATCH_OPEN,
+          recursive ? 1 : 0,
+          BigInt(fd),
+          0n,
+          0n,
+        );
+        if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+        return Number(reply.res);
+      },
+      read: (id): WatchBatch => {
+        const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
+        if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+        const raw = JSON.parse(decoder.decode(reply.payload)) as {
+          readonly kind: "events" | "overflow" | "closed";
+          readonly events: readonly {
+            readonly type: "change" | "rename";
+            readonly id: string;
+            readonly name: string | null;
+          }[];
+        };
+        if (raw.kind === "overflow") return { kind: "overflow", events: [] };
+        if (raw.kind === "closed") return { kind: "closed", events: [] };
+        const events: WatchEvent[] = raw.events.map((e) => ({
+          type: e.type,
+          id: BigInt(e.id),
+          name: e.name,
+        }));
+        return { kind: "events", events };
+      },
+      close: (id) => {
+        this.client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);
+      },
+    };
+  }
+}

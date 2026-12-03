@@ -5,7 +5,7 @@ import { AGAIN, ERROR, OK, UNSUPPORTED } from "../browser/net/protocol.js";
 import { NetHost } from "../browser/net/host.js";
 import type { AttachedSocketScope } from "../browser/net/unix-paths.js";
 import type { SocketBinding } from "../core/filesystem.js";
-import type { FilesystemIdentity } from "../fs/protocol.js";
+import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { disposeLive, Guest, live, readEnd } from "./network-unix-support.js";
 
 const noFetch = async () => {
@@ -32,7 +32,8 @@ class FakeTree {
       bindSocketPath: async (_root: number, path: string, lease: number) => {
         this.onBind?.();
         await this.gate;
-        if (this.nodes.has(path)) return { error: 20 };
+        // The kernel's bind answers an occupied name with EADDRINUSE (3), as Linux does.
+        if (this.nodes.has(path)) return { error: 3 };
         const ino = this.next++;
         this.nodes.set(path, { kind: "socket", ino, lease });
         return { binding: { node: ino, parent: 0, ino, parentIno: rootIno }, name: path };
@@ -70,7 +71,7 @@ class FakeTree {
   }
 }
 
-const identity = {} as FilesystemIdentity;
+const identity = {} as VfsIdentity;
 afterEach(disposeLive);
 
 async function runtime(tree = new FakeTree()) {

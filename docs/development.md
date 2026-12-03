@@ -35,8 +35,8 @@ bun run size
 ```
 
 - `bun run quality` runs lint, format check, three TypeScript configurations, the landing site's type check, unused-code detection, duplicate detection and the probes that prove each gate fails when it should. [Quality gates](quality.md) lists what each one covers.
-- `bun run test` runs the unit tests. To run one file, pass its path: `bun test packages/waffle/tests/runtime-facade.test.ts`.
-- `bun run size` bundles `packages/waffle/core`, `packages/waffle/fs` and `packages/waffle/proc` and fails if `core` exceeds the gzip budget in `packages/waffle/tooling/runtime-size.ts`. It prints the three sizes in bytes.
+- `bun run test` runs the unit tests. To run one file, pass its path: `bun test packages/waffle/tests/runtime-ergonomics.test.ts`.
+- `bun run size` bundles `packages/waffle/core`, the VFS guest adapter, the OPFS I/O Worker, `packages/waffle/proc`, `workspaces.ts` and the preview service Worker. It fails if `core`, the guest adapter, the OPFS Worker or `workspaces.ts` exceeds its gzip budget in `packages/waffle/tooling/runtime-size.ts`, and prints each size in bytes.
 - `bun run --cwd packages/waffle format` rewrites files that `bun run format:check` rejects. The formatter covers every page in `docs/`, so run it after editing Markdown.
 - `bun run test:ci` checks which paths trigger which CI jobs.
 
@@ -62,23 +62,6 @@ Set `STORAGE_SCRATCH_ROOT` to a scratch directory before you run a storage suite
 
 [Run storage tests on iOS Safari](storage-browser-runner.md) covers the native command and local reporter failure controls. [Run process recycling tests on iOS Safari](process-recycling-browser-runner.md) covers the complete process command and its failure controls.
 
-### Run the complete filesystem transport command
-
-```sh
-FS_TRANSPORT_SCRATCH_ROOT=/absolute/scratch/root IOS_UDID=<exact-simulator-uuid> \
-  bun packages/waffle/tests/filesystem-transport-browser-runner.ts ios-safari --result /absolute/result.json
-```
-
-This runs the original ordinary command in one page-owned HostCase, with 60 rounds,
-concurrency 2, prestarted Workers, segment growth and the 8 MiB private-transfer check.
-The original operation deadlines and the 180-second command budget remain unchanged.
-The result includes actual Worker events and shared buffers passed to those Workers.
-`FS_TRANSPORT_ROUNDS` remains an explicit diagnostic override, not stock acceptance.
-The desktop command is unchanged. The separate historical `--old-source` negative control
-is not accepted by the native entry. Local adapter regressions run with
-`FS_TRANSPORT_BROWSER_CONTROLS=1 bun test packages/waffle/tests/page-runner/filesystem-transport-browser.test.ts`.
-Playwright controls do not establish iOS Safari acceptance.
-
 ### Run the complete notification command
 
 The notification runner keeps all nine original lifecycle scenarios in one page. Its stock
@@ -95,14 +78,14 @@ It retains the complete result before page retirement. Normal reporter controls 
 original assertion failures and copied results. Desktop controls do not establish native
 Safari acceptance.
 
-Identity-construction failures include a copied scalar `filesystemAllocation` snapshot in the
-existing host error text when the thrown object can be annotated. It records independent,
-inherited or supplied storage, the stage and root completion. An identity constructs no data
-segment. Identity and root ordinals count attempts in that bundled module instance;
-root ordinals exclude backend roots and supplied or inherited roots. They are not live-object
-counts or native-memory measurements. The original exception, cause and stack remain unchanged.
-
 [Host case queries and timeouts](host-case-query-timeouts.md) describes initial query binding and live body-relative deadlines for page-owned consumers.
+
+### Run the bootstrap arrival controls
+
+The no-guest bootstrap arrival controls run with
+`bun packages/waffle/tests/bootstrap-arrival-browser-runner.ts webkit` and in the serial portion
+of the CI runtime job. A held arrival response must settle before the native driver admits observation
+and the next navigation. Missing arrival and real transport failure remain startup failures.
 
 ### Run the complete compiled GPU async command
 
@@ -191,18 +174,16 @@ fallback. A failure stays blocking. Playwright WebKit proves only WebSocket and 
 Each case checks exact bytes, pending and terminal errors, half-close, helper and runtime disposal,
 client closure, and zero remaining relay admissions and target sockets.
 
-To prepare the same WebSocket fixture for a later actual Safari run, use the existing manual driver:
+Safari runs the same WebSocket relay profile through the complete network command's native entry
+on a separately qualified Darwin host:
 
 ```sh
-bun packages/waffle/tooling/workspace-safari-runner.ts --relay-prepare /work/tmp/waffle-relay-safari
-# Transfer the prepared directory to the Mac, then run there:
-bun /path/to/waffle-relay-safari/runner.mjs --relay-run /path/to/waffle-relay-safari
+NETWORK_SCRATCH_ROOT=/absolute/short/scratch IOS_UDID=<exact-simulator-uuid> \
+  bun packages/waffle/tests/network-browser-runner.ts ios-safari --result /absolute/network.json
 ```
 
-The portable directory includes the browser bundles and WASM fixtures. It needs Bun and enabled
-Safari WebDriver, not a repository install or native WebTransport peers. The driver owns its Safari
-session, local relay and target listeners. Remove the prepared directory after retaining the small report.
-Actual Safari, iPhone and deployed remote UDP acceptance remain separate checks.
+[The native entry](network-browser-runner.md#native-entry) lists its prerequisites and result files.
+Desktop Safari and deployed remote UDP acceptance remain separate checks.
 
 Reporter controls prepare their shared framework bootstrap once, then run Chromium and WebKit in separate serial commands. Each command keeps the existing ten-minute supervisor limit. An outer interruption fails the control even when an expected negative failure was already present.
 
@@ -228,7 +209,7 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 | Path                         | Holds                                                                                      |
 | ---------------------------- | ------------------------------------------------------------------------------------------ |
 | `packages/waffle/core/`      | WASI adapter, descriptors, open-file state, memory helpers.                                |
-| `packages/waffle/fs/`        | The filesystem service, storage backends, VFS modes, `WorkspaceVfs`.                       |
+| `packages/waffle/vfs/`       | The VFS kernel, its drivers (tmpfs, diskfs, procfs, devfs), guest lanes and kernel Worker. |
 | `packages/waffle/proc/`      | Process ABI, supervisor, jobs, signals, pipes, worker transports.                          |
 | `packages/waffle/browser/`   | `SharedFilesystem`, process broker, worker bootstrap. `browser/net/` has the network code. |
 | `packages/waffle/interrupt/` | The WebAssembly rewriter that inserts interruption checkpoints.                            |
@@ -262,62 +243,3 @@ The output contains `runtime/runtime-<version>.tgz`, `relay/relay-<version>.tgz`
 `runtime-release.json`. The receipt records the archive digests and the digest of each packed
 `package.json`, including its `gitHead` stamp. The runtime archive includes prepared Node
 modules, source and browser worker entries, network assets, and licenses.
-
-### Run the complete publication command
-
-The native entry runs the unchanged ordinary or workspace fixture through the same page host.
-The ordinary command retains all 15 ordered controls. Workspace retains its memory, persistent
-flush and reopen, writer handoff, cursor cancellation, owner close and independent read Worker.
-
-```sh
-STORAGE_SCRATCH_ROOT=/absolute/scratch/root IOS_UDID=<exact-simulator-uuid> \
-  bun packages/waffle/tests/publication-browser-runner.ts ios-safari --result /absolute/publication.json
-STORAGE_SCRATCH_ROOT=/absolute/scratch/root IOS_UDID=<exact-simulator-uuid> \
-  bun packages/waffle/tests/publication-browser-runner.ts --workspace ios-safari --result /absolute/workspace.json
-```
-
-Both modes keep the original 180-second command budget. Desktop dispatch is unchanged.
-Worker observation requires the supported Safari Inspector endpoint receipt. Each document,
-including every peer generation, owns its own observation. `HostCase` and `HostPeer` expose
-immutable Worker URLs, ordered `onWorker` creation and close replay, and exact-object
-`waitForWorkerClose` promises. URL-based fixture queries retain the original latest-creation
-lookup, including already-closed Workers. Playwright Firefox can report the original relative
-script URL. The host preserves that metadata rather than rewriting the original URL oracle.
-
-An intentional peer close revokes actions, closes the window and resolves after exact handle
-disappearance and exact document retirement from Safari listing removal or `Target.targetDestroyed`,
-or Playwright page `close`. This matches the original desktop `page.close()` boundary.
-Retirement emits no Worker `closed` event and settles no `waitForWorkerClose`. Each Worker wait
-resolves only from that Worker's `Worker.workerTerminated` or Playwright Worker `close`, including
-after retirement. At observation stop, still-unreported Workers reject with `WorkerCloseUnconfirmed`
-and are recorded as receipt-unconfirmed. Explicit fixture termination retains its strict per-Worker
-requirement. Reload still waits for every replaced-generation Worker. Browser close does not prove
-OS-thread joining, memory reclamation, lock release or database deletion. The original later
-resource checks remain required. Recovery remains a separate command.
-
-The complete cross-tab command shares its original host assertions with desktop. It retains
-all 26 ordered labels across persistent-owner, resident, workspace and cleanup controls,
-including every original loop and negative control. It uses the same 180-second command
-budget, supported peer pages and per-document Worker close observation.
-
-```sh
-STORAGE_SCRATCH_ROOT=/absolute/scratch/root IOS_UDID=<exact-simulator-uuid> \
-  bun packages/waffle/tests/publication-cross-tab-browser-runner.ts ios-safari --result /absolute/cross-tab.json
-bun packages/waffle/tests/publication-cross-tab-inventory.ts
-```
-
-The inventory command prints the complete ordered coverage map. The native cross-tab entry
-accepts the complete command only. The existing desktop focused selectors remain available.
-Local adapter and intentional wrong-byte controls run with `PUBLICATION_BROWSER_CONTROLS=1
-bun test packages/waffle/tests/page-runner/publication-cross-tab-browser.test.ts`. The adapter
-keeps concurrent evaluations inside one tracked page task and joins them before closing each
-peer. Its value transport preserves original bigint fields and copied byte arrays.
-
-Local adapter controls run with `PUBLICATION_BROWSER_CONTROLS=1 bun test
-packages/waffle/tests/page-runner/worker-lifecycle-browser.test.ts`. These controls and desktop
-publication results do not qualify actual iOS Safari.
-
-The no-guest bootstrap arrival controls run with
-`bun packages/waffle/tests/bootstrap-arrival-browser-runner.ts webkit` and in the serial portion
-of the CI runtime job. A held arrival response must settle before the native driver admits observation
-and the next navigation. Missing arrival and real transport failure remain startup failures.

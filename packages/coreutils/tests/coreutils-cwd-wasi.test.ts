@@ -169,12 +169,12 @@ async function createSymlink(
     session.runtime.filesystem.connect(session.runtime.filesystem.createIdentity()),
   );
   try {
-    const root: number = await files.asyncCall("preopen", ["/"]);
+    const root = files.preopen("/");
     files.retain(root);
     try {
-      const destination: unknown = await files.asyncCall("resolve", [root, linkPath.slice(1)]);
-      assert.ok(destination && typeof destination === "object");
-      const status: unknown = await files.asyncCall("symlink", [destination, target]);
+      const destination = files.resolve(root, linkPath.slice(1));
+      assert.ok(typeof destination === "object");
+      const status = files.symlink(destination, target);
       assert.equal(status, 0, `symlink failed for ${linkPath}`);
     } finally {
       files.release(root);
@@ -453,7 +453,7 @@ test("all 30 packed coreutils link shared waffle-command-cwd.o and honor launch 
     runtime = createRuntime({
       workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
     });
 

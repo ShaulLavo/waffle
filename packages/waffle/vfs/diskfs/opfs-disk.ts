@@ -104,6 +104,8 @@ export class OpfsExtentDisk implements ExtentDisk {
   private nextId = 1;
   private closed = false;
   private _faulted = false;
+  /** Terminal I/O-worker loss: every pending and later request rejects with it. */
+  private lost: Error | undefined;
 
   private constructor(
     port: MessagePort,
@@ -126,6 +128,25 @@ export class OpfsExtentDisk implements ExtentDisk {
       this.pending.delete(msg.id);
       entry.resolve(msg);
     };
+    this.port.onmessageerror = () => {
+      this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker sent an unreadable message"));
+    };
+    // Browsers that report a closed entangled port: the I/O worker or its port went away.
+    this.port.addEventListener("close", () => {
+      if (!this.closed) this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker port closed"));
+    });
+  }
+
+  /**
+   * Latch the loss of the OPFS I/O worker: reject every pending request and every later one,
+   * so no disk operation waits on a worker that can no longer answer.
+   */
+  fail(error: Error): void {
+    if (this.lost) return;
+    this.lost = error;
+    this._faulted = true;
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
   }
 
   get faulted(): boolean {
@@ -205,6 +226,59 @@ export class OpfsExtentDisk implements ExtentDisk {
     into.set(new Uint8Array(res.bytes), 0);
   }
 
+  async readBatch(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]> {
+    this.assertOpen();
+    if (addresses.length === 0) return [];
+    const res = await this.send({
+      id: 0,
+      incarnation: this.incarnation,
+      kind: "read-batch",
+      addresses: addresses.map((a) => ({ extent: a.extent, block: a.block })),
+    });
+    const expectedBytes = addresses.length * BLOCK_SIZE;
+    if (!res.bytes || res.bytes.byteLength !== expectedBytes) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Short OPFS batch block read");
+    }
+    const view = new Uint8Array(res.bytes);
+    const out: Uint8Array[] = [];
+    for (let i = 0; i < addresses.length; i++) {
+      out.push(view.slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE));
+    }
+    return out;
+  }
+
+  async readAhead(
+    address: BlockAddress,
+    maxBlocks: number,
+  ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]> {
+    this.assertOpen();
+    const res = await this.send({
+      id: 0,
+      incarnation: this.incarnation,
+      kind: "read-ahead",
+      extent: address.extent,
+      startBlock: address.block,
+      maxBlocks: Math.max(1, maxBlocks),
+    });
+    if (
+      !res.bytes ||
+      res.bytes.byteLength < BLOCK_SIZE ||
+      res.bytes.byteLength % BLOCK_SIZE !== 0
+    ) {
+      throw new CorruptDiskError("CORRUPT_DISK", "Short OPFS read-ahead");
+    }
+    const view = new Uint8Array(res.bytes);
+    const count = view.byteLength / BLOCK_SIZE;
+    const out: { readonly block: number; readonly bytes: Uint8Array }[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        block: address.block + i,
+        bytes: view.slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE),
+      });
+    }
+    return out;
+  }
+
   async write(address: BlockAddress, bytes: Uint8Array): Promise<void> {
     await this.writeBatch([{ address, bytes }]);
   }
@@ -212,15 +286,12 @@ export class OpfsExtentDisk implements ExtentDisk {
   async writeBatch(items: readonly ExtentWriteBatchItem[]): Promise<void> {
     this.assertWritable();
     if (items.length === 0) return;
-    const wireItems = items.map((item) => {
-      const copy = new Uint8Array(item.bytes);
-      return { extent: item.address.extent, block: item.address.block, bytes: copy.buffer };
-    });
-    const transfer = wireItems.map((i) => i.bytes);
-    await this.send(
-      { id: 0, incarnation: this.incarnation, kind: "write-batch", items: wireItems },
-      transfer,
+    const sorted = items.toSorted(
+      (a, b) => a.address.extent - b.address.extent || a.address.block - b.address.block,
     );
+    const runs = coalesceWriteRuns(sorted);
+    const transfer = runs.map((r) => r.bytes);
+    await this.send({ id: 0, incarnation: this.incarnation, kind: "write-runs", runs }, transfer);
   }
 
   async readMeta(slot: 0 | 1, into: Uint8Array): Promise<void> {
@@ -278,10 +349,16 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "reclaim-extent", extent });
   }
 
+  /** Close the volume. A failed close (or an earlier worker loss) rejects after cleanup. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).catch(() => {});
+    const failure: unknown =
+      this.lost ??
+      (await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      ));
     for (const [id, entry] of this.pending) {
       this.pending.delete(id);
       entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
@@ -289,9 +366,11 @@ export class OpfsExtentDisk implements ExtentDisk {
     this.port.close();
     this.extraHandleBudget?.release(this.reservedHandles);
     this.runtimeHandleBudget.release(this.reservedHandles);
+    if (failure) throw failure;
   }
 
   private assertOpen(): void {
+    if (this.lost) throw this.lost;
     if (this.closed) throw new VfsErrnoError(Errno.EIO, "OPFS disk is closed");
   }
 
@@ -310,6 +389,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     req: OpfsIoRequest,
     transfer: Transferable[] = [],
   ): Promise<Extract<OpfsIoResponse, { ok: true }>> {
+    if (this.lost) throw this.lost;
     const id = this.nextId++;
     const payload = { ...req, id } as OpfsIoRequest;
     const response = await new Promise<OpfsIoResponse>((resolve, reject) => {
@@ -325,4 +405,39 @@ export class OpfsExtentDisk implements ExtentDisk {
     }
     return response;
   }
+}
+
+const MAX_WRITE_RUN_BLOCKS = 256; // 1 MiB max per contiguous OPFS write run
+
+function coalesceWriteRuns(
+  sorted: readonly ExtentWriteBatchItem[],
+): { readonly extent: number; readonly startBlock: number; readonly bytes: ArrayBuffer }[] {
+  const runs: {
+    readonly extent: number;
+    readonly startBlock: number;
+    readonly bytes: ArrayBuffer;
+  }[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    const first = sorted[i]!;
+    const extent = first.address.extent;
+    const startBlock = first.address.block;
+    let end = i + 1;
+    while (
+      end < sorted.length &&
+      end - i < MAX_WRITE_RUN_BLOCKS &&
+      sorted[end]!.address.extent === extent &&
+      sorted[end]!.address.block === startBlock + (end - i)
+    ) {
+      end++;
+    }
+    const count = end - i;
+    const buf = new Uint8Array(count * BLOCK_SIZE);
+    for (let j = 0; j < count; j++) {
+      buf.set(sorted[i + j]!.bytes, j * BLOCK_SIZE);
+    }
+    runs.push({ extent, startBlock, bytes: buf.buffer });
+    i = end;
+  }
+  return runs;
 }

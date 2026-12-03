@@ -1,5 +1,7 @@
 # Private staged storage candidate
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 This unit tests durable groups against the real IndexedDB adapter. It does not
 make SAFE available. `getVfsDescriptor("safe")` still throws `UNSUPPORTED_VFS`,
 and FAST keeps its existing memory acknowledgement and persistence interfaces.

@@ -1,6 +1,6 @@
 import { objectHasOwn, objectKeys, RangeErrorConstructor } from "./intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
-import { FilesystemError } from "../fs/protocol.ts";
+import { FilesystemError } from "../core/filesystem.js";
 import { ProcessError, type ProcessExit } from "./types.ts";
 
 import { failures, type StartFailure } from "./start-errno.ts";

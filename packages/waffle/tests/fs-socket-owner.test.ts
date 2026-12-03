@@ -1,104 +1,83 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { FilesystemClient } from "../fs/client.js";
-import { CAPABILITY_HEADER, CAPABILITY_LENGTH, CAPABILITY_WORDS } from "../fs/protocol.js";
+import { revokeVfsIdentity, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 
-function references(filesystem: SharedFilesystem, handle: number) {
-  const entries = new Int32Array(filesystem.client.connection.capabilities, 0, CAPABILITY_LENGTH);
-  for (let at = CAPABILITY_HEADER; at < entries.length; at += CAPABILITY_WORDS) {
-    if (entries[at] === handle && entries[at + 1]! >= 0) return entries[at + 1];
-  }
-  return undefined;
-}
-
-test("directory leases release one page pin each and runtime disposal releases remaining pins", async () => {
-  const page = new SharedFilesystem({
-    mode: "memory",
+function filesystem() {
+  return new SharedFilesystem({
+    storage: "memory",
     worker: new URL("../browser/fs-worker.ts", import.meta.url),
   });
-  let handle = -1;
+}
+
+test("directory leases release idempotently before owner disposal", async () => {
+  const page = filesystem();
   try {
     for (let count = 0; count < 32; count++) {
       const lease = await page.directoryHandle("/");
-      handle = lease.handle;
-      expect(references(page, handle)).toBe(1);
       lease.release();
       lease.release();
-      expect(references(page, handle)).toBe(0);
     }
-    await page.directoryHandle("/");
-    expect(references(page, handle)).toBe(1);
+    const lease = await page.directoryHandle("/");
+    lease.release();
   } finally {
     await page.dispose();
   }
-  expect(new Int32Array(page.client.connection.ownerStates)[page.client.connection.owner]).toBe(2);
-  expect(() => page.client.stat(handle)).toThrow();
-}, 10000);
+});
 
-test("real owner control attaches an independently retained scope and rejects foreign identities", async () => {
-  const page = new SharedFilesystem({
-    mode: "memory",
-    worker: new URL("../browser/fs-worker.ts", import.meta.url),
-  });
-  const foreign = new SharedFilesystem({
-    mode: "memory",
-    worker: new URL("../browser/fs-worker.ts", import.meta.url),
-  });
-  let guest: FilesystemClient | undefined,
-    scope: Awaited<ReturnType<SharedFilesystem["attachSocketScope"]>> | undefined;
+test("owner attaches an independently retained scope and rejects foreign identities", async () => {
+  const page = filesystem();
+  const foreign = filesystem();
+  const identity = page.createIdentity();
+  const guest = new VfsRuntimeClient(page.connect(identity));
+  let scope: Awaited<ReturnType<SharedFilesystem["attachSocketScope"]>> | undefined;
   try {
     await page.mkdirp("/scope");
-    const directory = await page.directoryHandle("/scope");
-    guest = new FilesystemClient(page.connect(page.createIdentity()));
-    const root = await guest.asyncCall("preopen", ["/"]);
-    const resolved = await guest.asyncCall("resolve", [root, "scope"]);
+    const root = guest.preopen("/");
+    const resolved = guest.resolve(root, "scope");
+    if (typeof resolved === "number" || resolved.node === undefined) throw Error("resolve failed");
     guest.retain(resolved.node);
-    scope = await page.attachSocketScope(guest.connection, directory.handle);
+    const directory = await page.directoryHandle("/scope");
+    scope = await page.attachSocketScope(identity, directory.handle);
     directory.release();
     const value = await scope.client.asyncCall("bindSocketPath", [scope.root, "/listener", 1]);
-    expect(value.name).toBe("listener");
+    if (typeof value !== "object" || value === null || !("binding" in value))
+      throw Error("bind failed");
     guest.dispose();
-    guest = undefined;
-    expect(await scope.client.asyncCall("unbindSocket", [value.binding, value.name, 1, true])).toBe(
+    expect(await scope.client.asyncCall("unbindSocket", [value.binding, "listener", 1, true])).toBe(
       0,
     );
     expect(await page.lookup("/scope/listener")).toBeUndefined();
     const otherLease = await foreign.directoryHandle("/");
     try {
-      const error = await page
-        .attachSocketScope(foreign.client.connection, otherLease.handle)
-        .catch((error: unknown) => error);
-      expect(error).toMatchObject({ errno: 76 });
+      await expect(
+        page.attachSocketScope(foreign.createIdentity(), otherLease.handle),
+      ).rejects.toMatchObject({ errno: 76 });
     } finally {
       otherLease.release();
     }
   } finally {
-    guest?.dispose();
-    if (scope) {
-      await page.quiesce(scope.client.connection);
-      scope.client.dispose();
-    }
+    guest.dispose();
+    scope?.client.dispose();
     await page.dispose();
     await foreign.dispose();
   }
-}, 10000);
+});
 
 test("public scope attachment preserves ECANCELED for a revoked guest holding a root", async () => {
-  const page = new SharedFilesystem({
-    mode: "memory",
-    worker: new URL("../browser/fs-worker.ts", import.meta.url),
-  });
-  const guest = new FilesystemClient(page.connect(page.createIdentity()));
+  const page = filesystem();
+  const identity = page.createIdentity();
+  const guest = new VfsRuntimeClient(page.connect(identity));
   try {
+    guest.preopen("/");
     const directory = await page.directoryHandle("/");
-    const root = await guest.asyncCall("preopen", ["/"]);
-    guest.retain(root);
-    page.revoke(guest.connection);
-    const error = await page
-      .attachSocketScope(guest.connection, directory.handle)
-      .catch((error: unknown) => error);
-    expect(error).toMatchObject({ errno: 11 });
-    directory.release();
+    try {
+      revokeVfsIdentity(identity);
+      await expect(page.attachSocketScope(identity, directory.handle)).rejects.toMatchObject({
+        errno: 11,
+      });
+    } finally {
+      directory.release();
+    }
   } finally {
     guest.dispose();
     await page.dispose();

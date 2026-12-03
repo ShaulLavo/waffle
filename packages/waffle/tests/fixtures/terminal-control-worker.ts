@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { pauseInputAcquisition, pauseInputRelease } from "./terminal-input-pause.js";
 import type { TerminalContext, TerminalTurn } from "../../browser/runtime-terminals.js";
 import type { WorkerProcessTransport, WorkerProcessMessage } from "../../proc/worker-client.js";
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 
 export interface TerminalControlWorkerData {
   role: "holder" | "parent" | "child";
@@ -11,7 +11,7 @@ export interface TerminalControlWorkerData {
   input: SharedArrayBuffer;
   flags: SharedArrayBuffer;
   count?: number;
-  childFilesystem?: FilesystemIdentity;
+  childFilesystem?: VfsIdentity;
   inputPause?: boolean;
   inputReleasePause?: boolean;
   readOnlyPause?: boolean;
@@ -42,8 +42,8 @@ const { attachTerminal, createTerminalInputPolicy } =
 const { WorkerProcessClient } = await import("../../proc/worker-client.js");
 const { DescriptorTable } = await import("../../core/descriptors.js");
 const { ProcessABI } = await import("../../proc/abi.js");
-const { MemFS } = await import("../../fs/memory.js");
-const { createFilesystemIdentity } = await import("../../fs/protocol.js");
+const { noFilesystem } = await import("./no-filesystem.js");
+const { createTestIdentity } = await import("./vfs-test-identity.js");
 const descriptors = new DescriptorTable();
 const postMessage = (message: WorkerProcessMessage) => port.postMessage(message);
 const client = new WorkerProcessClient({
@@ -61,7 +61,7 @@ const client = new WorkerProcessClient({
   postMessage,
   prepareSpawn: () => ({
     data: {
-      filesystem: createFilesystemIdentity(data.childFilesystem),
+      filesystem: createTestIdentity(data.childFilesystem),
       terminalContext: data.context,
       terminalInput: data.input,
     },
@@ -127,7 +127,7 @@ try {
       processIdentity: client.processIdentity,
       memory,
       descriptors,
-      fs: new MemFS(),
+      fs: noFilesystem(),
       pid: client.pid,
       service: client,
       signals: client.signals,

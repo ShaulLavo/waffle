@@ -2,7 +2,8 @@ import { expect, spyOn, test } from "bun:test";
 import { bootstrap, RuntimeWorkerSignal } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WasiExit } from "../core/index.js";
-import { createFilesystemConnection, revokeFilesystem, sharedRevoked } from "../fs/index.js";
+import { isVfsIdentityRevoked, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
+import { createTestConnection } from "./fixtures/vfs-test-identity.js";
 import { ProcessSignalExit } from "../proc/abi.js";
 import { TaggedCells } from "../proc/control.js";
 import { collectDirectoryProcess, confirmDirectoryProcess } from "../proc/directory.js";
@@ -61,11 +62,11 @@ function childFixture() {
 
 async function observeDefaultSignal(
   transport: WorkerProcessTransport,
-  beforeSignal: (connection: ReturnType<typeof createFilesystemConnection>) => void = () => {},
+  beforeSignal: (connection: ReturnType<typeof createTestConnection>) => void = () => {},
   postMessage: import("../browser/worker.js").RuntimeWorkerHost["postMessage"] = () => {},
   options: { checkActiveOnly?: boolean; adapterSignal?: boolean; recheck?: boolean } = {},
 ) {
-  const connection = createFilesystemConnection();
+  const connection = createTestConnection();
   const messages: import("../browser/worker.js").RuntimeWorkerMessage[] = [];
   let observed: unknown;
   let rechecked: unknown;
@@ -112,7 +113,7 @@ async function observeDefaultSignal(
     ).catch((error: unknown) => {
       if (error !== observed) throw error;
     });
-    return { observed, rechecked, messages, revoked: sharedRevoked(connection.client)() };
+    return { observed, rechecked, messages, revoked: isVfsIdentityRevoked(connection.client) };
   } finally {
     connection.client.port.close();
     connection.server.port.close();
@@ -286,7 +287,7 @@ for (const claimed of [
     const fixture = childFixture();
     const state = workerProcessState(fixture.transport);
     // Armed once the guest runs, so only checkActive's revocation/abort check is intercepted.
-    let armed: ReturnType<typeof createFilesystemConnection> | undefined;
+    let armed: ReturnType<typeof createTestConnection> | undefined;
     let killed = false;
     const abortedDesc = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")!;
     Object.defineProperty(AbortSignal.prototype, "aborted", {
@@ -295,7 +296,7 @@ for (const claimed of [
         if (armed && !killed) {
           killed = true;
           claimOutcome(state.signals.outcome, claimed);
-          revokeFilesystem(armed.client);
+          revokeVfsIdentity(armed.client);
           return true;
         }
         return abortedDesc.get!.call(this);

@@ -1,6 +1,5 @@
 import { allocateSharedControl } from "../memory/allocator.ts";
 import {
-  atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
@@ -9,12 +8,11 @@ import {
   Int32ArrayConstructor,
   reflectApply,
   typedArrayBuffer,
-  typedArrayLength,
 } from "../proc/intrinsics/core.ts";
 import type { Resource } from "./descriptors.js";
 import { FilesystemError, type FileSystem } from "./filesystem.js";
 import { FilesystemSection, isRevoked } from "./filesystem-section.js";
-import type { FilesystemIdentity } from "../fs/protocol.js";
+import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
 const atomicsOr = Atomics.or;
 const atomicsAnd = Atomics.and;
@@ -112,14 +110,6 @@ function sharedOfdId(shared: SharedOfdCells, sessionOwner: number): string {
   return formatOfdId(winner.owner, winner.seq);
 }
 
-export interface SharedOfdMetadata {
-  readonly id: string;
-  readonly originOwner: number;
-  readonly locked: boolean;
-  readonly originClosed: boolean;
-  readonly pendingTransfers: number;
-}
-
 /** Return (and lazily assign) the open-file-description lock ID for a file or directory resource. */
 export function resourceOfdId(resource: LockableResource, sessionOwner = 0): string {
   const shared = getSharedOfd(resource);
@@ -180,29 +170,6 @@ export function releaseOriginOfd(fs: FileSystem, resource: LockableResource): vo
   const lock = resourceOfdLockState(resource);
   if (lock) fs.locks?.releaseOfd(resource.handle, lock.id, lock.inFlight);
   fs.release(resource.handle);
-}
-
-/** Record an in-flight exported reservation referencing this shared OFD buffer. */
-export function retainSharedOfdTransfer(buffer: SharedArrayBuffer): void {
-  const cells = new Int32ArrayConstructor(buffer);
-  atomicsAdd(cells, 6, 1);
-}
-
-/** Read shared OFD identity and flags from a promoted open-file control block. */
-export function readSharedOfdBuffer(buffer: SharedArrayBuffer): SharedOfdMetadata | undefined {
-  const cells = new Int32ArrayConstructor(buffer);
-  if (typedArrayLength(cells) < 8) return undefined;
-  const idPair = new BigUint64ArrayConstructor(buffer, 16, 1);
-  const pair = unpackOfdPair(atomicsLoad(idPair, 0));
-  if (!pair) return undefined;
-  const flags = atomicsLoad(cells, 7);
-  return {
-    id: formatOfdId(pair.owner, pair.seq),
-    originOwner: pair.owner,
-    locked: (flags & OFD_FLAG_LOCKED) !== 0,
-    originClosed: (flags & OFD_FLAG_ORIGIN_CLOSED) !== 0,
-    pendingTransfers: atomicsLoad(cells, 6),
-  };
 }
 
 /** Promote a directory description so inherited copies share one OFD identity and lock lifetime. */
@@ -324,10 +291,7 @@ export function claimFileOffset(resource: FileResource, holdSection = false): Of
 /** Claim a shared file offset when the description is shared; undefined for local descriptions.
  * When `holdSection` is true, keeps the filesystem section entered until `lease.release()` so
  * quiescence waits for the leased operation to settle before reaping the owner. */
-export function tryClaimFileOffset(
-  resource: FileResource,
-  holdSection = false,
-): OffsetClaim | undefined {
+function tryClaimFileOffset(resource: FileResource, holdSection = false): OffsetClaim | undefined {
   const state = getSharedOffset(resource);
   if (!state) return undefined;
   const { cells, ownerStates, identity, section } = state;

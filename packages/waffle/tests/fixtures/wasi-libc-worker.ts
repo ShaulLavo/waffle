@@ -1,12 +1,12 @@
 import { Wasi } from "../../core/wasi.js";
-import { FilesystemClient, type FilesystemConnection } from "../../fs/index.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 
 const decoder = new TextDecoder();
 
 self.onmessage = ({
   data,
-}: MessageEvent<{ connection: FilesystemConnection; module: WebAssembly.Module }>) => {
-  const fs = new FilesystemClient(data.connection);
+}: MessageEvent<{ connection: VfsConnection; module: WebAssembly.Module }>) => {
+  const fs = new VfsRuntimeClient(data.connection);
   const memory = new WebAssembly.Memory({ initial: 4, maximum: 256 });
   const output: string[] = [];
   const wasi = new Wasi({

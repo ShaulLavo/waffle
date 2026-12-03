@@ -88,7 +88,7 @@ async function metadataOnly(
     const owner = createRuntime({
       workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
       programs: {
         launcher: () => {

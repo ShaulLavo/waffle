@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { link, runtimeFsGuest } from "./fixtures/runtime-fs-guest.js";
-import { openVfsBackend, VFS_BACKEND_KINDS } from "./fixtures/vfs-backends.js";
+
+const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -83,26 +84,24 @@ describe("MemFS.realpath", () => {
   });
 });
 
-describe.each(VFS_BACKEND_KINDS)("realpath through the filesystem client (%s)", (kind) => {
-  test("answers in one request with the backend's tree", async () => {
-    const env = await openVfsBackend(kind);
+describe.each(VFS_BACKEND_KINDS)("realpath through VfsWasiFileSystem (%s)", (kind) => {
+  test("answers in one request with the backend's tree", () => {
+    const fs = new MemFS({ backend: kind });
     try {
-      await env.client.asyncCall("mkdirp", ["/real/dir"]);
-      await env.client.asyncCall(
-        "writeFile",
-        ["/real/dir/file.txt", false, false],
-        encoder.encode("x"),
+      fs.mkdirp("/real/dir");
+      fs.writeFile("/real/dir/file.txt", "x");
+      fs.mkdirp("/home/user/node_modules");
+      const root = fs.preopen("/");
+      const at = fs.resolve(root, "home/user/node_modules/pkg", false);
+      if (typeof at === "number") throw new Error(`resolve failed: ${at}`);
+      expect(fs.symlink(at, "../../../real/dir")).toBe(0);
+      expect(fs.realpath(root, "home/user/node_modules/pkg/file.txt", true)).toBe(
+        "/real/dir/file.txt",
       );
-      await env.client.asyncCall("mkdirp", ["/home/user/node_modules"]);
-      const root: number = await env.client.asyncCall("preopen", ["/"]);
-      const at = await env.client.asyncCall("resolve", [root, "home/user/node_modules/pkg", false]);
-      expect(await env.client.asyncCall("symlink", [at, "../../../real/dir"])).toBe(0);
-      const realpath = (path: string) => env.client.asyncCall("realpath", [root, path, true]);
-      expect(await realpath("home/user/node_modules/pkg/file.txt")).toBe("/real/dir/file.txt");
-      expect(await realpath("home/user/node_modules/pkg/missing")).toBe(44);
-      expect(await realpath("real/dir/file.txt/x")).toBe(54);
+      expect(fs.realpath(root, "home/user/node_modules/pkg/missing", true)).toBe(44);
+      expect(fs.realpath(root, "real/dir/file.txt/x", true)).toBe(54);
     } finally {
-      await env.close();
+      fs.close();
     }
   });
 });

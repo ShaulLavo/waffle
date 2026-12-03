@@ -1,0 +1,403 @@
+import {
+  FilesystemError,
+  type FileHandle,
+  type FileStat,
+  type WatchBatch,
+} from "../core/filesystem.js";
+import { isRevoked } from "../core/filesystem-section.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { VfsGuestClient } from "./transport/guest-client.js";
+import {
+  DoorbellState,
+  ERRNO_OWNER_LOST,
+  LANE_TOTAL_BYTES,
+  LaneState,
+  NAMESPACE_EPOCH_DISABLED,
+  WORD_DOORBELL_STATE,
+  WORD_ERRNO,
+  WORD_NAMESPACE_EPOCH,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+  wakeLaneWaiters,
+  wakeWatchWaiters,
+} from "./transport/lane-layout.js";
+import { ROOT_CALLER, type CallerContext } from "./types.js";
+import { VfsWasiFileSystem } from "./wasi/adapter.js";
+import { posixToWasiErrno } from "./wasi/errno-map.js";
+import { UnsupportedFormatError } from "./worker/protocol.js";
+
+export { UnsupportedFormatError };
+
+export const VFS_LANE_BYTES = LANE_TOTAL_BYTES;
+export const VFS_PAGE_BYTES = 4096;
+
+export type VfsErrorCode =
+  | "INVALID_VFS_SETTINGS"
+  | "STORAGE_UNAVAILABLE"
+  | "WORKSPACE_BUSY"
+  | "UNSUPPORTED_FORMAT"
+  | "OWNER_LOST"
+  | "IO_ERROR";
+
+export class VfsError extends Error {
+  override readonly name = "VfsError";
+  constructor(
+    readonly code: VfsErrorCode,
+    readonly vfs: string,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
+export class FileSizeLimitError extends Error {
+  override readonly name = "FileSizeLimitError";
+  readonly code = "FILE_SIZE_LIMIT_EXCEEDED" as const;
+  constructor(
+    readonly path: string,
+    readonly size: number,
+    readonly maxBytes: number,
+  ) {
+    super(`File ${path} (${size} bytes) exceeds limit (${maxBytes} bytes)`);
+  }
+}
+
+export interface ReadFileOptions {
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+}
+
+export type WriteFileMode = "replace" | "exclusive" | "create";
+
+export interface WriteFileOptions {
+  readonly mode?: WriteFileMode;
+  readonly exclusive?: boolean;
+  readonly durable?: boolean;
+}
+
+export interface DurableWriteReceipt {
+  readonly path: string;
+  readonly durable: true;
+}
+
+export class DurableWriteError extends Error {
+  override readonly name = "DurableWriteError";
+  constructor(
+    readonly path: string,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
+export type RuntimeStartupStage =
+  | "opening"
+  | "lock-acquired"
+  | "storage-ready"
+  | "ready"
+  | "failed";
+
+export type RuntimeStartupObserver = (stage: RuntimeStartupStage, detail?: unknown) => void;
+
+export interface VfsDescriptor {
+  readonly implementation: string;
+  readonly persistent: boolean;
+  readonly storage: "opfs" | "indexeddb" | "memory";
+}
+
+/**
+ * Shared process-scoped filesystem identity carried across page and worker boundaries.
+ * Replaces legacy `FilesystemIdentity` with a single 68 KiB fixed SAB lane + revocation cell.
+ */
+export interface VfsIdentity {
+  readonly owner: number;
+  readonly posixOwner: number;
+  readonly laneId: number;
+  readonly pid: number;
+  readonly ownerEpoch: number;
+  readonly sab: SharedArrayBuffer;
+  readonly ownerStates: SharedArrayBuffer;
+  readonly sections: SharedArrayBuffer;
+  readonly revocations: readonly SharedArrayBuffer[];
+  readonly allocator: SharedArrayBuffer;
+  readonly caller: CallerContext;
+  readonly machineId?: string;
+}
+
+/**
+ * Connected guest worker filesystem capability carrying the transferred doorbell `MessagePort`.
+ * Replaces legacy `FilesystemConnection`. Note: `port` is transferred by `worker-image.ts`.
+ */
+export interface VfsConnection extends VfsIdentity {
+  readonly port: MessagePort;
+}
+
+export const VFS_OWNER_STATE_SLOTS = 4096;
+
+/** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
+export type LaneAllocator = () => SharedArrayBuffer;
+
+function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
+  const sab = allocateLane ? allocateLane() : new SharedArrayBuffer(LANE_TOTAL_BYTES);
+  if (sab.byteLength !== LANE_TOTAL_BYTES) throw new RangeError("VFS lane has the wrong size");
+  const ctrl = new Int32Array(sab, 0, 64);
+  Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
+  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
+  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  return sab;
+}
+
+/** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
+export function createIdentityAllocator(): SharedArrayBuffer {
+  const sab = new SharedArrayBuffer(8);
+  const view = new Int32Array(sab);
+  Atomics.store(view, 0, 1); // next laneId
+  Atomics.store(view, 1, 2); // next pid (pid 1 = host root)
+  return sab;
+}
+
+/** Allocate the shared owner-state table (1 word per owner slot) for one `SharedFilesystem`. */
+export function createOwnerStatesBuffer(): SharedArrayBuffer {
+  return new SharedArrayBuffer(VFS_OWNER_STATE_SLOTS * 4);
+}
+
+/** Synchronously allocate a new `VfsIdentity` (safe from both page and guest workers). */
+export function allocateVfsIdentity(options: {
+  readonly allocator: SharedArrayBuffer;
+  readonly ownerEpoch: number;
+  readonly rootRevocation: SharedArrayBuffer;
+  readonly ownerStates?: SharedArrayBuffer;
+  readonly posixOwner?: number;
+  readonly machineId?: string;
+  readonly caller?: Partial<CallerContext>;
+  /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
+  readonly allocateLane?: LaneAllocator;
+}): VfsIdentity {
+  // Allocate before taking ids, so a refused reservation consumes nothing.
+  const sab = initializeLane(options.allocateLane, options.ownerEpoch);
+  const counter = new Int32Array(options.allocator);
+  const laneId = Atomics.add(counter, 0, 1);
+  const pid = Atomics.add(counter, 1, 1);
+  const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
+  const posixOwner = options.posixOwner ?? pid;
+  const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
+  Atomics.store(new Int32Array(ownerStates), owner, 1);
+  const sections = new SharedArrayBuffer(4);
+  const ownRevocation = new SharedArrayBuffer(4);
+  const caller: CallerContext = {
+    uid: options.caller?.uid ?? ROOT_CALLER.uid,
+    gid: options.caller?.gid ?? ROOT_CALLER.gid,
+    groups: options.caller?.groups ? Array.from(options.caller.groups) : [],
+    pid,
+    umask: options.caller?.umask ?? ROOT_CALLER.umask,
+  };
+  return {
+    owner,
+    posixOwner,
+    laneId,
+    pid,
+    ownerEpoch: options.ownerEpoch,
+    sab,
+    ownerStates,
+    sections,
+    revocations: [options.rootRevocation, ownRevocation],
+    allocator: options.allocator,
+    caller,
+    ...(options.machineId !== undefined ? { machineId: options.machineId } : {}),
+  };
+}
+
+/**
+ * Create a child `VfsIdentity` synchronously inside a guest worker (for spawn/exec). A guest
+ * passes its broker-reserved shared control allocator as `allocateLane`, so the child's lane is
+ * charged against the control grant the runtime ledger admitted for this process.
+ */
+export function createProcessVfsIdentity(
+  parent: VfsIdentity,
+  posixOwner?: number,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
+  return allocateVfsIdentity({
+    ...(allocateLane ? { allocateLane } : {}),
+    allocator: parent.allocator,
+    ownerEpoch: parent.ownerEpoch,
+    rootRevocation: parent.revocations[0]!,
+    ownerStates: parent.ownerStates,
+    ...(posixOwner !== undefined ? { posixOwner } : {}),
+    ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
+    caller: parent.caller,
+  });
+}
+
+/** Create a sibling VFS lane identity for another thread in the same process (`pid`). */
+export function createSiblingVfsIdentity(
+  parent: VfsIdentity,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
+  const sab = initializeLane(allocateLane, parent.ownerEpoch);
+  const counter = new Int32Array(parent.allocator);
+  const laneId = Atomics.add(counter, 0, 1);
+  return {
+    owner: parent.owner,
+    posixOwner: parent.posixOwner,
+    laneId,
+    pid: parent.pid,
+    ownerEpoch: parent.ownerEpoch,
+    sab,
+    ownerStates: parent.ownerStates,
+    sections: parent.sections,
+    revocations: parent.revocations,
+    allocator: parent.allocator,
+    caller: parent.caller,
+    ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
+  };
+}
+
+/** Mark one lane SAB as owner-lost and wake waiters without revoking sibling lanes. */
+export function wakeVfsLaneLost(identity: Pick<VfsIdentity, "sab">): void {
+  const ctrl = new Int32Array(identity.sab, 0, 64);
+  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
+  Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
+  Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
+  wakeLaneWaiters(ctrl);
+  wakeWatchWaiters(ctrl);
+}
+
+/** Check whether a `VfsIdentity` has been revoked or its owner epoch terminated. */
+export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
+  return isRevoked(identity);
+}
+
+/** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
+export function revokeVfsIdentity(identity: VfsIdentity): void {
+  const ownRevocation = identity.revocations[identity.revocations.length - 1];
+  if (ownRevocation) {
+    Atomics.store(new Int32Array(ownRevocation), 0, 1);
+  }
+  const states = new Int32Array(identity.ownerStates);
+  if (identity.owner < states.length) {
+    Atomics.store(states, identity.owner, 2);
+  }
+  wakeVfsLaneLost(identity);
+}
+
+/** Revoke and mark the identity proven dead: a stopped worker can leave a section unfinished. */
+export function reapVfsIdentity(identity: VfsIdentity): void {
+  revokeVfsIdentity(identity);
+  const ownRevocation = identity.revocations[identity.revocations.length - 1];
+  if (ownRevocation) Atomics.store(new Int32Array(ownRevocation), 0, 2);
+  Atomics.notify(new Int32Array(identity.sections), 0);
+}
+
+/**
+ * Revoke, then wait without blocking the caller's event loop until every admitted
+ * `FilesystemSection` of this identity has exited, or the identity is reaped. Resolving proves
+ * the identity cannot touch shared filesystem state again even if its worker is still alive.
+ * Descendants have their own sections; their controllers quiesce each identity separately.
+ */
+export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void> {
+  revokeVfsIdentity(identity);
+  const cells = new Int32Array(identity.sections);
+  const ownRevocation = identity.revocations[identity.revocations.length - 1];
+  const revocation = ownRevocation ? new Int32Array(ownRevocation) : undefined;
+  const reaped = () => revocation !== undefined && Atomics.load(revocation, 0) === 2;
+  for (;;) {
+    const observed = Atomics.load(cells, 0);
+    if (!observed || reaped()) return;
+    const waiting = (
+      Atomics as typeof Atomics & {
+        waitAsync(
+          array: Int32Array,
+          index: number,
+          value: number,
+        ): { async: boolean; value: string | Promise<string> };
+      }
+    ).waitAsync(cells, 0, observed);
+    // A reap may notify between the check and registration without changing an abandoned
+    // count. Recheck after registration and release that waiter too.
+    if (reaped()) {
+      Atomics.notify(cells, 0);
+      return;
+    }
+    if (waiting.async) await waiting.value;
+  }
+}
+
+/** Convert any thrown error into a positive WASI Preview1 errno code. */
+export function fsErrno(error: unknown): number {
+  if (error instanceof FilesystemError) return error.errno;
+  if (isVfsErrnoError(error)) return posixToWasiErrno(error.errno);
+  if (error instanceof VfsErrnoError) return posixToWasiErrno(error.errno);
+  return 29; // WASI EIO
+}
+
+export function getVfsDescriptor(
+  storage: "opfs" | "indexeddb" | "memory" = "memory",
+): VfsDescriptor {
+  return Object.freeze({
+    implementation: `waffle-vfs-${storage}`,
+    persistent: storage !== "memory",
+    storage,
+  });
+}
+
+/**
+ * Guest-worker runtime client wrapping `VfsGuestClient` + `VfsWasiFileSystem`.
+ * Replaces legacy `FilesystemClient` inside guest workers (`browser/worker.ts`).
+ */
+export class VfsRuntimeClient extends VfsWasiFileSystem {
+  readonly connection: VfsConnection;
+  private disposed = false;
+
+  constructor(connection: VfsConnection) {
+    const guest = new VfsGuestClient({
+      laneId: connection.laneId,
+      sab: connection.sab,
+      doorbellPort: connection.port,
+      ownerEpoch: connection.ownerEpoch,
+      caller: connection.caller,
+    });
+    super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
+    this.connection = connection;
+  }
+
+  get revoked(): boolean {
+    return this.disposed || isVfsIdentityRevoked(this.connection);
+  }
+
+  /** Transfer guard hook matching legacy `beginTransfer()` contract for exec/spawn. */
+  beginTransfer(): () => void {
+    if (this.revoked) throw new FilesystemError(11, "Filesystem identity is revoked");
+    return () => {};
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.close();
+  }
+}
+
+export interface FilesystemWatchHandle {
+  readonly closed: Promise<void>;
+  close(): void;
+}
+
+export interface FilesystemWatchOptions {
+  readonly recursive?: boolean;
+  readonly onBatch?: (batch: WatchBatch) => void;
+  readonly onEvent?: (batch: WatchBatch) => void;
+  readonly onError?: (error: Error) => void;
+  readonly onClose?: () => void;
+}
+
+export function normalizeVfsErrno(err: unknown): number {
+  if (isVfsErrnoError(err)) return err.errno;
+  return Errno.EIO;
+}
+
+export type { FileHandle, FileStat, WatchBatch };

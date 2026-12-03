@@ -38,10 +38,10 @@ import {
 } from "../../proc/directory.js";
 import { controlCas } from "../../proc/control.js";
 import {
-  type FilesystemConnection,
-  type FilesystemIdentity,
-  isRevoked,
-} from "../../fs/protocol.js";
+  type VfsConnection as FilesystemConnection,
+  type VfsIdentity as FilesystemIdentity,
+  isVfsIdentityRevoked as isRevoked,
+} from "../../vfs/runtime-bridge.js";
 
 import type { ResolvedExecutable } from "../../proc/registry.js";
 import {
@@ -611,6 +611,12 @@ export class ProcessImages {
         urls,
         reservations: this.options.reservations,
         connect: (headroom) => this.options.filesystem.connect(filesystem, headroom),
+        connectSibling: this.options.filesystem.connectSibling
+          ? (headroom) => this.options.filesystem.connectSibling!(filesystem, headroom)
+          : undefined,
+        detachSibling: this.options.filesystem.detachSibling
+          ? (sibling) => this.options.filesystem.detachSibling!(sibling)
+          : undefined,
         filesystemFence: () => this.options.filesystem.quiesce(filesystem),
         nativeReturned: () => child.nativeReturned?.(),
         cleanup: () => {

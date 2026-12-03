@@ -43,51 +43,48 @@ async function withFsHelper<T>(runtime: Runtime, run: (fs: FsHelper) => Promise<
     runtime.filesystem.connect(runtime.filesystem.createIdentity()),
   );
   try {
-    const root: FileHandle = await client.asyncCall("preopen", ["/"]);
+    const root: FileHandle = client.preopen("/");
     client.retain(root);
-    const resolveAt = async (path: string, follow: boolean): Promise<ResolvedPath> => {
+    const resolveAt = (path: string, follow: boolean): ResolvedPath => {
       assert.ok(path.startsWith("/"), `Expected absolute path: ${path}`);
       const rel = path.slice(1);
-      const result: unknown = await client.asyncCall("resolve", [root, rel, follow]);
-      assert.ok(
-        result && typeof result === "object",
-        `Failed to resolve ${path}: ${String(result)}`,
-      );
-      return result as ResolvedPath;
+      const result = client.resolve(root, rel, follow);
+      assert.ok(typeof result === "object", `Failed to resolve ${path}: ${String(result)}`);
+      return result;
     };
     const helper: FsHelper = {
       async stat(path, follow = false) {
-        const resolved = await resolveAt(path, follow);
+        const resolved = resolveAt(path, follow);
         assert.ok(resolved.node !== undefined, `Missing path: ${path}`);
-        return await client.asyncCall("stat", [resolved.node]);
+        return client.stat(resolved.node);
       },
       async setMode(path, mode) {
-        const resolved = await resolveAt(path, false);
+        const resolved = resolveAt(path, false);
         assert.ok(resolved.node !== undefined, `Missing path for setMode: ${path}`);
-        const rc: number = await client.asyncCall("setMode", [resolved.node, mode]);
+        const rc = client.setMode(resolved.node, mode);
         assert.equal(rc, 0, `setMode(${path}, 0o${mode.toString(8)}) failed with errno ${rc}`);
       },
       async setMtime(path, seconds) {
-        const resolved = await resolveAt(path, false);
+        const resolved = resolveAt(path, false);
         assert.ok(resolved.node !== undefined, `Missing path for setMtime: ${path}`);
         const ns = BigInt(seconds) * 1_000_000_000n;
-        const rc: number = await client.asyncCall("setTimes", [resolved.node, ns, ns]);
+        const rc = client.setTimes(resolved.node, ns, ns);
         assert.equal(rc, 0, `setTimes(${path}) failed with errno ${rc}`);
       },
       async symlink(path, target) {
-        const resolved = await resolveAt(path, false);
-        const rc: number = await client.asyncCall("symlink", [resolved, target]);
+        const resolved = resolveAt(path, false);
+        const rc = client.symlink(resolved, target);
         assert.equal(rc, 0, `symlink(${path} -> ${target}) failed with errno ${rc}`);
       },
       async readlink(path) {
-        const resolved = await resolveAt(path, false);
+        const resolved = resolveAt(path, false);
         assert.ok(resolved.node !== undefined, `Missing symlink: ${path}`);
-        return await client.asyncCall("readlink", [resolved.node]);
+        return client.readlink(resolved.node);
       },
       async link(fromPath, toPath) {
-        const from = await resolveAt(fromPath, false);
-        const to = await resolveAt(toPath, false);
-        const rc: number = await client.asyncCall("link", [from, to]);
+        const from = resolveAt(fromPath, false);
+        const to = resolveAt(toPath, false);
+        const rc = client.link(from, to);
         assert.equal(rc, 0, `link(${fromPath} -> ${toPath}) failed with errno ${rc}`);
       },
     };
@@ -617,7 +614,7 @@ async function withTarRuntime(
     const runtime = createRuntime({
       workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
       programs: { onDemand: [tarPackage.pick("tar")] },
     });
@@ -705,7 +702,7 @@ async function provePackedRootTar(tarPackage: typeof tar) {
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [tarPackage.pick("tar")] },
   });

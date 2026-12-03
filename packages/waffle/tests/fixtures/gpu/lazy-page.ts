@@ -17,7 +17,10 @@ export async function lazy(stage: "filesystem" | "display" | "process" | "dispos
         return super.terminate();
       }
     };
-    runtime = createRuntime({ workers: { fs: "/fs-worker.js" }, filesystem: { mode: "memory" } });
+    runtime = createRuntime({
+      workers: { fs: "/fs-worker.js" },
+      filesystem: { storage: "memory" },
+    });
     await runtime.filesystem.writeFile("/lazy", "proof");
   }
   if (stage === "display") {

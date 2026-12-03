@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { chromium, type Browser, type Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.ts";
 import type {} from "./fixtures/asset-load-recovery-page.ts";
+import { untilObserved, waitForPageCondition } from "../testing/page-wait.js";
 
 const scratch = await mkdtemp(
   join(process.env.PROCESS_SCRATCH_ROOT ?? tmpdir(), "waffle-asset-recovery-"),
@@ -14,6 +15,11 @@ let browser: Browser | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 let removed = false;
 const missing: string[] = [];
+// Holds the missing-worker 404 until the test releases it, so a wait that reads the page only
+// once always sees no failure yet.
+let missingWorkerHold:
+  | { requested: PromiseWithResolvers<void>; release: Promise<void> }
+  | undefined;
 const packageRoot = resolve(import.meta.dir, "..");
 
 async function buildConsumer(): Promise<string> {
@@ -53,7 +59,7 @@ async function buildConsumer(): Promise<string> {
 
 async function ready(page: Page, url: string): Promise<void> {
   await navigateTestPage(page, url);
-  await page.waitForFunction(() => window.assetRecovery?.ready, null, { timeout: 60_000 });
+  await waitForPageCondition(page, () => window.assetRecovery?.ready, null, { timeout: 60_000 });
 }
 
 async function run(): Promise<void> {
@@ -74,6 +80,9 @@ async function run(): Promise<void> {
         });
       if ((removed && path.startsWith("/chunks/")) || path === "/missing-worker.js") {
         missing.push(path);
+        const hold = path === "/missing-worker.js" ? missingWorkerHold : undefined;
+        hold?.requested.resolve();
+        await hold?.release;
         return new Response("removed asset", { status: 404, headers });
       }
       if (path === "/throws-worker.js")
@@ -125,6 +134,18 @@ async function run(): Promise<void> {
   );
 }
 
+async function withinHangCap<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not happen within 60 s`)), 60_000);
+  });
+  try {
+    return await Promise.race([promise, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function workerRecovery(
   context: Awaited<ReturnType<Browser["newContext"]>>,
   url: string,
@@ -132,23 +153,44 @@ async function workerRecovery(
   const page = await context.newPage();
   await ready(page, url);
   await page.evaluate(() => window.assetRecovery.worker("/ready-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).workerErrors === 1,
-  );
+  await waitForPageCondition(page, () => window.assetRecovery.progress().workerErrors === 1);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 0);
-  await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).failures.length === 1,
-  );
+  const release = Promise.withResolvers<void>();
+  missingWorkerHold = { requested: Promise.withResolvers<void>(), release: release.promise };
+  let reportedMissing: Promise<void>;
+  try {
+    await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
+    await withinHangCap(missingWorkerHold.requested.promise, "missing-worker request");
+    assert.equal((await page.evaluate(() => window.assetRecovery.progress())).failures, 0);
+    // Hold the 404 until the wait has sampled twice. A wait that settles on its first sample never
+    // takes a second, so it fails here instead of passing on a stale false.
+    const reads = await page.evaluate(() => window.assetRecovery.progressReads());
+    reportedMissing = waitForPageCondition(
+      page,
+      () => window.assetRecovery.progress().failures === 1,
+    );
+    void reportedMissing.catch(() => {});
+    await untilObserved(
+      async () => (await page.evaluate(() => window.assetRecovery.progressReads())) >= reads + 2,
+      "two missing-worker samples while the 404 is held",
+    );
+  } finally {
+    // Release on every path, so a failure while held cannot leave the request pending.
+    release.resolve();
+    missingWorkerHold = undefined;
+  }
+  await reportedMissing;
+  const reported = await page.evaluate(() => window.assetRecovery.snapshot());
+  assert.equal(reported.failures[0]?.resource, "/missing-worker.js");
+  assert.equal(reported.workerErrors, 2);
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).workerErrors === 3,
-  );
+  await waitForPageCondition(page, () => window.assetRecovery.progress().workerErrors === 3);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 1);
   await page.evaluate(() => {
     void window.assetRecovery.reload(false);
   });
-  await page.waitForFunction(
+  await waitForPageCondition(
+    page,
     () => window.assetRecovery?.restored.editor === "unsaved editor buffer",
   );
   assert.deepEqual(await page.evaluate(() => window.assetRecovery.restored), {
@@ -156,9 +198,7 @@ async function workerRecovery(
     file: "unflushed file contents",
   });
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).failures.length === 1,
-  );
+  await waitForPageCondition(page, () => window.assetRecovery.progress().failures === 1);
   assert.equal(await page.evaluate(() => window.assetRecovery.reload(false)), "blocked");
   await page.evaluate(() => window.assetRecovery.dispose());
   await page.close();

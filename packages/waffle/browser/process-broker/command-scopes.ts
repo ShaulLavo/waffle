@@ -28,7 +28,7 @@ import {
   workerProcessState,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 
 interface CommandRootState {
   readonly root: WorkerProcessTransport;

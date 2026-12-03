@@ -9,7 +9,7 @@ import {
 } from "./helper.js";
 import { CAPACITY } from "./ring.js";
 import type { FileHandle } from "../../core/filesystem.js";
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import {
   errnoOf,
   filesystemScope,

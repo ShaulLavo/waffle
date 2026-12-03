@@ -16,7 +16,7 @@ beforeEach(() => {
   tables = [];
   runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
 });
 afterEach(async () => {

@@ -220,7 +220,7 @@ export async function createFileStage(
   return handle;
 }
 
-export async function appendToFileStage(
+async function appendToFileStage(
   host: DiskfsStageHost,
   stage: FileStageHandle,
   chunk: Uint8Array,
@@ -245,6 +245,29 @@ export async function appendToFileStage(
     }
   }
   if (chunk.byteLength > 0) stage.dirtySinceCommit = true;
+}
+
+/** Append to a FileStage, restoring its in-memory tail, size, and hash if the append fails. */
+export async function appendToFileStageAtomically(
+  host: DiskfsStageHost,
+  stage: FileStageHandle,
+  chunk: Uint8Array,
+): Promise<void> {
+  const savedSize = stage.size;
+  const savedTailUsed = stage.tailUsed;
+  const savedTail = stage.tail.slice(0, savedTailUsed);
+  const savedDirtyBlocks = stage.dirtyBlocksSinceFlush;
+  const savedContentHash = stage.contentHash.clone();
+  try {
+    await appendToFileStage(host, stage, chunk);
+  } catch (err) {
+    stage.size = savedSize;
+    stage.tailUsed = savedTailUsed;
+    stage.tail.set(savedTail, 0);
+    stage.dirtyBlocksSinceFlush = savedDirtyBlocks;
+    stage.contentHash = savedContentHash;
+    throw err;
+  }
 }
 
 async function flushFullStageBlock(host: DiskfsStageHost, stage: FileStageHandle): Promise<void> {

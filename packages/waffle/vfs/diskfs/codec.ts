@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE, type EntryVersion, type NodeKind } from "../types.js";
 import { crc32 } from "./crc32.js";
 import { CorruptDiskError, type PhysicalRef } from "./format.js";
@@ -29,6 +30,19 @@ const FLAG_VERIFIED_DIGEST = 1 << 3;
 const VERIFIED_DIGEST_BYTES = 32;
 
 const INODE_FIXED_BYTES = 112;
+
+/**
+ * Longest symlink target diskfs stores. The target lives inline in the inode record
+ * (`INODE_FIXED_BYTES` plus the target), which must fit one 4 KiB B+tree node.
+ */
+export const DISKFS_SYMLINK_TARGET_MAX = 3840;
+
+/** Refuse an over-long target with ENAMETOOLONG before any entry is detached or inserted. */
+export function assertSymlinkTargetFits(target: Uint8Array): void {
+  if (target.byteLength > DISKFS_SYMLINK_TARGET_MAX) {
+    throw new VfsErrnoError(Errno.ENAMETOOLONG, "Symlink target exceeds the diskfs limit");
+  }
+}
 
 export interface DiskInode {
   readonly ino: bigint;

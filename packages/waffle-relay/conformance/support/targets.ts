@@ -1,6 +1,7 @@
 // Loopback destinations. Each target records what it observed per accepted connection, so rows
 // assert delivery at the destination: bytes and digest at EOF, reset versus orderly end, and the
 // accepted socket's endpoints.
+import { refuseLate, Tracked, type Owner } from "./ownership.ts";
 import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -48,10 +49,11 @@ export interface Target {
   close(): Promise<void>;
 }
 
-const targets = new Set<Target>();
-const children = new Set<ChildProcess>();
+const targets = new Tracked<Target>("target");
+const children = new Tracked<ChildProcess>("child process");
 
 export async function target(handler: Handler): Promise<Target> {
+  refuseLate("target");
   const accepted: Accepted[] = [];
   const server: Server = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => {
     let finished = false;
@@ -167,7 +169,7 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
         const flushed = socket.write(bytes);
         connection.written += bytes.length;
         onWrite?.(connection.written);
-        if (!flushed) await Promise.race([once(socket, "drain"), once(socket, "close")]);
+        if (!flushed) await drainOrClose(socket);
       }
       if (!socket.destroyed) socket.end();
     })().catch(() => {
@@ -175,6 +177,19 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
     });
     return "half-open";
   };
+}
+
+/** Resolves on `drain` or `close`, removing both listeners whichever wins. */
+export function drainOrClose(socket: Socket): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      socket.off("drain", done);
+      socket.off("close", done);
+      resolve();
+    };
+    socket.on("drain", done);
+    socket.on("close", done);
+  });
 }
 
 /** Resets the connection after the first received byte. */
@@ -219,15 +234,50 @@ export function paused(): Handler & { resume(): void } {
   return handler;
 }
 
-/** A port with nothing listening: connections are refused. */
+/**
+ * The two slow half-close orders, chosen by the request's first six bytes. `SLOWDO(WN)`: wait
+ * `delayMs` (the client has already sent FIN), then send `length` bytes of trial `seed` and end.
+ * `SLOWUP`: end at once with `target-fin` and keep reading; the upload arrives after the delay.
+ */
+export function slowHalfClose(delayMs: number, seed: number, length: number): Handler {
+  return ({ socket }) => {
+    let request = "";
+    const onData = (bytes: Buffer) => {
+      request += bytes.toString("latin1");
+      if (request.length < 6) return;
+      socket.off("data", onData);
+      if (request.startsWith("SLOWUP")) {
+        socket.end("target-fin");
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!socket.destroyed) socket.end(payloadBytes(seed, length));
+      }, delayMs);
+      socket.once("close", () => clearTimeout(timer));
+    };
+    socket.on("data", onData);
+    return "half-open";
+  };
+}
+
+const payloadBytes = (seed: number, length: number) => fillPayload(seed, 0, new Uint8Array(length));
+
+/**
+ * A loopback port that refuses connections: port 1, which nothing listens on and no unprivileged
+ * process can bind (ip_unprivileged_port_start is 1024 by default). A released ephemeral port would
+ * race: the next port-0 bind, even the relay's own listener, can be handed the same port. Checked
+ * before use, so a host that does listen there fails loudly instead of passing a dial.
+ */
 export async function refusedPort(): Promise<number> {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("address missing");
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return address.port;
+  const socket = connect({ host: "127.0.0.1", port: 1 });
+  const outcome = await new Promise<string>((resolve) => {
+    socket.once("connect", () => resolve("connected"));
+    socket.once("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message));
+  });
+  socket.destroy();
+  if (outcome !== "ECONNREFUSED")
+    throw new Error(`127.0.0.1:1 must refuse connections for refused-dial rows; got ${outcome}`);
+  return 1;
 }
 
 /**
@@ -236,6 +286,7 @@ export async function refusedPort(): Promise<number> {
  * queue. Deterministic on Linux, which drops SYNs once the accept queue is full.
  */
 export async function stalledAccept(): Promise<{ port: number; close(): Promise<void> }> {
+  refuseLate("child process");
   const child = spawn(
     "node",
     [
@@ -271,11 +322,11 @@ export async function stalledAccept(): Promise<{ port: number; close(): Promise<
   };
 }
 
-/** Closes every target and child this process created. Returns how many were left open. */
-export async function closeTargets(): Promise<number> {
-  const left = targets.size + children.size;
-  await Promise.all(Array.from(targets, (entry) => entry.close()));
-  for (const child of children) child.kill("SIGKILL");
-  children.clear();
-  return left;
+/** Closes the targets and children `owner` created (all without an owner). Returns how many. */
+export async function closeTargets(owner?: Owner): Promise<number> {
+  const open = targets.take(owner);
+  const spawned = children.take(owner);
+  await Promise.all(open.map((entry) => entry.close()));
+  for (const child of spawned) child.kill("SIGKILL");
+  return open.length + spawned.length;
 }

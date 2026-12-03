@@ -25,7 +25,7 @@ const runtime = createRuntime({
     admission.push(event);
   },
   workers: { fs: "/fs-worker.js" },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
   programs: { launcher },
   sharedMemory: declareSharedMemoryPlatform({
     kind: "bounded",

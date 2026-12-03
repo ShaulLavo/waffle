@@ -25,7 +25,7 @@ async function run(context: TestContext, script: string, installed = true, inter
   installNodeWorkers();
   const runtime = api.createRuntime({
     workers: { fs: new URL("fs.mjs", nodeDirectory) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     onProcessAdmission(event) {
       if (event.stage === "launched") admitted.resolve(event.pid);
     },

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { RIGHTS_ALL } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 
 const EFBIG = 22;

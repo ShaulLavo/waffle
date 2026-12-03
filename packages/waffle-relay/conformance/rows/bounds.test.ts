@@ -5,7 +5,7 @@ import { expect } from "bun:test";
 import { WebSocket } from "ws";
 import { launch, type RunningServer } from "../launcher.ts";
 import { expectClean, row, within } from "../support/rows.ts";
-import { newSeed, payload, PayloadCheck } from "../support/payload.ts";
+import { newSeed, payload, payloadDigest, PayloadCheck } from "../support/payload.ts";
 import { echo, paused, stalledAccept, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
 import { open, wsUrl, type WireStream } from "../support/websocket.ts";
@@ -150,10 +150,15 @@ row(
       "credit exhausted",
     );
     await Bun.sleep(500);
+    // Two flows: the idle neighbour holds nothing, the stalled flow holds at most one window.
     const snapshot = await server.diagnostics();
-    const queued = Math.max(...snapshot.flows.map((flow) => flow.toTargetBytes));
-    expect(queued).toBeLessThanOrEqual(window);
-    context.evidence("toTargetBytes", queued);
+    const held = snapshot.flows.map((flow) => flow.toTargetBytes);
+    context.evidence("toTargetBytes", held);
+    expect(held).toHaveLength(2);
+    const occupied = held.filter((bytes) => bytes > 0);
+    expect(occupied).toHaveLength(1);
+    expect(occupied[0]!).toBeLessThanOrEqual(window);
+    expect(stuck.accepted[0]!.bytes).toBeLessThan(size);
     await roundTrip(live.stream, live.check, live.seed, 256 * 1024);
     hold.resume();
     await within(upload, 60_000, "upload after resume");
@@ -161,7 +166,12 @@ row(
     expect((await stalledOpen.stream.close()).code).toBe(1000);
     await finish(live.stream);
     await expectClean(server, [healthy, stuck]);
-    expect(stuck.accepted[0]!.bytes).toBe(size);
+    const delivered = stuck.accepted[0]!;
+    expect({ bytes: delivered.bytes, eof: delivered.eof, digest: delivered.digest }).toEqual({
+      bytes: size,
+      eof: true,
+      digest: payloadDigest(seed, size),
+    });
     await server.stop();
   },
   90_000,

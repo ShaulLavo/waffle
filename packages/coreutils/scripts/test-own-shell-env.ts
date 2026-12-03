@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
 import { installNodeWorkers, liveNodeWorkers, stopNodeWorkers } from "./node-worker-host.ts";
 import { runRoot } from "./waffle-compat.ts";
 import {
@@ -17,10 +18,11 @@ const guest = await WebAssembly.compile(source);
 function printEnv(args: string[], env: Record<string, string> = {}) {
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
+  const fs = new TestVfs();
   const wasi = new api.Wasi({
     args: ["env"].concat(args),
     env,
-    fs: new api.MemFS(),
+    fs,
     preopens: { "/": "/" },
     sleep() {
       throw new Error("print-only env must not block");
@@ -35,6 +37,7 @@ function printEnv(args: string[], env: Record<string, string> = {}) {
     return { status, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
   } finally {
     wasi.descriptors.dispose();
+    fs.close();
   }
 }
 
@@ -182,7 +185,7 @@ async function installedFixture(context: TestContext, cwd = "/tmp/spec") {
   installNodeWorkers();
   const runtime = api.createRuntime({
     workers: { fs: new URL("fs.mjs", nodeDirectory) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const stops: (() => void)[] = [];
   context.after(async () => {

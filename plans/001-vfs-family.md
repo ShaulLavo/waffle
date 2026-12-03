@@ -88,8 +88,8 @@ Status: **Approved** · Owner direction: 2026-10-18. Evidence decision: 2026-10-
 | **DERIVED [C §§2.5–2.6]** | Live search, `validateIndex({ generation, watermark })`                                                | Bound producer/consumer queues, support cancellation, generation/watermark and stale-result retraction. Gap forces termination/resync. Validation returns valid/stale/gap with persisted format/schema identity.                                                                        |
 | **DERIVED [C §2, O]**     | Shared byte views and flush                                                                            | Pin/lease zero-copy views; copy when retained beyond lease. Future flush may return generation/watermark without inventing public transact. Preserve current `flush(path)` until the matching implementation/caller changes together.                                                   |
 
-Public namespace snapshot/change implementation is documented in
-[WorkspaceVfs snapshot and changes](../docs/workspace-vfs.md). It exposes the
+Public namespace snapshot/change implementation was documented in `docs/workspace-vfs.md`,
+which was deleted with `WorkspaceVfs` in the VFS kernel cutover. It exposed the
 completed-cut handoff and bounded historical projection through the installed
 package and root runtime. This delivery does not complete the remaining §4 APIs
 or certify the full-plan workloads and durability guarantees.
@@ -100,8 +100,8 @@ The public read unit adds current path/ID reads before snapshots, exact-version
 reads with owned full-file leases, and generation-qualified stat. Resident
 versions use page retention and operation-wide COW preflight. Cold versions use
 immutable adapter keys protected from GC. Missing history is explicit, never a
-newer version relabelled as old. The API, limits, and shutdown ownership are in
-[WorkspaceVfs](../docs/workspace-vfs.md).
+newer version relabelled as old. The API, limits, and shutdown ownership were in
+the deleted `docs/workspace-vfs.md`.
 
 This unit does not accept SAFE, a combined runtime/index/cache budget,
 above-RAM endurance, live search, import/export, real Safari, or consumer release.
@@ -413,3 +413,22 @@ looked. Measured on a cold Nuxt dev boot (bun-wasm #1092, 2026-11-26): an epoch-
 that every tab's clients can read with an `Atomics` load, kept coherent across tabs by the
 multitab protocol, with `ENOTSUP` as the explicit 'don't cache' answer. Consumers: bun-wasm module
 resolution caches, and Waffle's own client path and stat caches in multitab mode.
+
+### Follow-up: W5 IndexedDB samples fail at dispose, 2026-12-03
+
+Status: Approved follow-up. Found during PR 788 review, and it predates that PR. In the VFS
+benchmark's W5 ownership workload on the Chromium host lane, the OPFS samples measure handoffs,
+but every IndexedDB sample fails during `dispose` with `This workspace was opened in another
+tab`. The review's focused control failed all 7 IndexedDB samples with PR 788's host-side
+ownership polling, and all 7 again with the earlier single-sample wait restored in isolation, so
+the wait change is not the cause. Reproduce from `packages/waffle` on a clean, committed tree:
+
+```sh
+bun tooling/vfs-benchmark.ts --output /work/tmp/vfs-w5-evidence --campaign w5-idb-dispose \
+  --browsers chromium --workloads W5 --lanes host
+```
+
+Then compare the `opfs-memory` and `indexeddb` W5 samples in the `VFS_EVIDENCE` lines. Next step:
+find which page still holds the workspace when `runOwnership` disposes `pages[3]` after
+`handoffPages`, or which one `takeoverPages` leaves behind, and record the owner and generation of
+each page at that dispose.

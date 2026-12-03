@@ -1,9 +1,9 @@
-import { FilesystemClient, type FilesystemConnection } from "../../fs/index.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { preview1, rootedSymlinkScenario } from "./rooted-symlinks-guest.js";
 
 /** The rooted symlink scenario over the worker-backed client, as a process worker runs it. */
-self.onmessage = ({ data }: MessageEvent<FilesystemConnection>) => {
-  const client = new FilesystemClient(data);
+self.onmessage = ({ data }: MessageEvent<VfsConnection>) => {
+  const client = new VfsRuntimeClient(data);
   let reply: unknown;
   try {
     const scenario = rootedSymlinkScenario(client);
@@ -13,7 +13,11 @@ self.onmessage = ({ data }: MessageEvent<FilesystemConnection>) => {
     const confined = preview1(client, { "/tmp": "/tmp" });
     try {
       const tmp = rooted.openDirectory("tmp");
-      const same = rooted.handleOf(tmp) === confined.handleOf(3);
+      const rootedHandle = rooted.handleOf(tmp);
+      const confinedHandle = confined.handleOf(3);
+      if (rootedHandle === undefined || confinedHandle === undefined)
+        throw new Error("missing directory handles");
+      const same = client.stat(rootedHandle).ino === client.stat(confinedHandle).ino;
       const ask = () => [rooted.stat("x/climb", true, tmp), confined.stat("x/climb", true)];
       reply = { scenario, same, cache: ask().concat(ask()) };
     } finally {

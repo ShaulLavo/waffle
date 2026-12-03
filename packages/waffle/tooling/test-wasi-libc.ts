@@ -9,7 +9,7 @@ import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
-import { MemFS } from "../fs/memory.ts";
+import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
 import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";

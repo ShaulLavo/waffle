@@ -1,6 +1,6 @@
 import { fatalInterrupt } from "../../interrupt/check";
 import { Wasi } from "../../core/wasi";
-import { MemFS } from "../../fs/memory";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge";
 import { InterruptWord, type InterruptShape } from "./interrupt-browser-loops";
 
 export type InterruptWorkerRequest =
@@ -12,14 +12,22 @@ export type InterruptWorkerRequest =
       interrupt: import("../../proc/control.js").ControlCells;
       outcome: import("../../proc/outcome.js").OutcomeWord;
     }
-  | { kind: "bun-build"; module: WebAssembly.Module; interrupt: Int32Array };
-export interface BunBuildSample {
+  | {
+      kind: "bun-build";
+      module: WebAssembly.Module;
+      interrupt: Int32Array;
+      /** Page-prepared kernel lane holding /work/main.ts and /tmp. The page reads the output. */
+      filesystem: VfsConnection;
+    };
+export interface BunBuildRun {
   ms: number;
   code: number;
-  outputBytes: number;
-  checksum: number;
   stdout: string;
   stderr: string;
+}
+export interface BunBuildSample extends BunBuildRun {
+  outputBytes: number;
+  checksum: number;
 }
 const scope = globalThis as unknown as {
   onmessage: (event: MessageEvent<InterruptWorkerRequest>) => void;
@@ -49,15 +57,8 @@ scope.onmessage = ({ data }: MessageEvent<InterruptWorkerRequest>) => {
     }
     return;
   }
+  const fs = new VfsRuntimeClient(data.filesystem);
   try {
-    const fs = new MemFS();
-    fs.mkdirp("/work");
-    fs.mkdirp("/tmp");
-    const source = Array.from(
-      { length: 2500 },
-      (_, index) => `export const value${index}: number = ${index};`,
-    ).join("\n");
-    fs.writeFile("/work/main.ts", new TextEncoder().encode(source));
     let stdout = "",
       stderr = "";
     const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -82,23 +83,15 @@ scope.onmessage = ({ data }: MessageEvent<InterruptWorkerRequest>) => {
     const started = performance.now(),
       code = wasi.start(instance),
       ms = performance.now() - started;
-    const output = fs.readFile("/work/out.js");
-    if (!output) throw new Error("Bun build produced no output");
-    let checksum = 0;
-    for (const byte of output) checksum = (Math.imul(checksum, 31) + byte) | 0;
-    scope.postMessage({
-      kind: "built",
-      ms,
-      code,
-      outputBytes: output.length,
-      checksum,
-      stdout,
-      stderr,
-    } satisfies BunBuildSample & { kind: string });
+    scope.postMessage({ kind: "built", ms, code, stdout, stderr } satisfies BunBuildRun & {
+      kind: string;
+    });
   } catch (error) {
     scope.postMessage({
       kind: "error",
       error: error instanceof Error ? error.stack : String(error),
     });
+  } finally {
+    fs.dispose();
   }
 };

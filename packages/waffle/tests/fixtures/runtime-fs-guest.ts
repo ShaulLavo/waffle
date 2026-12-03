@@ -1,7 +1,7 @@
 import { afterEach, expect } from "bun:test";
 import { FilesystemError } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
-import type { MemFS } from "../../fs/memory.js";
+import type { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { guestFunction, guestModule } from "./publication-wasm.js";
 
 const stops: (() => void)[] = [];

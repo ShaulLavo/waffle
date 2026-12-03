@@ -4,7 +4,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { Wasi, type WasiOptions } from "../core/wasi.js";
 import type { Readiness, Stream } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { PipeController } from "../proc/pipes.js";
 import {
   createSignalState,

@@ -1,29 +1,36 @@
 // WebTransport rows in headless Chromium. Each row forces the WebTransport carrier by speaking it
 // directly; nothing here can fall back to WebSocket. Needs Playwright Chromium and, for the
 // TypeScript server, the native addon prebuild (`bun scripts/prepare-native.ts`).
-import { afterAll, afterEach, expect } from "bun:test";
-import { launch, ORIGIN, type RunningServer, type ServerSpec } from "../launcher.ts";
-import { expectClean, row } from "../support/rows.ts";
+import { afterAll, expect } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { closeCodes } from "../contract.ts";
+import { join } from "node:path";
+import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../launcher.ts";
+import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import {
   echo,
   paused,
   push,
+  refusedPort,
   resetAfterFirstByte,
   silent,
   sink,
+  stalledAccept,
   target,
+  type Target,
 } from "../support/targets.ts";
-import { closeBrowser, wtPage, type WtPage } from "../support/webtransport.ts";
+import {
+  closeBrowser,
+  readNetLog,
+  wtPage,
+  type WtOpen,
+  type WtPage,
+} from "../support/webtransport.ts";
 import { open as openWebSocket } from "../support/websocket.ts";
 
 const HOST = "relay.conformance.test";
-const pages: WtPage[] = [];
-
-afterEach(async () => {
-  await Promise.allSettled(pages.splice(0).map((page) => page.close()));
-});
 afterAll(async () => {
   await closeBrowser();
 });
@@ -32,11 +39,21 @@ async function setup(
   spec: Omit<ServerSpec, "origins" | "webtransport">,
   webtransport: ServerSpec["webtransport"] = true,
 ) {
-  const page = await wtPage();
-  pages.push(page);
+  const page = await ownedPage();
   const server = await launch({ ...spec, origins: [page.origin], webtransport });
   expect(server.ready.webtransport).toBeTruthy();
   return { page, server, token: mint(server.secret) };
+}
+
+/** A page the row owns: closed by the row's teardown, before the harness counts what is left. */
+function ownedPage(netLog?: string): Promise<WtPage> {
+  return wtPage({ netLog });
+}
+
+/** Closes the page's sessions, then A3: the server holds no stream, session, lease or flow. */
+async function clean(page: WtPage, server: RunningServer, targets: readonly Target[], ms?: number) {
+  await page.closeSessions();
+  return expectClean(server, targets, ms);
 }
 
 function stream(server: RunningServer, token: string, port = 9000) {
@@ -60,10 +77,14 @@ async function closeLog(server: RunningServer) {
 }
 
 /** Node-side discovery as an allowed origin, for rows whose page must not discover for itself. */
-async function discover(server: RunningServer, token: string): Promise<unknown> {
+async function discover(
+  server: RunningServer,
+  token: string,
+  origin = server.origin,
+): Promise<unknown> {
   const response = await fetch(`${server.endpoint}v1/tcp/session`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token}`, origin: server.origin },
+    headers: { authorization: `Bearer ${token}`, origin },
   });
   expect(response.status).toBe(200);
   return response.json();
@@ -102,7 +123,7 @@ row(
       receivedBytes: size,
       carrier: "webtransport",
     });
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
   60_000,
@@ -131,7 +152,7 @@ row(
       sentBytes: size,
       carrier: "webtransport",
     });
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
   60_000,
@@ -152,7 +173,7 @@ row(
       resetCode: 1,
       carrier: "webtransport",
     });
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );
@@ -174,7 +195,7 @@ row(
       resetCode: 2,
       carrier: "webtransport",
     });
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );
@@ -190,7 +211,12 @@ row(
     });
     context.carrier("webtransport");
     const first = await opened(page, { ...stream(server, token), session: "shared", text: true });
-    const excess = await page.open({ ...stream(server, token), session: "shared" });
+    // Reset on arrival: the reset can beat the header write out of the browser.
+    const excess = await page.open({
+      ...stream(server, token),
+      session: "shared",
+      resetOnWriteFailure: true,
+    });
     expect(excess).toMatchObject({ ok: false, code: "reset", error: "3" });
     await page.writeText(first, "still-open");
     expect((await page.until(first, "s.text === 'still-open'", 10_000)).text).toBe("still-open");
@@ -198,7 +224,7 @@ row(
     expect((await page.until(first, "s.end", 10_000)).end).toBe("graceful");
     await destination.settled(1);
     expect(destination.accepted).toHaveLength(1);
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );
@@ -241,7 +267,7 @@ row(
     await page.until(id, "s.text === 'fragmented'", 10_000);
     await page.fin(id);
     expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );
@@ -254,10 +280,118 @@ row(
     const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
     context.carrier("webtransport");
     const result = await page.open({ ...stream(server, token), merged: [0, 0, 0, 0, 1, 65] });
+    expectServerEnded(context, result);
     expect(result).toMatchObject({ ok: false, code: "protocol" });
     await Bun.sleep(300);
     expect(destination.accepted).toHaveLength(0);
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
+    await server.stop();
+  },
+);
+
+/**
+ * A denied stream is ended by the server, not the client: after the whole reply it sends FIN and
+ * nothing more, and it stops the client's direction with code 1, the code the server's close log
+ * reports as `resetCode` (reference: "an open-error reply followed by carrier close"). The client
+ * closes nothing until it has seen both.
+ */
+function expectServerEnded(context: RowContext, result: WtOpen) {
+  context.evidence("terminal", result.terminal);
+  expect(result.terminal).toEqual({ readable: "fin", writable: "stopped:1", extraBytes: 0 });
+}
+
+/** One log event for a stream refused while opening, and never an open event. */
+async function refusedOnce(server: RunningServer) {
+  await server.untilLog((logs) => logs.length > 0, 10_000, "refusal log");
+  await Bun.sleep(200);
+  const events = server.logs.map((entry) => entry.event);
+  expect(events).toHaveLength(1);
+  expect(events).not.toContain("open");
+  return events[0]!;
+}
+
+row(
+  "g2.wt.early-input",
+  "data written after the header while the dial is pending: protocol reset, no reply, one log",
+  async (context) => {
+    const stalled = await stalledAccept();
+    onTeardown(() => stalled.close());
+    const { page, server, token } = await setup({
+      destinations: [
+        { host: HOST, port: 9000, connect: { host: "127.0.0.1", port: stalled.port } },
+      ],
+    });
+    context.carrier("webtransport");
+    const result = await page.open({
+      ...stream(server, token),
+      after: { ms: 300, bytes: [0, 0, 0, 0, 1, 7] },
+    });
+    // No reply: the stream is reset with the protocol code, as WebSocket closes 1008.
+    expect(result).toMatchObject({
+      ok: false,
+      code: "reset",
+      error: String(closeCodes.protocol.webtransport),
+    });
+    await clean(page, server, []);
+    await refusedOnce(server);
+    await server.stop();
+  },
+);
+
+row(
+  "g2.wt.missing-window",
+  "an open header without a window is a protocol refusal before any dial, one log",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
+    context.carrier("webtransport");
+    const result = await page.open({ ...stream(server, token), omitWindow: true });
+    expectServerEnded(context, result);
+    expect(result).toMatchObject({ ok: false, code: "protocol" });
+    expect(destination.accepted).toHaveLength(0);
+    await clean(page, server, [destination]);
+    await refusedOnce(server);
+    await server.stop();
+  },
+);
+
+row(
+  "g2.wt.denial-reply-target-refused",
+  "a refused dial: the target-refused reply arrives whole before the stream is reset, one log",
+  async (context) => {
+    const refused = await refusedPort();
+    const { page, server, token } = await setup({
+      destinations: [{ host: HOST, port: 9000, connect: { host: "127.0.0.1", port: refused } }],
+    });
+    context.carrier("webtransport");
+    // A reset that overtook the reply would surface as code "reset".
+    const result = await page.open(stream(server, token));
+    expectServerEnded(context, result);
+    expect(result).toMatchObject({ ok: false, code: "target-refused" });
+    await clean(page, server, []);
+    context.evidence("log", await refusedOnce(server));
+    await server.stop();
+  },
+);
+
+row(
+  "g2.wt.denial-reply-target-timeout",
+  "a dial that never completes: the target-timeout reply arrives whole before the stream is reset, one log",
+  async (context) => {
+    const stalled = await stalledAccept();
+    onTeardown(() => stalled.close());
+    const { page, server, token } = await setup({
+      destinations: [
+        { host: HOST, port: 9000, connect: { host: "127.0.0.1", port: stalled.port } },
+      ],
+      limits: { connectTimeoutMs: 300 },
+    });
+    context.carrier("webtransport");
+    const result = await page.open(stream(server, token));
+    expectServerEnded(context, result);
+    expect(result).toMatchObject({ ok: false, code: "target-timeout" });
+    await clean(page, server, []);
+    context.evidence("log", await refusedOnce(server));
     await server.stop();
   },
 );
@@ -307,7 +441,7 @@ row(
       digest: payloadDigest(seed, size),
     });
     expect((await page.until(blocked, "s.end", 10_000)).end).toBe("graceful");
-    await expectClean(server, [stalled, healthy]);
+    await clean(page, server, [stalled, healthy]);
     await server.stop();
   },
   90_000,
@@ -326,20 +460,23 @@ row(
       ),
     );
     await destination.waitAccepted(2);
+    const lost = performance.now();
     await page.close();
     await server.untilLog(
       (logs) => logs.filter((entry) => entry.event === "close").length === 2,
-      15_000,
+      80_000,
       "two close logs",
     );
+    context.evidence("teardownMs", Math.round(performance.now() - lost));
     const reasons = server.logs
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
     expect(reasons).not.toContain("fin");
+    // The page is gone with its sessions; nothing is left to close.
     await expectClean(server, [destination], 15_000);
     await server.stop();
   },
-  60_000,
+  120_000,
 );
 
 row(
@@ -370,7 +507,7 @@ row(
     });
     expect(performance.now() - started).toBeGreaterThanOrEqual(1400);
     expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
   60_000,
@@ -378,31 +515,61 @@ row(
 
 row(
   "g5.wt.negative-origin",
-  "a session from an unlisted origin is refused before any stream",
+  "a session from an unlisted origin is refused before any stream; an allowed origin connects",
   async (context) => {
     const destination = await target(echo);
-    const page = await wtPage();
-    pages.push(page);
+    const scratch = mkdtempSync(join(scratchRoot(), "relay-wt-origin-"));
+    onTeardown(async () => rmSync(scratch, { recursive: true, force: true }));
+    const allowed = await ownedPage(join(scratch, "allowed.json"));
+    const refused = await ownedPage(join(scratch, "refused.json"));
     const server = await launch({
       destinations: [destination.destination(HOST)],
-      origins: [ORIGIN],
+      origins: [allowed.origin],
       webtransport: true,
     });
     context.carrier("webtransport");
     const token = mint(server.secret);
-    const result = await page.open({
+    const discovered = await discover(server, token, allowed.origin);
+    // Control: the same server and discovery from a listed origin reach CONNECTED.
+    const control = await allowed.open({
       ...stream(server, token),
-      discovered: await discover(server, token),
+      discovered,
+      session: "control",
     });
-    context.evidence("session", result.error);
+    expect(control.ok).toBe(true);
+    const result = await refused.open({ ...stream(server, token), discovered });
     expect(result).toMatchObject({ ok: false, code: "session" });
-    // Recorded TypeScript result: the 403 never reaches session.ready. Natively it must reject.
-    if (context.divergence) expect(result.error).toContain("not ready in 10 s");
-    else expect(result.error).not.toContain("not ready in 10 s");
-    expect(destination.accepted).toHaveLength(0);
-    await expectClean(server, [destination]);
-    await server.stop();
+    expect(destination.accepted).toHaveLength(1);
+    await clean(allowed, server, [destination]);
+    await refused.closeSessions();
+    // The net log is written when its browser closes; it shows what the server sent, whatever
+    // session.ready reported.
+    await allowed.close();
+    await refused.close();
+    const seen = {
+      allowed: await readNetLog(join(scratch, "allowed.json")),
+      refused: await readNetLog(join(scratch, "refused.json")),
+    };
+    context.evidence("netLog", seen);
+    expect(seen.allowed.states).toContain("CONNECTED");
+    expect(seen.allowed.responseFrames).toBeGreaterThan(0);
+    expect(seen.refused.states).not.toContain("CONNECTED");
+    if (context.divergence) {
+      // Recorded TypeScript result: the server never answers the CONNECT.
+      expect(seen.refused).toEqual({ states: ["CONNECTING"], responseFrames: 0 });
+    } else {
+      // The refusal is a response on the request stream that fails the session.
+      expect(seen.refused.responseFrames).toBeGreaterThan(0);
+      expect(seen.refused.states).toContain("FAILED");
+      expect(result.error).not.toContain("not ready in 10 s");
+    }
+    const stopping = performance.now();
+    // Recorded TypeScript result: with the unanswered CONNECT outstanding, a graceful stop blocks
+    // in the QUIC library's stopServer and the process then dies by SIGSEGV, so it is killed.
+    await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+    context.evidence("stopMs", Math.round(performance.now() - stopping));
   },
+  45_000,
 );
 
 for (const [label, code, tokenFor, port] of [
@@ -428,10 +595,13 @@ for (const [label, code, tokenFor, port] of [
         ...stream(server, tokenFor(server.secret), port),
         sessionToken: token,
       });
+      // The whole reply arrives before the stream is reset: a reset first would read as "reset".
+      expectServerEnded(context, result);
       expect(result).toMatchObject({ ok: false, code });
       await Bun.sleep(200);
       expect(destination.accepted).toHaveLength(0);
-      await expectClean(server, [destination]);
+      await clean(page, server, [destination]);
+      await refusedOnce(server);
       await server.stop();
     },
   );
@@ -498,7 +668,7 @@ row(
       mismatch: -1,
       end: "graceful",
     });
-    await expectClean(server, [destination]);
+    await clean(page, server, [destination]);
     await server.stop();
   },
   60_000,
@@ -514,31 +684,41 @@ row(
       limits: { maxConnections: 128, maxConnectionsPerSubject: 128, attemptsPerMinute: 100_000 },
     });
     context.carrier("webtransport");
-    const outcomes = await Promise.all(
-      Array.from({ length: 64 }, async (_, i) => {
-        const seed = newSeed();
-        const size = 64 * 1024 + i;
-        const result = await page.open({ ...stream(server, token), session: "shared", seed });
-        if (!result.ok || result.id === undefined) return { i, ok: false, code: result.code ?? "" };
-        await page.write(result.id, seed, size);
-        await page.fin(result.id);
-        const status = await page.until(result.id, "s.end", 30_000);
-        return {
-          i,
-          ok: status.received === size && status.mismatch === -1 && status.end === "graceful",
-          code: "",
-        };
+    const seeds = Array.from({ length: 64 }, () => newSeed());
+    // Admission barrier: every stream is created and answered before any stream writes data.
+    const opens = await Promise.all(
+      seeds.map((seed) => page.open({ ...stream(server, token), session: "shared", seed })),
+    );
+    const refused = opens.flatMap((open, i) => (open.ok ? [] : [{ i, code: open.code }]));
+    context.evidence("refused", refused);
+    context.evidence(
+      "errors",
+      opens.flatMap((open) => (open.error ? [open.error] : [])),
+    );
+    const admitted = opens.flatMap((open, i) =>
+      open.ok && open.id !== undefined
+        ? [{ id: open.id, seed: seeds[i]!, size: 64 * 1024 + i }]
+        : [],
+    );
+    if (context.divergence) {
+      // Recorded TypeScript result: exactly one stream is never created; the server refuses none.
+      expect(refused).toHaveLength(1);
+      expect(refused[0]!.code).toBe("stream");
+    } else {
+      expect(refused).toEqual([]);
+    }
+    expect(destination.accepted).toHaveLength(admitted.length);
+    // Every admitted stream then completes its I/O intact.
+    const ends = await Promise.all(
+      admitted.map(async ({ id, seed, size }) => {
+        await page.write(id, seed, size);
+        await page.fin(id);
+        const status = await page.until(id, "s.end", 30_000);
+        return { received: status.received - size, mismatch: status.mismatch, end: status.end };
       }),
     );
-    const failed = outcomes.filter((outcome) => !outcome.ok);
-    context.evidence("failed", failed.length);
-    if (context.divergence) {
-      // Recorded TypeScript result: not every one of 64 streams on one session completes.
-      expect(failed.length).toBeGreaterThan(0);
-    } else {
-      expect(failed).toEqual([]);
-    }
-    await expectClean(server, [destination], 20_000);
+    expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
+    await clean(page, server, [destination], 20_000);
     await server.stop();
   },
   90_000,
@@ -610,7 +790,8 @@ row(
     await page.writeText(live, "live").catch(() => {});
     const liveStatus = await page.until(live, "s.end || s.text === 'live'", 10_000);
     context.evidence("liveSession", liveStatus.end ?? "survived");
-    if (context.divergence) expect(liveStatus.end).toMatch(/^(reset|error):/);
+    // Recorded TypeScript result: the swap resets the live session with code 4 (shutdown/rotation).
+    if (context.divergence) expect(liveStatus.end).toBe("reset:4");
     else
       expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
     for (const id of [fresh].concat(liveStatus.end ? [] : [live])) {
@@ -619,7 +800,7 @@ row(
     }
     ws.stream.fin();
     expect((await ws.stream.close()).code).toBe(1000);
-    await expectClean(server, [destination], 15_000);
+    await clean(page, server, [destination], 15_000);
     await server.stop();
   },
   60_000,

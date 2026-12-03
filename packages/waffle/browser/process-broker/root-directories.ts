@@ -1,5 +1,5 @@
 import { filesystemIdentity } from "./descriptor-transport.js";
-import type { FilesystemIdentity } from "../../fs/protocol.js";
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
 import { isNativeInt32Array } from "../../memory/wait-async.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";

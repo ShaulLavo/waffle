@@ -12,7 +12,7 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 
 // Regressions for the PR207 review: budget bypass, wake-one starvation, failed output spans
 // and settled root leases. The probes follow the reviewer's retained cases.

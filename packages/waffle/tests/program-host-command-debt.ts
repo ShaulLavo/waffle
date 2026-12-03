@@ -5,7 +5,7 @@ import { commandShell } from "./program-host-command-fixture.js";
 const runtime = createRuntime({
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
-    mode: "memory",
+    storage: "memory",
   },
 });
 const callbacks = Promise.withResolvers<void>();

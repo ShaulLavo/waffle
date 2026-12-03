@@ -197,7 +197,7 @@ test("disabled diagnostics emit no name section, record no facts, and never bund
   expect(annotated.error).toBe(trap);
   expect(annotated.annotatedFrames).toBe(0);
 
-  for (const entry of ["core/index.ts", "fs/index.ts", "proc/index.ts", "interrupt/loader.ts"]) {
+  for (const entry of ["core/index.ts", "vfs/index.ts", "proc/index.ts", "interrupt/loader.ts"]) {
     const built = await Bun.build({
       entrypoints: [resolve(packageRoot, entry)],
       target: "browser",

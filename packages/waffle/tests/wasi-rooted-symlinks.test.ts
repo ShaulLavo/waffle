@@ -1,17 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { MemFS } from "../fs/memory.js";
-import { reapFilesystem } from "../fs/protocol.js";
+import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { TestVfs } from "./vfs-test-fs.js";
 import {
   preview1,
   rootedSymlinkExpected,
   rootedSymlinkScenario,
 } from "./fixtures/rooted-symlinks-guest.js";
-import { openVfsBackend, VFS_BACKEND_KINDS, type VfsBackendKind } from "./fixtures/vfs-backends.js";
 
 const DIRECTORY = 3,
   SYMLINK = 7,
   ALL = (1n << 29n) - 1n;
-function at(fs: MemFS, path: string) {
+function at(fs: TestVfs, path: string) {
   const found = fs.resolveAbsolute(path);
   if (typeof found === "number") throw new Error(`errno ${found}`);
   return found;
@@ -21,41 +20,47 @@ afterEach(() => {
   for (const stop of cleanups.splice(0).reverse()) stop();
 });
 
+function createFs(backend: "tmpfs" | "diskfs" = "tmpfs"): TestVfs {
+  const fs = new TestVfs({ backend });
+  cleanups.push(() => fs.close());
+  return fs;
+}
+
 test("Preview1 follows absolute and climbing links in the guest's root namespace", () => {
-  expect(rootedSymlinkScenario(new MemFS())).toEqual(rootedSymlinkExpected);
+  expect(rootedSymlinkScenario(createFs())).toEqual(rootedSymlinkExpected);
 });
 
-describe.each(VFS_BACKEND_KINDS)("worker-backed rooted symlinks (%s)", (kind: VfsBackendKind) => {
-  test("the worker-backed client resolves the same namespace and keeps rooted and confined cache entries apart", async () => {
-    const env = await openVfsBackend(kind);
+test("the worker-backed client resolves the same namespace and keeps rooted and confined cache entries apart", async () => {
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
+  });
+  try {
+    const child = fs.fork();
+    const worker = new Worker(
+      new URL("./fixtures/rooted-symlinks-worker.ts", import.meta.url).href,
+    );
     try {
-      const child = env.forkConnection();
-      const worker = new Worker(
-        new URL("./fixtures/rooted-symlinks-worker.ts", import.meta.url).href,
-      );
-      try {
-        const reply = new Promise<unknown>((resolve, reject) => {
-          worker.onmessage = ({ data }) => resolve(data);
-          worker.onerror = reject;
-        });
-        worker.postMessage(child, [child.port]);
-        expect(await reply).toEqual({
-          scenario: rootedSymlinkExpected,
-          same: true,
-          cache: [4, -63, 4, -63],
-        });
-      } finally {
-        worker.terminate();
-        reapFilesystem(child);
-      }
+      const reply = new Promise<unknown>((resolve, reject) => {
+        worker.onmessage = ({ data }) => resolve(data);
+        worker.onerror = reject;
+      });
+      worker.postMessage(child, [child.port]);
+      expect(await reply).toEqual({
+        scenario: rootedSymlinkExpected,
+        same: true,
+        cache: [4, -63, 4, -63],
+      });
     } finally {
-      await env.close();
+      worker.terminate();
     }
-  }, 15_000);
-});
+  } finally {
+    await fs.dispose();
+  }
+}, 15_000);
 
 test("a guest whose / is not the filesystem root keeps every lookup beneath its directories", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/volume/inside", "inside");
   fs.writeFile("/outside", "outside");
   const p = preview1(fs, { "/": "/volume" });
@@ -70,7 +75,7 @@ test("a guest whose / is not the filesystem root keeps every lookup beneath its 
 });
 
 test("closing the / preopen leaves the namespace rooted for directories still open", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/tmp/d/a.txt", "inside");
   const p = preview1(fs);
   cleanups.push(p.dispose);
@@ -81,21 +86,24 @@ test("closing the / preopen leaves the namespace rooted for directories still op
   expect(p.contents("../../tmp/d/a.txt", directory)).toBe("inside");
 });
 
-test("a held descriptor of a removed directory still climbs to its former parent, as on Linux", () => {
-  const fs = new MemFS();
-  fs.writeFile("/tmp/sibling", "beside");
-  fs.mkdirp("/tmp/gone");
-  const p = preview1(fs);
-  cleanups.push(p.dispose);
-  const directory = p.openDirectory("tmp/gone");
-  expect(p.rmdir("tmp/gone")).toBe(0);
-  expect(p.stat("..", true, directory)).toBe(DIRECTORY);
-  expect(p.contents("../sibling", directory)).toBe("beside");
-  expect(p.stat("anything", true, directory)).toBe(-44);
-});
+test.each(["tmpfs", "diskfs"] as const)(
+  "a held descriptor of a removed %s directory still climbs to its former parent, as on Linux",
+  (backend) => {
+    const fs = createFs(backend);
+    fs.writeFile("/tmp/sibling", "beside");
+    fs.mkdirp("/tmp/gone");
+    const p = preview1(fs);
+    cleanups.push(p.dispose);
+    const directory = p.openDirectory("tmp/gone");
+    expect(p.rmdir("tmp/gone")).toBe(0);
+    expect(p.stat("..", true, directory)).toBe(DIRECTORY);
+    expect(p.contents("../sibling", directory)).toBe("beside");
+    expect(p.stat("anything", true, directory)).toBe(-44);
+  },
+);
 
 test("rooted mode comes from what the / preopen opened, not how its path is spelled", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/volume/inside", "inside");
   fs.writeFile("/outside", "outside");
   fs.mkdirp("/volume/deep");
@@ -114,7 +122,7 @@ test("rooted mode comes from what the / preopen opened, not how its path is spel
 });
 
 test("an exec successor without a root preopen is confined, even for a directory it kept", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/peer", "peer");
   fs.mkdirp("/keep");
   let kept = -1;
@@ -128,7 +136,7 @@ test("an exec successor without a root preopen is confined, even for a directory
 });
 
 test("links from any directory reach live descriptors and /dev/null, never a physical stand-in", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/tmp/d/a.txt", "inside");
   const p = preview1(fs);
   cleanups.push(p.dispose);
@@ -152,7 +160,7 @@ test("links from any directory reach live descriptors and /dev/null, never a phy
 });
 
 test("lookups below a directory descriptor keep real parents, results and one 40-link budget", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.writeFile("/dir/file", "file");
   fs.writeFile("/sibling", "sibling");
   const p = preview1(fs);
@@ -172,7 +180,7 @@ test("lookups below a directory descriptor keep real parents, results and one 40
 });
 
 test("a trailing slash follows a final link for stat and open, and refuses it elsewhere", () => {
-  const fs = new MemFS();
+  const fs = createFs();
   fs.mkdirp("/directory");
   const p = preview1(fs);
   cleanups.push(p.dispose);
@@ -188,14 +196,17 @@ test("a trailing slash follows a final link for stat and open, and refuses it el
   expect(p.open("devslash")).toBe(-54);
 });
 
-test("MemFS keeps unrooted lookups confined and roots only when asked", () => {
-  const fs = new MemFS();
+test("VFS keeps unrooted lookups confined and roots only when asked", () => {
+  const fs = createFs();
   fs.writeFile("/a/b/file", "bytes");
   expect(fs.symlink(at(fs, "/abs"), "/a/b/file")).toBe(0);
   const dir = at(fs, "/a/b").node!;
   const file = at(fs, "/a/b/file").node;
   expect(fs.resolve(dir, "../../abs", true)).toBe(63);
   expect(fs.resolve(at(fs, "/").node!, "abs", true)).toBe(63);
-  expect(fs.resolve(dir, "../../../../abs", true, true)).toMatchObject({ node: file });
+  const resolved = fs.resolve(dir, "../../../../abs", true, true);
+  if (typeof resolved === "number" || resolved.node === undefined || file === undefined)
+    throw new Error("missing resolved file");
+  expect(fs.stat(resolved.node).ino).toBe(fs.stat(file).ino);
   expect(fs.resolve(dir, "../../abs", false, true)).toMatchObject({ name: "abs" });
 });

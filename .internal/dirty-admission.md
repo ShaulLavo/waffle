@@ -1,5 +1,7 @@
 # Dirty-growth admission
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 Persistent backends enable one shared dirty-admission ledger by default. Host
 operations, service requests, and direct guest writes use that ledger before
 changing file bytes, logical size, mode, time, or namespace. Memory-only backends

@@ -1,9 +1,27 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { expect, test } from "bun:test";
-import { browserRuntimeDiagnostic, diagnosticDeadline } from "./child-diagnostic-browser.js";
+import { browserRuntimeDiagnostic } from "./child-diagnostic-browser.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
-import { createFilesystemConnection } from "../fs/index.js";
+import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
+
+async function diagnosticDeadline<T>(
+  operation: Promise<T>,
+  label: string,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timeout`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const module = new WebAssembly.Module(
   new Uint8Array([

@@ -15,11 +15,17 @@ const DEFAULT_MAX_QUEUED_BATCHES = 256;
 const DEFAULT_MAX_QUEUED_BYTES = 64 * 1024;
 const CHANGE_FIXED_BYTES = 64;
 const MAX_FANOUT_LINKS = 512;
+const EMPTY_PATH = new Uint8Array(0);
 
 export interface WatchSubscriptionOptions {
   readonly mountId: MountId;
   readonly driver: FilesystemDriver;
   readonly rootInode: InodeId;
+  /**
+   * `"subtree"` (default) reports entries below `rootInode` by root-relative path. `"inode"`
+   * follows the `rootInode` identity itself wherever it is linked, with an empty path.
+   */
+  readonly target?: "subtree" | "inode";
   readonly ownerToken?: symbol;
   readonly recursive: boolean;
   readonly maxQueuedBatches?: number;
@@ -35,6 +41,7 @@ interface WatchSubscription {
   readonly mountId: MountId;
   readonly driver: FilesystemDriver;
   readonly rootInode: InodeId;
+  readonly inodeTarget: boolean;
   readonly ownerToken: symbol | undefined;
   readonly recursive: boolean;
   readonly maxQueuedBatches: number;
@@ -88,6 +95,11 @@ export class VfsWatchManager {
   private readonly subscriptions = new Map<number, WatchSubscription>();
   private nextId = 1;
 
+  /** Number of live subscriptions; every close, abort, expiry and mount retirement lowers it. */
+  get size(): number {
+    return this.subscriptions.size;
+  }
+
   subscribe(options: WatchSubscriptionOptions): {
     readonly id: number;
     readonly iterable: AsyncIterable<WatchBatch>;
@@ -107,6 +119,7 @@ export class VfsWatchManager {
       mountId: options.mountId,
       driver: options.driver,
       rootInode: options.rootInode,
+      inodeTarget: options.target === "inode",
       ownerToken: options.ownerToken,
       recursive: options.recursive,
       maxQueuedBatches: options.maxQueuedBatches ?? DEFAULT_MAX_QUEUED_BATCHES,
@@ -154,7 +167,8 @@ export class VfsWatchManager {
     const snapshot = await this.captureProjectionSnapshot(event);
     for (const sub of targets) {
       if (sub.closed) continue;
-      if (snapshot.truncated) {
+      // An identity watch needs no aliases, so a truncated fan-out cannot cost it events.
+      if (snapshot.truncated && !sub.inodeTarget) {
         this.pushOverflowGap(sub);
         continue;
       }
@@ -309,6 +323,7 @@ export class VfsWatchManager {
     event: MutationWatchEvent,
     snapshot: { readonly parentLinks: readonly ParentLink[] | undefined },
   ): Promise<WatchChange[] | "overflow"> {
+    if (sub.inodeTarget) return projectInode(sub.rootInode, event);
     if (event.inode !== sub.rootInode && sub.isCoveredInView?.(event.inode)) {
       return [];
     }
@@ -377,6 +392,24 @@ export class VfsWatchManager {
     }
     return undefined;
   }
+}
+
+/** Changes of one followed identity carry an empty path: the watcher already names the node. */
+function projectInode(inode: InodeId, event: MutationWatchEvent): WatchChange[] {
+  const out: WatchChange[] = [];
+  if (event.inode === inode) {
+    out.push({ kind: event.kind, entryKind: event.entryKind, path: EMPTY_PATH, file: event.file });
+  }
+  const exchanged = event.exchanged;
+  if (exchanged?.inode === inode) {
+    out.push({
+      kind: "rename",
+      entryKind: exchanged.entryKind,
+      path: EMPTY_PATH,
+      file: exchanged.file,
+    });
+  }
+  return out;
 }
 
 function pushRenameTransition(

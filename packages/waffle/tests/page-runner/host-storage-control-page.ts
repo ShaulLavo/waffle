@@ -27,7 +27,7 @@ declare global {
 }
 const config = window.__suiteConfiguration;
 const foreign = `host-storage-${config.run}-foreign`;
-const sentinels = [foreign, "waffle-workspace"];
+const sentinels = [foreign, "waffle-diskfs-waffle-workspace"];
 const release = Promise.withResolvers<void>();
 let runtime: Runtime | undefined;
 const channelName = `host-storage-${config.run}`;
@@ -114,19 +114,16 @@ async function exercise(name: string): Promise<void> {
   state.constructors++;
   runtime = createRuntime({
     workers: { fs: `/storage-worker.js?channel=${encodeURIComponent(channelName)}` },
-    filesystem: {
-      mode: "fast",
-      name,
-    },
+    filesystem: { storage: "indexeddb", name: name.slice("waffle-diskfs-".length) },
   });
   try {
     await runtime.filesystem.writeFile(
       "/owned-value",
-      new TextEncoder().encode("actual FAST value"),
+      new TextEncoder().encode("actual IndexedDB value"),
     );
     const bytes = await runtime.filesystem.readFile("/owned-value");
-    if (!bytes || new TextDecoder().decode(bytes) !== "actual FAST value")
-      throw new Error("FAST_READ_MISMATCH");
+    if (!bytes || new TextDecoder().decode(bytes) !== "actual IndexedDB value")
+      throw new Error("INDEXEDDB_READ_MISMATCH");
   } finally {
     await runtime.dispose();
     runtime = undefined;

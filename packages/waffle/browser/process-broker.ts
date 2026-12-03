@@ -32,7 +32,8 @@ import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-contex
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
 import { directoryProcesses } from "../proc/directory.js";
-import { type FilesystemIdentity, isRevoked } from "../fs/protocol.js";
+import { isRevoked } from "../core/filesystem-section.js";
+import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
 import type { CommandPrograms } from "../proc/registry.js";
@@ -1539,7 +1540,6 @@ export class BrowserProcessBroker {
       }
       this.retirementGate.resolve();
       this.clearDisposedState();
-      if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
     })().then(resolve, reject);
     return disposal;
   }

@@ -15,6 +15,7 @@ import {
 } from "../types.js";
 import {
   INLINE_DATA_MAX_BYTES,
+  assertSymlinkTargetFits,
   decodeDirEntry,
   decodeFileBlock,
   decodeInode,
@@ -424,14 +425,7 @@ export async function applyDiskfsReplaceContent(
   await host.putInode(target);
 
   // Remove stage inode & stage registry entry (its data blocks are now owned by target.ino)
-  host.roots.fileBlocks = await host.btree.deletePrefix(
-    host.roots.fileBlocks,
-    encodeFileBlockPrefix(stage.inode),
-  );
-  host.roots.inodes = await host.btree.delete(
-    host.roots.inodes,
-    encodeU64Key(KeyTag.INODE, stageNode.ino),
-  );
+  await host.deleteInodeAndBlocks(stageNode.ino);
   host.roots.stages = await host.btree.delete(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),
@@ -530,6 +524,7 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   },
 ): Promise<DiskfsPublicOpResult> {
   validateEntryName(name);
+  assertSymlinkTargetFits(targetBytes);
   const binding = makeOpBinding(
     "replaceSymlink",
     parentIno,

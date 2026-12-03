@@ -1,5 +1,7 @@
 # Persistent authority four-page proof
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 This bounded Chromium scenario checks the private persistent authority against native
 IndexedDB. It adds coverage, not a new filesystem or a stronger durability contract.
 The existing two-page controls remain unchanged.

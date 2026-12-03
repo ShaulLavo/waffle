@@ -19,10 +19,10 @@ import {
 } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-} from "../fs/protocol.js";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome, startStatus } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";

@@ -26,50 +26,6 @@ function capture(
 function multiset(capture: { events: { rawURL?: string }[] }) {
   return capture.events.map(({ rawURL: _rawURL, ...event }) => JSON.stringify(event)).sort();
 }
-function withoutStorageRoot(value: Parameters<typeof multiset>[0], bytes: number) {
-  const events = multiset(value);
-  for (const outcome of ["attempt", "success"]) {
-    const root = JSON.stringify({
-      realm: "page-owned-javascript",
-      purpose: "startup",
-      constructor: "SharedArrayBuffer",
-      descriptor: { initial: bytes, maximum: bytes, growable: false },
-      outcome,
-    });
-    expect(events.filter((event) => event === root)).toHaveLength(1);
-    events.splice(events.indexOf(root), 1);
-  }
-  return events;
-}
-/** An identity no longer constructs its 95 empty growable data segments. The filesystem owner
- * builds each fixed segment when a page in it is first needed, so startup declares none. */
-function withoutEagerSegments(expected: string[]) {
-  const segment = (outcome: string) =>
-    JSON.stringify({
-      realm: "page-owned-javascript",
-      purpose: "startup",
-      constructor: "SharedArrayBuffer",
-      descriptor: { initial: 0, maximum: 16 * 1024 * 1024, growable: true },
-      outcome,
-    });
-  const placeholders = [segment("attempt"), segment("success")];
-  for (const placeholder of placeholders)
-    expect(expected.filter((event) => event === placeholder)).toHaveLength(95);
-  return expected.filter((event) => !placeholders.includes(event));
-}
-/** Private large inputs shrank the arena maximum and added one word to each request control. */
-function withPrivateInputArena(expected: string[]) {
-  return expected
-    .map((event) =>
-      event
-        .replaceAll('"maximum":2147479552', '"maximum":134316032')
-        .replaceAll(
-          '"initial":64,"maximum":64,"growable":false',
-          '"initial":72,"maximum":72,"growable":false',
-        ),
-    )
-    .sort();
-}
 function withoutIdleWorkers(expected: string[]) {
   for (const outcome of ["attempt", "success"]) {
     const idle = JSON.stringify({
@@ -139,25 +95,56 @@ function withReusableRegistryCells(expected: string[]) {
     )
     .sort();
 }
-/** The filesystem signal carries a transport word beside its wake word: 8 bytes, not 4. */
-function withTransportSignal(expected: string[]) {
-  const word = '"initial":4,"maximum":4,"growable":false';
-  return expected
-    .flatMap((event, index) => {
-      if (!event.includes(word) || !event.includes('"purpose":"startup"')) return [event];
-      // The signal is the first one-word startup buffer each outcome records.
-      const outcome = event.includes('"outcome":"attempt"') ? "attempt" : "success";
-      const first = expected.findIndex(
-        (other) =>
-          other.includes(word) &&
-          other.includes('"purpose":"startup"') &&
-          other.includes(`"outcome":"${outcome}"`),
-      );
-      return [
-        index === first ? event.replace(word, '"initial":8,"maximum":8,"growable":false') : event,
-      ];
-    })
-    .sort();
+type Descriptor = { initial: number; maximum: number; growable: boolean };
+const outcomes = ["attempt", "success"] as const;
+function allocation(purpose: string, descriptor: Descriptor, outcome: string) {
+  return JSON.stringify({
+    realm: "page-owned-javascript",
+    purpose,
+    constructor: "SharedArrayBuffer",
+    descriptor,
+    outcome,
+  });
+}
+const fixed = (bytes: number): Descriptor => ({ initial: bytes, maximum: bytes, growable: false });
+function take(events: string[], purposes: readonly string[], descriptor: Descriptor) {
+  for (const purpose of purposes)
+    for (const outcome of outcomes) {
+      const at = events.indexOf(allocation(purpose, descriptor, outcome));
+      expect(at, `${purpose} ${JSON.stringify(descriptor)} ${outcome}`).toBeGreaterThanOrEqual(0);
+      events.splice(at, 1);
+    }
+}
+function give(events: string[], purposes: readonly string[], descriptor: Descriptor) {
+  for (const purpose of purposes)
+    for (const outcome of outcomes) events.push(allocation(purpose, descriptor, outcome));
+}
+/**
+ * The VFS kernel Worker owns all filesystem state. Each page identity (the startup root, two
+ * connections, a fork, a group and a guest) now allocates one fixed 68 KiB kernel lane and one
+ * more revocation word. They replace the legacy connection buffer, request control, transport
+ * signal and growable request arena (a 64 MiB arena after a fallback refusal). Startup adds the
+ * 4096-slot owner-state table and drops the shared tree, lock table, 95 segment placeholders and
+ * the 64 MiB storage root.
+ */
+function withKernelLanes(expected: string[], fallback: boolean) {
+  const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
+  const events = expected.slice();
+  take(events, identities, fixed(49156));
+  take(events, ["startup", "connection", "fork", "group", "guest"], fixed(64));
+  take(events, identities.slice(1), fixed(8));
+  const arena = (event: string) => /"maximum":(2147479552|67108864),"growable":true/.test(event);
+  expect(events.filter(arena)).toHaveLength(fallback ? 16 : 8);
+  const placeholder = { initial: 0, maximum: 16 * 1024 * 1024, growable: true };
+  for (let index = 0; index < 95; index++) take(events, ["startup"], placeholder);
+  take(events, ["startup"], fixed(262144));
+  take(events, ["startup"], fixed(32));
+  take(events, ["startup"], fixed(64 * 1024 * 1024));
+  const remaining = events.filter((event) => !arena(event));
+  give(remaining, identities, fixed(69632));
+  give(remaining, identities.slice(1), fixed(4));
+  give(remaining, ["startup"], fixed(16384));
+  return remaining.sort();
 }
 for (const [mode, agent] of [
   ["normal", "desktop"],
@@ -187,6 +174,8 @@ for (const [mode, agent] of [
         fixtureSource
           .replace("groupPlan.shared", "groupInput")
           .replace("worker: pathToFileURL(", "workerUrl: pathToFileURL(")
+          // The historical runtime defaulted to IndexedDB; select its in-memory filesystem.
+          .replace("createRuntime();", 'createRuntime({ filesystem: { mode: "memory" } });')
           .replace(
             '"./memory-group-pie.js"',
             JSON.stringify(new URL("./fixtures/memory-group-pie.ts", import.meta.url).href),
@@ -206,21 +195,16 @@ for (const [mode, agent] of [
         );
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
-      expect(withoutStorageRoot(current, 33_813_544)).toEqual(
-        withPublisherFilesystemWorker(
-          withTransportSignal(
+      expect(multiset(current)).toEqual(
+        withKernelLanes(
+          withPublisherFilesystemWorker(
             withReusableRegistryCells(
               withGroupMemberCells(
-                withExecutionObservation(
-                  withPrivateInputArena(
-                    withoutIdleWorkers(
-                      withoutEagerSegments(withoutStorageRoot(baseline, 64 * 1024 * 1024)),
-                    ),
-                  ),
-                ),
+                withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
               ),
             ),
           ),
+          mode === "fallback",
         ),
       );
       // No page-owned startup construction is a growable buffer sized for a data segment.

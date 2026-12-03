@@ -1,4 +1,4 @@
-export type ResourceCloseEvent =
+type ResourceCloseEvent =
   | { kind: "started"; resource: { close(): Promise<void> } }
   | { kind: "fulfilled"; resource: { close(): Promise<void> } }
   | { kind: "rejected"; resource: { close(): Promise<void> }; reason: unknown };

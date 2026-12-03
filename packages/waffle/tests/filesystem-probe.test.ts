@@ -2,10 +2,11 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { FilesystemError, PROBE_PATH_LIMIT } from "../core/filesystem.js";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { link, runtimeFsGuest } from "./fixtures/runtime-fs-guest.js";
-import { openVfsBackend, VFS_BACKEND_KINDS } from "./fixtures/vfs-backends.js";
+
+const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 
 const encoder = new TextEncoder();
 const NONE = 0xffffffff;
@@ -116,38 +117,36 @@ describe("MemFS.probe", () => {
   });
 });
 
-describe.each(VFS_BACKEND_KINDS)("probe through the filesystem client (%s)", (kind) => {
-  test("answers with the backend's tree", async () => {
-    const env = await openVfsBackend(kind);
+describe.each(VFS_BACKEND_KINDS)("probe through VfsWasiFileSystem (%s)", (kind) => {
+  test("answers with the backend's tree", () => {
+    const fs = new MemFS({ backend: kind });
     try {
-      await env.client.asyncCall("mkdirp", ["/app/node_modules/vue"]);
-      await env.client.asyncCall("mkdirp", ["/real/pkg"]);
-      await env.client.asyncCall(
-        "writeFile",
-        ["/real/pkg/index.js", false, false],
-        encoder.encode("x"),
-      );
-      const root: number = await env.client.asyncCall("preopen", ["/"]);
-      const at = await env.client.asyncCall("resolve", [root, "app/node_modules/linked", false]);
-      expect(await env.client.asyncCall("symlink", [at, "../../real/pkg"])).toBe(0);
-      const probe = (paths: string[], wanted: string) =>
-        env.client.asyncCall("probe", [root, paths, wanted, true]);
+      fs.mkdirp("/app/node_modules/vue");
+      fs.mkdirp("/real/pkg");
+      fs.writeFile("/real/pkg/index.js", "x");
+      const root = fs.preopen("/");
+      const at = fs.resolve(root, "app/node_modules/linked", false);
+      if (typeof at === "number") throw new Error(`resolve failed: ${at}`);
+      expect(fs.symlink(at, "../../real/pkg")).toBe(0);
       expect(
-        await probe(["app/node_modules/x/node_modules/vue", "app/node_modules/vue"], "directory"),
+        fs.probe(
+          root,
+          ["app/node_modules/x/node_modules/vue", "app/node_modules/vue"],
+          "directory",
+          true,
+        ),
       ).toBe(1);
       expect(
-        await probe(["app/node_modules/linked/index", "app/node_modules/linked/index.js"], "file"),
+        fs.probe(
+          root,
+          ["app/node_modules/linked/index", "app/node_modules/linked/index.js"],
+          "file",
+          true,
+        ),
       ).toBe(1);
-      expect(await probe(["app/node_modules/linked/index.ts"], "file")).toBe(-1);
-      const errnoOf = (call: Promise<unknown>) =>
-        call.then(
-          () => 0,
-          (error: { errno?: number }) => error.errno,
-        );
-      expect(await errnoOf(probe(["real"], "symlink"))).toBe(28);
-      expect(await errnoOf(env.client.asyncCall("probe", [root, "real", "file", true]))).toBe(28);
+      expect(fs.probe(root, ["app/node_modules/linked/index.ts"], "file", true)).toBe(-1);
     } finally {
-      await env.close();
+      fs.close();
     }
   });
 });

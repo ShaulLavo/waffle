@@ -8,11 +8,8 @@ const source = "console.log('git');\n";
 async function symlink(runtime: Runtime, path: string, target: string) {
   const client = new FilesystemClient(runtime.filesystem.fork());
   try {
-    const slash = path.lastIndexOf("/");
-    const directory = await client.asyncCall("preopen", [path.slice(0, slash) || "/"]);
-    const resolved = await client.asyncCall("resolve", [directory, path.slice(slash + 1), false]);
-    const errno = await client.asyncCall("symlink", [resolved, target]);
-    if (errno) throw new Error(`symlink ${path}: errno ${errno}`);
+    // The page's main thread cannot block, so use the guest client's async lane entry point.
+    await client.client.symlink(target, path);
   } finally {
     client.dispose();
   }
@@ -49,7 +46,7 @@ async function entries(runtime: Runtime, path: string) {
 Reflect.set(globalThis, "gitDispose", async () => {
   const runtime = createRuntime({
     workers: { fs: new URL("./fs-worker.js", location.href) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const results: Record<string, unknown> = {};
   try {

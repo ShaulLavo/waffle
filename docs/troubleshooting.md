@@ -45,13 +45,13 @@ A page may own only one live runtime at a time. You called `createRuntime()` aga
 
 Inspect `exit.error`:
 
-| `error` | Meaning |
-| --- | --- |
-| `ENOENT` | No file exists at the executable path (shell status 127). |
-| `EACCES` | The path is a directory, or a file with no registered program or runnable script (shell status 126). |
-| `ENOEXEC` | Downloaded bytes were not valid WebAssembly. |
-| `EIO` | A URL fetch failed or the adapter launcher threw. |
-| `ENOMEM` | Shared-memory admission or Wasm memory allocation was refused (common on Safari if declared maximums exceed the address-space cage). |
+| `error`   | Meaning                                                                                                                              |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `ENOENT`  | No file exists at the executable path (shell status 127).                                                                            |
+| `EACCES`  | The path is a directory, or a file with no registered program or runnable script (shell status 126).                                 |
+| `ENOEXEC` | Downloaded bytes were not valid WebAssembly.                                                                                         |
+| `EIO`     | A URL fetch failed or the adapter launcher threw.                                                                                    |
+| `ENOMEM`  | Shared-memory admission or Wasm memory allocation was refused (common on Safari if declared maximums exceed the address-space cage). |
 
 See [Host ABI](host-abi.md) for all startup error codes and [Shared-memory reservations](shared-memory.md) for Safari sizing guidance.
 
@@ -59,26 +59,14 @@ See [Host ABI](host-abi.md) for all startup error codes and [Shared-memory reser
 
 Call `(await runtime.processes()).startStates()` while it waits. Each row reports the `step` where startup paused and its timestamp. See [Process observation](process-observation.md#start-states).
 
-## `Unsupported VFS mode: safe`
-
-`mode: "safe"` throws `VfsError` with code `UNSUPPORTED_VFS`. SAFE mode is reserved and has no fallback. Use `"memory"` (default) or `"fast"` (IndexedDB checkpoint persistence). See [Filesystem modes](vfs.md).
-
 ## Files disappear after a page reload
 
-- `createRuntime()` defaults to `mode: "memory"`, which is volatile. Pass `filesystem: { mode: "fast", name: "my-workspace" }` to persist files.
-- In `"fast"` mode, `writeFile()` returns once shared memory has the bytes. Call `await runtime.filesystem.flush()` or `await runtime.filesystem.writeFileDurable()` before closing or reloading the tab.
+The default filesystem is in memory. Set `filesystem: { storage: "indexeddb", name: "my-workspace" }` to persist files, and call `flush()` or `writeFileDurable()` before closing the runtime. See [Persist the filesystem](guides/persist-the-filesystem.md).
 
-See [Persist the filesystem](guides/persist-the-filesystem.md).
+## `VfsError` with code `WORKSPACE_BUSY`
 
-## One tab fails with `ownershipLost: true` when a second tab opens
+Another runtime, usually in another tab, owns the workspace. Close that runtime first, or for an IndexedDB workspace set `filesystem.onBusy` to `"wait"` so startup waits for the lease. Tabs cannot share a live workspace. See [Storage ownership](storage.md).
 
-IndexedDB defaults to `whenBusy: "takeover"`, so a second tab steals the workspace lock and fences the first tab. To change this behavior:
+## `VfsError` with code `UNSUPPORTED_FORMAT`
 
-- Pass `whenBusy: "attach"` to share one live elected Host tab across same-origin tabs with automatic failover.
-- Pass `whenBusy: "wait"` to queue the second tab until the first tab closes.
-
-See [Storage ownership](storage.md).
-
-## `INVALID_VFS_FORMAT` when opening a saved workspace
-
-The persisted workspace schema is incompatible or corrupt. Waffle never silently wipes data. Offer a user-confirmed reset using `deleteUnreadableWorkspace()` from `@waffle-os/runtime/workspaces`, which rechecks unreadability under lock before deleting.
+The workspace was saved by the filesystem Waffle used before diskfs. Waffle does not read or migrate that format and leaves the data untouched. Delete the old IndexedDB database or OPFS directory, or open a different `filesystem.name`. See [Filesystem storage](vfs.md#formats).

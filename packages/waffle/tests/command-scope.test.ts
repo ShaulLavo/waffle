@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { createFilesystemIdentity, type FilesystemIdentity } from "../fs/protocol.js";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
+import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js";
 import { controlLoad } from "../proc/control.js";
 import {

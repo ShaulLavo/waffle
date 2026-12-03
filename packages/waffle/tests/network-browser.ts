@@ -7,7 +7,7 @@ import {
   type RuntimeNetwork,
   type RuntimeNetworkPathScope,
 } from "../index.js";
-import { FilesystemClient } from "../fs/client.js";
+import { VfsRuntimeClient as FilesystemClient } from "../vfs/runtime-bridge.js";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { preview1ListenerBrowserCases } from "./preview1-listener-browser.js";
 import { networkFlowCases } from "./network-flow-cases.js";
@@ -169,16 +169,33 @@ async function read(guest: Guest, handle: number): Promise<unknown> {
   );
 }
 
+async function disposeScopedClient(entry: {
+  readonly client: FilesystemClient;
+  readonly fd?: number;
+}): Promise<void> {
+  if (entry.fd !== undefined) {
+    try {
+      await entry.client.client.closeFd(entry.fd);
+    } catch {
+      // Teardown still disposes the connected client after a failed close.
+    }
+  }
+  entry.client.dispose();
+}
+
 /** Real FS socket nodes between two scoped workers; unscoped and external connects are denied. */
 async function unixCases(runtime: Runtime, make: (scope?: RuntimeNetworkPathScope) => Guest) {
   await runtime.filesystem.mkdirp("/tmp");
   const root = await runtime.filesystem.directoryHandle("/");
-  const clients: FilesystemClient[] = [];
+  const clients: { readonly client: FilesystemClient; fd?: number }[] = [];
   const scope = async () => {
     const filesystem = runtime.filesystem.createIdentity();
     const client = new FilesystemClient(runtime.filesystem.connect(filesystem));
-    clients.push(client);
-    await client.asyncCall("preopen", ["/"]);
+    const entry: { readonly client: FilesystemClient; fd?: number } = { client };
+    clients.push(entry);
+    // Open `/` asynchronously: the page main thread cannot block on a sync preopen, and
+    // attachSocketScope requires the guest identity to hold the scoped directory FD.
+    entry.fd = await client.client.open("/", { access: "read", directory: true });
     return { filesystem, directory: root.handle };
   };
   try {
@@ -221,7 +238,7 @@ async function unixCases(runtime: Runtime, make: (scope?: RuntimeNetworkPathScop
     );
     await abstractCase(runtime, unscoped, client);
   } finally {
-    for (const client of clients) client.dispose();
+    for (const entry of clients) await disposeScopedClient(entry);
     root.release();
   }
 }
@@ -480,7 +497,7 @@ export async function networkBrowserCases(
   const activationCount = () => processActivations;
   const runtime = createRuntime({
     workers: { fs: "/network-fs.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost(options) {
       processActivations++;
       if (phase !== "preview1") throw Error("Networking activated processes");

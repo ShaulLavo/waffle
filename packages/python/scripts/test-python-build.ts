@@ -414,9 +414,15 @@ test("owned compiler scratch is removed after failure while caller data survives
 
 test("generated Python audit imports resolve in Node from the package directory", (context) => {
   const { directory, put } = fixture(context);
-  put("audit-api.mjs", "export class Wasi {}\nexport class MemFS {}\n");
+  put(
+    "audit-api.mjs",
+    "export class Wasi {}\nexport class SharedFilesystem {}\nexport class VfsRuntimeClient {}\n",
+  );
   const script = pythonAuditScript(
-    resolve(directory, "audit-api.mjs"),
+    {
+      api: resolve(directory, "audit-api.mjs"),
+      filesystemWorker: resolve(directory, "audit-fs-worker.mjs"),
+    },
     auditWaffleSource(repositoryRoot),
   );
   const body = script.indexOf("const output=");

@@ -1,8 +1,8 @@
 import type { Runtime } from "../runtime.js";
 import type { RuntimeRootOptions } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { FilesystemClient } from "../fs/client.js";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import {
@@ -25,7 +25,7 @@ export async function commandShell(
   const identity = runtime.filesystem.createIdentity();
   transport.data = { filesystem: identity };
   await service.adoptRuntimeRoot(transport, { memory: [], ...options });
-  const filesystem = new FilesystemClient(runtime.filesystem.connect(identity));
+  const filesystem = new VfsRuntimeClient(runtime.filesystem.connect(identity));
   cleanup.push(() => filesystem.dispose());
   const descriptors = new DescriptorTable();
   cleanup.push(() => descriptors.dispose());
@@ -90,12 +90,7 @@ export async function commandShell(
     },
     async file(fd: number, path: string, append = false) {
       await runtime.filesystem.writeFile(path, new Uint8Array());
-      const root: number = await filesystem.asyncCall("preopen", ["/"]);
-      const resolved: { node?: number } | number = await filesystem.asyncCall("resolve", [
-        root,
-        path.slice(1),
-        true,
-      ]);
+      const resolved = filesystem.resolve(filesystem.preopen("/"), path.slice(1), true);
       if (typeof resolved === "number" || resolved.node === undefined)
         throw new Error("missing file");
       const handle = resolved.node;

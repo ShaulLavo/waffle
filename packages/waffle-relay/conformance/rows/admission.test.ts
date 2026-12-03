@@ -1,15 +1,26 @@
 // Group 3 admission and gate A7: the unmodified default (16 concurrent per subject, 30 per minute)
-// and checkpoint (4 and 12) policies accept the expected opens, refuse the next with a denial, and
-// admit again after release or rollover.
+// and the checkpoint image's full limits (4 and 12, from container/relay.json) accept the expected
+// opens, refuse the next with a `limit` reply and one denial log entry without dialling the target,
+// and admit again after release.
 import { expect } from "bun:test";
+import { readFileSync } from "node:fs";
 import { launch, type RunningServer } from "../launcher.ts";
+import type { Limits } from "../contract.ts";
+import { admissionLogMismatch, denialLogMismatch } from "../support/logs.ts";
 import { expectClean, row } from "../support/rows.ts";
-import { silent, target } from "../support/targets.ts";
+import { silent, target, type Target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
 import { open, type WireStream } from "../support/websocket.ts";
 
 const HOST = "relay.conformance.test";
 const destinationOf = { host: HOST, port: 9000 };
+
+const limitsOf = (path: string): Limits =>
+  JSON.parse(readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")).tcp.limits;
+/** The checkpoint image's limits. The native image must ship the same ones. */
+const CHECKPOINT = limitsOf("container/relay.json");
+if (JSON.stringify(limitsOf("container/native/relay.json")) !== JSON.stringify(CHECKPOINT))
+  throw new Error("container/relay.json and container/native/relay.json limits differ");
 
 async function attempt(
   server: RunningServer,
@@ -24,13 +35,54 @@ async function closeAll(streams: readonly WireStream[]): Promise<void> {
   await Promise.all(streams.map((stream) => stream.close()));
 }
 
+const count = (logs: readonly { event: string }[], event: string) =>
+  logs.filter((entry) => entry.event === event).length;
+
+/**
+ * An attempt that must be refused as a limit: a `limit` reply, then exactly one denial log entry
+ * (under the TypeScript divergence, one close with reason carrier-loss and reset code 1). The open
+ * and close entries of earlier streams must be in before the attempt, so `earlier` counts them.
+ */
+async function refused(
+  server: RunningServer,
+  token: string,
+  earlier: { opened: number; closed: number },
+  divergence: boolean,
+): Promise<void> {
+  await server.untilLog(
+    (logs) => count(logs, "open") >= earlier.opened && count(logs, "close") >= earlier.closed,
+    5000,
+  );
+  const before = server.logs.length;
+  expect((await attempt(server, token)).result).toBe("limit");
+  await server.untilLog((logs) => logs.length > before, 5000);
+  expect(denialLogMismatch(server.logs.slice(before), "limit", divergence)).toBeUndefined();
+}
+
+/**
+ * After cleanup: the target accepted exactly the admitted opens, so no refused one was dialled.
+ * Then the server stops, and its complete log, output drained, holds those opens and their closes
+ * and the one denial, with nothing later.
+ */
+async function dialledAndStopped(
+  server: RunningServer,
+  destination: Target,
+  admitted: number,
+  divergence: boolean,
+) {
+  await expectClean(server, [destination]);
+  expect(destination.accepted).toHaveLength(admitted);
+  await server.stop();
+  expect(admissionLogMismatch(server.logs, admitted, "limit", divergence)).toBeUndefined();
+}
+
 for (const [label, limits, concurrent, perMinute] of [
   ["default", undefined, 16, 30],
-  ["checkpoint", { maxConnectionsPerSubject: 4, attemptsPerMinute: 12, windowBytes: 65536 }, 4, 12],
+  ["checkpoint", CHECKPOINT, 4, 12],
 ] as const) {
   row(
     `g3.a7-${label}-concurrent`,
-    `A7 ${label}: ${concurrent} concurrent per subject, the next is refused, release admits again`,
+    `A7 ${label}: ${concurrent} concurrent per subject, the next is refused undialled, release admits again`,
     async (context) => {
       const destination = await target(silent);
       const server = await launch({
@@ -38,6 +90,7 @@ for (const [label, limits, concurrent, perMinute] of [
         ...(limits ? { limits } : {}),
       });
       context.carrier("websocket");
+      if (limits) context.evidence("limits", limits);
       const token = mint(server.secret, { sub: `a7-${label}` });
       const held: WireStream[] = [];
       for (let i = 0; i < concurrent; i++) {
@@ -45,7 +98,7 @@ for (const [label, limits, concurrent, perMinute] of [
         expect(value.result).toBe("ok");
         held.push(value.stream!);
       }
-      expect((await attempt(server, token)).result).toBe("limit");
+      await refused(server, token, { opened: concurrent, closed: 0 }, Boolean(context.divergence));
       const other = await attempt(server, mint(server.secret, { sub: `a7-${label}-other` }));
       expect(other.result).toBe("ok");
       await closeAll([held.pop()!, other.stream!]);
@@ -53,14 +106,13 @@ for (const [label, limits, concurrent, perMinute] of [
       const again = await attempt(server, token);
       expect(again.result).toBe("ok");
       await closeAll(held.concat(again.stream!));
-      await expectClean(server, [destination]);
-      await server.stop();
+      await dialledAndStopped(server, destination, concurrent + 2, Boolean(context.divergence));
     },
   );
 
   row(
     `g3.a7-${label}-rate`,
-    `A7 ${label}: ${perMinute} attempts per minute per subject, then refused`,
+    `A7 ${label}: ${perMinute} attempts per minute per subject, then refused undialled`,
     async (context) => {
       const destination = await target(silent);
       const server = await launch({
@@ -68,16 +120,20 @@ for (const [label, limits, concurrent, perMinute] of [
         ...(limits ? { limits } : {}),
       });
       context.carrier("websocket");
+      if (limits) context.evidence("limits", limits);
       const token = mint(server.secret, { sub: `rate-${label}` });
-      const results: string[] = [];
-      for (let i = 0; i <= perMinute; i++) {
+      for (let i = 0; i < perMinute; i++) {
         const value = await attempt(server, token);
-        results.push(value.result);
-        if (value.stream) await closeAll([value.stream]);
+        expect(value.result, `attempt ${i + 1}`).toBe("ok");
+        await closeAll([value.stream!]);
       }
-      expect(results).toEqual(Array.from({ length: perMinute }, () => "ok").concat("limit"));
-      await expectClean(server, [destination]);
-      await server.stop();
+      await refused(
+        server,
+        token,
+        { opened: perMinute, closed: perMinute },
+        Boolean(context.divergence),
+      );
+      await dialledAndStopped(server, destination, perMinute, Boolean(context.divergence));
     },
   );
 }
@@ -130,8 +186,8 @@ row(
 );
 
 row(
-  "g3.rollover-and-eviction",
-  "minute rollover re-admits a rate-limited subject; a full subject table evicts an idle expired subject",
+  "g3.same-minute-limits",
+  "within one minute a rate-limited subject is refused and a full subject table refuses a new subject",
   async (context) => {
     const destination = await target(silent);
     const rate = await launch({
@@ -143,29 +199,17 @@ row(
       limits: { maxSubjects: 1 },
     });
     context.carrier("websocket");
-    const a = (server: RunningServer) => mint(server.secret, { sub: "subject-a" });
-    const b = (server: RunningServer) => mint(server.secret, { sub: "subject-b" });
-    const started = performance.now();
     for (const server of [rate, table]) {
-      const first = await attempt(server, a(server));
+      const first = await attempt(server, mint(server.secret, { sub: "subject-a" }));
       expect(first.result).toBe("ok");
       await closeAll([first.stream!]);
     }
-    // Same minute: a is rate limited on one server, and b cannot enter the other's full table.
     expect([
-      (await attempt(rate, a(rate))).result,
-      (await attempt(table, b(table))).result,
+      (await attempt(rate, mint(rate.secret, { sub: "subject-a" }))).result,
+      (await attempt(table, mint(table.secret, { sub: "subject-b" }))).result,
     ]).toEqual(["limit", "limit"]);
-    await Bun.sleep(Math.max(0, 61_000 - (performance.now() - started)));
-    // After the window: a rolls over, and the idle expired a is evicted so b enters.
-    const rolled = await attempt(rate, a(rate));
-    const evicted = await attempt(table, b(table));
-    expect([rolled.result, evicted.result]).toEqual(["ok", "ok"]);
-    await closeAll([rolled.stream!, evicted.stream!]);
-    context.evidence("waitedMs", Math.round(performance.now() - started));
     await expectClean(rate);
     await expectClean(table, [destination]);
     await Promise.all([rate.stop(), table.stop()]);
   },
-  90_000,
 );

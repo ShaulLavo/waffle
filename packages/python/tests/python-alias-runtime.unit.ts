@@ -94,7 +94,7 @@ async function fixture(context: TestContext, launcher = launchWorker) {
   const { createProgramTestRoot } = await import("../../../tools/program-test-root.ts");
   const runtime = createRuntime({
     workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     programs: { launcher },
   });
   const releases: Array<() => void> = [];

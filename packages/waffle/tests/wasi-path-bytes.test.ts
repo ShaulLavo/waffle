@@ -6,9 +6,7 @@ import {
   RIGHT_FD_READ,
 } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { FilesystemClient } from "../fs/client.js";
-import { MemFS } from "../fs/memory.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
+import { TestVfs } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 
 const ROOT = 3;
@@ -103,15 +101,8 @@ function guest(fs: FileSystem, preopens: Record<string, string> = { "/": "/" }) 
 }
 
 async function withGuest(run: (value: ReturnType<typeof guest>) => void): Promise<void> {
-  const pair = createFilesystemConnection();
-  const fs = new FilesystemClient(pair.client);
-  const worker = new Worker(new URL("./fixtures/filesystem-port-service.ts", import.meta.url).href);
-  const stopped = new Promise<void>((resolve) =>
-    worker.addEventListener("close", () => resolve(), { once: true }),
-  );
+  const fs = new TestVfs();
   try {
-    worker.postMessage({ connect: pair.server }, [pair.server.port]);
-    await fs.asyncCall("preopen", ["/"]);
     const value = guest(fs);
     try {
       run(value);
@@ -120,10 +111,7 @@ async function withGuest(run: (value: ReturnType<typeof guest>) => void): Promis
       value.wasi.descriptors.dispose();
     }
   } finally {
-    fs.dispose();
-    worker.terminate();
-    await stopped;
-    pair.server.port.close();
+    fs.close();
   }
 }
 
@@ -220,20 +208,24 @@ test("runtime_fs resolves and mutates raw-byte paths independently", async () =>
 });
 
 test("Preview 1 reports the byte length and exact bytes of a preopen name", () => {
-  const fs = new MemFS();
-  const g = guest(fs, { "/": "/", "/\udc80\ufffd": "/" });
+  const fs = new TestVfs();
   try {
-    expect(g.call("fd_prestat_get", 4, OUTPUT)).toBe(0);
-    expect(g.word(OUTPUT + 4)).toBe(5);
-    expect(g.call("fd_prestat_dir_name", 4, OUTPUT, 5)).toBe(0);
-    expect(g.output(5)).toEqual([0x2f, 0x80, 0xef, 0xbf, 0xbd]);
-    expect(g.call("fd_prestat_dir_name", 4, g.bytes.length - 4, 5)).toBe(21);
+    const g = guest(fs, { "/": "/", "/\udc80\ufffd": "/" });
+    try {
+      expect(g.call("fd_prestat_get", 4, OUTPUT)).toBe(0);
+      expect(g.word(OUTPUT + 4)).toBe(5);
+      expect(g.call("fd_prestat_dir_name", 4, OUTPUT, 5)).toBe(0);
+      expect(g.output(5)).toEqual([0x2f, 0x80, 0xef, 0xbf, 0xbd]);
+      expect(g.call("fd_prestat_dir_name", 4, g.bytes.length - 4, 5)).toBe(21);
+    } finally {
+      g.wasi.descriptors.dispose();
+    }
+    expect(() => guest(fs, { "/": "/", "/\udcc3\udca9": "/" })).toThrow(
+      expect.objectContaining({ errno: 28 }),
+    );
   } finally {
-    g.wasi.descriptors.dispose();
+    fs.close();
   }
-  expect(() => guest(fs, { "/": "/", "/\udcc3\udca9": "/" })).toThrow(
-    expect.objectContaining({ errno: 28 }),
-  );
 });
 
 test("Preview 1 preserves raw bytes across symlink targets, hard links and rename", async () => {

@@ -11,11 +11,13 @@ import { BrowserProcessBroker } from "../browser/process-broker.ts";
 import { outcomeWord, claimOutcome, readOutcome, serializeOutcome } from "../proc/outcome.ts";
 import { captureProcessObserver } from "../proc/observation.ts";
 import {
-  createFilesystemIdentity,
-  connectFilesystemIdentity,
-  revokeFilesystem,
-  waitForFilesystemQuiescence,
-} from "../fs/protocol.ts";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import {
+  revokeVfsIdentity as revokeFilesystem,
+  waitForVfsQuiescence as waitForFilesystemQuiescence,
+} from "../vfs/runtime-bridge.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
 
 for (const mode of ["held", "void", "promise", "rejected"] as const) {

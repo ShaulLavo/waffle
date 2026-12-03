@@ -12,7 +12,7 @@ const releases: Array<() => void> = [];
 const tables: DescriptorTable[] = [];
 const options: RuntimeOptions = {
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
 };
 afterEach(async () => {
   for (const release of releases.splice(0)) release();
@@ -267,7 +267,7 @@ test("retained startup observers cannot publish into a replacement or revive a f
     await session.open(options);
     const snapshot = session.snapshot();
     const count = states.length;
-    old.onStartupStage?.("filesystem-connected", 1);
+    old.onStartupStage?.("ready", 1);
     old.filesystem?.onStateChange?.({ status: "failed", error: new Error("late failure") });
     expect(states).toHaveLength(count);
     expect(session.snapshot()).toEqual(snapshot);

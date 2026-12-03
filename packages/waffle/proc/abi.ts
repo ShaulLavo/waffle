@@ -34,13 +34,8 @@ import {
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
-import type { FileSystem } from "../core/filesystem.js";
-import {
-  tryClaimFileOffset,
-  withFileOffset,
-  type AsyncFileOffsetLease,
-} from "../core/open-file.js";
-import type { DirectDisabledIOControl, FilesystemCompletion } from "../fs/client.js";
+import { FilesystemError, type FileSystem } from "../core/filesystem.js";
+import { withFileOffset } from "../core/open-file.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
 import { readOutcome } from "./outcome.js";
@@ -48,7 +43,6 @@ import { WasiExit } from "../core/wasi.js";
 import { waitStatus } from "./wait-status.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
-import { FilesystemError } from "../fs/protocol.js";
 import {
   checkedSignalNumber,
   defaultSignalTerminates,
@@ -114,14 +108,6 @@ export interface ProcessService {
 interface NonblockingFileSystem extends FileSystem {
   readonly signal?: Int32Array;
   readonly directDisabled?: boolean;
-  directDisabledIO?(
-    operation: "read" | "write" | "append",
-    handle: number,
-    bytes: Uint8Array,
-    offset: number,
-    control: DirectDisabledIOControl,
-  ): { written: number; offset: number } | number;
-  trackDeferredWrite?(completion: FilesystemCompletion, onSettled: () => void): void;
   tryRead?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
   tryWrite?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
   tryAppend?(
@@ -687,87 +673,6 @@ export class ProcessABI {
       throw new ProcessError(NOTCAPABLE, "descriptor rights denied");
     return entry;
   }
-  private settleDeferredWriteLease(
-    fs: NonblockingFileSystem,
-    completion: FilesystemCompletion,
-    lease: AsyncFileOffsetLease,
-    append: boolean,
-  ): void {
-    const finish = () => {
-      try {
-        const committed = completion.tryConsumeCommitted();
-        if (committed !== undefined) {
-          if (append) lease.commit((committed as { written: number; offset: number }).offset);
-          else if (typeof committed === "number" && committed > 0)
-            lease.commit(lease.position + committed);
-        }
-      } catch {
-        // Aborted or failed write: leave shared offset unchanged before releasing the lease.
-      } finally {
-        completion.release();
-        lease.release();
-      }
-    };
-    if (fs.trackDeferredWrite) fs.trackDeferredWrite(completion, finish);
-    else completion.onBackendSettled(finish);
-  }
-  private directDisabledFileIO(
-    write: boolean,
-    resource: FileResource,
-    bytes: Uint8Array,
-    fs: NonblockingFileSystem,
-  ): number {
-    this.checkFatal();
-    if (this.pending()) return -ProcessErrno.AGAIN;
-    const claim = tryClaimFileOffset(resource, true);
-    if (claim?.kind === "failed") {
-      this.checkFatal();
-      return -claim.errno;
-    }
-    if (claim?.kind === "busy") return -ProcessErrno.AGAIN;
-    const lease = claim?.kind === "acquired" ? claim.lease : undefined;
-    let releaseLease = true;
-    let outcome: number;
-    try {
-      const append = write && (lease ? lease.append : resource.append);
-      const position = lease ? lease.position : resource.offset;
-      const direction = write ? "write" : "read";
-      const op = append ? "append" : direction;
-      const commitOffset = (result: { written: number; offset: number } | number): number => {
-        if (typeof result !== "number") {
-          if (lease) lease.commit(result.offset);
-          else resource.offset = result.offset;
-          return result.written;
-        }
-        if (result > 0) {
-          if (lease) lease.commit(position + result);
-          else resource.offset = position + result;
-        }
-        return result;
-      };
-      const result = fs.directDisabledIO!(op, resource.handle, bytes, position, {
-        checkFatal: () => this.checkFatal(),
-        pending: () => this.pending(),
-        wait: (ms, word, expected) => {
-          assertTerminalWaitAllowed();
-          if (this.options.wait) this.options.wait(ms, word, expected);
-          else controlWait(word, 0, expected, ms);
-        },
-        commitWrite: commitOffset,
-        deferWrite: lease
-          ? (completion) => {
-              releaseLease = false;
-              this.settleDeferredWriteLease(fs, completion, lease, append);
-            }
-          : undefined,
-      });
-      outcome = commitOffset(result);
-    } finally {
-      if (lease && releaseLease) lease.release();
-    }
-    this.checkFatal();
-    return outcome;
-  }
   private io(write: boolean, fd: number, ptr: number, length: number): number {
     const entry = this.descriptor(fd, write ? WRITE : READ),
       resource = entry.resource;
@@ -784,8 +689,6 @@ export class ProcessABI {
   }
   private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
     const fs: NonblockingFileSystem = this.options.fs;
-    if (fs.directDisabled && fs.directDisabledIO)
-      return this.directDisabledFileIO(write, resource, bytes, fs);
     return withFileOffset(
       resource,
       () => {

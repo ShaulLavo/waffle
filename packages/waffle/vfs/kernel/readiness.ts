@@ -11,7 +11,7 @@ export const PollEvent = {
   POLLRDHUP: 0x2000,
 } as const;
 
-export const POLL_ALWAYS_REPORTED = PollEvent.POLLERR | PollEvent.POLLHUP | PollEvent.POLLNVAL;
+const POLL_ALWAYS_REPORTED = PollEvent.POLLERR | PollEvent.POLLHUP | PollEvent.POLLNVAL;
 
 export interface PollTarget {
   readonly fd: number;

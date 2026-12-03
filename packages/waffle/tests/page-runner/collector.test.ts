@@ -47,8 +47,8 @@ function passed() {
 }
 test("inventory comes from both factories and preserves all required cases under filtering", () => {
   const inventory = storageInventory();
-  expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(103);
-  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(37);
+  expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(2);
+  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(2);
   expect(() =>
     exactInventory(
       inventory.map((item) => item.id),
@@ -204,16 +204,16 @@ test("fake monotonic clock separates live-heartbeat case deadline and reporting 
 test("exact run allocation ledger includes derived names and rejects foreign allocations", () => {
   const f = fixture();
   f.send({ kind: "case-start", caseId: first });
-  for (const suffix of ["x", "x-1", "x-128"])
+  for (const suffix of ["x", "x-0", "x-1"])
     f.send({
       kind: "allocation",
-      entry: { kind: "indexeddb", name: `bun-wasm-storage-test-run-${suffix}` },
+      entry: { kind: "indexeddb", name: `waffle-diskfs-bun-wasm-storage-test-run-${suffix}` },
     });
   expect(f.collector.ledger).toHaveLength(3);
   expect(() =>
     f.send({
       kind: "allocation",
-      entry: { kind: "indexeddb", name: "bun-wasm-storage-test-foreign" },
+      entry: { kind: "indexeddb", name: "waffle-diskfs-bun-wasm-storage-test-foreign" },
     }),
   ).toThrow();
 });

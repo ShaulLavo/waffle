@@ -450,7 +450,7 @@ const runtime = createRuntime({
   observeOperations,
   workers: { fs: new URL("/operation-fs-worker.js?control=" + controlName, location.href) },
   filesystem: {
-    mode: "memory",
+    storage: "memory",
   },
   programs: {
     preload: [

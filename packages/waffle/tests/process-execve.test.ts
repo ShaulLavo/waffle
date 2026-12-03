@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { MemoryBackend } from "../fs/backend";
+import { afterEach, expect, test } from "bun:test";
+import { lookupProcessPath as lookup } from "./fixtures/process-path-lookup.js";
+import { TestVfs } from "./vfs-test-fs.js";
 import {
   ExecutableNotFound,
   ExecutableNotRunnable,
@@ -11,6 +12,16 @@ import {
   type ProcessContext,
   type SpawnRequest,
 } from "../proc";
+
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  filesystems.push(fs);
+  return fs;
+}
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (executable: string, cwd = "/"): SpawnRequest => ({
@@ -125,8 +136,7 @@ test("review: multi-hop relative and absolute links retain caller argv and rejec
 });
 
 function fixture() {
-  const backend = new MemoryBackend(),
-    fs = backend.fs;
+  const fs = testFilesystem();
   fs.writeFile("/bin/test-guest", new Uint8Array());
   let loads = 0;
   const lookups: string[] = [],
@@ -135,11 +145,9 @@ function fixture() {
   const registry = new ExecutableRegistry(
     (path) => {
       lookups.push(path);
-      return backend.execute("resolvePath", [path], new Uint8Array()) as
-        | { path: string; kind: "file" | "dir" }
-        | undefined;
+      return lookup(fs, path);
     },
-    (path) => backend.execute("readFile", [path], new Uint8Array()) as Uint8Array | undefined,
+    (path) => fs.readFile(path),
   );
   registry.register("/bin/test-guest", {
     adapter: "test",

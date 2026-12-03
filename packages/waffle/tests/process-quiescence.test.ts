@@ -8,12 +8,12 @@ import {
   type ProcessHandle,
   type SpawnRequest,
 } from "../proc";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 import {
-  createFilesystemIdentity,
-  FilesystemSection,
-  revokeFilesystem,
-  waitForFilesystemQuiescence,
-} from "../fs/protocol";
+  revokeVfsIdentity as revokeFilesystem,
+  waitForVfsQuiescence as waitForFilesystemQuiescence,
+} from "../vfs/runtime-bridge.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request: SpawnRequest = {

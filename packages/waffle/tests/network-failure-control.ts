@@ -42,7 +42,7 @@ const options = () => ({
   sharedMemory: declareSharedMemoryPlatform({ kind: "unbounded" }),
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
-    mode: "memory" as const,
+    storage: "memory" as const,
   },
 });
 async function until<T>(read: () => T, ready: (value: T) => boolean): Promise<T> {

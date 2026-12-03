@@ -9,17 +9,32 @@ import {
   RIGHT_FD_TELL,
   RIGHT_FD_WRITE,
 } from "../core/rights";
-import { MemFS } from "../fs/memory";
-import { MemoryBackend } from "../fs/backend";
-import { PersistentBackend } from "../fs/persistent";
-import { FilesystemService } from "../fs/service";
-import { FilesystemClient } from "../fs/client";
-import { createFilesystemConnection } from "../fs/protocol";
-import { SharedFilesystemState, machineIdFromWorkspace } from "../fs/shared";
+import { SharedFilesystem } from "../browser/shared-fs";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals";
 import type { WorkerDescriptorCodec } from "../proc/worker-client";
-import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge";
 import { guestModule } from "./fixtures/publication-wasm";
+import { TestVfs } from "./vfs-test-fs";
+
+type WasiCall = (...args: (number | bigint)[]) => number;
+
+/** A fresh real VFS (empty tmpfs root) for one test. */
+function testFs(machineId?: string): TestVfs {
+  return new TestVfs(machineId === undefined ? {} : { machineId });
+}
+
+function symlink(fs: TestVfs, name: string, target: string): void {
+  const resolved = fs.resolve(fs.preopen("/"), name, false);
+  if (typeof resolved === "number") throw new Error(`resolve ${name}: ${resolved}`);
+  expect(fs.symlink(resolved, target)).toBe(0);
+}
+
+function rootNames(fs: TestVfs): string[] {
+  return fs
+    .readdir(fs.preopen("/"))
+    .map((entry) => entry.name)
+    .filter((name) => name !== "." && name !== "..");
+}
 
 const RIGHTS_RDONLY = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL | RIGHT_FD_FILESTAT_GET;
 
@@ -33,8 +48,8 @@ const probeWasmModule = guestModule("wasi_snapshot_preview1", [
 interface WasiHarness {
   readonly wasi: Wasi;
   readonly memory: WebAssembly.Memory;
-  readonly exports: Record<string, (...args: any[]) => number>;
-  readonly fsImports: Record<string, (...args: any[]) => number>;
+  readonly exports: Record<string, WasiCall>;
+  readonly fsImports: Record<string, WasiCall>;
   readonly rootFd: number;
   writeStr(offset: number, text: string): number;
   readStr(offset: number, length: number): string;
@@ -53,7 +68,7 @@ interface WasiHarness {
 }
 
 function createHarness(
-  fs: import("../core/filesystem").FileSystem,
+  fs: TestVfs,
   options?: { machineId?: string; preopens?: Record<string, string> },
 ): WasiHarness {
   const memory = new WebAssembly.Memory({ initial: 4 });
@@ -68,11 +83,7 @@ function createHarness(
     stderr() {},
     sleep() {},
   });
-  const imports = wasi.imports(probeWasmModule) as {
-    wasi_snapshot_preview1: Record<string, (...args: any[]) => number>;
-    runtime_fs: Record<string, (...args: any[]) => number>;
-  };
-  const instance = new WebAssembly.Instance(probeWasmModule, imports);
+  const instance = new WebAssembly.Instance(probeWasmModule, wasi.imports(probeWasmModule));
   wasi.start(instance);
   const exports = wasi.imports(
     guestModule("wasi_snapshot_preview1", [
@@ -89,14 +100,14 @@ function createHarness(
       { name: "fd_filestat_get", parameters: ["i32", "i32"] },
       { name: "fd_filestat_set_size", parameters: ["i32", "i64"] },
     ]),
-  ).wasi_snapshot_preview1 as Record<string, (...args: any[]) => number>;
+  ).wasi_snapshot_preview1 as Record<string, WasiCall>;
   const fsImports = wasi.imports(
     guestModule("runtime_fs", [
       { name: "path_permissions_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
       { name: "path_realpath", parameters: ["i32", "i32", "i32", "i32", "i32", "i32"] },
       { name: "path_probe", parameters: ["i32", "i32", "i32", "i32", "i32"] },
     ]),
-  ).runtime_fs as Record<string, (...args: any[]) => number>;
+  ).runtime_fs as Record<string, WasiCall>;
   // Bind memory onto wasi after building both import maps
   wasi.start(new WebAssembly.Instance(probeWasmModule, wasi.imports(probeWasmModule)));
   const encoder = new TextEncoder();
@@ -152,10 +163,10 @@ function createHarness(
 
 describe("virtual /etc/machine-id", () => {
   test("preserves empty root while serving a 33-byte regular read-only /etc/machine-id", () => {
-    const fs = new MemFS();
-    expect(fs.root.children.size).toBe(0);
-    expect(fs.readdir(fs.preopen("/")).map((entry) => entry.name)).toEqual([".", ".."]);
-    expect(fs.machineId).toMatch(/^[0-9a-f]{32}$/);
+    const machineId = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const fs = testFs(machineId);
+    expect(rootNames(fs)).toEqual([]);
+    expect(fs.machineId).toBe(machineId);
 
     const h = createHarness(fs);
     const etcLen = h.writeStr(1024, "etc");
@@ -176,13 +187,13 @@ describe("virtual /etc/machine-id", () => {
 
     const first = h.readAll(opened.fd);
     expect(first.errno).toBe(0);
-    expect(first.text).toBe(`${fs.machineId}\n`);
+    expect(first.text).toBe(`${machineId}\n`);
     expect(first.text.length).toBe(33);
 
     // Normalized relative spellings resolve identically (without crossing a missing /etc/..)
     const normalized = h.openPath(h.rootFd, "./etc/./machine-id");
     expect(normalized.errno).toBe(0);
-    expect(h.readAll(normalized.fd).text).toBe(`${fs.machineId}\n`);
+    expect(h.readAll(normalized.fd).text).toBe(`${machineId}\n`);
     expect(h.openPath(h.rootFd, "./etc/../etc/machine-id").errno).toBe(44);
 
     // Seek, tell, pread, dup, and fdReopen
@@ -198,14 +209,14 @@ describe("virtual /etc/machine-id", () => {
     v.setUint32(4100, 8, true);
     expect(h.exports.fd_pread!(opened.fd, 4096, 1, 4n, 4120)).toBe(0);
     expect(v.getUint32(4120, true)).toBe(8);
-    expect(h.readStr(4200, 8)).toBe(fs.machineId.slice(4, 12));
+    expect(h.readStr(4200, 8)).toBe(machineId.slice(4, 12));
     expect(h.exports.fd_tell!(opened.fd, 3000)).toBe(0);
     expect(v.getBigUint64(3000, true)).toBe(28n);
 
     // dup shares offset
     const dupFd = h.wasi.descriptors.dup(opened.fd);
     expect(dupFd).toBeGreaterThanOrEqual(0);
-    expect(h.readAll(dupFd).text).toBe(`${fs.machineId.slice(28)}\n`);
+    expect(h.readAll(dupFd).text).toBe(`${machineId.slice(28)}\n`);
     expect(h.exports.fd_tell!(opened.fd, 3000)).toBe(0);
     expect(v.getBigUint64(3000, true)).toBe(33n);
 
@@ -215,14 +226,14 @@ describe("virtual /etc/machine-id", () => {
     expect(h.wasi.fdReopen(opened.fd, 0, 0, RIGHT_FD_WRITE, 2048)).toBe(2); // EACCES
     expect(h.wasi.fdReopen(opened.fd, 0, 0, RIGHTS_RDONLY, 2048)).toBe(0);
     const reopenedFd = v.getUint32(2048, true);
-    expect(h.readAll(reopenedFd).text).toBe(`${fs.machineId}\n`);
+    expect(h.readAll(reopenedFd).text).toBe(`${machineId}\n`);
 
     // Root remained completely untouched
-    expect(fs.root.children.size).toBe(0);
+    expect(rootNames(fs)).toEqual([]);
   });
 
   test("enforces read-only open/mutation errnos and supports stat, permissions, probe, realpath", () => {
-    const fs = new MemFS(undefined, "0123456789abcdef0123456789abcdef");
+    const fs = testFs("0123456789abcdef0123456789abcdef");
     fs.writeFile("/fallback.txt", "real");
     const h = createHarness(fs);
     const v = new DataView(h.memory.buffer);
@@ -262,7 +273,7 @@ describe("virtual /etc/machine-id", () => {
     expect(h.openPath(h.rootFd, "etc/./machine-id").errno).toBe(0);
 
     // path_probe: virtual /etc/machine-id and symlinks pointing to it beat later physical files
-    fs.symlink(fs.resolve(fs.preopen("/"), "id-link") as any, "/etc/machine-id");
+    symlink(fs, "id-link", "/etc/machine-id");
     const probeLen = h.writeStr(1024, "missing\0etc/machine-id\0fallback.txt\0");
     expect(h.fsImports.path_probe!(h.rootFd, 1024, probeLen, 1, 3000)).toBe(0);
     expect(v.getUint32(3000, true)).toBe(1);
@@ -279,9 +290,9 @@ describe("virtual /etc/machine-id", () => {
   });
 
   test("physical /etc and /etc/machine-id precedence, permissions, openat, and symlinks", () => {
-    const fs = new MemFS(undefined, "fedcba9876543210fedcba9876543210");
+    const fs = testFs("fedcba9876543210fedcba9876543210");
     fs.mkdirp("/etc");
-    fs.symlink(fs.resolve(fs.preopen("/"), "mid-link") as any, "/etc/machine-id");
+    symlink(fs, "mid-link", "/etc/machine-id");
     const h = createHarness(fs);
     const v = new DataView(h.memory.buffer);
 
@@ -333,63 +344,59 @@ describe("virtual /etc/machine-id", () => {
     expect(v.getBigUint64(3032, true)).toBe(19n);
   });
 
-  test("persists exact same machine-id across PersistentBackend reopen and shared workers", async () => {
-    const store = new MetadataStore();
-    const first = await PersistentBackend.open(store);
-    const expectedId = machineIdFromWorkspace(first.workspaceId);
-    expect(first.machineId).toBe(expectedId);
-    expect(first.shared.getMachineId()).toBe(expectedId);
-    await first.flush();
-    await first.close();
-
-    // Reopen over same storage: workspace UUID & machine-id persist identically
-    const second = await PersistentBackend.open(store);
-    expect(second.workspaceId).toBe(first.workspaceId);
-    expect(second.machineId).toBe(expectedId);
-    expect(second.shared.getMachineId()).toBe(expectedId);
-
-    // Shared header preserves machine-id across resetForRemount
-    second.shared.resetForRemount();
-    expect(second.shared.getMachineId()).toBe(expectedId);
-
-    // FilesystemService -> FilesystemClient exposes exact same machineId across a real Worker
-    const connection = createFilesystemConnection();
-    const service = new FilesystemService(second);
-    service.connect(connection.server);
-    const client = new FilesystemClient(connection.client);
-    const workerConn = createFilesystemConnection(connection.client);
-    service.connect(workerConn.server);
-    const worker = new Worker(new URL("./fixtures/machine-id-worker.ts", import.meta.url).href);
-    try {
-      expect(client.machineId).toBe(expectedId);
-      const result = await new Promise<{ machineId?: string; text: string; errno: number }>(
-        (resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("machine-id worker timed out")), 10_000);
-          worker.onerror = (event) => {
-            clearTimeout(timer);
-            reject(new Error(event.message || "machine-id worker error"));
-          };
-          worker.onmessage = ({ data }) => {
-            clearTimeout(timer);
-            if (data.error) reject(new Error(data.error));
-            else resolve(data);
-          };
-          worker.postMessage({ connection: workerConn.client }, [workerConn.client.port]);
-        },
-      );
-      expect(result.machineId).toBe(expectedId);
-      expect(result.errno).toBe(0);
-      expect(result.text).toBe(`${expectedId}\n`);
-    } finally {
-      worker.terminate();
-      client.dispose();
-      await service.shutdown();
+  test("the page filesystem publishes one machine-id to every guest lane and a real guest Worker", async () => {
+    const explicit = "00112233445566778899aabbccddeeff";
+    for (const machineId of [explicit, undefined]) {
+      const page = new SharedFilesystem({
+        storage: "memory",
+        worker: new URL("../browser/fs-worker.ts", import.meta.url),
+        ...(machineId === undefined ? {} : { machineId }),
+      });
+      const client = new VfsRuntimeClient(page.fork());
+      const workerConnection = page.fork();
+      const worker = new Worker(new URL("./fixtures/machine-id-worker.ts", import.meta.url).href);
+      try {
+        await page.ready();
+        // Without an explicit value the runtime still serves one stable id for all its lanes.
+        const expectedId = machineId ?? page.machineId;
+        expect(expectedId).toMatch(/^[0-9a-f]{32}$/);
+        if (machineId !== undefined) expect(page.machineId).toBe(machineId);
+        expect(page.createIdentity().machineId).toBe(expectedId);
+        expect(client.machineId).toBe(expectedId);
+        const result = await new Promise<{ machineId?: string; text: string; errno: number }>(
+          (resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("machine-id worker timed out")),
+              10_000,
+            );
+            worker.onerror = (event) => {
+              clearTimeout(timer);
+              reject(new Error(event.message || "machine-id worker error"));
+            };
+            worker.onmessage = ({ data }) => {
+              clearTimeout(timer);
+              if (data.error) reject(new Error(data.error));
+              else resolve(data);
+            };
+            worker.postMessage({ connection: workerConnection }, [workerConnection.port]);
+          },
+        );
+        expect(result.machineId).toBe(expectedId);
+        expect(result.errno).toBe(0);
+        expect(result.text).toBe(`${expectedId}\n`);
+        // The page itself never materializes /etc for the virtual file.
+        expect(await page.stat("/etc")).toBeUndefined();
+      } finally {
+        worker.terminate();
+        client.dispose();
+        await page.dispose();
+      }
     }
   });
 
   test("RuntimeTerminalCodec transfers open virtual /etc/machine-id fd and validates tokens", () => {
     const explicit = "abcdef0123456789abcdef0123456789";
-    const fs = new MemFS(undefined, explicit);
+    const fs = testFs(explicit);
     const h = createHarness(fs);
     const opened = h.openPath(h.rootFd, "etc/machine-id");
     expect(opened.errno).toBe(0);
@@ -499,18 +506,18 @@ describe("virtual /etc/machine-id", () => {
   test("path_probe matches path_open for symlinked /etc and rejects trailing dot/slash segments", () => {
     const explicit = "fedcba9876543210fedcba9876543210";
     // Empty fs (no /etc): etc/machine-id/. and symlink to /etc/machine-id/ must not match
-    const emptyFs = new MemFS(undefined, explicit);
+    const emptyFs = testFs(explicit);
     const emptyRoot = emptyFs.preopen("/");
-    emptyFs.symlink(emptyFs.resolve(emptyRoot, "slash-link", false) as never, "/etc/machine-id/");
+    symlink(emptyFs, "slash-link", "/etc/machine-id/");
     expect(emptyFs.probe(emptyRoot, ["etc/machine-id/.", "slash-link"], "file", true)).toBe(-1);
     expect(emptyFs.probe(emptyRoot, ["etc/./machine-id"], "file", true)).toBe(0);
 
     // Symlink /etc -> /real-etc: matches probe and open identically
-    const symFs = new MemFS(undefined, explicit);
+    const symFs = testFs(explicit);
     symFs.mkdirp("/real-etc");
     const symRoot = symFs.preopen("/");
-    symFs.symlink(symFs.resolve(symRoot, "etc", false) as never, "/real-etc");
-    symFs.symlink(symFs.resolve(symRoot, "id-link", false) as never, "/etc/machine-id");
+    symlink(symFs, "etc", "/real-etc");
+    symlink(symFs, "id-link", "/etc/machine-id");
     expect(symFs.probe(symRoot, ["etc/machine-id"], "file", true)).toBe(0);
     expect(symFs.probe(symRoot, ["id-link"], "file", true)).toBe(0);
     expect(symFs.probe(symRoot, ["etc/machine-id/."], "file", true)).toBe(-1);
@@ -526,19 +533,26 @@ describe("virtual /etc/machine-id", () => {
     expect(h.openPath(h.rootFd, "etc/machine-id").errno).toBe(2);
   });
 
-  test("rejects invalid explicit machineId values and supports SharedFilesystemState seqlock", () => {
-    const state = new SharedFilesystemState();
-    expect(state.getMachineId()).toBeUndefined();
-    const id = "00112233445566778899aabbccddeeff";
-    state.setMachineId(id);
-    expect(state.getMachineId()).toBe(id);
-
-    for (const bad of ["", "short", "00112233445566778899AABBCCDDEEFF", `${id}0`, "g".repeat(32)]) {
-      expect(() => new MemFS(undefined, bad)).toThrow(TypeError);
+  test("rejects invalid explicit machineId values at every filesystem and WASI boundary", () => {
+    for (const bad of [
+      "",
+      "short",
+      "00112233445566778899AABBCCDDEEFF",
+      "00112233445566778899aabbccddeeff0",
+      "g".repeat(32),
+    ]) {
+      expect(() => testFs(bad)).toThrow(TypeError);
       expect(
-        () => new MemoryBackend(undefined, undefined, undefined, undefined, undefined, bad),
+        () =>
+          new SharedFilesystem({
+            storage: "memory",
+            worker: () => {
+              throw new Error("a rejected machine-id must not start a kernel Worker");
+            },
+            machineId: bad,
+          }),
       ).toThrow(TypeError);
-      expect(() => createHarness(new MemFS(), { machineId: bad })).toThrow(TypeError);
+      expect(() => createHarness(testFs(), { machineId: bad })).toThrow(TypeError);
     }
   });
 });

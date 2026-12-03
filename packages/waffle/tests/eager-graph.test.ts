@@ -34,29 +34,24 @@ async function eagerInputs(entry: string): Promise<Set<string>> {
   return inputs;
 }
 
-// The filesystem service and its storage engines run only inside the filesystem worker, which
-// loads them statically so no module fetch starts after the worker has booted.
+// The VFS kernel, its drivers and its transport dispatcher run only inside the filesystem
+// worker, which loads them statically so no module fetch starts after the worker has booted.
 const filesystemWorkerOnly = [
-  "fs/service.ts",
-  "fs/service/requests.ts",
-  "fs/service/sessions.ts",
-  "fs/service/publication.ts",
-  "fs/service/namespace.ts",
-  "fs/backend.ts",
-  "fs/memory.ts",
-  "fs/traversal/virtual-paths.ts",
-  "fs/persistent.ts",
-  "fs/indexeddb.ts",
-  "fs/opfs.ts",
-  "fs/storage/safe-staging.ts",
-  "fs/workspace/workspace-read.ts",
-  "fs/watch/watch-service.ts",
+  "vfs/engine.ts",
+  "vfs/tmpfs.ts",
+  "vfs/procfs.ts",
+  "vfs/devfs.ts",
+  "vfs/diskfs/engine.ts",
+  "vfs/kernel/process-table.ts",
+  "vfs/transport/kernel-dispatcher.ts",
+  "vfs/transport/kernel-ops-wasi.ts",
+  "vfs/worker/kernel-worker.ts",
 ];
 
 for (const entry of ["index.ts", "runtime.ts", "browser/worker.ts"]) {
   test(`${entry} loads no filesystem-worker module eagerly`, async () => {
     const inputs = await eagerInputs(entry);
-    expect(inputs.has("fs/client.ts")).toBe(true);
+    expect(inputs.has("vfs/transport/guest-client.ts")).toBe(true);
     for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(false);
   });
 }
@@ -69,7 +64,16 @@ test("the filesystem worker itself still loads every filesystem-worker module", 
 test("workspace administration is independent of runtime and keeps storage engines lazy", async () => {
   const entry = "workspaces.ts";
   const eager = await eagerInputs(entry);
-  for (const path of filesystemWorkerOnly) expect(eager.has(path), path).toBe(false);
+  // The workspaces API runs its engine in the page over injected disks. Concrete storage
+  // backends, archives and the kernel Worker transport stay out of its eager graph.
+  for (const path of [
+    "vfs/diskfs/idb-disk.ts",
+    "vfs/diskfs/opfs-disk.ts",
+    "vfs/archive/index.ts",
+    "vfs/transport/kernel-dispatcher.ts",
+    "vfs/worker/kernel-worker.ts",
+  ])
+    expect(eager.has(path), path).toBe(false);
   const built = await Bun.build({
     entrypoints: [resolve(root, entry)],
     target: "browser",

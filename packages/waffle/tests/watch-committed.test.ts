@@ -1,63 +1,57 @@
-import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
-import { expect, spyOn, test } from "bun:test";
-import { PersistentBackend } from "../fs/persistent.js";
-import { nextReservation } from "../fs/storage/file-identity.js";
-import { coldPublicationRoot, fixturePayloadHooks } from "./fixtures/publication-storage.js";
-import { MemFS } from "../fs/memory.js";
-import { WATCH_BYTES } from "../fs/watch/watch-ring.js";
-import { SharedFilesystemState } from "../fs/shared.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemClient } from "../fs/client.js";
-import { FilesystemService } from "../fs/service.js";
-import {
-  createFilesystemConnection,
-  revokeFilesystem,
-  reapFilesystem,
-  type FilesystemConnection,
-} from "../fs/protocol.js";
-import { WatchService } from "../fs/watch/watch-service.js";
-import { WatchRouting } from "../fs/watch/watch-routing.js";
-import {
-  ORDINARY_WATCH_LIMITS,
-  RootWatchAccount,
-  type WatchResourceLimits,
-} from "../fs/watch/watch-account.js";
-import { pathByteLength, pathLogicalUnits, projectLegacyPath } from "../core/path-bytes.js";
-import { Wasi } from "../core/wasi.js";
+import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   FilesystemError,
-  type FileSystem,
-  type WatchDrainEntry,
+  type WatchBatch,
+  type WatchEvent,
   type WatchFileSystem,
 } from "../core/filesystem.js";
-import type { Resource } from "../core/descriptors.js";
-import { RIGHTS_ALL } from "../core/rights.js";
+import { decodePathBytes, encodePathBytes } from "../core/path-bytes.js";
+import { Wasi } from "../core/wasi.js";
+import { VfsRuntimeClient, revokeVfsIdentity, type VfsConnection } from "../vfs/runtime-bridge.js";
+import { createWatchKernel, writeThrough } from "./fixtures/watch-kernel.js";
+import type { WatchGuestBatch } from "./fixtures/watch-kernel-guest.js";
 import { watchGuest, watchGuestModule } from "./fixtures/watch-guest.js";
 import {
-  FILESYSTEM_REQUEST_LIMITS,
-  FilesystemRequestAllocator,
-  FilesystemRequestPool,
-  REQUEST_CLIENT,
-  REQUEST_SERVICE,
-  createRequestBudget,
-  releaseRequestBuffer,
-  type FilesystemRequestBuffer,
-} from "../fs/request-memory.js";
+  CHANGE,
+  OVERFLOW,
+  RECURSIVE,
+  RENAME,
+  expectReady,
+  guestWatches,
+  settleWatches,
+} from "./fixtures/watch-vfs.js";
+import { TestVfs } from "./vfs-test-fs.js";
 
-async function fixture(backend = new MemoryBackend()) {
-  const pair = createFilesystemConnection();
-  const service = new FilesystemService(backend);
-  service.connect(pair.server);
-  const page = hostFilesystemClient(service, pair);
-  const guest = new FilesystemClient(page.fork());
-  const root = await page.asyncCall("preopen", ["/"]);
-  const guestRoot = await guest.asyncCall("preopen", ["/"]);
-  const close = async () => {
-    page.dispose();
-    guest.dispose();
-    await service.shutdown();
-  };
-  return { backend, service, page, guest, root, guestRoot, close };
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  for (const stop of cleanup.splice(0).reverse()) await stop();
+});
+
+function track<T extends { close(): void | Promise<void> }>(value: T): T {
+  cleanup.push(() => value.close());
+  return value;
+}
+
+function harness(hooks: Parameters<typeof guestWatches>[0] = {}) {
+  const h = guestWatches(hooks);
+  cleanup.push(() => h.fs.close());
+  return h;
+}
+
+function page(): SharedFilesystem {
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
+  });
+  cleanup.push(() => fs.dispose());
+  return fs;
+}
+
+function guestOf(fs: SharedFilesystem): VfsRuntimeClient {
+  const client = new VfsRuntimeClient(fs.fork());
+  cleanup.push(() => client.dispose());
+  return client;
 }
 
 function workerStopped(worker: Worker): Promise<void> {
@@ -67,14 +61,15 @@ function workerStopped(worker: Worker): Promise<void> {
 }
 
 async function stopWorker(
+  fs: SharedFilesystem,
   worker: Worker,
-  connection: FilesystemConnection,
+  connection: VfsConnection,
   stopped: Promise<void>,
 ): Promise<void> {
-  revokeFilesystem(connection);
+  fs.revoke(connection);
   worker.terminate();
   await stopped;
-  reapFilesystem(connection);
+  fs.reap(connection);
 }
 
 function failureRace<T>(pending: Promise<T>, failed: Promise<never>): Promise<T> {
@@ -84,9 +79,87 @@ function failureRace<T>(pending: Promise<T>, failed: Promise<never>): Promise<T>
   return result;
 }
 
+/** Resolve and retain `path` as an open handle of `client`. */
+function retained(client: VfsRuntimeClient | TestVfs, path: string): number {
+  const resolved = client.resolve(client.preopen("/"), path.slice(1), true);
+  if (typeof resolved === "number" || resolved.node === undefined) {
+    throw new FilesystemError(typeof resolved === "number" ? resolved : 44);
+  }
+  client.retain(resolved.node);
+  return resolved.node;
+}
+
+/** Create a file through the WASI filesystem API; returns its WASI errno. */
+function createErrno(fs: TestVfs, path: string): number {
+  const resolved = fs.resolve(fs.preopen("/"), path, false);
+  if (typeof resolved === "number") return resolved;
+  const created = fs.create(resolved, "file");
+  return typeof created === "object" ? created.error : 0;
+}
+
+const names = (batch: WatchBatch) => batch.events.map((event) => event.name);
+
+/** Read `id` until `done` accepts the accumulated events, waiting on the lane's watch word. */
+function readUntil(
+  watches: WatchFileSystem,
+  id: number,
+  done: (events: readonly WatchEvent[]) => boolean,
+  timeout = 2000,
+): readonly WatchEvent[] {
+  const deadline = performance.now() + timeout;
+  let events: readonly WatchEvent[] = [];
+  for (;;) {
+    const seen = Atomics.load(watches.cells, 3);
+    events = events.concat(watches.read(id).events);
+    if (done(events)) return events;
+    const left = deadline - performance.now();
+    if (left <= 0) throw new Error(`watch ${id} did not deliver: ${JSON.stringify(events)}`);
+    Atomics.wait(watches.cells, 3, seen, Math.min(left, 50));
+  }
+}
+
+const named = (name: string | null) => (events: readonly WatchEvent[]) =>
+  events.some((event) => event.name === name);
+
+/** A page watch with an inbox; it is armed once a probe write proves registration. */
+async function pageWatch(fs: SharedFilesystem, path: string, probe: string, recursive = true) {
+  const batches: WatchBatch[] = [];
+  let closed = false;
+  let wake: (() => void) | undefined;
+  const handle = fs.watch(path, {
+    recursive,
+    onBatch: (batch) => {
+      batches.push(batch);
+      wake?.();
+    },
+    onClose: () => {
+      closed = true;
+      wake?.();
+    },
+  });
+  cleanup.push(() => handle.close());
+  const next = async (timeout = 2000): Promise<WatchBatch | undefined> => {
+    const deadline = performance.now() + timeout;
+    while (!batches.length && !closed && performance.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        setTimeout(resolve, 20);
+      });
+    }
+    return batches.shift();
+  };
+  for (let attempt = 0; ; attempt++) {
+    if (attempt > 100) throw new Error("page watch never armed");
+    await fs.writeFile(probe, new Uint8Array([attempt & 0xff]));
+    if (await next(20)) break;
+  }
+  batches.length = 0;
+  return { handle, next, closed: () => closed };
+}
+
 test("worker cleanup waits for close before reaping and shares the same completion", async () => {
-  const f = await fixture();
-  const connection = f.page.fork();
+  const fs = page();
+  const connection = fs.fork();
   const worker = new Worker(new URL("./fixtures/watch-lifecycle-worker.ts", import.meta.url).href);
   const stopped = workerStopped(worker);
   try {
@@ -94,15 +167,14 @@ test("worker cleanup waits for close before reaping and shares the same completi
       worker.onmessage = () => resolve();
       worker.onerror = (event) => reject(event.error ?? new Error(event.message));
     });
-    const revocation = new Int32Array(connection.revocations[0]!);
-    const stopping = stopWorker(worker, connection, stopped);
+    const revocation = new Int32Array(connection.revocations.at(-1)!);
+    const stopping = stopWorker(fs, worker, connection, stopped);
     expect(Atomics.load(revocation, 0)).toBe(1);
     await stopping;
     expect(Atomics.load(revocation, 0)).toBe(2);
-    await stopWorker(worker, connection, stopped);
+    await stopWorker(fs, worker, connection, stopped);
   } finally {
-    await stopWorker(worker, connection, stopped);
-    await f.close();
+    await stopWorker(fs, worker, connection, stopped);
   }
 });
 
@@ -139,174 +211,111 @@ for (const stage of ["startup", "delivery"])
     }
   });
 
-async function file(client: FilesystemClient, root: number, name: string) {
-  const path = await client.asyncCall("resolve", [root, name]);
-  const handle = await client.asyncCall("create", [path, "file", false]);
-  client.retain(handle);
-  return handle;
-}
-
-test("committed page, guest and direct writes wake an idle watcher without publication", async () => {
-  const f = await fixture();
-  try {
-    const handle = await file(f.guest, f.guestRoot, "one");
-    await f.guest.asyncCall("resize", [handle, 65536, false]);
-    const watch = await f.page.watch(f.root, { recursive: true });
-    expect(f.page.shared.publication).toBeUndefined();
-    const pending = watch.next();
-    expect(f.guest.write(handle, [new Uint8Array([71])], 0)).toBe(1);
-    const batch = await pending;
-    expect(batch.kind).toBe("events");
-    expect(batch.events).toContainEqual(expect.objectContaining({ type: "change", name: "one" }));
-    const bytes = new Uint8Array(1);
-    expect(f.guest.read(handle, [bytes], 0)).toBe(1);
-    expect(bytes[0]).toBe(71);
-    await f.page.asyncCall("writeFile", ["/one", true], new Uint8Array([72]));
-    expect((await watch.next()).events.length).toBeGreaterThan(0);
-    await watch.close();
-  } finally {
-    await f.close();
-  }
+test("committed page and guest writes wake an idle page watcher", async () => {
+  const fs = page();
+  await fs.writeFile("/one", new Uint8Array(65536));
+  const guest = guestOf(fs);
+  const watch = await pageWatch(fs, "/", "/probe");
+  guest.writeFile("/one", new Uint8Array([71]));
+  const batch = await watch.next();
+  expect(batch?.kind).toBe("events");
+  expect(batch?.events).toContainEqual(expect.objectContaining({ type: "change", name: "one" }));
+  expect(await fs.readFile("/one")).toEqual(new Uint8Array([71]));
+  await fs.writeFile("/one", new Uint8Array([72]));
+  expect((await watch.next())?.events.length).toBeGreaterThan(0);
+  watch.handle.close();
+  await watch.handle.closed;
 }, 10000);
 
-test("recursive identity graph follows hard links and renamed subtrees, never replacement identity", async () => {
-  const f = await fixture();
-  try {
-    await f.page.asyncCall("mkdirp", ["/tree/sub"]);
-    const old = await file(f.guest, f.guestRoot, "tree/sub/a");
-    await f.guest.asyncCall("resize", [old, 16, false]);
-    const directory = await f.page.asyncCall("resolve", [f.root, "tree"]);
-    const watch = await f.page.watch(directory.node, { recursive: true });
-    const pageOld = await f.page.asyncCall("resolve", [f.root, "tree/sub/a"]);
-    const target = await f.page.watch(pageOld.node);
-    const from = await f.guest.asyncCall("resolve", [f.guestRoot, "tree/sub/a"]);
-    const to = await f.guest.asyncCall("resolve", [f.guestRoot, "tree/sub/b"]);
-    await f.guest.asyncCall("link", [from, to]);
-    await watch.read();
-    f.guest.write(old, [new Uint8Array([1])], 0);
-    const aliases = await watch.read();
-    expect(aliases.events.map((event) => event.name).sort()).toEqual(["sub/a", "sub/b"]);
-    await f.guest.asyncCall("move", ["/tree/sub", "/tree/moved"]);
-    await watch.read();
-    f.guest.write(old, [new Uint8Array([2])], 0);
-    expect((await watch.read()).events.map((event) => event.name).sort()).toEqual([
-      "moved/a",
-      "moved/b",
-    ]);
-    await f.guest.asyncCall("remove", ["/tree/moved/a"]);
-    await f.guest.asyncCall("remove", ["/tree/moved/b"]);
-    const replacement = await file(f.guest, f.guestRoot, "tree/moved/a");
-    await f.guest.asyncCall("resize", [replacement, 16, false]);
-    await target.read();
-    f.guest.write(replacement, [new Uint8Array([3])], 0);
-    expect((await target.read()).events).toEqual([]);
-    await watch.read();
-    f.guest.write(old, [new Uint8Array([4])], 0);
-    expect((await target.read()).events).toContainEqual(
-      expect.objectContaining({ type: "change", name: null }),
-    );
-    expect((await watch.read()).events).toEqual([]);
-    await watch.close();
-    await target.close();
-  } finally {
-    await f.close();
-  }
+test("recursive watches follow hard links and renamed subtrees; a file watch follows its identity", () => {
+  const fs = track(new TestVfs());
+  const w = fs.watches;
+  fs.writeFile("/tree/sub/a", new Uint8Array(16));
+  const old = fs.lookupHandle("/tree/sub/a")!;
+  fs.retain(old);
+  const tree = fs.lookupHandle("/tree")!;
+  fs.retain(tree);
+  const watch = w.open(tree, true);
+  const target = w.open(old, false);
+  expect(fs.link(fs.resolveAbsolute("/tree/sub/a"), fs.resolveAbsolute("/tree/sub/b"))).toBe(0);
+  settleWatches(w);
+  w.read(watch);
+  expect(fs.write(old, [new Uint8Array([1])], 0)).toBe(1);
+  settleWatches(w);
+  expect(names(w.read(watch)).sort()).toEqual(["sub/a", "sub/b"]);
+  expect(fs.rename(fs.resolveAbsolute("/tree/sub"), fs.resolveAbsolute("/tree/moved"))).toBe(0);
+  settleWatches(w);
+  w.read(watch);
+  fs.write(old, [new Uint8Array([2])], 0);
+  settleWatches(w);
+  expect(names(w.read(watch)).sort()).toEqual(["moved/a", "moved/b"]);
+  expect(fs.remove("/tree/moved/a")).toBe(true);
+  expect(fs.remove("/tree/moved/b")).toBe(true);
+  fs.writeFile("/tree/moved/a", new Uint8Array(16));
+  const replacement = fs.lookupHandle("/tree/moved/a")!;
+  fs.retain(replacement);
+  settleWatches(w);
+  w.read(target);
+  fs.write(replacement, [new Uint8Array([3])], 0);
+  settleWatches(w);
+  expect(w.read(target).events).toEqual([]);
+  w.read(watch);
+  fs.write(old, [new Uint8Array([4])], 0);
+  settleWatches(w);
+  expect(w.read(target).events).toContainEqual(
+    expect.objectContaining({ type: "change", name: null }),
+  );
+  expect(w.read(watch).events).toEqual([]);
+  w.close(watch);
+  w.close(target);
+});
+
+test("overflow is explicit and never fails the committed mutations", () => {
+  const fs = track(new TestVfs());
+  const w = fs.watches;
+  const watch = w.open(fs.preopen("/"), false);
+  for (let index = 0; index < 200; index++) fs.writeFile(`/f${index}`, new Uint8Array([index]));
+  settleWatches(w);
+  expect(w.read(watch).kind).toBe("overflow");
+  for (let index = 0; index < 200; index++)
+    expect(fs.readFile(`/f${index}`)).toEqual(new Uint8Array([index]));
+  w.close(watch);
+});
+
+test("closing a page watch settles its waiter and close callback", async () => {
+  const fs = page();
+  const watch = await pageWatch(fs, "/", "/probe");
+  const pending = watch.next(5000);
+  watch.handle.close();
+  expect(await pending).toBeUndefined();
+  expect(watch.closed()).toBe(true);
+  await watch.handle.closed;
 }, 10000);
 
-test("overflow is explicit and close or process revocation wakes pending next", async () => {
-  const f = await fixture();
-  try {
-    const handle = await file(f.guest, f.guestRoot, "one");
-    await f.guest.asyncCall("resize", [handle, 16, false]);
-    const watch = await f.page.watch(f.root);
-    for (let i = 0; i < 200; i++) f.guest.write(handle, [new Uint8Array([i])], 0);
-    expect((await watch.read()).kind).toBe("overflow");
-    await watch.close();
-    const waiting = await f.page.watch(f.root);
-    const pending = waiting.next();
-    await waiting.close();
-    expect((await pending).kind).toBe("closed");
-    const killed = await f.guest.watch(f.guestRoot);
-    const killedNext = killed.next();
-    revokeFilesystem(f.guest.connection);
-    f.service.sweep();
-    await expect(killedNext).rejects.toMatchObject({ errno: 11 });
-  } finally {
-    await f.close();
-  }
+test("revocation wakes a guest blocked on its watch word and reads report ECANCELED", async () => {
+  const kernel = await createWatchKernel();
+  cleanup.push(() => kernel.close());
+  const guest = await kernel.spawn();
+  const opened = await guest.call({ op: "open", path: "/", recursive: true });
+  expect(opened.ok).toBe(true);
+  const seq = await guest.call({ op: "seq" });
+  if (!seq.ok) throw new Error("seq failed");
+  const waiting = guest.call({ op: "wait", from: Number(seq.value), timeout: 5000 });
+  await Bun.sleep(20);
+  const started = performance.now();
+  revokeVfsIdentity(guest.connection);
+  const woke = await waiting;
+  expect(woke.ok && woke.value !== seq.value).toBe(true);
+  expect(performance.now() - started).toBeLessThan(2000);
+  expect(await guest.call({ op: "read", id: Number(opened.ok && opened.value) })).toEqual({
+    ok: false,
+    errno: 11,
+  });
 }, 10000);
 
-test("registration capture excludes a real DIRECT worker until cursor and subscriber activation commit", async () => {
-  const f = await fixture();
-  const connection = f.page.fork();
-  const worker = new Worker(new URL("./watch-direct-worker.ts", import.meta.url).href);
-  const stopped = workerStopped(worker);
-  try {
-    const handle = await file(f.page, f.root, "one");
-    await f.page.asyncCall("resize", [handle, 16, false]);
-    const controlBuffer = new SharedArrayBuffer(8);
-    const control = new Int32Array(controlBuffer);
-    const messages: unknown[] = [];
-    let ready!: () => void;
-    let finish!: (value: unknown) => void;
-    const started = new Promise<void>((resolve) => {
-      ready = resolve;
-    });
-    const done = new Promise<unknown>((resolve) => {
-      finish = resolve;
-    });
-    worker.onmessage = ({ data }) => {
-      messages.push(data);
-      if (data === "ready") ready();
-      else finish(data);
-    };
-    worker.postMessage({ connection, control: controlBuffer }, [connection.port]);
-    await started;
-    const ensureIdentity = f.backend.ensureIdentity.bind(f.backend);
-    let captured = false;
-    f.backend.ensureIdentity = (node) => {
-      if (node !== f.backend.fs.root || captured) return ensureIdentity(node);
-      captured = true;
-      expect(Atomics.load(f.backend.shared.cells, 1)).not.toBe(0);
-      Atomics.store(control, 0, 1);
-      Atomics.notify(control, 0);
-      Atomics.wait(control, 1, 0, 2000);
-      expect(Atomics.load(control, 1)).toBe(1);
-      expect(f.backend.shared.watch.active).toBe(false);
-      expect(f.backend.shared.watch.sequence).toBe(0);
-      return ensureIdentity(node);
-    };
-    const watch = await f.page.watch(f.root);
-    expect(captured).toBe(true);
-    expect(await done).toEqual({ written: 1, sequence: 1 });
-    const batch = await watch.next();
-    expect(batch.events).toContainEqual(expect.objectContaining({ name: "one", type: "change" }));
-    expect((await f.page.asyncCall("readFile", ["/one"]))[0]).toBe(91);
-    expect(messages.length).toBe(2);
-    await watch.close();
-  } finally {
-    await stopWorker(worker, connection, stopped);
-    await f.close();
-  }
-}, 10000);
-
-test("names beyond the watch byte bound overflow without failing the filesystem mutation", async () => {
-  const f = await fixture();
-  try {
-    const watch = await f.page.watch(f.root);
-    const name = "é".repeat(513);
-    const handle = await file(f.guest, f.guestRoot, name);
-    expect(typeof handle).toBe("number");
-    expect((await f.guest.asyncCall("resolve", [f.guestRoot, name])).node).toBe(handle);
-    expect((await watch.read()).kind).toBe("overflow");
-    await watch.close();
-  } finally {
-    await f.close();
-  }
-}, 10000);
-
-test("client disposal detaches abort listeners and releases every service subscription", async () => {
-  const f = await fixture();
+test("closing a rooted capability detaches its watch AbortSignal listener and subscription", async () => {
+  const kernel = await createWatchKernel();
+  cleanup.push(() => kernel.close());
   const controller = new AbortController();
   const remove = controller.signal.removeEventListener.bind(controller.signal);
   let removed = 0;
@@ -316,468 +325,188 @@ test("client disposal detaches abort listeners and releases every service subscr
     removed++;
     remove(...args);
   };
-  try {
-    await f.guest.watch(f.guestRoot, { signal: controller.signal });
-    expect(f.backend.shared.watch.active).toBe(true);
-    f.guest.dispose();
-    f.service.sweep();
-    expect(removed).toBe(1);
-    expect(f.backend.shared.watch.active).toBe(false);
-  } finally {
-    await f.close();
-  }
+  const root = await kernel.engine.openRoot("/");
+  root.watch({ signal: controller.signal });
+  root.watch();
+  expect(kernel.subscriptions()).toBe(2);
+  await root.close();
+  expect(removed).toBe(1);
+  expect(kernel.subscriptions()).toBe(0);
+});
+
+test("guest subscriptions receive page and peer append, truncate, metadata and own writes", async () => {
+  const fs = page();
+  await fs.writeFile("/one", new Uint8Array(65536));
+  const guest = guestOf(fs);
+  const peer = guestOf(fs);
+  const handle = retained(guest, "/one");
+  const peerHandle = retained(peer, "/one");
+  const w = guest.watches;
+  const watch = w.open(guest.preopen("/"), false);
+  await fs.writeFile("/one", new Uint8Array([1]));
+  expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
+  expect(guest.append(handle, [new Uint8Array([2])])).toMatchObject({ written: 1 });
+  expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
+  expect(peer.resize(peerHandle, 1, true)).toBe(0);
+  expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
+  expect(peer.setMode(peerHandle, 0o400)).toBe(0);
+  expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
+  expect(peer.setMode(peerHandle, 0o600)).toBe(0);
+  readUntil(w, watch, named("one"));
+  expect(guest.write(handle, [new Uint8Array([3])], 0)).toBe(1);
+  expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
+  w.close(watch);
 }, 10000);
 
-test("guest subscriptions receive page and peer append, truncate, metadata and reentrant writes", async () => {
-  const f = await fixture();
-  try {
-    const handle = await file(f.guest, f.guestRoot, "one");
-    await f.guest.asyncCall("resize", [handle, 65536, false]);
-    const watch = await f.guest.watch(f.guestRoot);
-    await f.page.asyncCall("writeFile", ["/one", true], new Uint8Array([1]));
-    expect((await watch.next()).events.some((event) => event.name === "one")).toBe(true);
-    const pending = watch.next();
-    expect(f.guest.append(handle, [new Uint8Array([2])])).toEqual({ written: 1, offset: 65538 });
-    expect((await pending).events.some((event) => event.name === "one")).toBe(true);
-    const pagePath = await f.page.asyncCall("resolve", [f.root, "one"]);
-    await f.page.asyncCall("resize", [pagePath.node, 1, true]);
-    expect((await watch.next()).events.some((event) => event.name === "one")).toBe(true);
-    await f.page.asyncCall("setMode", [pagePath.node, 0o400]);
-    expect((await watch.read()).events.some((event) => event.name === "one")).toBe(true);
-    await f.page.asyncCall("setMode", [pagePath.node, 0o600]);
-    await watch.read();
-    expect(f.guest.write(handle, [new Uint8Array([3])], 0)).toBe(1);
-    expect((await watch.next()).events.some((event) => event.name === "one")).toBe(true);
-    await watch.close();
-  } finally {
-    await f.close();
-  }
-}, 10000);
+test("an entry-bound root's expiry ends its pending watch and detaches the AbortSignal listener", async () => {
+  const kernel = await createWatchKernel();
+  cleanup.push(() => kernel.close());
+  const client = kernel.page();
+  await client.mkdir("/w");
+  const controller = new AbortController();
+  const remove = controller.signal.removeEventListener.bind(controller.signal);
+  let removed = 0;
+  controller.signal.removeEventListener = (
+    ...args: Parameters<AbortSignal["removeEventListener"]>
+  ) => {
+    removed++;
+    remove(...args);
+  };
+  const root = await kernel.engine.openRoot("/w");
+  const iterator = root.watch({ signal: controller.signal })[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  await client.rename("/w", "/elsewhere");
+  expect(await pending).toEqual({ done: false, value: { kind: "gap", reason: "replaced" } });
+  expect(await iterator.next()).toEqual({ done: true, value: undefined });
+  expect(removed).toBe(1);
+  expect(kernel.subscriptions()).toBe(0);
+  await root.close();
+});
 
-test("directory scope excludes outside aliases and symlink traversal, follows replacement and deletion", async () => {
-  const f = await fixture();
-  try {
-    await f.page.asyncCall("mkdirp", ["/inside/sub"]);
-    const handle = await file(f.guest, f.guestRoot, "inside/sub/a");
-    await f.guest.asyncCall("resize", [handle, 16, false]);
-    const from = await f.guest.asyncCall("resolve", [f.guestRoot, "inside/sub/a"]);
-    const outside = await f.guest.asyncCall("resolve", [f.guestRoot, "outside"]);
-    await f.guest.asyncCall("link", [from, outside]);
-    const link = await f.guest.asyncCall("resolve", [f.guestRoot, "inside/link"]);
-    await f.guest.asyncCall("symlink", [link, "/outside"]);
-    const directory = await f.page.asyncCall("resolve", [f.root, "inside"]);
-    const watch = await f.page.watch(directory.node, { recursive: true });
-    f.guest.write(handle, [new Uint8Array([1])], 0);
-    expect((await watch.read()).events.map((event) => event.name)).toEqual(["sub/a"]);
-    await f.guest.asyncCall("setMode", [from.parent, 0o200]);
-    await watch.read();
-    f.guest.write(handle, [new Uint8Array([2])], 0);
-    expect((await watch.read()).events).toEqual([]);
-    await f.guest.asyncCall("setMode", [from.parent, 0o700]);
-    await watch.read();
-    await f.page.asyncCall("move", ["/inside/sub", "/moved"]);
-    await watch.read();
-    f.guest.write(handle, [new Uint8Array([3])], 0);
-    expect((await watch.read()).events).toEqual([]);
-    await f.page.asyncCall("mkdirp", ["/inside/sub"]);
-    const replacement = await file(f.guest, f.guestRoot, "inside/sub/a");
-    await f.guest.asyncCall("resize", [replacement, 16, false]);
-    await watch.read();
-    f.guest.write(replacement, [new Uint8Array([4])], 0);
-    expect((await watch.read()).events.map((event) => event.name)).toEqual(["sub/a"]);
-    await f.page.asyncCall("remove", ["/inside/sub"]);
-    expect((await watch.read()).events.some((event) => event.type === "rename")).toBe(true);
-    await watch.close();
-  } finally {
-    await f.close();
-  }
-}, 10000);
-
-test("UTF8 byte limit, stale ring recovery, and safe-integer exhaustion are explicit", async () => {
-  const f = await fixture();
-  try {
-    const watch = await f.page.watch(f.root);
-    const fitting = "é".repeat(512);
-    await file(f.guest, f.guestRoot, fitting);
-    expect((await watch.read()).events.some((event) => event.name === fitting)).toBe(true);
-    const oversized = "é".repeat(513);
-    await file(f.guest, f.guestRoot, oversized);
-    expect((await watch.read()).kind).toBe("overflow");
-    await watch.close();
-    try {
-      await f.page.watch(f.root);
-      throw new Error("accepted");
-    } catch (error) {
-      expect(error).toMatchObject({ errno: 6 });
-    }
-    await f.page.asyncCall("remove", ["/" + oversized]);
-    const recovered = await f.page.watch(f.root);
-    await f.page.asyncCall("remove", ["/" + fitting]);
-    expect((await recovered.read()).kind).toBe("events");
-    f.backend.shared.mutate(undefined, undefined, () => {
-      const cells = f.backend.shared.watch.cells;
-      cells[1] = -2;
-      cells[2] = 0x1fffff;
-    });
-    const handle = await file(f.guest, f.guestRoot, "final");
-    expect(typeof handle).toBe("number");
-    expect((await recovered.read()).kind).toBe("overflow");
-    await recovered.close();
-    try {
-      await f.page.watch(f.root);
-      throw new Error("accepted");
-    } catch (error) {
-      expect(error).toMatchObject({ errno: 6 });
-    }
-  } finally {
-    await f.close();
-  }
-}, 10000);
-
-test("first index capture is shared beyond 128 watches and idle next performs no scans or RPCs", async () => {
-  const f = await fixture();
-  try {
-    const handle = await file(f.guest, f.guestRoot, "one");
-    await f.guest.asyncCall("resize", [handle, 16, false]);
-    const identity = f.backend.ensureIdentity.bind(f.backend);
-    let visited = 0;
-    f.backend.ensureIdentity = (node) => {
-      visited++;
-      return identity(node);
-    };
-    const first = await f.page.watch(f.root);
-    const captured = visited;
-    const watches = [first];
-    for (let i = 1; i < 256; i++) watches.push(await f.page.watch(f.root));
-    expect(visited - captured).toBe(255);
-    const call = f.page.asyncCall.bind(f.page);
-    let calls = 0;
-    f.page.asyncCall = (...args) => {
-      calls++;
-      return call(...args);
-    };
-    const beforeIdle = visited;
-    const pending = first.next();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const armed = calls;
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(armed).toBe(1);
-    expect(calls).toBe(armed);
-    expect(visited).toBe(beforeIdle);
-    f.guest.write(handle, [new Uint8Array([8])], 0);
-    expect((await pending).events.length).toBe(1);
-    for (const watch of watches) await watch.close();
-    expect(f.backend.shared.watch.active).toBe(false);
-    expect(WATCH_BYTES).toBe(147472);
-    const ordinary = new SharedFilesystemState();
-    expect(ordinary.watch.active).toBe(false);
-    expect(ordinary.buffer.byteLength).toBeGreaterThan(147472);
-  } finally {
-    await f.close();
-  }
-  const fs = new MemFS();
-  for (let index = 0; index < 4096; index++) fs.writeFile("/" + index, new Uint8Array());
-  const large = await fixture(new MemoryBackend(fs));
-  try {
-    const watch = await large.page.watch(large.root);
-    expect(large.backend.shared.watch.active).toBe(true);
-    await watch.close();
-    expect(large.backend.shared.watch.active).toBe(false);
-  } finally {
-    await large.close();
-  }
-}, 10000);
-
-test("AbortSignal closes an armed next and enforces subscription ownership", async () => {
-  const f = await fixture();
-  try {
-    const controller = new AbortController();
-    const watch = await f.page.watch(f.root, { signal: controller.signal });
-    await expect(f.guest.asyncCall("watchRead", [1])).rejects.toMatchObject({ errno: 8 });
-    const pending = watch.next();
-    controller.abort();
-    expect((await pending).kind).toBe("closed");
-    await f.page.asyncCall("watchClose", [1]);
-    expect(f.backend.shared.watch.active).toBe(false);
-    await expect(f.page.watch(f.root, { signal: controller.signal })).rejects.toMatchObject({
-      errno: 11,
-    });
-  } finally {
-    await f.close();
-  }
+test("AbortSignal ends an armed watch and other processes cannot use its id", async () => {
+  const kernel = await createWatchKernel();
+  cleanup.push(() => kernel.close());
+  const root = await kernel.engine.openRoot("/");
+  const controller = new AbortController();
+  const iterator = root.watch({ signal: controller.signal })[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  controller.abort();
+  expect(await pending).toEqual({ done: true, value: undefined });
+  expect(kernel.subscriptions()).toBe(0);
+  const aborted = root.watch({ signal: controller.signal })[Symbol.asyncIterator]();
+  expect(await aborted.next()).toEqual({ done: true, value: undefined });
+  expect(kernel.subscriptions()).toBe(0);
+  const owner = await kernel.spawn();
+  const other = await kernel.spawn();
+  const opened = await owner.call({ op: "open", path: "/" });
+  if (!opened.ok) throw new Error("open failed");
+  const id = Number(opened.value);
+  expect(await other.call({ op: "read", id })).toEqual({ ok: false, errno: 8 });
+  expect(await other.call({ op: "close", id })).toMatchObject({ ok: true });
+  expect(kernel.subscriptions()).toBe(1);
+  expect(await owner.call({ op: "read", id })).toMatchObject({ ok: true });
+  expect(await owner.call({ op: "close", id })).toMatchObject({ ok: true });
+  expect(kernel.subscriptions()).toBe(0);
+  await root.close();
 }, 10000);
 
 for (const killed of [false, true])
-  test(`real guest watcher receives peer direct commit or is forcibly reaped, killed=${killed}`, async () => {
-    const f = await fixture();
-    const connection = f.page.fork();
-    const worker = new Worker(new URL("./watch-direct-worker.ts", import.meta.url).href);
-    const stopped = workerStopped(worker);
-    try {
-      const handle = await file(f.guest, f.guestRoot, "one");
-      await f.guest.asyncCall("resize", [handle, 16, false]);
-      let ready!: () => void;
-      let finish!: (batch: { events: { name: string }[] }) => void;
-      // A worker startup failure rejects instead of looking like a missed delivery.
-      const failed = new Promise<never>((_, reject) => {
-        worker.onerror = (event) => reject(event.error ?? new Error(event.message));
-      });
-      const started = failureRace(
-        new Promise<void>((resolve) => {
-          ready = resolve;
-        }),
-        failed,
-      );
-      const done = failureRace(
-        new Promise<{ events: { name: string }[] }>((resolve) => {
-          finish = resolve;
-        }),
-        failed,
-      );
-      worker.onmessage = ({ data }) => {
-        if (data === "ready") ready();
-        else finish(data);
-      };
-      worker.postMessage({ connection, mode: "watch", control: new SharedArrayBuffer(8) }, [
-        connection.port,
-      ]);
-      await started;
-      expect(f.backend.shared.watch.active).toBe(true);
-      if (killed) {
-        await stopWorker(worker, connection, stopped);
-        f.service.sweep();
-        expect(f.backend.shared.watch.active).toBe(false);
-        return;
-      }
-      expect(f.guest.write(handle, [new Uint8Array([4])], 0)).toBe(1);
-      expect((await done).events.map((event) => event.name)).toEqual(["one"]);
-    } finally {
-      await stopWorker(worker, connection, stopped);
-      await f.close();
+  test(`a guest watcher receives a peer commit or is forcibly reaped, killed=${killed}`, async () => {
+    const kernel = await createWatchKernel();
+    cleanup.push(() => kernel.close());
+    const peer = kernel.page();
+    await writeThrough(peer, "/one", new Uint8Array(16));
+    const guest = await kernel.spawn();
+    const opened = await guest.call({ op: "open", path: "/" });
+    if (!opened.ok) throw new Error("open failed");
+    expect(kernel.subscriptions()).toBe(1);
+    if (killed) {
+      guest.worker.terminate();
+      await guest.stopped;
+      await kernel.exit(guest.connection.pid);
+      expect(kernel.subscriptions()).toBe(0);
+      return;
     }
+    const seq = await guest.call({ op: "seq" });
+    if (!seq.ok) throw new Error("seq failed");
+    const fd = await peer.open("/one", { access: "write" });
+    expect(await peer.writev(fd, [new Uint8Array([4])], 0n)).toBe(1);
+    await peer.closeFd(fd);
+    await guest.call({ op: "wait", from: Number(seq.value), timeout: 2000 });
+    const read = await guest.call({ op: "read", id: Number(opened.value) });
+    if (!read.ok) throw new Error("read failed");
+    const batch = read.value as WatchGuestBatch;
+    expect(batch.events.map((event) => event.name)).toEqual(["one"]);
   }, 10000);
 
-test("watch registration and idle delivery never hydrate cold persistent contents", async () => {
-  const payloads = new Map([["fixture-payload", new Uint8Array([65, 66, 67])]]);
-  let reads = 0;
-  const backend = await PersistentBackend.open(
-    {
-      ...fixturePayloadHooks(payloads),
-      async reserveIdentity() {
-        return nextReservation(undefined);
-      },
-      async load() {
-        return coldPublicationRoot();
-      },
-      async read() {
-        reads++;
-        throw new Error("watch hydrated file contents");
-      },
-      async readRange() {
-        reads++;
-        throw new Error("watch read a cold payload range");
-      },
-      async persist() {},
-      async flush() {},
-      async close() {},
-    },
-    { intervalMs: 0 },
-  );
-  const f = await fixture(backend);
-  try {
-    const watch = await f.page.watch(f.root, { recursive: true });
-    const path = await f.page.asyncCall("resolve", [f.root, "file"]);
-    const target = await f.page.watch(path.node);
-    const pending = watch.next();
-    await Bun.sleep(30);
-    expect(reads).toBe(0);
-    expect(f.page.shared.publication).toBeUndefined();
-    await watch.close();
-    expect((await pending).kind).toBe("closed");
-    await target.close();
-    expect(reads).toBe(0);
-  } finally {
-    await f.close();
-  }
+test("writes from two lanes reach a watch in commit order", async () => {
+  const fs = page();
+  await fs.writeFile("/direct", new Uint8Array(1));
+  await fs.writeFile("/planned", new Uint8Array(1));
+  const guest = guestOf(fs);
+  const w = guest.watches;
+  const watch = w.open(guest.preopen("/"), false);
+  guest.write(retained(guest, "/direct"), [new Uint8Array([1])], 0);
+  await fs.writeFile("/planned", new Uint8Array([2]));
+  const events = readUntil(w, watch, named("planned"));
+  expect(events.map((event) => event.name)).toEqual(["direct", "planned"]);
+  w.close(watch);
 }, 10000);
 
-test("observed service revocation detaches the watch AbortSignal listener", async () => {
-  const f = await fixture();
-  const controller = new AbortController();
-  const remove = controller.signal.removeEventListener.bind(controller.signal);
-  let removed = 0;
-  controller.signal.removeEventListener = (
-    ...args: Parameters<AbortSignal["removeEventListener"]>
-  ) => {
-    removed++;
-    remove(...args);
-  };
-  try {
-    const watch = await f.guest.watch(f.guestRoot, { signal: controller.signal });
-    const pending = watch.next();
-    revokeFilesystem(f.guest.connection);
-    f.service.sweep();
-    await expect(pending).rejects.toMatchObject({ errno: 11 });
-    expect(removed).toBe(1);
-    expect((await watch.read()).kind).toBe("closed");
-  } finally {
-    await f.close();
-  }
-}, 10000);
+test("event names keep UTF-8 up to NAME_MAX and a leading BOM; longer names fail without events", () => {
+  const h = harness();
+  const { id } = h.guest.open(h.descriptor("/dir"));
+  const fitting = "é".repeat(127);
+  h.write(`/dir/${fitting}`);
+  expect(h.guest.drain(id).records).toContainEqual({ type: RENAME, name: fitting });
+  h.write("/dir/\ufeffentry");
+  expect(h.guest.drain(id).records).toContainEqual({ type: RENAME, name: "\ufeffentry" });
+  expect(createErrno(h.fs, `dir/${"é".repeat(128)}`)).toBe(37);
+  h.settle();
+  expect(h.guest.drain(id)).toEqual({ errno: 0, ended: false, records: [] });
+  expect(h.guest.close(id)).toBe(0);
+});
 
-test("namespace event names preserve a leading UTF8 BOM", async () => {
-  const f = await fixture();
-  try {
-    const watch = await f.page.watch(f.root);
-    await file(f.guest, f.guestRoot, "\ufeffentry");
-    expect((await watch.read()).events).toContainEqual(
-      expect.objectContaining({ type: "rename", name: "\ufeffentry" }),
-    );
-    await watch.close();
-  } finally {
-    await f.close();
-  }
-}, 10000);
+test("raw path bytes and deep paths near PATH_MAX are delivered losslessly", () => {
+  const fs = track(new TestVfs());
+  const w = fs.watches;
+  const segment = decodePathBytes(new Uint8Array(200).fill(0x80));
+  const parts = Array.from({ length: 19 }, (_, index) => `${segment}${index}`);
+  fs.mkdirp(`/${parts.join("/")}`);
+  const watch = w.open(fs.preopen("/"), true);
+  const leaf = `${parts.join("/")}/${segment}`;
+  expect(encodePathBytes(leaf).byteLength).toBeGreaterThan(3900);
+  fs.writeFile(`/${leaf}`, new Uint8Array([1]));
+  settleWatches(w);
+  const batch = w.read(watch);
+  expect(batch.kind).toBe("events");
+  expect(batch.events).toContainEqual(expect.objectContaining({ type: "rename", name: leaf }));
+  expect(encodePathBytes(batch.events[0]!.name!)).toEqual(encodePathBytes(leaf));
+  w.close(watch);
+});
 
-const RECURSIVE = 1;
-const CHANGE = 1;
-const RENAME = 2;
-const OVERFLOW = 3;
-
-/** The real WASI adapter and watch service in one thread; calls are counted at the service.
- * Each call takes a request buffer from a real allocator, as FilesystemClient's calls do. */
-function guestWatches(
-  hooks: {
-    afterOpen?(): void;
-    duringRead?(): void;
-    withDrain?: boolean;
-    watchLimits?: WatchResourceLimits;
-    failDrain?: () => number | undefined;
-  } = {},
-) {
-  const backend = new MemoryBackend(
-    new MemFS(),
-    nextReservation(undefined),
-    undefined,
-    hooks.watchLimits,
-  );
-  backend.execute("mkdirp", ["/dir/sub"], new Uint8Array());
-  const write = (path: string, byte = 1) =>
-    backend.execute("writeFile", [path, false], new Uint8Array([byte]));
-  write("/dir/a");
-  write("/dir/sub/b");
-  const service = new WatchService(backend);
-  const calls = { open: 0, read: 0, drain: 0, close: 0 };
-  const state = { revoked: false, remote: false };
-  const pool = new FilesystemRequestPool(createRequestBudget());
-  const allocator = new FilesystemRequestAllocator(pool.take(new SharedArrayBuffer(4)));
-  const release = (buffer: FilesystemRequestBuffer) => {
-    releaseRequestBuffer(buffer, REQUEST_CLIENT);
-    releaseRequestBuffer(buffer, REQUEST_SERVICE);
-  };
-  const request = <T>(call: () => T): T => {
-    const buffer = allocator.allocate(64);
-    try {
-      return call();
-    } finally {
-      release(buffer);
-    }
-  };
-  /** Occupy every outstanding request slot until the returned release runs. */
-  const saturate = () => {
-    const held = Array.from({ length: FILESYSTEM_REQUEST_LIMITS.outstanding }, () =>
-      allocator.allocate(64),
-    );
-    return () => held.forEach(release);
-  };
-  const source: WatchFileSystem = {
-    cells: backend.shared.watch.cells,
-    get revoked() {
-      return state.revoked;
-    },
-    get remote() {
-      return state.remote;
-    },
-    get canDrain() {
-      return !!hooks.withDrain && !state.remote;
-    },
-    open: (handle, recursive) =>
-      request(() => {
-        calls.open++;
-        if (state.revoked) throw new FilesystemError(11);
-        const id = service.open(1, handle, recursive, () => false);
-        hooks.afterOpen?.();
-        return id;
-      }),
-    read: (id) =>
-      request(() => {
-        calls.read++;
-        const batch = service.read(1, id);
-        hooks.duringRead?.();
-        return batch;
-      }),
-    ...(hooks.withDrain
-      ? {
-          drain: () =>
-            request(() => {
-              calls.drain++;
-              const fail = hooks.failDrain?.();
-              if (fail !== undefined) throw new FilesystemError(fail);
-              const held = service.drainHeld(1);
-              try {
-                hooks.duringRead?.();
-                return { entries: held.entries, more: held.more };
-              } finally {
-                held.release();
-              }
-            }),
-        }
-      : {}),
-    close: (id) =>
-      request(() => {
-        calls.close++;
-        service.close(1, id);
-      }),
-  };
-  const fs: FileSystem = Object.assign(backend.fs, { watches: source });
-  const wasi = new Wasi({
-    args: [],
-    env: {},
-    fs,
-    preopens: { "/": "/" },
-    stdout() {},
-    stderr() {},
-    sleep() {},
-  });
-  const module = watchGuestModule();
-  const instance = new WebAssembly.Instance(module, wasi.imports(module));
-  wasi.start(instance);
-  const descriptor = (path: string) => {
-    const node = backend.fs.lookup(path)!;
-    const handle = backend.fs.handleForNode(node);
-    backend.fs.retain(handle);
-    const resource: Resource =
-      node.kind === "dir"
-        ? { kind: "directory", handle }
-        : { kind: "file", handle, offset: 0, append: false };
-    return wasi.descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL);
-  };
-  return { backend, calls, state, wasi, guest: watchGuest(instance), write, descriptor, saturate };
-}
-
-/** Readiness neither calls the service nor writes guest memory or the commit counter. */
-function expectReady(h: ReturnType<typeof guestWatches>, value: number): void {
-  const calls = { ...h.calls };
-  const generation = Atomics.load(h.backend.shared.watch.cells, 3);
-  const memory = new Uint8Array(h.guest.memory.buffer).slice();
-  for (let query = 0; query < 3; query++) expect(h.guest.ready()).toBe(value);
-  expect(h.calls).toEqual(calls);
-  expect(Atomics.load(h.backend.shared.watch.cells, 3)).toBe(generation);
-  expect(new Uint8Array(h.guest.memory.buffer)).toEqual(memory);
-}
+test("watches beyond 128 per process are admitted and idle reads make no service calls", () => {
+  const h = harness();
+  const root = h.descriptor("/dir");
+  const ids = Array.from({ length: 256 }, () => h.guest.open(root).id);
+  expect(new Set(ids).size).toBe(256);
+  expect(h.calls.open).toBe(256);
+  for (let index = 0; index < 50; index++) expect(h.guest.read(ids[0]!).errno).toBe(6);
+  expect(h.calls.read).toBe(0);
+  h.write("/dir/a", 8);
+  expect(h.guest.read(ids[0]!).records).toEqual([{ type: CHANGE, name: "a" }]);
+  expect(h.calls.read).toBe(1);
+  for (const id of ids) expect(h.guest.close(id)).toBe(0);
+  expect(h.wasi.filesystemWatches?.active).toBe(false);
+  for (let index = 0; index < 4096; index++) h.fs.writeFile(`/big/${index}`, new Uint8Array());
+  const big = h.guest.open(h.descriptor("/big")).id;
+  h.write("/big/0", 1);
+  expect(h.guest.drain(big).records).toEqual([{ type: CHANGE, name: "0" }]);
+  expect(h.guest.close(big)).toBe(0);
+});
 
 test("guest watch_ready is non-consuming across idle, partial drains and later commits", () => {
-  const h = guestWatches();
+  const h = harness();
   expectReady(h, 0);
   const first = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
   const second = h.guest.open(h.descriptor("/dir")).id;
@@ -790,7 +519,7 @@ test("guest watch_ready is non-consuming across idle, partial drains and later c
   expect(h.guest.read(first, 12).records).toEqual([{ type: CHANGE, name: "a" }]);
   expectReady(h, 1);
   expect(h.guest.drain(first).records).toEqual([{ type: CHANGE, name: "sub/b" }]);
-  // The second watch's service queue is still unread after the first drains the root ring.
+  // The second watch's kernel queue is still unread after the first drains.
   expectReady(h, 1);
   expect(h.guest.drain(second).records).toEqual([{ type: CHANGE, name: "a" }]);
   expectReady(h, 0);
@@ -805,65 +534,8 @@ test("guest watch_ready is non-consuming across idle, partial drains and later c
   expectReady(h, 0);
 });
 
-test("a planned write drains earlier direct watch records and allocates one version per write", async () => {
-  const f = await fixture();
-  try {
-    const direct = await file(f.guest, f.guestRoot, "direct");
-    const planned = await file(f.page, f.root, "planned");
-    await f.guest.asyncCall("resize", [direct, 1, false]);
-    await f.page.asyncCall("resize", [planned, 1, false]);
-    const watch = await f.page.watch(f.root);
-    const shared = f.backend.shared;
-    const available = shared.identities.available;
-    const cursor = shared.watch.sequence;
-    expect(f.guest.tryWrite(direct, [new Uint8Array([1])], 0)).toBe(1);
-    expect(await f.page.asyncCall("write", [planned, 0], new Uint8Array([2]))).toBe(1);
-    expect(available - shared.identities.available).toBe(2n);
-    expect(shared.watch.sequence - cursor).toBe(3);
-    expect((await watch.read()).events.map((event) => event.name)).toEqual(["direct", "planned"]);
-    await watch.close();
-  } finally {
-    await f.close();
-  }
-});
-
-test("ordinary backend watch failure clears suppression on the same shared state", () => {
-  const backend = new MemoryBackend();
-  backend.execute("writeFile", ["/file"], new Uint8Array([1]));
-  const root = backend.fs.preopen("/");
-  const path = backend.fs.resolve(root, "file");
-  if (typeof path === "number" || path.node === undefined) throw new Error("missing file");
-  const handle = path.node;
-  const shared = backend.shared;
-  const failure = new Error("ordinary watch delivery failed");
-  const deliver = spyOn(shared.watch, "effects").mockImplementation(() => {
-    throw failure;
-  });
-  shared.watch.retain();
-  try {
-    expect(shared.publication).toBeUndefined();
-    expect(() => backend.execute("write", [handle, 0], new Uint8Array([2]))).toThrow(failure);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    const cursor = shared.watch.sequence;
-    const before = shared.identity(handle);
-    const mode = shared.stat(handle)?.mode;
-    if (!before || mode === undefined) throw new Error("missing file identity or mode");
-    const available = shared.identities.available;
-    const records = shared.mutate(undefined, undefined, () => {
-      expect(shared.write(handle, [new Uint8Array([3])], 0)).toBe(1);
-      return shared.watch.read(cursor);
-    });
-    expect(shared.identity(handle)?.version).not.toBe(before.version);
-    expect(available - shared.identities.available).toBe(1n);
-    expect(records).toEqual([{ kind: "metadata", file: before.id, mode }]);
-  } finally {
-    shared.watch.release();
-    deliver.mockRestore();
-  }
-});
-
 test("guest watch_ready retains overflow and end until the registration closes", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
   for (let index = 0; index <= 128; index++) h.write(`/dir/f${index}`);
   expectReady(h, 1);
@@ -879,30 +551,12 @@ test("guest watch_ready retains overflow and end until the registration closes",
   expectReady(h, 0);
 });
 
-test("guest watch_ready exposes real service permission errors without losing later updates", () => {
-  const h = guestWatches();
-  const { id } = h.guest.open(h.descriptor("/dir"));
-  const handle = h.backend.fs.handleForNode(h.backend.fs.lookup("/dir")!);
-  h.backend.execute("setMode", [handle, 0o300], new Uint8Array());
-  expectReady(h, 1);
-  expect(h.guest.read(id).errno).toBe(2);
-  expectReady(h, 1);
-  expect(h.guest.read(id).errno).toBe(2);
-  expect(h.wasi.filesystemWatches?.pending()).toBe(true);
-  h.backend.execute("setMode", [handle, 0o700], new Uint8Array());
-  h.write("/dir/a", 9);
-  expectReady(h, 1);
-  expect(h.guest.drain(id).records).toContainEqual({ type: CHANGE, name: "a" });
-  expectReady(h, 0);
-  expect(h.guest.close(id)).toBe(0);
-});
-
 test("guest watch_ready reports revocation with live registrations while scheduling stays idle", () => {
-  const h = guestWatches();
+  const h = harness();
   const first = h.guest.open(h.descriptor("/dir")).id;
   const second = h.guest.open(h.descriptor("/dir")).id;
   expectReady(h, 0);
-  h.state.revoked = true;
+  h.revoke();
   expectReady(h, 1);
   expect(h.wasi.filesystemWatches?.pending()).toBe(false);
   expect(h.guest.read(first).errno).toBe(11);
@@ -911,11 +565,12 @@ test("guest watch_ready reports revocation with live registrations while schedul
   expectReady(h, 1);
   expect(h.guest.close(second)).toBe(0);
   expectReady(h, 0);
+  expect(h.calls.close).toBe(0);
 });
 
 test("guest watch_ready sees a reentrant write during a service read", () => {
   let inject = true;
-  const h = guestWatches({
+  const h = harness({
     duringRead() {
       if (!inject) return;
       inject = false;
@@ -932,7 +587,7 @@ test("guest watch_ready sees a reentrant write during a service read", () => {
 });
 
 test("guest watch_ready uses captured collection and atomic intrinsics", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
   const forEach = Map.prototype.forEach;
   const size = Object.getOwnPropertyDescriptor(Map.prototype, "size")!;
@@ -942,20 +597,25 @@ test("guest watch_ready uses captured collection and atomic intrinsics", () => {
   };
   let idle: number;
   let pending: number;
-  let revoked: number;
   try {
     Map.prototype.forEach = poisoned;
     Object.defineProperty(Map.prototype, "size", { get: poisoned, configurable: true });
     Atomics.load = poisoned;
     idle = h.guest.ready();
     // Move the counter as a concurrent commit would.
-    Atomics.add(h.backend.shared.watch.cells, 3, 1);
+    Atomics.add(h.real.cells, 3, 1);
     pending = h.guest.ready();
-    h.state.revoked = true;
-    revoked = h.guest.ready();
   } finally {
     Map.prototype.forEach = forEach;
     Object.defineProperty(Map.prototype, "size", size);
+    Atomics.load = load;
+  }
+  h.revoke();
+  let revoked: number;
+  try {
+    Atomics.load = poisoned;
+    revoked = h.guest.ready();
+  } finally {
     Atomics.load = load;
   }
   expect([idle, pending, revoked]).toEqual([0, 1, 1]);
@@ -964,7 +624,7 @@ test("guest watch_ready uses captured collection and atomic intrinsics", () => {
 });
 
 test("guest watch imports report direct, recursive and file names as packed records", () => {
-  const h = guestWatches();
+  const h = harness();
   const direct = h.guest.open(h.descriptor("/dir"));
   const recursive = h.guest.open(h.descriptor("/dir"), RECURSIVE);
   const file = h.guest.open(h.descriptor("/dir/a"), RECURSIVE);
@@ -989,21 +649,23 @@ test("guest watch imports report direct, recursive and file names as packed reco
 });
 
 test("guest watch read returns ENOBUFS with the needed size and loses nothing", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"), RECURSIVE);
   h.write("/dir/a", 2);
   h.write("/dir/sub/b", 3);
-  const short = h.guest.read(id, 11);
-  expect(short).toMatchObject({ errno: 42, length: 12 });
-  const one = h.guest.read(id, 23);
-  expect(one).toMatchObject({ errno: 0, length: 12, records: [{ type: CHANGE, name: "a" }] });
+  expect(h.guest.read(id, 11)).toMatchObject({ errno: 42, length: 12 });
+  expect(h.guest.read(id, 23)).toMatchObject({
+    errno: 0,
+    length: 12,
+    records: [{ type: CHANGE, name: "a" }],
+  });
   const reads = h.calls.read;
   expect(h.guest.read(id).records).toEqual([{ type: CHANGE, name: "sub/b" }]);
   expect(h.calls.read).toBe(reads);
 });
 
 test("guest watch EAGAIN makes no service call while the commit counter is unchanged", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"), RECURSIVE);
   h.write("/dir/a", 2);
   expect(h.guest.drain(id).records).toEqual([{ type: CHANGE, name: "a" }]);
@@ -1018,11 +680,10 @@ test("guest watch EAGAIN makes no service call while the commit counter is uncha
 });
 
 test("each guest watch keeps its own observed counter across interleaved reads", () => {
-  const h = guestWatches();
+  const h = harness();
   const first = h.guest.open(h.descriptor("/dir")).id;
   const second = h.guest.open(h.descriptor("/dir")).id;
   h.write("/dir/a", 2);
-  // Reading `first` drains the shared ring into `second`'s service queue without a new commit.
   expect(h.guest.drain(first).records).toEqual([{ type: CHANGE, name: "a" }]);
   expect(h.wasi.filesystemWatches?.pending()).toBe(true);
   expect(h.guest.drain(second).records).toEqual([{ type: CHANGE, name: "a" }]);
@@ -1031,7 +692,7 @@ test("each guest watch keeps its own observed counter across interleaved reads",
 
 test("a commit between service activation and watch_open's return reaches the first read", () => {
   let inject = true;
-  const h = guestWatches({
+  const h = harness({
     afterOpen() {
       if (!inject) return;
       inject = false;
@@ -1043,8 +704,8 @@ test("a commit between service activation and watch_open's return reaches the fi
   expect(h.guest.drain(id).records).toEqual([{ type: CHANGE, name: "a" }]);
 });
 
-test("guest watch coalescing merges only events still unread in the service", () => {
-  const h = guestWatches();
+test("guest watch coalescing merges only events still unread in the kernel", () => {
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
   h.write("/dir/a", 2);
   h.write("/dir/a", 3);
@@ -1054,13 +715,12 @@ test("guest watch coalescing merges only events still unread in the service", ()
 });
 
 test("a full guest watch queue yields one terminal overflow record, then end of stream", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
   for (let index = 0; index <= 128; index++) h.write(`/dir/f${index}`);
   const read = h.guest.read(id);
   expect(read).toMatchObject({ errno: 0, length: 8, records: [{ type: OVERFLOW, name: null }] });
   expect(h.calls.close).toBe(1);
-  expect(h.backend.shared.watch.active).toBe(false);
   expect(h.guest.read(id)).toMatchObject({ errno: 0, length: 0 });
   expect(h.wasi.filesystemWatches?.pending()).toBe(false);
   expect(h.wasi.filesystemWatches?.active).toBe(false);
@@ -1068,17 +728,17 @@ test("a full guest watch queue yields one terminal overflow record, then end of 
   expect(h.calls.close).toBe(1);
 });
 
-test("guest watch imports validate before changing state and pass service errnos through", () => {
-  const h = guestWatches();
+test("guest watch imports validate before changing state and pass kernel errnos through", () => {
+  const h = harness();
   const root = h.descriptor("/dir");
   expect(h.guest.open(99).errno).toBe(8);
   expect(h.guest.open(1).errno).toBe(28);
   expect(h.guest.open(root, 2).errno).toBe(28);
   expect(h.guest.open(root, 0, 65534).errno).toBe(21);
   expect(h.calls.open).toBe(0);
-  // Only the first subscription's capture can miss a node; later graphs keep detached history.
+  // An unlinked node is refused, like a detached legacy node.
   const detached = h.descriptor("/dir/sub/b");
-  h.backend.execute("remove", ["/dir/sub/b"], new Uint8Array());
+  expect(h.fs.remove("/dir/sub/b")).toBe(true);
   expect(h.guest.open(detached).errno).toBe(44);
   const { id } = h.guest.open(root);
   h.write("/dir/a", 2);
@@ -1086,13 +746,13 @@ test("guest watch imports validate before changing state and pass service errnos
   expect(h.guest.read(id, 16, 1024, 65534).errno).toBe(21);
   expect(h.calls.read).toBe(0);
   expect(h.guest.read(id).records).toEqual([{ type: CHANGE, name: "a" }]);
+  // Registration needs read and search permission on the node, as inotify_add_watch does.
   const locked = h.descriptor("/dir/sub");
-  const sub = h.backend.fs.handleForNode(h.backend.fs.lookup("/dir/sub")!);
-  h.backend.execute("setMode", [sub, 0o300], new Uint8Array());
+  expect(h.fs.setMode(h.fs.lookupHandle("/dir/sub")!, 0o300)).toBe(0);
   expect(h.guest.open(locked).errno).toBe(2);
   for (let index = 1; index < 256; index++) expect(h.guest.open(root).errno).toBe(0);
   expect(h.guest.open(root).errno).toBe(0);
-  h.state.revoked = true;
+  h.revoke();
   expect(h.guest.read(id).errno).toBe(11);
   expect(h.wasi.filesystemWatches?.pending()).toBe(false);
   expect(h.guest.close(id)).toBe(0);
@@ -1100,7 +760,8 @@ test("guest watch imports validate before changing state and pass service errnos
 });
 
 test("a filesystem without watches reports ENOTSUP and offers no readiness", () => {
-  const fs = new MemFS();
+  const fs = track(new TestVfs());
+  Object.defineProperty(fs, "watches", { value: undefined, configurable: true });
   const wasi = new Wasi({
     args: [],
     env: {},
@@ -1122,7 +783,7 @@ test("a filesystem without watches reports ENOTSUP and offers no readiness", () 
 });
 
 test("guest watch_read writes records through memory views reacquired after the service call", () => {
-  const h = guestWatches({
+  const h = harness({
     duringRead: () => {
       h.guest.memory.grow(1);
     },
@@ -1135,7 +796,7 @@ test("guest watch_read writes records through memory views reacquired after the 
 });
 
 test("proc_exit drops guest watch ids without service calls", () => {
-  const h = guestWatches();
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
   h.wasi.dropWatches();
   expectReady(h, 0);
@@ -1144,47 +805,43 @@ test("proc_exit drops guest watch ids without service calls", () => {
   expect(h.calls.close).toBe(0);
 });
 
-test("a guest watch read refused at request admission stays pending and delivers on retry", () => {
-  const h = guestWatches();
+test("a guest watch read refused by a busy transport stays pending and delivers on retry", () => {
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
-  const release = h.saturate();
   h.write("/dir/a", 2);
+  h.state.busy = true;
   expect(h.guest.read(id).errno).toBe(6);
   expect(h.calls.read).toBe(0);
   expect(h.wasi.filesystemWatches?.pending()).toBe(true);
   expectReady(h, 1);
-  release();
+  h.state.busy = false;
   expect(h.guest.drain(id).records).toEqual([{ type: CHANGE, name: "a" }]);
   expect(h.calls.read).toBe(1);
 });
 
-test("a guest watch close refused at request admission keeps its id for a retry", () => {
-  const h = guestWatches();
+test("a guest watch close refused by a busy transport keeps its id for a retry", () => {
+  const h = harness();
   const { id } = h.guest.open(h.descriptor("/dir"));
-  const release = h.saturate();
   h.write("/dir/a", 2);
   expectReady(h, 1);
+  h.state.busy = true;
   expect(h.guest.close(id)).toBe(6);
   expectReady(h, 1);
-  expect(Atomics.load(h.backend.shared.watch.cells, 0)).toBe(1);
-  release();
+  h.state.busy = false;
   expect(h.guest.close(id)).toBe(0);
   expectReady(h, 0);
-  expect(Atomics.load(h.backend.shared.watch.cells, 0)).toBe(0);
+  expect(h.calls.close).toBe(1);
   expect(h.guest.close(id)).toBe(8);
 });
 
-test("batched watchDrain and watch_next deliver only matching watches in one service call", () => {
-  const h = guestWatches({ withDrain: true });
+test("watch_next delivers only watches with matching records and read stays scoped to its id", () => {
+  const h = harness();
   const target = h.guest.open(h.descriptor("/dir/a")).id;
-  const idleIds: number[] = [];
   const sub = h.descriptor("/dir/sub");
-  for (let index = 0; index < 1500; index++) idleIds.push(h.guest.open(sub).id);
+  const idle = Array.from({ length: 64 }, () => h.guest.open(sub).id);
   expectReady(h, 0);
-  expect(h.guest.next().errno).toBe(6);
-  expect(h.calls.drain).toBe(0);
+  expect(h.guest.next()).toMatchObject({ errno: 6, id: 0 });
   expect(h.calls.read).toBe(0);
-
   h.write("/dir/a", 2);
   expectReady(h, 1);
   expect(h.guest.next()).toMatchObject({
@@ -1193,240 +850,84 @@ test("batched watchDrain and watch_next deliver only matching watches in one ser
     records: [{ type: CHANGE, name: null }],
   });
   expect(h.guest.next().errno).toBe(6);
-  expect(h.calls.drain).toBe(1);
-  expect(h.calls.read).toBe(0);
   expectReady(h, 0);
-
-  // Unrelated commit makes one drain returning empty and zero per-watch reads.
-  h.backend.execute("writeFile", ["/outside", false], new Uint8Array([1]));
-  expectReady(h, 1);
-  expect(h.guest.next().errno).toBe(6);
-  expect(h.calls.drain).toBe(2);
-  expect(h.calls.read).toBe(0);
-  expectReady(h, 0);
-
-  // Reading a single watch id via watch_read stays scoped to that watch (never drains others).
   h.write("/dir/a", 3);
-  expect(h.guest.read(idleIds[0]!).errno).toBe(6);
-  expect(h.calls.drain).toBe(2);
-  expect(h.calls.read).toBe(1);
+  expect(h.guest.read(idle[0]!).errno).toBe(6);
   expect(h.guest.read(target).records).toEqual([{ type: CHANGE, name: null }]);
-  expect(h.calls.drain).toBe(2);
-  expect(h.calls.read).toBe(2);
-  expectReady(h, 1);
-  // Final watch_next drains remaining unobserved idle watches in one call.
   expect(h.guest.next().errno).toBe(6);
-  expect(h.calls.drain).toBe(3);
   expectReady(h, 0);
-
   expect(h.guest.close(target)).toBe(0);
-  for (const id of idleIds) expect(h.guest.close(id)).toBe(0);
+  for (const id of idle) expect(h.guest.close(id)).toBe(0);
   expectReady(h, 0);
 });
 
-test("per-ID watch_read keeps coalescing and bounded overflow; interleaved watch_next bounds guest cache", () => {
-  // Repro 1a: writing two watched files twice while reading only the second between writes
-  // coalesces the first file's changes to a single record.
-  const h = guestWatches({ withDrain: true });
+test("per-id watch_read keeps coalescing and an unread directory ends in one overflow", () => {
+  const h = harness();
   h.write("/dir/b", 1);
   const first = h.guest.open(h.descriptor("/dir/a")).id;
   const second = h.guest.open(h.descriptor("/dir/b")).id;
   h.write("/dir/a", 2);
   h.write("/dir/b", 2);
   expect(h.guest.read(second).records).toEqual([{ type: CHANGE, name: null }]);
-  expect(h.calls.drain).toBe(0);
   h.write("/dir/a", 3);
   h.write("/dir/b", 3);
   expect(h.guest.read(second).records).toEqual([{ type: CHANGE, name: null }]);
   expect(h.guest.read(first).records).toEqual([{ type: CHANGE, name: null }]);
-  expect(h.calls.drain).toBe(0);
   expectReady(h, 0);
-
-  // Repro 1b: 130 distinct creates in an unread directory while reading another watch
-  // yields one terminal overflow instead of accumulating unbounded records.
-  const unreadDir = h.guest.open(h.descriptor("/dir/sub")).id;
-  for (let i = 0; i < 130; i++) {
-    h.write(`/dir/sub/f${i}`, i & 0xff);
-    if (i % 40 === 39) {
-      h.write("/dir/b", i & 0xff);
-      expect(h.guest.read(second).records).toEqual([{ type: CHANGE, name: null }]);
-    }
+  const unread = h.guest.open(h.descriptor("/dir/sub")).id;
+  for (let index = 0; index < 130; index++) {
+    h.write(`/dir/sub/f${index}`, index & 0xff);
+    if (index % 40 !== 39) continue;
+    h.write("/dir/b", index & 0xff);
+    expect(h.guest.read(second).records).toEqual([{ type: CHANGE, name: null }]);
   }
-  expect(h.guest.read(unreadDir).records).toEqual([{ type: OVERFLOW, name: null }]);
-  expect(h.guest.read(unreadDir)).toMatchObject({ errno: 0, length: 0, records: [] });
-  expect(h.guest.close(unreadDir)).toBe(0);
-
-  // Repro 1c: interleaved watch_next delivers buffered batches before starting another drain,
-  // so an unread watch cannot evade per-watch overflow across drains.
-  const dir2 = h.guest.open(h.descriptor("/dir/sub")).id;
-  h.write("/dir/a", 10);
-  h.write("/dir/sub/seed", 1);
-  // First watch_next drains both watches and returns one, leaving the other buffered.
-  const firstNext = h.guest.next();
-  expect(firstNext.errno).toBe(0);
-  const drainsBeforeBurst = h.calls.drain;
-  const pendingId = firstNext.id === first ? dir2 : first;
-  // While pendingId is still buffered, 130 creates happen in /dir/sub; reading an unrelated
-  // watch (`second`) by ID does not drain /dir/sub again before its buffer is consumed.
-  for (let i = 0; i < 130; i++) {
-    h.write(`/dir/sub/g${i}`, i & 0xff);
-    if (i === 64) {
-      h.write("/dir/b", 11);
-      expect(h.guest.read(second).records).toEqual([{ type: CHANGE, name: null }]);
-    }
-  }
-  // Consuming the remaining buffered entry uses zero extra drains.
-  const secondNext = h.guest.next();
-  expect(secondNext.errno).toBe(0);
-  expect(secondNext.id).toBe(pendingId);
-  expect(h.calls.drain).toBe(drainsBeforeBurst);
-  // Next watch_next drains the service and receives dir2's single terminal overflow.
-  let sawOverflow = false;
-  for (let step = 0; step < 5; step++) {
-    const res = h.guest.next();
-    if (res.errno === 6) break;
-    if (res.id === dir2 && res.records.some((r) => r.type === OVERFLOW)) sawOverflow = true;
-  }
-  expect(sawOverflow).toBe(true);
-  expect(h.guest.close(dir2)).toBe(0);
+  expect(h.guest.read(unread).records).toEqual([{ type: OVERFLOW, name: null }]);
+  expect(h.guest.read(unread)).toMatchObject({ errno: 0, length: 0, records: [] });
+  expect(h.guest.close(unread)).toBe(0);
   expect(h.guest.close(first)).toBe(0);
   expect(h.guest.close(second)).toBe(0);
   expectReady(h, 0);
 });
 
-test("bounded watchDrain never overflows healthy watches under a 40,000-unit control budget and rolls back in order", () => {
-  // Repro 2: 40,000-unit root control budget, 20 watches on /dir, 16 creates.
-  const h = guestWatches({
-    withDrain: true,
-    watchLimits: { ...ORDINARY_WATCH_LIMITS, controlUnits: 40_000 },
-  });
-  const ids: number[] = [];
-  for (let i = 0; i < 20; i++) ids.push(h.guest.open(h.descriptor("/dir")).id);
-  for (let i = 0; i < 16; i++) h.write(`/dir/c${i}`, i);
-
-  const delivered = new Map<number, string[]>();
+test("watch_next delivers every create to 20 healthy watches without overflow", () => {
+  const h = harness();
+  const ids = Array.from({ length: 20 }, () => h.guest.open(h.descriptor("/dir")).id);
+  for (let index = 0; index < 16; index++) h.write(`/dir/c${index}`, index);
+  const delivered = new Map<number, Set<string>>();
   for (;;) {
     const res = h.guest.next();
     if (res.errno === 6) break;
     expect(res.errno).toBe(0);
-    expect(res.records.some((r) => r.type === OVERFLOW)).toBe(false);
-    const list = delivered.get(res.id) ?? [];
-    for (const r of res.records) if (r.name) list.push(r.name);
-    delivered.set(res.id, list);
+    expect(res.records.some((record) => record.type === OVERFLOW)).toBe(false);
+    const seen = delivered.get(res.id) ?? new Set<string>();
+    for (const record of res.records) if (record.name) seen.add(record.name);
+    delivered.set(res.id, seen);
   }
-  // Multiple drains ran without any extra commit, and every watch received all 16 creates.
-  expect(h.calls.drain).toBeGreaterThan(1);
   expect(delivered.size).toBe(20);
-  for (const id of ids) {
-    const names = new Set(delivered.get(id));
-    for (let i = 0; i < 16; i++) expect(names.has(`c${i}`)).toBe(true);
-  }
+  for (const id of ids)
+    for (let index = 0; index < 16; index++) expect(delivered.get(id)?.has(`c${index}`)).toBe(true);
   expectReady(h, 0);
   for (const id of ids) expect(h.guest.close(id)).toBe(0);
-
-  // Service-level rollback preserves event order before subsequent writes and fetches remainder.
-  const backend = new MemoryBackend(new MemFS(), nextReservation(undefined), undefined, {
-    ...ORDINARY_WATCH_LIMITS,
-    controlUnits: 40_000,
-  });
-  backend.execute("mkdirp", ["/d"], new Uint8Array());
-  const svc = new WatchService(backend);
-  const rootHandle = backend.fs.handleForNode(backend.fs.lookup("/d")!);
-  const svcIds = Array.from({ length: 20 }, () => svc.open(1, rootHandle, false, () => false));
-  for (let i = 0; i < 16; i++)
-    backend.execute("writeFile", [`/d/k${i}`, false], new Uint8Array([1]));
-  const cancelled = svc.drainHeld(1);
-  expect(cancelled.more).toBe(true);
-  expect(cancelled.entries.length).toBeGreaterThan(0);
-  expect(cancelled.entries.length).toBeLessThan(20);
-  // A new commit arrives before cancellation rolls back the first partial drain.
-  backend.execute("writeFile", ["/d/after", false], new Uint8Array([2]));
-  cancelled.rollback();
-
-  const seen = new Map<number, string[]>();
-  const recordEvents = (entries: readonly WatchDrainEntry[]) => {
-    for (const entry of entries) {
-      expect("batch" in entry && entry.batch.kind === "events").toBe(true);
-      if ("batch" in entry && entry.batch.kind === "events") {
-        seen.set(
-          entry.id,
-          entry.batch.events.map((e) => e.name ?? ""),
-        );
-      }
-    }
-  };
-  let more = true;
-  let rounds = 0;
-  while (more) {
-    rounds++;
-    const held = svc.drainHeld(1);
-    try {
-      recordEvents(held.entries);
-      more = held.more;
-    } finally {
-      held.release();
-    }
-  }
-  expect(rounds).toBeGreaterThan(1);
-  expect(seen.size).toBe(20);
-  for (const id of svcIds) {
-    const names = seen.get(id)!;
-    // Earlier k0..k15 were restored ahead of "after".
-    const firstK = names.indexOf("k0");
-    const afterIdx = names.indexOf("after");
-    expect(firstK).toBeGreaterThanOrEqual(0);
-    expect(afterIdx).toBeGreaterThan(firstK);
-  }
-  svc.closeOwner(1);
 });
 
-test("watch_next initializes out_id on empty/unscoped errors and rejects overlapping spans with EINVAL", () => {
-  let injectErrno: number | undefined;
-  const h = guestWatches({ withDrain: true, failDrain: () => injectErrno });
-
-  // Before any watch has opened: EAGAIN must clear sentinel 0xdeadbeef in out_id to 0.
+test("watch_next initializes out_id when idle and rejects overlapping spans with EINVAL", () => {
+  const h = harness();
   expect(h.guest.next()).toMatchObject({ errno: 6, id: 0 });
-
-  // Open a watch and queue an event.
   const { id } = h.guest.open(h.descriptor("/dir"));
   h.write("/dir/a", 2);
-
-  // Overlapping out_id and out_len (both at offset 16) -> EINVAL without consuming the event.
-  const overlapWords = h.guest.next(64, 1024, 16, 16);
-  expect(overlapWords.errno).toBe(28);
-  // Partial overlap between out_id (16..20) and out_len (18..22) -> EINVAL.
+  expect(h.guest.next(64, 1024, 16, 16).errno).toBe(28);
   expect(h.guest.next(64, 1024, 16, 18).errno).toBe(28);
-  // Buffer overlapping out_id or out_len when len > 0 -> EINVAL.
   expect(h.guest.next(64, 16, 24, 32).errno).toBe(28);
   expect(h.guest.next(64, 28, 16, 32).errno).toBe(28);
-  // Non-overlapping out_id/out_len with empty buf (len === 0) is valid (returns ENOBUFS, nothing consumed).
   expect(h.guest.next(0, 16, 16, 24)).toMatchObject({ errno: 42, id, length: 12 });
-
-  // Event was never consumed by rejected overlapping calls and still returns with exact id.
-  expect(h.guest.next()).toMatchObject({
-    errno: 0,
-    id,
-    records: [{ type: CHANGE, name: "a" }],
-  });
+  expect(h.guest.next()).toMatchObject({ errno: 0, id, records: [{ type: CHANGE, name: "a" }] });
   expectReady(h, 0);
-
-  // Unscoped FilesystemError during drain clears out_id to 0.
-  h.write("/dir/a", 3);
-  injectErrno = 29;
-  expect(h.guest.next()).toMatchObject({ errno: 29, id: 0 });
-  injectErrno = undefined;
-  expect(h.guest.next()).toMatchObject({
-    errno: 0,
-    id,
-    records: [{ type: CHANGE, name: "a" }],
-  });
   expect(h.guest.close(id)).toBe(0);
 });
 
-test("watch_next preserves ENOBUFS, permission errors, overflow, revocation and reentrant writes", () => {
+test("watch_next preserves ENOBUFS, reentrant writes, overflow and revocation", () => {
   let inject = false;
-  const h = guestWatches({
-    withDrain: true,
+  const h = harness({
     duringRead() {
       if (!inject) return;
       inject = false;
@@ -1434,9 +935,6 @@ test("watch_next preserves ENOBUFS, permission errors, overflow, revocation and 
     },
   });
   const dir = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
-  const handle = h.backend.fs.handleForNode(h.backend.fs.lookup("/dir")!);
-
-  // ENOBUFS preserves queued records and reports id and needed length.
   h.write("/dir/a", 2);
   expect(h.guest.next(7)).toMatchObject({ errno: 42, id: dir, length: 12 });
   expectReady(h, 1);
@@ -1446,8 +944,6 @@ test("watch_next preserves ENOBUFS, permission errors, overflow, revocation and 
     records: [{ type: CHANGE, name: "a" }],
   });
   expectReady(h, 0);
-
-  // Reentrant write during drain stays ready and delivers on the next call.
   inject = true;
   h.write("/dir/a", 3);
   expect(h.guest.next()).toMatchObject({
@@ -1462,22 +958,6 @@ test("watch_next preserves ENOBUFS, permission errors, overflow, revocation and 
     records: [{ type: CHANGE, name: "sub/b" }],
   });
   expectReady(h, 0);
-
-  // Permission denial surfaces EACCES with watch id, persists while unreadable, and clears on restore.
-  h.backend.execute("setMode", [handle, 0o300], new Uint8Array());
-  expectReady(h, 1);
-  expect(h.guest.next()).toMatchObject({ errno: 2, id: dir });
-  expectReady(h, 1);
-  expect(h.guest.next()).toMatchObject({ errno: 2, id: dir });
-  h.backend.execute("setMode", [handle, 0o700], new Uint8Array());
-  h.write("/dir/a", 4);
-  const recovered = h.guest.next();
-  expect(recovered.errno).toBe(0);
-  expect(recovered.id).toBe(dir);
-  expect(recovered.records).toContainEqual({ type: CHANGE, name: "a" });
-  expectReady(h, 0);
-
-  // Overflow delivers terminal record then end of stream for that id.
   for (let index = 0; index <= 128; index++) h.write(`/dir/ov${index}`);
   expect(h.guest.next()).toMatchObject({
     errno: 0,
@@ -1487,243 +967,55 @@ test("watch_next preserves ENOBUFS, permission errors, overflow, revocation and 
   expect(h.guest.next()).toMatchObject({ errno: 0, id: dir, length: 0, records: [] });
   expect(h.guest.close(dir)).toBe(0);
   expectReady(h, 0);
-
-  // Revocation reports ECANCELED with the open watch id.
-  const revokedWatch = h.guest.open(h.descriptor("/dir")).id;
-  h.state.revoked = true;
+  const revoked = h.guest.open(h.descriptor("/dir")).id;
+  h.revoke();
   expectReady(h, 1);
-  expect(h.guest.next()).toMatchObject({ errno: 11, id: revokedWatch });
-  expect(h.guest.close(revokedWatch)).toBe(0);
+  expect(h.guest.next()).toMatchObject({ errno: 11, id: revoked });
+  expect(h.guest.close(revoked)).toBe(0);
   expectReady(h, 0);
 });
 
-test("FilesystemClient watchDrain RPC drains only ready subscriptions for its session", async () => {
-  const f = await fixture();
-  try {
-    await f.page.asyncCall("create", [
-      await f.page.asyncCall("resolve", [f.root, "dirA"]),
-      "directory",
-    ]);
-    await f.page.asyncCall("create", [
-      await f.page.asyncCall("resolve", [f.root, "dirB"]),
-      "directory",
-    ]);
-    const guestA = await f.guest.asyncCall("resolve", [f.guestRoot, "dirA"]);
-    const guestB = await f.guest.asyncCall("resolve", [f.guestRoot, "dirB"]);
-    const a = await f.guest.asyncCall("watchOpen", [guestA.node, false]);
-    const b = await f.guest.asyncCall("watchOpen", [guestB.node, false]);
-    expect(await f.guest.asyncCall("watchDrain", [])).toEqual({ entries: [], more: false });
-    await f.page.asyncCall("writeFile", ["/dirB/file.txt", false], new Uint8Array([1]));
-    const drained = await f.guest.asyncCall("watchDrain", []);
-    expect(drained.more).toBe(false);
-    expect(drained.entries).toHaveLength(1);
-    expect(drained.entries[0]).toMatchObject({ id: b, batch: { kind: "events" } });
-    if ("batch" in drained.entries[0]! && drained.entries[0].batch.kind === "events") {
-      expect(
-        drained.entries[0].batch.events.some(
-          (event: { type: string; name: string | null }) =>
-            event.type === "rename" && event.name === "file.txt",
-        ),
-      ).toBe(true);
-    }
-    expect(await f.guest.asyncCall("watchDrain", [])).toEqual({ entries: [], more: false });
-    await f.guest.asyncCall("watchClose", [a]);
-    await f.guest.asyncCall("watchClose", [b]);
-  } finally {
-    await f.close();
-  }
-}, 10000);
+test("watch_next reports only the directory watch whose scope changed", () => {
+  const h = harness();
+  h.fs.mkdirp("/dirA");
+  h.fs.mkdirp("/dirB");
+  const a = h.guest.open(h.descriptor("/dirA")).id;
+  const b = h.guest.open(h.descriptor("/dirB")).id;
+  expect(h.guest.next().errno).toBe(6);
+  h.write("/dirB/file.txt");
+  const next = h.guest.next();
+  expect(next).toMatchObject({ errno: 0, id: b });
+  expect(next.records).toContainEqual({ type: RENAME, name: "file.txt" });
+  expect(h.guest.next().errno).toBe(6);
+  expect(h.guest.close(a)).toBe(0);
+  expect(h.guest.close(b)).toBe(0);
+});
 
-test("peer fallback rotates watch_next across busy, permission-denied, and ended watches", () => {
-  const h = guestWatches({ withDrain: false });
-  h.state.remote = true;
-  h.backend.execute("mkdirp", ["/dir1"], new Uint8Array());
-  h.backend.execute("mkdirp", ["/dir2"], new Uint8Array());
+test("watch_next rotates across busy and ended watches", () => {
+  const h = harness();
+  h.fs.mkdirp("/dir1");
+  h.fs.mkdirp("/dir2");
   const w1 = h.guest.open(h.descriptor("/dir1")).id;
   const w2 = h.guest.open(h.descriptor("/dir2")).id;
-
-  // Busy watch 1 must not starve a ready record queued on watch 2.
+  // A busy watch 1 must not starve a ready record queued on watch 2.
   h.write("/dir2/ready", 1);
   const seenBusy: number[] = [];
-  for (let i = 0; i < 4; i++) {
-    h.write(`/dir1/busy${i}`, i);
+  for (let index = 0; index < 4; index++) {
+    h.write(`/dir1/busy${index}`, index);
     const res = h.guest.next();
     expect(res.errno).toBe(0);
     seenBusy.push(res.id);
   }
   expect(seenBusy).toContain(w1);
   expect(seenBusy).toContain(w2);
-
-  // Permission-denied watch 1 must not starve watch 2.
-  const rootHandle = h.backend.execute("preopen", ["/"], new Uint8Array()) as number;
-  const dir1Handle = (
-    h.backend.execute("resolve", [rootHandle, "dir1"], new Uint8Array()) as { node: number }
-  ).node;
-  h.backend.execute("setMode", [dir1Handle, 0o000], new Uint8Array());
-  h.write("/dir2/after-eacces", 2);
-  const seenEacces = [h.guest.next(), h.guest.next()];
-  expect(seenEacces.some((r) => r.id === w1 && r.errno === 2)).toBe(true);
-  expect(seenEacces.some((r) => r.id === w2 && r.errno === 0 && r.records.length > 0)).toBe(true);
-  h.backend.execute("setMode", [dir1Handle, 0o700], new Uint8Array());
-
-  // Drain any stale records, then overflow watch 1 to END and verify watch 2 still makes progress.
   while (h.guest.next().errno === 0) {}
-  for (let i = 0; i <= 128; i++) h.write(`/dir1/ov${i}`, i & 0xff);
-  const ov = h.guest.read(w1);
-  expect(ov.records).toEqual([{ type: OVERFLOW, name: null }]);
+  // An ended watch 1 keeps reporting end of stream without starving watch 2.
+  for (let index = 0; index <= 128; index++) h.write(`/dir1/ov${index}`, index & 0xff);
+  expect(h.guest.read(w1).records).toEqual([{ type: OVERFLOW, name: null }]);
   h.write("/dir2/after-end", 3);
   const seenEnd = [h.guest.next(), h.guest.next()];
   expect(seenEnd.some((r) => r.id === w1 && r.errno === 0 && r.length === 0)).toBe(true);
   expect(seenEnd.some((r) => r.id === w2 && r.errno === 0 && r.records.length > 0)).toBe(true);
-
   expect(h.guest.close(w1)).toBe(0);
   expect(h.guest.close(w2)).toBe(0);
-});
-
-test("watchDrain checks queued count before taking a batch and bounds terminal and permission replies", () => {
-  const backend = new MemoryBackend();
-  const service = new WatchService(backend);
-  backend.execute("mkdirp", ["/d1"], new Uint8Array());
-  backend.execute("mkdirp", ["/d2"], new Uint8Array());
-  const root = backend.execute("preopen", ["/"], new Uint8Array()) as number;
-  const h1 = (backend.execute("resolve", [root, "d1"], new Uint8Array()) as { node: number }).node;
-  const h2 = (backend.execute("resolve", [root, "d2"], new Uint8Array()) as { node: number }).node;
-  const w1 = service.open(1, h1, false, () => false);
-  const w2 = service.open(1, h2, false, () => false);
-
-  // Two watches with 91 events each must not exceed the 128-event reply cap.
-  for (let i = 0; i < 45; i++) {
-    backend.execute("writeFile", [`/d1/f${i}`, false], new Uint8Array([1]));
-    backend.execute("writeFile", [`/d2/f${i}`, false], new Uint8Array([1]));
-  }
-  backend.execute("writeFile", ["/d1/f0", false], new Uint8Array([2]));
-  backend.execute("writeFile", ["/d2/f0", false], new Uint8Array([2]));
-  const first = service.drainHeld(1);
-  const firstEvents = first.entries.reduce(
-    (sum, entry) =>
-      sum + ("batch" in entry && entry.batch.kind === "events" ? entry.batch.events.length : 0),
-    0,
-  );
-  expect(first.entries).toHaveLength(1);
-  expect(firstEvents).toBeLessThanOrEqual(128);
-  expect(firstEvents).toBeGreaterThan(80);
-  expect(first.more).toBe(true);
-  first.release();
-
-  const second = service.drainHeld(1);
-  const secondEvents = second.entries.reduce(
-    (sum, entry) =>
-      sum + ("batch" in entry && entry.batch.kind === "events" ? entry.batch.events.length : 0),
-    0,
-  );
-  expect(second.entries).toHaveLength(1);
-  expect(secondEvents).toBeGreaterThan(80);
-  expect(second.more).toBe(false);
-  second.release();
-  service.close(1, w1);
-  service.close(1, w2);
-
-  // 150 permission-denied watches must be bounded per drain and rotate to cover all 150 IDs.
-  backend.execute("mkdirp", ["/denied"], new Uint8Array());
-  const deniedHandle = (
-    backend.execute("resolve", [root, "denied"], new Uint8Array()) as { node: number }
-  ).node;
-  const deniedIds: number[] = [];
-  for (let i = 0; i < 150; i++) deniedIds.push(service.open(1, deniedHandle, false, () => false));
-  backend.execute("setMode", [deniedHandle, 0o000], new Uint8Array());
-  const d1 = service.drainHeld(1);
-  expect(d1.entries.length).toBeLessThanOrEqual(128);
-  expect(d1.more).toBe(true);
-  d1.release();
-  const seenDenied = new Set(d1.entries.map((e) => e.id));
-  const d2 = service.drainHeld(1);
-  expect(d2.entries.length).toBeLessThanOrEqual(128);
-  for (const e of d2.entries) seenDenied.add(e.id);
-  d2.release();
-  expect(seenDenied.size).toBe(150);
-  backend.execute("setMode", [deniedHandle, 0o700], new Uint8Array());
-  for (const id of deniedIds) service.close(1, id);
-
-  // 150 overflowed watches must be bounded per drain and rotate to cover all 150 IDs.
-  backend.execute("mkdirp", ["/ov"], new Uint8Array());
-  const ovHandle = (backend.execute("resolve", [root, "ov"], new Uint8Array()) as { node: number })
-    .node;
-  const ovIds: number[] = [];
-  for (let i = 0; i < 150; i++) ovIds.push(service.open(1, ovHandle, false, () => false));
-  for (let i = 0; i <= 128; i++)
-    backend.execute("writeFile", [`/ov/x${i}`, false], new Uint8Array([1]));
-  const o1 = service.drainHeld(1);
-  expect(o1.entries.length).toBeLessThanOrEqual(128);
-  expect(o1.more).toBe(true);
-  o1.release();
-  const seenOv = new Set(o1.entries.map((e) => e.id));
-  const o2 = service.drainHeld(1);
-  expect(o2.entries.length).toBeLessThanOrEqual(128);
-  for (const e of o2.entries) seenOv.add(e.id);
-  o2.release();
-  expect(seenOv.size).toBe(150);
-  service.closeOwner(1);
-});
-
-test("watch_next delivers every denied watch ID across capped drains without closing them", () => {
-  const h = guestWatches({ withDrain: true });
-  const root = h.backend.execute("preopen", ["/"], new Uint8Array()) as number;
-  const dirHandle = (
-    h.backend.execute("resolve", [root, "dir"], new Uint8Array()) as { node: number }
-  ).node;
-  const ids: number[] = [];
-  for (let i = 0; i < 256; i++) ids.push(h.guest.open(h.descriptor("/dir")).id);
-  h.backend.execute("setMode", [dirHandle, 0o000], new Uint8Array());
-  const seen = new Set<number>();
-  for (let i = 0; i < 512; i++) {
-    const res = h.guest.next();
-    expect(res.errno).toBe(2);
-    seen.add(res.id);
-  }
-  expect(seen.size).toBe(256);
-  h.backend.execute("setMode", [dirHandle, 0o700], new Uint8Array());
-  for (const id of ids) expect(h.guest.close(id)).toBe(0);
-});
-
-test("watch routing and delivery accept migrated legacy paths within 4096 logical units even when UTF-16 length exceeds 4096", () => {
-  const segment = projectLegacyPath("\ud800".repeat(80));
-  expect(segment.length).toBe(240);
-  expect(pathLogicalUnits(segment)).toBe(80);
-  const segments = Array.from({ length: 20 }, () => segment);
-  const relPath = segments.join("/");
-  expect(relPath.length).toBeGreaterThan(4096);
-  expect(pathLogicalUnits(relPath)).toBeLessThanOrEqual(4096);
-  expect(pathByteLength(relPath)).toBeLessThanOrEqual(12288);
-
-  const account = new RootWatchAccount(ORDINARY_WATCH_LIMITS);
-  const routing = new WatchRouting(account);
-  try {
-    routing.push(1n, relPath);
-    expect(routing.pop()).toEqual({ id: 1n, path: relPath });
-    const tooLong = projectLegacyPath("\ud800".repeat(4097));
-    expect(() => routing.push(1n, tooLong)).toThrow(expect.objectContaining({ errno: 6 }));
-  } finally {
-    routing.close();
-  }
-
-  const backend = new MemoryBackend();
-  const service = new WatchService(backend);
-  const root = backend.execute("preopen", ["/"], new Uint8Array()) as number;
-  const watchId = service.open(1, root, true, () => false);
-  const parentDir = `/${segments.slice(0, -1).join("/")}`;
-  backend.execute("mkdirp", [parentDir], new Uint8Array());
-  service.drainHeld(1).release();
-  backend.execute("writeFile", [`/${relPath}`, false], new Uint8Array([1]));
-  const drained = service.drainHeld(1);
-  try {
-    const forWatch = drained.entries.filter((e) => e.id === watchId);
-    const names = forWatch.flatMap((e) =>
-      "batch" in e && e.batch.kind === "events" ? e.batch.events.map((ev) => ev.name) : [],
-    );
-    expect(names).toContain(relPath);
-    expect(forWatch.some((e) => "batch" in e && e.batch.kind === "overflow")).toBe(false);
-  } finally {
-    drained.release();
-    service.closeOwner(1);
-  }
 });

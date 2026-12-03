@@ -1,5 +1,7 @@
 # Native persistent owner freeze proof
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 This bounded Chromium scenario distinguishes a paused persistent authority from
 worker death. It checks short-freeze continuity and definitive original cleanup
 after transport timeouts. It does not certify production freeze recovery or automatic failover.

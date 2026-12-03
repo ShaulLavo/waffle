@@ -81,7 +81,7 @@ export interface WatchRecord {
 /** Decode whole records; fails on a malformed stride, padding or reserved byte. */
 function decodeRecords(bytes: Uint8Array): WatchRecord[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const records: WatchRecord[] = [];
   let at = 0;
   while (at < bytes.length) {

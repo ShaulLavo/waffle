@@ -81,6 +81,8 @@ interface TmpInode {
   readonly sortedEntries: TmpDirEntry[];
   sharedSnapshot: CowDirSnapshot | undefined;
   dirParent: ParentLink | undefined;
+  /** The parent a removed directory had; the inode keeps it until reclaimed. */
+  removedFrom?: InodeId;
   readonly parentLinks: Map<string, ParentLink>;
   symlinkTarget: Uint8Array | undefined;
   sharedBacking?: SharedMemoryBacking;
@@ -384,6 +386,10 @@ export class TmpfsDriver implements FilesystemDriver {
     const node = this.inodes.get(inode);
     if (!node?.dirParent) return undefined;
     return { parent: node.dirParent.parent, name: new Uint8Array(node.dirParent.name) };
+  }
+
+  getRemovedDirectoryParent(inode: InodeId): InodeId | undefined {
+    return this.inodes.get(inode)?.removedFrom;
   }
 
   async getParentLinks(
@@ -1499,6 +1505,7 @@ export class TmpfsDriver implements FilesystemDriver {
     child.parentLinks.delete(parentLinkKey(parent.ino, entry.key));
     if (child.kind === "directory") {
       child.dirParent = undefined;
+      child.removedFrom = parent.ino;
       child.nlink = 0n;
       parent.nlink--;
     } else {

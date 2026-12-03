@@ -1,7 +1,6 @@
 export {
   CanonicalOfd,
   FD_FLAG_CLOEXEC,
-  FD_RIGHTS_ALL,
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
@@ -11,64 +10,16 @@ export {
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
-  KernelPipeEnd,
   MAX_OPEN_FDS_PER_PROCESS,
   PIPE_BUF,
-  ProcessFdTable,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
-  STATUS_FLAG_RDONLY,
-  STATUS_FLAG_RDWR,
   STATUS_FLAG_SYNC,
-  STATUS_FLAG_WRONLY,
   createKernelPipe,
-  type AncillaryDescriptor,
-  type CanonicalOfdResource,
-  type FdSlotReservation,
-  type KernelSocketResource,
   type ProcessFdEntry,
 } from "./ofd.js";
-export {
-  KernelProcessTable,
-  type CreateProcessOptions,
-  type KernelProcessState,
-  type ProcessImageHandle,
-} from "./process-table.js";
-export {
-  KernelPtyEndpoint,
-  KernelPtyManager,
-  KernelPtyPair,
-  TermiosIFlag,
-  TermiosLFlag,
-  TermiosOFlag,
-  defaultTermios,
-  type KernelPtyHangupCallback,
-  type KernelPtySignalCallback,
-  type PtyWinsize,
-  type TermiosState,
-} from "./pty.js";
-export {
-  POLL_ALWAYS_REPORTED,
-  PollEvent,
-  ReadinessNotifier,
-  pollDescriptors,
-  type PollResult,
-  type PollTarget,
-} from "./readiness.js";
-export {
-  KernelMemfd,
-  MappingFlags,
-  MappingProt,
-  MemfdSeal,
-  mapProcessDescriptor,
-  type ActiveMapping,
-  type MappingRequest,
-  type MemfdOptions,
-} from "./shm.js";
-export {
-  SCM_MAX_FD,
-  SocketShutdownHow,
-  UnixSocketEndpoint,
-  UnixSocketRegistry,
-  type UnixSocketMessage,
-} from "./unix-socket.js";
+export { KernelProcessTable } from "./process-table.js";
+export { KernelPtyEndpoint, TermiosLFlag, type TermiosState } from "./pty.js";
+export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
+export { KernelMemfd, MappingFlags, MappingProt, MemfdSeal, mapProcessDescriptor } from "./shm.js";
+export { SCM_MAX_FD, SocketShutdownHow, UnixSocketEndpoint } from "./unix-socket.js";

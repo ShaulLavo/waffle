@@ -1,7 +1,7 @@
 import { createGroupMember } from "../group/member.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { instantiateLinkPlan, prepareLinkPlan } from "../link/index.js";
 import { inspectProfile } from "../link/metadata.js";
 import { sharedSource, verifiedInputs } from "./link-shared-basic512-fixture.js";

@@ -40,8 +40,7 @@ the separate site build remain blocking jobs. Quality checks do not replace them
   and test entries retain `includeEntryExports: true`. Exact worker/HTML entrypoints
   supplement package-script and framework discovery. `@browserEntry` marks functions
   invoked by generated pages; `@compileFixture` marks deliberately exported compiler
-  probes. The `@public` annotation on `runStorageTests` preserves the external testing
-  facade after splitting the IndexedDB suite to remove its OPFS import cycle.
+  probes.
 
 Generated dependency/build directories are excluded. Lockfiles, licenses, benchmark
 captures, upstream patches, READMEs and agent instructions are not formatter inputs.
@@ -81,6 +80,9 @@ structural matches in production code:
 | IndexedDB/OPFS `persist`               | The two backends own different transaction/handle lifetimes. Their caller-owned batch snapshot is now one shared helper; their short queue/error wrappers remain local.    |
 | Shared filesystem `lock`/`globalLock`  | Per-file and allocator locks use different cells and the global lock has a service-owned bypass. Their admitted-section and revocation invariants remain visible together. |
 | Supervisor job/start wake registration | Registration validates different authority and uses different listener maps. The callbacks deliberately use the same atomic wake protocol.                                 |
+
+The first two pairs were in the filesystem implementation that the VFS kernel replaced, and
+left with it.
 
 The thread Runtime integration removed 12 fingerprints that no longer matched any
 clone and retained three new test-only pairs. The C thread Runtime browser, fault and

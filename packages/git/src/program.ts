@@ -1,6 +1,5 @@
 import { defineProgramPackage } from "@waffle-os/runtime/programs";
 import type { Runtime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import { FilesystemError } from "@waffle-os/runtime/adapter/worker";
 
 /** Bundler-visible URL for the prepared CLI script. */
@@ -57,17 +56,10 @@ export async function installGitProgram(
       throw new TypeError(`Path must be absolute and canonical: ${name}`);
   }
   const bytes = new TextEncoder().encode(`#!${interpreter}\n${options.source}`);
-  // Order after queued page writes, then use a private connection for exclusive creation.
-  await runtime.filesystem.resolvePath("/");
-  const filesystem = new FilesystemClient(runtime.filesystem.fork());
+  const filesystem = runtime.filesystem;
   let owned: number | undefined;
-  try {
-    await filesystem.asyncCall("mkdirp", [path.slice(0, path.lastIndexOf("/")) || "/"]);
-    if (await createScript(filesystem, path, bytes))
-      owned = (await filesystem.asyncCall("lookup", [path]))?.ino;
-  } finally {
-    filesystem.dispose();
-  }
+  await filesystem.mkdirp(path.slice(0, path.lastIndexOf("/")) || "/");
+  if (await createScript(filesystem, path, bytes)) owned = (await filesystem.lookup(path))?.ino;
   let disposal: Promise<void> | undefined;
   return {
     path,
@@ -79,15 +71,15 @@ export async function installGitProgram(
   };
 }
 
-async function createScript(filesystem: FilesystemClient, path: string, bytes: Uint8Array) {
+async function createScript(filesystem: Runtime["filesystem"], path: string, bytes: Uint8Array) {
   try {
-    await filesystem.asyncCall("writeFile", [path, false, true], bytes);
+    await filesystem.writeFile(path, bytes, "exclusive");
     return true;
   } catch (error) {
     if (!(error instanceof FilesystemError) || error.errno !== 20) throw error;
     // An identical script from an earlier install may be reused, but is not owned for deletion.
-    const entry = await filesystem.asyncCall("lookup", [path]);
-    if (entry?.kind !== "file" || !sameBytes(await filesystem.asyncCall("readFile", [path]), bytes))
+    const entry = await filesystem.lookup(path);
+    if (entry?.kind !== "file" || !sameBytes(await filesystem.readFile(path), bytes))
       throw new GitProgramConflictError(path);
     return false;
   }

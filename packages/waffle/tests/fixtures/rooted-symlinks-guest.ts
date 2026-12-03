@@ -107,8 +107,10 @@ export function preview1(
 export function rootedSymlinkScenario(fs: FileSystem): Record<string, unknown> {
   const p = preview1(fs);
   try {
-    for (const dir of ["tmp", "tmp/x", "tmp/x/d"])
+    for (const dir of ["tmp", "tmp/x", "tmp/x/d"]) {
+      if (p.stat(dir, true) === 3) continue;
       if (p.mkdir(dir)) throw new Error(`mkdir ${dir}`);
+    }
     if (p.write("tmp/x/d/a.txt", "inside")) throw new Error("write a.txt");
     const results: Record<string, unknown> = {};
     results.create = p.symlink("/tmp/x/d/a.txt", "tmp/x/abs");

@@ -13,7 +13,7 @@ const { procps }: typeof import("../src/catalog.ts") = await import(entry);
 const runtime = createRuntime({
   workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
   filesystem: {
-    mode: "memory",
+    storage: "memory",
   },
 });
 const cleanup: Array<() => void | Promise<void>> = [];

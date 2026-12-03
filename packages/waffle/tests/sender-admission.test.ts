@@ -2,12 +2,14 @@ import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  reapFilesystem,
-  revokeFilesystem,
-  type FilesystemIdentity,
-} from "../fs/protocol.js";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import {
+  reapVfsIdentity as reapFilesystem,
+  revokeVfsIdentity as revokeFilesystem,
+  type VfsIdentity as FilesystemIdentity,
+} from "../vfs/runtime-bridge.js";
 import type { ProcessAdmissionEvent } from "../proc/admission.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";

@@ -1,5 +1,8 @@
-import { FilesystemClient } from "../fs/client.ts";
-import { isRevoked, type FilesystemConnection } from "../fs/protocol.ts";
+import { isRevoked } from "../core/filesystem-section.ts";
+import {
+  VfsRuntimeClient,
+  type VfsConnection as FilesystemConnection,
+} from "../vfs/runtime-bridge.ts";
 import { threadServiceCommand } from "../thread/service-worker.ts";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.ts";
 
@@ -7,18 +10,12 @@ const delivered = Promise.withResolvers<void>();
 const drain = Promise.withResolvers<void>();
 let memory: WebAssembly.Memory;
 let connection: FilesystemConnection;
-const submit = FilesystemClient.prototype.submit;
-FilesystemClient.prototype.submit = function (name, args, data) {
-  const completion = submit.call(this, name, args, data);
-  if (name !== "read") return completion;
-  const read = completion.value.bind(completion);
-  completion.value = async () => {
-    const result = await read();
-    self.postMessage({ kind: "fixture-read-completed" });
-    await delivered.promise;
-    return result;
-  };
-  return completion;
+const readAsync = VfsRuntimeClient.prototype.readAsync;
+VfsRuntimeClient.prototype.readAsync = async function (handle, count, offset) {
+  const result = await readAsync.call(this, handle, count, offset);
+  self.postMessage({ kind: "fixture-read-completed" });
+  await delivered.promise;
+  return result;
 };
 async function command(data: ThreadServiceCommand) {
   if (data.kind === "thread-service") {

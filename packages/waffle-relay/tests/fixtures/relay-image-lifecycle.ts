@@ -16,7 +16,6 @@ import {
 const scratch = mkdtempSync(join(tmpdir(), "relay-eof-"));
 const oldPath = process.env.PATH;
 const errors: unknown[] = [];
-let childPid: number | undefined;
 async function mustReject(promise: Promise<unknown>, label: string) {
   const timeout = Symbol("unsettled");
   const resolved = Symbol("resolved");
@@ -141,9 +140,10 @@ try {
     const pidFile = join(scratch, "tar.pid");
     writeFileSync(
       join(bin, "tar"),
-      `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
+      `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setTimeout(()=>{},10000);\n`,
       { mode: 0o755 },
     );
+    let recorded = 0;
     process.env.PATH = bin;
     try {
       await mustReject(
@@ -152,15 +152,14 @@ try {
       );
     } finally {
       process.env.PATH = oldPath;
-      if (existsSync(pidFile)) childPid = Number(readFileSync(pidFile, "utf8"));
+      // Read only to check archivedLayer stopped tar; nothing here ever signals this pid.
+      recorded = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
     }
-    assert.ok(childPid);
-    assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
-    childPid = undefined;
+    assert.ok(Number.isSafeInteger(recorded) && recorded > 1, `tar.pid holds no pid: ${recorded}`);
+    assert.throws(() => process.kill(recorded, 0), { code: "ESRCH" });
   });
 } finally {
   process.env.PATH = oldPath;
-  if (childPid !== undefined) process.kill(childPid, "SIGKILL");
   rmSync(scratch, { recursive: true, force: true });
 }
 assert.equal(errors.length, 0, errors.map(String).join("\n"));

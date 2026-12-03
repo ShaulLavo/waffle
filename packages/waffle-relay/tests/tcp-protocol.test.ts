@@ -71,6 +71,22 @@ test("strict phase, credit accounting, directional FIN and one terminal transiti
   expect(state.close()).toBe(false);
   expect(() => state.open(16384)).toThrow();
 });
+test("peer FIN flushes consumed credit below the threshold and never unconsumed bytes", () => {
+  const state = new TcpState(16384);
+  state.open(16384);
+  state.receive({ kind: "data", bytes: new Uint8Array(1000) });
+  state.consumed(1000);
+  expect(state.dueCredit).toBe(0);
+  state.receive({ kind: "data", bytes: new Uint8Array(1000) });
+  state.receive({ kind: "fin" });
+  state.consumed(400);
+  expect(state.dueCredit).toBeLessThanOrEqual(1400);
+  state.consumed(600);
+  expect(state.dueCredit).toBe(2000);
+  state.creditHanded(2000);
+  expect(state.dueCredit).toBe(0);
+  expect(state.receiveCredit).toBe(16384);
+});
 test("rejects invalid frames and oversized data", () => {
   for (const bytes of [[], [3], [0], [1, 2], [2, 1], Array.from({ length: 65538 }, () => 0)])
     expect(() => parseFrame(new Uint8Array(bytes))).toThrow();

@@ -1,0 +1,367 @@
+import {
+  FilesystemError,
+  type FileHandle,
+  type FileStat,
+  type FileTime,
+  type ResolvedPath,
+} from "../core/filesystem.js";
+import { encodePathBytes, isCanonicalPath } from "../core/path-bytes.js";
+import {
+  allocateVfsIdentity,
+  createIdentityAllocator,
+  createProcessVfsIdentity,
+  revokeVfsIdentity,
+  type VfsConnection,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
+import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
+import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/adapter.js";
+
+const utf8Encoder = new TextEncoder();
+
+let sharedWorker: Worker | undefined;
+let nextInstanceId = 1;
+
+function getSharedWorker(): Worker {
+  if (sharedWorker) return sharedWorker;
+  const worker = new Worker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
+    type: "module",
+  });
+  if (typeof (worker as unknown as { unref?: () => void }).unref === "function") {
+    (worker as unknown as { unref: () => void }).unref();
+  }
+  sharedWorker = worker;
+  return worker;
+}
+
+/**
+ * Start the shared test filesystem Worker and resolve once it runs. Browsers start a nested Worker
+ * on its parent's event loop, so a parent Worker awaits this before its first synchronous call.
+ */
+export function startTestVfsWorker(): Promise<void> {
+  const channel = new MessageChannel();
+  const ready = new Promise<void>((resolve) => {
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+  });
+  getSharedWorker().postMessage({ type: "ping", port: channel.port2 }, [channel.port2]);
+  return ready;
+}
+
+const cleanupRegistry = new FinalizationRegistry<number>((instanceId) => {
+  sharedWorker?.postMessage({ type: "dispose-instance", instanceId });
+});
+
+export interface TestVfsNode {
+  readonly kind: "dir" | "file" | "symlink" | "socket";
+  readonly ino: number;
+  readonly handle: FileHandle;
+  mode: number;
+  readonly size: number;
+  readonly nlink: number;
+  readonly atime: FileTime;
+  readonly mtime: FileTime;
+  readonly ctime: FileTime;
+  readonly target: string | undefined;
+}
+
+function createTestVfsNode(fs: TestVfs, retained: FileHandle, st: FileStat): TestVfsNode {
+  const kind = toNodeKind(st.kind);
+  return {
+    kind,
+    ino: st.ino,
+    handle: retained,
+    get mode(): number {
+      return fs.stat(retained).mode ?? 0o644;
+    },
+    set mode(value: number) {
+      const err = fs.setMode(retained, value);
+      if (err !== 0) throw new FilesystemError(err);
+    },
+    get size(): number {
+      return fs.stat(retained).size;
+    },
+    get nlink(): number {
+      return fs.stat(retained).nlink;
+    },
+    get atime(): FileTime {
+      return fs.stat(retained).atime;
+    },
+    get mtime(): FileTime {
+      return fs.stat(retained).mtime;
+    },
+    get ctime(): FileTime {
+      return fs.stat(retained).ctime;
+    },
+    get target(): string | undefined {
+      return kind === "symlink" ? fs.readlink(retained) : undefined;
+    },
+  };
+}
+
+function toNodeKind(kind: FileStat["kind"]): TestVfsNode["kind"] {
+  return kind === "directory" ? "dir" : kind;
+}
+
+/**
+ * Host paths (`lookup`, `mkdirp`, `remove`, `resolveAbsolute`) name the root namespace, so they
+ * resolve rooted: absolute symlinks restart at `/`, as a host path on Linux does.
+ *
+ * Synchronous real-VFS test fixture backed by an isolated `VfsEngine` + `VfsKernelDispatcher`
+ * running in a shared background test Worker. Replaces legacy `MemFS` in WASI/process/runtime tests
+ * so every test exercises the real production `packages/waffle/vfs/` stack.
+ */
+export class TestVfs extends VfsWasiFileSystem {
+  private readonly instanceId: number;
+  private readonly nodeCache = new Map<number, TestVfsNode>();
+  private disposed = false;
+
+  constructor(options: VfsWasiFileSystemOptions & { readonly backend?: "tmpfs" | "diskfs" } = {}) {
+    const instanceId = nextInstanceId++;
+    const laneId = instanceId;
+    const pid = instanceId;
+    const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
+    const channel = new MessageChannel();
+    const worker = getSharedWorker();
+    worker.postMessage(
+      {
+        type: "create-instance",
+        instanceId,
+        backend: options.backend,
+        laneId,
+        pid,
+        sab,
+        port: channel.port1,
+      },
+      [channel.port1],
+    );
+    const client = new VfsGuestClient({
+      laneId,
+      sab,
+      doorbellPort: channel.port2,
+      ownerEpoch: 1,
+      caller: { uid: 1000, gid: 1000, groups: [], pid, umask: 0 },
+    });
+    super(client, options);
+    this.instanceId = instanceId;
+    cleanupRegistry.register(this, instanceId, this);
+  }
+
+  override preopen(path: string): FileHandle {
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    const clean = norm.replace(/\/+$/, "") || "/";
+    if (clean !== "/" && this.lookupHandle(clean, true) === undefined) {
+      this.mkdirp(clean);
+    }
+    return super.preopen(clean);
+  }
+
+  mkdirp(path: string, mode = 0o755): void {
+    if (!isCanonicalPath(path)) throw new FilesystemError(28, "Noncanonical pathname");
+    const clean = path.replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!clean) return;
+    const parts = clean.split("/");
+    let cur = "";
+    for (const part of parts) {
+      if (!part) continue;
+      cur += `/${part}`;
+      const existing = this.lookupHandle(cur, true);
+      if (existing !== undefined) continue;
+      const root = this.preopen("/");
+      const res = this.resolve(root, cur.slice(1), false, true);
+      if (typeof res === "number") throw new FilesystemError(res);
+      const created = this.create(res, "directory");
+      if (typeof created === "object") {
+        if (created.error !== 20) throw new FilesystemError(created.error);
+      } else if (mode !== 0o755) {
+        this.setMode(created, mode);
+      }
+    }
+  }
+
+  override writeFile(path: string, data: Uint8Array | string, mode?: number): void {
+    if (!isCanonicalPath(path)) throw new FilesystemError(28, "Noncanonical pathname");
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    const slash = norm.lastIndexOf("/");
+    if (slash > 0 && slash < norm.length - 1) this.mkdirp(norm.slice(0, slash));
+    const bytes = typeof data === "string" ? utf8Encoder.encode(data) : data;
+    super.writeFile(norm, bytes);
+    if (mode !== undefined) {
+      const handle = this.lookupHandle(norm, true);
+      if (handle !== undefined) this.setMode(handle, mode);
+    }
+  }
+
+  readFile(path: string): Uint8Array | undefined {
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    try {
+      return this.client.readFileSync(encodePathBytes(norm)).bytes;
+    } catch {
+      return undefined;
+    }
+  }
+
+  lookupHandle(path: string, follow = true): FileHandle | undefined {
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    const root = this.preopen("/");
+    if (norm === "/") return root;
+    const res = this.resolve(root, norm.slice(1), follow, true);
+    if (typeof res === "number") {
+      if (res === 44) return undefined;
+      throw new FilesystemError(res);
+    }
+    return res.node;
+  }
+
+  lookup(path: string, follow = true): TestVfsNode | undefined {
+    const handle = this.lookupHandle(path, follow);
+    if (handle === undefined) return undefined;
+    const st = this.stat(handle);
+    const cached = this.nodeCache.get(st.ino);
+    if (cached) return cached;
+    if (st.kind !== "symlink" && st.kind !== "socket") {
+      this.retain(handle);
+    }
+    const node = createTestVfsNode(this, handle, st);
+    this.nodeCache.set(st.ino, node);
+    return node;
+  }
+
+  handleForNode(node: TestVfsNode): FileHandle {
+    return node.handle;
+  }
+
+  remove(path: string): boolean {
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    if (norm === "/") return false;
+    const root = this.preopen("/");
+    const res = this.resolve(root, norm.slice(1), false, true);
+    if (typeof res === "number" || res.node === undefined) return false;
+    const st = this.stat(res.node);
+    const err = this.removePath(res, st.kind === "directory");
+    if (err === 0) this.nodeCache.delete(st.ino);
+    return err === 0;
+  }
+
+  resolveAbsolute(path: string, follow = true): ResolvedPath {
+    const norm = path.startsWith("/") ? path : `/${path}`;
+    const root = this.preopen("/");
+    const rel = norm === "/" ? "." : norm.slice(1);
+    const res = this.resolve(root, rel, follow, true);
+    if (typeof res === "number") throw new FilesystemError(res);
+    return res;
+  }
+
+  override close(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    cleanupRegistry.unregister(this);
+    this.nodeCache.clear();
+    super.close();
+    sharedWorker?.postMessage({ type: "dispose-instance", instanceId: this.instanceId });
+  }
+}
+
+export function decode(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes.slice());
+}
+
+const startedInstances = new Map<number, number>();
+
+export function createTestVfsIdentity(parent?: VfsIdentity): VfsIdentity {
+  if (parent) return createProcessVfsIdentity(parent);
+  const allocator = createIdentityAllocator();
+  // Word 0 holds the revocation state; word 1 carries the test instanceId across Worker hops.
+  const rootRevocation = new SharedArrayBuffer(8);
+  const instanceId = nextInstanceId++;
+  Atomics.store(new Int32Array(rootRevocation), 1, instanceId);
+  return allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
+}
+
+export function connectTestVfsIdentity(
+  identity: VfsIdentity,
+  backend: "tmpfs" | "diskfs" = "tmpfs",
+): { readonly client: VfsConnection; dispose(): void } {
+  const rootRev = identity.revocations[0]!;
+  let instanceId = rootRev.byteLength >= 8 ? Atomics.load(new Int32Array(rootRev), 1) : 0;
+  if (instanceId <= 0) {
+    instanceId = nextInstanceId++;
+  }
+  const refs = startedInstances.get(instanceId) ?? 0;
+  startedInstances.set(instanceId, refs + 1);
+  const channel = new MessageChannel();
+  const worker = getSharedWorker();
+  if (refs === 0) {
+    worker.postMessage(
+      {
+        type: "create-instance",
+        instanceId,
+        backend,
+        laneId: identity.laneId,
+        pid: identity.pid,
+        sab: identity.sab,
+        port: channel.port1,
+      },
+      [channel.port1],
+    );
+  } else {
+    worker.postMessage(
+      {
+        type: "attach-lane",
+        instanceId,
+        laneId: identity.laneId,
+        pid: identity.pid,
+        sab: identity.sab,
+        port: channel.port1,
+      },
+      [channel.port1],
+    );
+  }
+  const client: VfsConnection = { ...identity, port: channel.port2 };
+  let disposed = false;
+  return {
+    client,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      revokeVfsIdentity(identity);
+      channel.port2.close();
+      const remaining = (startedInstances.get(instanceId) ?? 1) - 1;
+      if (remaining > 0) {
+        startedInstances.set(instanceId, remaining);
+        return;
+      }
+      startedInstances.delete(instanceId);
+      sharedWorker?.postMessage({ type: "dispose-instance", instanceId });
+    },
+  };
+}
+
+export function createTestVfsConnection(
+  parent?: VfsIdentity,
+  backend: "tmpfs" | "diskfs" = "tmpfs",
+): { readonly client: VfsConnection; dispose(): void } {
+  return connectTestVfsIdentity(createTestVfsIdentity(parent), backend);
+}
+
+export function connectTestVfsPair(identity: VfsIdentity): {
+  readonly client: VfsConnection;
+  readonly server: VfsConnection;
+} {
+  const channel = new MessageChannel();
+  return {
+    client: { ...identity, port: channel.port2 },
+    server: { ...identity, port: channel.port1 },
+  };
+}
+
+export function createTestVfsPair(parent?: VfsIdentity): {
+  readonly client: VfsConnection;
+  readonly server: VfsConnection;
+} {
+  return connectTestVfsPair(createTestVfsIdentity(parent));
+}

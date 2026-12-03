@@ -97,7 +97,7 @@ test(
     };
     const owner = createRuntime({
       workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
-      filesystem: { mode: "memory" },
+      filesystem: { storage: "memory" },
       programs: { launcher },
     });
     cleanup.splice(1, 0, () => owner.dispose());

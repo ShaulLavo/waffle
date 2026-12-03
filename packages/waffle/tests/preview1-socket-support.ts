@@ -1,7 +1,10 @@
 import { Worker } from "node:worker_threads";
-import { FilesystemService } from "../fs/service.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { createFilesystemConnection, revokeFilesystem } from "../fs/protocol.js";
+import {
+  createProcessVfsIdentity,
+  revokeVfsIdentity,
+  VfsRuntimeClient,
+} from "../vfs/runtime-bridge.js";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { createRuntimeNetwork, type RuntimeNetwork } from "../browser/net/runtime.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
 import type { Preview1SocketBinding } from "../browser/preview1-network-types.js";
@@ -110,11 +113,20 @@ export async function socketGuest(options: {
     },
   );
   if (!network) throw Error("fixture needs a socket binding");
-  const backend = new MemoryBackend();
-  backend.fs.writeFile("/fixture", new TextEncoder().encode("fixture"));
-  const fs = new FilesystemService(backend);
-  const pair = createFilesystemConnection();
-  fs.connect(pair.server);
+  // One kernel instance: a host lane seeds /fixture, the guest gets its own process lane.
+  const hostIdentity = createTestVfsIdentity();
+  const hostLane = connectTestVfsIdentity(hostIdentity);
+  const host = new VfsRuntimeClient(hostLane.client);
+  host.writeFile("/fixture", new TextEncoder().encode("fixture"));
+  const guestLane = connectTestVfsIdentity(createProcessVfsIdentity(hostIdentity));
+  const fs = {
+    dispose() {
+      host.dispose();
+      guestLane.dispose();
+      hostLane.dispose();
+    },
+  };
+  const pair = { client: guestLane.client };
   const worker = new Worker(new URL("./fixtures/preview1-socket-worker.ts", import.meta.url));
   const ready = Promise.withResolvers<void>();
   const exit = Promise.withResolvers<{
@@ -183,7 +195,7 @@ export async function socketGuest(options: {
   }
   return {
     exit: exit.promise,
-    cancel: () => revokeFilesystem(pair.client),
+    cancel: () => revokeVfsIdentity(pair.client),
     output,
     stdout: stdout.promise,
     network,
@@ -198,8 +210,6 @@ export async function socketGuest(options: {
       await worker.terminate();
       network.dispose();
       fs.dispose();
-      pair.server.port.close();
-      pair.client.port.close();
       await owner?.dispose();
     },
   };

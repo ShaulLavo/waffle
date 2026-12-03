@@ -22,7 +22,7 @@ export {
   workerProcessPipeRegistry,
   type WorkerSpawnTransfer,
 } from "../proc/worker-client.js";
-export { installFilesystemWorker } from "../fs/service.js";
+export { installVfsKernelWorker as installFilesystemWorker } from "../vfs/worker/kernel-worker.js";
 export {
   createRuntimeTerminalCodec,
   hostPipeDestination,
@@ -33,8 +33,9 @@ export {
   type TerminalContext,
 } from "../browser/runtime-terminals.js";
 export { Wasi, WasiExit, type WasiOptions } from "../core/wasi.js";
-export { MemFS, normalize } from "../fs/memory.js";
+export { normalize } from "../core/path.js";
 export {
+  FilesystemError,
   type FileSystem,
   type FileHandle,
   type FileStat,
@@ -42,7 +43,11 @@ export {
   type FilePermissions,
   type FileTime,
   type DirectoryEntry,
+  type WatchBatch,
+  type WatchEvent,
+  type WatchFileSystem,
 } from "../core/filesystem.js";
+export { FilesystemSection } from "../core/filesystem-section.js";
 export {
   type Descriptor,
   DescriptorTable,
@@ -55,19 +60,12 @@ export {
 export { type MemoryViews, memoryViews } from "../core/memory-views.js";
 export { shareFileResource, withFileOffset, shareDirectoryOfd } from "../core/open-file.js";
 export {
-  FilesystemClient,
-  type FilesystemClientOptions,
-  FilesystemCompletion,
-} from "../fs/client.js";
-export {
-  type FilesystemConnection,
-  FilesystemError,
-  type FilesystemIdentity,
-  revokeFilesystem,
-  reapFilesystem,
-  FilesystemSection,
-  createFilesystemConnection,
-} from "../fs/protocol.js";
+  VfsRuntimeClient as FilesystemClient,
+  type VfsConnection as FilesystemConnection,
+  type VfsIdentity as FilesystemIdentity,
+  revokeVfsIdentity as revokeFilesystem,
+  isVfsIdentityRevoked as isRevoked,
+} from "../vfs/runtime-bridge.js";
 export { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
 export { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 export { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
@@ -103,17 +101,6 @@ export {
 } from "../proc/types.js";
 export { SIGNAL_PENDING, setSignalDisposition, takeSignal } from "../proc/signals.js";
 export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js";
-export {
-  drainDiagnostic,
-  drainAsyncFileDiagnostic,
-  DIAGNOSTIC_STALL_TIMEOUT_MS,
-} from "../browser/diagnostic.js";
-export {
-  FilesystemWatch,
-  type WatchBatch,
-  type WatchOptions,
-  type WatchEvent,
-} from "../fs/watch.js";
+export { drainDiagnostic, DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 export { resolvePreview1Executor } from "../browser/worker/preview1.js";
-export { createWorkspaceVfs } from "../fs/workspace/workspace.js";
 export { NotificationWaitScope } from "../browser/notification-wait.js";

@@ -10,7 +10,7 @@ function create() {
   return createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     processHost() {
       throw Error("Process activation is not part of lookup");

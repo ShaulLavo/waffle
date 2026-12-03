@@ -1,14 +1,14 @@
 import { controlWait } from "../../proc/control.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { Wasi } from "../../core/wasi";
-import { MemFS } from "../../fs/memory";
+import { noFilesystem } from "./no-filesystem.js";
 import { attachPipeEndpoint, type PipeEndpointHandle } from "../../proc/pipes";
 
 const { endpoint } = workerData as { endpoint: PipeEndpointHandle };
 const wasi = new Wasi({
   args: [],
   env: {},
-  fs: new MemFS(),
+  fs: noFilesystem(),
   preopens: {},
   stdout() {},
   stderr() {},

@@ -1,4 +1,5 @@
-import { encodeBytePath } from "../bytes.js";
+import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
 import {
@@ -68,6 +69,25 @@ export interface GuestClientOptions {
   /** Maximum entries in the bounded guest-local stat/ENOENT cache (0 disables cache). */
   readonly maxStatCacheEntries?: number;
 }
+
+/** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
+export interface SyncWaitControl {
+  /** Throws to unwind the caller on a fatal signal; the kernel call is cancelled first. */
+  checkActive?(): void;
+  /** True while a signal is pending: the kernel call is cancelled and fails with `EINTR`. */
+  interruptPending?(): boolean;
+}
+
+export interface AppendResult {
+  readonly written: number;
+  /** Offset just past the appended bytes. */
+  readonly offset: number;
+}
+
+/** Bounded park between signal checks while a cancellable call blocks in the kernel. */
+const SIGNAL_POLL_MS = 10;
+/** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
+const REPLY_RECHECK_MS = 50;
 
 type CachedStatEntry =
   | { readonly kind: "stat"; readonly stat: PathStat }
@@ -220,7 +240,7 @@ export class VfsGuestClient {
     const raw = encodeBytePath(path);
     return this.withLaneSync((inc) => {
       this.writeSingleRequest(inc, VfsOpcode.READ_FILE_FUSED, 0, BigInt(maxBytes), 0n, 0n, raw);
-      const combined = concatBuffers(this.collectReadChunksSync(inc));
+      const combined = concatBytes(this.collectReadChunksSync(inc));
       const { version, next } = decodeEntryVersion(combined, 0);
       return { bytes: combined.subarray(next), version };
     });
@@ -258,7 +278,12 @@ export class VfsGuestClient {
     this.unwrapSimple(this.runSimpleSync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
-  flockSync(fd: number, mode: "unlock" | "shared" | "exclusive", nonBlocking = false): void {
+  flockSync(
+    fd: number,
+    mode: "unlock" | "shared" | "exclusive",
+    nonBlocking = false,
+    control?: SyncWaitControl,
+  ): void {
     const res = this.runSimpleSync(
       VfsOpcode.FLOCK,
       nonBlocking ? 1 : 0,
@@ -266,6 +291,7 @@ export class VfsGuestClient {
       BigInt(FLOCK_MODE_CODE[mode]),
       0n,
       EMPTY,
+      control,
     );
     this.unwrapSimple(res);
   }
@@ -290,8 +316,17 @@ export class VfsGuestClient {
   writevSync(fd: number, iovecs: readonly Uint8Array[], offset?: bigint): number {
     const total = totalIovecBytes(iovecs);
     if (total === 0) return 0;
+    const opcode = offset !== undefined ? VfsOpcode.PWRITE : VfsOpcode.WRITE;
     return this.withLaneSync((inc) =>
-      this.streamWriteSync(inc, fd, offset !== undefined, offset ?? 0n, iovecs, total),
+      Number(this.streamWriteSync(inc, opcode, fd, offset ?? 0n, iovecs, total).res),
+    );
+  }
+
+  /** Append every iovec at EOF as one atomic write of any size; returns the resulting offset. */
+  appendvSync(fd: number, iovecs: readonly Uint8Array[]): AppendResult {
+    const total = totalIovecBytes(iovecs);
+    return this.withLaneSync((inc) =>
+      decodeAppend(this.streamWriteSync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, total)),
     );
   }
 
@@ -352,6 +387,32 @@ export class VfsGuestClient {
     this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
+  /** Async `EXPORT_FD`: a transfer token that holds its own reference to `fd`'s open description. */
+  async exportFd(fd: number): Promise<bigint> {
+    const res = await this.runSimpleAsync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n, EMPTY);
+    return this.unwrapSimple(res).res;
+  }
+
+  async discardFd(transferId: bigint): Promise<void> {
+    this.unwrapSimple(
+      await this.runSimpleAsync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n, EMPTY),
+    );
+  }
+
+  async importFd(transferId: bigint): Promise<number> {
+    const res = await this.runSimpleAsync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
+    const iovecs = [data];
+    return this.withLaneAsync(async (inc) =>
+      decodeAppend(
+        await this.streamWriteAsync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, data.byteLength),
+      ),
+    );
+  }
+
   async dup(fd: number): Promise<number> {
     const res = await this.runSimpleAsync(VfsOpcode.DUP, 0, BigInt(fd), 0n, 0n, EMPTY);
     return Number(this.unwrapSimple(res).res);
@@ -385,8 +446,9 @@ export class VfsGuestClient {
   async writev(fd: number, iovecs: readonly Uint8Array[], offset?: bigint): Promise<number> {
     const total = totalIovecBytes(iovecs);
     if (total === 0) return 0;
-    return this.withLaneAsync((inc) =>
-      this.streamWriteAsync(inc, fd, offset !== undefined, offset ?? 0n, iovecs, total),
+    const opcode = offset !== undefined ? VfsOpcode.PWRITE : VfsOpcode.WRITE;
+    return this.withLaneAsync(async (inc) =>
+      Number((await this.streamWriteAsync(inc, opcode, fd, offset ?? 0n, iovecs, total)).res),
     );
   }
 
@@ -397,7 +459,7 @@ export class VfsGuestClient {
     const raw = encodeBytePath(path);
     return this.withLaneAsync(async (inc) => {
       this.writeSingleRequest(inc, VfsOpcode.READ_FILE_FUSED, 0, BigInt(maxBytes), 0n, 0n, raw);
-      const combined = concatBuffers(await this.collectReadChunksAsync(inc));
+      const combined = concatBytes(await this.collectReadChunksAsync(inc));
       const { version, next } = decodeEntryVersion(combined, 0);
       return { bytes: combined.subarray(next), version };
     });
@@ -783,6 +845,7 @@ export class VfsGuestClient {
       readonly start?: bigint;
       readonly length?: bigint;
       readonly wait?: boolean;
+      readonly control?: SyncWaitControl;
     },
   ): void {
     const flags = encodeFcntlLockFlags(options.style, options.type, Boolean(options.wait));
@@ -794,6 +857,7 @@ export class VfsGuestClient {
         options.start ?? 0n,
         options.length ?? 0n,
         EMPTY,
+        options.control,
       ),
     );
   }
@@ -1025,13 +1089,48 @@ export class VfsGuestClient {
     arg1: bigint,
     arg2: bigint,
     payload: Uint8Array,
+    control?: SyncWaitControl,
   ): TerminalReply {
     return this.withLaneSync((inc) => {
       this.writeSingleRequest(inc, opcode, flags, arg0, arg1, arg2, payload);
-      const st = this.waitForNonActiveSync();
+      const st = control ? this.waitCancellableSync(control) : this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       return this.collectTerminalReply(inc);
     });
+  }
+
+  /**
+   * Park in bounded slices, cancelling the kernel call once a signal is pending or the process
+   * must unwind. An unwind is rethrown only after the kernel settles, so the lane stays usable.
+   */
+  private waitCancellableSync(control: SyncWaitControl): number {
+    const ctrl = this.view.ctrl;
+    let unwind: { readonly error: unknown } | undefined;
+    let cancelled = false;
+    while (true) {
+      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      const st = this.settledLaneState();
+      if (st !== undefined) {
+        if (unwind) throw unwind.error;
+        return st;
+      }
+      if (!cancelled) {
+        unwind = pollActive(control);
+        cancelled = unwind !== undefined || control.interruptPending?.() === true;
+        if (cancelled) this.requestCancel();
+      }
+      Atomics.wait(ctrl, WORD_WAIT_SEQ, seq, cancelled ? undefined : SIGNAL_POLL_MS);
+    }
+  }
+
+  private settledLaneState(): number | undefined {
+    const ctrl = this.view.ctrl;
+    const st = Atomics.load(ctrl, WORD_STATE);
+    if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
+      return st;
+    }
+    if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
+    return undefined;
   }
 
   private runSimpleAsync(
@@ -1213,7 +1312,11 @@ export class VfsGuestClient {
       DoorbellState.IDLE,
       DoorbellState.SCHEDULED,
     );
-    if (prev === DoorbellState.IDLE) this.port.postMessage(0);
+    if (prev === DoorbellState.IDLE) {
+      if (Atomics.notify(this.view.ctrl, WORD_DOORBELL_STATE, 1) === 0) {
+        this.port.postMessage(0);
+      }
+    }
   }
 
   private waitForNonActiveSync(): number {
@@ -1238,22 +1341,19 @@ export class VfsGuestClient {
         return st;
       }
       if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-      const waitAsync = (
-        Atomics as unknown as {
-          waitAsync?: (
-            arr: Int32Array,
-            idx: number,
-            val: number,
-          ) => { async: boolean; value: Promise<string> | string };
-        }
-      ).waitAsync;
-      if (waitAsync) {
-        const res = waitAsync(ctrl, WORD_WAIT_SEQ, seq);
-        if (res.async) await res.value;
-      } else {
-        await new Promise<void>((resolve) => setTimeout(resolve, 1));
-      }
+      await this.waitForSeqChangeAsync(seq);
     }
+  }
+
+  /** Park until the kernel bumps the wait sequence, or poll a timer without `Atomics.waitAsync`. */
+  private async waitForSeqChangeAsync(seq: number): Promise<void> {
+    if (!atomicsWaitAsync) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      return;
+    }
+    // A bounded wait: WebKit can lose a waitAsync wake (plans/browser-workarounds.md).
+    const res = atomicsWaitAsyncFor(this.view.ctrl, WORD_WAIT_SEQ, seq, REPLY_RECHECK_MS);
+    if (res.async) await res.value;
   }
 
   private assertFrameMatch(inc: number, expectedFrameSeq: number): void {
@@ -1416,36 +1516,27 @@ export class VfsGuestClient {
 
   private beginWriteStream(
     inc: number,
+    opcode: number,
     fd: number,
-    isPwrite: boolean,
     offset: bigint,
     iovecs: readonly Uint8Array[],
     total: number,
   ): IovecCursor {
     const cursor: IovecCursor = { index: 0, offset: 0 };
     const firstLen = gatherFromIovecs(iovecs, cursor, this.view.payload, LANE_PAYLOAD_BYTES);
-    this.publishHeader(
-      inc,
-      isPwrite ? VfsOpcode.PWRITE : VfsOpcode.WRITE,
-      0,
-      BigInt(fd),
-      offset,
-      BigInt(total),
-      firstLen,
-      0,
-    );
+    this.publishHeader(inc, opcode, 0, BigInt(fd), offset, BigInt(total), firstLen, 0);
     return cursor;
   }
 
   private streamWriteSync(
     inc: number,
+    opcode: number,
     fd: number,
-    isPwrite: boolean,
     offset: bigint,
     iovecs: readonly Uint8Array[],
     total: number,
-  ): number {
-    const cursor = this.beginWriteStream(inc, fd, isPwrite, offset, iovecs, total);
+  ): { readonly res: bigint; readonly payload: Uint8Array } {
+    const cursor = this.beginWriteStream(inc, opcode, fd, offset, iovecs, total);
     let seq = 2;
     while (true) {
       const st = this.waitForNonActiveSync();
@@ -1453,18 +1544,18 @@ export class VfsGuestClient {
       if (st !== LaneState.FRAME_TO_GUEST) break;
       if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) continue;
     }
-    return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
+    return this.unwrapSimple(this.collectTerminalReply(inc));
   }
 
   private async streamWriteAsync(
     inc: number,
+    opcode: number,
     fd: number,
-    isPwrite: boolean,
     offset: bigint,
     iovecs: readonly Uint8Array[],
     total: number,
-  ): Promise<number> {
-    const cursor = this.beginWriteStream(inc, fd, isPwrite, offset, iovecs, total);
+  ): Promise<{ readonly res: bigint; readonly payload: Uint8Array }> {
+    const cursor = this.beginWriteStream(inc, opcode, fd, offset, iovecs, total);
     let seq = 2;
     while (true) {
       const st = await this.waitForNonActiveAsync();
@@ -1472,22 +1563,41 @@ export class VfsGuestClient {
       if (st !== LaneState.FRAME_TO_GUEST) break;
       if (!this.sendNextWriteFrame(inc, seq++, iovecs, cursor)) continue;
     }
-    return Number(this.unwrapSimple(this.collectTerminalReply(inc)).res);
+    return this.unwrapSimple(this.collectTerminalReply(inc));
+  }
+
+  /** Current owner-published atomic namespace epoch (0 when caching is disabled). */
+  get currentNamespaceEpoch(): number {
+    return Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH);
+  }
+
+  /** Low-level synchronous SAB RPC hook for companion frontends (e.g. WASI FileSystem adapter). */
+  invokeSync(
+    opcode: number,
+    flags: number,
+    arg0: bigint,
+    arg1: bigint,
+    arg2: bigint,
+    payload: Uint8Array = EMPTY,
+  ): TerminalReply {
+    return this.runSimpleSync(opcode, flags, arg0, arg1, arg2, payload);
   }
 }
 
 const EMPTY = new Uint8Array(0);
 
-function concatBuffers(chunks: readonly Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const c of chunks) total += c.byteLength;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
+function decodeAppend(reply: { readonly res: bigint; readonly payload: Uint8Array }): AppendResult {
+  const end = new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true);
+  return { written: Number(reply.res), offset: Number(end) };
+}
+
+function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {
+  try {
+    control.checkActive?.();
+    return undefined;
+  } catch (error) {
+    return { error };
   }
-  return out;
 }
 
 function encodeFcntlLockFlags(

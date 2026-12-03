@@ -12,20 +12,15 @@ const boundaries: Readonly<Record<string, string>> = {
     "Captured native primitive; runtime callers must supply an allocation authority.",
   "proc/pipe/control.ts":
     "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
-  "fs/request-memory.ts":
-    "Runtime pools receive ArenaSource; standalone transport and ResidentConstruction tests retain explicit allocators.",
-  "fs/protocol.ts":
-    "Runtime roots receive FilesystemOwnerConstruction. createFilesystemSegment is the owner's on-demand fixed data segment; the page admits that capacity up front as one promise.",
-  "fs/shared.ts":
-    "Dedicated service attaches the page-owned root; standalone backends can construct their own storage.",
-  "fs/publication.ts":
-    "Runtime publication receives an exact allocator; standalone/resident tests retain their own authority.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
-  "fs/shared/memory-budget.ts":
-    "Separate resident-byte allocator used by explicit local-memory experiments and standalone tests.",
+  "vfs/kernel/shm.ts": "POSIX shared memory objects bounded by VfsShmManager maxBytes budget.",
+  "vfs/transport/supervisor.ts":
+    "Fixed 68 KiB non-growable VFS SAB transport lane allocator bounded by maxLanes.",
+  "vfs/runtime-bridge.ts":
+    "Fixed non-growable 68 KiB per-process VFS lane, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
 };
-const roots = ["memory", "core", "fs", "proc", "browser", "group", "link", "interrupt"];
+const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt"];
 const nativeConstruction =
   /\bnew\s+(?:SharedArrayBuffer|SharedArrayBufferConstructor|NativeSharedArrayBuffer|WebAssembly\.Memory)\s*\(|\bcreateGrowableSharedArrayBuffer\s*\(|\bReflect\.construct\s*\(\s*SharedArrayBuffer/;
 export function unaccountedSharedConstruction(path: string, source: string): boolean {

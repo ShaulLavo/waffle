@@ -4,12 +4,12 @@ import { NAME_MAX, PATH_MAX } from "../types.js";
 export const ARCHIVE_FORMAT_V1 = "waffle-diskfs-archive-v1" as const;
 export const ARCHIVE_MAGIC = new Uint8Array([0x57, 0x41, 0x46, 0x44, 0x41, 0x30, 0x30, 0x31]); // "WAFDA001"
 export const ARCHIVE_FRAME_HEADER_BYTES = 8;
-export const ARCHIVE_MAX_PAYLOAD_BYTES = 65_536;
-export const ARCHIVE_DATA_HEADER_BYTES = 16;
+const ARCHIVE_MAX_PAYLOAD_BYTES = 65_536;
+const ARCHIVE_DATA_HEADER_BYTES = 16;
 export const ARCHIVE_MAX_DATA_CHUNK_BYTES = ARCHIVE_MAX_PAYLOAD_BYTES - ARCHIVE_DATA_HEADER_BYTES; // 65,520
-export const ARCHIVE_HOLE_PAYLOAD_BYTES = 24;
+const ARCHIVE_HOLE_PAYLOAD_BYTES = 24;
 
-export const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = Object.freeze({
+const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = Object.freeze({
   maxEntries: 1_000_000,
   maxLogicalBytes: 1n << 40n,
   maxStoredBytes: 1n << 40n,
@@ -191,7 +191,7 @@ export function encodeBase64Url(bytes: Uint8Array): string {
   return out;
 }
 
-export function decodeBase64Url(input: string): Uint8Array {
+function decodeBase64Url(input: string): Uint8Array {
   const len = input.length;
   if (len === 0) return new Uint8Array(0);
   const rem = len & 3;
@@ -264,25 +264,25 @@ function parseCanonicalInt64(
   return value;
 }
 
-export function formatCanonicalU64(value: bigint): string {
+function formatCanonicalU64(value: bigint): string {
   if (value < 0n || value > U64_MAX) {
     throw new ArchiveError("INVALID_CONTROL", "u64 out of range");
   }
   return value.toString(10);
 }
 
-export function parseCanonicalU64(raw: unknown, field: string): bigint {
+function parseCanonicalU64(raw: unknown, field: string): bigint {
   return parseCanonicalInt64(raw, field, /^(?:0|[1-9][0-9]*)$/, 0n, U64_MAX, "u64");
 }
 
-export function formatCanonicalI64(value: bigint): string {
+function formatCanonicalI64(value: bigint): string {
   if (value < I64_MIN || value > I64_MAX) {
     throw new ArchiveError("INVALID_CONTROL", "i64 out of range");
   }
   return value.toString(10);
 }
 
-export function parseCanonicalI64(raw: unknown, field: string): bigint {
+function parseCanonicalI64(raw: unknown, field: string): bigint {
   return parseCanonicalInt64(raw, field, /^(?:0|-?[1-9][0-9]*)$/, I64_MIN, I64_MAX, "i64");
 }
 
@@ -324,7 +324,7 @@ export function decodeFrameHeader(header: Uint8Array): {
   return { kind: kind as ArchiveFrameKindValue, payloadLength };
 }
 
-export function encodeJsonControlFrame(
+function encodeJsonControlFrame(
   kind: ArchiveFrameKindValue,
   obj: Record<string, unknown>,
 ): Uint8Array {
@@ -383,7 +383,7 @@ export function decodeHoleFrame(payload: Uint8Array): HoleFrame {
   return { inodeId, offset, length };
 }
 
-export function serializeMetadata(meta: ArchiveMetadata): Record<string, unknown> {
+function serializeMetadata(meta: ArchiveMetadata): Record<string, unknown> {
   return {
     mode: meta.mode >>> 0,
     uid: meta.uid >>> 0,
@@ -474,7 +474,7 @@ export function encodeEndFrame(frame: EndFrame): Uint8Array {
  * - Rejects non-canonical integer tokens (e.g. `-0`, exponents, fractional numbers where u32 expected).
  * - Rejects nesting beyond depth 3 (control records have max depth 2).
  */
-export function parseStrictControlJson(payload: Uint8Array): Map<string, unknown> {
+function parseStrictControlJson(payload: Uint8Array): Map<string, unknown> {
   let text: string;
   try {
     text = textDecoder.decode(payload);
@@ -782,7 +782,7 @@ export function validateEntryNameBytes(name: Uint8Array): void {
   }
 }
 
-export function validateSymlinkTargetBytes(target: Uint8Array): void {
+function validateSymlinkTargetBytes(target: Uint8Array): void {
   if (target.byteLength === 0 || target.byteLength > PATH_MAX) {
     throw new ArchiveError("INVALID_PATH", "Symlink target must be 1..4096 bytes");
   }

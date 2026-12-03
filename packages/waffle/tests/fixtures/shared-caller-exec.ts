@@ -15,7 +15,8 @@ import { createWorkerPipeCodec, WorkerPipeHost } from "../../proc/worker-pipes.j
 import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
-import { FilesystemSection, type FilesystemIdentity } from "../../fs/protocol.js";
+import { FilesystemSection } from "../../core/filesystem-section.js";
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 
 export type SharedExecMode =
   | "replace"
@@ -145,9 +146,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     assert(!WebAssembly.Module.exports(plan.module).some((entry) => entry.kind === "memory"));
     runtime = createRuntime({
       workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
-      filesystem: {
-        mode: "memory",
-      },
+      filesystem: { storage: "memory" },
       memoryGroups: { maximumPages: 65536, stackBytes: 65536 },
       processHost: (options) =>
         (processOwner = new BrowserProcessBroker({

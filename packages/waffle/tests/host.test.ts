@@ -1,10 +1,21 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Wasi } from "../core/index";
 import type { FileSystem } from "../core/filesystem.js";
 import type { Resource, Stream } from "../core/descriptors.js";
 import type { WasiOptions } from "../core/wasi.js";
 import assert from "node:assert/strict";
-import { MemFS } from "../fs/memory";
+import { TestVfs } from "./vfs-test-fs.js";
+
+const filesystems: TestVfs[] = [];
+class MemFS extends TestVfs {
+  constructor() {
+    super();
+    filesystems.push(this);
+  }
+}
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
 const ALL = (1n << 29n) - 1n;
 function host(fs: FileSystem = new MemFS(), options: Partial<WasiOptions> = {}, fallback = false) {
   const wasi = new Wasi({
@@ -220,7 +231,7 @@ test("opaque handles distinguish separate nodes with the same serialized inode",
   fs.writeFile("/first", "first");
   fs.writeFile("/second", "other");
   // Worker snapshots can contain independently allocated nodes with colliding inode metadata.
-  fs.lookup("/second")!.ino = fs.lookup("/first")!.ino;
+  Object.defineProperty(fs.lookup("/second")!, "ino", { value: fs.lookup("/first")!.ino });
   const h = host(fs);
   const first = h.open("first");
   const second = h.open("second");

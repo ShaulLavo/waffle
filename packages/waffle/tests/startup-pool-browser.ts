@@ -43,7 +43,7 @@ export async function browserStartupPool(): Promise<void> {
   };
   const runtime = createRuntime({
     workers: { fs: "/cell-fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const reports: string[] = [],
     modules: WebAssembly.Module[] = [];

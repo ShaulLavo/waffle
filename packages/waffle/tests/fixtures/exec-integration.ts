@@ -1,11 +1,15 @@
-import { processFilesystem } from "./process-filesystem.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
 import { createNullDevice } from "../../core/devices.js";
-import { MemoryBackend } from "../../fs/backend.js";
-import { FilesystemService } from "../../fs/service.js";
-import { createFilesystemIdentity } from "../../fs/protocol.js";
+import { encodeBytePath } from "../../vfs/bytes.js";
+import { VfsEngine } from "../../vfs/engine.js";
+import { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
+import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
+import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
+import { ROOT_CALLER } from "../../vfs/types.js";
+import { createTestIdentity, revokeVfsIdentity } from "./vfs-test-identity.js";
 import {
   SharedMemoryLedger,
   declareSharedMemoryPlatform,
@@ -105,9 +109,29 @@ export async function runExecIntegration(options: {
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
-  const backend = new MemoryBackend();
-  backend.fs.writeFile("/exec-file", new TextEncoder().encode("kept"));
-  const filesystem = new FilesystemService(backend);
+  const budget = new TmpfsBudget(32 * 1024 * 1024);
+  const engine = new VfsEngine({ tmpfsBudget: budget });
+  await engine.mount({
+    at: "/",
+    driver: new TmpfsDriver({ volumeId: "exec-integration", budget, rootMode: 0o755 }),
+    type: "tmpfs",
+  });
+  const seedFile = await engine.openPath(
+    encodeBytePath("/exec-file"),
+    { access: "write", create: true, truncate: true, mode: 0o644 },
+    ROOT_CALLER,
+  );
+  try {
+    await seedFile.write(new TextEncoder().encode("kept"));
+  } finally {
+    await seedFile.close();
+  }
+  const laneSupervisor = new LaneSupervisor();
+  const kernelProcessTable = new KernelProcessTable(engine);
+  const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
+    processTable: kernelProcessTable,
+    useWaitAsyncDoorbell: true,
+  });
 
   const group = capacity ? await groupLinkProgram() : undefined;
   let pid = 0;
@@ -164,7 +188,18 @@ export async function runExecIntegration(options: {
     registry,
     memoryGroups: { maximumPages: 1024, stackBytes: 65536 },
     onError: (error) => errors.push(error),
-    filesystem: processFilesystem(filesystem, reservations, ports),
+    filesystem: {
+      connect(identity) {
+        const channel = new MessageChannel();
+        ports.push(channel.port1, channel.port2);
+        const admitted = laneSupervisor.registerExternalLane(identity.laneId, identity.sab);
+        dispatcher.attachLane(admitted.view, channel.port1, { caller: identity.caller });
+        return { ...identity, port: channel.port2 };
+      },
+      revoke: revokeVfsIdentity,
+      reap: revokeVfsIdentity,
+      async quiesce() {},
+    },
     launch(context) {
       launching = `${context.pid}:${context.generation}`;
       events.push(`admitting:${launching}`);
@@ -196,7 +231,7 @@ export async function runExecIntegration(options: {
   descriptors.openAt(1, terminal, (1n << 29n) - 1n, 0n);
   descriptors.openAt(2, { ...terminal }, (1n << 29n) - 1n, 0n);
   descriptors.openAt(9, createNullDevice(), 0n, 0n);
-  const rootFilesystem = createFilesystemIdentity();
+  const rootFilesystem = createTestIdentity();
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 16 });
   root.data = { filesystem: rootFilesystem };
   const parent = new WorkerProcessClient({
@@ -204,7 +239,7 @@ export async function runExecIntegration(options: {
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(rootFilesystem) } }),
+    prepareSpawn: () => ({ data: { filesystem: createTestIdentity(rootFilesystem) } }),
   });
   try {
     await broker.adoptRuntimeRoot(root, {
@@ -296,7 +331,7 @@ export async function runExecIntegration(options: {
         workers.filter((worker) => !stopped.has(worker)).map((worker) => worker.terminate()),
       );
       descriptors.dispose();
-      filesystem.dispose();
+      await dispatcher.close();
       for (const port of ports) port.close();
       reservations.dispose();
       globalThis.Worker = NativeWorker;

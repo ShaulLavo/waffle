@@ -42,7 +42,7 @@ test("gh loads on demand through the explicitly registered interpreter", async (
   runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [interpreter, gh] },
   });

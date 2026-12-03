@@ -98,7 +98,12 @@ globalThis.onmessage = ({
       const contents = new Uint8Array(
         new TextEncoder().encode("original runtime filesystem").length,
       );
-      assert.equal(context.fs.read(resolved.node, [contents], 0), contents.length);
+      context.fs.retain(resolved.node);
+      try {
+        assert.equal(context.fs.read(resolved.node, [contents], 0), contents.length);
+      } finally {
+        context.fs.release(resolved.node);
+      }
       assert.equal(new TextDecoder().decode(contents), "original runtime filesystem");
       assert.equal(context.request.runtimeProcess?.generation, generation);
       post({

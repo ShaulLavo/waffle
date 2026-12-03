@@ -4,7 +4,6 @@ export const EADDRINUSE = 3;
 export const EBADF = 8;
 export const ECANCELED = 11;
 export const ECONNREFUSED = 14;
-export const EEXIST = 20;
 export const EINVAL = 28;
 const ELOOP = 32;
 export const ENAMETOOLONG = 37;

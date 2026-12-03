@@ -3,7 +3,7 @@
 The workload runs `cat /input | sha256sum - > /digest` using two WASI Preview 1
 programs from the installed Coreutils archive and separate generic Workers from
 the installed runtime. It uses a deterministic 2 MiB binary input and a named
-FAST filesystem with IndexedDB. The right-hand stdout descriptor points to a
+IndexedDB workspace. The right-hand stdout descriptor points to a
 file. The browser checks the digest against Web Crypto and checks that neither
 guest emitted terminal output. No optimized host executor or File/Blob staging
 route participates in this workload.
@@ -55,21 +55,20 @@ and the exact runtime source identity.
   the consumer starts. A separate cancelled `cat` preserves the exact 4 KiB
   prefix it wrote to a file before blocking on more input.
 - The I/O intervals cover 16 small create, lookup, read and remove sets,
-  sequential append and read, and overwrite of an existing file. The scan
-  in [shared allocation](../packages/waffle/fs/shared.ts) searches for a free
-  page from the hint and can scan again from zero. The I/O intervals include
-  that work and other filesystem work. They cannot isolate time in the scan.
-- `flushMs` covers the explicit whole-filesystem checkpoint. The next runtime
+  sequential append and read, and overwrite of an existing file. Each interval
+  includes the lane round trips and all kernel work for those operations; it
+  cannot isolate one part of them.
+- `flushMs` covers the explicit filesystem sync. The next runtime
   reads the digest back in the same document. This checks the browser storage
-  contract and owner handoff. Power loss, eviction and multi-tab writes are
-  outside the fixture.
+  contract and owner handoff. Power loss, eviction and a second tab opening the
+  workspace are outside the fixture.
 - Ledger rows report declared backing and the current length where observable.
   Process rows report last sampled guest linear-memory length. Browser Worker
   events count constructor and retirement observations. None of those values
   gives per-Worker engine overhead or process RSS. Chromium also reports the
   page target's CDP heap and backing-storage counters at the recorded samples.
-- The [copy map](payload-ownership.md) explains the runtime's source snapshot,
-  request staging and direct guest VFS I/O. For this pipeline, a ring read
+- The [copy map](payload-ownership.md) explains the runtime's source snapshot
+  and guest VFS I/O. For this pipeline, a ring read
   stages up to one 64 KiB lane in a temporary typed array per call. The ledger
   includes shared pipe backing and control grants. The relay can hold a separate
   chunk of up to 64 KiB for ordinary delivery. The ledger excludes these private
@@ -82,6 +81,6 @@ and the exact runtime source identity.
   the Linux WebKit results describe those Playwright runs. Native Safari,
   the iOS Simulator and physical iPhone/iPad require separate receipts.
 - Waffle's harness uses its patched Preview 1 guests, descriptor transfer, and
-  an explicit IndexedDB checkpoint. No Microsoft runner was measured with
+  an explicit IndexedDB sync. No Microsoft runner was measured with
   the same guests, data, host and durability point, so the profile supplies
   no relative performance result.

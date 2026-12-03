@@ -1,6 +1,6 @@
 {
   "name": "@waffle-os/runtime",
-  "version": "0.0.168",
+  "version": "0.0.169",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -12,13 +12,12 @@
     "patches",
     "browser",
     "core",
-    "fs",
+    "vfs",
     "interrupt",
     "group",
     "link",
     "memory",
     "thread",
-    "search",
     "proc",
     "programs",
     "testing",
@@ -62,18 +61,10 @@
     "./browser/notification-worker.ts",
     "./browser/worker/support.ts",
     "./browser/gpu/service-worker.ts",
-    "./fs/shared/memory-budget.ts",
-    "./search/search-worker.ts",
-    "./search/shard-worker.ts",
     "./thread/guest-bootstrap.ts",
     "./thread/service-worker.ts",
-    "./testing/fixtures/storage-lifecycle-fs-prelude.ts",
-    "./testing/fixtures/storage-lifecycle-fs-worker.ts",
     "./testing/page-runner/framework-bootstrap-main.ts",
-    "./testing/page-runner/storage-page.ts",
     "./testing/storage-browser-runner.ts",
-    "./testing/storage-open-worker.ts",
-    "./testing/storage-release-browser.ts",
     "./tests/**",
     "./tooling/build-network.ts",
     "./tooling/check-package-metadata.ts",
@@ -85,9 +76,6 @@
     "./dist/browser/notification-worker.js",
     "./dist/browser/worker/support.js",
     "./dist/browser/gpu/service-worker.js",
-    "./dist/fs/shared/memory-budget.js",
-    "./dist/search/search-worker.js",
-    "./dist/search/shard-worker.js",
     "./dist/testing/page-runner/framework-bootstrap.js",
     "./dist/thread/guest-bootstrap.js",
     "./dist/thread/service-worker.js",
@@ -129,13 +117,6 @@
       "node": "./dist/preview/sw.js",
       "browser": "./preview/sw.ts",
       "default": "./preview/sw.ts"
-    },
-    "./search": {
-      "types": "./search/index.ts",
-      "bun": "./search/index.ts",
-      "node": "./dist/search/index.js",
-      "browser": "./search/index.ts",
-      "default": "./search/index.ts"
     },
     "./network": {
       "types": "./browser/net/module.ts",
@@ -196,16 +177,6 @@
       "bun": "./browser/gpu/service-worker.ts",
       "browser": "./browser/gpu/service-worker.ts"
     },
-    "./workers/search": {
-      "types": "./search/search-worker.ts",
-      "bun": "./search/search-worker.ts",
-      "browser": "./search/search-worker.ts"
-    },
-    "./workers/search-shard": {
-      "types": "./search/shard-worker.ts",
-      "bun": "./search/shard-worker.ts",
-      "browser": "./search/shard-worker.ts"
-    },
     "./tooling": {
       "types": "./tooling/program/program-build-tools.ts",
       "bun": "./tooling/program/program-build-tools.ts",
@@ -246,24 +217,9 @@
       "bun": "./testing/interrupt-browser-runner-control.ts",
       "browser": "./testing/interrupt-browser-runner-control.ts"
     },
-    "./testing/storage-browser": {
-      "types": "./testing/storage-browser.ts",
-      "bun": "./testing/storage-browser.ts",
-      "browser": "./testing/storage-browser.ts"
-    },
-    "./testing/opfs-storage-browser": {
-      "types": "./testing/opfs-storage-browser.ts",
-      "bun": "./testing/opfs-storage-browser.ts",
-      "browser": "./testing/opfs-storage-browser.ts"
-    },
     "./testing/storage-runner": {
       "types": "./testing/storage-browser-runner.ts",
       "bun": "./testing/storage-browser-runner.ts"
-    },
-    "./testing/vfs-selector": {
-      "types": "./testing/vfs-selector.ts",
-      "bun": "./testing/vfs-selector.ts",
-      "browser": "./testing/vfs-selector.ts"
     }
   },
   "publishConfig": {

@@ -102,8 +102,8 @@ The page-only supervisor, table, registry, broker and lazy facade are named in
 Node embedding leaf and is not imported by the guest bootstrap. `WorkerPipeBroker` alone is
 page-owned; the codec and endpoint adapters in the same file remain checked. The intrinsic module is a manually
 reviewed capture-time trust root; its native-conversion arguments are also checked.
-Dedicated filesystem service/backends are not
-guest-realm implementations. The guest-memory view helper is payload-only, not
+The VFS kernel Worker, its engine, lane dispatcher and storage drivers are not
+guest-realm implementations; guests reach them only through their kernel lane. The guest-memory view helper is payload-only, not
 a place to store process buffers.
 
 The guard rejects live Atomics/Object/Reflect/Proxy operations on inferred private
@@ -188,9 +188,8 @@ the callbacks retain private wait ownership. No payload exception is added for e
 ## Operation diagnostics
 
 The broker gives the built-in Preview 1 Worker a private recorder binding in
-its bootstrap envelope. It gives the matching filesystem service session its
-own acceptance binding at connect. Neither binding enters an executor
-request or a filesystem identity. The Worker recorder uses captured
+its bootstrap envelope. The binding never enters an executor request or a
+filesystem identity. The Worker recorder uses captured
 intrinsics. Each mutable reusable cell pairs its capture tag and scalar value
 in one atomic word, so a retired producer cannot update a reused row. The page
 returns copied observation fields and keeps the correlation ID private.

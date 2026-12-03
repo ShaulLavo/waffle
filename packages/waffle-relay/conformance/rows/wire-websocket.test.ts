@@ -8,6 +8,7 @@ import {
   digestAfterFin,
   echo,
   finFirst,
+  paused,
   push,
   resetAfterFirstByte,
   silent,
@@ -15,6 +16,7 @@ import {
   target,
 } from "../support/targets.ts";
 import { open, type WireStream } from "../support/websocket.ts";
+import { denialLogMismatch } from "../support/logs.ts";
 
 const HOST = "relay.conformance.test";
 
@@ -444,9 +446,9 @@ row(
     const chunks: Uint8Array[] = [];
     live.setReader((bytes) => chunks.push(bytes.slice()));
     await live.write(new TextEncoder().encode("before|"));
-    // 16 KiB of credit, 20 KiB of DATA.
-    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(16384)]));
-    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(4096)]));
+    // One well-formed 20 KiB DATA frame against 16 KiB of credit. A single frame cannot race
+    // credit the server returns after draining an earlier one.
+    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(20480)]));
     expect((await stream.close()).code).toBe(1008);
     await live.write(new TextEncoder().encode("after"));
     live.fin();
@@ -479,8 +481,58 @@ row(
     );
     expect((await stream.close()).code).toBe(1000);
     await expectClean(server, [destination]);
+    expect(destination.accepted[0]!.bytes).toBe(100);
     await server.stop();
   },
+);
+
+row(
+  "g1.ws.peer-fin-credit-flush-queued",
+  "S0: a FIN behind a full queued window: once the target drains, every byte is credited",
+  async (context) => {
+    const hold = paused();
+    const destination = await target(hold);
+    const server = await launch({ destinations: [destination.destination(HOST)] });
+    const stream = await opened(await open(server, { host: HOST, port: 9000 }));
+    context.carrier(stream.carrier);
+    const seed = newSeed();
+    const step = 65536;
+    let sent = 0;
+    let queued = 0;
+    // Send until the relay holds a full window for the paused target and withholds credit.
+    const deadline = performance.now() + 20_000;
+    while (queued < stream.peerWindow) {
+      if (performance.now() > deadline)
+        throw new Error(`the relay queued ${queued} of ${stream.peerWindow} after ${sent} bytes`);
+      if (stream.sendCredit >= step) {
+        await stream.write(payload(seed, step, sent));
+        sent += step;
+      } else await Bun.sleep(5);
+      queued = (await server.diagnostics()).flows.reduce(
+        (sum, flow) => sum + flow.toTargetBytes,
+        0,
+      );
+    }
+    context.evidence("queuedAtFin", queued);
+    context.evidence("sent", sent);
+    stream.fin();
+    hold.resume();
+    await stream.until(
+      () => stream.sendCredit === stream.peerWindow,
+      10_000,
+      "peer-FIN credit flush after the queue drains",
+    );
+    expect((await stream.close()).code).toBe(1000);
+    await expectClean(server, [destination]);
+    const delivered = destination.accepted[0]!;
+    expect({ bytes: delivered.bytes, eof: delivered.eof, digest: delivered.digest }).toEqual({
+      bytes: sent,
+      eof: true,
+      digest: payloadDigest(seed, sent),
+    });
+    await server.stop();
+  },
+  45_000,
 );
 
 row(
@@ -506,18 +558,22 @@ row(
       code: closed.code,
       reason: close && "reason" in close ? close.reason : undefined,
     };
-    if (context.divergence) {
-      // Recorded TypeScript result: 4001 with the generic carrier-loss reason, and an admission
-      // that is sometimes never released. Record which one this run saw.
-      expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
-      await Bun.sleep(500);
-      context.evidence("admissionLeaked", (await server.diagnostics()).activeStreams !== 0);
-      await destination.settled(1);
-    } else {
+    if (!context.divergence) {
       expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
       await expectClean(server, [destination]);
+      await server.stop();
+      return;
     }
-    await server.stop();
+    // Recorded TypeScript result: 4001 with the generic carrier-loss reason, and an admission
+    // that is sometimes never released. Record which one this run saw.
+    expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
+    await Bun.sleep(500);
+    const leaked = (await server.diagnostics()).activeStreams !== 0;
+    context.evidence("admissionLeaked", leaked);
+    await destination.settled(1);
+    // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript server's
+    // graceful stop exits 1 exactly when it leaked. The stop still checks every port.
+    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
   },
   30_000,
 );
@@ -539,15 +595,9 @@ for (const [label, configure] of [
       expect(result.ok ? "open" : result.code).toBe(label);
       await expectClean(server);
       await server.untilLog((logs) => logs.length > 0);
-      await Bun.sleep(200);
-      const events = server.logs.map((entry) => entry.event);
-      if (context.divergence) {
-        // Recorded TypeScript result: the denial is logged as one close event.
-        expect(events).toEqual(["close"]);
-      } else {
-        expect(events).toEqual(["denied"]);
-        expect(server.logs[0]).toMatchObject({ event: "denied", reason: label });
-      }
+      // The complete log, read once the server stopped and its output drained. Recorded TypeScript
+      // result: one close event with reason carrier-loss and reset code 1.
       await server.stop();
+      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
     },
   );
