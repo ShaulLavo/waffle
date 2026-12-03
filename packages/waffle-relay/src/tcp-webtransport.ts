@@ -143,17 +143,18 @@ class SharedSession {
     return transport;
   }
   /**
-   * Closes once the stream aborts already started reach their sinks. Chromium crashes the renderer
-   * when a send stream's abort lands after its WebTransport closed: an abort with a write in flight
-   * waits for that write, then calls WebTransport::ResetStream on the released connection (seen
-   * through 156). Chromium hands every abort off within the microtasks after it starts, so the wait
-   * ends with the current task at the latest and never spends the cleanup deadline. A failed
-   * `close()` stays visible as unsettled cleanup; the transport's own `closed` rejection is terminal.
+   * Closes the transport only once every stream abort already started has reached its sink.
+   * Chromium crashes the renderer when a send stream's abort lands after its WebTransport closed:
+   * an abort with a write in flight waits for that write, then calls WebTransport::ResetStream on
+   * the released connection (seen through 156). No timer bypasses that wait: an abort that never
+   * reaches its sink leaves the transport open for the page to reclaim, which is safe. Callers
+   * waiting on cleanup are bounded separately by `ownCleanup`'s deadline and see the debt. A
+   * failed `close()` stays visible as unsettled cleanup; the transport's `closed` rejection is
+   * terminal.
    */
   private shut(transport: WebTransportLike): void {
-    const handedOff = Promise.race([Promise.allSettled(Array.from(this.aborts)), nextTask()]);
     this.host.ownCleanup(
-      handedOff.then(() => {
+      Promise.allSettled(Array.from(this.aborts)).then(() => {
         transport.close({ closeCode: 0, reason: "cleanup" });
         return transport.closed.then(ignore, ignore);
       }),
@@ -227,14 +228,14 @@ export class WebTransportCarrier {
       setup.throwIfAborted();
       // The session learns of a transport close a microtask late; a stream that already errored
       // never received the header, so the attempt is still retryable.
-      if (channel.writer.desiredSize === null) throw new RelayConnectError("ECONNRESET");
+      if (channel.writeFailed) throw new RelayConnectError("ECONNRESET");
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
       clearTimeout(timer);
       admitted = true;
       await cancellable(
-        channel.writer.write(
+        channel.write(
           encodeOpenHeader({
             v: 1,
             token: options.token,
@@ -417,6 +418,3 @@ function browserFactory(
   });
 }
 function ignore(): void {}
-function nextTask(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}

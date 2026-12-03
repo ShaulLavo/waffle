@@ -1169,8 +1169,25 @@ test("a session closes its transport only after the stream aborts it started rea
   });
 });
 
+test("a write held past the cleanup deadline keeps the transport open until the abort reaches the sink", async () => {
+  // The public close settles on its own deadline. The physical close still waits for the abort:
+  // closing the transport first is the order that crashes Chromium.
+  const relay = handoffTransport({ reply: false });
+  const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+  const opening = run.relay.connect(target, new AbortController().signal);
+  void opening.catch(() => {});
+  await relay.writing;
+  const closing = run.relay.close();
+  await expect(closing).rejects.toThrow();
+  expect(relay.order).toEqual([]);
+  relay.release();
+  await opening.catch(() => {});
+  await microtasks(20);
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
+}, 15000);
+
 test("a stream abort that never settles still lets the session close its transport", async () => {
-  // The wait for abort hand-off ends with the current task: it never spends the cleanup deadline.
+  // The session waits for the abort to reach the sink, never for the sink's abort to settle.
   const settles = handoffTransport({ reply: true, stallAbort: true });
   const run = fixture(settles.factory, undefined, { carriers: ["webtransport"] });
   void (await run.relay.connect(target, new AbortController().signal)).writable

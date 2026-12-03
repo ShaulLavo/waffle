@@ -107,28 +107,26 @@ export class StreamTransport implements FrameTransport {
   async handoffHeader(reply: OpenReply, handoff: () => void): Promise<void> {
     this.opened = true;
     handoff();
-    await this.channel.writer.write(encodeOpenHeader(reply));
-    if (!reply.ok) await this.channel.writer.close();
+    await this.channel.write(encodeOpenHeader(reply));
+    if (!reply.ok) await this.channel.close();
   }
   async write(frame: TcpFrame, handoff: () => void): Promise<void> {
     const bytes = encodeStreamFrame(frame);
     handoff();
-    await this.channel.writer.write(bytes);
+    await this.channel.write(bytes);
   }
   finish(): Promise<void> {
-    this.closing ??= Promise.all([this.channel.writer.close(), this.inputEnded.promise]).then(
-      () => {
-        this.finished = true;
-        this.channel.release();
-      },
-    );
+    this.closing ??= Promise.all([this.channel.close(), this.inputEnded.promise]).then(() => {
+      this.finished = true;
+      this.channel.release();
+    });
     return this.closing;
   }
   reset(code: ResetCode, _budget?: import("./tcp-flow.js").CleanupBudget): Promise<void> {
     if (this.finished) return Promise.resolve();
     if (this.resetReceipt) return this.resetReceipt;
     const resetting = this.channel.reset(code);
-    if (this.channel.aborted) this.onAbort?.(this.channel.aborted);
+    if (this.channel.abortHandedOff) this.onAbort?.(this.channel.abortHandedOff);
     this.resetReceipt = this.cancel(resetting);
     return this.resetReceipt;
   }
