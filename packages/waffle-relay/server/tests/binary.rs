@@ -206,10 +206,13 @@ fn config_errors_exit_before_binding() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
     let cases: Vec<ConfigCase> = vec![
-        (Box::new(|c| c["extra"] = json!(1)), "unknown field `extra`"),
+        (
+            Box::new(|c| c["extra"] = json!(1)),
+            "unknown field at line 1",
+        ),
         (
             Box::new(|c| c["tcp"]["tokenSecret"] = json!("inline-not-allowed")),
-            "unknown field `tokenSecret`",
+            "unknown field at line 1",
         ),
         (
             Box::new(|c| c["tcp"]["destinations"] = Value::Null),
@@ -229,7 +232,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["destinations"] = json!([{ "host": "127.1", "port": 80 }])),
-            "noncanonical destination",
+            "tcp.destinations[0] is not a canonical destination",
         ),
         (
             Box::new(
@@ -239,7 +242,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["limits"] = json!({ "nonsense": 1 })),
-            "unknown field tcp.limits.nonsense",
+            "tcp.limits has an unknown field",
         ),
         (
             Box::new(|c| c["tcp"]["limits"] = json!({ "windowBytes": 262_145 })),
@@ -250,8 +253,16 @@ fn config_errors_exit_before_binding() {
             "maxConnections",
         ),
         (
+            Box::new(|c| c["tcp"]["limits"] = json!({ "maxConnections": i64::MIN })),
+            "tcp.limits.maxConnections must be an integer",
+        ),
+        (
+            Box::new(|c| c["listen"]["port"] = json!(i64::MIN)),
+            "listen.port must be an integer",
+        ),
+        (
             Box::new(|c| c["allowedOrigins"] = json!(["https://app.example/"])),
-            "noncanonical origin",
+            "allowedOrigins[0] is not a canonical origin",
         ),
         (
             Box::new(|c| c["listen"] = json!({ "host": "localhost", "port": 0 })),
@@ -271,7 +282,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["webtransport"] = json!({ "host": "127.0.0.1", "port": 4433 })),
-            "unknown field `host`",
+            "unknown field at line 1",
         ),
         (
             Box::new(|c| {
@@ -297,6 +308,62 @@ fn config_errors_exit_before_binding() {
         );
     }
     drop(busy);
+}
+
+#[test]
+fn rejected_strings_and_unknown_keys_stay_out_of_stderr() {
+    let scratch = Scratch::new("redaction");
+    let cases: Vec<ConfigCase> = vec![
+        (
+            Box::new(|c| c["markerTopLevel"] = json!(1)),
+            "unknown field at line 1",
+        ),
+        (
+            Box::new(|c| c["tcp"]["destinations"][0]["markerNested"] = json!(true)),
+            "unknown field at line 1",
+        ),
+        (
+            Box::new(|c| c["tcp"]["limits"] = json!({ "markerLimit": 1 })),
+            "tcp.limits has an unknown field",
+        ),
+        (
+            Box::new(|c| {
+                c["allowedOrigins"] =
+                    json!(["https://app.example", "https://Marker-origin.example/"])
+            }),
+            "allowedOrigins[1] is not a canonical origin",
+        ),
+        (
+            Box::new(|c| {
+                c["tcp"]["destinations"] = json!([
+                    { "host": "db.example", "port": 5432 },
+                    { "host": "marker-destination.example:80", "port": 5432 }
+                ])
+            }),
+            "tcp.destinations[1] is not a canonical destination",
+        ),
+        (
+            Box::new(|c| {
+                c["tcp"]["destinations"][0]["connect"] =
+                    json!({ "host": "marker-override.internal:1", "port": 5432 })
+            }),
+            "tcp.destinations[0].connect is not a canonical destination",
+        ),
+    ];
+    for (mutate, expected) in cases {
+        let mut config = base_config(&scratch);
+        mutate(&mut config);
+        let path = scratch.config(&config);
+        let stderr = startup_failure(&mut relay(&["serve", "--config", &path], &[]));
+        assert!(
+            stderr.contains(expected),
+            "expected {expected:?} in {stderr:?}"
+        );
+        assert!(
+            !stderr.to_lowercase().contains("marker"),
+            "a rejected value reached stderr: {stderr:?}"
+        );
+    }
 }
 
 #[test]

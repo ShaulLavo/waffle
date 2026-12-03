@@ -89,7 +89,7 @@ fn dev_config(args: &ServeArgs) -> Result<ServeConfig, String> {
     } else {
         args.origin.clone()
     };
-    let origins = config::origins(&origins)?;
+    let origins = config::origins(&origins, "--origin")?;
     let destinations = args
         .destination
         .iter()
@@ -135,7 +135,7 @@ fn dev_destination(value: &str) -> Result<DestinationEntry, String> {
 
 fn dev_target(host: &str, port: &str) -> Result<Target, String> {
     canonical_destination(host, port.parse().ok())
-        .map_err(|_| format!("invalid development destination {host:?}"))
+        .map_err(|_| "a development destination has a noncanonical host or port".to_owned())
 }
 
 #[cfg(test)]

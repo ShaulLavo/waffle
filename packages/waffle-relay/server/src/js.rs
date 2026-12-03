@@ -35,7 +35,9 @@ pub fn length(value: &str) -> usize {
 /// JavaScript, so they count.
 pub fn safe_integer(number: &Number) -> Option<i64> {
     if let Some(value) = number.as_i64() {
-        return (value.abs() <= MAX_SAFE_INTEGER).then_some(value);
+        return (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+            .contains(&value)
+            .then_some(value);
     }
     if number.is_u64() {
         return None;
@@ -73,6 +75,12 @@ mod tests {
         );
         assert_eq!(safe_integer(&number("9007199254740992")), None);
         assert_eq!(safe_integer(&number("18446744073709551615")), None);
+        assert_eq!(
+            safe_integer(&number("-9007199254740991")),
+            Some(-MAX_SAFE_INTEGER)
+        );
+        assert_eq!(safe_integer(&number("-9007199254740992")), None);
+        assert_eq!(safe_integer(&number("-9223372036854775808")), None);
     }
 
     #[test]

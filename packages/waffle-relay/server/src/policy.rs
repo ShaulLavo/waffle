@@ -78,7 +78,7 @@ impl Limits {
             "connectTimeoutMs" => &mut self.connect_timeout_ms,
             "idleTimeoutMs" => &mut self.idle_timeout_ms,
             "windowBytes" => &mut self.window_bytes,
-            _ => return Err(format!("unknown field tcp.limits.{field}")),
+            _ => return Err("tcp.limits has an unknown field".into()),
         };
         *slot = value;
         Ok(())
