@@ -13,7 +13,8 @@
 //!   transport FIN and its acknowledgement of everything sent. The client's transport FIN before its
 //!   logical FIN, inside a frame, or while relay data is still uncredited is a protocol error. A
 //!   RESET_STREAM or STOP_SENDING from the client is carrier loss, observed whether or not the
-//!   relay has output to send. A transport drain that expires stops the client's direction with
+//!   relay has output to send, and during the transport drain without waiting for the other
+//!   direction. A transport drain that expires stops the client's direction with
 //!   code 3 and is logged as `drain-expired`, like the logical drain. Every other end resets the send
 //!   direction and stops the receive direction with one code: 1 target reset, 2 idle, 3 relay limit
 //!   or protocol violation, 4 shutdown.
@@ -195,16 +196,21 @@ impl Wt {
         }
         let drain = self.drain.clone();
         let stopped = self.send.stopped();
+        let acknowledged = async {
+            match stopped.await {
+                Ok(None) => Ok(()),
+                _ => Err(End::Lost),
+            }
+        };
+        // Either direction ending abnormally ends the drain at once; the other is not awaited.
         let settled = Wt::before_drain(&drain, async {
-            let input = self.drain_input();
-            tokio::join!(input, stopped)
+            tokio::try_join!(self.drain_input(), acknowledged)
         })
         .await;
         match settled {
             None => stream::DRAIN_EXPIRED,
-            Some((Err(end), _)) => end,
-            Some((Ok(()), Ok(None))) => End::Fin,
-            Some((Ok(()), _)) => End::Lost,
+            Some(Err(end)) => end,
+            Some(Ok(_)) => End::Fin,
         }
     }
 
@@ -873,6 +879,26 @@ mod tests {
             assert_eq!(close["reason"], "drain-expired", "{close}");
             assert_eq!(close["resetCode"], 3, "{close}");
             assert_eq!(relay.admissions.counts().active, 0);
+        }
+
+        /// A STOP_SENDING while the relay drains a graceful close ends the close at once as
+        /// carrier loss: the drain does not go on waiting for the client's transport FIN.
+        #[tokio::test]
+        async fn a_stop_during_the_drain_ends_it_at_once() {
+            let pair = testing::pair().await;
+            let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
+            send.write_all(&[0]).await.unwrap();
+            let (server_send, server_recv) = pair.server.accept_bi().await.unwrap();
+            let (drain, _fire) = deadline();
+            let mut wt = Wt::with_drain(server_send, server_recv, drain);
+            // The open header's byte is taken, so the drain waits only for the client's FIN.
+            let mut first = [0; 1];
+            wt.recv.read_exact(&mut first).await.unwrap();
+            recv.stop(7).unwrap();
+            assert_eq!(wt.send.stopped().await.unwrap(), Some(7));
+            let end = tokio::time::timeout(Duration::from_secs(15), wt.finish(End::Fin)).await;
+            assert!(matches!(end, Ok(End::Lost)), "{end:?}");
+            assert_eq!(send.stopped().await.unwrap(), Some(1));
         }
 
         #[tokio::test]

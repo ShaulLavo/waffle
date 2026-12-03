@@ -292,7 +292,8 @@ the configured UDP address before the TCP listener, and a busy port is a startup
 - *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
   3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
   up to five seconds for the client's transport FIN and its acknowledgement of everything sent;
-  otherwise the stream is reset with code 3 (`drain-expired`). A refusal is the whole open-error
+  otherwise the stream is reset with code 3 (`drain-expired`). A reset or STOP_SENDING from the
+  client during that wait ends it at once. A refusal is the whole open-error
   reply, the transport FIN, the client's acknowledgement of both, then STOP_SENDING(1). If that has
   not finished within five seconds, both directions are reset and stopped with code 1; the session
   and its other streams continue. A RESET_STREAM or STOP_SENDING from the client ends the stream at
@@ -314,8 +315,10 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   `webtransport: null` outside the certificate's validity or, for a pinned certificate, within an
   hour of its expiry.
 - *Shutdown.* Each WebTransport stream is reset with code 4, then its session is closed with code 4.
-  A session still busy when the five-second grace ends is closed with code 4 too, and the relay
-  waits for those closes to reach their clients before it closes the endpoint.
+  When the five-second grace ends, streams still open are reset at once, and their sessions are
+  closed with code 4 too. A closing session keeps its slot and lease while the close reaches its
+  client. The relay waits up to five more seconds for those closes, then closes the endpoint with
+  the same code 4 for any connection still open.
 
 **Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
 is full, events are dropped and the next line is a `log-dropped` event with the count. The line

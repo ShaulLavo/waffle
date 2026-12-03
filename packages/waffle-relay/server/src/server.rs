@@ -68,7 +68,7 @@ pub struct Relay {
     pub listen: SocketAddr,
     /// Cancelled at shutdown: tasks finish their own close.
     pub shutdown: CancellationToken,
-    /// Cancelled when the shutdown grace ends: remaining tasks stop at once.
+    /// Cancelled when the shutdown grace ends: tasks started with [`Relay::spawn`] stop at once.
     hard_stop: CancellationToken,
     tasks: TaskTracker,
     revoked: AtomicBool,
@@ -102,6 +102,15 @@ impl Relay {
                 () = task => {}
             }
         });
+    }
+
+    /// Runs `task` as a tracked task that the hard stop does not drop. The task ends on its own,
+    /// within a bound of its own, once shutdown starts.
+    pub fn track<F>(&self, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(task);
     }
 
     /// The conformance contract's `GET /diagnostics` shape. `activeStreams`, `activeSessions` and
@@ -218,9 +227,11 @@ where
     Ok(())
 }
 
-/// Starts shutdown, waits `grace` for every task, then stops the rest. A WebTransport session
-/// closes with code 4 even when the hard stop drops its task; the endpoint then waits for those
-/// closes to reach their peers before it closes whatever is left with code 0.
+/// Starts shutdown, waits `grace` for every task, then stops the rest. The hard stop drops stream
+/// tasks; WebTransport sessions are not dropped but close with code 4, holding their slots and
+/// leases while the close reaches the peer (see [`Relay::track`]). The server waits up to the drain
+/// for those closes. A close still unsettled then (a peer three round trips away can take longer)
+/// is finished by the endpoint's close, which carries the same code 4.
 pub async fn stop(
     relay: &Relay,
     quic: Option<web_transport_quinn::quinn::Endpoint>,
@@ -233,15 +244,19 @@ pub async fn stop(
         .is_err()
     {
         relay.hard_stop.cancel();
-        relay.tasks.wait().await;
+        let _ = tokio::time::timeout(DRAIN, relay.tasks.wait()).await;
     }
     let Some(quic) = quic else {
         return;
     };
-    let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
-    quic.close(0u32.into(), b"shutdown");
+    let shutdown = web_transport_quinn::proto::error_to_http3(SHUTDOWN_CODE);
+    let shutdown = web_transport_quinn::quinn::VarInt::from_u64(shutdown).expect("a QUIC varint");
+    quic.close(shutdown, b"shutdown");
     let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
 }
+
+/// The WebTransport session close code for shutdown, sent by the endpoint as an HTTP/3 code.
+const SHUTDOWN_CODE: u32 = 4;
 
 /// The application's worst case, from the configured caps and the libraries' configured limits.
 ///

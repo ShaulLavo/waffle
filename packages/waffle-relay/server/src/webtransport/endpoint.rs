@@ -21,9 +21,10 @@
 //!   listener and discovery switch together under one lock. quinn applies a new server config to
 //!   new connections only, so live sessions keep working across a rotation. A rotation that fails
 //!   keeps the current certificate and is retried after [`ROTATION_RETRY`].
-//! - **Shutdown.** Each stream resets with code 4, then its session closes with code 4. A session
-//!   whose task the hard stop drops is still closed with code 4, and the server waits for those
-//!   closes before it closes what is left of the endpoint.
+//! - **Shutdown.** Each stream resets with code 4, then its session closes with code 4. The hard
+//!   stop drops a session's streams but never the session's own task: the session still closes
+//!   with code 4 and keeps its slot and lease until the close settles. A close still unsettled at
+//!   the end of the server's bounded wait is finished by the endpoint's close, with the same code.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -349,7 +350,8 @@ async fn accept(endpoint: quinn::Endpoint, relay: Arc<Relay>, logger: Logger) {
             incoming.refuse();
             continue;
         };
-        relay.spawn(connection(incoming, lease, relay.clone(), logger.clone()));
+        // Not dropped by the hard stop: the session closes itself with code 4. See `server::stop`.
+        relay.track(connection(incoming, lease, relay.clone(), logger.clone()));
     }
 }
 
@@ -416,7 +418,6 @@ enum Ending {
 /// Accepts the session's streams until it ends, then closes it once its streams have, and returns
 /// once the library's close task has let go of the connection.
 async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
-    let session = ClosesOnDrop(session);
     let streams = TaskTracker::new();
     let authenticated = CancellationToken::new();
     let unauthenticated = expires_unless(&authenticated, AUTH_DEADLINE);
@@ -463,25 +464,6 @@ async fn expires_unless(done: &CancellationToken, deadline: Duration) {
         biased;
         () = done.cancelled() => std::future::pending().await,
         () = tokio::time::sleep(deadline) => {}
-    }
-}
-
-/// A session that is closed with code 4 if its task is dropped first, as the shutdown hard stop
-/// does: dropping a session without closing it would close the connection with code 0 and no
-/// capsule. Closing an already closed session does nothing.
-struct ClosesOnDrop(Session);
-
-impl std::ops::Deref for ClosesOnDrop {
-    type Target = Session;
-
-    fn deref(&self) -> &Session {
-        &self.0
-    }
-}
-
-impl Drop for ClosesOnDrop {
-    fn drop(&mut self) {
-        self.0.close(4, b"shutdown");
     }
 }
 

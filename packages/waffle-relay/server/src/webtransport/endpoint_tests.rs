@@ -687,8 +687,7 @@ async fn session_with_a_pending_refusal(
     (session, send, recv)
 }
 
-/// The hard stop drops session tasks that outlast the grace. Their sessions still close with code
-/// 4 and the capsule reaches the client before the endpoint closes what is left.
+/// The hard stop drops a busy session's streams, not the session: it still closes with code 4.
 #[tokio::test]
 async fn the_hard_stop_still_closes_sessions_with_4() {
     let mut running = running(Limits::default()).await;
@@ -701,34 +700,42 @@ async fn the_hard_stop_still_closes_sessions_with_4() {
     assert_eq!((code, reason.as_str()), (4, "shutdown"));
 }
 
-/// The endpoint waits for sessions' closes before it closes what is left with code 0. Every
-/// datagram is delayed 50 ms each way, so a retransmission waits at least about 125 ms. The hard
-/// stop comes at once, and the endpoint's datagrams are lost for the next 80 ms: the first
-/// transmission of the code-4 close is lost, and only its retransmission can reach the client.
+/// A session closing at shutdown keeps its slot and lease, and its code 4, even when its close
+/// outlasts the server's wait. Every datagram is delayed 1 s each way, so the library's close task
+/// may take three round trips (about 6 s), longer than the 5 s drain. The relay's datagrams are
+/// lost for the first 4 s, so the capsule's first sends never arrive and the endpoint's own close,
+/// at the end of the drain, is what reaches the client first.
 #[tokio::test]
-async fn the_shutdown_close_is_retransmitted_before_the_endpoint_closes() {
-    let mut running = running(Limits::default()).await;
-    let proxy = proxy(running.address(), Duration::from_millis(50), usize::MAX).await;
-    let client = running.small_window_client();
+async fn a_shutdown_close_that_outlasts_the_drain_keeps_code_4() {
+    let limits = Limits {
+        header_timeout_ms: 30_000,
+        ..Limits::default()
+    };
+    let running = running(limits).await;
+    let proxy = proxy(running.address(), Duration::from_secs(1), usize::MAX).await;
+    let client = running.client();
     let mut url = running.url.clone();
     url.set_port(Some(proxy.address.port())).unwrap();
     let request =
         ConnectRequest::new(url).with_header(ORIGIN, HeaderValue::from_static(ORIGIN_ALLOWED));
     let session = client.connect(request).await.unwrap();
-    let (mut send, _recv) = session.open_bi().await.unwrap();
-    send.write_all(&[0, 0]).await.unwrap();
-    running.until_log(|event| event["event"] == "denied").await;
-    let lost_until = tokio::time::Instant::now() + Duration::from_millis(80);
-    *proxy.lose_until.lock().unwrap() = Some(lost_until);
-    crate::server::stop(
-        &running.relay,
-        Some(running.endpoint.clone()),
-        Duration::ZERO,
-    )
+    until("the session is live", || {
+        running.relay.webtransport.active_sessions() == 1
+    })
     .await;
+    *proxy.lose_until.lock().unwrap() = Some(tokio::time::Instant::now() + Duration::from_secs(4));
+    let (relay, endpoint) = (running.relay.clone(), running.endpoint.clone());
+    let stopping = tokio::spawn(async move {
+        crate::server::stop(&relay, Some(endpoint), Duration::ZERO).await;
+    });
+    // Past the hard stop, the closing session still holds its slot and lease.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(running.relay.webtransport.active_sessions(), 1);
+    assert_eq!(running.relay.webtransport.leases.counts().active, 1);
     let closed = tokio::time::timeout(Duration::from_secs(30), session.closed()).await;
     let (code, reason) = closed_with(closed.expect("the session was never closed"));
     assert_eq!((code, reason.as_str()), (4, "shutdown"));
+    stopping.await.unwrap();
 }
 
 /// A rotation that keeps failing is retried once a minute, not in a loop.
