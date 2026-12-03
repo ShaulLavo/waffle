@@ -53,11 +53,13 @@ not reached yet.
 
 ## Workspace leases
 
-Only one runtime at a time may own a persistent workspace. For IndexedDB, the kernel worker takes
-an exclusive Web Lock on the workspace before mounting it. With `onBusy: "error"` a held lock fails
-startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits until the
-owner releases it. An OPFS workspace is held through its synchronous access handles; a second
-owner fails with `WORKSPACE_BUSY` whatever `onBusy` says.
+Only one runtime at a time may own a persistent workspace. For both IndexedDB and OPFS, the kernel
+worker takes an exclusive Web Lock on the workspace before mounting it. With `onBusy: "error"`, a
+held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
+until the owner releases it.
+
+After a lock handoff, Waffle retries OPFS sync access handle lock errors for up to one second.
+WebKit can release the Web Lock before it finishes closing the previous tab's handles.
 
 There is no multi-tab sharing of one workspace. To move a workspace to a new owner, the old owner
 disposes its runtime first, or a coordinating owner asks it to let go through

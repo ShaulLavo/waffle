@@ -9,10 +9,17 @@ import { Kind } from "../browser/net/protocol.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import { PipeController, type PipeEndpoint } from "../proc/pipes.js";
 
+/**
+ * How the page publishes the deadline source: 90 ms into the guest's 140 ms deadline wait
+ * ("timer", Head then Data), only after the deadline ("held"), or Head at 90 ms with Data held
+ * past the deadline ("head-early"), so nothing else is published while the woken guest retries.
+ */
+export type DeadlineNews = "timer" | "held" | "head-early";
+
 export async function mixedNotificationCases(
   guestUrl: string,
   helperUrl: string,
-  deadlineNews: "timer" | "held" = "timer",
+  deadlineNews: DeadlineNews = "timer",
   networkNews: "together" | "head-first" = "together",
 ): Promise<unknown> {
   const idle = await mixedNotificationCase(guestUrl, helperUrl, "idle", deadlineNews, networkNews);
@@ -30,7 +37,7 @@ async function mixedNotificationCase(
   guestUrl: string,
   helperUrl: string,
   phase: "idle" | "sources",
-  deadlineNews: "timer" | "held",
+  deadlineNews: DeadlineNews,
   networkNews: "together" | "head-first",
 ): Promise<unknown> {
   const worker =
@@ -138,7 +145,7 @@ function sourcePublisher(
   writer: PipeEndpoint,
   bridge: NotificationBridge,
   timers: ReturnType<typeof setTimeout>[],
-  deadlineNews: "timer" | "held",
+  deadlineNews: DeadlineNews,
   networkNews: "together" | "head-first",
 ): (stage: MixedStage) => Promise<void> {
   let completeDeadline: (() => Promise<void>) | undefined;
@@ -167,11 +174,26 @@ function sourcePublisher(
 function deadlinePublisher(
   network: RingWriter,
   timers: ReturnType<typeof setTimeout>[],
-  mode: "timer" | "held",
+  mode: DeadlineNews,
   handle: number,
 ): () => Promise<void> {
   const publish = () => publishNetwork(network, handle, 82);
   if (mode === "held") return publish;
+  if (mode === "head-early") {
+    const head = new Promise<void>((resolve, reject) => {
+      timers.push(
+        setTimeout(
+          () =>
+            void network.write(handle, Kind.Head, new Uint8Array([123, 125])).then(resolve, reject),
+          90,
+        ),
+      );
+    });
+    return async () => {
+      await head;
+      await network.write(handle, Kind.Data, new Uint8Array([82]));
+    };
+  }
   const pending = new Promise<void>((resolve, reject) => {
     timers.push(setTimeout(() => void publish().then(resolve, reject), 90));
   });

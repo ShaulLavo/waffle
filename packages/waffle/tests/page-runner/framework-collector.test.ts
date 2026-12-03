@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { FrameworkCollector } from "../../testing/page-runner/framework-collector.js";
 import { dispatchReports } from "../../testing/page-runner/collector-fetch.js";
+import { reportingDetailLimit } from "../../testing/page-runner/report-control.js";
 import type {
   ExpectedCase,
   FrameworkEvent,
@@ -273,5 +274,34 @@ test("nondefault actual clocks still require run mode and zero retries", () => {
     expect(() => send({ kind: "collected", tasks })).toThrow("Original case options changed");
     expect(collector.collection).toEqual([]);
     expect(collector.cases[0]?.actualId).toBeNull();
+  }
+});
+function frameworkHeartbeat(
+  f: ReturnType<typeof fixture>,
+  failure: string | null,
+  detail: unknown,
+) {
+  return f.collector.heartbeat({
+    run: f.collector.run,
+    token: f.tester.token,
+    doc: f.tester.doc,
+    kind: "heartbeat",
+    role: f.tester.kind,
+    failure,
+    detail,
+  });
+}
+test("a framework page reporting failure keeps the page's own reason next to its category", () => {
+  const f = fixture();
+  const detail = "Collector heartbeat failed after 10004 ms: TimeoutError: signal timed out";
+  frameworkHeartbeat(f, "cancelled", detail);
+  expect(f.collector.failures).toEqual([
+    { category: "page-reporting", detail: `cancelled: ${detail}` },
+  ]);
+});
+test("a framework heartbeat without a bounded failure detail is refused", () => {
+  for (const detail of [undefined, 7, "x".repeat(reportingDetailLimit + 1)]) {
+    const f = fixture();
+    expect(() => frameworkHeartbeat(f, null, detail)).toThrow("Malformed framework heartbeat");
   }
 });
