@@ -136,7 +136,9 @@ async function install(directory: string, signal?: AbortSignal): Promise<void> {
       stderr: "inherit",
     },
   );
-  if ((await child.exited) !== 0) throw new Error("Pinned network translator installation failed");
+  const code = await child.exited;
+  signal?.throwIfAborted();
+  if (code !== 0) throw new Error("Pinned network translator installation failed");
 }
 export async function publishNetworkTranslator(
   temporary: string,

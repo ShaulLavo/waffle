@@ -27,7 +27,7 @@ async function provisionFromLoopback({
   idleTimeout,
   deadlineMs = DEADLINE,
 }: {
-  answer: (attempt: number) => Response | Promise<Response>;
+  answer: (attempt: number, provisioner: Bun.Subprocess) => Response | Promise<Response>;
   idleTimeout?: string;
   deadlineMs?: number;
 }) {
@@ -35,6 +35,7 @@ async function provisionFromLoopback({
   const tools = join(scratch, "tools");
   const requests: string[] = [];
   let registry: ReturnType<typeof Bun.serve> | undefined;
+  let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   try {
     registry = Bun.serve({
       hostname: "127.0.0.1",
@@ -42,7 +43,7 @@ async function provisionFromLoopback({
       idleTimeout: 0,
       fetch(request) {
         requests.push(new URL(request.url).pathname);
-        return answer(requests.length);
+        return answer(requests.length, child!);
       },
     });
     const module = new URL("../tooling/network-translator.ts", import.meta.url).href;
@@ -52,16 +53,18 @@ async function provisionFromLoopback({
       try {
         await provisionNetworkTranslator(${JSON.stringify(tools)}, deadline);
       } catch (error) {
-        console.log(deadline.aborted ? "deadline expired" : "provisioning failed");
+        console.log(error === deadline.reason ? "aborted by deadline" : "provisioning failed");
         throw error;
       }
     `;
-    const child = Bun.spawn([process.execPath, "--eval", script], {
+    child = Bun.spawn([process.execPath, "--eval", script], {
       env: {
         ...process.env,
         BUN_CONFIG_REGISTRY: registry.url.href,
         BUN_CONFIG_HTTP_IDLE_TIMEOUT: idleTimeout,
         BUN_INSTALL_CACHE_DIR: join(scratch, "bun-cache"),
+        // Bun reads the lowercase name first, so an inherited value would win over NO_PROXY.
+        no_proxy: "127.0.0.1",
         NO_PROXY: "127.0.0.1",
       },
       stdout: "pipe",
@@ -72,8 +75,12 @@ async function provisionFromLoopback({
       new Response(child.stderr).text(),
     ]);
     const code = await child.exited;
+    // An installer that outlived the provisioner still holds the pipes. Without a registry its
+    // download fails, so it exits and the pipes close.
+    await registry.stop(true);
     const [stdout, stderr] = await output;
-    return { code, stdout, stderr, requests, staged: await readdir(tools) };
+    const signal = child.signalCode;
+    return { code, signal, stdout, stderr, requests, staged: await readdir(tools) };
   } finally {
     await registry?.stop(true);
     await rm(scratch, { recursive: true, force: true });
@@ -138,7 +145,7 @@ test(
   HANG_CAP,
 );
 
-test(
+test.concurrent(
   "a translator download that stops sending is dropped and retried",
   async () => {
     const result = await provisionFromLoopback({
@@ -154,7 +161,7 @@ test(
   HANG_CAP,
 );
 
-test(
+test.concurrent(
   "an explicit Bun idle timeout outlasts the translator's default",
   async () => {
     // Longer than the default drops a silent connection after, shorter than the explicit value.
@@ -172,7 +179,7 @@ test(
   HANG_CAP,
 );
 
-test(
+test.concurrent(
   "an expired provisioning deadline removes the staged install before its process exits",
   async () => {
     // An explicit long idle timeout leaves the deadline as the only thing that can end this.
@@ -182,9 +189,26 @@ test(
       answer: silent,
     });
     expect(result.requests).toEqual([TARBALL]);
-    expect(result.stdout).toContain("deadline expired");
+    expect(result.stdout).toContain("aborted by deadline");
     expect(result.code).not.toBe(0);
     expect(result.staged).toEqual([]);
+  },
+  HANG_CAP,
+);
+
+test.concurrent(
+  "a provisioner killed during a stalled download does not hang the cleanup",
+  async () => {
+    // The installer survives the kill, waiting on a download that only the registry can end.
+    const result = await provisionFromLoopback({
+      idleTimeout: "200",
+      answer: (_attempt, provisioner) => {
+        provisioner.kill("SIGKILL");
+        return silent();
+      },
+    });
+    expect(result.signal).toBe("SIGKILL");
+    expect(result.requests[0]).toBe(TARBALL);
   },
   HANG_CAP,
 );
