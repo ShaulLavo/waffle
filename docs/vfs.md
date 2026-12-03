@@ -64,6 +64,26 @@ doorbell and waits with `Atomics.wait` until the reply lands. Larger reads and w
 The page's own calls, such as `runtime.filesystem.writeFile`, go to the same worker as
 asynchronous messages.
 
+## Unit tests without a browser
+
+`@waffle-os/runtime/testing/filesystem` runs the same engine and drivers in-process, so Bun and
+Node unit tests get real rooted filesystems, errno codes included, with no browser or Worker.
+
+```ts
+import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
+
+const fs = await createTestFilesystem({ storage: "disk" });
+const project = await fs.root("/");
+await project.mkdir("src");
+await project.mkdir("src").catch((error) => error.errno); // 17 (EEXIST)
+await fs.dispose();
+```
+
+`root`, `sync` and `reconcile` match `runtime.filesystem`. `storage: "memory"`, the default, mounts
+tmpfs at `/` with a 64 MiB budget you can change with `maxBytes`. `storage: "disk"` mounts diskfs
+over an in-memory disk, the format IndexedDB and OPFS workspaces use, so `durability: "durable"`
+publications return receipts. The runtime and the kernel worker never import this module.
+
 ## Virtual `/etc/machine-id`
 
 A memory root gets a random machine ID for the runtime's lifetime. Set `filesystem.machineId` to
