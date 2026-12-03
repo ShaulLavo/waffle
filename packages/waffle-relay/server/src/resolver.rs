@@ -1,8 +1,8 @@
 //! The resolver contract.
 //!
-//! - A and AAAA are looked up together with hickory's standard lookup, under one deadline for the
-//!   whole resolution of an open. A reply that holds only a CNAME is followed with another query
-//!   for its target, under the same deadline.
+//! - A and AAAA are looked up together, under one deadline for the whole resolution of an open. A
+//!   reply that holds only a CNAME is followed with another question for its target, at most
+//!   eight times, under the same deadline.
 //! - "No records" (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family
 //!   (a server failure, a refusal, the resolver's own timeout, a malformed reply, or a reply that
 //!   is not NOERROR) fails closed as `dns-failed`. Both families empty is a DNS denial.
@@ -17,9 +17,10 @@
 //!
 //! The native resolver reads the hosts file, then asks the system nameservers (or `tcp.resolver`)
 //! in order, as [`Retry`] describes, following resolv.conf(5) for `timeout`, `attempts` and
-//! `edns0`. One attempt at one nameserver gets one `timeout` for everything hickory does in it:
-//! the UDP query, the TCP retry after a truncated reply, a reconnect, and the query for a CNAME's
-//! target. When it runs out, the next nameserver is asked. It applies no search domains, because grant keys are exact names, and keeps no cache
+//! `edns0`. Each question (the name, then each CNAME target) is asked on its own: one query to one
+//! nameserver gets one `timeout` for everything hickory's exchange does for it, the UDP query, the
+//! TCP retry after a truncated reply and a reconnect. When it runs out, that question goes to the
+//! next nameserver. It applies no search domains, because grant keys are exact names, and keeps no cache
 //! across opens. The open's deadline bounds the whole resolution and wins over any retry.
 
 use std::future::Future;
@@ -27,18 +28,18 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig,
+    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig, ResolverOpts,
 };
-use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::udp::UdpClientStream;
-use hickory_resolver::net::xfer::DnsExchange;
+use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::op::{Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, Record, RecordType};
+use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, ResponseCode};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
-use hickory_resolver::{ConnectionProvider, Hosts, PoolContext, Resolver};
+use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
 use tokio::time::Instant;
 
 use crate::address::is_public;
@@ -135,18 +136,24 @@ impl Retry {
 }
 
 /// The hosts file, then the nameservers in order, one query at a time, with no search list and no
-/// cache. Each nameserver has its own hickory resolver, so hickory's standard lookup (CNAME chase,
-/// TCP retry of a truncated reply, response validation) runs against one server at a time; the
-/// order and the attempts are this resolver's, because hickory's server pool bounds a whole round
-/// of servers by one timeout.
+/// cache. Each nameserver has its own hickory pool, so hickory's standard exchange (UDP, the TCP
+/// retry of a truncated reply, response validation) runs against one server at a time. The order,
+/// the attempts, each query's deadline and the CNAME chase are this resolver's: hickory's pool
+/// checks its deadline only before it starts a round, so a TCP retry could outlast it, and its
+/// caching client's chase would put a whole chain under one query's budget.
 pub struct SystemResolver {
-    /// One resolver per nameserver, in order.
-    servers: Vec<Resolver<OneQuery>>,
-    /// One attempt's budget at one nameserver.
+    /// One pool per nameserver, in order.
+    servers: Vec<NameServerPool<OneQuery>>,
+    /// The request options hickory's resolver would send: recursion and `edns0`.
+    request: DnsRequestOptions,
+    /// One query's budget at one nameserver.
     timeout: Duration,
     attempts: u32,
     hosts: Hosts,
 }
+
+/// hickory's limit on the CNAME hops it follows.
+const MAX_CHAIN: usize = 8;
 
 impl SystemResolver {
     /// `nameservers` replaces the system list and its options when non-empty.
@@ -170,12 +177,22 @@ impl SystemResolver {
         retry: Retry,
         edns0: bool,
     ) -> Result<SystemResolver, String> {
+        let options = options(retry.timeout, edns0);
+        let mut request = DnsRequestOptions::default();
+        request.recursion_desired = options.recursion_desired;
+        request.use_edns = options.edns0;
+        request.edns_payload_len = options.edns_payload_len;
+        let tls = TlsConfig::new().map_err(|error| format!("resolver: {error}"))?;
+        let cx = std::sync::Arc::new(PoolContext::new(options, tls));
         let servers = servers
             .iter()
-            .map(|&server| single(server, retry.timeout, edns0))
-            .collect::<Result<_, _>>()?;
+            .map(|&server| {
+                NameServerPool::from_config([config(server)], cx.clone(), OneQuery::default())
+            })
+            .collect();
         Ok(SystemResolver {
             servers,
+            request,
             timeout: retry.timeout,
             attempts: retry.attempts,
             hosts: Hosts::from_system().unwrap_or_default(),
@@ -183,32 +200,25 @@ impl SystemResolver {
     }
 }
 
-/// A hickory resolver for one nameserver that sends each query once and gives it `timeout`.
-fn single(
-    server: SocketAddr,
-    timeout: Duration,
-    edns0: bool,
-) -> Result<Resolver<OneQuery>, String> {
+/// One nameserver over UDP, with TCP for truncated replies. Its negative answers are trusted, as
+/// the system resolver trusts them.
+fn config(server: SocketAddr) -> NameServerConfig {
     let mut udp = ConnectionConfig::udp();
     udp.port = server.port();
     let mut tcp = ConnectionConfig::tcp();
     tcp.port = server.port();
-    let config = NameServerConfig::new(server.ip(), true, vec![udp, tcp]);
-    let mut builder = Resolver::builder_with_config(
-        ResolverConfig::from_name_servers(vec![config]),
-        OneQuery::default(),
-    );
-    let options = builder.options_mut();
+    NameServerConfig::new(server.ip(), true, vec![udp, tcp])
+}
+
+/// hickory's options for one exchange: `timeout` for each connection and request, no retries,
+/// and `edns0` as configured.
+fn options(timeout: Duration, edns0: bool) -> ResolverOpts {
+    let mut options = ResolverOpts::default();
     options.timeout = timeout;
-    // No retries inside hickory: `SystemResolver::lookup` owns the attempts.
     options.attempts = 0;
     options.edns0 = edns0;
     options.cache_size = 0;
-    options.ndots = 0;
-    options.use_hosts_file = ResolveHosts::Never;
-    builder
-        .build()
-        .map_err(|error| format!("resolver: {error}"))
+    options
 }
 
 /// One address per configured nameserver, in file order. hickory lists a UDP and a TCP connection
@@ -260,9 +270,11 @@ impl ConnectionProvider for OneQuery {
     }
 }
 
-/// What one lookup against one nameserver decided.
+/// What one query to one nameserver decided.
 enum Step {
     Done(Answer),
+    /// The reply holds only a CNAME chain for the question, ending at this name: ask it next.
+    Alias(Name),
     /// The nameserver failed (no reply in time, SERVFAIL, NOTIMP, REFUSED or a transport error):
     /// try the next one.
     Next,
@@ -282,36 +294,89 @@ impl Resolve for SystemResolver {
         if let Some(lookup) = self.hosts.lookup_static_host(&query) {
             return Answer::Complete(addresses(lookup.answers(), record_type));
         }
-        for _ in 0..self.attempts {
-            for server in &self.servers {
-                let attempt = server.lookup(name.clone(), record_type);
-                let step = match tokio::time::timeout(self.timeout, attempt).await {
-                    Ok(result) => decide(result, record_type),
-                    Err(_) => Step::Next,
-                };
-                if let Step::Done(answer) = step {
-                    return answer;
-                }
+        let mut question = name;
+        for _ in 0..=MAX_CHAIN {
+            match self.ask(&question, record_type).await {
+                Step::Alias(target) => question = target,
+                Step::Done(answer) => return answer,
+                Step::Next => return Answer::Incomplete,
             }
         }
+        // A longer chain, or a loop, fails closed.
         Answer::Incomplete
     }
 }
 
-/// A NOERROR lookup counts, and NXDOMAIN or NODATA is a definitive empty family. SERVFAIL, NOTIMP
-/// and REFUSED move to the next nameserver, as the system resolver does, and so do a timeout and
-/// a transport error; any other code fails the lookup.
-fn decide(result: Result<Lookup, NetError>, record_type: RecordType) -> Step {
-    let lookup = match result {
-        Ok(lookup) => lookup,
-        Err(error) => return failed(&error),
-    };
-    match lookup.message().metadata.response_code {
-        ResponseCode::NoError => {
-            Step::Done(Answer::Complete(addresses(lookup.answers(), record_type)))
+impl SystemResolver {
+    /// One question: each attempt asks each nameserver in order until one answers.
+    async fn ask(&self, question: &Name, record_type: RecordType) -> Step {
+        for _ in 0..self.attempts {
+            for server in &self.servers {
+                let step = self.query(server, question, record_type).await;
+                if !matches!(step, Step::Next) {
+                    return step;
+                }
+            }
         }
-        code => coded(code),
+        Step::Next
     }
+
+    /// One query to one nameserver within `timeout`, whatever its exchange does: the UDP query,
+    /// the TCP retry after a truncated reply, a reconnect. A reply that is ready at the deadline
+    /// is late, because a timer and a ready result can be polled in either order.
+    async fn query(
+        &self,
+        server: &NameServerPool<OneQuery>,
+        question: &Name,
+        record_type: RecordType,
+    ) -> Step {
+        let deadline = Instant::now() + self.timeout;
+        let query = Query::query(question.clone(), record_type);
+        let mut replies = server.lookup(query, self.request.clone());
+        let reply = tokio::time::timeout_at(deadline, replies.next()).await;
+        if Instant::now() >= deadline {
+            return Step::Next;
+        }
+        match reply {
+            Ok(Some(Ok(response))) => decide(&response, question, record_type),
+            Ok(Some(Err(error))) => failed(&error),
+            Ok(None) | Err(_) => Step::Next,
+        }
+    }
+}
+
+/// A NOERROR reply's addresses of `record_type`; failing those, the CNAME chain it holds for the
+/// question; failing that, no records.
+fn decide(response: &DnsResponse, question: &Name, record_type: RecordType) -> Step {
+    let code = response.metadata.response_code;
+    if code != ResponseCode::NoError {
+        return coded(code);
+    }
+    let found = addresses(&response.answers, record_type);
+    if !found.is_empty() {
+        return Step::Done(Answer::Complete(found));
+    }
+    match chain_end(&response.answers, question) {
+        Some(target) => Step::Alias(target),
+        None => Step::Done(Answer::Complete(Vec::new())),
+    }
+}
+
+/// Where the CNAME records for `question` lead, when there are any. Each record is followed at
+/// most once, so a loop ends.
+fn chain_end(records: &[Record], question: &Name) -> Option<Name> {
+    let mut name = question.clone();
+    for _ in 0..records.len() {
+        let next = records.iter().find_map(|record| match &record.data {
+            RData::CNAME(target) if record.name == name => Some(target.0.clone()),
+            _ => None,
+        });
+        let Some(target) = next else {
+            break;
+        };
+        name = target;
+    }
+    (name != *question).then_some(name)
 }
 
 fn failed(error: &NetError) -> Step {

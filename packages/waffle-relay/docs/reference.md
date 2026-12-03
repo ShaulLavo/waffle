@@ -219,9 +219,10 @@ resolver's own timeout, a malformed reply or another response code) fails the op
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
 After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
 one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
-after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. The `timeout`
-covers everything one attempt at one nameserver does: the UDP query, the TCP retry after a truncated
-reply, and the query for a CNAME's target. With the
+after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. Each question,
+the name and then each CNAME target, is asked on its own: one query to one nameserver gets one
+`timeout`, which also covers the TCP retry after a truncated reply, and a question that runs out of
+it goes to the next nameserver. With the
 system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
 from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
 runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,

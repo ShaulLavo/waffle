@@ -404,6 +404,64 @@ async fn a_cname_only_reply_is_followed_under_the_open_deadline() {
 }
 
 /// Two fixture nameservers, both serving `name`'s zone with the given A replies (AAAA is empty).
+
+#[tokio::test]
+async fn each_question_in_a_cname_chain_has_its_own_query_budget() {
+    // Each reply takes 650 ms: inside the 1 s query timeout on its own, over it for both questions
+    // together. The open's 3 s budget covers the chain.
+    let late = Duration::from_millis(650);
+    let fixture = fixture(zone(&[
+        (
+            "hop.relay.test",
+            Reply::Alias(late, "end.relay.test"),
+            Reply::Alias(late, "end.relay.test"),
+        ),
+        (
+            "end.relay.test",
+            Reply::Slow(late, vec!["8.8.8.8".parse().unwrap()]),
+            Reply::Slow(late, Vec::new()),
+        ),
+    ]))
+    .await;
+    let relay = relay_on(resolver(&[&fixture], 1), &["hop.relay.test"], 3_000);
+    assert_eq!(
+        open(&relay, "hop.relay.test").await,
+        Ok("8.8.8.8:5432".into())
+    );
+    // Two questions, two families, one query each.
+    assert_eq!(count(&fixture), 4);
+}
+
+#[tokio::test]
+async fn a_cname_target_fails_over_to_the_next_nameserver_on_its_own() {
+    // The first server answers the alias but never the target; the second knows only the target.
+    // The target question times out on the first server and goes to the second.
+    let first = fixture(zone(&[
+        (
+            "split.relay.test",
+            Reply::Alias(Duration::ZERO, "far.relay.test"),
+            Reply::Alias(Duration::ZERO, "far.relay.test"),
+        ),
+        ("far.relay.test", Reply::Silent, Reply::Silent),
+    ]))
+    .await;
+    let second = fixture(zone(&[("far.relay.test", ips(&["8.8.4.4"]), ips(&[]))])).await;
+    let relay = relay_on(
+        resolver(&[&first, &second], 1),
+        &["split.relay.test"],
+        3_000,
+    );
+    assert_eq!(
+        open(&relay, "split.relay.test").await,
+        Ok("8.8.4.4:5432".into())
+    );
+    let asked = second.queries.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|(name, _)| name == "far.relay.test."),
+        "the second server heard only the target: {asked:?}"
+    );
+}
+
 async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
     let one = fixture(zone(&[(name, first.clone(), first_family(&first))])).await;
     let two = fixture(zone(&[(name, second.clone(), first_family(&second))])).await;
