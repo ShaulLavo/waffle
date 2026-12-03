@@ -3,7 +3,15 @@ import type { Backend, Workload, WorkloadSample } from "./page.ts";
 /** Which arm a record came from: `base` is the `--base` checkout, `head` this one. */
 export type ArmName = "base" | "head";
 
+/**
+ * `isolated` cells each ran in a fresh profile and gate comparisons. `mixed` cells come from one
+ * profile running every workload back to back, the way a user session does; they are reported but
+ * not gated, because storage-engine state left by earlier workloads moves them.
+ */
+export type Sequence = "isolated" | "mixed";
+
 export interface RunRecord extends WorkloadSample {
+  readonly sequence: Sequence;
   readonly arm: ArmName;
   readonly browser: string;
   readonly backend: Backend;
@@ -21,6 +29,7 @@ export function geomean(values: readonly number[]): number {
 }
 
 export interface Cell {
+  readonly sequence: Sequence;
   readonly browser: string;
   readonly backend: Backend;
   readonly workload: Workload;
@@ -36,6 +45,10 @@ export interface Cell {
   readonly spread?: readonly [number, number];
 }
 
+function cellKey(record: RunRecord): string {
+  return `${record.sequence}/${record.browser}/${record.backend}/${record.workload}`;
+}
+
 function phaseMedians(records: readonly RunRecord[]): Record<string, number> | undefined {
   const names = Object.keys(records[0]?.phases ?? {});
   if (names.length === 0) return undefined;
@@ -47,7 +60,7 @@ function phaseMedians(records: readonly RunRecord[]): Record<string, number> | u
 export function summarize(records: readonly RunRecord[]): Cell[] {
   const keys = new Map<string, RunRecord[]>();
   for (const record of records) {
-    const key = `${record.browser}/${record.backend}/${record.workload}`;
+    const key = cellKey(record);
     keys.set(key, (keys.get(key) ?? []).concat(record));
   }
   return Array.from(keys.values(), (group) => {
@@ -72,6 +85,7 @@ export function summarize(records: readonly RunRecord[]): Cell[] {
       return paired ? [head.ms / paired.ms] : [];
     });
     return {
+      sequence: first.sequence,
       browser: first.browser,
       backend: first.backend,
       workload: first.workload,
@@ -93,7 +107,7 @@ export function summarize(records: readonly RunRecord[]): Cell[] {
 export function assertSameWork(records: readonly RunRecord[]): void {
   const seen = new Map<string, RunRecord>();
   for (const record of records) {
-    const key = `${record.browser}/${record.backend}/${record.workload}`;
+    const key = cellKey(record);
     const first = seen.get(key);
     if (!first) {
       seen.set(key, record);

@@ -20,7 +20,7 @@ import {
   type Cell,
   type RunRecord,
 } from "./analysis.ts";
-import type { Backend, BenchRequest, WorkloadSample } from "./page.ts";
+import type { Backend, BenchRequest, Session, WorkloadSample } from "./page.ts";
 
 const PACKAGE = resolve(import.meta.dir, "../..");
 const BENCH = import.meta.dir;
@@ -147,7 +147,33 @@ async function runPage(page: Page, request: BenchRequest): Promise<WorkloadSampl
   }, request);
 }
 
-/** One arm's run in a fresh persistent profile on the scratch disk, so storage is real. */
+/**
+ * Each session gets its own profile, so no storage-engine state (IndexedDB's LevelDB files, OPFS)
+ * passes between workloads that the comparison gates. `mixed` keeps the back-to-back sequence.
+ */
+const SESSIONS: readonly Session[] = ["project", "edit", "hot", "save", "mixed"];
+
+/** One session in a fresh persistent profile on the scratch disk, so storage is real. */
+async function runSession(
+  lifecycle: BrowserRunnerLifecycle,
+  origin: string,
+  browser: BrowserName,
+  arm: Arm,
+  request: BenchRequest,
+): Promise<WorkloadSample[]> {
+  const profile = await lifecycle.directory(lifecycle.scratch, "vb-");
+  const context = await lifecycle.persistent(browser, profile);
+  try {
+    const page = context.pages()[0] ?? (await context.newPage());
+    page.setDefaultTimeout(600_000);
+    await page.goto(`${origin}/${arm.name}/`);
+    return await runPage(page, request);
+  } finally {
+    await lifecycle.closeContext(context);
+    await lifecycle.removeDirectory(profile);
+  }
+}
+
 async function runArm(
   lifecycle: BrowserRunnerLifecycle,
   origin: string,
@@ -156,28 +182,28 @@ async function runArm(
   run: number,
   backends: readonly Backend[],
 ): Promise<RunRecord[]> {
-  const profile = await lifecycle.directory(lifecycle.scratch, "vb-");
-  const context = await lifecycle.persistent(browser, profile);
   const records: RunRecord[] = [];
-  try {
-    const page = context.pages()[0] ?? (await context.newPage());
-    page.setDefaultTimeout(600_000);
-    await page.goto(`${origin}/${arm.name}/`);
-    // Alternate backend order between runs, as arms alternate.
-    const order = run % 2 ? backends.toReversed() : backends;
-    for (const backend of order) {
-      const samples = await runPage(page, { backend, tag: `${arm.name}-${run}-${backend}` });
+  // Alternate backend and session order between runs, as arms alternate.
+  const order = run % 2 ? backends.toReversed() : backends;
+  const sessions = run % 2 ? SESSIONS.toReversed() : SESSIONS;
+  for (const backend of order) {
+    for (const session of sessions) {
+      const tag = `${arm.name}-${run}-${backend}-${session}`;
+      const samples = await runSession(lifecycle, origin, browser, arm, { backend, session, tag });
+      const sequence = session === "mixed" ? "mixed" : "isolated";
       for (const sample of samples)
-        records.push({ ...sample, arm: arm.name, browser, backend, run });
+        records.push({ ...sample, sequence, arm: arm.name, browser, backend, run });
     }
-  } finally {
-    await lifecycle.closeContext(context);
-    await lifecycle.removeDirectory(profile);
   }
   return records;
 }
 
-function report(cells: readonly Cell[], arms: readonly Arm[]): Record<string, number> {
+function report(
+  title: string,
+  cells: readonly Cell[],
+  arms: readonly Arm[],
+): Record<string, number> {
+  console.log(`\n${title}\n`);
   const format = (value: number | undefined) => (value === undefined ? "-" : value.toFixed(1));
   const compare = arms.length === 2;
   const header = ["browser", "backend", "workload"].concat(
@@ -240,7 +266,10 @@ async function runBrowser(
     for (const arm of order) {
       const results = await runArm(lifecycle, origin, browser, arm, run, options.backends);
       if (run >= 0) records.push(...results);
-      const line = results.map((r) => `${r.backend}/${r.workload}=${r.ms.toFixed(0)}`);
+      const line = results.map(
+        (r) =>
+          `${r.sequence === "mixed" ? "mixed:" : ""}${r.backend}/${r.workload}=${r.ms.toFixed(0)}`,
+      );
       console.error(`${browser} run ${run} ${arm.name}: ${line.join(" ")}`);
     }
   }
@@ -271,7 +300,16 @@ async function main(): Promise<void> {
   }
   assertSameWork(records);
   const cells = summarize(records);
-  const headline = report(cells, arms);
+  const headline = report(
+    "Isolated workloads (one fresh profile per session; the headline and the gate)",
+    cells.filter((cell) => cell.sequence === "isolated"),
+    arms,
+  );
+  const mixed = report(
+    "Mixed sequence (every workload back to back in one profile; reported, not gated)",
+    cells.filter((cell) => cell.sequence === "mixed"),
+    arms,
+  );
   if (options.json) {
     const environment = {
       versions,
@@ -281,7 +319,7 @@ async function main(): Promise<void> {
     };
     await writeFile(
       options.json,
-      `${JSON.stringify({ arms, options, environment, headline, cells, records }, null, 1)}\n`,
+      `${JSON.stringify({ arms, options, environment, headline, mixed, cells, records }, null, 1)}\n`,
     );
   }
 }
