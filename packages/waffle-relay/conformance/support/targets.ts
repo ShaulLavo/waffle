@@ -262,6 +262,117 @@ export function slowHalfClose(delayMs: number, seed: number, length: number): Ha
 
 const payloadBytes = (seed: number, length: number) => fillPayload(seed, 0, new Uint8Array(length));
 
+// The metered target's process. Node's pause() stops reading the socket, so the kernel buffers
+// fill behind a paused target; each read is at most one 64 KiB libuv chunk.
+const METERED = `
+const net = require("node:net"), crypto = require("node:crypto"), fs = require("node:fs");
+const say = (line) => fs.writeSync(1, line + "\\n");
+const hash = crypto.createHash("sha256");
+let socket, bytes = 0, goal = Infinity, free = false;
+const server = net.createServer({ allowHalfOpen: true, noDelay: true }, (accepted) => {
+  socket = accepted;
+  socket.pause();
+  socket.on("data", (chunk) => {
+    bytes += chunk.length;
+    hash.update(chunk);
+    if (free || bytes < goal) return;
+    socket.pause();
+    goal = Infinity;
+    say("released " + bytes);
+  });
+  socket.on("end", () => {
+    say("eof " + bytes + " " + hash.digest("hex"));
+    socket.end();
+  });
+  socket.on("error", () => say("reset"));
+});
+server.listen(0, "127.0.0.1", () => say("port " + server.address().port));
+let input = "";
+process.stdin.on("data", (text) => {
+  input += text;
+  for (let end = input.indexOf("\\n"); end >= 0; end = input.indexOf("\\n")) {
+    const command = input.slice(0, end);
+    input = input.slice(end + 1);
+    if (command === "resume") free = true;
+    else goal = bytes + Number(command.slice("release ".length));
+    socket.resume();
+  }
+});
+`;
+
+export interface MeteredTarget {
+  readonly destination: (
+    host: string,
+    port?: number,
+  ) => {
+    host: string;
+    port: number;
+    connect: { host: string; port: number };
+  };
+  /** Reads at least `bytes` more (at most one 64 KiB read past it), then pauses again. */
+  release(bytes: number, ms?: number): Promise<void>;
+  /** Reads freely from now on. */
+  resume(): void;
+  /** What arrived by the relay's FIN. */
+  received(ms?: number): Promise<{ bytes: number; digest: string }>;
+  close(): Promise<void>;
+}
+
+/** A target in its own process that reads only what the row releases. It accepts one connection. */
+export async function meteredTarget(): Promise<MeteredTarget> {
+  refuseLate("child process");
+  const child = spawn("node", ["-e", METERED], { stdio: ["pipe", "pipe", "inherit"] });
+  children.add(child);
+  const lines: string[] = [];
+  let partial = "";
+  let read = 0;
+  child.stdout!.setEncoding("utf8");
+  child.stdout!.on("data", (text: string) => {
+    partial += text;
+    const parts = partial.split("\n");
+    partial = parts.pop()!;
+    lines.push(...parts);
+  });
+  /** The next line (after those already consumed) that starts with `prefix`. */
+  const next = async (prefix: string, ms: number) => {
+    const end = performance.now() + ms;
+    for (;;) {
+      const index = lines.findIndex((line, at) => at >= read && line.startsWith(prefix));
+      if (index >= 0) {
+        read = index + 1;
+        return lines[index]!.slice(prefix.length);
+      }
+      if (performance.now() > end) throw new Error(`metered target: no "${prefix}" in ${ms} ms`);
+      await Bun.sleep(2);
+    }
+  };
+  const port = Number(await next("port ", 10_000));
+  return {
+    destination: (host, destinationPort = 9000) => ({
+      host,
+      port: destinationPort,
+      connect: { host: "127.0.0.1", port },
+    }),
+    async release(bytes, ms = 10_000) {
+      child.stdin!.write(`release ${bytes}\n`);
+      await next("released ", ms);
+    },
+    resume() {
+      child.stdin!.write("resume\n");
+    },
+    async received(ms = 10_000) {
+      const [bytes, digest] = (await next("eof ", ms)).split(" ");
+      return { bytes: Number(bytes), digest: digest! };
+    },
+    async close() {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+      children.delete(child);
+    },
+  };
+}
+
 /**
  * A loopback port that refuses connections: port 1, which nothing listens on and no unprivileged
  * process can bind (ip_unprivileged_port_start is 1024 by default). A released ephemeral port would

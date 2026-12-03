@@ -145,6 +145,8 @@ export class WireStream {
   creditHanded = 0;
   /** Cumulative payload sent. */
   sent = 0;
+  /** Every CREDIT increment the peer sent, in order, with when it arrived. */
+  readonly creditFrames: { readonly bytes: number; readonly at: number }[] = [];
   /** Highest received-but-uncredited count. Never above our advertised window. */
   maxUncredited = 0;
   peerFin = false;
@@ -213,7 +215,9 @@ export class WireStream {
       // Peer-FIN flush: credit every consumed byte at once (S0 clarification).
       this.credit(this.consumed - this.creditHanded);
     } else if (type === 2) {
-      this.sendCredit += data.readUInt32BE(1);
+      const bytes = data.readUInt32BE(1);
+      this.sendCredit += bytes;
+      this.creditFrames.push({ bytes, at: performance.now() });
     }
     this.wake();
   }

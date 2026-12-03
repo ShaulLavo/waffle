@@ -8,7 +8,7 @@ import {
   digestAfterFin,
   echo,
   finFirst,
-  paused,
+  meteredTarget,
   push,
   resetAfterFirstByte,
   silent,
@@ -488,66 +488,103 @@ row(
 
 row(
   "g1.ws.peer-fin-credit-flush-queued",
-  "S0: a FIN behind a full queued window: once the target drains, every byte is credited",
+  "S0: credit crosses the quarter window before FIN; the sub-threshold rest flushes only after the queue behind FIN drains",
   async (context) => {
-    const hold = paused();
-    const destination = await target(hold);
-    const server = await launch({ destinations: [destination.destination(HOST)] });
+    const hold = await meteredTarget();
+    const server = await launch({ destinations: [hold.destination(HOST)] });
     const stream = await opened(await open(server, { host: HOST, port: 9000 }));
     context.carrier(stream.carrier);
     const seed = newSeed();
+    const window = stream.peerWindow;
+    const threshold = Math.ceil(window / 4);
     const step = 65536;
     let sent = 0;
-    let relay = { queued: 0, credited: 0 };
-    // Send until the client's whole window is outstanding at the relay with less than a quarter
-    // window of it uncredited. Bytes the relay has written to the paused target leave the queue,
-    // and their credit waits for the quarter-window threshold or the peer-FIN flush
-    // (docs/reference.md, credit coalescing). The relay may be part-way into a socket write, so
-    // the queue need not hold the exact window; holding back a quarter window or more would be a
-    // credit-accounting fault and time out here.
-    const threshold = Math.ceil(stream.peerWindow / 4);
-    const outstanding = () =>
-      stream.sendCredit === 0 &&
-      sent - relay.credited === stream.peerWindow &&
-      stream.peerWindow - relay.queued < threshold;
-    const deadline = performance.now() + 20_000;
-    while (!outstanding()) {
-      if (performance.now() > deadline)
-        throw new Error(
-          `the relay queued ${relay.queued} of ${stream.peerWindow}, credited ${relay.credited} of ${sent}`,
-        );
+    const send = async (bytes: number) => {
+      await stream.write(payload(seed, bytes, sent));
+      sent += bytes;
+    };
+    // The relay's upload state once nothing is in flight: bytes queued for the target, credit it
+    // has handed over (all of it received here), and consumed bytes it still withholds.
+    const settle = async () => {
+      const end = performance.now() + 10_000;
+      let last = "";
+      for (;;) {
+        const flows = (await server.diagnostics()).flows;
+        const queued = flows.reduce((sum, flow) => sum + flow.toTargetBytes, 0);
+        const credited = flows.reduce((sum, flow) => sum + flow.creditHandedToCarrier, 0);
+        const received = stream.creditFrames.reduce((sum, frame) => sum + frame.bytes, 0);
+        const now = JSON.stringify([queued, credited, received]);
+        if (now === last && credited === received) {
+          return { queued, credited, pending: sent - queued - credited };
+        }
+        if (performance.now() > end) throw new Error(`relay state did not settle: ${now}`);
+        last = now;
+        await Bun.sleep(20);
+      }
+    };
+    // 1. Fill: the target reads nothing until the client's whole window is outstanding.
+    let state = await settle();
+    while (stream.sendCredit > 0 || sent - state.credited !== window) {
       const bytes = Math.min(stream.sendCredit, step);
-      if (bytes > 0) {
-        await stream.write(payload(seed, bytes, sent));
-        sent += bytes;
-      } else await Bun.sleep(5);
-      const flows = (await server.diagnostics()).flows;
-      relay = {
-        queued: flows.reduce((sum, flow) => sum + flow.toTargetBytes, 0),
-        credited: flows.reduce((sum, flow) => sum + flow.creditHandedToCarrier, 0),
-      };
+      if (bytes > 0) await send(bytes);
+      else await hold.release(1);
+      state = await settle();
     }
-    context.evidence("queuedAtFin", relay.queued);
-    context.evidence("uncreditedAtFin", stream.peerWindow - relay.queued);
-    context.evidence("sent", sent);
+    // 2. The target drains the queue and frees a window of room, so each small message the client
+    // sends next is consumed whole. The withheld credit climbs in 8 KiB steps and must be handed
+    // over as soon as it reaches the quarter window, never held past it.
+    while (state.queued > 0) {
+      await hold.release(window);
+      state = await settle();
+    }
+    await hold.release(window);
+    state = await settle();
+    const before = stream.creditFrames.length;
+    const small = 8192;
+    while (stream.creditFrames.length === before) {
+      expect(state.pending).toBeLessThan(threshold);
+      await send(small);
+      state = await settle();
+    }
+    const crossing = stream.creditFrames[before]!.bytes;
+    // 3. Leave a small queue behind the coming FIN, with the withheld credit plus the queue under
+    // the threshold, so nothing but the peer-FIN flush can credit the rest once it drains. The
+    // margin covers one in-flight message.
+    const margin = 16384;
+    while (state.queued === 0 || state.pending + state.queued >= threshold - margin) {
+      if (state.queued === 0) await send(Math.min(stream.sendCredit, small));
+      else await hold.release(4096);
+      state = await settle();
+    }
+    const atFin = { ...state, frames: stream.creditFrames.length };
+    context.evidence("crossingCredit", crossing);
+    context.evidence("atFin", { queued: atFin.queued, pending: atFin.pending, sent });
+    expect(crossing).toBeGreaterThanOrEqual(threshold);
+    expect(crossing).toBeLessThan(threshold + small);
+    // 4. FIN behind the queue, then the target drains it: one sub-threshold flush of everything
+    // withheld, before the close.
     stream.fin();
     hold.resume();
     await stream.until(
-      () => stream.sendCredit === stream.peerWindow,
+      () => stream.sendCredit === window,
       10_000,
       "peer-FIN credit flush after the queue drains",
     );
-    expect((await stream.close()).code).toBe(1000);
-    await expectClean(server, [destination]);
-    const delivered = destination.accepted[0]!;
-    expect({ bytes: delivered.bytes, eof: delivered.eof, digest: delivered.digest }).toEqual({
-      bytes: sent,
-      eof: true,
-      digest: payloadDigest(seed, sent),
-    });
+    const closed = await stream.close();
+    expect(closed.code).toBe(1000);
+    const flushed = stream.creditFrames.slice(atFin.frames);
+    context.evidence(
+      "afterFin",
+      flushed.map((frame) => frame.bytes),
+    );
+    expect(flushed.map((frame) => frame.bytes)).toEqual([atFin.pending + atFin.queued]);
+    expect(flushed[0]!.at).toBeLessThan(closed.at);
+    expect(await hold.received()).toEqual({ bytes: sent, digest: payloadDigest(seed, sent) });
+    await expectClean(server);
     await server.stop();
+    await hold.close();
   },
-  45_000,
+  60_000,
 );
 
 row(
