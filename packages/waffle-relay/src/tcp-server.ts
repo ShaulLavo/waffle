@@ -198,10 +198,11 @@ export function createTcpRelay(
       if (closing) return closing;
       revoke();
       webtransport?.revoke();
+      const carried = webtransport?.close() ?? Promise.resolve();
       const joined = Promise.all(
         Array.from(streams, (stream) => stream.done).concat(
           Array.from(denials),
-          webtransport?.close() ?? Promise.resolve(),
+          carried,
           new Promise<void>((resolve) => wss.close(() => resolve())),
         ),
       );
@@ -211,7 +212,9 @@ export function createTcpRelay(
           () => {
             closed = true;
           },
-          (error: unknown) => {
+          async (error: unknown) => {
+            // The carrier's attempt holds this deadline too. This one ends only when it has.
+            await carried.catch(() => {});
             closing = undefined;
             budget = undefined;
             throw error;

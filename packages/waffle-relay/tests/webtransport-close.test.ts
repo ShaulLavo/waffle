@@ -19,8 +19,8 @@ const defer: Record<When, (run: () => void) => void> = {
 function fixture(
   options: {
     report?: (state: string, generation: number) => void;
-    /** Sees the abort signal of each certificate generation. */
-    generating?: (signal: AbortSignal) => void;
+    /** Sees each certificate generation start, and can hold it. */
+    generating?: (signal: AbortSignal) => void | Promise<void>;
     /** How many times each endpoint's stop rejects before it succeeds. */
     stopFailures?: number;
   } = {},
@@ -36,7 +36,7 @@ function fixture(
       rotationMs: 1000,
       hashMode: true,
       certificate: async (signal) => {
-        options.generating?.(signal);
+        await options.generating?.(signal);
         return {
           cert: "fixture",
           key: "fixture",
@@ -85,6 +85,10 @@ function fixture(
   return {
     owner,
     running,
+    /** Moves the deadline clock forward. */
+    spend(ms: number) {
+      elapsed += ms;
+    },
     /** Leaves the next deadline to be created 50 ms of its time. */
     expireNextDeadline() {
       spendAfterRead = 11_950;
@@ -276,4 +280,25 @@ test("close() reentered from the rotation's abort signal joins the same attempt"
   expect(reentered).toBe(closing);
   await closing;
   expect(states.filter((state) => state === "closed")).toHaveLength(1);
+});
+
+test("an immediate retry after a timeout during a rotation gets a new deadline", async () => {
+  const held = Promise.withResolvers<void>();
+  let generations = 0;
+  const run = fixture({ generating: () => (++generations === 2 ? held.promise : undefined) });
+  const relay = relayServer(run, () => run.owner.close());
+  await run.owner.ready;
+  run.expireNextDeadline();
+  run.rotate();
+  // Retry from the rejection itself, with the first deadline spent however its timer rounded.
+  await relay.close().then(
+    () => expect.unreachable("the held rotation should outlast the first deadline"),
+    async (error: Error) => {
+      expect(error.message).toContain("deadline");
+      run.spend(1000);
+      held.resolve();
+      await relay.close();
+    },
+  );
+  expect(run.owner.status()).toMatchObject({ state: "closed", ownedEndpoints: 0 });
 });

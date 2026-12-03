@@ -74,6 +74,18 @@ export function createNodeServer(
       });
     return listener ?? Promise.resolve();
   };
+  // The latest attempt's TCP cleanup, which holds that attempt's deadline until it settles.
+  let tcpCleanup: Promise<unknown> | undefined;
+  const attemptClose = () => {
+    const budget = tcp?.closeBudget();
+    tcp?.revoke();
+    for (const socket of disabledUpgrades) socket.destroy();
+    const stopped = shutdown(relay, server, closeListener);
+    const closed = tcp?.close();
+    tcpCleanup = closed?.catch(() => {});
+    const joined = Promise.all([stopped, closed]);
+    return budget ? budget.cleanup(joined) : joined;
+  };
   return Object.freeze({
     server,
     relay,
@@ -86,11 +98,9 @@ export function createNodeServer(
       if (closing) return closing;
       const completion = Promise.withResolvers<void>();
       closing = completion.promise;
-      const budget = tcp?.closeBudget();
-      tcp?.revoke();
-      for (const socket of disabledUpgrades) socket.destroy();
-      const joined = Promise.all([shutdown(relay, server, closeListener), tcp?.close()]);
-      void (budget ? budget.cleanup(joined) : joined).then(
+      // A retry joins what the failed attempt left, then takes a deadline of its own.
+      const attempt = tcpCleanup ? tcpCleanup.then(attemptClose) : attemptClose();
+      void attempt.then(
         () => completion.resolve(),
         (error: unknown) => {
           closing = undefined;
