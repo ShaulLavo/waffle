@@ -4,7 +4,14 @@ import type { VfsEngine } from "../engine.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { VfsOwnerLostError } from "../transport/lane-layout.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
-import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
+import type {
+  BytePath,
+  CallerContext,
+  DirectoryEntry,
+  EntryVersion,
+  PathStat,
+  UnlinkOptions,
+} from "../types.js";
 
 export interface RuntimeViewScope {
   readonly viewId: string;
@@ -39,7 +46,12 @@ type ViewRequest =
       readonly path: Uint8Array;
       readonly mode?: number;
     }
-  | { readonly id: number; readonly kind: "unlink"; readonly path: Uint8Array }
+  | {
+      readonly id: number;
+      readonly kind: "unlink";
+      readonly path: Uint8Array;
+      readonly options?: UnlinkOptions;
+    }
   | {
       readonly id: number;
       readonly kind: "writeFile";
@@ -284,7 +296,7 @@ export class RuntimeViewHost {
         return true;
       case "unlink":
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
-        return rooted.unlink(req.path);
+        return rooted.unlink(req.path, req.options);
       case "writeFile": {
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
         const fd = await rooted.open(req.path, { access: "write", create: true, truncate: true });
@@ -389,8 +401,13 @@ export class RuntimeViewClient {
     }) as Promise<boolean>;
   }
 
-  unlink(path: BytePath): Promise<boolean> {
-    return this.call({ id: 0, kind: "unlink", path: encodeBytePath(path) }) as Promise<boolean>;
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean> {
+    return this.call({
+      id: 0,
+      kind: "unlink",
+      path: encodeBytePath(path),
+      ...(options !== undefined ? { options } : {}),
+    }) as Promise<boolean>;
   }
 
   writeFile(path: BytePath, bytes: Uint8Array): Promise<boolean> {
