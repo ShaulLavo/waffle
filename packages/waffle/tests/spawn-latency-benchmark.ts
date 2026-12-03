@@ -4,7 +4,8 @@ import { measureSpawnLatency, type SpawnLatencyReport } from "./fixtures/spawn-l
 
 // Guest-spawn latency through the real runtime, broker and Workers. Bun runs the default
 // Workers in-process; browser engines use one cross-origin-isolated page each.
-//   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [bun] [chromium] [firefox]
+// --pgroup spawns each child with POSIX_SPAWN_SETPGROUP into a new group.
+//   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [--pgroup] [bun] [chromium] [firefox]
 const args = process.argv.slice(2);
 function option(name: string, fallback: number): number {
   const index = args.indexOf(name);
@@ -13,10 +14,13 @@ function option(name: string, fallback: number): number {
   if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
   return value;
 }
+const pgroupIndex = args.indexOf("--pgroup");
+const pgroup = pgroupIndex >= 0;
+if (pgroup) args.splice(pgroupIndex, 1);
 const runs = option("--runs", 5);
 const spawns = option("--spawns", 200);
 const targets = args.length ? args : ["bun"];
-const guests = await compileSpawnLatencyGuests(spawns);
+const guests = await compileSpawnLatencyGuests(spawns, pgroup);
 
 function summarize(target: string, reports: readonly SpawnLatencyReport[]) {
   const medians = reports.map((report) => report.spawnMedianUs).sort((a, b) => a - b);
@@ -24,6 +28,7 @@ function summarize(target: string, reports: readonly SpawnLatencyReport[]) {
   console.log(
     JSON.stringify({
       target,
+      pgroup,
       runs,
       spawns,
       spawnMedianUs: medians[Math.floor(medians.length / 2)],

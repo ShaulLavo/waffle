@@ -4,14 +4,22 @@ import wabt from "wabt";
 export const SPAWN_LATENCY_CHILD = "/bin/spawn-latency-true";
 export const SPAWN_LATENCY_PARENT = "/bin/spawn-latency";
 
-const request = JSON.stringify({
-  executable: SPAWN_LATENCY_CHILD,
-  argv: [SPAWN_LATENCY_CHILD],
-  env: {},
-  cwd: "/",
-  job: -1,
-  fds: [],
-});
+/** The child's spawn request; `pgroup` asks for POSIX_SPAWN_SETPGROUP into a new group. */
+function spawnRequest(pgroup: boolean): string {
+  return JSON.stringify(
+    Object.assign(
+      {
+        executable: SPAWN_LATENCY_CHILD,
+        argv: [SPAWN_LATENCY_CHILD],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+      },
+      pgroup ? { pgroup: 0 } : {},
+    ),
+  );
+}
 
 function data(value: string): string {
   return Array.from(
@@ -25,7 +33,7 @@ function data(value: string): string {
  * child's job. For every spawn it records two u64 nanosecond spans, spawn return and spawn to
  * reaped exit, then writes the `count * 16` bytes to stdout.
  */
-function parentWat(count: number): string {
+function parentWat(count: number, request: string): string {
   const results = 4096;
   const pages = Math.ceil((results + count * 16) / 65536) + 1;
   return `(module
@@ -72,6 +80,7 @@ const childWat = `(module (memory (export "memory") 1 1) (func (export "_start")
 
 export async function compileSpawnLatencyGuests(
   count: number,
+  pgroup = false,
 ): Promise<{ parent: Uint8Array<ArrayBuffer>; child: Uint8Array<ArrayBuffer> }> {
   const compiler = await wabt();
   const binary = (name: string, wat: string) => {
@@ -82,5 +91,8 @@ export async function compileSpawnLatencyGuests(
       module.destroy();
     }
   };
-  return { parent: binary("parent", parentWat(count)), child: binary("child", childWat) };
+  return {
+    parent: binary("parent", parentWat(count, spawnRequest(pgroup))),
+    child: binary("child", childWat),
+  };
 }
