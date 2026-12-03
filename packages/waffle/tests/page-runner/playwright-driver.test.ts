@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeResult } from "../../testing/page-runner/result-file.js";
@@ -82,7 +82,12 @@ test("Firefox startup can reject after teardown begins and still release its pro
   const driver = new PlaywrightDriver("firefox", join(root, "host"));
   const entered = Promise.withResolvers<void>();
   const launch = Promise.withResolvers<never>();
-  const launchError = new Error("Firefox startup failed");
+  const launchError = Object.assign(
+    new Error(
+      "launchPersistentContext: Failed to launch firefox because executable doesn't exist at /missing",
+    ),
+    { log: [] },
+  );
   const launcher = spyOn(engines.firefox, "launchPersistentContext").mockImplementation(() => {
     entered.resolve();
     return launch.promise;
@@ -108,6 +113,116 @@ test("Firefox startup can reject after teardown begins and still release its pro
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a launch that never settles leaves its profile and reports unconfirmed cleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "w-hung-"));
+  const driver = new PlaywrightDriver("firefox", join(root, "host"));
+  const entered = Promise.withResolvers<string>();
+  const launch = Promise.withResolvers<never>();
+  const launcher = spyOn(engines.firefox, "launchPersistentContext").mockImplementation(
+    (profile) => {
+      entered.resolve(profile);
+      return launch.promise;
+    },
+  );
+  void driver.start(new AbortController().signal).catch(entered.reject);
+  try {
+    const marker = join(await entered.promise, "keep");
+    await writeFile(marker, "owned");
+    jest.useFakeTimers();
+    const stopping = driver.stop();
+    await Promise.resolve();
+    jest.advanceTimersByTime(10_001);
+    jest.useRealTimers();
+    const result = await Promise.race([stopping, Bun.sleep(0).then(() => undefined)]);
+    if (!result) throw new Error("Teardown is still waiting on the hung launch");
+    expect(result.session.status).toBe("unconfirmed");
+    expect(result.session.detail).toContain("resource creation did not settle during teardown");
+    expect(await readFile(marker, "utf8")).toBe("owned");
+  } finally {
+    jest.useRealTimers();
+    launch.reject(new Error("fault injection finished"));
+    await driver.stop();
+    launcher.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function killFixture(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ESRCH") return;
+    throw error;
+  }
+}
+
+test.skipIf(process.platform === "win32")(
+  "a timed-out Firefox launch retains its profile until the live child exits",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "w-live-"));
+    const executablePath = join(root, "firefox.ts");
+    const pidFile = join(root, "firefox.pid");
+    await writeFile(
+      executablePath,
+      `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.stdout.write("Juggler listening to the pipe\\n");
+setInterval(() => {}, 1000);
+`,
+      { mode: 0o700 },
+    );
+    const nativeLaunch = engines.firefox.launchPersistentContext.bind(engines.firefox);
+    const launched = Promise.withResolvers<string>();
+    const launcher = spyOn(engines.firefox, "launchPersistentContext").mockImplementation(
+      (profile, options) => {
+        launched.resolve(profile);
+        return nativeLaunch(profile, { ...options, executablePath, timeout: 1500 });
+      },
+    );
+    const driver = new PlaywrightDriver("firefox", join(root, "host"));
+    const realKill = process.kill.bind(process);
+    let pid: number | undefined;
+    let releaseSent = false;
+    try {
+      const starting = driver.start(new AbortController().signal);
+      await expect(starting).rejects.toMatchObject({ name: "TimeoutError" });
+      const profile = await launched.promise;
+      const childPid = Number(await readFile(pidFile, "utf8"));
+      pid = childPid;
+      const observed = Promise.withResolvers<void>();
+      const signal = spyOn(process, "kill").mockImplementation((target, name) => {
+        const result = realKill(target, name);
+        if (target === -childPid && name === 0) observed.resolve();
+        return result;
+      });
+      try {
+        const stopping = driver.stop();
+        expect(
+          await Promise.race([
+            observed.promise.then(() => "process alive"),
+            stopping.then(() => "cleanup returned"),
+          ]),
+        ).toBe("process alive");
+        expect(await readdir(profile)).toBeArray();
+        realKill(childPid, "SIGKILL");
+        releaseSent = true;
+        expect((await stopping).session.status).toBe("confirmed");
+        expect((await readdir(root)).toSorted()).toEqual(["firefox.pid", "firefox.ts"]);
+      } finally {
+        signal.mockRestore();
+      }
+    } finally {
+      const childPid = pid ?? Number(await readFile(pidFile, "utf8").catch(() => ""));
+      if (childPid > 1 && !releaseSent) killFixture(childPid);
+      await driver.stop();
+      launcher.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
 
 for (const outcome of ["fulfill", "reject"] as const) {
   test(`raw evaluation survives its bounded timeout and context close until late ${outcome}`, async () => {

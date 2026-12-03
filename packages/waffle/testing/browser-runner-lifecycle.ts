@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright";
 import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
+import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
@@ -113,7 +114,7 @@ export class BrowserRunnerLifecycle {
   }
   constructor(
     timeoutMs = 600_000,
-    private cleanupTimeoutMs = 5000,
+    private cleanupTimeoutMs = 10_000,
     private observeBrowserClose?: ResourceCloseObserver,
     private readonly interruption: "standalone" | "caller" = "standalone",
   ) {
@@ -223,7 +224,7 @@ export class BrowserRunnerLifecycle {
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
-      launchHasDeadline: true,
+      confirmFailedLaunch: confirmPlaywrightLaunchExit,
       observeClose: this.observeBrowserClose,
       creation: engines[name]
         .launch(this.launchOptions())
@@ -242,7 +243,7 @@ export class BrowserRunnerLifecycle {
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
-      launchHasDeadline: true,
+      confirmFailedLaunch: confirmPlaywrightLaunchExit,
       creation: engines[name]
         .launchPersistentContext(profile, {
           ...this.launchOptions(),

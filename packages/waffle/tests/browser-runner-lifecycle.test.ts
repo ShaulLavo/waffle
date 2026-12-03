@@ -147,7 +147,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
         ]);
         if (args) expect(launch.mock.calls[0]?.[1]?.args).not.toBe(args);
       } finally {
-        await lifecycle.close();
+        await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
         launch.mockRestore();
       }
     });
@@ -317,7 +317,7 @@ for (const interruption of ["caller", "standalone"] as const)
         handleSIGHUP: false,
       });
     } finally {
-      await lifecycle.close();
+      await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
       launch.mockRestore();
     }
   });
