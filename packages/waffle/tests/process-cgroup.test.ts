@@ -1,0 +1,265 @@
+import { afterEach, expect, test } from "bun:test";
+import { createRuntime } from "../index.js";
+import { createRing } from "../browser/net/ring.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import { ProcessABI } from "../proc/abi.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
+import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/types.js";
+import { WorkerProcessBroker } from "../proc/worker-broker.js";
+import {
+  createWorkerProcessTransport,
+  WorkerProcessClient,
+  workerProcessState,
+  type WorkerProcessMessage,
+} from "../proc/worker-client.js";
+import { TestVfs } from "./vfs-test-fs.js";
+
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+const codec = {
+  export(): never {
+    throw new Error("unexpected descriptor export");
+  },
+  import(): never {
+    throw new Error("unexpected descriptor import");
+  },
+  discard() {},
+};
+const noFetch = async () => {
+  throw Error("External fetch forbidden");
+};
+
+function fixture() {
+  const registry = new ExecutableRegistry();
+  registry.register("fixture", { module, adapter: "fixture" });
+  const launched = new Map<number, ProcessContext>();
+  const supervisor = new ProcessSupervisor({
+    registry,
+    launch: (context) => {
+      launched.set(context.pid, context);
+      return { terminate() {} };
+    },
+  });
+  cleanups.push(() => supervisor.dispose());
+  const root = supervisor.createRoot();
+  function reserve(parent: number, job: number, cgroup?: unknown) {
+    const spec = {
+      executable: "fixture",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job,
+      fds: [],
+      cgroup,
+    };
+    return supervisor.reserveSpawn(parent, spec as SpawnRequest);
+  }
+  async function spawn(parent: number, job: number, cgroup?: string) {
+    const pid = reserve(parent, job, cgroup);
+    await supervisor.start(pid);
+    return pid;
+  }
+  return { supervisor, root, launched, reserve, spawn };
+}
+function expectErrno(run: () => unknown, errno: number) {
+  try {
+    run();
+  } catch (error) {
+    expect((error as { errno?: unknown }).errno).toBe(errno);
+    return;
+  }
+  throw new Error("expected a process error");
+}
+
+test("every descendant inherits the cgroup across jobs, and members cannot leave it", async () => {
+  const f = fixture();
+  const leader = await f.spawn(f.root, -1, "submission-1");
+  const child = await f.spawn(leader, f.supervisor.get(leader)!.job);
+  const grandchild = await f.spawn(child, f.supervisor.get(child)!.job);
+  const background = await f.spawn(grandchild, -1);
+  const subshell = await f.spawn(grandchild, 0);
+  const explicit = await f.spawn(subshell, 0, "submission-1");
+  for (const pid of [leader, child, grandchild, background, subshell, explicit]) {
+    expect(f.supervisor.get(pid)!.cgroup).toBe("submission-1");
+    expect(f.launched.get(pid)!.cgroup).toBe("submission-1");
+  }
+  const jobs = [leader, background, subshell].map((pid) => f.launched.get(pid)!.job);
+  expect(new Set(jobs).size).toBe(3);
+  expect(f.launched.get(grandchild)!.job).toBe(jobs[0]!);
+  expectErrno(() => f.reserve(grandchild, 0, "elsewhere"), ProcessErrno.PERM);
+  expectErrno(() => f.reserve(leader, -1, "submission-2"), ProcessErrno.PERM);
+  const unrelated = await f.spawn(f.root, -1);
+  expect(f.supervisor.get(f.root)!.cgroup).toBeUndefined();
+  expect(f.launched.get(unrelated)!.cgroup).toBeUndefined();
+  for (const invalid of ["", "x".repeat(257), 7])
+    expectErrno(() => f.reserve(f.root, 0, invalid), ProcessErrno.INVAL);
+});
+
+test("a listener opened by a grandchild reports its cgroup; an unrelated listener does not", async () => {
+  const f = fixture();
+  const leader = await f.spawn(f.root, -1, "submission-1");
+  const child = await f.spawn(leader, -1);
+  const grandchild = await f.spawn(child, 0);
+  const unrelated = await f.spawn(f.root, -1);
+  const runtime = createRuntime({
+    processHost() {
+      throw Error("Networking activated processes");
+    },
+  });
+  cleanups.push(() => runtime.dispose());
+  const network = await runtime.network();
+  for (const [pid, port] of [
+    [grandchild, 32151],
+    [unrelated, 32152],
+  ] as const) {
+    const helper = network.createHelper({
+      ring: createRing(),
+      fetch: noFetch,
+      owner: f.launched.get(pid)!,
+    });
+    const reply = new SharedArrayBuffer(12);
+    helper.handle({
+      type: "tcp-listen",
+      id: port,
+      port,
+      host: "localhost",
+      reply,
+    });
+    expect(Atomics.load(new Int32Array(reply), 1)).toBe(0);
+  }
+  const owners = network.getListenerSnapshot().map(({ owner }) => owner);
+  expect(owners).toEqual([
+    {
+      kind: "process",
+      pid: grandchild,
+      job: f.supervisor.get(grandchild)!.job,
+      cgroup: "submission-1",
+    },
+    { kind: "process", pid: unrelated, job: f.supervisor.get(unrelated)!.job },
+  ]);
+  expect(Object.isFrozen(owners[0])).toBe(true);
+  expect(
+    owners.filter((owner) => owner.kind === "process" && owner.cgroup === "submission-1"),
+  ).toHaveLength(1);
+  expect(() =>
+    network.createHelper({
+      ring: createRing(),
+      fetch: noFetch,
+      owner: { pid: 3, job: 3, cgroup: "", registerRevocation: () => () => {} },
+    }),
+  ).toThrow(/cgroup/);
+});
+
+test("guest exec cannot select a cgroup and guest spawn validates it", () => {
+  const f = fixture();
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+  const fs = new TestVfs();
+  cleanups.push(() => fs.close());
+  const abi = new ProcessABI({
+    processIdentity: f.supervisor.get(f.root)!.processIdentity,
+    memory,
+    fs,
+    descriptors: f.supervisor.get(f.root)!.image.descriptors,
+    service: f.supervisor,
+    pid: f.root,
+    signals: f.supervisor.get(f.root)!,
+  });
+  const write = (value: object) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    new Uint8Array(memory.buffer).set(bytes, 0);
+    return bytes.length;
+  };
+  const base = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] };
+  expect(abi.imports.exec!(0, write({ ...base, cgroup: "escape" }))).toBe(-ProcessErrno.INVAL);
+  expect(abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: 5 }))).toBe(-ProcessErrno.INVAL);
+  const pid = abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: "guest" }));
+  expect(pid).toBeGreaterThan(0);
+  expect(f.supervisor.get(pid)!.cgroup).toBe("guest");
+});
+
+test("worker-spawned descendants carry the cgroup through transport, broker admission and exec", async () => {
+  const f = fixture();
+  const transport = createWorkerProcessTransport({ pid: 900, job: 900 });
+  const state = workerProcessState(transport);
+  f.supervisor.createRoot({
+    pid: state.pid,
+    job: state.job,
+    observation: transport,
+    ...state.signals,
+  });
+  const descriptors = new DescriptorTable();
+  cleanups.push(() => descriptors.dispose());
+  const messages: WorkerProcessMessage[] = [];
+  const post = (message: WorkerProcessMessage) => messages.push(message);
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => f.supervisor,
+    codec,
+  });
+  broker.adoptRoot(transport);
+  cleanups.push(() => broker.dispose());
+  const root = new WorkerProcessClient({
+    transport,
+    descriptors,
+    codec,
+    postMessage: post,
+  });
+  const spec = (job: number, cgroup?: string): SpawnRequest => ({
+    executable: "fixture",
+    argv: [],
+    env: {},
+    cwd: "/",
+    job,
+    fds: [],
+    ...(cgroup === undefined ? {} : { cgroup }),
+  });
+  async function admit(client: WorkerProcessClient, request: SpawnRequest) {
+    const pid = client.spawn(client.pid, request);
+    const notice = messages.shift()!;
+    if (notice.operation !== "spawn") throw new Error("expected spawn notice");
+    await broker.handle(notice, client.pid);
+    await f.supervisor.start(pid);
+    const child = new WorkerProcessClient({
+      transport: notice.transport,
+      descriptors,
+      codec,
+      postMessage: post,
+      prepareExec: () => ({}),
+      registerRevocation: () => () => {},
+    });
+    return { pid, notice, child };
+  }
+  const leader = await admit(root, spec(-1, "submission-1"));
+  const grandchild = await admit(leader.child, spec(0));
+  const background = await admit(grandchild.child, spec(-1));
+  for (const { pid, notice } of [leader, grandchild, background]) {
+    expect(notice.transport.cgroup).toBe("submission-1");
+    if (notice.operation === "spawn") expect(notice.request.cgroup).toBe("submission-1");
+    expect(f.launched.get(pid)!.cgroup).toBe("submission-1");
+  }
+  expectErrno(
+    () => grandchild.child.spawn(grandchild.pid, spec(0, "elsewhere")),
+    ProcessErrno.PERM,
+  );
+  expect(messages).toHaveLength(0);
+  grandchild.child.exec(grandchild.pid, {
+    executable: "fixture",
+    argv: [],
+    env: {},
+    cwd: "/",
+    fds: [],
+  });
+  const exec = messages.shift()!;
+  expect(exec.operation).toBe("exec");
+  if (exec.operation === "exec") expect(exec.transport.cgroup).toBe("submission-1");
+  const forged = root.spawn(root.pid, spec(-1));
+  const notice = messages.shift()!;
+  if (notice.operation !== "spawn") throw new Error("expected spawn notice");
+  await expect(
+    broker.handle({ ...notice, request: { ...notice.request, cgroup: "forged" } }, root.pid),
+  ).rejects.toThrow(/cgroup/);
+  expect(f.supervisor.get(forged)).toBeUndefined();
+});

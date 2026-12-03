@@ -81,6 +81,25 @@ export function snapshotLogicalProcessIdentity(
     throw new ProcessError(ProcessErrno.INVAL, "invalid logical process identity");
   return objectFreeze({ pid, parentPid });
 }
+/** A process-tree label: an opaque, non-empty string of at most 256 UTF-16 units. */
+export function checkedCgroup(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0 || value.length > 256)
+    throw new ProcessError(ProcessErrno.INVAL, "invalid cgroup");
+  return value;
+}
+/**
+ * A child inherits its parent's cgroup. Only a process outside every cgroup may place a
+ * child in one, and a member can never move a child out of its own cgroup.
+ */
+export function inheritedCgroup(
+  parent: string | undefined,
+  requested: unknown,
+): string | undefined {
+  const cgroup = checkedCgroup(requested);
+  if (parent === undefined || cgroup === undefined || cgroup === parent) return parent ?? cgroup;
+  throw new ProcessError(ProcessErrno.PERM, "a cgroup member cannot leave its cgroup");
+}
 export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
   if (value === undefined) return "independent";
   if (job !== 0 && job !== -1)
@@ -112,8 +131,13 @@ export interface SpawnRequest {
   fds: DescriptorBinding[];
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
+  /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
+  cgroup?: string;
 }
-export type ExecRequest = Omit<SpawnRequest, "job" | "jobLifetime" | "worker" | "processKind">;
+export type ExecRequest = Omit<
+  SpawnRequest,
+  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup"
+>;
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {
   return worker !== null && typeof worker === "object" ? { worker: { ...worker } } : {};
@@ -156,6 +180,8 @@ export interface ProcessLifecycle {
   readonly pid: number;
   readonly parentPid: number;
   readonly job: number;
+  /** Inherited process-tree label; absent outside every cgroup. */
+  readonly cgroup?: string;
   readonly request: Readonly<SpawnRequest>;
   readonly descriptors: DescriptorTable;
   /** Wake hint only; signal identity and pending delivery live in signalState. */

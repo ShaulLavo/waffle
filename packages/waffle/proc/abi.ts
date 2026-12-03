@@ -60,6 +60,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedCgroup,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -449,9 +450,10 @@ export class ProcessABI {
         "job" in request ||
         "jobLifetime" in request ||
         "worker" in request ||
-        "processKind" in request
+        "processKind" in request ||
+        "cgroup" in request
       )
-        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job or worker");
+        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
       request = { ...request, job: 0 };
     }
     const object = request as Partial<SpawnRequest> | null;
@@ -483,6 +485,7 @@ export class ProcessABI {
     checkedJobLifetime(object.job!, object.jobLifetime);
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
+    checkedCgroup(object.cgroup);
     return object as SpawnRequest;
   }
   private exec(ptr: number, length: number): number {
