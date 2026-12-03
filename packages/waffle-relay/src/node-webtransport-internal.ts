@@ -272,7 +272,10 @@ class NativeEndpoint implements ManagedEndpoint {
       session.closed,
     );
     this.streams.add(connection);
-    void connection.settled.then(() => this.streams.delete(connection));
+    void connection.done.then(
+      () => this.streams.delete(connection),
+      () => {},
+    );
   }
   private async drainUnsupported(session: WebTransportSession): Promise<void> {
     const reader = session.incomingUnidirectionalStreams.getReader();

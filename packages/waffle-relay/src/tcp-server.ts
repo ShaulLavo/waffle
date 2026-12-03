@@ -105,7 +105,10 @@ export function createTcpRelay(
           socket.removeListener("close", release);
           const stream = new ServerTcpStream(ws, policy, admissions, release);
           streams.add(stream);
-          void stream.settled.then(() => streams.delete(stream));
+          void stream.done.then(
+            () => streams.delete(stream),
+            () => {},
+          );
         });
       } catch (error) {
         rejectUpgrade(socket, error instanceof TcpFailure && error.code === "limit" ? 429 : 403);
