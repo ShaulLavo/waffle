@@ -81,18 +81,20 @@ struct Running {
 }
 
 impl Running {
+    /// The child is owned before the ready line is awaited, so a startup failure still reaps it.
     fn start(command: &mut Command) -> Running {
         let mut child = command.spawn().unwrap();
         let lines = forward(child.stdout.take().unwrap());
         let stderr = forward(child.stderr.take().unwrap());
-        let ready = next_event(&lines);
-        assert_eq!(ready["event"], "ready", "{ready}");
-        Running {
+        let mut running = Running {
             child,
             lines,
             stderr,
-            ready,
-        }
+            ready: Value::Null,
+        };
+        running.ready = next_event(&running.lines);
+        assert_eq!(running.ready["event"], "ready", "{}", running.ready);
+        running
     }
 
     fn port(&self, field: &str) -> u16 {
@@ -146,19 +148,31 @@ fn wait_capped(child: &mut Child) -> ExitStatus {
     }
 }
 
+/// A child killed and reaped when dropped, so a failed assertion never leaks it.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs a command that must fail at startup; returns its stderr.
 fn startup_failure(command: &mut Command) -> String {
-    let mut child = command.spawn().unwrap();
-    let status = wait_capped(&mut child);
+    let mut child = Reaped(command.spawn().unwrap());
+    let status = wait_capped(&mut child.0);
     let mut stdout = String::new();
     let mut stderr = String::new();
     child
+        .0
         .stdout
         .take()
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
     child
+        .0
         .stderr
         .take()
         .unwrap()
@@ -490,6 +504,19 @@ fn leases_bound_idle_peers_and_the_header_deadline_releases_them() {
         let _ = stream.read_to_end(&mut rest);
     }
     assert_eq!(get(port, "/healthz").0, 200);
+}
+
+#[test]
+fn development_scopes_that_do_not_fit_one_token_exit_before_readiness() {
+    let destinations: Vec<String> = (0..129)
+        .map(|index| format!("db{index}.example,5432,127.0.0.1,5432"))
+        .collect();
+    let mut args = vec!["serve", "--dev", "--port", "0"];
+    for destination in &destinations {
+        args.extend(["--destination", destination.as_str()]);
+    }
+    let stderr = startup_failure(&mut relay(&args, &[]));
+    assert!(stderr.contains("--destination"), "{stderr}");
 }
 
 #[test]

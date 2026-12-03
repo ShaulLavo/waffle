@@ -31,9 +31,13 @@ pub struct ServeConfig {
     /// Empty means the system nameservers.
     pub nameservers: Vec<SocketAddr>,
     pub webtransport: Option<WebTransport>,
-    /// Development mode prints a short-lived token for its destinations at startup.
-    pub dev: bool,
+    /// Development mode's short-lived token for every destination, minted and accepted by the
+    /// verifier before the relay binds. Printed to stderr after the ready line.
+    pub dev_token: Option<String>,
 }
+
+/// How long the development token lasts.
+pub const DEV_TOKEN_SECONDS: i64 = 3600;
 
 /// Reads the environment. A seam so tests never mutate the process environment.
 pub trait Environment {
@@ -187,7 +191,7 @@ pub fn load(path: &Path, env: &dyn Environment) -> Result<ServeConfig, String> {
         policy,
         nameservers,
         webtransport,
-        dev: false,
+        dev_token: None,
     })
 }
 

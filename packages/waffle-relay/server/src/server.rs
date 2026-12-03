@@ -8,7 +8,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -21,11 +21,10 @@ use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::admission::{Admissions, Leases};
-use crate::config::ServeConfig;
+use crate::config::{DEV_TOKEN_SECONDS, ServeConfig};
 use crate::log::{Endpoint, Event, Logger};
 use crate::policy::Policy;
 use crate::resolver::SystemResolver;
-use crate::token;
 
 /// Relay-listener leases beyond `maxConnections`: room for health checks and refused upgrades
 /// while every stream slot is in use.
@@ -36,7 +35,6 @@ pub const DIAGNOSTICS_LEASES: usize = 4;
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// How long shutdown waits for in-flight connections.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const DEV_TOKEN_SECONDS: i64 = 3600;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// State shared by every listener.
@@ -103,8 +101,10 @@ where
         listen: listen.into(),
         diagnostics: diagnostics_address.map(Endpoint::from),
     });
-    if config.dev {
-        print_dev_token(&relay.policy);
+    if let Some(minted) = &config.dev_token {
+        eprintln!(
+            "Development token, expires in {DEV_TOKEN_SECONDS} seconds. Do not copy into logs or guest state.\n{minted}"
+        );
     }
     let graceful = GracefulShutdown::new();
     let diagnostics_leases = Leases::new(DIAGNOSTICS_LEASES);
@@ -229,25 +229,4 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response
-}
-
-/// Development mode prints one short-lived token for every configured destination to stderr,
-/// never to the structured log.
-fn print_dev_token(policy: &Policy) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default();
-    let scope: Vec<_> = policy.destinations.keys().collect();
-    let claims = json!({
-        "exp": now + DEV_TOKEN_SECONDS,
-        "sub": "local-development",
-        "dst": scope,
-    });
-    let Ok(minted) = token::mint(&policy.key, &claims, now) else {
-        return;
-    };
-    eprintln!(
-        "Development token, expires in {DEV_TOKEN_SECONDS} seconds. Do not copy into logs or guest state.\n{minted}"
-    );
 }
