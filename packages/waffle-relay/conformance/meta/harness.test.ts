@@ -2,7 +2,7 @@
 // or records no carrier fails, and teardown still stops its server and removes its scratch.
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
@@ -67,33 +67,69 @@ for (const name of ["falsy-throw", "falsy-teardown"])
     expect(output).toContain("rejected with");
   }, 150_000);
 
-test("cleanup and servers from a body that resumes after its deadline belong to its own row", () => {
-  const marker = join(mkdtempSync(join(scratchRoot(), "relay-conformance-marker-")), "marker");
+/** A marker file a control's cleanup writes, and its removal. */
+function marker() {
+  const path = join(mkdtempSync(join(scratchRoot(), "relay-conformance-marker-")), "marker");
+  return {
+    path,
+    read: () => (existsSync(path) ? readFileSync(path, "utf8") : undefined),
+    remove: () => rmSync(join(path, ".."), { recursive: true, force: true }),
+  };
+}
+
+const outcomes = (all: { row: string; outcome: string }[]) =>
+  all.map((entry) => [entry.row, entry.outcome]);
+
+test("a cleanup that throws synchronously fails the row, and the rest of teardown still runs", () => {
+  const ran = marker();
   try {
-    const { status, all, left } = control("late-resume", { CONTROL_MARKER: marker });
+    const { status, all, output } = control("sync-throw-teardown", { CONTROL_MARKER: ran.path });
     expect(status).not.toBe(0);
-    const outcomes = all.map((entry: { row: string; outcome: string; late?: string }) => [
-      entry.row,
-      entry.outcome,
-      entry.late ?? null,
-    ]);
-    // The first row fails at its deadline and again for each late creation; the next row passes.
-    expect(outcomes).toContainEqual(["control.late-first", "fail", null]);
-    expect(outcomes).toContainEqual([
-      "control.late-first",
-      "fail",
-      "cleanup registered after the row ended",
-    ]);
-    expect(outcomes).toContainEqual([
-      "control.late-first",
-      "fail",
-      "server created after the row ended",
-    ]);
-    expect(outcomes).toContainEqual(["control.late-next", "pass", null]);
-    // The late cleanup ran at once, and the late server was stopped with its scratch.
-    expect(readFileSync(marker, "utf8")).toBe("ran");
+    expect(outcomes(all)).toEqual([["control.sync-throw-teardown", "fail"]]);
+    expect(output).toContain("rejected with boolean false");
+    expect(ran.read()).toBe("ran");
+  } finally {
+    ran.remove();
+  }
+}, 150_000);
+
+test("a row that hits its hang cap ends the run: no later row passes, nothing is left", () => {
+  const ran = marker();
+  try {
+    const { status, all, left, output } = control("late-resume", { CONTROL_MARKER: ran.path });
+    expect(status).not.toBe(0);
+    expect(outcomes(all)).toEqual([["control.late-first", "fail"]]);
+    expect(output).toContain("conformance run aborted: row control.late-first hit its 500 ms");
     expect(left).toEqual([]);
   } finally {
-    rmSync(join(marker, ".."), { recursive: true, force: true });
+    ran.remove();
   }
+}, 150_000);
+
+test("cleanup registered during teardown by a returned body fails its row", () => {
+  const ran = marker();
+  try {
+    const { status, all, output } = control("resume-during-teardown", { CONTROL_MARKER: ran.path });
+    expect(status).not.toBe(0);
+    expect(outcomes(all)).toEqual([["control.resume-during-teardown", "fail"]]);
+    expect(output).toContain("cleanup registered after the row ended");
+    // The late cleanup still ran.
+    expect(ran.read()).toBe("ran");
+  } finally {
+    ran.remove();
+  }
+}, 150_000);
+
+test("a creation after a row's result was published ends the run without unhandled errors", () => {
+  const { status, all, left, output } = control("resume-after-publish");
+  expect(status).not.toBe(0);
+  // The first row's pass is followed by its failure, and the next row never passes.
+  expect(outcomes(all)).toEqual([
+    ["control.after-first", "pass"],
+    ["control.after-first", "fail"],
+  ]);
+  expect(all[1].late).toBe("socket created after the row ended");
+  expect(output).toContain("conformance run aborted: row control.after-first");
+  expect(output).not.toContain("Unhandled");
+  expect(left).toEqual([]);
 }, 150_000);

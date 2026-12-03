@@ -104,7 +104,7 @@ test("a failure after setup removes everything this run created, by ID", () => {
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns", STUB_FAIL_MSG: "stub: no logs" }),
+      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns=stub: no logs" }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
@@ -115,6 +115,50 @@ test("a failure after setup removes everything this run created, by ID", () => {
       `image rm ${run.tag()}`,
     ]);
     expect(run.state()).toEqual([]);
+    expect(run.leftovers()).toEqual([]);
+  } finally {
+    run.cleanup();
+  }
+});
+
+test("a listing failure before any change touches no Docker resource and removes scratch", () => {
+  const run = scratch();
+  try {
+    const result = spawnSync("bun", [runner], {
+      env: run.env({ STUB_FAIL: "network ls=stub: listing failed" }),
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("lab failed: ");
+    expect(result.stderr).toContain("stub: listing failed");
+    // Setup never created anything, so teardown makes no Docker call at all.
+    expect(run.calls().filter((call) => call.startsWith("network ls"))).toHaveLength(1);
+    expect(run.calls().filter((call) => MUTATING.test(call))).toEqual([]);
+    expect(run.leftovers()).toEqual([]);
+  } finally {
+    run.cleanup();
+  }
+});
+
+test("a listing failure in teardown is added after the original error, and scratch is removed", () => {
+  const run = scratch();
+  try {
+    const result = spawnSync("bun", [runner], {
+      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns=stub: no logs;ps -aq=stub: ps failed" }),
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    const original = result.stderr.indexOf("lab failed: ");
+    const added = result.stderr.indexOf("lab teardown also failed: ");
+    expect(original).toBeGreaterThanOrEqual(0);
+    expect(result.stderr.slice(original)).toContain("stub: no logs");
+    expect(added).toBeGreaterThan(original);
+    expect(result.stderr.slice(added)).toContain("stub: ps failed");
+    // The steps that still work still run: the network and the image go.
+    expect(run.removals()).toEqual([
+      `network rm id-network-${names.network}`,
+      `image rm ${run.tag()}`,
+    ]);
     expect(run.leftovers()).toEqual([]);
   } finally {
     run.cleanup();

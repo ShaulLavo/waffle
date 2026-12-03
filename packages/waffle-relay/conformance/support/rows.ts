@@ -6,7 +6,7 @@ import { test } from "bun:test";
 import { appendFileSync, readFileSync } from "node:fs";
 import { stopAll, selectedKind, type RunningServer } from "../launcher.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
-import { currentOwner, runOwned, type Owner } from "./ownership.ts";
+import { abortCleanups, currentOwner, runOwned, type Owner } from "./ownership.ts";
 import { closeTargets, type Target } from "./targets.ts";
 import { terminateAll } from "./websocket.ts";
 
@@ -51,15 +51,15 @@ const TEARDOWN_MS = 60_000;
 const listed = process.env.CONFORMANCE_LIST_IDS;
 
 interface RowOwner extends Owner {
-  readonly cleanups: (() => Promise<unknown>)[];
+  readonly cleanups: (() => unknown)[];
 }
 
 /**
  * Registers cleanup for something the row created that the harness does not track (pages, client
  * state). It belongs to the row whose body registered it. Registered after that row ended, it runs
- * at once and fails that row.
+ * at once and the arrival counts against that row (see `run`).
  */
-export function onTeardown(cleanup: () => Promise<unknown>): void {
+export function onTeardown(cleanup: () => unknown): void {
   const owner = currentOwner() as RowOwner | undefined;
   if (!owner) throw new Error("onTeardown outside a row");
   if (!owner.closed) {
@@ -67,15 +67,14 @@ export function onTeardown(cleanup: () => Promise<unknown>): void {
     return;
   }
   owner.late("cleanup registered after the row ended");
-  void Promise.resolve()
-    .then(cleanup)
-    .catch(() => {});
+  void attempt(cleanup);
 }
 
 /**
- * Declares a conformance row. `ms` is the hang cap: a body still running after it fails the row.
- * The row owns its servers, sockets, targets and registered cleanup: anything still running when
- * the body returns fails the row. Teardown always runs, and the result is published only after it.
+ * Declares a conformance row. `ms` is the hang cap. The row owns its servers, sockets, targets
+ * and registered cleanup: anything still running when the body returns fails the row. Teardown
+ * always runs, and the result is published only after it. A row that hits its hang cap ends the
+ * whole run (see `abortRun`).
  */
 export function row(
   id: string,
@@ -97,18 +96,26 @@ function asError(value: unknown): Error {
   return new Error(`rejected with ${typeof value} ${String(value)}`);
 }
 
+/** Runs `fn`, catching a synchronous throw and a rejection alike; returns what it threw. */
+async function attempt(fn: () => unknown): Promise<Error | undefined> {
+  try {
+    await fn();
+    return undefined;
+  } catch (error) {
+    return asError(error);
+  }
+}
+
+const TIMED_OUT = Symbol("row timed out");
+
 async function run(id: string, body: (context: RowContext) => Promise<void>, ms: number) {
   const evidence: Record<string, unknown> = {};
   const carriers = new Set<Carrier>();
   const started = performance.now();
-  // Failure is a flag, never inferred from the thrown value: `throw false` fails the row.
-  let failed = false;
-  let failure: unknown;
-  const fail = (error: unknown) => {
-    if (failed) return;
-    failed = true;
-    failure = error;
-  };
+  // Failure is a list, never inferred from the thrown value: `throw false` fails the row.
+  const errors: Error[] = [];
+  const fail = (error: unknown) => errors.push(asError(error));
+  let published = false;
   const result = () => ({
     row: id,
     server: selectedKind(),
@@ -123,8 +130,11 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     id,
     closed: false,
     cleanups: [],
-    // A late creation is a failure of this row even when its result line is already written.
-    late: (what) => writeResult({ ...result(), outcome: "fail", late: what }),
+    // Before the result is published a late arrival fails this row; after it, the run.
+    late: (what) => {
+      if (!published) return void fail(new Error(`row ${id}: ${what}`));
+      void abortRun({ ...result(), outcome: "fail", late: what }, `row ${id}: ${what}`);
+    },
   };
   const context: RowContext = {
     id,
@@ -134,40 +144,71 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     },
     divergence: divergence(id),
   };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms);
+  });
+  let timedOut = false;
   try {
-    await within(
-      runOwned(owner, () => body(context)),
-      ms,
-      `row ${id}`,
-    );
+    const outcome = await Promise.race([runOwned(owner, () => body(context)), deadline]);
+    timedOut = outcome === TIMED_OUT;
+    if (timedOut) throw new Error(`row ${id} did not settle within ${ms} ms`);
     if (!carriers.size) throw new Error(`row ${id} recorded no carrier`);
   } catch (error) {
     fail(error);
+  } finally {
+    clearTimeout(timer);
   }
   owner.closed = true;
   const torn = await teardown(owner);
-  if (torn.failed) fail(torn.error);
+  for (const error of torn.errors) fail(error);
   if (torn.sockets || torn.servers.length)
     fail(new Error(`row ${id} left resources running: ${JSON.stringify(torn)}`));
-  writeResult({ ...result(), outcome: failed ? "fail" : "pass" });
-  if (failed) throw asError(failure);
+  const outcome = errors.length ? "fail" : "pass";
+  published = true;
+  if (timedOut)
+    return abortRun({ ...result(), outcome }, `row ${id} hit its ${ms} ms hang cap`, errors);
+  writeResult({ ...result(), outcome });
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, `row ${id}: ${errors.length} failures`);
 }
 
 /** The row's cleanup (newest first, in sequence), then its sockets, servers and targets. */
 async function teardown(owner: RowOwner) {
-  let failed = false;
-  let error: unknown;
+  const errors: Error[] = [];
+  const keep = (error: Error | undefined) => error && errors.push(error);
   // One at a time: later cleanup may use what earlier entries created (client state in a page).
-  for (const cleanup of owner.cleanups.splice(0).reverse())
-    await cleanup().catch((value: unknown) => {
-      if (failed) return;
-      failed = true;
-      error = value;
-    });
+  for (const cleanup of owner.cleanups.splice(0).reverse()) keep(await attempt(cleanup));
   const sockets = terminateAll(owner);
-  const servers = await stopAll(owner);
-  await closeTargets(owner);
-  return { failed, error, sockets, servers };
+  let servers: string[] = [];
+  keep(
+    await attempt(async () => {
+      servers = await stopAll(owner);
+    }),
+  );
+  keep(await attempt(() => closeTargets(owner)));
+  return { errors, sockets, servers };
+}
+
+let aborting: Promise<never> | undefined;
+
+/**
+ * Ends the run: a row hit its hang cap (its body may still be running), or code of a published row
+ * created something. Records the row as failed, starts no further row, tears down everything the
+ * run owns and exits non-zero. A late body is then only cleanup work, never a later pass.
+ */
+function abortRun(record: object, reason: string, errors: readonly Error[] = []): Promise<never> {
+  aborting ??= (async () => {
+    writeResult({ ...record, outcome: "fail", aborted: reason });
+    process.stderr.write(`conformance run aborted: ${reason}\n`);
+    for (const error of errors) process.stderr.write(`${error.stack ?? error.message}\n`);
+    terminateAll();
+    await attempt(() => stopAll());
+    await attempt(() => closeTargets());
+    for (const cleanup of abortCleanups()) await attempt(cleanup);
+    process.exit(1);
+  })();
+  return aborting;
 }
 
 function writeResult(value: object): void {

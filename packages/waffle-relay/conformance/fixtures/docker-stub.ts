@@ -4,7 +4,8 @@
 //   STUB_EXISTING  comma kind:name pairs that exist from the start, owned by another run
 //   STUB_RACE      comma kind:name pairs another run creates just before this run's create of the
 //                  same name, which then fails with a name conflict (a race after preflight)
-//   STUB_FAIL      a call ("run -d") that fails with STUB_FAIL_MSG and creates nothing
+//   STUB_FAIL      `;`-separated `call=message` pairs ("run -d=stub: no run"): each call fails with
+//                  its message and creates nothing
 //   STUB_HANG      a call that blocks until a signal
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -38,8 +39,14 @@ const save = () => writeFileSync(file, JSON.stringify(state));
 save();
 
 const call = `${args[0]} ${args[1]}`;
-if (process.env.STUB_FAIL && call === process.env.STUB_FAIL) {
-  process.stderr.write(`${process.env.STUB_FAIL_MSG ?? "stub failure"}\n`);
+const failing = new Map(
+  (process.env.STUB_FAIL ?? "")
+    .split(";")
+    .filter(Boolean)
+    .map((entry) => entry.split(/=(.*)/s) as [string, string]),
+);
+if (failing.has(call)) {
+  process.stderr.write(`${failing.get(call)}\n`);
   process.exit(1);
 }
 if (process.env.STUB_HANG && call === process.env.STUB_HANG) {

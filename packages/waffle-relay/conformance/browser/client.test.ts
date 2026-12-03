@@ -10,6 +10,7 @@ import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../lau
 import { expectClean, onTeardown, row } from "../support/rows.ts";
 import { echo, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
+import type { Page } from "playwright";
 import { closeBrowser, wtPage } from "../support/webtransport.ts";
 
 const HOST = "relay.conformance.test";
@@ -133,6 +134,25 @@ row(
     context.carrier("websocket");
     await page.page.evaluate(
       async ({ endpoint, token, host }) => {
+        // Every WebTransport session the page creates, with the hash it pins (base64url), so a
+        // row can prove which session a connect used.
+        const Native = window.WebTransport;
+        const sessions: string[][] = [];
+        const encode = (value: BufferSource) => {
+          const bytes = ArrayBuffer.isView(value)
+            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : new Uint8Array(value);
+          return btoa(String.fromCharCode(...bytes))
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_")
+            .replace(/=+$/, "");
+        };
+        window.WebTransport = class extends Native {
+          constructor(url: string | URL, init?: WebTransportOptions) {
+            super(url, init);
+            sessions.push((init?.serverCertificateHashes ?? []).map((hash) => encode(hash.value!)));
+          }
+        };
         const path = "/client.js";
         const { createRelayConnect } = await import(path);
         const options = { endpoint, getToken: () => token };
@@ -154,6 +174,9 @@ row(
           reader: held.readable.getReader(),
           liveWriter,
           liveReader,
+          sessions,
+          // A separate published connector, for a server whose held session survives the swap.
+          connector: () => createRelayConnect({ ...options, carriers: ["webtransport"] }),
         };
       },
       { endpoint: server.endpoint, token, host: HOST },
@@ -172,28 +195,25 @@ row(
       const readiness = watchReadiness(server);
       const current = await nextHash(server, token, previous).finally(() => readiness.stop());
       const gap = await readiness.stop();
-      // The stream opened before the first swap: still echoing, or ended with the reset message.
-      const live: string = liveEnded
-        ? "ended"
-        : await page.page.evaluate(async (): Promise<string> => {
-            const state = (window as any).client;
-            try {
-              await state.liveWriter.write(new TextEncoder().encode("live"));
-              return new TextDecoder().decode((await state.liveReader.read()).value);
-            } catch (error) {
-              return `error:${error instanceof Error ? error.message : String(error)}`;
-            }
-          });
-      liveEnded ||= live.startsWith("error:");
+      // The stream opened before the first swap: its write and its read, each recorded apart.
+      const live: { write: string; read: string } = liveEnded
+        ? { write: "ended", read: "ended" }
+        : await liveStep(page.page);
+      liveEnded ||= live.read !== "live";
       const proof = await page.page.evaluate(
-        async ({ cycle, oldHash, url }) => {
+        async ({ cycle, oldHash, url, separate }) => {
           const state = (window as any).client;
           await state.writer.write(new TextEncoder().encode(`websocket-survived-${cycle}`));
           const survived = new TextDecoder().decode((await state.reader.read()).value);
-          const fresh = await state.wt.connect(
+          // TypeScript: the held connector reconnects. Native: its held session survives and would
+          // be reused, so a separate connector must make its own handshake.
+          const connector = separate ? state.connector() : state.wt;
+          const known = state.sessions.length;
+          const fresh = await connector.connect(
             { host: state.host, port: 9000 },
             new AbortController().signal,
           );
+          const newSessions = state.sessions.slice(known);
           const writer = fresh.writable.getWriter();
           const reader = fresh.readable.getReader();
           await writer.write(new TextEncoder().encode("new-certificate"));
@@ -217,28 +237,39 @@ row(
             () => false,
           );
           old.close();
+          const carrier = connector.carrier;
+          if (separate) await connector.close();
           return {
             survived,
-            carrier: state.wt.carrier,
+            carrier,
             freshEcho: new TextDecoder().decode(new Uint8Array(bytes)),
+            newSessions,
             oldAccepted,
           };
         },
-        { cycle, oldHash: previous, url: await wtUrl(server, token) },
+        {
+          cycle,
+          oldHash: previous,
+          url: await wtUrl(server, token),
+          separate: !context.divergence,
+        },
       );
       cycles.push({ cycle: cycle + 1, ...proof, live, readyz: gap });
       if (context.divergence) {
-        // Recorded TypeScript result: the swap resets the live stream on the first cycle, and
-        // /readyz answers 503 while the listener recycles, on every cycle.
-        expect(live).toBe(cycle === 0 ? "error:ECONNRESET" : "ended");
+        // Recorded TypeScript result: the swap resets the live stream, whose next read fails with
+        // ECONNRESET on the first cycle, and /readyz answers 503 while the listener recycles.
+        if (cycle === 0) expect(live.read).toBe("error:ECONNRESET");
+        else expect(live).toEqual({ write: "ended", read: "ended" });
         expect(gap.unavailable).toBeGreaterThan(0);
       } else {
-        expect(live).toBe("live");
+        expect(live).toEqual({ write: "ok", read: "live" });
       }
+      // The fresh stream came from exactly one new session, pinned to the newly discovered hash.
       expect(proof).toEqual({
         survived: `websocket-survived-${cycle}`,
         carrier: "webtransport",
         freshEcho: "new-certificate",
+        newSessions: [[current.replace(/=+$/, "")]],
         oldAccepted: false,
       });
       previous = current;
@@ -261,6 +292,27 @@ row(
   },
   60_000,
 );
+
+/** Writes to the stream held across the swaps, then reads it; each outcome recorded apart. */
+function liveStep(page: Page): Promise<{ write: string; read: string }> {
+  return page.evaluate(async () => {
+    const state = (window as any).client;
+    const message = (error: unknown) =>
+      `error:${error instanceof Error ? error.message : String(error)}`;
+    let write = "ok";
+    try {
+      await state.liveWriter.write(new TextEncoder().encode("live"));
+    } catch (error) {
+      write = message(error);
+    }
+    try {
+      const next = await state.liveReader.read();
+      return { write, read: next.done ? "eof" : new TextDecoder().decode(next.value) };
+    } catch (error) {
+      return { write, read: message(error) };
+    }
+  });
+}
 
 /**
  * Polls /readyz with four overlapping requests until stopped, so a recycle gap of a few

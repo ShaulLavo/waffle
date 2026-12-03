@@ -94,10 +94,11 @@ function sink(expected: number): void {
       if (expected > 0 && before < expected && bytes >= expected) last({ id });
     });
     socket.on("end", () => {
+      const finAt = now();
       socket.end();
       void hashing
         .digest(id)
-        .then((digest) => emit({ event: "done", id, bytes, eof: true, digest }));
+        .then((digest) => emit({ event: "done", id, bytes, eof: true, finAt, digest }));
     });
     socket.on("error", (error) => emit({ event: "error", id, error: String(error) }));
   });
@@ -222,6 +223,7 @@ async function download(carrier: Carrier, window: number, expected: number) {
   let received = 0;
   let credited = 0;
   let fin = false;
+  let finAt = 0;
   carrier.ws.addEventListener("message", (event) => {
     const buffer = event.data as ArrayBuffer;
     const type = new Uint8Array(buffer, 0, 1)[0];
@@ -238,6 +240,7 @@ async function download(carrier: Carrier, window: number, expected: number) {
     }
     if (type !== 1) return;
     fin = true;
+    finAt = now();
     if (received > credited) carrier.ws.send(credit(received - credited));
     credited = received;
     carrier.ws.send(Uint8Array.of(1));
@@ -245,7 +248,7 @@ async function download(carrier: Carrier, window: number, expected: number) {
   // The push target starts on this one-byte request, after the coordinator's go.
   carrier.ws.send(Uint8Array.of(0, 0x47));
   const closeCode = await carrier.closed;
-  return { closeCode, bytes: received, fin, digest: await hashing.digest(0) };
+  return { closeCode, bytes: received, fin, finAt, digest: await hashing.digest(0) };
 }
 
 async function opens(kind: "latency" | "burst", count: number, window: number) {

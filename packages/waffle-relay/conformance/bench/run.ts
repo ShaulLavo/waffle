@@ -6,10 +6,11 @@
 // `go` to the receipt of the last payload byte, and every CPU figure covers that same interval:
 // each endpoint samples its own CPU and the server's at its last byte, so FIN, close and the digest
 // fall outside it. Bytes, EOF, close code and digest are then checked one by one, the digest
-// against one computed before the interval.
+// against one computed before the interval. Each endpoint's headroom is its CPU over its own
+// interval, go to its own last byte (bench/load.ts); the server's is over the scenario's.
 //
 // A run is rejected, and reports no numbers, unless every open, byte, digest and close completed
-// and every endpoint process kept headroom: its main thread busy under HEADROOM of the interval.
+// and every endpoint process kept headroom: its main thread busy under HEADROOM of its interval.
 // A saturated generator or target would measure itself, not the server.
 //
 //   bun conformance/bench/run.ts [--scenarios up1,down1,up8,down8,latency,burst] [--gib 1]
@@ -24,10 +25,9 @@ import { createInterface } from "node:readline";
 import { launch, selectedKind, stopAll, type RunningServer } from "../launcher.ts";
 import { newSeed } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
+import { endpointLoads, type Cpu, type Load } from "./load.ts";
 import { benchDigest, FRAME, processCpu } from "./stream.ts";
 
-/** Largest share of the interval an endpoint's main thread may be busy. */
-export const HEADROOM = 0.8;
 const HOST = "bench.conformance.test";
 const ENDPOINT = new URL("./endpoint.ts", import.meta.url).pathname;
 const args = new Map<string, string>();
@@ -110,14 +110,6 @@ function clientEnv(relay: RunningServer, port: number): Record<string, string> {
   };
 }
 
-interface Load {
-  readonly role: string;
-  /** Main-thread cores over the interval: the headroom rule. */
-  readonly mainCores: number;
-  /** Whole-process cores, hashing threads included. */
-  readonly totalCores: number;
-}
-
 interface Measured {
   readonly scenario: string;
   readonly bytes?: number;
@@ -131,6 +123,11 @@ interface Measured {
   /** Every endpoint process, with its load; all under HEADROOM or the run is rejected. */
   readonly endpoints: readonly Load[];
   readonly headroom: { readonly limit: number; readonly busiest: number };
+  /**
+   * Transfers: where the interval ended against the first FIN a receiver saw, in ms from go.
+   * FIN after the boundary shows FIN was not timed.
+   */
+  readonly boundary?: { readonly lastByteMs: number; readonly firstFinMs: number };
 }
 
 function rssBytes(pid: number): number {
@@ -139,37 +136,26 @@ function rssBytes(pid: number): number {
   return Number(line?.split(/\s+/)[1] ?? 0) * 1024;
 }
 
-type Cpu = ReturnType<typeof processCpu>;
-
-/**
- * CPU of the server and every endpoint over the interval, with the headroom rule applied. `after`
- * holds each process's CPU at the interval's end, sampled where it ended; a process without an
- * entry is read now.
- */
+/** Server CPU over the scenario, and every endpoint's load over its own interval. */
 function loads(
   relay: RunningServer,
   endpoints: readonly Endpoint[],
   before: Map<number, Cpu>,
-  after: Map<number, Cpu>,
-  seconds: number,
+  start: number,
+  ends: { server: Cpu; endpoints: readonly { at: number; cpu: Cpu }[] },
 ) {
-  const used = (pid: number) => {
-    const now = after.get(pid) ?? processCpu(pid);
-    const then = before.get(pid)!;
-    return { total: now.total - then.total, main: now.main - then.main };
+  const serverBefore = before.get(relay.pid)!;
+  const server = {
+    total: ends.server.total - serverBefore.total,
+    main: ends.server.main - serverBefore.main,
   };
-  const server = used(relay.pid);
-  const measured = endpoints.map((entry) => {
-    const value = used(entry.child.pid!);
-    return { role: entry.role, mainCores: value.main / seconds, totalCores: value.total / seconds };
-  });
-  const busiest = Math.max(...measured.map((entry) => entry.mainCores));
-  const saturated = measured.filter((entry) => entry.mainCores >= HEADROOM);
-  if (saturated.length)
-    throw new Error(
-      `no headroom: ${saturated.map((entry) => `${entry.role} main thread at ${entry.mainCores.toFixed(2)} cores`).join(", ")} (limit ${HEADROOM})`,
-    );
-  return { server, endpoints: measured, headroom: { limit: HEADROOM, busiest } };
+  const samples = endpoints.map((entry, i) => ({
+    role: entry.role,
+    at: ends.endpoints[i]!.at,
+    before: before.get(entry.child.pid!)!,
+    after: ends.endpoints[i]!.cpu,
+  }));
+  return { server, ...endpointLoads(start, samples) };
 }
 
 function snapshot(pids: readonly number[]) {
@@ -226,9 +212,11 @@ async function transfer(
   const receiverEnds = ends.filter((_, i) => receivers.includes(all[i]!));
   const finish = receiverEnds.reduce((a, b) => (Number(b.at) > Number(a.at) ? b : a));
   const seconds = (Number(finish.at) - start) / 1000;
-  const after = new Map(all.map((entry, i) => [entry.child.pid!, ends[i]!.self as Cpu] as const));
-  after.set(relay.pid, finish.server as Cpu);
-  const load = loads(relay, all, before, after, seconds);
+  const load = loads(relay, all, before, start, {
+    server: finish.server as Cpu,
+    endpoints: ends.map((end) => ({ at: Number(end.at), cpu: end.self as Cpu })),
+  });
+  const firstFin = Math.min(...received.map((entry) => Number(entry.finAt)));
   const rss = rssBytes(relay.pid);
   const closes = (direction === "up" ? sent : received).map((entry) => entry.closeCode);
   received.forEach((outcome, i) => {
@@ -259,6 +247,7 @@ async function transfer(
     serverCores: load.server.total / seconds,
     endpoints: load.endpoints,
     headroom: load.headroom,
+    boundary: { lastByteMs: seconds * 1000, firstFinMs: firstFin - start },
   };
 }
 
@@ -273,13 +262,17 @@ async function opens(scenario: "latency" | "burst"): Promise<Measured> {
   const client = endpoint("client", ["client", scenario, String(count)], clientEnv(relay, 9000));
   await client.next("ready", 30_000);
   const before = snapshot([relay.pid, target.child.pid!, client.child.pid!]);
-  const started = performance.now();
+  const started = performance.timeOrigin + performance.now();
   await client.go(relay.pid);
   // Opening and closing is the workload here, so the interval ends when the last stream closed.
   const done = await client.next("done", 120_000);
   const eofs = await Promise.all(Array.from({ length: count }, () => target.next("done", 30_000)));
-  const seconds = (performance.now() - started) / 1000;
-  const load = loads(relay, [target, client], before, new Map(), seconds);
+  const ended = performance.timeOrigin + performance.now();
+  const seconds = (ended - started) / 1000;
+  const load = loads(relay, [target, client], before, started, {
+    server: processCpu(relay.pid),
+    endpoints: [target, client].map((entry) => ({ at: ended, cpu: processCpu(entry.child.pid!) })),
+  });
   const rss = rssBytes(relay.pid);
   if (eofs.some((entry) => entry.bytes !== 0))
     throw new Error(`${scenario}: a target received bytes`);

@@ -86,8 +86,8 @@
       "row": "g3.client.rediscovery",
       "server": "typescript",
       "summary": "Rotation resets the published client's live WebTransport stream and recycles the listener",
-      "typescript": "a published WebTransport stream opened before the first swap fails its next read with ECONNRESET, and /readyz answers 503 for a few milliseconds while the listener recycles on every swap; new streams rediscover the new hash, the old pin is refused, WebSocket survives",
-      "native": "the live stream keeps echoing across all three swaps; new streams use the new hash and the old pin is refused",
+      "typescript": "a published WebTransport stream opened before the first swap fails its next read with ECONNRESET, and /readyz answers 503 for a few milliseconds while the listener recycles on every swap; the held connector reconnects through exactly one new session pinned to the newly discovered hash, the old pin is refused, WebSocket survives",
+      "native": "the live stream keeps echoing across all three swaps (write and read each succeed); a separate published connector makes exactly one new session pinned to the newly discovered hash, and the old pin is refused",
       "enforcedFrom": "S4"
     }
   ]

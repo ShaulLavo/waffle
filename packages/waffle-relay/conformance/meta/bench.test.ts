@@ -1,6 +1,7 @@
 // The bench measures payload transfer only. With every sender holding its FIN back for two seconds
-// after its last byte, a 64 MiB transfer still reports well under two seconds, and its CPU window
-// is the same interval; a bench that timed FIN or close would report more than the delay.
+// after its last byte, the interval's boundary must fall before the first FIN a receiver saw, by
+// most of the delay. Asserting the boundary against the observed FIN, not a duration, sets no
+// throughput floor on a slow host.
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -19,12 +20,18 @@ test("a delayed FIN stays outside the measured interval", () => {
   expect(performance.now() - started).toBeGreaterThanOrEqual(2 * DELAY_MS);
   const report = JSON.parse(run.stdout) as {
     rejected?: string;
-    rows: { scenario: string; seconds: number; serverCores: number }[];
+    rows: {
+      scenario: string;
+      seconds: number;
+      serverCores: number;
+      boundary: { lastByteMs: number; firstFinMs: number };
+    }[];
   };
   expect(report.rejected).toBeUndefined();
   expect(report.rows.map((row) => row.scenario)).toEqual(["up1", "down1"]);
   for (const row of report.rows) {
-    expect(row.seconds).toBeLessThan(DELAY_MS / 1000);
+    expect(row.boundary.lastByteMs).toBeCloseTo(row.seconds * 1000, 6);
+    expect(row.boundary.firstFinMs - row.boundary.lastByteMs).toBeGreaterThan(DELAY_MS * 0.75);
     expect(Number.isFinite(row.serverCores)).toBe(true);
   }
 }, 150_000);

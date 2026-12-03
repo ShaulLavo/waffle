@@ -1,7 +1,7 @@
 // Launches a relay server for one row and owns its process, scratch files and teardown.
 // WAFFLE_RELAY_CONFORMANCE_SERVER selects the server: `typescript` (default until cutover) or
 // `native` (spawns WAFFLE_RELAY_SERVER_BIN, never builds).
-import { Tracked, type Owner } from "./support/ownership.ts";
+import { refuseLate, Tracked, type Owner } from "./support/ownership.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -104,6 +104,7 @@ const running = new Tracked<RunningServer>("server", (server) => server.stop("SI
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export async function launch(spec: ServerSpec): Promise<RunningServer> {
+  refuseLate("server");
   const kind = selectedKind();
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-"));
   const secret = spec.tokenSecret ?? randomBytes(32).toString("hex");

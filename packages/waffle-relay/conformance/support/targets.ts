@@ -1,7 +1,7 @@
 // Loopback destinations. Each target records what it observed per accepted connection, so rows
 // assert delivery at the destination: bytes and digest at EOF, reset versus orderly end, and the
 // accepted socket's endpoints.
-import { Tracked, type Owner } from "./ownership.ts";
+import { refuseLate, Tracked, type Owner } from "./ownership.ts";
 import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -53,6 +53,7 @@ const targets = new Tracked<Target>("target", (entry) => entry.close());
 const children = new Tracked<ChildProcess>("child process", (child) => child.kill("SIGKILL"));
 
 export async function target(handler: Handler): Promise<Target> {
+  refuseLate("target");
   const accepted: Accepted[] = [];
   const server: Server = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => {
     let finished = false;
@@ -250,6 +251,7 @@ export async function refusedPort(): Promise<number> {
  * queue. Deterministic on Linux, which drops SYNs once the accept queue is full.
  */
 export async function stalledAccept(): Promise<{ port: number; close(): Promise<void> }> {
+  refuseLate("child process");
   const child = spawn(
     "node",
     [
