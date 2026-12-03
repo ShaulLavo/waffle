@@ -53,6 +53,10 @@ interface SessionHost {
   discover(signal: AbortSignal): ReturnType<typeof discover>;
   construct: WebTransportFactory;
   retired(session: SharedSession): void;
+  /** The retired transport still waiting for its stream aborts, if any. */
+  closing(): Promise<void> | undefined;
+  /** Records the one retired transport whose close waits on `handedOff`. */
+  closeAfter(handedOff: Promise<void>): void;
   ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
 }
 interface Lease {
@@ -118,6 +122,11 @@ class SharedSession {
     try {
       const config = await this.host.discover(signal);
       signal.throwIfAborted();
+      // A connector keeps at most one retired transport open: a stream write that never settles
+      // holds that transport, and this session waits for it within its probe deadline.
+      const closing = this.host.closing();
+      if (closing) await cancellable(closing, signal);
+      signal.throwIfAborted();
       const transport = this.adopt(this.host.construct(config.url, config.options));
       // Even when the session already ended, `cancellable` observes readiness so a rejection of a
       // transport closed during adoption is handled.
@@ -144,17 +153,19 @@ class SharedSession {
   }
   /**
    * Closes the transport only once every stream abort already started has reached its sink.
-   * Chromium crashes the renderer when a send stream's abort lands after its WebTransport closed:
-   * an abort with a write in flight waits for that write, then calls WebTransport::ResetStream on
-   * the released connection (seen through 156). No timer bypasses that wait: an abort that never
-   * reaches its sink leaves the transport open for the page to reclaim, which is safe. Callers
-   * waiting on cleanup are bounded separately by `ownCleanup`'s deadline and see the debt. A
-   * failed `close()` stays visible as unsettled cleanup; the transport's `closed` rejection is
-   * terminal.
+   * Chromium needs that order: an abort with a write in flight waits for that write, and if the
+   * WebTransport closed meanwhile, the late abort calls WebTransport::ResetStream on the released
+   * connection, which Chromium does not handle (seen through 156). No timer bypasses that wait. An abort that never
+   * reaches its sink leaves this transport open, and the next session waits for it before it
+   * creates its own, so a connector never holds more than one. Callers waiting on cleanup are
+   * bounded separately by `ownCleanup`'s deadline and see the debt. A failed `close()` stays
+   * visible as unsettled cleanup; the transport's `closed` rejection is terminal.
    */
   private shut(transport: WebTransportLike): void {
+    const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore);
+    this.host.closeAfter(handedOff);
     this.host.ownCleanup(
-      Promise.allSettled(Array.from(this.aborts)).then(() => {
+      handedOff.then(() => {
         transport.close({ closeCode: 0, reason: "cleanup" });
         return transport.closed.then(ignore, ignore);
       }),
@@ -164,6 +175,7 @@ class SharedSession {
 
 export class WebTransportCarrier {
   private current: SharedSession | undefined;
+  private closing: Promise<void> | undefined;
   private readonly revocation = new AbortController();
   private readonly receipts = new Set<Promise<void>>();
   constructor(
@@ -296,6 +308,13 @@ export class WebTransportCarrier {
       construct: this.options.factory ?? browserFactory,
       retired: (session) => {
         if (this.current === session) this.current = undefined;
+      },
+      closing: () => this.closing,
+      closeAfter: (handedOff) => {
+        this.closing = handedOff;
+        void handedOff.then(() => {
+          if (this.closing === handedOff) this.closing = undefined;
+        });
       },
       ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),
     };

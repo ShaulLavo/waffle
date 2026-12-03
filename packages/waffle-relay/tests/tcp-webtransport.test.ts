@@ -1133,7 +1133,7 @@ function handoffTransport(options: {
 }
 
 test("a session closes its transport only after the stream aborts it started reach the sink", async () => {
-  // Chromium crashes the renderer when a send stream's abort lands after its WebTransport closed.
+  // Chromium needs a send stream's abort to reach the stream before its WebTransport closes.
   // A write in flight defers that abort, so the session must not close the transport before it.
   const cases = ["caller abort", "revoke", "close"].map((event) => ({ event, inFlight: "header" }));
   const orders: Record<string, string[]> = {};
@@ -1171,7 +1171,7 @@ test("a session closes its transport only after the stream aborts it started rea
 
 test("a write held past the cleanup deadline keeps the transport open until the abort reaches the sink", async () => {
   // The public close settles on its own deadline. The physical close still waits for the abort:
-  // closing the transport first is the order that crashes Chromium.
+  // closing the transport first is the order Chromium does not handle.
   const relay = handoffTransport({ reply: false });
   const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
   const opening = run.relay.connect(target, new AbortController().signal);
@@ -1185,6 +1185,82 @@ test("a write held past the cleanup deadline keeps the transport open until the 
   await microtasks(20);
   expect(relay.order).toEqual(["stream abort", "transport close"]);
 }, 15000);
+
+function stuckTransports() {
+  const order: string[] = [];
+  const releases: (() => void)[] = [];
+  let held = Promise.withResolvers<void>();
+  let open = 0;
+  let peak = 0;
+  const factory: WebTransportFactory = () => {
+    open++;
+    peak = Math.max(peak, open);
+    const closed = Promise.withResolvers<void>();
+    let closing = false;
+    return {
+      ready: Promise.resolve(),
+      closed: closed.promise,
+      createBidirectionalStream: async () => ({
+        readable: new ReadableStream<Uint8Array>(),
+        writable: new WritableStream<Uint8Array>({
+          write() {
+            const written = Promise.withResolvers<void>();
+            releases.push(written.resolve);
+            held.resolve();
+            return written.promise;
+          },
+          abort() {
+            order.push("stream abort");
+          },
+        }),
+      }),
+      close() {
+        if (!closing) open--;
+        closing = true;
+        order.push("transport close");
+        closed.resolve();
+      },
+    };
+  };
+  return {
+    factory,
+    order,
+    open: () => open,
+    peak: () => peak,
+    nextWrite() {
+      held = Promise.withResolvers<void>();
+      return held.promise;
+    },
+    release: () => releases.splice(0).forEach((resolve) => resolve()),
+  };
+}
+
+test("a connector keeps at most one retired transport open while a stream write never settles", async () => {
+  // Each cycle ends an opening connect while its header write is held, which retires its session.
+  // The next session waits for that transport within its probe deadline, then falls back.
+  const relay = stuckTransports();
+  const run = fixture(relay.factory);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const writing = relay.nextWrite();
+    const abort = new AbortController();
+    const opening = run.relay.connect(target, abort.signal);
+    const held = await Promise.race([
+      writing.then(() => true),
+      opening.then(
+        () => false,
+        () => false,
+      ),
+    ]);
+    if (held) abort.abort(new Error("caller stopped"));
+    await opening.catch(() => {});
+  }
+  expect({ peak: relay.peak(), websockets: run.sockets() }).toEqual({ peak: 1, websockets: 2 });
+  relay.release();
+  await microtasks(20);
+  expect(relay.open()).toBe(0);
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
+  await run.relay.close();
+}, 20000);
 
 test("a stream abort that never settles still lets the session close its transport", async () => {
   // The session waits for the abort to reach the sink, never for the sink's abort to settle.
