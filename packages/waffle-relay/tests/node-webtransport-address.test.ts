@@ -1,6 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
-import { Socket } from "node:dgram";
+import { expect, test } from "bun:test";
 import { createNativeRelay } from "../src/node-webtransport-internal.js";
+import { trackUdpSockets } from "./fixtures/udp-sockets.js";
 
 const dependencies = {
   wallNow: Date.now,
@@ -58,16 +58,7 @@ test("a loopback bind on port 0 advertises the port the endpoint bound", async (
 });
 
 test("a rotation on port 0 closes the replaced endpoint's socket", async () => {
-  const open = new Set<Socket>();
-  const bind = Socket.prototype.bind;
-  const binds = spyOn(Socket.prototype, "bind").mockImplementation(function (
-    this: Socket,
-    ...args: unknown[]
-  ) {
-    open.add(this);
-    this.once("close", () => open.delete(this));
-    return Reflect.apply(bind, this, args);
-  });
+  const sockets = trackUdpSockets();
   let ahead = 0;
   let check = () => {};
   const replaced = Promise.withResolvers<void>();
@@ -89,21 +80,20 @@ test("a rotation on port 0 closes the replaced endpoint's socket", async () => {
         return () => {};
       },
       endpointStateChanged(state, generation) {
-        // Resolve a turn later: the rotation is still unwinding when it reports the state.
-        if (state === "serving" && generation === 2) setImmediate(() => replaced.resolve());
+        if (state === "serving" && generation === 2) replaced.resolve();
       },
     },
   );
   try {
     await native.relay.tcp!.ready;
-    const [first] = open;
+    const [first] = sockets.open;
     ahead = 61_000;
     check();
     await replaced.promise;
-    expect([open.size, open.has(first!)]).toEqual([1, false]);
+    expect([sockets.open.size, sockets.open.has(first!)]).toEqual([1, false]);
   } finally {
-    binds.mockRestore();
+    sockets.restore();
     await native.relay.close();
   }
-  expect(open.size).toBe(0);
+  expect(sockets.open.size).toBe(0);
 });

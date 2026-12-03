@@ -164,11 +164,13 @@ test("an unconfirmed close retains ownership and a concurrent close cannot renew
   await until(() => run.endpoints.length === 2);
   run.mono(13000);
   const closing = run.owner.close();
+  expect(run.owner.close()).toBe(closing);
   run.endpoints[1]!.ready.resolve();
   await expect(closing).rejects.toThrow("unsettled");
   expect(run.owner.status().ownedEndpoints).toBe(1);
-  expect(run.owner.close()).toBe(closing);
   run.endpoints[1]!.closed.resolve();
+  await run.owner.close();
+  expect(run.owner.status()).toMatchObject({ state: "closed", ownedEndpoints: 0 });
 });
 test("backward clock jumps rotate without advertising an old or not-yet-valid hash", async () => {
   const run = fixture();
@@ -231,13 +233,18 @@ test("a failure retains its original terminal deadline after serialization relea
   run.endpoints[1]!.ready.reject(new Error("late candidate failure"));
   await run.owner.failure;
   expect(run.owner.status().ownedEndpoints).toBe(1);
-  const started = performance.now();
   const closing = run.owner.close();
-  await expect(closing).rejects.toThrow("deadline");
-  expect(performance.now() - started).toBeLessThan(100);
   expect(run.owner.close()).toBe(closing);
+  // The spent deadline refuses the wait outright. A new one would have waited on the endpoint.
+  await expect(closing).rejects.toMatchObject({
+    cause: { message: "WebTransport lifecycle deadline" },
+  });
+  expect(run.owner.status()).toMatchObject({ state: "failed", ownedEndpoints: 1 });
+  expect(run.endpoints[1]!.stops).toBe(1);
   run.endpoints[1]!.closed.resolve();
   await until(() => run.owner.status().ownedEndpoints === 0);
+  await run.owner.close();
+  expect(run.owner.status().state).toBe("closed");
 });
 
 test("a wall-clock jump during candidate readiness cannot publish an invalid hash", async () => {
