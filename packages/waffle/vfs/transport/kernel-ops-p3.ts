@@ -15,13 +15,9 @@ import { encodeDirectoryEntries } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
-const READONLY_CAP_FILE_RIGHTS = FD_RIGHT_READ | FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_POLL;
-const MUTATING_OPEN_BITS =
-  OpenFlagBit.WRITE | OpenFlagBit.CREATE | OpenFlagBit.TRUNCATE | OpenFlagBit.APPEND;
-const DOT_BYTES = new Uint8Array([0x2e]);
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
-/** Dispatch Phase 3 capability-relative preopen opcodes (`OPENAT`, `READDIR_FD`, Spec §11.3). */
+/** Dispatch descriptor-relative opcodes (`OPENAT`, `READDIR_FD`). */
 export async function dispatchPhase3Op(
   host: Phase2DispatchHost,
   pid: number,
@@ -72,56 +68,10 @@ async function handleOpenAt(
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
-  if (dirEntry.ofd.resource.kind === "dir_cap") {
-    await handleOpenAtDirCap(host, proc, dirEntry.ofd, req);
-    return;
-  }
   if (dirEntry.ofd.resource.kind !== "vfs") {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
   }
   await handleOpenAtVfsDir(host, proc, dirEntry.ofd, req);
-}
-
-async function handleOpenAtDirCap(
-  host: Phase2DispatchHost,
-  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
-  dirOfd: CanonicalOfd,
-  req: Phase2OpRequest,
-): Promise<void> {
-  if (dirOfd.resource.kind !== "dir_cap") return;
-  if ((req.flags & MUTATING_OPEN_BITS) !== 0) {
-    throw new VfsErrnoError(Errno.EROFS, "Directory capability preopen is read-only");
-  }
-  const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const nonBlock = (req.flags & OpenFlagBit.NONBLOCK) !== 0;
-  const slot = proc.fds.reserveSlot(0);
-  dirOfd.pinIo();
-  let openedOfd: CanonicalOfd | undefined;
-  let committed = false;
-  try {
-    const file = await dirOfd.resource.root.openReadOnly(req.payload, {
-      noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
-      directory: (req.flags & OpenFlagBit.DIRECTORY) !== 0,
-    });
-    openedOfd = new CanonicalOfd(
-      { kind: "vfs", file },
-      { label: `${dirOfd.resource.preopenName}:file`, nonBlock },
-    );
-    if (!host.canAdmit() || !proc.alive) {
-      throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
-    }
-    const fd = slot.commit(openedOfd, { cloexec, rights: READONLY_CAP_FILE_RIGHTS });
-    committed = true;
-    host.finishOk(BigInt(fd), 0);
-  } catch (err) {
-    slot.release();
-    if (openedOfd && !committed) {
-      await openedOfd.drop().catch(() => {});
-    }
-    throw err;
-  } finally {
-    await dirOfd.unpinIo();
-  }
 }
 
 async function handleOpenAtVfsDir(
@@ -175,23 +125,14 @@ async function handleReaddirFd(
   const dirFd = Number(req.arg0);
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
   const limit = Math.max(1, Math.min(256, Number(req.arg1) || 128));
-  const afterLen = Number(req.arg2);
-  if (!Number.isInteger(afterLen) || afterLen < 0 || afterLen > req.payload.byteLength) {
+  // The payload is only the continuation name; `arg2` repeats its length.
+  if (Number(req.arg2) !== req.payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid readdir cursor length");
   }
-  const pathLen = req.payload.byteLength - afterLen;
-  const relPath = pathLen > 0 ? req.payload.subarray(0, pathLen) : DOT_BYTES;
-  const afterName = afterLen > 0 ? req.payload.subarray(pathLen) : undefined;
+  const afterName = req.payload.byteLength > 0 ? req.payload : undefined;
   dirEntry.ofd.pinIo();
   try {
-    const page = await readDirectoryPageForOfd(
-      host,
-      dirEntry.ofd,
-      relPath,
-      afterName,
-      limit,
-      req.caller,
-    );
+    const page = await readDirectoryPageForOfd(host, dirEntry.ofd, afterName, limit, req.caller);
     const dst = host.getPayloadView();
     const payloadLen = encodeDirectoryEntries(page.entries, dst);
     const written = new DataView(dst.buffer, dst.byteOffset, dst.byteLength).getUint32(0, true);
@@ -206,17 +147,10 @@ async function handleReaddirFd(
 async function readDirectoryPageForOfd(
   host: Phase2DispatchHost,
   ofd: CanonicalOfd,
-  relPath: Uint8Array,
   afterName: Uint8Array | undefined,
   limit: number,
   caller: Phase2OpRequest["caller"],
 ) {
-  if (ofd.resource.kind === "dir_cap") {
-    return ofd.resource.root.readdirPage(relPath, {
-      pageEntries: limit,
-      ...(afterName ? { afterName } : {}),
-    });
-  }
   if (ofd.resource.kind === "vfs") {
     return readdirOpenDir(
       host.engine,

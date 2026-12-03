@@ -10,12 +10,18 @@ import type { PeerAddr } from "./protocol.js";
 
 export type RuntimeNetworkProcessOwner = Pick<
   ProcessLifecycle,
-  "pid" | "job" | "registerRevocation"
+  "pid" | "job" | "cgroup" | "registerRevocation"
 >;
 
 export type RuntimeNetworkListenerOwner =
   | { readonly kind: "manual" }
-  | { readonly kind: "process"; readonly pid: number; readonly job: number };
+  | {
+      readonly kind: "process";
+      readonly pid: number;
+      readonly job: number;
+      /** The owner's process-tree label, when it has one. */
+      readonly cgroup?: string;
+    };
 
 /** Identifies one binding, including when its runtime, process and port are reused. */
 export interface RuntimeNetworkListenerHandle {
