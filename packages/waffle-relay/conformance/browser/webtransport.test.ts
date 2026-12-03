@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { closeCodes } from "../contract.ts";
 import { join } from "node:path";
 import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../launcher.ts";
-import { expectClean, onTeardown, row } from "../support/rows.ts";
+import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import {
@@ -21,7 +21,13 @@ import {
   target,
   type Target,
 } from "../support/targets.ts";
-import { closeBrowser, readNetLog, wtPage, type WtPage } from "../support/webtransport.ts";
+import {
+  closeBrowser,
+  readNetLog,
+  wtPage,
+  type WtOpen,
+  type WtPage,
+} from "../support/webtransport.ts";
 import { open as openWebSocket } from "../support/websocket.ts";
 
 const HOST = "relay.conformance.test";
@@ -40,10 +46,8 @@ async function setup(
 }
 
 /** A page the row owns: closed by the row's teardown, before the harness counts what is left. */
-async function ownedPage(netLog?: string): Promise<WtPage> {
-  const page = await wtPage({ netLog });
-  onTeardown(() => page.close());
-  return page;
+function ownedPage(netLog?: string): Promise<WtPage> {
+  return wtPage({ netLog });
 }
 
 /** Closes the page's sessions, then A3: the server holds no stream, session, lease or flow. */
@@ -271,6 +275,7 @@ row(
     const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
     context.carrier("webtransport");
     const result = await page.open({ ...stream(server, token), merged: [0, 0, 0, 0, 1, 65] });
+    expectServerEnded(context, result);
     expect(result).toMatchObject({ ok: false, code: "protocol" });
     await Bun.sleep(300);
     expect(destination.accepted).toHaveLength(0);
@@ -278,6 +283,17 @@ row(
     await server.stop();
   },
 );
+
+/**
+ * A denied stream is ended by the server, not the client: after the whole reply it sends FIN and
+ * nothing more, and it stops the client's direction with code 1, the code the server's close log
+ * reports as `resetCode` (reference: "an open-error reply followed by carrier close"). The client
+ * closes nothing until it has seen both.
+ */
+function expectServerEnded(context: RowContext, result: WtOpen) {
+  context.evidence("terminal", result.terminal);
+  expect(result.terminal).toEqual({ readable: "fin", writable: "stopped:1", extraBytes: 0 });
+}
 
 /** One log event for a stream refused while opening, and never an open event. */
 async function refusedOnce(server: RunningServer) {
@@ -325,6 +341,7 @@ row(
     const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
     context.carrier("webtransport");
     const result = await page.open({ ...stream(server, token), omitWindow: true });
+    expectServerEnded(context, result);
     expect(result).toMatchObject({ ok: false, code: "protocol" });
     expect(destination.accepted).toHaveLength(0);
     await clean(page, server, [destination]);
@@ -344,6 +361,7 @@ row(
     context.carrier("webtransport");
     // A reset that overtook the reply would surface as code "reset".
     const result = await page.open(stream(server, token));
+    expectServerEnded(context, result);
     expect(result).toMatchObject({ ok: false, code: "target-refused" });
     await clean(page, server, []);
     context.evidence("log", await refusedOnce(server));
@@ -365,6 +383,7 @@ row(
     });
     context.carrier("webtransport");
     const result = await page.open(stream(server, token));
+    expectServerEnded(context, result);
     expect(result).toMatchObject({ ok: false, code: "target-timeout" });
     await clean(page, server, []);
     context.evidence("log", await refusedOnce(server));
@@ -568,6 +587,7 @@ for (const [label, code, tokenFor, port] of [
         sessionToken: token,
       });
       // The whole reply arrives before the stream is reset: a reset first would read as "reset".
+      expectServerEnded(context, result);
       expect(result).toMatchObject({ ok: false, code });
       await Bun.sleep(200);
       expect(destination.accepted).toHaveLength(0);
@@ -761,7 +781,8 @@ row(
     await page.writeText(live, "live").catch(() => {});
     const liveStatus = await page.until(live, "s.end || s.text === 'live'", 10_000);
     context.evidence("liveSession", liveStatus.end ?? "survived");
-    if (context.divergence) expect(liveStatus.end).toMatch(/^(reset|error):/);
+    // Recorded TypeScript result: the swap resets the live session with code 4 (shutdown/rotation).
+    if (context.divergence) expect(liveStatus.end).toBe("reset:4");
     else
       expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
     for (const id of [fresh].concat(liveStatus.end ? [] : [live])) {

@@ -1,6 +1,7 @@
 // Loopback destinations. Each target records what it observed per accepted connection, so rows
 // assert delivery at the destination: bytes and digest at EOF, reset versus orderly end, and the
 // accepted socket's endpoints.
+import { Tracked, type Owner } from "./ownership.ts";
 import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -48,8 +49,8 @@ export interface Target {
   close(): Promise<void>;
 }
 
-const targets = new Set<Target>();
-const children = new Set<ChildProcess>();
+const targets = new Tracked<Target>("target", (entry) => entry.close());
+const children = new Tracked<ChildProcess>("child process", (child) => child.kill("SIGKILL"));
 
 export async function target(handler: Handler): Promise<Target> {
   const accepted: Accepted[] = [];
@@ -284,11 +285,11 @@ export async function stalledAccept(): Promise<{ port: number; close(): Promise<
   };
 }
 
-/** Closes every target and child this process created. Returns how many were left open. */
-export async function closeTargets(): Promise<number> {
-  const left = targets.size + children.size;
-  await Promise.all(Array.from(targets, (entry) => entry.close()));
-  for (const child of children) child.kill("SIGKILL");
-  children.clear();
-  return left;
+/** Closes the targets and children `owner` created (all without an owner). Returns how many. */
+export async function closeTargets(owner?: Owner): Promise<number> {
+  const open = targets.take(owner);
+  const spawned = children.take(owner);
+  await Promise.all(open.map((entry) => entry.close()));
+  for (const child of spawned) child.kill("SIGKILL");
+  return open.length + spawned.length;
 }

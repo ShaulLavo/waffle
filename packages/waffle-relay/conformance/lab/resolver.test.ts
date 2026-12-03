@@ -86,33 +86,41 @@ for (const [label, host, code] of [
     await server.stop();
   });
 
-row(
-  "g3.dns.late-answer",
-  "a resolution slower than the connect deadline is denied in time, and the late answer never dials",
-  async (context) => {
-    const server = await launch({
-      destinations: [named("late.qual.test")],
-      limits: { connectTimeoutMs: 3000 },
-    });
-    context.carrier("websocket");
-    const before = (await accepted()).length;
-    const started = performance.now();
-    const result = await open(server, named("late.qual.test"), { ms: 10_000 });
-    const elapsed = performance.now() - started;
-    context.evidence("denial", {
-      code: result.ok ? "opened" : result.code,
-      ms: Math.round(elapsed),
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(["dns-failed", "target-timeout"]).toContain(result.code);
-    expect(elapsed).toBeLessThan(4500);
-    // The answer arrives at 4 s; give it time to be (wrongly) used.
-    await Bun.sleep(3000);
-    expect((await accepted()).length).toBe(before);
-    await expectClean(server);
-    await server.stop();
-  },
-);
+// late.qual.test answers after 4 s. The lab resolver gives up after 2 s (resolv.conf `timeout:2
+// attempts:1`), so the deadline that fires first decides the reply. Each order has one exact
+// outcome; in both, the late answer never dials and the open ends with one log entry.
+for (const [label, connectTimeoutMs, code, within] of [
+  ["resolver-deadline", 3000, "dns-failed", [1500, 3000]],
+  ["opening-deadline", 1000, "target-timeout", [900, 2000]],
+] as const)
+  row(
+    `g3.dns.late-answer-${label}`,
+    `the ${label.replace("-", " ")} fires first on a 4 s answer: ${code} in time, no late dial, one log entry`,
+    async (context) => {
+      const server = await launch({
+        destinations: [named("late.qual.test")],
+        limits: { connectTimeoutMs },
+      });
+      context.carrier("websocket");
+      const before = (await accepted()).length;
+      const started = performance.now();
+      const result = await open(server, named("late.qual.test"), { ms: 10_000 });
+      const elapsed = performance.now() - started;
+      const observed = result.ok ? "opened" : result.code;
+      context.evidence("denial", { code: observed, ms: Math.round(elapsed) });
+      expect(observed).toBe(code);
+      expect(elapsed).toBeGreaterThanOrEqual(within[0]);
+      expect(elapsed).toBeLessThan(within[1]);
+      // The answer arrives at 4 s; give it time to be (wrongly) used.
+      await Bun.sleep(Math.max(0, 5000 - elapsed));
+      expect((await accepted()).length).toBe(before);
+      await expectClean(server);
+      context.evidence("logs", server.logs);
+      expect(server.logs.filter((entry) => entry.event === "open")).toEqual([]);
+      expect(server.logs).toHaveLength(1);
+      await server.stop();
+    },
+  );
 
 row(
   "g1.b1-ehostunreach",

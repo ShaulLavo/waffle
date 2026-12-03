@@ -35,7 +35,6 @@ async function setup(spec: Omit<ServerSpec, "origins">) {
     { stdio: "pipe" },
   );
   const page = await wtPage({ files: { "/client.js": bundle } });
-  onTeardown(() => page.close());
   const server = await launch({ ...spec, origins: [page.origin] });
   return { page, server, token: mint(server.secret) };
 }
@@ -123,7 +122,7 @@ for (const carrier of ["webtransport", "websocket"] as const)
 
 row(
   "g3.client.rediscovery",
-  "published client across three certificate rotations: new sessions rediscover, old pin refused, WebSocket survives",
+  "published client across three certificate rotations: live stream per divergence, readiness gap, new sessions rediscover, old pin refused, WebSocket survives",
   async (context) => {
     const destination = await target(echo);
     const { page, server, token } = await setup({
@@ -140,12 +139,21 @@ row(
         const wt = createRelayConnect({ ...options, carriers: ["webtransport"] });
         const ws = createRelayConnect({ ...options, carriers: ["websocket"] });
         const held = await ws.connect({ host, port: 9000 }, new AbortController().signal);
+        // A published WebTransport stream open before the first swap, proven live.
+        const live = await wt.connect({ host, port: 9000 }, new AbortController().signal);
+        const liveWriter = live.writable.getWriter();
+        const liveReader = live.readable.getReader();
+        await liveWriter.write(new TextEncoder().encode("before"));
+        const before = new TextDecoder().decode((await liveReader.read()).value);
+        if (before !== "before") throw new Error(`live stream echoed ${before}`);
         (window as any).client = {
           wt,
           ws,
           host,
           writer: held.writable.getWriter(),
           reader: held.readable.getReader(),
+          liveWriter,
+          liveReader,
         };
       },
       { endpoint: server.endpoint, token, host: HOST },
@@ -159,8 +167,24 @@ row(
     let previous = await currentHash(server, token);
     if (!previous) throw new Error("discovery advertised no certificate");
     const cycles: unknown[] = [];
+    let liveEnded = false;
     for (let cycle = 0; cycle < ROTATIONS; cycle++) {
-      const current = await nextHash(server, token, previous);
+      const readiness = watchReadiness(server);
+      const current = await nextHash(server, token, previous).finally(() => readiness.stop());
+      const gap = await readiness.stop();
+      // The stream opened before the first swap: still echoing, or ended with the reset message.
+      const live: string = liveEnded
+        ? "ended"
+        : await page.page.evaluate(async (): Promise<string> => {
+            const state = (window as any).client;
+            try {
+              await state.liveWriter.write(new TextEncoder().encode("live"));
+              return new TextDecoder().decode((await state.liveReader.read()).value);
+            } catch (error) {
+              return `error:${error instanceof Error ? error.message : String(error)}`;
+            }
+          });
+      liveEnded ||= live.startsWith("error:");
       const proof = await page.page.evaluate(
         async ({ cycle, oldHash, url }) => {
           const state = (window as any).client;
@@ -202,7 +226,15 @@ row(
         },
         { cycle, oldHash: previous, url: await wtUrl(server, token) },
       );
-      cycles.push({ cycle: cycle + 1, ...proof });
+      cycles.push({ cycle: cycle + 1, ...proof, live, readyz: gap });
+      if (context.divergence) {
+        // Recorded TypeScript result: the swap resets the live stream on the first cycle, and
+        // /readyz answers 503 while the listener recycles, on every cycle.
+        expect(live).toBe(cycle === 0 ? "error:ECONNRESET" : "ended");
+        expect(gap.unavailable).toBeGreaterThan(0);
+      } else {
+        expect(live).toBe("live");
+      }
       expect(proof).toEqual({
         survived: `websocket-survived-${cycle}`,
         carrier: "webtransport",
@@ -212,19 +244,49 @@ row(
       previous = current;
     }
     context.evidence("cycles", cycles);
-    await page.page.evaluate(async () => {
+    await page.page.evaluate(async (liveEnded) => {
       const state = (window as any).client;
       await state.writer.close();
       while (!(await state.reader.read()).done);
+      if (!liveEnded) {
+        await state.liveWriter.close();
+        while (!(await state.liveReader.read()).done);
+      }
       await state.wt.close();
       await state.ws.close();
-    });
+    }, liveEnded);
     await page.closeSessions();
     await expectClean(server, [destination], 15_000);
     await server.stop();
   },
   60_000,
 );
+
+/**
+ * Polls /readyz with four overlapping requests until stopped, so a recycle gap of a few
+ * milliseconds is sampled; counts the 503 answers.
+ */
+function watchReadiness(server: RunningServer) {
+  let running = true;
+  const counts = { requests: 0, unavailable: 0 };
+  const poll = async () => {
+    while (running) {
+      const response = await fetch(`${server.endpoint}readyz`).catch(() => undefined);
+      await response?.arrayBuffer();
+      counts.requests++;
+      if (response?.status === 503) counts.unavailable++;
+    }
+  };
+  const pollers = [poll(), poll(), poll(), poll()];
+  let stopped: Promise<typeof counts> | undefined;
+  return {
+    stop() {
+      running = false;
+      stopped ??= Promise.all(pollers).then(() => counts);
+      return stopped;
+    },
+  };
+}
 
 async function wtUrl(server: RunningServer, token: string): Promise<string> {
   const response = await fetch(`${server.endpoint}v1/tcp/session`, {

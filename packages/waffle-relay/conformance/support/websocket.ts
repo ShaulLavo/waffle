@@ -2,6 +2,7 @@
 // ("TCP protocol v1"). It imports no relay code, so it can drive any server.
 import { WebSocket } from "ws";
 import type { RunningServer } from "../launcher.ts";
+import { Tracked, type Owner } from "./ownership.ts";
 import { mint } from "./token.ts";
 
 export interface OpenOptions {
@@ -37,7 +38,7 @@ export interface CloseResult {
   readonly at: number;
 }
 
-const sockets = new Set<WebSocket>();
+const sockets = new Tracked<WebSocket>("socket", (ws) => ws.terminate());
 
 export function wsUrl(server: RunningServer): string {
   return server.endpoint.replace(/^http/, "ws") + "v1/tcp";
@@ -270,10 +271,9 @@ export class WireStream {
   }
 }
 
-/** Terminates every socket this process still holds. Returns how many were open. */
-export function terminateAll(): number {
-  const open = sockets.size;
-  for (const ws of sockets) ws.terminate();
-  sockets.clear();
-  return open;
+/** Terminates the sockets `owner` still holds (all without an owner). Returns how many. */
+export function terminateAll(owner?: Owner): number {
+  const open = sockets.take(owner);
+  for (const ws of open) ws.terminate();
+  return open.length;
 }

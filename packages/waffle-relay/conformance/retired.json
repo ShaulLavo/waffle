@@ -88,8 +88,13 @@
     {
       "path": "packages/waffle-relay/tests/tcp-server-timeout.test.ts",
       "slice": "S1",
-      "replacement": ["g2.ws.connect-timeout", "g2.ws.header-timeout"],
-      "note": "The hanging-resolution half moves to the lab DNS rows (conformance/lab).",
+      "replacement": [
+        "g2.ws.connect-timeout",
+        "g2.ws.header-timeout",
+        "g3.dns.late-answer-resolver-deadline",
+        "g3.dns.late-answer-opening-deadline"
+      ],
+      "note": "The hanging resolution runs in the lab against a 4 s answer, once per deadline order: the opening deadline first gives target-timeout, the resolver's first gives dns-failed; both with no late dial and one log entry.",
       "references": ["tcp-server-timeout"]
     },
     {

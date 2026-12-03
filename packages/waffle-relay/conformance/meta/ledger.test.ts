@@ -49,6 +49,8 @@ const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
   encoding: "utf8",
 }).trim();
 const ledgerPath = "packages/waffle-relay/conformance/retired.json";
+/** This check's own file: its synthetic literals are not references. */
+const selfPath = "packages/waffle-relay/conformance/meta/ledger.test.ts";
 const ledger: Ledger = JSON.parse(readFileSync(join(root, ledgerPath), "utf8"));
 const order = (slice: string) => ledger.slices.indexOf(slice);
 const current = order(ledger.currentSlice);
@@ -58,7 +60,7 @@ const SCANNED =
 // Lockfiles stay in scope: the addon entry retires their package keys too.
 const UNSCANNED = [/^plans\//, /\/plans\//, /^\.internal\//, /CHANGELOG\.md$/];
 
-/** Live files: tracked and new, minus the ledger, plans, working notes and history. */
+/** Live files: tracked and new, minus the ledger, this check, plans, working notes and history. */
 function liveFiles(): string[] {
   const listed = execFileSync(
     "git",
@@ -71,7 +73,7 @@ function liveFiles(): string[] {
   );
   return listed
     .split("\0")
-    .filter((file) => file && file !== ledgerPath && SCANNED.test(file))
+    .filter((file) => file && file !== ledgerPath && file !== selfPath && SCANNED.test(file))
     .filter(
       (file) => !UNSCANNED.some((pattern) => pattern.test(file)) && existsSync(join(root, file)),
     );
@@ -134,27 +136,34 @@ test("external groups name an owner, a command, their inputs and the gates they 
   }
 });
 
-test("retired entries are gone and unreferenced; pending entries still exist", () => {
-  const files = liveFiles();
-  const text = new Map(files.map((file) => [file, readFileSync(join(root, file), "utf8")]));
+/**
+ * Ledger problems for `entries` at slice index `currentIndex`, over `text` (live file bodies). Pure,
+ * so the meta test can prove it on a synthetic ledger and file set.
+ */
+export function audit(
+  entries: readonly Entry[],
+  currentIndex: number,
+  text: ReadonlyMap<string, string>,
+  exists: (path: string) => boolean,
+): string[] {
   const problems: string[] = [];
-  for (const entry of ledger.entries) {
-    const retired = order(entry.slice) <= current;
+  const bodies = Array.from(text.values());
+  for (const entry of entries) {
+    const retired = order(entry.slice) <= currentIndex;
     if (entry.file && entry.text) {
-      const present = readFileSync(join(root, entry.file), "utf8").includes(entry.text);
+      const present = (text.get(entry.file) ?? "").includes(entry.text);
       if (present === retired)
         problems.push(
           `${entry.file}: "${entry.text}" ${retired ? "still present" : "already gone; move the entry"}`,
         );
       continue;
     }
-    if (entry.path && existsSync(join(root, entry.path)) === retired)
+    if (entry.path && exists(entry.path) === retired)
       problems.push(
         `${entry.path} ${retired ? `still exists after ${entry.slice}` : `is gone before ${entry.slice}; move the entry`}`,
       );
     if (!retired) {
       // A pending entry's own matchers must hit something today, or they would prove nothing.
-      const bodies = Array.from(text.values());
       const idle = (entry.references ?? []).filter(
         (name) => !bodies.some((body) => body.includes(name)),
       );
@@ -171,16 +180,35 @@ test("retired entries are gone and unreferenced; pending entries still exist", (
           .map(([file]) => `${file} references retired ${name}`),
       );
   }
-  expect(problems).toEqual([]);
+  return problems;
+}
+
+test("retired entries are gone and unreferenced; pending entries still exist", () => {
+  const text = new Map(liveFiles().map((file) => [file, readFileSync(join(root, file), "utf8")]));
+  expect(audit(ledger.entries, current, text, (path) => existsSync(join(root, path)))).toEqual([]);
 }, 60_000);
 
-test("matchers are exact: no bare file stems, and lockfiles are scanned", () => {
-  expect(needles({ path: "packages/waffle-relay/src/client.ts", slice: "S7" })).toEqual([
-    "packages/waffle-relay/src/client.ts",
-    "src/client.ts",
+test("matchers are exact, lockfiles are scanned, and the check never scans itself", () => {
+  // Synthetic entries and files: nothing here names a real retirement, so this test stays valid
+  // after every slice.
+  expect(needles({ path: "packages/example/src/gone.ts", slice: "S1" })).toEqual([
+    "packages/example/src/gone.ts",
+    "src/gone.ts",
   ]);
-  expect(liveFiles()).toContain("bun.lock");
-  const addon = ledger.entries.find((entry) => entry.symbol === "@fails-components/webtransport");
-  const lock = readFileSync(join(root, "bun.lock"), "utf8");
-  expect(needles(addon!).some((name) => lock.includes(name))).toBe(true);
+  const addon = {
+    symbol: "@example/retired-addon",
+    slice: ledger.slices[0]!,
+    reason: "synthetic",
+    references: ['"@example/retired-addon@'],
+  };
+  const files = new Map([
+    ["bun.lock", '"@example/retired-addon": ["@example/retired-addon@1.0.0", "", {}, "sha512-x"],'],
+    ["README.md", "an unrelated client and server"],
+  ]);
+  const found = audit([addon], order(addon.slice), files, () => false);
+  expect(found).toContain('bun.lock references retired "@example/retired-addon@');
+  expect(found.some((problem) => problem.startsWith("README.md"))).toBe(false);
+  const live = liveFiles();
+  expect(live).toContain("bun.lock");
+  expect(live).not.toContain(selfPath);
 });

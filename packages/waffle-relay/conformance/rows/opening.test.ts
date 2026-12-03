@@ -148,7 +148,7 @@ for (const [label, code] of [
 ] as const)
   row(
     `g2.ws.denial-before-close-${label}`,
-    `${code}: the reply arrives before the carrier closes`,
+    `${code}: the reply arrives whole, then the server closes the carrier with 4001`,
     async (context) => {
       const refused = await refusedPort();
       const server = await launch({
@@ -162,7 +162,13 @@ for (const [label, code] of [
       const result = await open(server, destination, token ? { token } : {});
       context.carrier("websocket");
       expect(result.ok ? "open" : result.code).toBe(code);
-      if (!result.ok) expect(result.reply).toEqual({ v: 1, ok: false, code });
+      if (result.ok) throw new Error("the open was accepted");
+      expect(result.reply).toEqual({ v: 1, ok: false, code });
+      // The server closes the carrier itself, with the target-reset code (4001, the WebSocket twin
+      // of the WebTransport denial's code 1); the client closes nothing.
+      const closed = await within(result.closed, 5000, "the server's carrier close");
+      context.evidence("close", closed.code);
+      expect(closed.code).toBe(4001);
       await expectClean(server);
       await server.stop();
     },

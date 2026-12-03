@@ -1,5 +1,6 @@
 // The lab runner's ownership rules, against a stub docker: a name collision refuses before any
-// mutation, and every exit path (failure, conflict, signal) removes only what this run created.
+// mutation, every exit path (failure, lost race, signal) removes only what carries this run's
+// label and its own image tag, and another run's resources survive.
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -10,16 +11,24 @@ const runner = join(import.meta.dir, "../lab/run.ts");
 const stub = join(import.meta.dir, "../fixtures/docker-stub.ts");
 const prefix = "relay-meta-lab-";
 const names = {
-  image: `${prefix}runtime:local`,
   network: `${prefix}net`,
   dns: `${prefix}dns`,
   canary: `${prefix}canary`,
   rows: `${prefix}rows`,
 };
 const MUTATING = /^(build|run|rm|network (create|rm)|image rm)\b/;
+const REMOVAL = /^(rm|network rm|image rm)\b/;
 
 function scratch() {
   const dir = mkdtempSync(join(scratchRoot(), "relay-meta-lab-"));
+  const state = () =>
+    JSON.parse(readFileSync(join(dir, "state.json"), "utf8")) as {
+      kind: string;
+      name: string;
+      id: string;
+      label: string;
+    }[];
+  const calls = () => readFileSync(join(dir, "log"), "utf8").trim().split("\n");
   return {
     dir,
     env: (extra: Record<string, string>) => ({
@@ -32,9 +41,16 @@ function scratch() {
       STUB_DIR: dir,
       ...extra,
     }),
-    calls: () => readFileSync(join(dir, "log"), "utf8").trim().split("\n"),
-    exists: (name: string) => existsSync(join(dir, "state", encodeURIComponent(name))),
-    /** Runner scratch left behind (lab and output directories), excluding the stub's own files. */
+    calls,
+    removals: () => calls().filter((call) => REMOVAL.test(call)),
+    /** The image tag this run built. */
+    tag: () =>
+      calls()
+        .find((call) => call.startsWith("build"))!
+        .split(" -t ")[1]!
+        .split(" ")[0]!,
+    state,
+    /** Runner scratch left behind (lab directories), excluding the stub's own files. */
     leftovers: () =>
       readdirSync(dir).filter(
         (entry) => entry.startsWith(`${prefix}lab-`) && !entry.includes("output"),
@@ -47,52 +63,58 @@ test("an existing resource refuses the run before any mutation, and stays", () =
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_EXISTING: names.network }),
+      env: run.env({ STUB_EXISTING: `network:${names.network}` }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("Nothing was changed");
     expect(run.calls().filter((call) => MUTATING.test(call))).toEqual([]);
-    expect(run.exists(names.network)).toBe(true);
+    expect(run.state().map((entry) => entry.name)).toEqual([names.network]);
     expect(run.leftovers()).toEqual([]);
   } finally {
     run.cleanup();
   }
 });
 
-test("a name lost to a race is not removed; what this run created is", () => {
+test("a race lost after preflight removes only this run's image; the winner's resources stay", () => {
   const run = scratch();
+  // Another run with the same prefix: its image under its own tag, and its network created
+  // between this run's preflight and its network create.
+  const theirImage = `${prefix}runtime:local`;
   try {
     const result = spawnSync("bun", [runner], {
       env: run.env({
-        STUB_FAIL: "network create",
-        STUB_FAIL_MSG: `Error response from daemon: network with name ${names.network} already exists`,
+        STUB_EXISTING: `image:${theirImage}`,
+        STUB_RACE: `network:${names.network}`,
       }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
-    const removals = run.calls().filter((call) => /^(rm|network rm|image rm)\b/.test(call));
-    expect(removals).toEqual([`image rm ${names.image}`]);
+    const ours = run.tag();
+    expect(ours).not.toBe(theirImage);
+    expect(run.removals()).toEqual([`image rm ${ours}`]);
+    expect(run.state().map((entry) => entry.name)).toEqual([theirImage, names.network]);
     expect(run.leftovers()).toEqual([]);
   } finally {
     run.cleanup();
   }
 });
 
-test("a failed creation is cleaned up with everything else this run created", () => {
+test("a failure after setup removes everything this run created, by ID", () => {
   const run = scratch();
   try {
     const result = spawnSync("bun", [runner], {
-      env: run.env({ STUB_FAIL: "run -d", STUB_FAIL_MSG: "stub: container failed to start" }),
+      env: run.env({ STUB_FAIL: "logs relay-meta-lab-dns", STUB_FAIL_MSG: "stub: no logs" }),
       encoding: "utf8",
     });
     expect(result.status).not.toBe(0);
-    const removals = run.calls().filter((call) => /^(rm|network rm|image rm)\b/.test(call));
-    expect(removals).toEqual([
-      `rm -f ${names.dns}`,
-      `network rm ${names.network}`,
-      `image rm ${names.image}`,
+    expect(run.removals()).toEqual([
+      `rm -f id-container-${names.dns}`,
+      `rm -f id-container-${names.canary}`,
+      `network rm id-network-${names.network}`,
+      `image rm ${run.tag()}`,
     ]);
+    expect(run.state()).toEqual([]);
     expect(run.leftovers()).toEqual([]);
   } finally {
     run.cleanup();
@@ -101,33 +123,31 @@ test("a failed creation is cleaned up with everything else this run created", ()
 
 test("an interrupt during the rows run removes exactly this run's resources", async () => {
   const run = scratch();
+  const theirs = `${prefix}runtime:another`;
   try {
     const child = spawn("bun", [runner], {
-      env: run.env({ STUB_HANG: "run --rm" }),
+      env: run.env({ STUB_HANG: "run --rm", STUB_EXISTING: `image:${theirs}` }),
       detached: true,
       stdio: "ignore",
     });
     const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
     const deadline = performance.now() + 30_000;
-    while (
-      !existsSync(join(run.dir, "log")) ||
-      !run.calls().some((call) => call.startsWith("run --rm"))
-    ) {
+    const started = () =>
+      existsSync(join(run.dir, "log")) && run.calls().some((call) => call.startsWith("run --rm"));
+    while (!started()) {
       if (performance.now() > deadline) throw new Error("the rows run never started");
       await Bun.sleep(50);
     }
     // Ctrl-C reaches the whole process group, docker included.
     process.kill(-child.pid!, "SIGINT");
     expect(await exited).not.toBe(0);
-    const removals = run.calls().filter((call) => /^(rm|network rm|image rm)\b/.test(call));
-    expect(removals).toEqual([
-      `rm -f ${names.rows}`,
-      `rm -f ${names.canary}`,
-      `rm -f ${names.dns}`,
-      `network rm ${names.network}`,
-      `image rm ${names.image}`,
+    expect(run.removals()).toEqual([
+      `rm -f id-container-${names.dns}`,
+      `rm -f id-container-${names.canary}`,
+      `network rm id-network-${names.network}`,
+      `image rm ${run.tag()}`,
     ]);
-    for (const name of Object.values(names)) expect(run.exists(name), name).toBe(false);
+    expect(run.state().map((entry) => entry.name)).toEqual([theirs]);
     expect(run.leftovers()).toEqual([]);
   } finally {
     run.cleanup();

@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
 import { fillPayload } from "./payload.ts";
+import { onTeardown } from "./rows.ts";
 
 export interface WtStatus {
   readonly received: number;
@@ -20,8 +21,16 @@ export interface WtStatus {
   readonly text: string;
 }
 
+/** What the server did to a denied stream before the client touched it. */
+export interface WtTerminal {
+  readonly readable: string;
+  readonly writable: string;
+  readonly extraBytes: number;
+}
+
 export interface WtOpen {
   readonly ok: boolean;
+  readonly terminal?: WtTerminal;
   readonly id?: number;
   readonly code?: string;
   readonly error?: string;
@@ -163,6 +172,8 @@ export async function wtPage(
     },
   };
   pages.add(value);
+  // The row that opened the page owns it; one opened after its row ended is closed at once.
+  onTeardown(() => value.close());
   return value;
 }
 
@@ -196,6 +207,19 @@ const pageClient = `(() => {
     const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("session not ready in 10 s")), 10000); });
     try { await Promise.race([wt.ready, expired]); } catch (e) { wt.close(); throw e; } finally { clearTimeout(timer); }
     return wt;
+  }
+  // Readable: "fin" (server FIN), "reset:<code>" or "open" after 5 s. Writable: "stopped:<code>"
+  // (server STOP_SENDING) or "open" after a further 1 s. Extra bytes after the reply are counted.
+  async function serverTerminal(reader, writer, extra) {
+    const code = (e) => (e && typeof e === "object" && "streamErrorCode" in e ? e.streamErrorCode : String(e));
+    const capped = (promise, ms, fallback) => Promise.race([promise, new Promise((r) => setTimeout(() => r(fallback), ms))]);
+    const readable = await capped((async () => {
+      try {
+        for (;;) { const next = await reader.read(); if (next.done) return "fin"; extra += next.value.length; }
+      } catch (e) { return "reset:" + code(e); }
+    })(), 5000, "open");
+    const writable = await capped(writer.closed.then(() => "closed", (e) => "stopped:" + code(e)), 1000, "open");
+    return { readable, writable, extraBytes: extra };
   }
   function u32(value) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, value); return b; }
   function concat(a, b) { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; }
@@ -231,7 +255,13 @@ const pageClient = `(() => {
     } catch (e) { return { ok: false, code: "reset", error: String(code(e)) }; }
     const length = new DataView(buffer.buffer).getUint16(0);
     const reply = JSON.parse(new TextDecoder().decode(buffer.subarray(2, 2 + length)));
-    if (!reply.ok) { reader.cancel().catch(() => {}); writer.abort().catch(() => {}); return { ok: false, code: reply.code }; }
+    if (!reply.ok) {
+      // The server must end a denied stream itself: observe its action on both directions under a
+      // hang cap before the client closes anything.
+      const terminal = await serverTerminal(reader, writer, buffer.length - 2 - length);
+      reader.cancel().catch(() => {}); writer.abort().catch(() => {});
+      return { ok: false, code: reply.code, terminal };
+    }
     const id = ++next;
     const s = { wt, writer, reader, window, peerWindow: reply.window, sendCredit: reply.window, received: 0, released: 0, consumed: 0,
       creditHanded: 0, peerFin: false, localFin: false, end: null, mismatch: -1, seed: o.seed, text: "", keepText: !!o.text,

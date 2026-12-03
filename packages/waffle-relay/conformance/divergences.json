@@ -45,7 +45,7 @@
       "row": "g1.wt.rotation",
       "server": "typescript",
       "summary": "Rotation resets live WebTransport sessions",
-      "typescript": "a stream on a session opened before the certificate swap is reset; new sessions use the new hash, the old pin is refused, WebSocket streams survive",
+      "typescript": "a stream on a session opened before the certificate swap is reset with application code 4 (shutdown or rotation); new sessions use the new hash, the old pin is refused, WebSocket streams survive",
       "native": "live sessions survive a swap; new sessions use the new hash and the old pin is refused",
       "enforcedFrom": "S4"
     },
@@ -80,6 +80,14 @@
       "summary": "Only 63 streams fit beside the CONNECT stream on one WebTransport session",
       "typescript": "with all 64 opens issued before any I/O, exactly one createBidirectionalStream rejects (the connection's 64 bidirectional streams include the CONNECT stream); the server refuses none and the 63 admitted streams complete intact",
       "native": "all 64 streams are created and admitted and complete their I/O on one session",
+      "enforcedFrom": "S4"
+    },
+    {
+      "row": "g3.client.rediscovery",
+      "server": "typescript",
+      "summary": "Rotation resets the published client's live WebTransport stream and recycles the listener",
+      "typescript": "a published WebTransport stream opened before the first swap fails its next read with ECONNRESET, and /readyz answers 503 for a few milliseconds while the listener recycles on every swap; new streams rediscover the new hash, the old pin is refused, WebSocket survives",
+      "native": "the live stream keeps echoing across all three swaps; new streams use the new hash and the old pin is refused",
       "enforcedFrom": "S4"
     }
   ]

@@ -1,7 +1,8 @@
 // Control rows for meta/harness.test.ts, run in a child `bun test`. Each one breaks a harness rule
 // and must fail; none of them may leave a server, process or scratch directory behind.
+import { writeFileSync } from "node:fs";
 import { launch } from "../launcher.ts";
-import { row } from "../support/rows.ts";
+import { onTeardown, row } from "../support/rows.ts";
 import { sink, target } from "../support/targets.ts";
 
 const HOST = "relay.conformance.test";
@@ -30,3 +31,36 @@ if (control === "hung")
   );
 
 if (control === "no-carrier") row("control.no-carrier", "records no carrier", async () => {});
+
+if (control === "falsy-throw")
+  row("control.falsy-throw", "throws false", async (context) => {
+    context.carrier("websocket");
+    // oxlint-disable-next-line no-throw-literal -- the control throws a falsy non-Error on purpose
+    throw false;
+  });
+
+if (control === "falsy-teardown")
+  row("control.falsy-teardown", "its cleanup rejects with undefined", async (context) => {
+    context.carrier("websocket");
+    onTeardown(() => Promise.reject(undefined));
+  });
+
+if (control === "late-resume") {
+  // The first row times out at 500 ms; its body resumes at 1500 ms, while the next row runs, and
+  // registers cleanup and starts a server. Both belong to the first row.
+  row(
+    "control.late-first",
+    "resumes after its deadline",
+    async (context) => {
+      context.carrier("websocket");
+      await Bun.sleep(1500);
+      onTeardown(async () => writeFileSync(process.env.CONTROL_MARKER!, "ran"));
+      await launch({ destinations: [] });
+    },
+    500,
+  );
+  row("control.late-next", "runs while the previous body resumes", async (context) => {
+    context.carrier("websocket");
+    await Bun.sleep(3000);
+  });
+}

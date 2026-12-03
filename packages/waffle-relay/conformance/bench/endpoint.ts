@@ -1,31 +1,58 @@
 // A bench endpoint process: a target or a protocol v1 client, each in its own process so the
 // coordinator measures its CPU apart from the server's. Received bytes are hashed in a worker
-// thread, off the receive loop; the receiver records when the last byte arrived and reports the
-// digest afterwards. Talks to the coordinator in JSON lines (stdout) and commands (stdin: go).
+// thread, off the receive loop. The measured interval ends at the last payload byte: a receiver
+// emits `last` when its expected byte count has arrived, a sender when it wrote its last byte, each
+// with its own CPU and the server's sampled at that moment. EOF, close and the digest are reported
+// afterwards in `done` and checked separately. Talks to the coordinator in JSON lines (stdout) and
+// commands (stdin: `go <server pid>`, answered with `armed`).
 //
-//   bun endpoint.ts target sink
+//   bun endpoint.ts target sink [<bytes>]           (`last` once <bytes> arrived on a connection)
 //   bun endpoint.ts target push <seed> <bytes>      (pushes after the client's one-byte request)
 //   bun endpoint.ts client up|down <seed> <bytes>   (BENCH_URL, BENCH_ORIGIN, BENCH_TOKEN,
 //   bun endpoint.ts client latency|burst <count>     BENCH_HOST, BENCH_PORT, BENCH_WINDOW)
+//
+// BENCH_FIN_DELAY_MS holds a sender's FIN back after its last byte: a control proving that FIN
+// and close are outside the measured interval.
 //
 // The client speaks the WebSocket carrier with the runtime's built-in WebSocket. It imports no
 // relay code.
 import { createServer, type Socket } from "node:net";
 import type { HasherMessage } from "./hasher.ts";
-import { BLOCK, FRAME, benchBlock, benchFrame } from "./stream.ts";
+import { BLOCK, FRAME, benchBlock, benchFrame, processCpu } from "./stream.ts";
 
 const [role, mode, ...rest] = process.argv.slice(2);
 const now = () => performance.timeOrigin + performance.now();
 const emit = (value: object) => process.stdout.write(JSON.stringify(value) + "\n");
+const finDelay = Number(process.env.BENCH_FIN_DELAY_MS ?? 0);
 
-/** Resolves on the coordinator's `go` line. */
-const go = new Promise<void>((resolve) => {
+/** Resolves with the server's pid on the coordinator's `go` line. */
+const go = new Promise<number>((resolve) => {
   let buffered = "";
   process.stdin.on("data", (chunk: Buffer) => {
     buffered += chunk.toString();
-    if (buffered.includes("go\n")) resolve();
+    const match = /^go (\d+)$/m.exec(buffered);
+    if (match) resolve(Number(match[1]));
   });
 });
+let serverPid = 0;
+void go.then((pid) => {
+  serverPid = pid;
+  emit({ event: "armed" });
+});
+
+/** The end of the measured interval for this endpoint: now, its CPU and the server's. */
+function last(extra: object = {}): void {
+  const at = now();
+  emit({
+    event: "last",
+    ...extra,
+    at,
+    self: processCpu(process.pid),
+    server: processCpu(serverPid),
+  });
+}
+
+const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function hasher() {
   const worker = new Worker(new URL("./hasher.ts", import.meta.url).href);
@@ -54,22 +81,23 @@ function own(chunk: Buffer): ArrayBuffer {
   return new Uint8Array(chunk).buffer;
 }
 
-function sink(): void {
+function sink(expected: number): void {
   const hashing = hasher();
   let next = 0;
   const server = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => {
     const id = next++;
     let bytes = 0;
     socket.on("data", (chunk: Buffer) => {
+      const before = bytes;
       bytes += chunk.length;
       hashing.update(id, own(chunk), 0);
+      if (expected > 0 && before < expected && bytes >= expected) last({ id });
     });
     socket.on("end", () => {
-      const lastByteAt = now();
       socket.end();
       void hashing
         .digest(id)
-        .then((digest) => emit({ event: "done", id, bytes, digest, lastByteAt }));
+        .then((digest) => emit({ event: "done", id, bytes, eof: true, digest }));
     });
     socket.on("error", (error) => emit({ event: "error", id, error: String(error) }));
   });
@@ -95,9 +123,12 @@ function pump(socket: Socket, block: Uint8Array, length: number): void {
       for (let at = 0; at < chunk.length; at += FRAME)
         benchFrame(block, offset + at, chunk.subarray(at, Math.min(chunk.length, at + FRAME)));
       offset += chunk.length;
-      if (!socket.write(chunk)) return void socket.once("drain", write);
+      const flushed = socket.write(chunk);
+      if (offset >= length) break;
+      if (!flushed) return void socket.once("drain", write);
     }
-    socket.end();
+    last();
+    void later(finDelay).then(() => socket.end());
   };
   write();
 }
@@ -180,21 +211,25 @@ async function upload(carrier: Carrier, seed: number, length: number) {
     sendCredit -= size;
     sent += size;
   }
+  last();
+  await later(finDelay);
   carrier.ws.send(Uint8Array.of(1));
   return { closeCode: await carrier.closed };
 }
 
-async function download(carrier: Carrier, window: number) {
+async function download(carrier: Carrier, window: number, expected: number) {
   const hashing = hasher();
   let received = 0;
   let credited = 0;
-  let lastByteAt = 0;
+  let fin = false;
   carrier.ws.addEventListener("message", (event) => {
     const buffer = event.data as ArrayBuffer;
     const type = new Uint8Array(buffer, 0, 1)[0];
     if (type === 0) {
+      const before = received;
       received += buffer.byteLength - 1;
       hashing.update(0, buffer, 1);
+      if (before < expected && received >= expected) last();
       if (received - credited >= window / 4) {
         carrier.ws.send(credit(received - credited));
         credited = received;
@@ -202,7 +237,7 @@ async function download(carrier: Carrier, window: number) {
       return;
     }
     if (type !== 1) return;
-    lastByteAt = now();
+    fin = true;
     if (received > credited) carrier.ws.send(credit(received - credited));
     credited = received;
     carrier.ws.send(Uint8Array.of(1));
@@ -210,7 +245,7 @@ async function download(carrier: Carrier, window: number) {
   // The push target starts on this one-byte request, after the coordinator's go.
   carrier.ws.send(Uint8Array.of(0, 0x47));
   const closeCode = await carrier.closed;
-  return { closeCode, bytes: received, digest: await hashing.digest(0), lastByteAt };
+  return { closeCode, bytes: received, fin, digest: await hashing.digest(0) };
 }
 
 async function opens(kind: "latency" | "burst", count: number, window: number) {
@@ -241,11 +276,11 @@ async function client(): Promise<void> {
   const result =
     mode === "up"
       ? await upload(carrier, Number(rest[0]), Number(rest[1]))
-      : await download(carrier, window);
+      : await download(carrier, window, Number(rest[1]));
   emit({ event: "done", ...result });
 }
 
-if (role === "target" && mode === "sink") sink();
+if (role === "target" && mode === "sink") sink(Number(rest[0] ?? 0));
 else if (role === "target" && mode === "push") push(Number(rest[0]), Number(rest[1]));
 else if (role === "client")
   client().catch((error) => {
