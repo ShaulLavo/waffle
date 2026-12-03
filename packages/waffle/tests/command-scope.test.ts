@@ -11,39 +11,27 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry, type CommandPrograms } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import type { ProcessContext, SpawnRequest } from "../proc/types.js";
+import type { ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerDescriptorCodec,
   type WorkerProcessClientOptions,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
-import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import {
+  emptyModule as executable,
+  guestChannel,
+  guestRequest as request,
+  inProcessOwner,
+  noDescriptors,
+  spawnableFilesystem,
+} from "./owner-page-helpers.js";
 
 const ready = () => {};
-const executable = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
-const request: SpawnRequest = {
-  executable: "/guest",
-  argv: ["guest"],
-  cwd: "/",
-  env: {},
-  job: -1,
-  fds: [],
-};
-const noDescriptors: WorkerDescriptorCodec = {
-  export() {
-    throw Error("unexpected descriptor export");
-  },
-  import() {
-    throw Error("unexpected descriptor import");
-  },
-  discard() {},
-};
 
 interface FixtureOptions {
   launch?: (context: ProcessContext) => void | Promise<void>;

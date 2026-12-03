@@ -2,10 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import {
-  connectTestIdentity as connectFilesystemIdentity,
-  createTestIdentity as createFilesystemIdentity,
-} from "./fixtures/vfs-test-identity.js";
+import { createTestIdentity as createFilesystemIdentity } from "./fixtures/vfs-test-identity.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -18,7 +15,7 @@ import {
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js";
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js";
-import { attachOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { attachOwner, portedFilesystem } from "./owner-page-helpers.js";
 
 export type QuietFailureStage =
   | "lazy-loader"
@@ -161,16 +158,7 @@ export async function browserQuietStartFailure(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: spawnableFilesystem({
-      connect(identity) {
-        const pair = connectFilesystemIdentity(identity);
-        ports.push(pair.client.port, pair.server.port);
-        return pair.client;
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    }),
+    filesystem: portedFilesystem(ports),
     launch(context) {
       launched++;
       if (controllerHook)

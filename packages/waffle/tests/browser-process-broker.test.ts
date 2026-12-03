@@ -82,6 +82,29 @@ function interruptibleFixtureProcesses() {
   return { identities, table, registry };
 }
 
+/** A broker whose supervisor activation is counted and whose launches are never expected. */
+function lazyBroker() {
+  const identities = new ProcessIdentityAllocator(),
+    table = new ProcessTable(identities);
+  let activations = 0;
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table,
+    registry: new ExecutableRegistry(),
+    activate: async () => {
+      activations++;
+      return import("../proc/index.js");
+    },
+    filesystem: unusedFilesystem(),
+    launch() {
+      throw new Error("unused");
+    },
+  });
+  return { identities, table, broker, activations: () => activations };
+}
+
 function unusedFilesystem(): ProcessFilesystem {
   return spawnableFilesystem({
     connect() {
@@ -393,24 +416,7 @@ test("failed direct root activation retains its consumer fence and stop capabili
 });
 
 test("adopting and closing a pipe-only root never activates a supervisor", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities);
-  let activations = 0;
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table,
-    registry: new ExecutableRegistry(),
-    activate: async () => {
-      activations++;
-      return import("../proc/index.js");
-    },
-    filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("unused");
-    },
-  });
+  const { identities, table, broker, activations } = lazyBroker();
   try {
     const root = createWorkerProcessTransport({
       pid: identities.pid(),
@@ -420,7 +426,7 @@ test("adopting and closing a pipe-only root never activates a supervisor", async
     root.data = { filesystem: createFilesystemIdentity() };
     await broker.adoptRuntimeRoot(root, { memory: [] });
     await broker.rootExit(workerProcessState(root).pid, 0);
-    expect(activations).toBe(0);
+    expect(activations()).toBe(0);
     expect(Array.from(table.values())).toHaveLength(0);
   } finally {
     await broker.dispose();
@@ -428,31 +434,14 @@ test("adopting and closing a pipe-only root never activates a supervisor", async
 });
 
 test("explicit lazy root identities advance the shared allocator before activation", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities);
-  let activations = 0;
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table,
-    registry: new ExecutableRegistry(),
-    activate: async () => {
-      activations++;
-      return import("../proc/index.js");
-    },
-    filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("unused");
-    },
-  });
+  const { identities, table, broker, activations } = lazyBroker();
   try {
     broker.reserveRoot({ pid: 1, job: 1 });
     expect(broker.reserveRoot({})).toBe(2);
     broker.reserveRoot({ pid: 40, job: 70 });
     expect(identities.pid()).toBe(41);
     expect(identities.job()).toBe(71);
-    expect(activations).toBe(0);
+    expect(activations()).toBe(0);
     expect(Array.from(table.values())).toHaveLength(0);
     const supervisor = await broker.ready();
     expect(supervisor.get(1)?.job).toBe(1);

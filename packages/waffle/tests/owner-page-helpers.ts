@@ -13,12 +13,53 @@ import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js"
 import type { SpawnRequest } from "../proc/types.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
 import type {
+  WorkerDescriptorCodec,
   WorkerProcessClient,
   WorkerProcessOwner,
   WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
+import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
+
+/** The smallest valid module: an empty image the owner can stage without running anything. */
+export const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+/** A no-fd guest spawn of `/guest`. */
+export const guestRequest: SpawnRequest = {
+  executable: "/guest",
+  argv: ["guest"],
+  cwd: "/",
+  env: {},
+  job: -1,
+  fds: [],
+};
+/** A descriptor codec for spawns that must never cross a descriptor. */
+export const noDescriptors: WorkerDescriptorCodec = {
+  export() {
+    throw Error("unexpected descriptor export");
+  },
+  import() {
+    throw Error("unexpected descriptor import");
+  },
+  discard() {},
+};
+
+/**
+ * A spawnable test filesystem that connects each identity over a fresh channel and keeps both
+ * ports in `ports` so the caller can close them.
+ */
+export function portedFilesystem(ports: MessagePort[]) {
+  return spawnableFilesystem({
+    connect(identity: VfsIdentity) {
+      const pair = connectTestIdentity(identity);
+      ports.push(pair.client.port, pair.server.port);
+      return pair.client;
+    },
+    revoke() {},
+    reap() {},
+    async quiesce() {},
+  });
+}
 
 export interface SpawnableHooks {
   /** Runs at page receipt before the child's identity is minted; a throw refuses the attach. */

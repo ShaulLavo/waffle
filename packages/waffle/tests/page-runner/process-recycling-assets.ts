@@ -7,6 +7,8 @@ const sources = {
   "/cell-worker.js": "fixtures/browser-cell-clone.ts",
   "/cell-fs-worker.js": "../browser/fs-worker.ts",
   "/process-owner-worker.js": "../browser/process-owner-worker.ts",
+  // A broker without `processOwnerWorker` resolves its default owner Worker beside `/tests.js`.
+  "/process-owner-worker.ts": "../browser/process-owner-worker.ts",
   "/startup-diagnostic-worker.js": "fixtures/startup-diagnostic-worker.ts",
   "/start-failure-quiet-worker.js": "fixtures/start-failure-quiet-worker.ts",
   "/child-diagnostic-worker.js": "child-diagnostic-worker.ts",

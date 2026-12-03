@@ -10,35 +10,23 @@ import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import type { ProcessContext, SpawnRequest } from "../proc/types.js";
+import type { ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerDescriptorCodec,
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { InProcessOwnerWorker, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import {
+  emptyModule as executable,
+  guestRequest as request,
+  InProcessOwnerWorker,
+  inProcessOwner,
+  noDescriptors,
+  spawnableFilesystem,
+} from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
-const executable = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
-const request: SpawnRequest = {
-  executable: "/guest",
-  argv: ["guest"],
-  cwd: "/",
-  env: {},
-  job: -1,
-  fds: [],
-};
-const noDescriptors: WorkerDescriptorCodec = {
-  export() {
-    throw Error("unexpected descriptor export");
-  },
-  import() {
-    throw Error("unexpected descriptor import");
-  },
-  discard() {},
-};
 /** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */
 const vfsRequest = {
   ...request,

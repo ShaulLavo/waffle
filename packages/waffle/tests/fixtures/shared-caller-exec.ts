@@ -4,19 +4,13 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { captureProcessObserver } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import type { LinkedWorkerRequest } from "../../link/index.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-  workerProcessPipeRegistry,
-  workerProcessState,
-} from "../../proc/worker-client.js";
-import { createWorkerPipeCodec, WorkerPipeHost } from "../../proc/worker-pipes.js";
+import { workerProcessPipeRegistry, workerProcessState } from "../../proc/worker-client.js";
+import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { FilesystemSection } from "../../core/filesystem-section.js";
-import { attachOwner } from "../owner-page-helpers.js";
+import { adoptPipeRuntimeRoot } from "../threads-runtime-host.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 
 export type SharedExecMode =
@@ -297,26 +291,12 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     await runtime.filesystem.writeFile("/held-host", "registered");
     await runtime.filesystem.writeFile("/script", "#!/source\n");
     await runtime.filesystem.writeFile("/still-usable", "original runtime filesystem");
-    const service = await runtime.processes();
+    const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
+      runtime,
+      descriptors,
+    );
     const owner = processOwner;
     assert(owner);
-    const supervisor = await service.ready();
-    const root = createWorkerProcessTransport({
-      pid: runtime.identities.pid(),
-      job: runtime.identities.job(),
-      identity: runtime.identities.buffer,
-      capacity: 8,
-    });
-    root.data = { filesystem: runtime.filesystem.createIdentity() };
-    const notices: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: createWorkerPipeCodec(),
-      postMessage: (message) => notices.push(message),
-    });
-    await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
-    attachOwner(owner, client);
     if (mode === "descriptors") {
       const parentPipes = new WorkerPipeHost({
         transport: root,

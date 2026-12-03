@@ -514,31 +514,7 @@ for (const scope of ["runtime", "command"] as const)
   test(`a refused staging whose rollback exit fails reaches the ${scope} cleanup report`, async () => {
     const f = await fixture(async () => 0, testReservations(), scope);
     const { image, descriptors } = await keptSource(f);
-    let successor = 0;
-    f.hooks.onRequest = (req) => {
-      if (req.type === "spawnFds") successor = req.childPid;
-    };
-    // The kernel answers the successor's exit with a failure.
-    const exit = f.processTable.exitProcess;
-    f.processTable.exitProcess = (pid) =>
-      pid === successor
-        ? Promise.reject(new Error("injected exit failure"))
-        : exit.call(f.processTable, pid);
-    const claim = f.processTable.claimSpawned;
-    f.processTable.claimSpawned = () => {
-      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
-    };
-    const { completion, admitted } = f.exec(
-      image,
-      descriptors,
-      request("cmd", [{ parent: 5, child: 1 }]),
-    );
-    await admitted.catch(() => {});
-    await until(() => readExecCompletion(completion) !== null, "exec completion");
-    f.processTable.claimSpawned = claim;
-    f.processTable.exitProcess = exit;
-    f.hooks.onRequest = undefined;
-    expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
+    const successor = await failedRollback(f, image, descriptors);
     if (scope === "command") {
       // A command's failed transfer cleanup is held by its scope for the command's own join.
       await until(() => failedCleanup(f) !== undefined, "command cleanup failure");
@@ -1091,7 +1067,6 @@ async function failedRollback(
     f.processTable.exitProcess = exit;
     f.hooks.onRequest = undefined;
   }
-  await until(() => String(f.diagnostics).includes("injected exit failure"), "cleanup report");
   return successor;
 }
 
@@ -1102,6 +1077,7 @@ for (const later of ["refused", "committed"] as const)
     const { image, descriptors } = await keptSource(f);
     const job = f.supervisor.table.require(image.pid).job;
     const leaked = await failedRollback(f, image, descriptors);
+    await until(() => String(f.diagnostics).includes("injected exit failure"), "cleanup report");
     expect(f.alive(leaked)).toBe(true);
     const next = request(later === "refused" ? "missing" : "cmd");
     const { completion, admitted } = f.exec(image, descriptors, next);
