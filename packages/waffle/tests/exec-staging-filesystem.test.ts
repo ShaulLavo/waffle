@@ -330,9 +330,13 @@ function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest 
   return { executable, argv: [executable], env: {}, cwd: "/", fds };
 }
 
-/** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
-async function collect(): Promise<void> {
-  for (let round = 0; round < 5; round++) {
+/**
+ * Collect until `settled` holds; receipts for unreachable lanes arrive asynchronously, later
+ * when other suites share the heap. Resolves either way; the caller asserts the outcome.
+ */
+async function collect(settled: () => boolean = () => false): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
     Bun.gc(true);
     await Bun.sleep(5);
   }
@@ -393,9 +397,10 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     expect(f.pageLanes()).toBe(0);
     expect(f.lanes()).toBe(0);
     expect(f.diagnostics).toEqual([]);
-    await collect();
     // Only the root's lane stays charged, plus one rolled-back lane the facade keeps to reuse.
-    expect(f.charges()).toBeLessThanOrEqual(charges + (outcome === "retired" ? 0 : 1));
+    const bound = charges + (outcome === "retired" ? 0 : 1);
+    await collect(() => f.charges() <= bound);
+    expect(f.charges()).toBeLessThanOrEqual(bound);
   });
 
 test("repeated execs return every successor's lane charge to the runtime ledger", async () => {
@@ -404,8 +409,8 @@ test("repeated execs return every successor's lane charge to the runtime ledger"
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) expect(f.alive(await execOnce(f, outcome))).toBe(false);
-  await collect();
   // 24 execs stage 24 successor lanes and 24 source lanes; a leak in any path would keep 8+.
+  await collect(() => f.charges() <= charges + 2);
   expect(f.charges()).toBeLessThanOrEqual(charges + 2);
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
@@ -806,7 +811,7 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   await disposed;
   expect(spares()).toHaveLength(0);
   f.hooks.onRequest = undefined;
-  await collect();
+  await collect(() => spare.deref() === undefined);
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
@@ -827,7 +832,7 @@ test("disposal releases an idle spare lane", async () => {
   const spare = new WeakRef(spares()[0]!);
   await f.fs.dispose();
   expect(spares()).toHaveLength(0);
-  await collect();
+  await collect(() => spare.deref() === undefined);
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
