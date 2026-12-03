@@ -286,15 +286,23 @@ enum Outcome {
     Ended(End),
 }
 
+/// One stream's carrier and its record, in one owner. Fields drop in declaration order, so however
+/// the task ends, including cancellation at the hard stop, the socket is gone before the record
+/// releases its admissions.
+struct Carried<S: Io> {
+    ws: WebSocketStream<S>,
+    record: Record,
+}
+
 /// Runs one admitted stream to its end, then closes the carrier and logs exactly once.
 async fn serve<S: Io>(
-    mut ws: WebSocketStream<S>,
+    ws: WebSocketStream<S>,
     relay: &Relay,
     logger: &Logger,
     reservation: StreamAdmission,
     id: u64,
 ) {
-    let mut record = Record {
+    let record = Record {
         id,
         reservation: Some(reservation),
         authorized: None,
@@ -304,7 +312,9 @@ async fn serve<S: Io>(
         sent: 0,
         received: 0,
     };
-    let outcome = stream(&mut ws, relay, logger, &mut record).await;
+    let mut carried = Carried { ws, record };
+    let Carried { ws, record } = &mut carried;
+    let outcome = stream(ws, relay, logger, record).await;
     match outcome {
         Outcome::Refused(code) => {
             logger.emit(Event::Denied(Denied {
@@ -315,16 +325,14 @@ async fn serve<S: Io>(
                 reason: code.as_str(),
                 duration_ms: record.started.elapsed().as_millis() as u64,
             }));
-            refuse(&mut ws, code, CloseCode::Library(OPEN_REFUSED)).await;
+            refuse(ws, code, CloseCode::Library(OPEN_REFUSED)).await;
         }
         Outcome::Ended(end) => {
-            finish(&mut ws, end).await;
+            finish(ws, end).await;
             let event = record.event(Some(end.reason()), end.reset_code());
             logger.emit(Event::Close(event));
         }
     }
-    drop(ws);
-    drop(record);
 }
 
 async fn stream<S: Io>(
@@ -361,12 +369,17 @@ async fn stream<S: Io>(
         return Outcome::Refused(TcpErrorCode::TargetTimeout);
     }
     let reply = protocol::open_reply(peer, relay.policy.limits.window_bytes);
-    match within(
+    let handoff = within(
         || policy::remaining(deadline),
         hand_reply(ws, Message::text(reply)),
-    )
-    .await
-    {
+    );
+    // A reply write that stalls still ends with the shutdown close.
+    let handed = tokio::select! {
+        biased;
+        () = relay.shutdown.cancelled() => return Outcome::Ended(SHUTDOWN),
+        handed = handoff => handed,
+    };
+    match handed {
         Some(Ok(())) => {}
         Some(Err(end)) => return Outcome::Ended(end),
         None => return Outcome::Ended(End::Lost),
@@ -1101,8 +1114,10 @@ mod tests {
             }),
             allow_mail: false,
         };
+        // A long connect budget, so it never decides a test.
         let limits = Limits {
             max_connections_per_subject: 1,
+            connect_timeout_ms: 30_000,
             ..Limits::default()
         };
         let policy = Policy::new(&[5; 32], vec![entry], None, limits, Vec::new()).unwrap();
@@ -1154,26 +1169,111 @@ mod tests {
         authorized.is_ok()
     }
 
-    /// An admitted, dialled stream whose client sends DATA while the success reply is still being
-    /// written ends with 1008. Returns once the client has read the relay's close, so `serve` is
-    /// waiting for the client's close: the running stream task, the client end of the carrier, the
-    /// relay, and the target's end of the dialled connection.
-    async fn ended_before_its_reply() -> (
-        tokio::task::JoinHandle<()>,
-        tokio::io::DuplexStream,
-        Arc<Relay>,
-        TcpStream,
-    ) {
+    /// Whether the stream's global and subject admissions are held. The test relay has no other
+    /// stream, and the subject allows one.
+    fn slots_held(relay: &Relay) -> (bool, bool) {
+        let global = relay.admissions.counts().active > 0;
+        let subject = relay.admissions.subject("s", relay.monotonic_ms()).is_err();
+        (global, subject)
+    }
+
+    /// The relay's end of the test pipe. When it is dropped, it records which admissions were
+    /// still held.
+    struct Watched {
+        pipe: tokio::io::DuplexStream,
+        relay: Arc<Relay>,
+        held_at_drop: Arc<std::sync::Mutex<Option<(bool, bool)>>>,
+    }
+
+    impl AsyncRead for Watched {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.pipe).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Watched {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.pipe).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.pipe).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.pipe).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            *self.held_at_drop.lock().unwrap() = Some(slots_held(&self.relay));
+        }
+    }
+
+    /// One admitted, dialled stream: `serve` running over an 8-byte pipe, so the relay's writes
+    /// wait until the client reads.
+    struct Harness {
+        task: tokio::task::JoinHandle<()>,
+        client: tokio::io::DuplexStream,
+        relay: Arc<Relay>,
+        _dialled: TcpStream,
+        held_at_drop: Arc<std::sync::Mutex<Option<(bool, bool)>>>,
+        /// The stream's log lines, readable to the end once `serve` has returned.
+        logs: tokio::io::DuplexStream,
+    }
+
+    impl Harness {
+        /// Reads until the relay's close frame with `code` and no reason.
+        async fn read_close(&mut self, code: u16) {
+            use tokio::io::AsyncReadExt;
+            let close = [[0x88, 0x02], code.to_be_bytes()].concat();
+            let mut seen = Vec::new();
+            while !seen.ends_with(&close) {
+                seen.push(self.client.read_u8().await.unwrap());
+            }
+        }
+
+        /// Answers the relay's close, hangs up and waits for `serve` to return.
+        async fn settle_close(self, code: u16) {
+            use tokio::io::AsyncWriteExt;
+            let mut client = self.client;
+            client
+                .write_all(&client_frame(0x8, &code.to_be_bytes()))
+                .await
+                .unwrap();
+            drop(client);
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Returns once the dial has finished and the success reply is being written: the client has
+    /// read its first byte and reads no more.
+    async fn stalled_reply() -> Harness {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = relay_to(target.local_addr().unwrap());
-        // An 8-byte pipe: the relay's writes wait for the client to read.
-        let (server, mut client) = tokio::io::duplex(8);
+        let (pipe, mut client) = tokio::io::duplex(8);
+        let held_at_drop = Arc::default();
+        let server = Watched {
+            pipe,
+            relay: relay.clone(),
+            held_at_drop: Arc::clone(&held_at_drop),
+        };
         let reservation = relay.admissions.reserve().unwrap();
+        let (log_output, logs) = tokio::io::duplex(1 << 16);
         let task = tokio::spawn({
             let relay = relay.clone();
             async move {
-                let (logger, _writer) = Logger::start(tokio::io::sink());
+                let (logger, _writer) = Logger::start(log_output);
                 let ws =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config())).await;
                 serve(ws, &relay, &logger, reservation, 1).await;
@@ -1189,49 +1289,100 @@ mod tests {
         let header = client_frame(0x1, header.to_string().as_bytes());
         client.write_all(&header).await.unwrap();
         let (dialled, _) = target.accept().await.unwrap();
-        // The first reply byte means the dial finished and the reply write is waiting on the pipe.
         assert_eq!(client.read_u8().await.unwrap(), 0x81);
-        client.write_all(&client_frame(0x2, &[0, 7])).await.unwrap();
-        // The rest of the reply, then the relay's close: 1008 with no reason.
-        let mut seen = Vec::new();
-        while !seen.ends_with(&[0x88, 0x02, 0x03, 0xf0]) {
-            seen.push(client.read_u8().await.unwrap());
+        Harness {
+            task,
+            client,
+            relay,
+            _dialled: dialled,
+            held_at_drop,
+            logs,
         }
-        (task, client, relay, dialled)
+    }
+
+    /// The client sends DATA while the success reply is still being written, so the stream ends
+    /// with 1008. Returns once the client has read the relay's close, with `serve` waiting for the
+    /// client's.
+    async fn ended_before_its_reply() -> Harness {
+        use tokio::io::AsyncWriteExt;
+        let mut harness = stalled_reply().await;
+        harness
+            .client
+            .write_all(&client_frame(0x2, &[0, 7]))
+            .await
+            .unwrap();
+        harness.read_close(1008).await;
+        harness
     }
 
     #[tokio::test]
     async fn a_stream_ended_before_its_reply_keeps_its_admissions_until_its_close_settles() {
-        use tokio::io::AsyncWriteExt;
-        let (task, mut client, relay, _dialled) = ended_before_its_reply().await;
-        assert!(!task.is_finished());
-        assert!(!admissions_free(&relay).await);
-        // The client answers the close.
-        client
-            .write_all(&client_frame(0x8, &1008u16.to_be_bytes()))
-            .await
-            .unwrap();
-        drop(client);
-        task.await.unwrap();
+        let harness = ended_before_its_reply().await;
+        assert!(!harness.task.is_finished());
+        assert_eq!(slots_held(&harness.relay), (true, true));
+        let (relay, held_at_drop) = (harness.relay.clone(), harness.held_at_drop.clone());
+        harness.settle_close(1008).await;
+        assert_eq!(*held_at_drop.lock().unwrap(), Some((true, true)));
         assert!(admissions_free(&relay).await);
     }
 
     #[tokio::test]
     async fn a_close_that_never_settles_releases_the_admissions_once_at_the_drain_deadline() {
-        let (task, client, relay, _dialled) = ended_before_its_reply().await;
-        assert!(!task.is_finished());
-        assert!(!admissions_free(&relay).await);
+        let harness = ended_before_its_reply().await;
+        assert_eq!(slots_held(&harness.relay), (true, true));
         // The client never answers. The drain deadline ends the close and the socket is dropped,
         // which is the teardown; the admissions are released after it, once. The deadline was set
         // a few real milliseconds before the clock paused, hence the 1 s margin.
         tokio::time::pause();
         tokio::time::advance(DRAIN - Duration::from_secs(1)).await;
-        assert!(!task.is_finished());
-        assert!(!admissions_free(&relay).await);
+        assert!(!harness.task.is_finished());
+        assert_eq!(slots_held(&harness.relay), (true, true));
         tokio::time::advance(Duration::from_secs(1)).await;
-        task.await.unwrap();
+        let relay = harness.relay.clone();
+        let held_at_drop = harness.held_at_drop.clone();
+        harness.task.await.unwrap();
+        assert_eq!(*held_at_drop.lock().unwrap(), Some((true, true)));
         assert_eq!(relay.admissions.counts().active, 0);
         assert!(admissions_free(&relay).await);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_stream_releases_its_admissions_after_its_socket() {
+        // The hard stop drops the stream's task while it waits for the client's close.
+        let harness = ended_before_its_reply().await;
+        harness.task.abort();
+        let held_at_drop = harness.held_at_drop.clone();
+        let relay = harness.relay.clone();
+        assert!(harness.task.await.unwrap_err().is_cancelled());
+        assert_eq!(*held_at_drop.lock().unwrap(), Some((true, true)));
+        assert!(admissions_free(&relay).await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_stalled_reply_write_ends_with_the_shutdown_close() {
+        use tokio::io::AsyncReadExt;
+        // The client reads nothing more, so the reply write stays stalled.
+        let harness = stalled_reply().await;
+        let Harness {
+            task,
+            relay,
+            held_at_drop,
+            mut logs,
+            client,
+            ..
+        } = harness;
+        tokio::time::pause();
+        relay.shutdown.cancel();
+        // The stream leaves the stalled reply for the shutdown close, which waits out its drain
+        // deadline. Without that, it would wait for the 30 s connect budget.
+        let ended = tokio::time::timeout(DRAIN + Duration::from_secs(2), task).await;
+        assert!(ended.is_ok(), "the stalled reply ignored the shutdown");
+        assert_eq!(*held_at_drop.lock().unwrap(), Some((true, true)));
+        assert!(admissions_free(&relay).await);
+        let mut text = String::new();
+        logs.read_to_string(&mut text).await.unwrap();
+        assert!(!text.contains(r#""event":"open""#), "{text}");
+        assert!(text.contains(r#""reason":"shutdown""#), "{text}");
         drop(client);
     }
 
