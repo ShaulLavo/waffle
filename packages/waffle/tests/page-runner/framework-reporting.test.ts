@@ -384,11 +384,11 @@ function heldHeartbeat(phase: "fetch" | "parse") {
     }
     const response = Response.json({ kind: "live", retire: false });
     if (phase === "fetch") return response;
-    const parse = response.json.bind(response);
-    response.json = async () => {
+    const read = response.text.bind(response);
+    response.text = async () => {
       entered.resolve();
       await release.promise;
-      return parse();
+      return read();
     };
     return response;
   };
