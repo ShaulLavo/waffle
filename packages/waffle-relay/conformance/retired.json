@@ -25,6 +25,7 @@
         "g4.ws.stalled-output",
         "g5.direct.upload-fin-slow-target",
         "g5.direct.restart",
+        "g1.ws.peer-fin-credit-flush",
         "g1.ws.peer-fin-credit-flush-queued"
       ],
       "note": "The CLI flag form (serve --dev) it also drove stays as tests/cli-dev.test.ts until the bin retires at S7.",

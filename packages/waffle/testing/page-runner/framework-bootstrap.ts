@@ -267,7 +267,7 @@ export function installFrameworkBootstrap(config: Configuration): void {
     const url = `/retire?run=${encodeURIComponent(config.run)}&doc=${encodeURIComponent(state.doc)}`;
     while (!state.retired) {
       reporter.signal.throwIfAborted();
-      const command = await reporter.control(url, { signal: reporter.clock.abortTimeout(2000) });
+      const command = await reporter.control(url);
       reporter.signal.throwIfAborted();
       if (command.kind === "live" && command.retire) {
         await reporter.stop();

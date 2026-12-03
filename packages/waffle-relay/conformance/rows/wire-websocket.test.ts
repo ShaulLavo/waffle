@@ -480,6 +480,7 @@ row(
     );
     expect((await stream.close()).code).toBe(1000);
     await expectClean(server, [destination]);
+    expect(destination.accepted[0]!.bytes).toBe(100);
     await server.stop();
   },
 );
