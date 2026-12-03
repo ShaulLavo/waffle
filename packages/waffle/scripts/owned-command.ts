@@ -23,19 +23,18 @@ export const OWNED_CLEANUP_MS = TERM_GRACE_MS + RETIRE_MS + DRAIN_MS + 1000;
  * those, so build and test launches must not start them; `owned-subprocess.test.ts` audits that
  * compilers, linkers, the formatter, python3 and nested Bun stay inside.
  *
- * Off Linux a nested owner can confirm only its leader's exit, not the rest of the group, so it
- * must leave scratch to the outermost owner: see `confirmsRetirement`.
+ * A nested owner reaches only its own leader and the processes carrying its token, never the
+ * whole group, so it leaves scratch to the outermost owner: see `confirmsRetirement`.
  */
 const OWNER_VARIABLE = "WAFFLE_OWNED_COMMAND";
 
 /**
  * Whether this process's owned commands settle only after everything they started is gone, so
- * their scratch may be deleted: true for the outermost owner, which retires its own groups, and
- * on Linux, where the token reaches a nested owner's descendants. Otherwise the outermost owner
- * removes the scratch once it has retired the whole group.
+ * their scratch may be deleted. Only the outermost owner retires the process group they share;
+ * a nested owner, on every platform, leaves scratch for it to remove after that retirement.
  */
 export function confirmsRetirement(): boolean {
-  return !process.env[OWNER_VARIABLE] || process.platform === "linux";
+  return !process.env[OWNER_VARIABLE];
 }
 let owned = 0;
 

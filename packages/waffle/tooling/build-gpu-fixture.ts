@@ -189,7 +189,7 @@ export async function buildGpuFixture(directory: string, signal?: AbortSignal): 
   await generate(packageRoot, true, { signal });
   const outdir = await outputDirectory(directory, signal);
   const scratch = mkdtempSync(join(outdir, ".gpu-build-"));
-  // A nested builder off Linux leaves staging to the owner that retires the whole group.
+  // A nested builder leaves staging to the owner that retires the whole group.
   let safeToRemove = confirmsRetirement();
   try {
     const configuration = contract(packageRoot);
