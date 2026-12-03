@@ -548,13 +548,19 @@ export class DiskfsDriver implements FilesystemDriver {
     });
   }
 
-  /** An automatically collected volume answers a rolled-back `ENOSPC` with one collection. */
+  /**
+   * An automatically collected volume answers a rolled-back `ENOSPC` with one collection. Not
+   * while a stage holds an uncommitted append: a failed commit would close that stage, so its
+   * owner gets the `ENOSPC` instead.
+   */
   private canCollectUnderPressure(error: unknown): boolean {
     if (!this.gcPacer || !(error instanceof VfsErrnoError) || error.errno !== Errno.ENOSPC) {
       return false;
     }
     this.syncDiskFault();
-    return !this.released && !this.publicationFaulted;
+    if (this.released || this.publicationFaulted) return false;
+    for (const stage of this.activeStages.values()) if (stage.dirtySinceCommit) return false;
+    return true;
   }
 
   /**
