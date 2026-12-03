@@ -90,7 +90,12 @@ function fixture() {
   };
   const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
   broker.adoptRoot(root);
-  const kernel = { cloned: [] as number[], exited: [] as number[] };
+  const kernel = {
+    cloned: [] as number[],
+    exited: [] as number[],
+    /** While set, the kernel holds every exit until it resolves. */
+    hold: undefined as Promise<void> | undefined,
+  };
   const steps: { at?: OwnerSpawnStep; event?: Event } = {};
   const discarded: unknown[] = [];
   const pageExited: number[] = [];
@@ -104,6 +109,7 @@ function fixture() {
       },
       async exitProcess(pid) {
         kernel.exited.push(pid);
+        await kernel.hold;
       },
     },
     barrier: (step) => {
@@ -334,4 +340,20 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   const after = second.spawnAsync(f.root.pid, request);
   await expect(refused).rejects.toThrow();
   expect(await after).toBeGreaterThan(pids[2]!);
+});
+
+test("R2 #1: a refused spawn keeps its stamp unit until its held rollback exit settles", async () => {
+  const f = fixture();
+  const slots = directorySlots(f.root.directory).length;
+  const held = Promise.withResolvers<void>();
+  cleanups.push(() => held.resolve());
+  f.kernel.hold = held.promise;
+  Object.assign(f.steps, { at: "cloned", event: physicalStop });
+  const spawning = f.spawn();
+  await until(() => f.kernel.exited.length === 1, "the rollback's kernel exit");
+  // The rollback still owns the unit: a drain sees an admission in flight and cannot settle.
+  expect(() => directoryAdmissionVersion(f.root.directory)).toThrow();
+  held.resolve();
+  const spawned = await spawning;
+  await expectRefused(f, spawned, slots, ProcessErrno.SRCH);
 });
